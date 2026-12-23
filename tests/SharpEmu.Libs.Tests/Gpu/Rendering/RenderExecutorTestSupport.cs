@@ -942,7 +942,63 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
         DisableBlendingRequests.Add(disableBlending);
         PipelineRenderings.Add(rendering);
         PipelineRequests.Add((topology, primitiveRestartEnabled, pixelInput is not null));
+        AskedPipelines.Add(Describe(colors, in depth, pixelInput, in rendering, topology, primitiveRestartEnabled, disableBlending,
+            vertexProgram, pixelProgram));
         return new PipelineHandle(0xA1, 0xB1, false);
+    }
+
+    // Everything of a pipeline request that reaches the pipeline key and is not read from the context registers: what draws
+    // asked for, and what was started ahead of them.
+    public List<string> AskedPipelines { get; } = new();
+
+    public List<(string Pipeline, int Distance)> AheadPipelines { get; } = new();
+
+    private static string Describe(ReadOnlySpan<ColorTargetState> colors, in DepthAttachmentState depth, PixelInputInfo? pixelInput,
+        in RenderingState rendering, GpuPrimitiveTopology topology, bool restart, bool disableBlending, ShaderProgram vertex, ShaderProgram pixel)
+    {
+        var targets = string.Join(",", colors.ToArray().Select(color => $"{color.Slot}:{color.Resolution.AttachmentFormat}"));
+        var attachments = new List<string>();
+        for (var index = 0; index < rendering.ColorAttachmentCount; index++)
+        {
+            attachments.Add($"{rendering.ColorAttachments[index].Format}");
+        }
+
+        ref readonly var plane = ref rendering.DepthStencilAttachment;
+        return $"colors=[{targets}] attachments=[{string.Join(",", attachments)}] depth={depth.HasTarget} " +
+            $"depth_format={(depth.HasTarget ? plane.Format : default)} planes={plane.HasDepth}/{plane.HasStencil} samples={rendering.Samples} " +
+            $"topology={topology} restart={restart} blend_off={disableBlending} vs={vertex.Id:X} ps={(pixelInput is null ? 0 : pixel.Id):X}";
+    }
+
+    public PipelineAheadResult StartGraphicsPipelineAhead(
+        ReadOnlySpan<ColorTargetState> colors,
+        in DepthAttachmentState depth,
+        VertexInputInfo vertexInput,
+        PixelInputInfo? pixelInput,
+        ContextRegisters context,
+        in RenderingState rendering,
+        GpuPrimitiveTopology topology,
+        bool primitiveRestartEnabled,
+        bool disableBlending,
+        ShaderProgram vertexProgram,
+        ShaderProgram pixelProgram,
+        int distance)
+    {
+        AheadPipelines.Add((Describe(colors, in depth, pixelInput, in rendering, topology, primitiveRestartEnabled, disableBlending,
+            vertexProgram, pixelProgram), distance));
+        return PipelineAheadResult.Started;
+    }
+
+    public List<(ulong Program, int Distance)> AheadComputePipelines { get; } = new();
+
+    // What is known of a queued dispatch's pipeline; null starts it.
+    public PipelineAheadResult? KnownCompute { get; set; }
+
+    public PipelineAheadResult? KnownComputePipeline(ShaderProgram program, int distance) => KnownCompute;
+
+    public PipelineAheadResult StartComputePipelineAhead(ComputeInputInfo input, ShaderProgram program, int distance)
+    {
+        AheadComputePipelines.Add((program.Id, distance));
+        return PipelineAheadResult.Started;
     }
 
     public List<bool> DisableBlendingRequests { get; } = new();

@@ -56,6 +56,8 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         // Orders GPU commands and changes nothing a program resolution reads: the draws after it
         // resolve without waiting for it, as they do behind a draw.
         public bool Ungated;
+        // A look over the queue is done with this draw (VisitQueuedDraws). The consumer's alone.
+        public bool LookedAhead;
         public AgcExports.DeferredWork? Work;
         public Action? Action;
         public ulong Address;
@@ -1094,6 +1096,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         }
 
         var ran = 0;
+        _consumerThreadId = Environment.CurrentManagedThreadId;
         while (_drainIndex < _draining.Count)
         {
             var item = _draining[_drainIndex];

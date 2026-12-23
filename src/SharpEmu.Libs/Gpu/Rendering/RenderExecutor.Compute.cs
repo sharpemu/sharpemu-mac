@@ -940,20 +940,11 @@ public sealed partial class RenderExecutor
         return new ComputeImageClear(descriptor, value, size);
     }
 
-    // The fill shader AGC titles use for DCC and CMask clears: each thread stores one dword it loaded
-    // with s_buffer_load_dword from a one-record constant buffer, at its global thread index.
-    private ComputeImageClear? TryDecodeLoadedValueFill(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ)
+    // The buffer a loaded-value fill reads its value from and the one it fills, of a program with two buffers.
+    private static bool FindLoadedValueFillBuffers(ShaderProgramInfo program, out int source, out int target)
     {
-        var program = input.Stage.Program ?? throw _host.Fatal("The compute stage has no program.");
-        var resources = input.Stage.Resources;
-        if (program.Buffers.Length != 2 || resources.Buffers.Length != 2 || program.Images.Length != 0 || program.SamplerCount != 0 ||
-            program.UsesDeviceAddresses || resources.Images.Length != 0 || resources.Samplers.Length != 0 ||
-            resources.Buffers[0].Length != 4 || resources.Buffers[1].Length != 4)
-        {
-            return null;
-        }
-
-        int source = -1, target = -1;
+        source = -1;
+        target = -1;
         for (var index = 0; index < 2; index++)
         {
             var info = program.Buffers[index];
@@ -967,7 +958,23 @@ public sealed partial class RenderExecutor
             }
         }
 
-        if (source < 0 || target < 0)
+        return source >= 0 && target >= 0;
+    }
+
+    // The fill shader AGC titles use for DCC and CMask clears: each thread stores one dword it loaded
+    // with s_buffer_load_dword from a one-record constant buffer, at its global thread index.
+    private ComputeImageClear? TryDecodeLoadedValueFill(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ)
+    {
+        var program = input.Stage.Program ?? throw _host.Fatal("The compute stage has no program.");
+        var resources = input.Stage.Resources;
+        if (program.Buffers.Length != 2 || resources.Buffers.Length != 2 || program.Images.Length != 0 || program.SamplerCount != 0 ||
+            program.UsesDeviceAddresses || resources.Images.Length != 0 || resources.Samplers.Length != 0 ||
+            resources.Buffers[0].Length != 4 || resources.Buffers[1].Length != 4)
+        {
+            return null;
+        }
+
+        if (!FindLoadedValueFillBuffers(program, out var source, out var target))
         {
             return null;
         }

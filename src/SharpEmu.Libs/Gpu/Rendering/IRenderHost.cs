@@ -360,6 +360,10 @@ public interface IRenderHost
     {
     }
 
+    // A dispatch waits for its pipeline: blocks until completion, the compile's (IShaderPipelineProvider.
+    // GetComputePipelineCompletion), is done. A host may start the compiles of later work meanwhile.
+    void WaitForComputePipeline(ShaderProgram program, Task completion) => VideoOut.HostWindowPump.Wait(completion);
+
     // Opens the preparation scope; a ring wrap inside it is refused, and disposal releases it on every path.
     IResourcePreparation BeginPreparation();
 
