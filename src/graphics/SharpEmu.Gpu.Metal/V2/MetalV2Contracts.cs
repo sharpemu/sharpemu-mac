@@ -205,6 +205,23 @@ internal interface IMetalImageTransfer
     bool TryEncodeLayerSubsetCopy(IMetalSubmissionContext context, nint sourceTexture, uint sourceFirstLayer,
         nint targetTexture, uint targetFirstLayer, uint layers, uint width, uint height) => false;
 
+    // Which levels and layers of a block-compressed image an image of integer words holds the blocks of
+    // (MetalImageTransfer.BlockLevels). False keeps the round trip through guest memory.
+    bool TryMatchBlockLevels(in ImageDescription words, in ImageDescription blocks, out MetalBlockLevels match)
+    {
+        match = default;
+        return false;
+    }
+
+    // Where the image's texels end in its guest bytes; what follows is padding no transfer of it writes
+    // (MetalImageTransfer.BlockLevels).
+    ulong TexelEnd(in ImageDescription description) => description.Data.Size;
+
+    // Copies the blocks of matched word textures into the compressed texture, whose level 0 is guest level
+    // targetFirstLevel; false with nothing encoded.
+    bool TryEncodeBlockLevels(IMetalSubmissionContext context, ReadOnlySpan<MetalBlockLevelCopy> copies,
+        in ImageDescription blocks, nint target, uint targetFirstLevel) => false;
+
     bool HasDenseAliasCoverage(in ImageDescription description) => false;
 
     // How many of the surface's first bytes all belong to texels: a pass that writes every texel stores each of them.

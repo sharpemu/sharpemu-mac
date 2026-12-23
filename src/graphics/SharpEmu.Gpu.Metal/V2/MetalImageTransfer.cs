@@ -483,7 +483,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
     // view (SILENT HILL: a 7800x7800 BC3 pool, 60 MiB, out to guest memory and back in on
     // every frame that streamed a tile). Block (x, y) of one is texel (x, y) of the other, the
     // same 8 or 16 bytes untouched on both sides - a BC texture holds the guest's blocks, and
-    // a two- or four-channel 32-bit integer upload converts nothing - so the blocks are copied
+    // an upload of 8 or 16 byte integer texels converts nothing - so the blocks are copied
     // across in a linear staging buffer and neither tiler is involved.
     private static bool IsBlockWordAlias(
         in ImageDescription blockDescription, TransferPlan block,
@@ -521,7 +521,8 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
 
     private static uint WordBytes(MtlPixelFormat format) => format switch
     {
-        MtlPixelFormat.Rg32Uint or MtlPixelFormat.Rg32Sint => 8u,
+        MtlPixelFormat.Rg32Uint or MtlPixelFormat.Rg32Sint or
+            MtlPixelFormat.Rgba16Uint or MtlPixelFormat.Rgba16Sint => 8u,
         MtlPixelFormat.Rgba32Uint or MtlPixelFormat.Rgba32Sint => 16u,
         _ => 0u,
     };

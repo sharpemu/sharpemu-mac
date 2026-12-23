@@ -831,6 +831,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
         var alone = true;
         _syncedScratch.Clear();
+        _levelSources.Clear();
         var writtenBefore = _writebackBytes;
         foreach (var otherIdentifier in FindImagesInRange(address, size, pageOverlap: false))
         {
@@ -842,6 +843,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
             alone = false;
             _syncedScratch.Add(other);
+            if (image.SharesOnlyPaddingWith(other, _transfer))
+            {
+                // Neither reads, writes or publishes a byte of the other's (MetalImageCache.BlockLevels.cs).
+                continue;
+            }
 
             if (takesGpuOwnership && other.IsWindowLinearView)
             {
@@ -868,6 +874,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     other.Description.Data.Address + other.Description.Data.Size);
                 var sharedSize = sharedEnd > sharedStart ? sharedEnd - sharedStart : 0;
                 var (otherStart, otherEnd) = other.OverlapWithin(sharedStart, sharedSize);
+                if (!takesGpuOwnership && TryQueueBlockLevels(image, other))
+                {
+                    // Copied once every other image has given its bytes (MetalImageCache.BlockLevels.cs).
+                    continue;
+                }
+
                 if (otherEnd > otherStart && other.IsStaleOver(otherStart, otherEnd))
                 {
                     // The other image already gave these bytes up to a write through an
@@ -1114,6 +1126,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             }
         }
 
+        TakeQueuedBlockLevels(image);
         _aliasMovedWritebackBytes += _writebackBytes - writtenBefore;
         image.AlonePageVersions = alone ? pageVersions : -1;
         RecordSync(image, alone, pageVersions, kind);
@@ -1175,7 +1188,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     // Caller holds the lock, after the sync's loop: the others' versions as it left them.
     private void RecordSync(MetalCachedImage image, bool alone, long pageVersions, byte kind)
     {
-        if (alone || !AliasSyncSkipEnabled || _syncedScratch.Count > MaxSyncedOthers)
+        if (alone || !AliasSyncSkipEnabled ||
+            _syncedScratch.Count > (image.HoldsAnyLevels ? MaxSyncedLevelImages : MaxSyncedOthers))
         {
             image.SyncedOthers = null;
             return;
@@ -2923,7 +2937,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     // The device copy only claims a 32-bit depth plane and an R32 colour alias, and a
     // 16-bit depth plane and an R16 colour alias either way round (switched off alone by
     // SHARPEMU_METAL_V2_D16_ALIAS_DEVICE=0), and a block-compressed surface and the integer
-    // view of its blocks either way round (SHARPEMU_METAL_V2_BLOCK_ALIAS_DEVICE=0), with the
+    // view of its blocks either way round (SHARPEMU_METAL_V2_BLOCK_ALIAS_DEVICE=0; one level of
+    // a chain: MetalImageCache.BlockLevels.cs), with the
     // same tile mode, pitch and footprint
     // (MetalImageTransfer.TryEncodeTextureToTexture): neither transfer converts anything
     // for those pairs, so texel for texel the target gets exactly the bits the round trip

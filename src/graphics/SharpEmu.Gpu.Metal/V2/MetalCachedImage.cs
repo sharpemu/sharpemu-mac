@@ -78,7 +78,7 @@ internal struct MetalImageUses
 
 // One guest image resident on the device: its description, the MTLTexture behind it,
 // the views the shaders bind, and who owns its current contents.
-internal sealed class MetalCachedImage : IDisposable
+internal sealed partial class MetalCachedImage : IDisposable
 {
     private static readonly nint SelRelease = MetalNative.Selector("release");
     private static readonly nint SelGpuResourceId = MetalNative.Selector("gpuResourceID");
@@ -191,6 +191,7 @@ internal sealed class MetalCachedImage : IDisposable
         // The texture is about to hold something else: chunks whose guest copy it holds get
         // their bytes back from it first (single-copy textures).
         SingleCopyRecord?.Owner.OnContentChanging(this);
+        _heldLevels?.Clear();
         BumpContentVersion();
     }
 
@@ -1083,6 +1084,11 @@ internal sealed class MetalCachedImage : IDisposable
     public void RefreshComplete()
     {
         NoteContentChanged();
+        MarkCurrent();
+    }
+
+    private void MarkCurrent()
+    {
         var wasDirty = _cpuDirty;
         _cpuDirty = false;
         _staleCount = 0;
@@ -1103,11 +1109,24 @@ internal sealed class MetalCachedImage : IDisposable
             return;
         }
 
-        NoteContentChanged();
+        NoteRunChanged(start, end);
+        CutStale(start, end);
+    }
+
+    /// <summary>
+    /// <c>[start, end)</c> is not to be uploaded: the texture holds it, or is about to be given it on the device.
+    /// </summary>
+    public void CutStale(ulong start, ulong end)
+    {
+        if (!_cpuDirty)
+        {
+            return;
+        }
+
         ForgetNoise(start, end);
         if (start <= DirtyStart && end >= DirtyEnd)
         {
-            RefreshComplete();
+            MarkCurrent();
             return;
         }
 
@@ -1149,7 +1168,7 @@ internal sealed class MetalCachedImage : IDisposable
 
         if (dirtyEnd <= dirtyStart)
         {
-            RefreshComplete();
+            MarkCurrent();
             return;
         }
 
