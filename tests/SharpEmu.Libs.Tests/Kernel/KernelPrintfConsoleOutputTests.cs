@@ -79,6 +79,84 @@ public sealed class KernelPrintfConsoleOutputTests
         Assert.Equal(expected, FormatWide(format, value));
     }
 
+    [Theory]
+    [InlineData("%f", 1.5, "1.500000")]
+    [InlineData("%f", 3.14159265358979, "3.141593")]
+    [InlineData("%f", 0.0, "0.000000")]
+    [InlineData("%f", -0.0, "-0.000000")]
+    [InlineData("%lf", 1.5, "1.500000")]
+    [InlineData("%F", 1.5, "1.500000")]
+    [InlineData("%.0f", 0.5, "1")]
+    [InlineData("%.0f", 1.5, "2")]
+    [InlineData("%.0f", 2.5, "3")]
+    [InlineData("%.2f", 0.125, "0.13")]
+    [InlineData("%.2f", 0.375, "0.38")]
+    [InlineData("%.1f", 0.25, "0.3")]
+    [InlineData("%.1f", 0.35, "0.3")]
+    [InlineData("%.2f", 2.675, "2.67")]
+    [InlineData("%.3f", 1e-10, "0.000")]
+    [InlineData("%.20f", 0.1, "0.10000000000000000555")]
+    [InlineData("%+f", -0.0, "-0.000000")]
+    [InlineData("%+f", 0.0, "+0.000000")]
+    [InlineData("% f", 1.0, " 1.000000")]
+    [InlineData("%010.2f|", -3.5, "-000003.50|")]
+    [InlineData("%+010.2f|", 3.5, "+000003.50|")]
+    [InlineData("%-10.2f|", 3.5, "3.50      |")]
+    [InlineData("%#.0f", 3.0, "3.")]
+    [InlineData("%.0f", 3.0, "3")]
+    [InlineData("%e", 1.5, "1.500000e+00")]
+    [InlineData("%e", 0.0, "0.000000e+00")]
+    [InlineData("%E", 1.5e-7, "1.500000E-07")]
+    [InlineData("%.0e", 15.0, "2e+01")]
+    [InlineData("%.0e", 25.0, "3e+01")]
+    [InlineData("%#.0e", 15.0, "2.e+01")]
+    [InlineData("%.2e", 1.5e100, "1.50e+100")]
+    [InlineData("%.2e", 1.5e-300, "1.50e-300")]
+    [InlineData("%012.2e|", -1.5, "-0001.50e+00|")]
+    [InlineData("%g", 100000.0, "100000")]
+    [InlineData("%g", 1000000.0, "1e+06")]
+    [InlineData("%g", 123456789.0, "1.23457e+08")]
+    [InlineData("%g", 0.0001, "0.0001")]
+    [InlineData("%g", 0.00001, "1e-05")]
+    [InlineData("%g", 0.1, "0.1")]
+    [InlineData("%g", 3.14159265358979, "3.14159")]
+    [InlineData("%g", 0.0, "0")]
+    [InlineData("%g", -0.0, "-0")]
+    [InlineData("%g", 999999.5, "1e+06")]
+    [InlineData("%G", 1e-10, "1E-10")]
+    [InlineData("%.0g", 1234.0, "1e+03")]
+    [InlineData("%.3g", 1234.0, "1.23e+03")]
+    [InlineData("%.10g", 1234.5678, "1234.5678")]
+    [InlineData("%.15g", 0.1, "0.1")]
+    [InlineData("%.17g", 0.1, "0.10000000000000001")]
+    [InlineData("%.9g", (double)0.1f, "0.100000001")]
+    [InlineData("%08g|", 1.5, "000001.5|")]
+    [InlineData("%#g", 1.5, "1.50000")]
+    [InlineData("%#g", 0.0, "0.00000")]
+    [InlineData("%#.3g", 100.0, "100.")]
+    [InlineData("%f", double.PositiveInfinity, "inf")]
+    [InlineData("%.1f", double.NegativeInfinity, "-inf")]
+    [InlineData("%F", double.PositiveInfinity, "INF")]
+    [InlineData("%+g", double.PositiveInfinity, "+inf")]
+    [InlineData("%08f|", double.NegativeInfinity, "    -inf|")]
+    public void FloatsFollowTheConsoleLibc(string format, double value, string expected)
+    {
+        AssertPrints(expected, format, value);
+        Assert.Equal(expected, FormatWide(format, value));
+    }
+
+    [Theory]
+    [InlineData("%f", false, "nan")]
+    [InlineData("%f", true, "-nan")]
+    [InlineData("%E", false, "NAN")]
+    [InlineData("%+f", false, "+nan")]
+    [InlineData("%08f|", false, "     nan|")]
+    public void NotANumberKeepsItsSign(string format, bool negative, string expected)
+    {
+        var bits = 0x7FF8_0000_0000_0000UL | (negative ? 1UL << 63 : 0);
+        AssertPrints(expected, format, BitConverter.UInt64BitsToDouble(bits));
+    }
+
     private static string Print(string format, params object[] arguments)
     {
         var (context, memory) = Prepare(Encoding.Latin1.GetBytes(format), arguments);

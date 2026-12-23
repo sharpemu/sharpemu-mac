@@ -5261,21 +5261,9 @@ public static partial class KernelMemoryCompatExports
                 case 'G':
                     {
                         var value = argumentSource.NextFloatArg();
-
-                        var formatStr = precision >= 0
-                            ? $"{{0:{specifier}{precision}}}"
-                            : $"{{0:{specifier}}}";
-                        var formatted = string.Format(
-                            CultureInfo.InvariantCulture,
-                            formatStr,
-                            value);
-
-                        if (showSign && value >= 0)
-                            formatted = "+" + formatted;
-                        else if (spaceForSign && value >= 0)
-                            formatted = " " + formatted;
-
-                        sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign));
+                        var sign = double.IsNegative(value) ? "-" : showSign ? "+" : spaceForSign ? " " : "";
+                        var text = FormatFloat(Math.Abs(value), specifier, precision, alternateForm);
+                        AppendNumber(sb, sign, text, precision: -1, width, leftAlign, padWithZero && double.IsFinite(value));
                     }
                     break;
 
