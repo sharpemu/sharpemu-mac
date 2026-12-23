@@ -634,6 +634,11 @@ public interface IRenderHost
     // The device's maxComputeWorkGroupCount per physical axis: a chunk's base plus its groups stays within it.
     (uint X, uint Y, uint Z) MaxComputeWorkGroupCount { get; }
 
+    // The most groups, over all three axes, a dispatch may take from a record in guest memory: a larger count is what the GPU
+    // or nothing left there, not a dispatch, and runs nothing. A direct dispatch's counts are the guest's own and are not held
+    // to it. No limit where MaxComputeWorkGroupCount already holds such a record.
+    ulong MaxIndirectWorkGroups => ulong.MaxValue;
+
     // True when the host's compute programs run the groups of a one-dimensional program that reads
     // only its Y group ID on the X axis (Gen5WorkgroupAxisOrder.ComputeGroups), so the executor
     // permutes that dispatch's group counts to match.

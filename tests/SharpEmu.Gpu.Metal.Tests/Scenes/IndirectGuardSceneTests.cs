@@ -262,13 +262,20 @@ public sealed class IndirectGuardSceneTests(ITestOutputHelper output) : SceneTes
     }
 
     [Theory]
-    [InlineData(3u, 1u, 1u, 3)]
-    [InlineData(65535u, 1u, 1u, 8)]
-    [InlineData(65536u, 1u, 1u, 0)]
-    [InlineData(1u, 65536u, 1u, 0)]
-    [InlineData(1u, 1u, 65536u, 0)]
-    [InlineData(2u, 0u, 1u, 0)]
-    public void ADispatchRecordTheGpuWroteRunsNothingPastTheGroupLimit(uint x, uint y, uint z, int expected)
+    [InlineData(3u, 1u, 1u, 3, 0)]
+    [InlineData(65536u, 1u, 1u, 8, 0)]
+    [InlineData(1u, 65536u, 1u, 1, 0)]
+    [InlineData(1u, 1u, 65536u, 1, 0)]
+    [InlineData(2u, 0u, 1u, 0, 0)]
+    [InlineData(0xFFFFFFFFu, 0u, 1u, 0, 0)]
+    // The cap is 2^24 groups in all (MetalRenderHost.IndirectGroupCap.cs), and no product of the counts may wrap below it.
+    [InlineData((1u << 24) + 1, 1u, 1u, 0, 1)]
+    [InlineData(1u << 13, 1u << 12, 1u, 0, 1)]
+    [InlineData(1u << 9, 1u << 8, 1u << 8, 0, 1)]
+    [InlineData(1u << 22, 1u << 22, 1u << 20, 0, 1)]
+    [InlineData(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 1)]
+    [InlineData(0x81818181u, 1u, 1u, 0, 1)]
+    public void ADispatchRecordTheGpuWroteRunsNothingPastTheGroupLimit(uint x, uint y, uint z, int expected, int refused)
     {
         using var rig = CreateRig();
         if (rig is null) return;
@@ -280,6 +287,9 @@ public sealed class IndirectGuardSceneTests(ITestOutputHelper output) : SceneTes
         rig.Submit(pm4);
         Assert.Empty(rig.Fatals);
         Assert.Equal(expected, GroupsRun(rig, groups));
+        Assert.Equal(refused, rig.Host.RefusedGroupCounts);
+        Assert.Contains($"guard_refused={refused} ", rig.Host.TakeIndirectCounters(), StringComparison.Ordinal);
+        Assert.Contains("guard_refused=0 ", rig.Host.TakeIndirectCounters(), StringComparison.Ordinal);
     }
 
     /// <summary>Indirect dispatches the stream does not order run beside each other behind one guard.</summary>
@@ -337,12 +347,13 @@ public sealed class IndirectGuardSceneTests(ITestOutputHelper output) : SceneTes
         Assert.Equal(2, rig.Host.IndirectGuardCounts.Dispatches);
     }
 
-    /// <summary>A program compiled with its group axes in another order gets its counts, and its limits, on those axes.</summary>
+    /// <summary>A program compiled with its group axes in another order gets its counts on those axes, or none past the cap.</summary>
     [Theory]
     [InlineData(new[] { 0, 1, 2 }, new uint[] { 3, 5, 7 }, new uint[] { 3, 5, 7 })]
     [InlineData(new[] { 1, 0, 2 }, new uint[] { 3, 5, 7 }, new uint[] { 5, 3, 7 })]
     [InlineData(new[] { 2, 0, 1 }, new uint[] { 3, 5, 7 }, new uint[] { 5, 7, 3 })]
-    [InlineData(new[] { 2, 0, 1 }, new uint[] { 3, 0x10000, 7 }, new uint[] { 0, 0, 0 })]
+    [InlineData(new[] { 2, 0, 1 }, new uint[] { 3, 0x10000, 7 }, new uint[] { 0x10000, 7, 3 })]
+    [InlineData(new[] { 2, 0, 1 }, new uint[] { 3, 0x1000000, 7 }, new uint[] { 0, 0, 0 })]
     public void AGuardedDispatchRecordLandsOnTheProgramsAxes(int[] physicalAxisOfLogical, uint[] record, uint[] expected)
     {
         using var rig = CreateRig();

@@ -260,15 +260,17 @@ public sealed class IndirectArgumentSceneTests(ITestOutputHelper output) : Scene
     }
 
     /// <summary>
-    /// Thread counts only the GPU knows, up to the largest: rounding 0xFFFFFFFF up to groups may not wrap round to none, and
-    /// the groups stop at what a dispatch takes (65535 on an axis). The output holds the first 512 threads.
+    /// Thread counts only the GPU knows. The output holds the first 512 threads. A count of more groups than a record may ask
+    /// for (MetalRenderHost.IndirectGroupCap.cs) runs nothing and is counted, up to the largest: it may not wrap round.
     /// </summary>
     [Theory]
-    [InlineData(0u, 0)]
-    [InlineData(1u, 1)]
-    [InlineData(65u, 65)]
-    [InlineData(0xFFFFFFFFu, (int)(Threads * MaxGroups))]
-    public void AThreadUnitIndirectDispatchRunsTheThreadsTheGpuWrote(uint threads, int expected)
+    [InlineData(0u, 0, 0)]
+    [InlineData(1u, 1, 0)]
+    [InlineData(65u, 65, 0)]
+    [InlineData(70000u * Threads, (int)(Threads * MaxGroups), 0)]
+    [InlineData((Threads << 24) + 1, 0, 1)]
+    [InlineData(0xFFFFFFFFu, 0, 1)]
+    public void AThreadUnitIndirectDispatchRunsTheThreadsTheGpuWrote(uint threads, int expected, int refused)
     {
         const uint threadDimensions = 1u | (1u << 5);
         using var rig = CreateRig();
@@ -282,6 +284,7 @@ public sealed class IndirectArgumentSceneTests(ITestOutputHelper output) : Scene
         var words = rig.Read<uint>(scene.Output, (int)(Threads * MaxGroups * 2));
         var ran = Enumerable.Range(0, (int)(Threads * MaxGroups)).Where(index => words[index * 2] != Untouched).ToArray();
         Assert.Equal(Enumerable.Range(0, expected), ran);
+        Assert.Equal(refused, rig.Host.RefusedGroupCounts);
     }
 
     /// <summary>

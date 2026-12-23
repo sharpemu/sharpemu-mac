@@ -244,6 +244,53 @@ public sealed class LocalDataShareSpillDispatchTests : IDisposable
         Assert.DoesNotContain(host.Calls, call => call.StartsWith("dispatch_indirect", StringComparison.Ordinal));
     }
 
+    // A host without a device limit (Metal) still caps the counts of an indirect record the CPU reads, in groups and in
+    // threads, and runs a direct dispatch of the same counts whole.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void OnlyTheCountsOfAnIndirectRecordAreHeldToTheIndirectCap(bool spill, bool threadUnits)
+    {
+        var initiator = threadUnits ? 0x61u : 0x41u;
+        RecordingRenderHost Host() => new()
+        {
+            GuardsIndirectArguments = true, MaxComputeWorkGroupCount = (uint.MaxValue, uint.MaxValue, uint.MaxValue), MaxIndirectWorkGroups = 100,
+        };
+        const ulong arguments = RecordingRenderHost.MemoryBase + 0x1000;
+        void Run(RecordingRenderHost host, uint threadsOrGroups, bool indirect)
+        {
+            var banks = Banks();
+            (banks.Shader.Compute.ThreadsX, banks.Shader.Compute.ThreadsY, banks.Shader.Compute.ThreadsZ) = (1, 1, 1);
+            Assert.True(host.GuestMemory.TryWrite(arguments, [.. BitConverter.GetBytes(threadsOrGroups), 1, 0, 0, 0, 1, 0, 0, 0]));
+            var executor = new RenderExecutor(host, new FakePipelineProvider { Compute = Compute(Program(spill)) });
+            if (indirect && !spill && !threadUnits)
+            {
+                executor.IndirectArguments = new SharpEmu.Libs.Gpu.GpuCommands.IndirectArgumentWindow(new SharpEmu.Libs.Tests.Gpu.GpuCommands.RecordingCommandStreamHost())
+                {
+                    DispatchOperand = [.. BitConverter.GetBytes(threadsOrGroups), 1, 0, 0, 0, 1, 0, 0, 0],
+                };
+            }
+
+            // Thread counts the CPU read come with the packet.
+            var counts = indirect && !threadUnits ? 0 : threadsOrGroups;
+            executor.Dispatch(1, banks, counts, counts == 0 ? 0u : 1u, counts == 0 ? 0u : 1u, initiator, indirect ? arguments : 0);
+        }
+
+        static bool Dispatched(RecordingRenderHost host) => host.Calls.Any(call => call.StartsWith("dispatch", StringComparison.Ordinal));
+
+        var refused = Host();
+        Run(refused, 101, indirect: true);
+        AssertRunsNothing(refused.Calls);
+        var taken = Host();
+        Run(taken, 100, indirect: true);
+        Assert.True(Dispatched(taken));
+        var direct = Host();
+        Run(direct, 101, indirect: false);
+        Assert.Contains("dispatch 101 1 1", direct.Calls);
+    }
+
     // A deferred direct dispatch of any program runs nothing for such counts, decided before it is decoded; the dispatch runs
     // do not even defer it (ExceedsDeviceGroups), so Dispatch rejects it before its program is rebound.
     [Fact]
