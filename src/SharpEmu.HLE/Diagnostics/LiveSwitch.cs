@@ -256,6 +256,9 @@ public static class LiveSwitches
     // The background shader precompile's planned units wait while the frame has no room for them (MetalStaticPrecompile).
     public static readonly LiveSwitch PrecompileYield = Add(Flag("SHARPEMU_SHADER_PRECOMPILE_YIELD"));
 
+    // Whether a mesh draw whose counts the GPU writes may run cached meshlets (MetalRenderHost.IndirectMeshlets.cs).
+    public static readonly LiveSwitch IndirectMeshlets = Add(Flag("SHARPEMU_METAL_V2_INDIRECT_MESHLETS"));
+
     // How often the performance overlay redraws its live values (OverlayHost.TargetHz).
     public static readonly LiveSwitch OverlayHz = Add(new LiveSwitch("SHARPEMU_OVERLAY_HZ", LiveOwner.Immediate, "1..60",
         ParseOverlayHzEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_OVERLAY_HZ")),

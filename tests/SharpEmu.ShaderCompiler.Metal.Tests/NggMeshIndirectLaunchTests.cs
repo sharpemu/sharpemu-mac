@@ -90,6 +90,110 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
         }
     }
 
+    // Cached meshlets are offered for one index range (WriteMeshlets). A record that names it, its count clamped as the
+    // whole-subgroup launch clamps it, launches them; any other record, and a program meshlets are not built for,
+    // launches the subgroups it would have.
+    [Fact]
+    public void TheLaunchKernelTakesMeshletsOnlyForTheRangeTheyWereBuiltFrom()
+    {
+        if (SkipWithoutMetalDevice("the indirect launch kernel")) return;
+
+        const uint first = LaunchCase.FirstIndexOrVertex;
+        const Gen5MslMeshInputTopology list = Gen5MslMeshInputTopology.TriangleList;
+        (LaunchCase Launch, uint Count, uint First, bool Taken)[] cases =
+        [
+            (new LaunchCase(list, Indexed: true, 36, 1, uint.MaxValue), 36, first, true),
+            (new LaunchCase(list, Indexed: true, 36, 3, uint.MaxValue), 36, first, true),
+            (new LaunchCase(list, Indexed: true, 1000, 1, 31), 31, first, true),
+            (new LaunchCase(list, Indexed: true, 36, 1, 31), 36, first, false),
+            (new LaunchCase(list, Indexed: true, 36, 1, uint.MaxValue), 33, first, false),
+            (new LaunchCase(list, Indexed: true, 36, 1, uint.MaxValue), 36, first + 3, false),
+            (new LaunchCase(list, Indexed: false, 36, 1, 0), 36, 0, false),
+            (new LaunchCase(list, Indexed: true, 36, 0, uint.MaxValue), 36, first, true),
+        ];
+        foreach (var (name, mesh) in Meshes())
+        {
+            var records = new byte[cases.Length * RecordBytes];
+            var slots = new byte[cases.Length * (int)Gen5MslMeshLaunch.SlotBytes];
+            for (var index = 0; index < cases.Length; index++)
+            {
+                WriteRecord(records.AsSpan(index * RecordBytes), cases[index].Launch);
+                Gen5MslMeshLaunch.WriteMeshParameters(
+                    Parameters(slots, index), mesh, list, (ulong)(index * RecordBytes), cases[index].Launch.Indexed, IndexType32,
+                    cases[index].Launch.IndexLimit, MaxThreadgroups);
+                Gen5MslMeshLaunch.WriteMeshlets(Parameters(slots, index), cases[index].Count, cases[index].First, 2, 8, 40);
+            }
+
+            Assert.True(
+                MetalNative.TryRunMeshLaunchKernel(records, slots, (uint)cases.Length, out var written, out var error),
+                $"[{name}] the launch kernel failed: {error}");
+            for (var index = 0; index < cases.Length; index++)
+            {
+                var launch = cases[index].Launch;
+                var slot = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(
+                    written.AsSpan(index * (int)Gen5MslMeshLaunch.SlotBytes, (int)Gen5MslMeshLaunch.SlotBytes));
+                var taken = cases[index].Taken && !mesh.HasGeometryHalf && !mesh.Amplified;
+                var (grid, words) = CpuLaunch(mesh, launch);
+                if (taken)
+                {
+                    grid = launch.Instances == 0 ? [0, 0, 1] : [2, launch.Instances, 1];
+                    if (words is not null)
+                    {
+                        (words[16], words[17], words[18]) = (2, 8, 40);
+                    }
+                }
+
+                var label = $"[{name}] case {index} {launch}";
+                Assert.True(
+                    grid.AsSpan().SequenceEqual(slot.Slice((int)Gen5MslMeshLaunch.GridByteOffset / 4, 3)),
+                    $"{label}: grid {string.Join(",", slot.Slice((int)Gen5MslMeshLaunch.GridByteOffset / 4, 3).ToArray())}");
+                if (words is not null)
+                {
+                    Assert.True(
+                        words.AsSpan().SequenceEqual(slot[..(int)Gen5MslMeshInfo.DrawInfoDwordCount]),
+                        $"{label}: draw info {string.Join(",", slot[..(int)Gen5MslMeshInfo.DrawInfoDwordCount].ToArray())}");
+                }
+            }
+        }
+    }
+
+    // The kernel stores the range a drawing record names, clamped, at the launch's own entry; one that draws nothing
+    // leaves the entry as it was, and a launch without an entry stores nothing.
+    [Fact]
+    public void TheLaunchKernelStoresTheRangeADrawingRecordNames()
+    {
+        if (SkipWithoutMetalDevice("the indirect launch kernel")) return;
+
+        var mesh = Meshes().First().Mesh;
+        const Gen5MslMeshInputTopology list = Gen5MslMeshInputTopology.TriangleList;
+        LaunchCase[] cases =
+        [
+            new(list, Indexed: true, 36, 1, uint.MaxValue),
+            new(list, Indexed: true, 1000, 2, 31),
+            new(list, Indexed: true, 36, 0, uint.MaxValue),
+            new(list, Indexed: true, 0, 1, uint.MaxValue),
+            new(list, Indexed: true, 36, 1, uint.MaxValue),
+        ];
+        uint[] entries = [1, 2, 3, 4, 0];
+        var records = new byte[cases.Length * RecordBytes];
+        var slots = new byte[cases.Length * (int)Gen5MslMeshLaunch.SlotBytes];
+        for (var index = 0; index < cases.Length; index++)
+        {
+            WriteRecord(records.AsSpan(index * RecordBytes), cases[index]);
+            Gen5MslMeshLaunch.WriteMeshParameters(
+                Parameters(slots, index), mesh, list, (ulong)(index * RecordBytes), true, IndexType32, cases[index].IndexLimit,
+                MaxThreadgroups);
+            Gen5MslMeshLaunch.WriteObservedSlot(Parameters(slots, index), entries[index]);
+        }
+
+        var observed = Bytes([.. Enumerable.Repeat(9u, 5 * Gen5MslMeshLaunch.ObservedDwords)]);
+        Assert.True(
+            MetalNative.TryRunMeshLaunchKernel(records, slots, observed, (uint)cases.Length, out _, out var error), error);
+        Assert.Equal(
+            [9u, 9u, 36u, LaunchCase.FirstIndexOrVertex, 31u, LaunchCase.FirstIndexOrVertex, 9u, 9u, 9u, 9u],
+            System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(observed).ToArray());
+    }
+
     // A non-indexed draw counts its vertices from its first vertex: the draw-info block's base
     // vertex (word 5) carries it for every program, amplified or not, as [[base_vertex]] carries
     // vertexStart on the vertex path; an indexed draw keeps its own base vertex there.

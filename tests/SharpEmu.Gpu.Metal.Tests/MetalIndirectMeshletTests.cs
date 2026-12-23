@@ -1,0 +1,345 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Globalization;
+using System.Runtime.InteropServices;
+using SharpEmu.Gpu.Metal.V2;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.Host;
+using SharpEmu.HLE;
+using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.ShaderCompiler.Metal;
+using SharpEmu.ShaderCompiler.Resources;
+using Xunit;
+
+namespace SharpEmu.Gpu.Metal.Tests;
+
+/// <summary>
+/// Cached meshlets of a mesh draw whose record the GPU reads (MetalRenderHost.IndirectMeshlets.cs): the first draw of a
+/// record runs whole triangles, a later one the meshlets of the range the record named, and every draw covers the
+/// columns its record and index buffer name at the time, whatever was expected of them.
+/// </summary>
+/// <remarks>
+/// The mesh program honours the draw-info block as a translated one does. Vertex 4c + k is corner k of column c of
+/// eight, and the depth it writes, which the pixel program turns into red, tells meshlets from whole subgroups.
+/// </remarks>
+public sealed class MetalIndirectMeshletTests
+{
+    private const uint Size = 32;
+    private const int Columns = 8;
+    private const uint IndicesPerColumn = 6;
+    private const ulong Target = MetalPassRig.GuestBase;
+    private const ulong Indices = MetalPassRig.GuestBase + 0x10000;
+    private const ulong Record = MetalPassRig.GuestBase + 0x20000;
+    private const byte Whole = 0x40;
+    private const byte Shared = 0xBF;
+
+    private static readonly Lazy<nint> Device = new(MetalNative.MTLCreateSystemDefaultDevice);
+
+    private static readonly Gen5MslMeshInfo Mesh = new(
+        ThreadsPerThreadgroup: 32, WavesPerThreadgroup: 1, MaxVertices: 32, MaxPrimitives: 32, VerticesPerPrimitive: 3,
+        Topology: Gen5MslMeshTopology.Triangle, ThreadgroupMemoryBytes: 0, DrawInfoBufferIndex: 2, IndexBufferIndex: 3,
+        ReadsIndexBuffer: true);
+
+    private static readonly string MeshSource = $$"""
+        #include <metal_stdlib>
+        using namespace metal;
+        struct Gen5MsOut
+        {
+            float4 sharpemu_position [[position]];
+        };
+
+        using Gen5Mesh = metal::mesh<Gen5MsOut, void, 32, 32, metal::topology::triangle>;
+
+        static inline Gen5MsOut corner(uint vertex_index, float depth)
+        {
+            const uint column = vertex_index / 4u;
+            const float x = float(column + (vertex_index & 1u)) / {{Columns / 2}}.0f - 1.0f;
+            Gen5MsOut out = {};
+            out.sharpemu_position = float4(x, (vertex_index & 2u) != 0u ? 1.0f : -1.0f, depth, 1.0f);
+            return out;
+        }
+
+        [[mesh]] void gen5_ms(
+            Gen5Mesh sharpemu_mesh,
+            uint sharpemu_lane [[thread_index_in_threadgroup]],
+            uint3 group [[threadgroup_position_in_grid]],
+            device const uint* info [[buffer(2)]],
+            device const uint* indices [[buffer(3)]],
+            device const uint* meshlets [[buffer(4)]])
+        {
+            if (sharpemu_lane != 0)
+            {
+                return;
+            }
+
+            const uint base = info[5];
+            if (info[16] != 0u)
+            {
+                device const uint* header = meshlets + group.x * 4u;
+                const uint vertices = header[3] & 0xFFFFu;
+                const uint primitives = header[3] >> 16;
+                for (uint i = 0; i < vertices; i++)
+                {
+                    sharpemu_mesh.set_vertex(i, corner(meshlets[info[17] + header[0] + i] + base, 0.75f));
+                }
+
+                for (uint i = 0; i < primitives; i++)
+                {
+                    const uint packed = meshlets[info[18] + header[1] + i];
+                    sharpemu_mesh.set_index(i * 3u, packed & 0xFFu);
+                    sharpemu_mesh.set_index(i * 3u + 1u, (packed >> 8) & 0xFFu);
+                    sharpemu_mesh.set_index(i * 3u + 2u, (packed >> 16) & 0xFFu);
+                }
+
+                sharpemu_mesh.set_primitive_count(primitives);
+                return;
+            }
+
+            const uint first = group.x * info[1];
+            const uint primitives = min(info[1], info[15] / 3u - first);
+            for (uint i = 0; i < primitives * 3u; i++)
+            {
+                sharpemu_mesh.set_vertex(i, corner(indices[info[4] + first * 3u + i] + base, 0.25f));
+                sharpemu_mesh.set_index(i, i);
+            }
+
+            sharpemu_mesh.set_primitive_count(primitives);
+        }
+        """;
+
+    [Fact]
+    public void ALaterDrawOfARecordRunsTheMeshletsOfItsRange()
+    {
+        if (!RequireDevice()) return;
+        using var scene = new Scene(Device.Value);
+        scene.Name(first: 0, columns: Columns);
+        scene.DrawAndExpect(Whole, 0, Columns);
+        scene.DrawAndExpect(Shared, 0, Columns);
+        scene.DrawAndExpect(Shared, 0, Columns);
+        Assert.Equal((2L, 1L), scene.Host.IndirectMeshlets);
+    }
+
+    // The guest culls by instance count: a record that draws nothing says nothing about its range.
+    [Fact]
+    public void ARecordThatDrawsNothingKeepsTheRangeItNamedBefore()
+    {
+        if (!RequireDevice()) return;
+        using var scene = new Scene(Device.Value);
+        scene.Name(first: 2, columns: 3);
+        scene.DrawAndExpect(Whole, 2, 3);
+        scene.Name(first: 0, columns: 0, instances: 0);
+        scene.DrawAndExpect(Shared, 0, 0);
+        scene.Name(first: 2, columns: 3);
+        scene.DrawAndExpect(Shared, 2, 3);
+    }
+
+    // Only the kernel sees the record the GPU has by then: one that names another range runs whole triangles of it.
+    [Theory]
+    [InlineData(1, 4)]
+    [InlineData(0, 3)]
+    [InlineData(3, 5)]
+    public void ARecordThatNamesAnotherRangeRunsWholeTrianglesOfIt(int first, int columns)
+    {
+        if (!RequireDevice()) return;
+        using var scene = new Scene(Device.Value);
+        scene.Name(first: 0, columns: 4);
+        scene.DrawAndExpect(Whole, 0, 4);
+        scene.DrawAndExpect(Shared, 0, 4);
+        scene.Name(first, columns);
+        scene.DrawAndExpect(Whole, first, columns);
+        scene.DrawAndExpect(Shared, first, columns);
+    }
+
+    [Fact]
+    public void IndicesTheGuestRewroteAreBuiltAgain()
+    {
+        if (!RequireDevice()) return;
+        using var scene = new Scene(Device.Value);
+        scene.Name(first: 0, columns: 2);
+        scene.DrawAndExpect(Whole, 0, 2);
+        scene.DrawAndExpect(Shared, 0, 2);
+        // The same two columns' worth of indices now name columns 5 and 6.
+        scene.WriteIndices(at: 0, fromColumn: 5, columns: 2);
+        scene.DrawAndExpect(Shared, 5, 2);
+    }
+
+    // Another index buffer behind the same record is another range, whatever the record named over the first.
+    [Fact]
+    public void AnotherIndexBufferIsObservedOnItsOwn()
+    {
+        if (!RequireDevice()) return;
+        using var scene = new Scene(Device.Value);
+        scene.Name(first: 0, columns: 2);
+        scene.DrawAndExpect(Whole, 0, 2);
+        scene.IndexBufferColumn = 4;
+        scene.DrawAndExpect(Whole, 4, 2);
+        scene.DrawAndExpect(Shared, 4, 2);
+        scene.IndexBufferColumn = 0;
+        scene.DrawAndExpect(Shared, 0, 2);
+    }
+
+    // Launches written ahead for the draws of a pass: each is offered its own range.
+    [Fact]
+    public void LaunchesWrittenAheadAreOfferedTheirOwnRanges()
+    {
+        if (!RequireDevice()) return;
+        using var scene = new Scene(Device.Value);
+        scene.Name(first: 0, columns: 2, record: 0);
+        scene.Name(first: 3, columns: 1, record: 1);
+        scene.Name(first: 6, columns: 2, record: 2);
+        for (var frame = 0; frame < 3; frame++)
+        {
+            var depth = frame == 0 ? Whole : Shared;
+            scene.Clear();
+            for (var record = 0; record < 3; record++)
+            {
+                scene.Record(record);
+            }
+
+            var columns = scene.ReadColumns();
+            byte[] expected = [depth, depth, 0, depth, 0, 0, depth, depth];
+            Assert.True(expected.SequenceEqual(columns), $"frame {frame}: {string.Join(",", columns)}");
+        }
+    }
+
+    // Between two draws of one pass the GPU fills the indices of a launch written ahead: the pass ends for them.
+    [Fact]
+    public void AFillOfTheIndicesOfALaunchWrittenAheadIsDrawn()
+    {
+        if (!RequireDevice()) return;
+        using var scene = new Scene(Device.Value);
+        scene.Name(first: 0, columns: 1, record: 0);
+        scene.Name(first: 4, columns: 1, record: 1);
+        for (var frame = 0; frame < 2; frame++)
+        {
+            scene.Clear();
+            scene.Record(0);
+            scene.Record(1);
+            Assert.Equal(frame == 0 ? Whole : Shared, scene.ReadColumns()[4]);
+        }
+
+        scene.Clear();
+        scene.Record(0);
+        // Every index of column 4 becomes vertex 0: degenerate triangles, which light nothing.
+        scene.Host.FillGuestMemory(Indices + (4 * IndicesPerColumn * sizeof(uint)), IndicesPerColumn * sizeof(uint), 0, allowHost: false);
+        scene.Record(1);
+        var columns = scene.ReadColumns();
+        Assert.Equal(Shared, columns[0]);
+        Assert.Equal(0, columns[4]);
+    }
+
+    [Fact]
+    public void TheSwitchOffRunsWholeTriangles()
+    {
+        if (!RequireDevice()) return;
+        using var scene = new Scene(Device.Value);
+        scene.Name(first: 1, columns: 5);
+        scene.DrawAndExpect(Whole, 1, 5);
+        scene.Host.IndirectMeshletsEnabled = false;
+        scene.DrawAndExpect(Whole, 1, 5);
+        scene.Host.IndirectMeshletsEnabled = true;
+        scene.DrawAndExpect(Shared, 1, 5);
+    }
+
+    private static bool RequireDevice()
+    {
+        if (Device.Value != 0) return true;
+        Assert.False(
+            Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") == "1", "This test needs a Metal device.");
+        return false;
+    }
+
+    private sealed class Scene : IDisposable
+    {
+        private readonly MetalPassRig _rig;
+        private readonly PipelineHandle _pipeline;
+        private readonly PipelineHandle _clear;
+        private readonly MetalPassRig.Target _target;
+
+        public Scene(nint device)
+        {
+            _rig = new MetalPassRig(device, 0x40000);
+            _target = _rig.MakeTarget(Target, GpuFormat.R8G8B8A8Unorm, Size, Size);
+            _pipeline = _rig.Host.CreateGraphicsPipeline(_rig.PipelineDescription(
+                [GpuFormat.R8G8B8A8Unorm], ["float4(in.position.z, 0, 0, 1)"], meshProgram: (MeshSource, Mesh)));
+            _clear = _rig.Pipeline([GpuFormat.R8G8B8A8Unorm], ["float4(0)"]);
+            WriteIndices(at: 0, fromColumn: 0, Columns);
+        }
+
+        public MetalRenderHost Host => _rig.Host;
+
+        /// <summary>The column whose indices the bound index buffer begins with.</summary>
+        public int IndexBufferColumn { get; set; }
+
+        /// <summary>The guest writes the indices of <paramref name="columns"/> columns, from the place of column <paramref name="at"/> on.</summary>
+        public void WriteIndices(int at, int fromColumn, int columns)
+        {
+            var words = new uint[columns * IndicesPerColumn];
+            for (var column = 0; column < columns; column++)
+            {
+                var vertex = (uint)(fromColumn + column) * 4;
+                uint[] quad = [vertex, vertex + 1, vertex + 2, vertex + 2, vertex + 1, vertex + 3];
+                quad.CopyTo(words, column * IndicesPerColumn);
+            }
+
+            _rig.WriteRaw(Indices + ((ulong)at * IndicesPerColumn * sizeof(uint)), MemoryMarshal.AsBytes(words.AsSpan()));
+        }
+
+        /// <summary>The guest writes a record: these columns of the bound index buffer.</summary>
+        public void Name(int first, int columns, uint instances = 1, int record = 0)
+        {
+            uint[] words = [(uint)columns * IndicesPerColumn, instances, (uint)first * IndicesPerColumn, 0, 0];
+            _rig.WriteRaw(RecordAddress(record), MemoryMarshal.AsBytes(words.AsSpan()));
+        }
+
+        public void Clear() => _rig.Draw(_clear, [_target]);
+
+        /// <summary>Draws a record as the executor does while the GPU may still write it.</summary>
+        public void Record(int record)
+        {
+            BufferBinding arguments = default;
+            _rig.Draw(
+                _pipeline,
+                [_target],
+                bind: host =>
+                {
+                    var start = (ulong)IndexBufferColumn * IndicesPerColumn * sizeof(uint);
+                    var size = (Columns * IndicesPerColumn * sizeof(uint)) - start;
+                    var indices = host.GuestMemory.Resolve(Indices + start, size);
+                    ((IRenderHost)host).BindIndexBuffer(new BufferBinding((ulong)indices.Buffer, indices.Offset), GpuIndexType.Uint32);
+                    ((IRenderHost)host).NoteIndexSource(Indices + start, size);
+                    var range = host.GuestMemory.Resolve(RecordAddress(record), 20);
+                    arguments = new BufferBinding((ulong)range.Buffer, range.Offset);
+                    host.PrepareIndirectDraw(in _pipeline, RecordAddress(record), arguments, indexed: true, (uint)(size / sizeof(uint)));
+                },
+                draw: host => host.DrawIndexedIndirect(arguments));
+        }
+
+        public void DrawAndExpect(byte value, int first, int columns)
+        {
+            Clear();
+            Record(0);
+            var expected = Enumerable.Range(0, Columns).Select(column => column >= first && column < first + columns ? value : (byte)0);
+            var drawn = ReadColumns();
+            Assert.True(expected.SequenceEqual(drawn), $"columns {string.Join(",", drawn)}, not {columns} of {value} from {first}");
+        }
+
+        /// <summary>The red of the middle of each column, once the GPU has finished.</summary>
+        public byte[] ReadColumns()
+        {
+            Host.FlushAndWaitForGpu();
+            var pixels = _rig.Read(_target.Address, _target.Bytes);
+            var pitch = pixels.Length / (int)Size;
+            return [.. Enumerable.Range(0, Columns).Select(
+                column => pixels[((int)Size / 2 * pitch) + (((column * (int)Size / Columns) + ((int)Size / Columns / 2)) * 4)])];
+        }
+
+        private static ulong RecordAddress(int record) => MetalIndirectMeshletTests.Record + ((ulong)record * 32);
+
+        public void Dispose() => _rig.Dispose();
+    }
+}

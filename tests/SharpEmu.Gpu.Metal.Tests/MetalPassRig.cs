@@ -112,11 +112,13 @@ internal sealed unsafe class MetalPassRig : IDisposable
         string? discardWhen = null, uint? layer = null) =>
         Host.CreateGraphicsPipeline(PipelineDescription(formats, outputs, left, right, knownPositions, mesh, discardWhen, layer));
 
-    /// <summary>The description <see cref="Pipeline"/> creates, with its programs' modules made.</summary>
+    /// <summary>The description <see cref="Pipeline"/> creates, with its programs' modules made;
+    /// <paramref name="meshProgram"/> is a mesh function gen5_ms to draw with instead of the quad's.</summary>
     public GraphicsPipelineDescription PipelineDescription(
         GpuFormat[] formats, string[] outputs, float left = -1f, float right = 1f, bool knownPositions = false, bool mesh = false,
-        string? discardWhen = null, uint? layer = null)
+        string? discardWhen = null, uint? layer = null, (string Source, Gen5MslMeshInfo Info)? meshProgram = null)
     {
+        mesh |= meshProgram is not null;
         var id = _nextProgram;
         _nextProgram += 2;
         var vertexSource = $$"""
@@ -174,6 +176,7 @@ internal sealed unsafe class MetalPassRig : IDisposable
                 """;
         }
 
+        vertexSource = meshProgram?.Source ?? vertexSource;
         var fields = new System.Text.StringBuilder();
         var assigns = new System.Text.StringBuilder();
         for (var index = 0; index < formats.Length; index++)
@@ -213,7 +216,7 @@ internal sealed unsafe class MetalPassRig : IDisposable
         var vertex = new ShaderProgram(id, Host.CreateShaderModule(
             new MetalCompiledGuestShader(new Gen5MslShader(
                 vertexSource, mesh ? "gen5_ms" : "gen5_vs", mesh ? Gen5MslStage.Mesh : Gen5MslStage.Vertex, 1,
-                MeshInfo: mesh ? new Gen5MslMeshInfo(32, 1, 6, 2, 3, Gen5MslMeshTopology.Triangle, 0, 0, 1, false) : null,
+                MeshInfo: mesh ? meshProgram?.Info ?? new Gen5MslMeshInfo(32, 1, 6, 2, 3, Gen5MslMeshTopology.Triangle, 0, 0, 1, false) : null,
                 WritesLayer: layer is not null)
             {
                 ConstantPositions = knownPositions
@@ -261,10 +264,10 @@ internal sealed unsafe class MetalPassRig : IDisposable
 
     /// <summary>One draw of a pipeline into these targets, as an executor records it; <paramref name="bind"/>
     /// binds what else the draw needs (vertex buffers, the stages a variant lookup reads) after the reset;
-    /// <paramref name="indexed"/> draws six indices of the index buffer it binds.</summary>
+    /// <paramref name="indexed"/> draws six indices of the index buffer it binds, <paramref name="draw"/> whatever it records.</summary>
     public void Draw(
         PipelineHandle pipeline, ReadOnlySpan<Target> targets, MetalRenderHost.MetalStageBindings? stage = null,
-        Action<MetalRenderHost>? bind = null, uint layers = 1, bool indexed = false)
+        Action<MetalRenderHost>? bind = null, uint layers = 1, bool indexed = false, Action<IRenderHost>? draw = null)
     {
         var host = Host;
         host.ResetBindings();
@@ -308,7 +311,11 @@ internal sealed unsafe class MetalPassRig : IDisposable
         host.NoteUpcomingDraw(in pipeline, 6, 0);
         host.BeginRendering(in state);
         host.BindPipeline(GpuBindPoint.Graphics, pipeline);
-        if (indexed)
+        if (draw is not null)
+        {
+            draw(host);
+        }
+        else if (indexed)
         {
             // Six indices of the index buffer bind binds.
             ((IRenderHost)host).DrawIndexed(6, 1, 0, 0, 0);
