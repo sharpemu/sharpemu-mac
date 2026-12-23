@@ -461,6 +461,12 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
         return true;
     }
 
+    // What FreeBSD's exec keeps between the strings it copies out and the top of the stack (SPARE_USRSPACE).
+    private const ulong EntrySpareSize = 4096;
+
+    // The entries of the auxiliary vector which exec puts behind the environment (AT_COUNT of 16 bytes).
+    private const ulong EntryAuxiliaryVectorSize = 24 * 16;
+
     private static bool InitializeProcessEntryFrame(
         CpuContext context,
         string processImageName,
@@ -479,7 +485,10 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
             arguments.AddRange(SharpEmu.HLE.GuestArguments.Effective);
         }
 
-        var cursor = context[CpuRegister.Rsp];
+        // A title may append to argv in place: Ratchet & Clank reads its options from a file and stores one pointer
+        // per option behind argv[0]. That is safe on the console, because the auxiliary vector, the strings and a spare
+        // page lie above argv. Without them the twelfth pointer lands past the end of the stack.
+        var cursor = context[CpuRegister.Rsp] - EntrySpareSize;
         var argumentAddresses = new ulong[arguments.Count];
         for (var index = arguments.Count - 1; index >= 0; index--)
         {
@@ -494,9 +503,9 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
         }
 
         // The entry parameters: argc (32 bits, then padding), argv[] inline and NULL-terminated,
-        // then an empty environment. The libc start code reads argc at +0 and argv at +8. At
-        // least 0x20 bytes, the block every title has seen with up to two arguments.
-        var entryParamsSize = Math.Max(0x20UL, (ulong)(8 + 8 * (arguments.Count + 1) + 8));
+        // then an empty environment and an auxiliary vector of zeros (AT_NULL). The libc start code
+        // reads argc at +0 and argv at +8.
+        var entryParamsSize = (ulong)(8 + 8 * (arguments.Count + 1) + 8) + EntryAuxiliaryVectorSize;
         var entryParamsAddress = AlignDown(cursor - entryParamsSize, 16);
         if (!TryWriteUInt32(context, entryParamsAddress + 0x00, (uint)arguments.Count) ||
             !TryWriteUInt32(context, entryParamsAddress + 0x04, 0))

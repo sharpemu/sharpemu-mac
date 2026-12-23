@@ -796,7 +796,7 @@ internal sealed class MetalCachedImage : IDisposable
     /// <summary>
     /// As <see cref="MarkCpuDirty(MetalImageDirtyCause, ulong, ulong)"/> for a write whose texels are laid out differently:
     /// what was noise there stays noise. With <paramref name="givesUp"/> so becomes what only the texture held; what was
-    /// stale already is guest memory's.
+    /// stale already is guest memory's. A write that changes neither set leaves every memo of a bind standing.
     /// </summary>
     public void MarkUnderNoise(MetalImageDirtyCause cause, ulong start, ulong end, bool givesUp)
     {
@@ -819,15 +819,7 @@ internal sealed class MetalCachedImage : IDisposable
             }
         }
 
-        foreach (var run in NoiseRuns)
-        {
-            if (run.Start < end && run.End > start)
-            {
-                given[count++] = (Math.Max(run.Start, start), Math.Min(run.End, end));
-            }
-        }
-
-        MarkCpuDirty(cause, start, end);
+        MarkStale(cause, start, end);
         foreach (var run in given[..count])
         {
             NoteNoiseRun(run.Start, run.End);
@@ -844,10 +836,13 @@ internal sealed class MetalCachedImage : IDisposable
         SetNoise(runs, count);
     }
 
-    /// <summary>What was given up as noise over <c>[start, end)</c> is stale as any other bytes from here on.</summary>
+    /// <summary>
+    /// What was given up as noise over <c>[start, end)</c> is stale as any other bytes from here on. A bind that kept the
+    /// texels there may be memoised, and the image was stale already, so this is what ends the memo.
+    /// </summary>
     public void ForgetNoise(ulong start, ulong end)
     {
-        if (_noiseCount == 0)
+        if (!NoiseOverlaps(start, end))
         {
             return;
         }
@@ -855,6 +850,8 @@ internal sealed class MetalCachedImage : IDisposable
         Span<(ulong Start, ulong End)> runs = stackalloc (ulong, ulong)[MaxRuns + 1];
         var count = SubtractRun(NoiseRuns, start, end, runs);
         SetNoise(runs, count);
+        BindingVersion++;
+        Epochs?.NoteBindingChanged();
     }
 
     private void SetNoise(Span<(ulong Start, ulong End)> runs, int count)
@@ -862,6 +859,8 @@ internal sealed class MetalCachedImage : IDisposable
         if (count > MaxRuns)
         {
             count = DropShortest(runs[..count]);
+            BindingVersion++;
+            Epochs?.NoteBindingChanged();
         }
 
         runs[..count].CopyTo(_noise);
@@ -1000,10 +999,16 @@ internal sealed class MetalCachedImage : IDisposable
             return;
         }
 
+        ForgetNoise(start, end);
+        MarkStale(cause, start, end);
+    }
+
+    // The range is not empty, ends inside the image and the image is no window view.
+    private void MarkStale(MetalImageDirtyCause cause, ulong start, ulong end)
+    {
         // Guest memory got newer bytes; the texture itself is unchanged until the upload, so
         // released chunks stay restorable from it (the upload's read restores what it covers).
         BumpContentVersion();
-        ForgetNoise(start, end);
         StaleCauses = (byte)((_cpuDirty ? StaleCauses : 0) | (1 << (int)cause));
         if (!_cpuDirty)
         {

@@ -665,6 +665,12 @@ internal sealed partial class MetalRenderHost
         // Each written image's store channel map, from its bound T# (RuntimeImageSwizzle).
         RuntimeImageSwizzle.WriteStoreMaps(shaderData, layout, info.Images, snapshot.Images);
         WriteStoreComponentWidths(shaderData, layout, info, snapshot.Images);
+        // The LOD bias of each bound S# (RuntimeSamplerBias), refused as the compare words are when the draw binds fewer.
+        if (!RuntimeSamplerBias.TryWrite(shaderData, layout, snapshot.Samplers))
+        {
+            return false;
+        }
+
         // The compare function of each bound S# and the view each compare pair samples (MetalRenderHost.DepthCompare.cs).
         return WriteRuntimeDepthCompare(shaderData, layout, info, snapshot);
     }
@@ -689,6 +695,12 @@ internal sealed partial class MetalRenderHost
                     $"A user register is outside the draw's user data: register={register} base={program.UserDataBase} " +
                     $"count={snapshot.UserData.Length} hash=0x{program.Hash:X16}.");
             }
+        }
+
+        if (layout.SamplerBiasCount > (uint)snapshot.Samplers.Length)
+        {
+            return Fatal($"The sampler LOD biases name more samplers than the draw binds: hash=0x{program.Hash:X16} " +
+                $"sampler_biases={layout.SamplerBiasCount}/{snapshot.Samplers.Length}.");
         }
 
         if (RuntimeDepthCompareMismatch(layout, program.Resources!.Info, snapshot) is { } compare)
@@ -3092,10 +3104,11 @@ internal sealed partial class MetalRenderHost
         if (GraphicsBindingReuseEnabled) _graphicsBindings.Record(stage, selector, slot, buffer, offset);
     }
 
-    // One MTLSamplerState per distinct guest descriptor and view numeric class.
+    // One MTLSamplerState per distinct guest descriptor and view numeric class. The LOD bias (word 2 bits 19:0, both fields)
+    // is no part of it: the program adds it (RuntimeSamplerBias), and a title that scales its render size sets many.
     private nint GetSampler(in SamplerDescriptorWords words, bool integerView, out ulong resourceId)
     {
-        var key = (words[0], words[1], words[2], words[3], integerView);
+        var key = (words[0], words[1], words[2] & ~0xF_FFFFu, words[3], integerView);
         if (_samplers.TryGetValue(key, out var existing))
         {
             resourceId = existing.ResourceId;

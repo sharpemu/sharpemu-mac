@@ -18,7 +18,7 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 /// </summary>
 public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
 {
-    private const uint TargetSize = 32;
+    internal const uint TargetSize = 32;
 
     // The preserved rejected-draw capture, under the checkout's untracked artifacts directory.
     private static readonly string VoidCaptureDirectory = Path.Combine(
@@ -1144,35 +1144,6 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(3u, false)]
-    [InlineData(3u, true)]
-    [InlineData(100001u, false)]
-    [InlineData(100001u, true)]
-    public void OneWaveLoopExitPublishesOnceIncludingAtTheStepLimit(uint iterations, bool deviceLds)
-    {
-        if (SkipWithoutMetalDevice("mesh loop exit")) return;
-        var stage = Gen5NggFixtures.StageInfo with
-        {
-            VerticesPerSubgroup = 32, MaxOutputPerSubgroup = 32,
-            LocalDataShareBytes = deviceLds ? 15u * 1024 : 1024u,
-        };
-        var request = Gen5NggFixtures.Request(Gen5NggFixtures.MeshExitLoop(iterations), stage);
-        float[]? reference = null;
-        foreach (var structured in new[] { false, true })
-        {
-            Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error,
-                new Gen5MslCodegenOptions(StructuredControlFlow: structured) { MeshExitJoin = true }), error);
-            Assert.Equal(1u, shader.MeshInfo!.WavesPerThreadgroup);
-            if (structured) Assert.DoesNotContain("pc ==", shader.Source, StringComparison.Ordinal);
-            var pixels = RenderOrThrow(shader);
-            Assert.Equal(1.0f, Green(pixels, TargetSize / 2, TargetSize / 2), 3);
-            Assert.Equal(iterations > 100000 ? 1.0f : 0.25f, Red(pixels, TargetSize / 2, TargetSize / 2), 1);
-            if (reference is not null) Assert.Equal(reference, pixels);
-            reference = pixels;
-        }
-    }
-
-    [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
@@ -1201,10 +1172,10 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
         }
     }
 
-    private float[] RenderOrThrow(Gen5ShaderProgram program) =>
+    private static float[] RenderOrThrow(Gen5ShaderProgram program) =>
         RenderOrThrow(Gen5NggFixtures.CompileOrThrow(program));
 
-    private float[] RenderOrThrow(Gen5MslShader shader)
+    internal static float[] RenderOrThrow(Gen5MslShader shader)
     {
         var mesh = shader.MeshInfo!;
         var source = shader.Source + FragmentSource;
@@ -1300,9 +1271,9 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
         }
         """;
 
-    private static float Red(float[] pixels, uint x, uint y) => pixels[((y * TargetSize) + x) * 4];
+    internal static float Red(float[] pixels, uint x, uint y) => pixels[((y * TargetSize) + x) * 4];
 
-    private static float Green(float[] pixels, uint x, uint y) => pixels[(((y * TargetSize) + x) * 4) + 1];
+    internal static float Green(float[] pixels, uint x, uint y) => pixels[(((y * TargetSize) + x) * 4) + 1];
 
     // The capture is a decoded-program JSON plus the raw code range beside it. Only the
     // range bytes are read, and only when the directory exists on this machine.
@@ -1396,7 +1367,9 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
     private static uint ReadUInt(System.Text.Json.JsonElement root, string name) =>
         root.TryGetProperty(name, out var value) && value.TryGetUInt32(out var parsed) ? parsed : 0u;
 
-    private bool SkipWithoutMetalDevice(string activity)
+    private bool SkipWithoutMetalDevice(string activity) => SkipWithoutMetalDevice(output, activity);
+
+    internal static bool SkipWithoutMetalDevice(ITestOutputHelper output, string activity)
     {
         if (MetalNative.IsAvailable) return false;
         Assert.False(

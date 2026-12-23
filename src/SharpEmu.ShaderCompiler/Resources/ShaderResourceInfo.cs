@@ -138,8 +138,9 @@ public sealed class SamplerResource
     public bool ForcePointFiltering { get; set; }
     public bool DepthCompare { get; set; }
 
-    // The paired S#'s LOD_BIAS (word 2 bits 13:0), signed 6.8 fixed point, which the
-    // emitter adds to every LOD the sampler computes or is given; zero for most samplers.
+    // Not zero when the paired S#'s LOD_BIAS is not (SamplerSpecialization.LodBias): the emitter then adds the bias of the
+    // S# bound at draw time, which it reads from shader data (RuntimeSamplerBias), to every LOD the sampler computes or is
+    // given. An int by this name since it held the value: GraphicsPrewarmList names the recorded lists after it.
     public int LodBias { get; set; }
 
     // The axes (bit 0 X, 1 Y, 2 Z) whose S# clamp is MIRROR_ONCE_BORDER, which no host

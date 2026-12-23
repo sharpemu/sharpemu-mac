@@ -185,6 +185,66 @@ public sealed unsafe partial class MetalImageAliasTests
         Assert.Equal(0, narrow.NoiseRuns.Length);
     }
 
+    // A bind that keeps the texels over the noise may be memoised, and the image is stale already when a store lands there.
+    // The store ends the memo; the other target drawn again does not.
+    [Theory]
+    [InlineData("cpu")]
+    [InlineData("buffer")]
+    [InlineData("same layout")]
+    public void AStoreOverTheNoiseEndsAMemoisedBind(string by)
+    {
+        if (!RequireDevice()) return;
+        using var rig = NoiseRig(true);
+        var (wide, _, _) = GpuWritten(rig, WideTiled, 0x3D);
+        Draw(rig, NarrowOverSecondRow);
+        // It owes guest memory nothing any more: its first row is published, and the rest is the other target's.
+        FlushAndRead(rig, TiledOffset, SecondRow);
+        Sample(rig, WideTiled);
+        Assert.Equal([(SecondRow, 2 * SecondRow)], wide.NoiseRuns.ToArray());
+        var (version, epoch) = (wide.BindingVersion, rig.Cache.Epochs.Binding);
+        wide.MarkUnderNoise(MetalImageDirtyCause.AliasWrite, SecondRow, 2 * SecondRow, givesUp: true);
+        Assert.Equal((version, epoch), (wide.BindingVersion, rig.Cache.Epochs.Binding));
+
+        var address = ImageAddress + NarrowOverSecondRow.Offset;
+        switch (by)
+        {
+            case "cpu":
+                Assert.True(((IGuestImageStore)rig.Cache).MarkPreciseCpuWrite(address, 16));
+                break;
+            case "buffer":
+                rig.Cache.InvalidateMemoryFromGpu(address, 16);
+                break;
+            default:
+                Draw(rig, WideOverSecondRow);
+                break;
+        }
+
+        Assert.NotEqual(version, wide.BindingVersion);
+        Assert.NotEqual(epoch, rig.Cache.Epochs.Binding);
+    }
+
+    // A set of noise too full gives its shortest run up to be read as any stale one, which a memoised bind has not done.
+    [Fact]
+    public void ANoiseRunDroppedFromAFullSetEndsAMemoisedBind()
+    {
+        if (!RequireDevice()) return;
+        using var rig = NoiseRig(true);
+        var (image, _, _) = GpuWritten(rig, WideTiled, 0x3D);
+        image.MarkCpuDirty(MetalImageDirtyCause.AliasWrite);
+        var (version, epoch) = (image.BindingVersion, rig.Cache.Epochs.Binding);
+        for (var run = 0UL; run < MetalCachedImage.MaxRuns; run++)
+        {
+            image.NoteNoiseRun(run * 0x2000, (run * 0x2000) + 0x1000);
+        }
+
+        Assert.Equal((version, epoch), (image.BindingVersion, rig.Cache.Epochs.Binding));
+        image.NoteNoiseRun(0x30000, 0x30800);
+
+        Assert.Equal(MetalCachedImage.MaxRuns, image.NoiseRuns.Length);
+        Assert.NotEqual(version, image.BindingVersion);
+        Assert.NotEqual(epoch, rig.Cache.Epochs.Binding);
+    }
+
     // A target of the old one's own layout over the run: its texels are the old one's to read, also once they are in
     // guest memory and no image owes them.
     [Theory]

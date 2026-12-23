@@ -246,8 +246,30 @@ public static partial class Gen5MslTranslator
             };
         }
 
-        // An S# LOD_BIAS (signed 6.8 fixed point) as an exact float expression.
-        private static string SamplerLodBiasLiteral(int bias) => $"({bias}.0f / 256.0f)";
+        // The LOD bias of the S# bound at draw time (RuntimeSamplerBias), or null when the sampler of the access is not
+        // biased. The program is the same whatever the bias is.
+        private bool TryRuntimeSamplerBias(SamplerResource? sampler, out string? bias, out string error)
+        {
+            bias = null;
+            error = string.Empty;
+            if (sampler is null or { LodBias: 0 })
+            {
+                return true;
+            }
+
+            var layout = _request.Bindings;
+            var index = _request.Resources.Info.Samplers.IndexOf(sampler);
+            if (index < 0 || (uint)index >= layout.SamplerBiasCount)
+            {
+                error = $"a biased access reads sampler {index}, but the layout has {layout.SamplerBiasCount} sampler biases";
+                return false;
+            }
+
+            // Two to a dword, each the signed 6.8 field in 16 bits: shifted to the top, then down with its sign.
+            var word = ShaderDataDword(layout.SamplerBiasesDword() + (uint)index / 2);
+            bias = Temp("float", $"(float)(as_type<int>({(index % 2 == 0 ? $"({word}) << 16u" : word)}) >> 16) / 256.0f");
+            return true;
+        }
 
         // A pixel-stage sample of an image the materializer made eligible
         // (ImageResource.MipStatistics: GPU lod statistics are on and the image is sampled)
@@ -404,8 +426,12 @@ public static partial class Gen5MslTranslator
             // The S# LOD_BIAS adds to every LOD the sampler computes or is given (_L), before the
             // _CL and MIN/MAX_LOD clamps; _LZ forces level 0 and unnormalized coordinates force
             // mip 0, so neither is biased.
-            var samplerLodBias = samplerInfo?.LodBias ?? 0;
-            var samplerBias = samplerLodBias != 0 && !unorm && !hasZeroLod ? SamplerLodBiasLiteral(samplerLodBias) : null;
+            string? samplerBias = null;
+            if (!unorm && !hasZeroLod && !TryRuntimeSamplerBias(samplerInfo, out samplerBias, out error))
+            {
+                return false;
+            }
+
             if (samplerBias is not null && !hasGradients && !hasLod && _stage == Gen5MslStage.Pixel)
             {
                 bias = hasBias ? Temp("float", $"{bias} + {samplerBias}") : samplerBias;
@@ -831,9 +857,17 @@ public static partial class Gen5MslTranslator
                 }
 
                 // The S# LOD_BIAS raises the given or computed LOD, as for a sample.
-                if (level is not null && samplerInfo is { LodBias: not 0 } biased)
+                if (level is not null)
                 {
-                    level = Temp("float", $"{level} + {SamplerLodBiasLiteral(biased.LodBias)}");
+                    if (!TryRuntimeSamplerBias(samplerInfo, out var samplerBias, out error))
+                    {
+                        return false;
+                    }
+
+                    if (samplerBias is not null)
+                    {
+                        level = Temp("float", $"{level} + {samplerBias}");
+                    }
                 }
 
                 if ((flags & Gen5ImageOp.Clamp) != 0)

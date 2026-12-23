@@ -27,13 +27,22 @@ public readonly record struct BufferCandidateTableSpecialization(
     uint SearchIterations);
 
 // The module-affecting state of one guest S# that a host sampler state cannot carry.
+// LodBias says only whether the S# LOD_BIAS is not zero (0 or 1). Its value is shader data (RuntimeSamplerBias), never a
+// permutation: a title with dynamic resolution sets another bias at every render size, and a program per bias recompiled
+// every shader then. It keeps the name and type it had when it held the value, because the recorded lists are named after
+// them (GraphicsPrewarmList's schema fingerprint) and hold such values: whatever is read becomes 0 or 1 here.
 // MirrorOnceBorderAxes has bit 0, 1, 2 set for a CLAMP_X, _Y, _Z of MIRROR_ONCE_BORDER;
 // BorderColorType is the S# BORDER_COLOR_TYPE when any is set. ForceDegamma is the S# FORCE_DEGAMMA (word 0, bit 20).
 // Reduction is the FILTER_MODE (word 0, bits 30:29: 1 minimum, 2 maximum) of a sampler that filters linearly, and
 // ReductionAcrossLevels says its mip filter is linear too, so the reduction spans the two levels.
 public readonly record struct SamplerSpecialization(
     int LodBias, uint MirrorOnceBorderAxes = 0, uint BorderColorType = 0, bool ForceDegamma = false,
-    uint Reduction = 0, bool ReductionAcrossLevels = false);
+    uint Reduction = 0, bool ReductionAcrossLevels = false)
+{
+    private readonly int _lodBias = LodBias != 0 ? 1 : 0;
+
+    public int LodBias { get => _lodBias; init => _lodBias = value != 0 ? 1 : 0; }
+}
 
 public readonly record struct ImageSpecialization(
     ImageNumericClass NumericClass,

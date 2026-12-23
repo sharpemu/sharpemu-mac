@@ -1730,7 +1730,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
         };
     }
 
-    private static void WriteSpecialization(BinaryWriter writer, ResourceSpecialization specialization)
+    internal static void WriteSpecialization(BinaryWriter writer, ResourceSpecialization specialization)
     {
         writer.Write(specialization.BaseBufferCount);
         writer.Write(specialization.StableImageBindings);
@@ -1787,7 +1787,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
 
     }
 
-    private static ResourceSpecialization ReadSpecialization(BinaryReader reader, int limit)
+    internal static ResourceSpecialization ReadSpecialization(BinaryReader reader, int limit)
     {
         var specialization = new ResourceSpecialization { BaseBufferCount = reader.ReadInt32(), StableImageBindings = reader.ReadBoolean() };
         for (var count = CheckedCount(reader.ReadInt32(), limit); count > 0; count--)

@@ -3402,7 +3402,7 @@ public static partial class ResourceMaterializer
         numericClass == ImageNumericClass.Sint || conversionFormat != GuestImageFormat.Invalid;
 
     // Each plan sampler's specialization, or an empty list when all are the default. The
-    // LOD_BIAS is word 2 bits 13:0, signed 6.8. LOD_BIAS_SEC (bits 19:14) is scaled by the
+    // LOD_BIAS itself is shader data (RuntimeSamplerBias). LOD_BIAS_SEC (bits 19:14) is scaled by the
     // T#'s PERF_MOD in a way the ISA does not specify; it is left out, a documented deviation
     // reported once, rather than stopping a title over a bias the ISA cannot pin down.
     private static bool SpecializeSamplers(ShaderResourceInfo info, MaterializedSnapshot snapshot, out List<SamplerSpecialization> samplers)
@@ -3437,7 +3437,7 @@ public static partial class ResourceMaterializer
             var linear = ((words[2] >> 20) & 0x1) != 0 || ((words[2] >> 22) & 0x1) != 0;
             reduction = reduction is 1 or 2 && linear ? reduction : 0;
             specialized[index] = new SamplerSpecialization(
-                (int)(words[2] << 18) >> 18, axes, axes != 0 ? words[3] >> 30 : 0, (words[0] & (1u << 20)) != 0,
+                RuntimeSamplerBias.FixedPoint(words), axes, axes != 0 ? words[3] >> 30 : 0, (words[0] & (1u << 20)) != 0,
                 reduction, reduction != 0 && ((words[2] >> 26) & 0x3) == 2);
             any |= specialized[index] != default;
         }

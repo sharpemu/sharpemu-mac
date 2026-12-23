@@ -620,6 +620,44 @@ public sealed class ShaderPrewarmListTests : IDisposable
             ShaderPrewarmList.Identity(Assert.Single(records, record => record.Specialization.Equals(original.Specialization))));
     }
 
+    // A sampler's bias was its value before it became shader data (RuntimeSamplerBias). The lists that hold such values keep
+    // loading: any value but zero says biased, so the records of every bias a title used stand for its one program.
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(1, 1)]
+    [InlineData(-187, 1)]
+    [InlineData(-211, 1)]
+    public void ASamplerRecordedWithABiasValueReadsAsBiased(int recorded, int biased)
+    {
+        var specialization = new ResourceSpecialization();
+        specialization.Samplers.Add(new SamplerSpecialization(0, MirrorOnceBorderAxes: 5, BorderColorType: 2));
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        ShaderPrewarmList.WriteSpecialization(writer, specialization);
+        // The bias leads the one sampler that ends the record: 4 bytes, then 3 words and 2 booleans.
+        stream.Position = stream.Length - 18;
+        writer.Write(recorded);
+        stream.Position = 0;
+        using var reader = new BinaryReader(stream);
+        var read = Assert.Single(ShaderPrewarmList.ReadSpecialization(reader, 16).Samplers);
+        Assert.Equal(stream.Length, stream.Position);
+        Assert.Equal(biased, read.LodBias);
+        Assert.Equal(new SamplerSpecialization(biased, 5, 2), read);
+
+        // The graphics list and the shader corpus keep their records as JSON.
+        var json = System.Text.Json.JsonSerializer.Deserialize<SamplerSpecialization>(
+            $"{{\"LodBias\":{recorded},\"MirrorOnceBorderAxes\":5,\"BorderColorType\":2}}");
+        Assert.Equal(read, json);
+        Assert.Equal(read, new SamplerSpecialization { LodBias = recorded, MirrorOnceBorderAxes = 5, BorderColorType = 2 });
+        Assert.Contains($"\"LodBias\":{biased}}}", System.Text.Json.JsonSerializer.Serialize(json));
+    }
+
+    // The Metal backend's graphics list is named after a fingerprint of every public property its records reach, a stage's
+    // binding layout among them. A new name leaves every list behind: a cold start for each title. It may only change with a
+    // deliberate format change; what a record does not keep is a field or a method (BindingLayout.BufferWordCount).
+    [Fact]
+    public void TheGraphicsListKeepsTheNameOfTheRecordedLists() => Assert.Equal("graphics-prewarm-ff183bfa", GraphicsPrewarmList.Stem);
+
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
