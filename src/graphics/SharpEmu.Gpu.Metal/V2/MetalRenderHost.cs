@@ -2000,6 +2000,11 @@ internal sealed partial class MetalRenderHost :
         var range = _guestMemory.ResolveWritable(address, size);
         if (!range.IsValid)
         {
+            if (TryFillInPieces(address, size, value))
+            {
+                return;
+            }
+
             // Not backed: the managed path writes it, which is what a non-backed range
             // means on this backend (device-local allocations are all backed).
             if (!allowHost)
@@ -2158,22 +2163,10 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
-        var target = _guestMemory.ResolveWritable(destination, size);
-        var origin = _guestMemory.Resolve(source, size);
-        // A source too large to stage resolves to a prefix, which a blit of the whole
-        // size would overrun.
-        if (!target.IsValid || !origin.IsValid || origin.Size < size)
+        var resolved = SubmissionSerial;
+        if (!TryResolveCopyPieces(destination, source, size))
         {
-            if (!allowHost)
-            {
-                MetalV2Diagnostics.WarnOnce("cp-copy-without-window",
-                    $"A command-processor copy has no window and is copied as parsed: destination=0x{destination:X16} " +
-                    $"source=0x{source:X16} size=0x{size:X}.");
-            }
-
-            CopyGuestBytesOnHost(destination, source, size);
-            _stagedStorageCopies?.Forget(destination, size);
-            _stagedRanges?.OnHostWrite(destination, size);
+            CopyWithoutWindows(destination, source, size, allowHost);
             return;
         }
 
@@ -2203,7 +2196,19 @@ internal sealed partial class MetalRenderHost :
         // A label held for the commit over the source or the destination lands first, as a boundary used to land it.
         OrderAfterDeferredCopies(source, size, LabelLandCause.Transfer);
         OrderAfterDeferredCopies(destination, size, LabelLandCause.Transfer);
-        if (TryCopyInComputeEncoder(destination, source, size, in target, in origin))
+        // The runs hold for the submission they were resolved in.
+        if (SubmissionSerial != resolved && !TryResolveCopyPieces(destination, source, size))
+        {
+            CopyWithoutWindows(destination, source, size, allowHost);
+            return;
+        }
+
+        if (_copyPieces.Count > 1)
+        {
+            Interlocked.Increment(ref _scatteredCopies);
+        }
+
+        if (TryCopyInComputeEncoder(destination, source, size))
         {
             _imageCache.InvalidateMemoryFromGpu(destination, size);
             NoteGuestMemoryWrite(destination, size, MetalGpuWriteOrigin.Copy);
@@ -2223,14 +2228,17 @@ internal sealed partial class MetalRenderHost :
         WaitForPreviousEncoder(encoder, render: false);
         try
         {
-            MetalNative.SendCopyBuffer(
-                encoder,
-                SelCopyBuffer,
-                origin.Buffer,
-                (nuint)origin.Offset,
-                target.Buffer,
-                (nuint)target.Offset,
-                (nuint)size);
+            foreach (var piece in _copyPieces)
+            {
+                MetalNative.SendCopyBuffer(
+                    encoder,
+                    SelCopyBuffer,
+                    piece.Origin.Buffer,
+                    (nuint)piece.Origin.Offset,
+                    piece.Target.Buffer,
+                    (nuint)piece.Target.Offset,
+                    (nuint)piece.Size);
+            }
         }
         finally
         {
@@ -3426,6 +3434,8 @@ internal sealed partial class MetalRenderHost :
             .Append(" cleared_fills=").Append(Interlocked.Exchange(ref _absorbedFills, 0))
             .Append(" host_copies=").Append(Interlocked.Exchange(ref _hostCopies, 0))
             .Append(" host_copies_declined=").Append(Interlocked.Exchange(ref _hostCopiesDeclined, 0))
+            .Append(" scattered_copies=").Append(Interlocked.Read(ref _scatteredCopies))
+            .Append(" scattered_fills=").Append(Interlocked.Read(ref _scatteredFills))
             .Append(" speculative_waits_abandoned=").Append(Interlocked.Exchange(ref _speculativeWaitsAbandoned, 0))
             .Append(TakeCopyReadCounters())
             .Append(" inline_eop=").Append(TakeInlineCompletions())

@@ -244,6 +244,126 @@ public sealed unsafe class MetalGuestViewTests(ITestOutputHelper output)
         AssertEqualBytes(expected, harness.Read(read, 0, size));
     }
 
+    // A copy between ranges the backing holds in pieces: the GPU makes it, in stream order. The source is bytes the GPU
+    // was only just told to write, so a copy the CPU made would wait for them or take the ones from before. Both encoders
+    // copies go through, and each side scattered or in one piece; the ends lie inside a page, elsewhere on either side.
+    [Theory]
+    [InlineData(true, true, true)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, true)]
+    [InlineData(false, false, true)]
+    public void ACopyOfScatteredMemoryRunsOnTheGpuBehindTheWriteOfItsSource(bool scatteredSource, bool scatteredDestination, bool sharedEncoder)
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        const ulong piece = ShmScatteredBacking.Piece;
+        using var backing = new ShmScatteredBacking(BackingBytes, ViewBytes);
+        // Pages 100 to 107 and 200 to 207 lie in one run of the backing each.
+        for (var page = 0; page < 8; page++)
+        {
+            backing.Remap(100 + page, (BackingBytes / 2) + ((ulong)page * piece));
+            backing.Remap(200 + page, (BackingBytes / 4) + ((ulong)page * piece));
+        }
+
+        backing.FillAliasPattern(0x9E3779B1u);
+        using var rig = new HostRig(Device.Value, backing);
+        var host = rig.Host;
+        host.CopiesShareCompute = sharedEncoder;
+        var size = (4 * piece) + 12;
+        var source = backing.Base + ((scatteredSource ? 10UL : 100UL) * piece) + (piece / 2);
+        var destination = backing.Base + ((scatteredDestination ? 40UL : 200UL) * piece) + (piece / 4) + 4;
+
+        // The GPU writes a page of the source's middle, from a page that is neither.
+        var writer = backing.Base + (70 * piece);
+        var written = (scatteredSource ? 11UL : 101UL) * piece;
+        var expected = new byte[size];
+        Assert.True(backing.TryRead(source, expected));
+        Assert.True(backing.TryRead(writer, expected.AsSpan((int)(backing.Base + written - source), (int)piece)));
+        // Around the destination, where nothing may be written.
+        var before = new byte[4 * piece + piece];
+        var around = destination - 256;
+        Assert.True(backing.TryRead(around, before));
+        var waits = host.HostGpuWaits;
+        var serial = host.SubmissionSerial;
+        host.CopyGuestMemory(backing.Base + written, writer, piece, allowHost: false);
+
+        host.CopyGuestMemory(destination, source, size, allowHost: false);
+
+        Assert.Equal(waits, host.HostGpuWaits);
+        Assert.Equal(serial, host.SubmissionSerial);
+        Assert.Equal(scatteredSource || scatteredDestination ? 1 : 0, host.ScatteredTransfers.Copies);
+        host.FlushAndWaitForGpu();
+        var after = new byte[before.Length];
+        Assert.True(backing.TryRead(around, after));
+        expected.CopyTo(before.AsSpan(256));
+        AssertEqualBytes(before, after);
+    }
+
+    // Overlapping ranges a copy takes several runs for are left to the CPU, whose bytes land in order.
+    [Fact]
+    public void AnOverlappingCopyOfScatteredMemoryMovesItsBytes()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        const ulong piece = ShmScatteredBacking.Piece;
+        using var backing = new ShmScatteredBacking(BackingBytes, ViewBytes);
+        backing.FillAliasPattern(0x2468ACE1u);
+        using var rig = new HostRig(Device.Value, backing);
+        var host = rig.Host;
+        var source = backing.Base + (10 * piece) + 4096;
+        var expected = new byte[3 * piece];
+        Assert.True(backing.TryRead(source, expected));
+
+        host.CopyGuestMemory(source - 4096, source, 3 * piece, allowHost: false);
+
+        host.FlushAndWaitForGpu();
+        var bytes = new byte[expected.Length];
+        Assert.True(backing.TryRead(source - 4096, bytes));
+        AssertEqualBytes(expected, bytes);
+        Assert.Equal(0, host.ScatteredTransfers.Copies);
+    }
+
+    // A fill of a range the backing holds in pieces lands over the copy recorded before it, not under it.
+    [Fact]
+    public void AFillOfScatteredMemoryLandsBehindTheWorkBeforeIt()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        const ulong piece = ShmScatteredBacking.Piece;
+        using var backing = new ShmScatteredBacking(BackingBytes, ViewBytes);
+        backing.FillAliasPattern(0x13579BDFu);
+        using var rig = new HostRig(Device.Value, backing);
+        var host = rig.Host;
+        var address = backing.Base + (20 * piece) + (piece / 2);
+        const ulong size = 3 * piece;
+        const uint value = 0x11223344;
+        var before = new byte[size + 512];
+        Assert.True(backing.TryRead(address - 256, before));
+        var waits = host.HostGpuWaits;
+        host.CopyGuestMemory(backing.Base + (21 * piece), backing.Base + (70 * piece), piece, allowHost: false);
+
+        host.FillGuestMemory(address, size, value, allowHost: false);
+
+        Assert.Equal(waits, host.HostGpuWaits);
+        Assert.Equal(1, host.ScatteredTransfers.Fills);
+        host.FlushAndWaitForGpu();
+        System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(before.AsSpan(256, (int)size)).Fill(value);
+        var after = new byte[before.Length];
+        Assert.True(backing.TryRead(address - 256, after));
+        AssertEqualBytes(before, after);
+    }
+
     // A written scattered range bound with no encoder open has its pristine twin copied by the
     // GPU from the staged copy, cached or in the ring, and the twin holds the staged bytes.
     [Fact]
