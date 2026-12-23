@@ -200,6 +200,25 @@ public sealed class BindlessHeapViewTableTests
         Assert.Equal(2, table.Regions.Count);
     }
 
+    // Two tables of one shape, read through different arrays (say cubes and 2D textures) by commands still pending. A
+    // rewritten one gets a run whose records are resolved in the arrays its own shaders read, a new run and one it takes
+    // over from an idle view alike.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AForkKeepsTheArraysItsOwnShadersRead(bool takesOver)
+    {
+        var table = new BindlessHeapViewTable(1000);
+        table.Acquire(Table(0x1000, 58), tick: 1, completedTick: 0, Unreleased, out _)!.Slots = 0b10;
+        var view = table.Acquire(Table(0x9000, 58), tick: 2, completedTick: 0, Unreleased, out _)!;
+        view.Slots = 0b01;
+
+        var fork = table.Fork(view, tick: 2, completedTick: takesOver ? 1ul : 0ul, Unreleased, out var moved)!;
+
+        Assert.Equal(takesOver, moved);
+        Assert.Equal(0b01u, fork.Slots & 0b01u);
+    }
+
     // With no other run to be had the view keeps its run, which the caller updates in place.
     [Fact]
     public void AForkWithoutRoomKeepsTheRun()

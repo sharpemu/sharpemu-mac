@@ -126,7 +126,9 @@ public sealed class BindlessHeapViewTable(uint capacity)
             return null;
         }
 
+        // The view's own: the run's are those of another view of the shape.
         fork.Demand = region.Demand;
+        fork.Slots |= region.Slots;
         return fork;
     }
 
