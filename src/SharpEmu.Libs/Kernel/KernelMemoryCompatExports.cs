@@ -5131,21 +5131,9 @@ public static partial class KernelMemoryCompatExports
                             _ => unchecked((int)argumentSource.NextGpArg())
                         };
 
-                        var formatted = value.ToString(CultureInfo.InvariantCulture);
-                        if (showSign && value >= 0)
-                            formatted = "+" + formatted;
-                        else if (spaceForSign && value >= 0)
-                            formatted = " " + formatted;
-
-                        if (padWithZero && !leftAlign && width > formatted.Length && formatted[0] is '-' or '+' or ' ')
-                        {
-                            // C99: zero padding goes between the sign and the digits.
-                            sb.Append(formatted[0]).Append('0', width - formatted.Length).Append(formatted, 1, formatted.Length - 1);
-                        }
-                        else
-                        {
-                            sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign));
-                        }
+                        var digits = value.ToString(CultureInfo.InvariantCulture);
+                        var sign = value < 0 ? "-" : showSign ? "+" : spaceForSign ? " " : "";
+                        AppendNumber(sb, sign, value < 0 ? digits.AsSpan(1) : digits, precision, width, leftAlign, padWithZero);
                     }
                     break;
 
@@ -5159,8 +5147,7 @@ public static partial class KernelMemoryCompatExports
                             _ => (uint)argumentSource.NextGpArg()
                         };
 
-                        var formatted = value.ToString(CultureInfo.InvariantCulture);
-                        sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign));
+                        AppendNumber(sb, "", value.ToString(CultureInfo.InvariantCulture), precision, width, leftAlign, padWithZero);
                     }
                     break;
 
@@ -5175,14 +5162,9 @@ public static partial class KernelMemoryCompatExports
                             _ => (uint)argumentSource.NextGpArg()
                         };
 
-                        var formatted = specifier == 'x'
-                            ? value.ToString("x", CultureInfo.InvariantCulture)
-                            : value.ToString("X", CultureInfo.InvariantCulture);
-
-                        if (alternateForm && value != 0)
-                            formatted = specifier == 'x' ? "0x" + formatted : "0X" + formatted;
-
-                        sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign));
+                        var prefix = !alternateForm || value == 0 ? "" : specifier == 'x' ? "0x" : "0X";
+                        var digits = value.ToString(specifier == 'x' ? "x" : "X", CultureInfo.InvariantCulture);
+                        AppendNumber(sb, prefix, digits, precision, width, leftAlign, padWithZero);
                     }
                     break;
 
@@ -5196,11 +5178,10 @@ public static partial class KernelMemoryCompatExports
                             _ => (uint)argumentSource.NextGpArg()
                         };
 
-                        var formatted = Convert.ToString((long)value, 8);
-                        if (alternateForm && value != 0)
-                            formatted = "0" + formatted;
-
-                        sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign));
+                        // '#' makes the first digit a zero, which a longer precision or the value 0 already does.
+                        var digits = Convert.ToString((long)value, 8);
+                        var needsZero = value == 0 ? precision == 0 : precision <= digits.Length;
+                        AppendNumber(sb, alternateForm && needsZero ? "0" : "", digits, precision, width, leftAlign, padWithZero);
                     }
                     break;
 
@@ -5328,6 +5309,37 @@ public static partial class KernelMemoryCompatExports
             return 0;
         }
         return value;
+    }
+
+    // The precision is the least number of digits, and with one the '0' flag is ignored; zeros of either kind go between
+    // the sign or prefix and the digits. The value 0 with precision 0 has no digits.
+    private static void AppendNumber(
+        StringBuilder sb,
+        string prefix,
+        ReadOnlySpan<char> digits,
+        int precision,
+        int width,
+        bool leftAlign,
+        bool padWithZero)
+    {
+        if (precision == 0 && digits is "0")
+        {
+            digits = default;
+        }
+
+        var zeros = Math.Max(0, precision - digits.Length);
+        var padding = Math.Max(0, width - prefix.Length - zeros - digits.Length);
+        if (padWithZero && !leftAlign && precision < 0)
+        {
+            zeros = padding;
+            padding = 0;
+        }
+
+        sb.Append(' ', leftAlign ? 0 : padding)
+            .Append(prefix)
+            .Append('0', zeros)
+            .Append(digits)
+            .Append(' ', leftAlign ? padding : 0);
     }
 
     private static string PadString(string str, int width, bool leftAlign, bool padWithZero)
