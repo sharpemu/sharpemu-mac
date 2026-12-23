@@ -383,7 +383,7 @@ public static partial class KernelMemoryCompatExports
             var region = regions[index];
             if (!TryDecodeMappedProtection(region.Protection, out var protection) ||
                 !space.TryMapBacked(region.Address, region.Length, region.BackingOffset, protection, out _))
-                Environment.FailFast("Cannot restore a guest backing view.");
+                SharpEmu.Logging.ConsoleFileMirror.FailFast("Cannot restore a guest backing view.");
         }
     }
 
@@ -572,9 +572,9 @@ public static partial class KernelMemoryCompatExports
     private static void ReclaimBackingOwnershipLocked(MappedRegion region)
     {
         if (region.IsFlexible && !_flexibleBacking.TryReclaim(region.Address, region.Length, region.BackingOffset))
-            Environment.FailFast("Cannot restore flexible backing ownership.");
+            SharpEmu.Logging.ConsoleFileMirror.FailFast("Cannot restore flexible backing ownership.");
         if (region.IsPooled && !region.IsReserved && !TryTakePoolPagesLocked(region.BackingOffset, region.Length))
-            Environment.FailFast("Cannot restore memory pool ownership.");
+            SharpEmu.Logging.ConsoleFileMirror.FailFast("Cannot restore memory pool ownership.");
     }
 
     // Free and reserved ranges are never registered with the GPU, and unregistering hands the GPU

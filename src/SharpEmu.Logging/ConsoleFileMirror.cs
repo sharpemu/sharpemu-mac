@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Text;
 
@@ -13,6 +14,13 @@ namespace SharpEmu.Logging;
 /// </summary>
 public sealed class ConsoleFileMirror : IDisposable
 {
+    private static readonly TimeSpan CrashLockTimeout = TimeSpan.FromSeconds(1);
+
+    private static ConsoleFileMirror? _installed;
+
+    // Ends the process; a test replaces it.
+    internal static Action<string, Exception?> EndProcess = Environment.FailFast;
+
     private readonly object _sync = new();
     private TextWriter? _file;
 
@@ -34,12 +42,28 @@ public sealed class ConsoleFileMirror : IDisposable
     }
 
     /// <summary>
-    /// Sends the console's output and errors through the mirror.
+    /// Sends the console's output and errors through the mirror. The runtime prints an unhandled exception straight to
+    /// the error descriptor, past <see cref="Console.Error"/>, so the file gets a copy of its own: without it the log
+    /// of a crashed run ended with no reason.
     /// </summary>
     public void Install()
     {
+        Volatile.Write(ref _installed, this);
         Console.SetOut(Wrap(Console.Out));
         Console.SetError(Wrap(Console.Error));
+        AppDomain.CurrentDomain.UnhandledException += (_, arguments) => WriteLastLine($"Unhandled exception. {arguments.ExceptionObject}");
+    }
+
+    /// <summary>
+    /// <see cref="Environment.FailFast(string, Exception)"/> with its reason in the log file: the runtime prints it to
+    /// the error descriptor only, and no event is raised.
+    /// </summary>
+    [DoesNotReturn]
+    public static void FailFast(string message, Exception? exception = null)
+    {
+        Volatile.Read(ref _installed)?.WriteLastLine($"Process terminated. {message}{(exception is null ? null : Environment.NewLine + exception)}");
+        EndProcess(message, exception);
+        throw new InvalidOperationException(message, exception);
     }
 
     public void Dispose()
@@ -52,7 +76,28 @@ public sealed class ConsoleFileMirror : IDisposable
 
     internal TextWriter Wrap(TextWriter console) => new Writer(this, console);
 
-    private void WriteFile(TextWriter console, string? value, bool line)
+    internal void WriteLastLine(string text)
+    {
+        // The crashing process must end even if a thread is stuck in a write.
+        var taken = false;
+        try
+        {
+            Monitor.TryEnter(_sync, CrashLockTimeout, ref taken);
+            if (taken)
+            {
+                WriteFile(console: null, text, line: true);
+            }
+        }
+        finally
+        {
+            if (taken)
+            {
+                Monitor.Exit(_sync);
+            }
+        }
+    }
+
+    private void WriteFile(TextWriter? console, string? value, bool line)
     {
         if (_file is not { } file)
         {
@@ -73,7 +118,7 @@ public sealed class ConsoleFileMirror : IDisposable
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ObjectDisposedException)
         {
             CloseFile();
-            console.WriteLine($"[LOG][WARN] The log file cannot be written any more and ends here: {exception.Message}");
+            console?.WriteLine($"[LOG][WARN] The log file cannot be written any more and ends here: {exception.Message}");
         }
     }
 

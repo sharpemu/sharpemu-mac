@@ -1,7 +1,11 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.ExceptionServices;
 using System.Text;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.GuestMemory;
+using SharpEmu.Libs.Tests.Cpu;
 using SharpEmu.Logging;
 using Xunit;
 
@@ -72,6 +76,56 @@ public sealed class ConsoleFileMirrorTests
 
             Assert.Equal("while it runs\nat exit\n", console.ToString());
             Assert.Equal("while it runs", File.ReadAllText(path).TrimEnd());
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public Task TheFileHoldsTheExceptionThatEndedTheProcess() =>
+        InstalledInAWorker(nameof(TheFileHoldsTheExceptionThatEndedTheProcess), path =>
+        {
+            // What the runtime does for an exception nobody catches, without the abort that follows.
+            ExceptionHandling.RaiseAppDomainUnhandledExceptionEvent(new InvalidOperationException("the reason"));
+
+            Assert.Contains("Unhandled exception. System.InvalidOperationException: the reason", File.ReadAllText(path));
+        });
+
+    [Fact]
+    public Task TheFileHoldsTheReasonOfAFatalStopInTheMemoryCode() =>
+        InstalledInAWorker(nameof(TheFileHoldsTheReasonOfAFatalStopInTheMemoryCode), path =>
+        {
+            string? ended = null;
+            ConsoleFileMirror.EndProcess = (message, _) => ended = message;
+
+            foreach (var fatal in new[] { PageGuard.OnFatal, GuestSpaceOwner.OnFatal, SharedBackingViews.OnFatal })
+            {
+                Assert.Throws<InvalidOperationException>(() => fatal("the reason"));
+                Assert.Equal("the reason", ended);
+                ended = null;
+            }
+
+            Assert.Equal(3, File.ReadAllText(path).Split("Process terminated. the reason").Length - 1);
+        });
+
+    // In a process of its own: an installed mirror takes over the console.
+    private static async Task InstalledInAWorker(string test, Action<string> body)
+    {
+        if (Environment.GetEnvironmentVariable(Gen5NativeReturnSmokeTests.WorkerEnvironmentVariable) != "1")
+        {
+            var result = await Gen5NativeReturnSmokeTests.RunIsolatedWorker(typeof(ConsoleFileMirrorTests), test);
+            Assert.True(result.Completed && result.ExitCode == 0, result.Output);
+            return;
+        }
+
+        var path = Path.GetTempFileName();
+        try
+        {
+            using var mirror = ConsoleFileMirror.Open(path, append: false);
+            mirror.Install();
+            body(path);
         }
         finally
         {

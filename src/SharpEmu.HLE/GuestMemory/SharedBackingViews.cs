@@ -14,7 +14,7 @@ public readonly record struct ViewRecord(ulong Address, ulong Size, ulong Offset
 
 public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedCopySource, ICpuMappedReadWatchSource, ICpuMappedPublicationSource
 {
-    internal static Action<string> OnFatal = message => Environment.FailFast(message);
+    internal static Action<string> OnFatal = message => SharpEmu.Logging.ConsoleFileMirror.FailFast(message);
 
     private readonly IHostViewMemory _host;
     private readonly HostBackingObject? _backing;

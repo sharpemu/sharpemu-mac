@@ -172,8 +172,9 @@ Details are in [Performance display](../performance-overlay.md).
 
 - With `--log-file` the CLI also mirrors the console to a file. Without a path
   it uses `user/logs/<title ID>-<yyyyMMdd-HHmmss>.log` under the data root.
-  When the file cannot be written any more, for example on a full disk, the
-  console says so and the game goes on.
+  The reason of a crash (an unhandled exception or a fatal stop) is its last
+  entry. When the file cannot be written any more, for example on a full disk,
+  the console says so and the game goes on.
 - Everything diagnostic goes under `user/logs/` in the data root
   (`~/Library/Application Support/SharpEmu/user/logs` for the app bundle):
   run logs, `gui-crash.log`, and the subfolders `videoout`, `shader-dumps`,
