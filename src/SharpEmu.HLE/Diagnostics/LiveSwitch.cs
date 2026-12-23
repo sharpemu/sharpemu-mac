@@ -277,6 +277,10 @@ public static class LiveSwitches
     // Dispatches with no wait between them share a buffer without an order (DispatchChain.KeepsOverlap).
     public static readonly LiveSwitch OverlapBuffersApart = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_BUFFERS_APART"));
 
+    // A dispatch is ordered against writes anywhere a pointer with an unproven offset can reach, not only in the 16 MiB
+    // the planner gives it (DispatchChain.KeepsOverlap).
+    public static readonly LiveSwitch OverlapPointerWindow = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_POINTER_WINDOW"));
+
     // A draw with other buffers or another table than the sealed one replays with them bound again (MetalRenderHost.Replay.cs).
     public static readonly LiveSwitch DrawBufferReplay = Add(Flag("SHARPEMU_METAL_V2_DRAW_BUFFER_REPLAY"));
 

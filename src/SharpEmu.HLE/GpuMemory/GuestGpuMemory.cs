@@ -272,6 +272,15 @@ public sealed class GuestGpuMemory : IDisposable
         }
     }
 
+    /// <summary>
+    /// Whether the guest's own protection lets it write all of the destination and, for a copy, read all of the source.
+    /// Memory without a record counts as permitted (<see cref="GuestPermissionLedger.Lookup(ulong, out ulong)"/>). No lock
+    /// is taken, and one lookup answers for a whole mapping.
+    /// </summary>
+    internal bool GuestPermitsCopy(ulong destination, ulong source, ulong size, bool fill) =>
+        GuestPermitsThroughout(destination, size, GuestPageProtection.Write) &&
+        (fill || GuestPermitsThroughout(source, size, GuestPageProtection.Read));
+
     private bool GuestPermitsThroughout(ulong address, ulong size, GuestPageProtection needed)
     {
         var end = address + size;

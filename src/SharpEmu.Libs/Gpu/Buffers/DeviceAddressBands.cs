@@ -1,21 +1,67 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.ShaderCompiler.Resources;
 
 namespace SharpEmu.Libs.Gpu.Buffers;
 
 /// <summary>
-/// The bytes a device-address handle with a run-time offset really reads, for a host that binds evaluated ranges. The planner
-/// knows only such a handle's pointer and calls its range DeviceAddressRangePlanner.MaxRangeBytes long, while the offset can
-/// reach 4 GiB from it. The three address-window proofs bound it by the words the dispatch is bound with.
+/// The bytes a device-address handle with a run-time offset really reads. The planner knows only such a handle's pointer
+/// and calls its range DeviceAddressRangePlanner.MaxRangeBytes long, while the offset can reach 4 GiB from it. The three
+/// address-window proofs bound it by the words the dispatch is bound with. One answer for everyone who asks what a stage
+/// reads through its pointers: the Metal host that binds the ranges, lands the stores owed under them and gives single-copy
+/// chunks back, and the check that orders dispatches (DispatchChain).
 /// Public for the Metal host (no InternalsVisibleTo reaches it).
 /// </summary>
 public static class DeviceAddressBands
 {
+    /// <summary>SHARPEMU_METAL_V2_DA_BANDS=0: every handle with a run-time offset keeps the range the planner gave it.</summary>
+    public static bool Enabled { get; set; } =
+        !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DA_BANDS"), "0", StringComparison.Ordinal);
+
+    // The user-data words the proofs of one program can name: every scalar register a stage takes them in.
+    private const int MaxUserWords = 128;
+
     /// <summary>A range to bind; Band when it stands for part of a wide one, and may then begin in unmapped memory.</summary>
     public readonly record struct Entry(DeviceAddressRange Range, bool Band);
+
+    /// <summary>
+    /// The ranges of a stage's snapshot, which must bind no linked callees' ranges, as the program reads them:
+    /// <see cref="TryNarrow(ShaderProgramInfo, ReadOnlySpan{DeviceAddressRange}, ReadOnlySpan{uint}, ReadOnlySpan{uint}, ulong, List{ValueTuple{ulong, ulong}}, List{Entry})"/>
+    /// with the user-data words the host puts first in the stage's shader data. False: the snapshot's ranges as they are.
+    /// </summary>
+    public static bool TryNarrow(ShaderProgramInfo program, ResourceSnapshot snapshot, ulong addressSpaceSize,
+        List<(ulong Start, ulong End)> windows, List<Entry> entries)
+    {
+        entries.Clear();
+        if (!Enabled || program.Bindings is not { } layout || !HasWide(snapshot.DeviceAddressRanges))
+        {
+            return false;
+        }
+
+        var registers = layout.UserDataRegisters;
+        if (registers.Count > MaxUserWords)
+        {
+            return false;
+        }
+
+        Span<uint> words = stackalloc uint[MaxUserWords];
+        for (var index = 0; index < registers.Count; index++)
+        {
+            var word = registers[index] - (ulong)program.UserDataBase;
+            if (word >= (ulong)snapshot.UserData.Length)
+            {
+                return false;
+            }
+
+            words[index] = snapshot.UserData[word];
+        }
+
+        return TryNarrow(program, snapshot.DeviceAddressRanges, words[..registers.Count], snapshot.FlattenedResourceTable,
+            addressSpaceSize, windows, entries);
+    }
 
     /// <summary>
     /// The ranges of <paramref name="ranges"/> with every wide one the program's plan can bound replaced by its bands.
@@ -106,14 +152,62 @@ public static class DeviceAddressBands
     public static bool IsWide(in DeviceAddressRange range) =>
         range.Planned && !range.Written && range.Size >= DeviceAddressRangePlanner.MaxRangeBytes;
 
-    // A load past the address space the caches track finds no page in the table and reads zero.
+    private static bool HasWide(ReadOnlySpan<DeviceAddressRange> ranges)
+    {
+        foreach (ref readonly var range in ranges)
+        {
+            if (IsWide(in range))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// What a handle whose range is cut at the cap can read past that range: the rest of its 4 GiB window, or every address
+    /// when the program's plan gives it no window. False for a range that is all the handle reaches. Not for a band.
+    /// </summary>
+    public static bool TryGetTail(ShaderProgramInfo program, in DeviceAddressRange range, out GuestSpan tail)
+    {
+        tail = default;
+        if (!range.Planned || range.Size < DeviceAddressRangePlanner.MaxRangeBytes ||
+            (program.Plan is { } plan && range.Handle < plan.DeviceAddressRanges.Count && plan.DeviceAddressRanges[(int)range.Handle].Bounded))
+        {
+            return false;
+        }
+
+        if (range.Written || !program.DeviceAddressReadsWindowed || program.DeviceAddressWindowBytes <= range.Size)
+        {
+            tail = new GuestSpan(0, ulong.MaxValue);
+            return true;
+        }
+
+        var start = range.Base + range.Size;
+        tail = new GuestSpan(start, Math.Min(program.DeviceAddressWindowBytes - range.Size, ulong.MaxValue - start));
+        return true;
+    }
+
+    // A load past the address space the caches track finds no page in the table and reads zero. A band that meets the one
+    // before it, as those of neighbouring words do, widens it: the same bytes, and one range to bind and to compare.
     private static void AddBand(List<Entry> entries, ulong addressSpaceSize, uint handle, ulong start, ulong end)
     {
         end = Math.Min(end, addressSpaceSize);
-        if (start < end)
+        if (start >= end)
         {
-            entries.Add(new Entry(new DeviceAddressRange(handle, start, end - start, Planned: true, Written: false), Band: true));
+            return;
         }
+
+        if (entries.Count != 0 && entries[^1] is { Band: true, Range: var last } && last.Handle == handle &&
+            start <= last.Base + last.Size && last.Base <= end)
+        {
+            start = Math.Min(start, last.Base);
+            end = Math.Max(end, last.Base + last.Size);
+            entries.RemoveAt(entries.Count - 1);
+        }
+
+        entries.Add(new Entry(new DeviceAddressRange(handle, start, end - start, Planned: true, Written: false), Band: true));
     }
 
     private static DeviceAddressRange RangeAt(ReadOnlySpan<DeviceAddressRange> ranges, ulong start)

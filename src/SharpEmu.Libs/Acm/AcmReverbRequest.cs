@@ -37,6 +37,12 @@ internal sealed class AcmReverbRequest
     /// <summary>The floating-point control of the calling guest thread, which the job's results depend on.</summary>
     public HostFloatingPointControl Control { get; }
 
+    /// <summary>The batch that ran this job before its own started (AcmReverbBatches.CompleteBefore), or null.</summary>
+    public AcmReverbBatches.Batch? Early { get; set; }
+
+    /// <summary>What the job returned there, a fault until it has: its own batch reports this and does not run it again.</summary>
+    public OrbisGen2Result EarlyResult { get; set; } = OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+
     /// <summary>The call's request, or null when an argument it cannot do without is missing.</summary>
     public static AcmReverbRequest? Read(
         CpuContext ctx, ulong input, uint outputCount, ulong impulseDescriptors, ulong gains, ulong outputDescriptors)
