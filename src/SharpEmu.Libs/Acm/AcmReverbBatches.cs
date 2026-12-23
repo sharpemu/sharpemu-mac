@@ -19,7 +19,7 @@ namespace SharpEmu.Libs.Acm;
 /// Results are those of the job call: a job runs under the floating-point control of the thread that made it, and after
 /// every earlier batch whose memory it shares (the next block of the same reverb reads the ring the last one wrote).
 /// Batches that share nothing run at the same time, so a title that mixes on many threads with one context is not
-/// serialised.
+/// serialised. A job that has to run in its call runs after the staged and the started ones whose memory it shares.
 /// </summary>
 internal sealed class AcmReverbBatches
 {
@@ -42,6 +42,7 @@ internal sealed class AcmReverbBatches
     private readonly BlockingCollection<Batch>? _queue;
     private bool _workerStarted;
     private int _stagedCount;
+    private int _runningCount;
     private int _faultsReported;
     private int _stagedLimitReported;
 
@@ -55,7 +56,7 @@ internal sealed class AcmReverbBatches
 
     private sealed record StagedJob(ulong Packet, AcmReverbRequest Request);
 
-    private sealed class Batch(uint handle, uint context, ICpuMemory memory, Generation generation, List<AcmReverbRequest> jobs)
+    internal sealed class Batch(uint handle, uint context, ICpuMemory memory, Generation generation, List<AcmReverbRequest> jobs)
     {
         public readonly uint Handle = handle;
         public readonly uint Context = context;
@@ -145,6 +146,52 @@ internal sealed class AcmReverbBatches
         if (jobs.Count != 0)
         {
             Complete(Add(ctx, 0, 0, jobs));
+        }
+    }
+
+    /// <summary>
+    /// A job is about to run in its call: the jobs made before it that share its memory, staged or started, run first, as
+    /// they did when each ran in its own call. A staged one runs with those staged before it that it shares memory with in
+    /// turn, in the order they were built; it stays staged, and its batch reports its result without running it again.
+    /// </summary>
+    public void CompleteBefore(CpuContext ctx, AcmReverbRequest request)
+    {
+        if (!HasStaged && Volatile.Read(ref _runningCount) == 0)
+        {
+            return;
+        }
+
+        var memory = CpuGpuMemoryView.Resolve(ctx.Memory);
+        var ranges = AcmReverbRange.Of(memory, [request]);
+        List<AcmReverbRequest> staged;
+        Batch[] running;
+        lock (_gate)
+        {
+            staged = _staged.Where(static job => job.Request.Early is null).Select(static job => job.Request).ToList();
+            running = [.. _running.Values.Where(batch => AcmReverbRange.Share(batch.Ranges, ranges))];
+        }
+
+        // Backwards: a job is needed by the call, or by a later staged one that is.
+        var needed = ranges;
+        var first = new List<AcmReverbRequest>();
+        for (var index = staged.Count - 1; index >= 0; index--)
+        {
+            var touched = AcmReverbRange.Of(memory, [staged[index]]);
+            if (AcmReverbRange.Share(touched, needed))
+            {
+                first.Insert(0, staged[index]);
+                needed = needed is null || touched is null ? null : [.. needed, .. touched];
+            }
+        }
+
+        if (first.Count != 0 && AddEarly(ctx, first) is { } early)
+        {
+            Complete(early);
+        }
+
+        foreach (var batch in running)
+        {
+            Complete(batch);
         }
     }
 
@@ -246,7 +293,14 @@ internal sealed class AcmReverbBatches
         }
     }
 
-    private Batch Add(CpuContext ctx, uint handle, uint context, List<AcmReverbRequest> jobs)
+    // A batch without a handle of the staged jobs that have not run yet; null when another thread has taken them all.
+    private Batch? AddEarly(CpuContext ctx, List<AcmReverbRequest> jobs)
+    {
+        var batch = Add(ctx, 0, 0, jobs, early: true);
+        return batch.Jobs.Count != 0 ? batch : null;
+    }
+
+    private Batch Add(CpuContext ctx, uint handle, uint context, List<AcmReverbRequest> jobs, bool early = false)
     {
         // The guest thread's memory view records its last failed access; the job must not write there from another thread.
         var memory = CpuGpuMemoryView.Resolve(ctx.Memory);
@@ -256,10 +310,25 @@ internal sealed class AcmReverbBatches
         };
         lock (_gate)
         {
-            batch.After = [.. _running.Values.Where(earlier => AcmReverbRange.Share(earlier.Ranges, batch.Ranges))];
+            if (early)
+            {
+                // A job another thread has started or run since is no longer this one's to run.
+                jobs.RemoveAll(job => job.Early is not null || !_staged.Exists(staged => ReferenceEquals(staged.Request, job)));
+                foreach (var job in jobs)
+                {
+                    job.Early = batch;
+                }
+            }
+
+            batch.After =
+            [
+                .. _running.Values.Where(other => AcmReverbRange.Share(other.Ranges, batch.Ranges)),
+                .. jobs.Select(static job => job.Early).OfType<Batch>().Where(other => other != batch).Distinct(),
+            ];
             if (handle != 0)
             {
                 _running.Add(handle, batch);
+                Volatile.Write(ref _runningCount, _running.Count);
             }
         }
 
@@ -294,8 +363,18 @@ internal sealed class AcmReverbBatches
             var context = new CpuContext(batch.Memory, batch.Generation);
             foreach (var job in batch.Jobs)
             {
-                job.Control.ApplyMasked();
-                var result = _run(context, job);
+                OrbisGen2Result result;
+                if (job.Early is { } early && early != batch)
+                {
+                    result = job.EarlyResult;
+                }
+                else
+                {
+                    job.Control.ApplyMasked();
+                    result = _run(context, job);
+                    job.EarlyResult = result;
+                }
+
                 if (result != OrbisGen2Result.ORBIS_GEN2_OK && batch.Result == OrbisGen2Result.ORBIS_GEN2_OK)
                 {
                     batch.Result = result;
@@ -319,6 +398,7 @@ internal sealed class AcmReverbBatches
         lock (_gate)
         {
             _running.Remove(batch.Handle);
+            Volatile.Write(ref _runningCount, _running.Count);
             if (batch.Result != OrbisGen2Result.ORBIS_GEN2_OK && batch.Handle != 0)
             {
                 _failures[batch.Handle] = batch.Result;

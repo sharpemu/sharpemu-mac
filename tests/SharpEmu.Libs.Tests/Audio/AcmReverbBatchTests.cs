@@ -4,6 +4,7 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using SharpEmu.HLE;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Acm;
@@ -507,6 +508,108 @@ public sealed class AcmReverbBatchTests : IDisposable
         // One built over an old packet takes its place.
         Assert.True(batches.TryStage(AcmReverbBatches.PacketBytes, request));
         Assert.Single(batches.Take([(AcmReverbBatches.PacketBytes, 2 * AcmReverbBatches.PacketBytes)]));
+    }
+
+    // The second job finds no room for a packet and runs in its call, after the first one of the same reverb, which is only
+    // staged. Each has another gain (the call reads the gains: titles keep them on the stack), so the order shows.
+    [Fact]
+    public void AJobThatRunsInTheCallRunsAfterTheStagedOnesItSharesMemoryWith()
+    {
+        var context = CreateContext();
+        var inCall = new Voice(6, context);
+        var batched = new Voice(6, context);
+        void Add(Voice voice)
+        {
+            voice.Job.NextInput();
+            voice.Rewind(0x2000 - 1536);
+            Assert.Equal(0, voice.Add());
+            Assert.Equal(0x2000UL - 512, voice.Built);
+            var gains = MemoryMarshal.Cast<byte, float>(voice.Job.Memory.Storage.AsSpan());
+            Assert.Equal(1, gains.Count(0.7f));
+            gains[gains.IndexOf(0.7f)] = 0.3f;
+            Assert.Equal(0, voice.Add());
+        }
+
+        InCall(() =>
+        {
+            Add(inCall);
+            inCall.Start();
+        });
+        Add(batched);
+        Assert.Equal(0, batched.Wait(batched.Start()));
+        Assert.Equal(inCall.Job.Memory.Storage, batched.Job.Memory.Storage);
+    }
+
+    // Without a worker nothing but the call runs the jobs before it, which shows which ones it takes and in what order.
+    [Fact]
+    public void AJobThatRunsInTheCallTakesWhatWasMadeBeforeItAndNothingElse()
+    {
+        var ran = new List<string>();
+        var names = new Dictionary<AcmReverbRequest, string>();
+        var batches = new AcmReverbBatches((_, request) =>
+        {
+            ran.Add(names[request]);
+            return names[request] == "staged 1" ? OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT : OrbisGen2Result.ORBIS_GEN2_OK;
+        }, useWorker: false);
+        var job = new Voice(1, 1).Job;
+        var other = new Voice(2, 1).Job;
+        var context = new CpuContext(new BothMemories(job.Memory, other.Memory), Generation.Gen5);
+        AcmReverbRequest Named(AcmReverbJob from, string name)
+        {
+            var request = from.Request();
+            names.Add(request, name);
+            return request;
+        }
+
+        batches.Start(context, 1, 1, [Named(job, "started")]);
+        batches.Start(context, 2, 1, [Named(other, "other started")]);
+        Assert.True(batches.TryStage(0x1000, Named(job, "staged 1")));
+        Assert.True(batches.TryStage(0x2000, Named(other, "other staged")));
+        Assert.True(batches.TryStage(0x3000, Named(job, "staged 2")));
+        batches.CompleteBefore(context, Named(job, "call"));
+        Assert.Equal(["started", "staged 1", "staged 2"], ran);
+        batches.CompleteBefore(context, Named(job, "next call"));
+        Assert.Equal(3, ran.Count);
+
+        // Their own batch reports what they returned and does not run them again.
+        batches.Start(context, 3, 1, batches.Take([(0x1000, 0x4000)]));
+        Assert.Equal(OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT, batches.Wait(3));
+        Assert.Equal(["started", "staged 1", "staged 2", "other started", "other staged"], ran);
+    }
+
+    // The guest's one memory, of which each job's is a part.
+    private sealed class BothMemories(ICpuMemory first, ICpuMemory second) : ICpuMemory
+    {
+        public bool TryRead(ulong virtualAddress, Span<byte> destination) =>
+            first.TryRead(virtualAddress, destination) || second.TryRead(virtualAddress, destination);
+
+        public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source) =>
+            first.TryWrite(virtualAddress, source) || second.TryWrite(virtualAddress, source);
+    }
+
+    [Fact]
+    public void ABatchWaitsForTheCallThatRunsOneOfItsJobs()
+    {
+        using var begun = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var ran = 0;
+        var batches = new AcmReverbBatches((_, _) =>
+        {
+            Interlocked.Increment(ref ran);
+            begun.Set();
+            Assert.True(release.Wait(Patience));
+            return OrbisGen2Result.ORBIS_GEN2_OK;
+        });
+        var job = new Voice(1, 1).Job;
+        Assert.True(batches.TryStage(0x1000, job.Request()));
+        var call = Task.Run(() => batches.CompleteBefore(job.Context, job.Request()));
+        Assert.True(begun.Wait(Patience));
+        batches.Start(job.Context, 1, 1, batches.Take([(0x1000, 0x2000)]));
+        var wait = Task.Run(() => batches.Wait(1));
+        Assert.False(wait.Wait(50));
+        release.Set();
+        Assert.True(Task.WaitAll([call, wait], Patience));
+        Assert.Equal(1, ran);
     }
 
     /// <summary>
