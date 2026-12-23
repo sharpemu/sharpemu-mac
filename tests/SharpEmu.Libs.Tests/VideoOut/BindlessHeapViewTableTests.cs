@@ -219,6 +219,20 @@ public sealed class BindlessHeapViewTableTests
         Assert.Equal(0b01u, fork.Slots & 0b01u);
     }
 
+    // No room: the caller updates its own run, and does not get one that another table's pending commands read.
+    [Fact]
+    public void AForkWithoutRoomDoesNotTakeAnotherTablesPendingRun()
+    {
+        var table = new BindlessHeapViewTable(120);
+        var other = table.Acquire(Table(0x1000, 58), tick: 1, completedTick: 0, Unreleased, out _)!;
+        var view = table.Acquire(Table(0x9000, 58), tick: 1, completedTick: 0, Unreleased, out _)!;
+
+        Assert.Null(table.Fork(view, tick: 1, completedTick: 0, Unreleased, out _));
+
+        Assert.Same(other, table.Acquire(Table(0x1000, 58), tick: 1, completedTick: 0, Unreleased, out _));
+        Assert.Same(view, table.Acquire(Table(0x9000, 58), tick: 1, completedTick: 0, Unreleased, out _));
+    }
+
     // With no other run to be had the view keeps its run, which the caller updates in place.
     [Fact]
     public void AForkWithoutRoomKeepsTheRun()

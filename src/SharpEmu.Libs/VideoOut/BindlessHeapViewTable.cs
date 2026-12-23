@@ -105,8 +105,8 @@ public sealed class BindlessHeapViewTable(uint capacity)
 
     // A view whose records changed while commands not yet completed still read its run: the view gets another run (a free
     // one, or that of an idle view of its shape, moved), and the old run keeps its elements for those commands until it is
-    // idle; it is then taken over or released like any other. Null when no other run can be had: the caller updates the
-    // run in place.
+    // idle; it is then taken over or released like any other. Null when no other run can be had, one that another view's
+    // pending commands read included: the caller updates the run in place.
     public Region? Fork(Region region, ulong tick, ulong completedTick, Action<Region> released, out bool moved, long frame = 0)
     {
         moved = false;
@@ -118,7 +118,7 @@ public sealed class BindlessHeapViewTable(uint capacity)
         }
 
         _byHeap.Remove(key);
-        var fork = AcquireKey(heap, region.View.Records, tick, completedTick, released, out moved, out _, frame);
+        var fork = AcquireKey(heap, region.View.Records, tick, completedTick, released, out moved, out _, frame, sharesPending: false);
         if (fork is null || ReferenceEquals(fork, region))
         {
             _byHeap[key] = region;
@@ -133,7 +133,7 @@ public sealed class BindlessHeapViewTable(uint capacity)
     }
 
     private Region? AcquireKey(in BindlessHeapDescriptor descriptor, uint records, ulong tick, ulong completedTick, Action<Region> released,
-        out bool moved, out Region? grownFrom, long frame)
+        out bool moved, out Region? grownFrom, long frame, bool sharesPending = true)
     {
         moved = false;
         grownFrom = null;
@@ -205,7 +205,7 @@ public sealed class BindlessHeapViewTable(uint capacity)
                     return kept;
                 }
 
-                if (FindShape(heap, shape, ulong.MaxValue, ulong.MaxValue, sharingPending: true) is not { } shared)
+                if (!sharesPending || FindShape(heap, shape, ulong.MaxValue, ulong.MaxValue, sharingPending: true) is not { } shared)
                 {
                     return null;
                 }
