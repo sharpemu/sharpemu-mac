@@ -100,7 +100,10 @@ public sealed partial class RenderExecutor
             framebufferHeight = limits.MaxFramebufferHeight;
         }
 
-        var scissor = ResolveScissor(viewportRegisters, context.ScanMode, framebufferWidth, framebufferHeight, recoverStaleWindow: true);
+        // A draw whose rasterization is killed still runs its vertex stage; only its pixels go.
+        var scissor = context.Clip.RasterizationKill
+            ? default
+            : ResolveScissor(viewportRegisters, context.ScanMode, framebufferWidth, framebufferHeight, recoverStaleWindow: true);
         // The pipeline cache keyed the vertex program on the other half of this transform.
         var viewport = HostViewportTransform.Resolve(context, limits.MaxViewportWidth, limits.MaxViewportHeight);
 

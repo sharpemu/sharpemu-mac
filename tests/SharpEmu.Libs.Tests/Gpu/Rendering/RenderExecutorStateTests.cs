@@ -28,6 +28,7 @@ public sealed class RenderExecutorStateTests : IDisposable
 
     private DynamicDrawState DrawAndTakeState(RegisterBanks banks)
     {
+        _host.DynamicStates.Clear();
         _executor.DrawIndexed(1, banks, Indexed(3));
         return Assert.Single(_host.DynamicStates);
     }
@@ -411,6 +412,22 @@ public sealed class RenderExecutorStateTests : IDisposable
 
         viewport.ClipRectangleRule = 0;
         Assert.Equal(new ScissorRectangle(0, 0, 0, 0), RenderExecutor.ResolveScissor(viewport, in scanMode, 64, 32));
+    }
+
+    [Fact]
+    public void Scissor_IsEmptyWhileRasterizationIsKilled()
+    {
+        var banks = Banks();
+        var visible = DrawAndTakeState(banks).Scissor;
+        Assert.NotEqual(default, visible);
+
+        banks.Context.Clip = ClipControlRegisters.Decode(1u << 22);
+        banks.MarkWritten(1u << (int)RegisterStamp.ShaderInterface);
+        Assert.Equal(default, DrawAndTakeState(banks).Scissor);
+
+        banks.Context.Clip = ClipControlRegisters.Decode(0);
+        banks.MarkWritten(1u << (int)RegisterStamp.ShaderInterface);
+        Assert.Equal(visible, DrawAndTakeState(banks).Scissor);
     }
 
     [Fact]
