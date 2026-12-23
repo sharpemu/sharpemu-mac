@@ -449,6 +449,9 @@ internal sealed class MetalCachedImage : IDisposable
     // a second, ten and sixty, which one submission's lag does not move.
     internal static long AccessClock = System.Diagnostics.Stopwatch.GetTimestamp();
 
+    // Colour twins dropped because a clear of this depth image replaced all they held (MetalImageCache.ImageFills).
+    internal int FillTwinReleases;
+
     // The submission serial of the command buffer that last wrote the image, so a
     // writeback knows whether the GPU work it depends on has been recorded.
     public ulong GpuWriteSerial;

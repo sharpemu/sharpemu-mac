@@ -700,6 +700,10 @@ public interface IRenderHost
     // address, that a host may do as an image clear instead; false leaves the dispatch to run.
     bool TryClearImageFromKernelFill(ulong address, ulong size, ReadOnlySpan<uint> pattern) => false;
 
+    // A dispatch that stores one value over a region of its stage's one image (ImageFillCandidate), which a host may do as
+    // a clear of the image that holds those bytes instead; false leaves the dispatch to run.
+    bool TryClearImageFromImageFill(in ShaderStageResources stage, in ImageFillCandidate fill) => false;
+
     // A recognized fill or copy kernel was left to run as a dispatch, and why (a short key).
     void NoteKernelFillFallback(string reason) { }
 

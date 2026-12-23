@@ -325,6 +325,7 @@ internal sealed class ResolvedDispatch
     public HtileDepthClear? MaskedHtileClear;
     public BoundedCopyCandidate? BoundedCopy;
     public ComputeImageClear? ImageClear;
+    public ImageFillCandidate? ImageFill;
     public bool HasStorageWrites;
 
     public ReadOnlySpan<MetadataClearProbe> MetadataClear => MetadataClearBuffer.AsSpan(0, MetadataClearCount);
@@ -357,6 +358,7 @@ internal sealed class ResolvedDispatch
         MaskedHtileClear = null;
         BoundedCopy = null;
         ImageClear = null;
+        ImageFill = null;
         HasStorageWrites = false;
     }
 }

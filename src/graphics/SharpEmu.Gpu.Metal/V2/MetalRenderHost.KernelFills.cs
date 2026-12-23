@@ -21,6 +21,7 @@ internal sealed partial class MetalRenderHost
 {
     private long _kernelFills;
     private long _kernelCopies;
+    private long _imageFills;
     // Keyed by the kernel the reason is for, so the CHURN line tells fills from copies: the
     // image cache gives both the same reasons (no-image, shape), and a copy whose source is
     // shorter than it is offered as a fill pattern. The executor's own refusals name their kind.
@@ -32,9 +33,10 @@ internal sealed partial class MetalRenderHost
         Named,
         Fill,
         Copy,
+        Image,
     }
 
-    private static readonly string[] KernelKindPrefixes = ["", "fill:", "copy:"];
+    private static readonly string[] KernelKindPrefixes = ["", "fill:", "copy:", "image:"];
 
     /// <summary>A recognized fill or copy kernel ran as a dispatch, and why.</summary>
     public void NoteKernelFillFallback(string reason) => NoteKernelFallback(KernelKind.Named, reason);
@@ -158,6 +160,61 @@ internal sealed partial class MetalRenderHost
         return TryInterceptKernelFill(KernelKind.Copy, destination, size, pattern);
     }
 
+    /// <summary>A shader that stores one value in every texel of its storage image, as a clear of the depth texture
+    /// that holds those bytes (MetalImageCache.ImageFills).</summary>
+    public bool TryClearImageFromImageFill(in ShaderStageResources stage, in ImageFillCandidate fill)
+    {
+        if (!MetalV2Diagnostics.KernelFills || !_imageCache.ImageFillsEnabled)
+        {
+            return false;
+        }
+
+        if (stage.Program.Resources?.Info.Images is not { Count: 1 } images || stage.Resources?.Images is not { Length: 1 } bound)
+        {
+            NoteKernelFallback(KernelKind.Image, "images");
+            return false;
+        }
+
+        // The request the dispatch would bind the image by. A descriptor that describes no texture is left to the
+        // dispatch, which binds it as null and says so.
+        ImageRequest request;
+        try
+        {
+            using (ImageRequestBuilders.RejectInvalidDescriptors())
+            {
+                request = ImageRequestBuilders.Texture(BoundImageWords(images[0], bound[0]), ShapeOf(images[0])).Request;
+                request.Description.Validate();
+            }
+        }
+        catch (TextureDescriptorRejectedException)
+        {
+            NoteKernelFallback(KernelKind.Image, "descriptor");
+            return false;
+        }
+
+        var address = request.Description.Data.Address;
+        var size = (ulong)request.Description.Data.Size;
+        IRenderHost host = this;
+        if (host.OwesStoresBeforePreparation)
+        {
+            // A store the host still owes these bytes came before the clear, and would land over it.
+            host.LandOwedStoresBeforePreparation([], [(address, size)]);
+        }
+
+        _ = EnsureCommandBuffer();
+        if (!_imageCache.TryClearDepthFromImageFill(in request, in fill, out var fallback))
+        {
+            NoteKernelFallback(KernelKind.Image, fallback ?? "other");
+            return false;
+        }
+
+        // As after the storage store it replaces (TryInterceptKernelFill).
+        _imageCache.ForgetStandingDccClaims(address, size);
+        NoteGuestMemoryWrite(address, size, MetalGpuWriteOrigin.Fill);
+        Interlocked.Increment(ref _imageFills);
+        return true;
+    }
+
     private bool TryInterceptKernelFill(KernelKind kind, ulong address, ulong size, ReadOnlySpan<byte> pattern)
     {
         _ = EnsureCommandBuffer();
@@ -206,6 +263,8 @@ internal sealed partial class MetalRenderHost
         var builder = new System.Text.StringBuilder()
             .Append(" fill_kernels=").Append(Interlocked.Exchange(ref _kernelFills, 0))
             .Append(" copy_kernels=").Append(Interlocked.Exchange(ref _kernelCopies, 0))
+            .Append(" image_fills=").Append(Interlocked.Exchange(ref _imageFills, 0))
+            .Append(" image_fill_twins=").Append(_imageCache.TakeFillTwinReleases())
             .Append(" fill_fallback=[");
         var first = true;
         foreach (var key in _kernelFillFallbacks.Keys.OrderBy(static key => key.Kind).ThenBy(static key => key.Reason, StringComparer.Ordinal))

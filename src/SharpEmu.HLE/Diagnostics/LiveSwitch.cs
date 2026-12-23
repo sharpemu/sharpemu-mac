@@ -234,6 +234,10 @@ public static class LiveSwitches
     // The open command buffer is committed once the GPU has run dry (MetalRenderHost.CommitIfGpuDry).
     public static readonly LiveSwitch CommitWhenGpuDry = Add(Flag("SHARPEMU_METAL_V2_COMMIT_WHEN_GPU_DRY"));
 
+    // A compute shader that stores one depth in every texel of a depth texture's colour twin is a clear of the depth
+    // texture (MetalImageCache.ImageFills).
+    public static readonly LiveSwitch ImageFills = Add(Flag("SHARPEMU_METAL_V2_IMAGE_FILLS"));
+
     // The idle nap of guest job workers (IdleNapExports): its length, and how long a worker that has started to nap goes
     // on spinning first. 0 = what the title patch asked for.
     public static readonly LiveSwitch IdleNapLength = Add(Microseconds("SHARPEMU_IDLE_NAP_LENGTH_US"));

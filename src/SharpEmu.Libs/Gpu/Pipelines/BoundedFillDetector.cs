@@ -548,7 +548,9 @@ public static class BoundedFillDetector
     private const uint Shift64 = 134;
     private const uint ZeroConstant = 128;
     private const uint NullScalar = 125;
-    private const uint MarkerRegister = 124;
+    internal const uint MarkerRegister = 124;
+    // VCC and every register past it: named registers a dispatch's user data and group ids never reach.
+    internal const uint FirstNamedScalar = 106;
     private const uint ThreadIndexRegister = 0;
 
     private enum VectorKind { GlobalIndex, OffsetIndex, Constant, Word, MaskedIndex, RemainderIndex, Loaded }
@@ -909,10 +911,10 @@ public static class BoundedFillDetector
         return fill;
     }
 
-    private static FillWord? ReadScalar(Dictionary<uint, FillWord?> scalars, uint register) =>
+    internal static FillWord? ReadScalar(Dictionary<uint, FillWord?> scalars, uint register) =>
         scalars.TryGetValue(register, out var word) ? word : new FillWord(FillWordSource.UserData, register, 0, 0);
 
-    private static bool TryLoad(Gen5ShaderInstruction instruction, Dictionary<uint, FillWord?> scalars)
+    internal static bool TryLoad(Gen5ShaderInstruction instruction, Dictionary<uint, FillWord?> scalars)
     {
         if (instruction.Control is not Gen5ScalarMemoryControl { DynamicOffsetRegister: null } control || control.ImmediateOffsetBytes < 0 ||
             instruction.Sources is not [{ Kind: Gen5OperandKind.ScalarRegister } resource, { Kind: Gen5OperandKind.EncodedConstant, Value: NullScalar or ZeroConstant }] ||
@@ -922,7 +924,7 @@ public static class BoundedFillDetector
         }
 
         FillWord first;
-        if (instruction.Opcode == "SBufferLoadDword")
+        if (instruction.Opcode.StartsWith("SBufferLoadDword", StringComparison.Ordinal))
         {
             for (var word = 0u; word < 4; word++)
             {
