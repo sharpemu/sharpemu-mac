@@ -91,7 +91,8 @@ public sealed class CmaskClearSceneTests(ITestOutputHelper output) : SceneTestBa
         var reads = Enumerable.Range(0, 3).Select(read =>
             Convert.ToHexString(rig.Read(seen + (ulong)(read * bytes), bytes).Distinct().ToArray()));
         Assert.Equal("FF 00 FF", string.Join(' ', reads));
-        Assert.Equal(0, rig.Host.ImageCache.TakeCmaskUnsettled());
+        // A known fill is not waited for.
+        Assert.Equal((0, 0), (rig.Host.ImageCache.TakeCmaskUnsettled(), rig.Host.ImageCache.TakeCmaskWaits()));
         Assert.Equal((Drawn * Drawn, (int)(Size * height) - (Drawn * Drawn), 0), Count(rig, target, height));
     }
 
