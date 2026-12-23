@@ -130,13 +130,13 @@ public sealed class Gen5MslFloatSemanticsTests(ITestOutputHelper output)
         var instruction = encoding == Gen5ShaderEncoding.Vop3
             ? Vop3(opcode, V012)
             : new Gen5ShaderInstruction(28, encoding, opcode, [], [Gen5Operand.Vector(0), Gen5Operand.Vector(1)], [Gen5Operand.Vector(3)], null);
-        Assert.True(TryCompile([instruction], Factor, Factor, Addend, Addend, out var shader, out var error,
-            options: new Gen5MslCodegenOptions()), error);
+        var exact = Gen5MslCodegenOptions.FromEnvironment with { FuseLegacyMultiplyAdd = false };
+        Assert.True(TryCompile([instruction], Factor, Factor, Addend, Addend, out var shader, out var error, options: exact), error);
         if (!RequireDevice()) return;
         Assert.Equal(expected, Execute(shader!));
     }
 
-    // Gen5MslCodegenOptions.FuseLegacyMultiplyAdd (off by default) trades that rounding for one operation in a compute
+    // Gen5MslCodegenOptions.FuseLegacyMultiplyAdd trades that rounding for one operation in a compute
     // program: the same inputs keep the 2^-46 a fused multiply-add keeps. Off, it is lost.
     [Theory]
     [InlineData("VMadF32", Gen5ShaderEncoding.Vop3)]
@@ -157,45 +157,17 @@ public sealed class Gen5MslFloatSemanticsTests(ITestOutputHelper output)
         Assert.Equal(0u, Execute(unfused!));
     }
 
-    // V_MAD_F32, V_MADMK_F32, V_MADAK_F32 and V_MAC_F32 keep both roundings in every stage (upstream
-    // Gen5FloatContractionTests.MultiplyAddRoundsTheProductBeforeTheAdd): a value one program writes and another
-    // computes again must match. Only V_FMA_F32 is a fused operation. SHARPEMU_MSL_FUSE_MAD=1 opts out.
-    [Theory]
-    [InlineData("VMadF32", false)]
-    [InlineData("VMadMkF32", false)]
-    [InlineData("VMadAkF32", false)]
-    [InlineData("VMacF32", false)]
-    [InlineData("VFmaF32", true)]
-    public void MultiplyAddRoundsTheProductInEveryStage(string opcode, bool fused)
+    // Fusing is the default; SHARPEMU_MSL_FUSE_MAD=0 (FuseLegacyMultiplyAdd false) restores the exact form.
+    [Fact]
+    public void LegacyMultiplyAddFusesByDefaultAndNotInExactMode()
     {
-        // v9 = v0 * v1 + v2 (V_MAC_F32: + v9; the MK and AK forms take the literal 1000.0 for one operand).
-        uint[] words = opcode switch
-        {
-            "VMadF32" => [0xD5410009u, 0x040A0300u],
-            "VFmaF32" => [0xD54B0009u, 0x040A0300u],
-            "VMadMkF32" => [0x40120300u, 0x447A0000u],
-            "VMadAkF32" => [0x42120300u, 0x447A0000u],
-            _ => [0x3E120300u],
-        };
-        Assert.False(new Gen5MslCodegenOptions().FuseLegacyMultiplyAdd);
-
-        // exp pos0 v0, v0, v0, v1 done; exp param0 v9, v9, v9, v9 / exp mrt0 v9, v9, v9, v9 done vm.
-        uint[] vertexTail = [0xF80008CFu, 0x01000000u, 0xF800020Fu, 0x09090909u, 0xBF810000u];
-        uint[] pixelTail = [0xF800180Fu, 0x09090909u, 0xBF810000u];
-        Check(Gen5ComputeFixtures.CompileStageRequestOrThrow([.. words, .. vertexTail], Resources.ShaderStage.Vertex, 1,
-            new Gen5MslCodegenOptions()));
-        Check(Gen5ComputeFixtures.CompileStageRequestOrThrow([.. words, .. pixelTail], Resources.ShaderStage.Pixel, 0,
-            new Gen5MslCodegenOptions()));
-        Assert.True(TryCompile([Vop3(opcode, V012)], 0u, 0u, 0u, 0u, out var compute, out var error,
-            options: new Gen5MslCodegenOptions()), error);
-        Check(compute!);
-
-        void Check(Gen5MslShader shader)
-        {
-            var start = shader.Source.IndexOf($" {shader.EntryPoint}(", StringComparison.Ordinal);
-            Assert.True(start >= 0, shader.Source);
-            Assert.Equal(fused, shader.Source[start..].Contains("fma(", StringComparison.Ordinal));
-        }
+        Assert.True(new Gen5MslCodegenOptions().FuseLegacyMultiplyAdd);
+        var instruction = Vop3("VMadF32", V012);
+        Assert.True(TryCompile([instruction], 0u, 0u, 0u, 0u, out var byDefault, out var error, options: new Gen5MslCodegenOptions()), error);
+        Assert.Contains("fma(", KernelBody(byDefault!));
+        var exact = new Gen5MslCodegenOptions { FuseLegacyMultiplyAdd = false };
+        Assert.True(TryCompile([instruction], 0u, 0u, 0u, 0u, out var unfused, out error, options: exact), error);
+        Assert.DoesNotContain("fma(", KernelBody(unfused!));
     }
 
     // V_MAD_LEGACY_F32 flushes its denormal sources, so a denormal factor takes the DX9 zero

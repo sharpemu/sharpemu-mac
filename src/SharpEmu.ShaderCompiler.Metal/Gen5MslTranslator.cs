@@ -357,8 +357,8 @@ public static partial class Gen5MslTranslator
         private bool _validMaskFromExec;
         private readonly bool _pixelDepthExport;
 
-        // Where SHARPEMU_MSL_FUSE_MAD=1 may trade the guest's rounding for speed: nothing the program computes is
-        // itself a position or a depth.
+        // Where a program may trade the guest's rounding for speed: nothing it computes is a position or a
+        // depth that another program must reproduce bit for bit.
         private bool FusesLegacyMultiplyAdd => _options.FuseLegacyMultiplyAdd &&
             ((_stage == Gen5MslStage.Compute && _request.Tessellation is null) ||
              (_stage == Gen5MslStage.Pixel && !_pixelDepthExport));
