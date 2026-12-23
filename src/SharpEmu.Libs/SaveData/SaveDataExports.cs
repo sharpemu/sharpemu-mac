@@ -61,6 +61,9 @@ public static class SaveDataExports
     private const int TransactionResourceMaxCount = 16;
     // Emulator guard against corrupt or misread sizes, not a platform limit.
     private const ulong SaveDataMemoryMaxSize = 64UL * 1024 * 1024;
+    private const uint SaveDataMemorySlots = 4;
+    private const ulong SaveDataMemoryDataSize = 0x40;
+    private const ulong SaveDataIconMaxSize = 16UL * 1024 * 1024;
     private static readonly object _stateGate = new();
     private static readonly Dictionary<int, string> _preparedTransactionResources = [];
     private const uint UmountModeCommit = 1u << 0;
@@ -595,7 +598,7 @@ public static class SaveDataExports
         {
             if (write)
             {
-                var length = checked((int)Math.Min(bufferSize, (ulong)16 * 1024 * 1024));
+                var length = checked((int)Math.Min(bufferSize, SaveDataIconMaxSize));
                 var bytes = ArrayPool<byte>.Shared.Rent(length);
                 try
                 {
@@ -848,7 +851,7 @@ public static class SaveDataExports
             {
                 foreach (var dir in Directory.EnumerateDirectories(titleRoot))
                 {
-                    if (!string.Equals(Path.GetFileName(dir), "sce_sdmemory", StringComparison.Ordinal))
+                    if (!Path.GetFileName(dir).StartsWith("sce_", StringComparison.OrdinalIgnoreCase))
                     {
                         count++;
                     }
@@ -1777,17 +1780,19 @@ public static class SaveDataExports
     private static string ResolveTitleSaveRoot(int userId, string titleId) =>
         SaveDataStorage.TitleRoot(ResolveSaveDataRoot(), titleId);
 
-    private static string ResolveSaveDataMemoryPath(int userId) =>
-        SaveDataStorage.MemoryPath(ResolveTitleSaveRoot(userId, ResolveConfiguredTitleId()));
+    private static string ResolveSaveDataMemoryPath(int userId, uint slotId = 0) =>
+        SaveDataStorage.MemoryPath(ResolveTitleSaveRoot(userId, ResolveConfiguredTitleId()), slotId);
 
-    private static bool TryReadMemoryData(
-        CpuContext ctx, ulong address, out ulong buffer, out ulong size, out ulong offset)
+    private readonly record struct MemoryData(ulong Buffer, ulong Size, ulong Offset);
+
+    private static bool TryReadMemoryData(CpuContext ctx, ulong address, out MemoryData data)
     {
-        size = 0;
-        offset = 0;
-        return ctx.TryReadUInt64(address, out buffer) &&
+        ulong size = 0, offset = 0;
+        var read = ctx.TryReadUInt64(address, out var buffer) &&
             ctx.TryReadUInt64(address + 0x08, out size) &&
             ctx.TryReadUInt64(address + 0x10, out offset);
+        data = new MemoryData(buffer, size, offset);
+        return read;
     }
 
     private static string ResolveSaveDataRoot()
@@ -2169,8 +2174,9 @@ public static class SaveDataExports
         return ctx.SetReturn(0);
     }
 
-    // Save data memory: a small per-user blob titles read and write without
-    // mounting anything, backed by one zero-filled file per user and title.
+    // Save data memory: small per-user blobs titles read and write without
+    // mounting anything, backed by one zero-filled file per title and slot.
+    // SceSaveDataMemorySetup2: option, userId, memorySize, iconMemorySize, initParam*, initIcon*, slotId.
     [SysAbiExport(
         Nid = "oQySEUfgXRA",
         ExportName = "sceSaveDataSetupSaveDataMemory2",
@@ -2186,12 +2192,17 @@ public static class SaveDataExports
         }
 
         if (!TryReadInt32(ctx, paramAddress + 0x04, out var userId) ||
-            !ctx.TryReadUInt64(paramAddress + 0x08, out var memorySize))
+            !ctx.TryReadUInt64(paramAddress + 0x08, out var memorySize) ||
+            !ctx.TryReadUInt64(paramAddress + 0x18, out var initParamAddress) ||
+            !ctx.TryReadUInt64(paramAddress + 0x20, out var initIconAddress) ||
+            !ctx.TryReadUInt32(paramAddress + 0x28, out var slotId))
         {
             return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
-        return SetupSaveDataMemoryCore(ctx, userId, memorySize, resultAddress, "memory-setup2");
+        return SetupSaveDataMemoryCore(
+            ctx, userId, memorySize, resultAddress, "memory-setup2", initParamAddress, initIconAddress, slotId,
+            initOnly: true);
     }
 
     private static int SetupSaveDataMemoryCore(
@@ -2200,24 +2211,27 @@ public static class SaveDataExports
         ulong memorySize,
         ulong resultAddress,
         string traceOp,
-        ulong paramAddress = 0)
+        ulong paramAddress = 0,
+        ulong iconAddress = 0,
+        uint slotId = 0,
+        bool initOnly = false)
     {
-        if (userId < 0 || memorySize == 0 || memorySize > SaveDataMemoryMaxSize)
+        if (userId < 0 || memorySize == 0 || memorySize > SaveDataMemoryMaxSize || slotId >= SaveDataMemorySlots)
         {
             return ctx.SetReturn(OrbisSaveDataErrorParameter);
         }
 
         // Read the optional param before any setup side effect so a faulted
         // pointer cannot leave created or grown state behind.
-        var rawParam = paramAddress != 0 ? new byte[SaveDataParamSize] : null;
-        if (rawParam is not null && !ctx.Memory.TryRead(paramAddress, rawParam))
+        if (!TryReadMemoryParam(ctx, paramAddress, out var rawParam) ||
+            !TryReadMemoryIcon(ctx, iconAddress, out var icon))
         {
             return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
         try
         {
-            var path = ResolveSaveDataMemoryPath(userId);
+            var path = ResolveSaveDataMemoryPath(userId, slotId);
             using (var operation = BeginSlotOperation(Path.GetDirectoryName(path)!))
             {
                 var backing = new FileInfo(path);
@@ -2237,13 +2251,13 @@ public static class SaveDataExports
                     stream.SetLength((long)memorySize);
                 }
 
-                if (rawParam is not null)
+                if (!initOnly || existedSize == 0)
                 {
-                    WriteParamMetadata(operation.SlotDir, rawParam);
+                    WriteMemoryMetadata(operation.SlotDir, rawParam, icon);
                 }
 
                 lock (_mountGate) _memorySlots.Add(operation.SlotDir);
-                TraceSaveData($"{traceOp} user={userId} size=0x{memorySize:X} existed=0x{existedSize:X}");
+                TraceSaveData($"{traceOp} user={userId} slot={slotId} size=0x{memorySize:X} existed=0x{existedSize:X}");
             }
 
             return ctx.SetReturn(0);
@@ -2290,17 +2304,18 @@ public static class SaveDataExports
             return ctx.SetReturn(OrbisSaveDataErrorParameter);
         }
 
-        if (!TryReadInt32(ctx, syncAddress, out var userId))
+        if (!TryReadInt32(ctx, syncAddress, out var userId) ||
+            !ctx.TryReadUInt32(syncAddress + 0x04, out var slotId))
         {
             return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
-        if (userId < 0)
+        if (userId < 0 || slotId >= SaveDataMemorySlots)
         {
             return ctx.SetReturn(OrbisSaveDataErrorParameter);
         }
 
-        if (!File.Exists(ResolveSaveDataMemoryPath(userId)))
+        if (!File.Exists(ResolveSaveDataMemoryPath(userId, slotId)))
         {
             return ctx.SetReturn(OrbisSaveDataErrorMemoryNotReady);
         }
@@ -2313,108 +2328,110 @@ public static class SaveDataExports
             EventTypeSaveDataMemorySyncEnd,
             userId,
             ResolveConfiguredTitleId(),
-            "sce_sdmemory");
+            SaveDataStorage.MemorySlotName(slotId));
         return ctx.SetReturn(0);
     }
 
     private static int TransferSaveDataMemoryDirect(CpuContext ctx, bool write)
     {
         var userId = unchecked((int)ctx[CpuRegister.Rdi]);
-        var bufAddress = ctx[CpuRegister.Rsi];
-        var bufSize = ctx[CpuRegister.Rdx];
-        var offset = ctx[CpuRegister.Rcx];
+        var data = new MemoryData(ctx[CpuRegister.Rsi], ctx[CpuRegister.Rdx], ctx[CpuRegister.Rcx]);
         return TransferSaveDataMemoryCore(
-            ctx, userId, hasData: true, bufAddress, bufSize, offset, write, write ? "memory-set" : "memory-get");
+            ctx, userId, slotId: 0, [data], paramAddress: 0, iconAddress: 0, write, write ? "memory-set" : "memory-get");
     }
 
     private static int TransferSaveDataMemory(CpuContext ctx, bool write)
     {
+        // SceSaveDataMemorySet2: userId, data*, param*, icon*, dataNum@0x20, slotId@0x24.
+        // SceSaveDataMemoryGet2: the same pointers, then slotId@0x20; it has a single data entry.
+        // Each pointer may be null.
         var requestAddress = ctx[CpuRegister.Rdi];
         if (requestAddress == 0)
         {
             return ctx.SetReturn(OrbisSaveDataErrorParameter);
         }
 
+        var dataCount = 1u;
         if (!TryReadInt32(ctx, requestAddress, out var userId) ||
-            !ctx.TryReadUInt64(requestAddress + 0x08, out var dataAddress))
+            !ctx.TryReadUInt64(requestAddress + 0x08, out var dataAddress) ||
+            !ctx.TryReadUInt64(requestAddress + 0x10, out var paramAddress) ||
+            !ctx.TryReadUInt64(requestAddress + 0x18, out var iconAddress) ||
+            (write && !ctx.TryReadUInt32(requestAddress + 0x20, out dataCount)) ||
+            !ctx.TryReadUInt32(requestAddress + (write ? 0x24u : 0x20u), out var slotId))
         {
             return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
-        ulong bufAddress = 0;
-        ulong bufSize = 0;
-        ulong offset = 0;
-        if (dataAddress != 0 &&
-            !TryReadMemoryData(ctx, dataAddress, out bufAddress, out bufSize, out offset))
+        var data = new List<MemoryData>();
+        for (ulong index = 0; dataAddress != 0 && index < Math.Max(dataCount, 1); index++)
         {
-            return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            if (!TryReadMemoryData(ctx, dataAddress + index * SaveDataMemoryDataSize, out var entry))
+            {
+                return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            }
+
+            data.Add(entry);
         }
 
         return TransferSaveDataMemoryCore(
-            ctx, userId, hasData: dataAddress != 0, bufAddress, bufSize, offset, write, write ? "memory-set2" : "memory-get2");
+            ctx, userId, slotId, data, paramAddress, iconAddress, write, write ? "memory-set2" : "memory-get2");
     }
 
     private static int TransferSaveDataMemoryCore(
         CpuContext ctx,
         int userId,
-        bool hasData,
-        ulong bufAddress,
-        ulong bufSize,
-        ulong offset,
+        uint slotId,
+        IReadOnlyList<MemoryData> data,
+        ulong paramAddress,
+        ulong iconAddress,
         bool write,
         string traceOp)
     {
-        if (userId < 0)
+        if (userId < 0 || slotId >= SaveDataMemorySlots)
         {
             return ctx.SetReturn(OrbisSaveDataErrorParameter);
         }
 
         try
         {
-            var path = ResolveSaveDataMemoryPath(userId);
-            using (BeginSlotOperation(Path.GetDirectoryName(path)!))
+            var path = ResolveSaveDataMemoryPath(userId, slotId);
+            using (var operation = BeginSlotOperation(Path.GetDirectoryName(path)!))
             {
                 if (!File.Exists(path))
                 {
                     return ctx.SetReturn(OrbisSaveDataErrorMemoryNotReady);
                 }
 
-                if (!hasData)
-                {
-                    return ctx.SetReturn(0);
-                }
-
                 using var stream = new FileStream(
                     path, FileMode.Open, write ? FileAccess.ReadWrite : FileAccess.Read);
                 var length = (ulong)stream.Length;
-                if (bufAddress == 0 || bufSize > length || offset > length - bufSize)
+                foreach (var entry in data)
+                {
+                    if (entry.Buffer == 0 || entry.Size > length || entry.Offset > length - entry.Size)
+                    {
+                        return ctx.SetReturn(OrbisSaveDataErrorParameter);
+                    }
+                }
+
+                ulong total = 0;
+                foreach (var entry in data)
+                {
+                    total += entry.Size;
+                }
+
+                if (total > int.MaxValue)
                 {
                     return ctx.SetReturn(OrbisSaveDataErrorParameter);
                 }
 
-                // The guarded file length bounds bufSize, so one rented buffer
-                // covers the transfer and a guest fault never partially writes.
-                var buffer = ArrayPool<byte>.Shared.Rent((int)Math.Max(bufSize, 1));
+                var buffer = ArrayPool<byte>.Shared.Rent((int)Math.Max(total, 1));
                 try
                 {
-                    var span = buffer.AsSpan(0, (int)bufSize);
-                    stream.Seek((long)offset, SeekOrigin.Begin);
-                    if (write)
+                    if (!(write
+                        ? TryStoreMemory(ctx, stream, operation.SlotDir, data, buffer, paramAddress, iconAddress)
+                        : TryLoadMemory(ctx, stream, operation.SlotDir, data, buffer, paramAddress, iconAddress)))
                     {
-                        if (!ctx.Memory.TryRead(bufAddress, span))
-                        {
-                            return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
-                        }
-
-                        stream.Write(span);
-                    }
-                    else
-                    {
-                        stream.ReadExactly(span);
-                        if (!ctx.Memory.TryWrite(bufAddress, span))
-                        {
-                            return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
-                        }
+                        return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
                     }
                 }
                 finally
@@ -2422,7 +2439,8 @@ public static class SaveDataExports
                     ArrayPool<byte>.Shared.Return(buffer);
                 }
 
-                TraceSaveData($"{traceOp} user={userId} offset=0x{offset:X} size=0x{bufSize:X}");
+                TraceSaveData(
+                    $"{traceOp} user={userId} slot={slotId} entries={data.Count} param={paramAddress != 0} icon={iconAddress != 0}");
                 return ctx.SetReturn(0);
             }
         }
@@ -2434,6 +2452,117 @@ public static class SaveDataExports
             }
 
             return ctx.SetReturn(OrbisSaveDataErrorInternal);
+        }
+    }
+
+    // Everything the guest passed is read before the save changes, so a fault leaves it whole.
+    private static bool TryStoreMemory(
+        CpuContext ctx, FileStream stream, string slotDir, IReadOnlyList<MemoryData> data, byte[] buffer,
+        ulong paramAddress, ulong iconAddress)
+    {
+        var position = 0;
+        foreach (var entry in data)
+        {
+            if (!ctx.Memory.TryRead(entry.Buffer, buffer.AsSpan(position, (int)entry.Size)))
+            {
+                return false;
+            }
+
+            position += (int)entry.Size;
+        }
+
+        if (!TryReadMemoryParam(ctx, paramAddress, out var rawParam) || !TryReadMemoryIcon(ctx, iconAddress, out var icon))
+        {
+            return false;
+        }
+
+        position = 0;
+        foreach (var entry in data)
+        {
+            stream.Seek((long)entry.Offset, SeekOrigin.Begin);
+            stream.Write(buffer, position, (int)entry.Size);
+            position += (int)entry.Size;
+        }
+
+        WriteMemoryMetadata(slotDir, rawParam, icon);
+        return true;
+    }
+
+    private static bool TryLoadMemory(
+        CpuContext ctx, FileStream stream, string slotDir, IReadOnlyList<MemoryData> data, byte[] buffer,
+        ulong paramAddress, ulong iconAddress)
+    {
+        foreach (var entry in data)
+        {
+            var block = buffer.AsSpan(0, (int)entry.Size);
+            stream.Seek((long)entry.Offset, SeekOrigin.Begin);
+            stream.ReadExactly(block);
+            if (!ctx.Memory.TryWrite(entry.Buffer, block))
+            {
+                return false;
+            }
+        }
+
+        return (paramAddress == 0 || ctx.Memory.TryWrite(
+                paramAddress, BuildParam(SaveDataStorage.ReadMetadata(slotDir), File.GetLastWriteTimeUtc(stream.Name)))) &&
+            (iconAddress == 0 || TryWriteMemoryIcon(ctx, iconAddress, slotDir));
+    }
+
+    private static bool TryReadMemoryParam(CpuContext ctx, ulong address, out byte[]? raw)
+    {
+        raw = address != 0 ? new byte[SaveDataParamSize] : null;
+        return raw is null || ctx.Memory.TryRead(address, raw);
+    }
+
+    // SceSaveDataIcon: buffer, buffer size, data size (written by a get).
+    private static bool TryReadMemoryIcon(CpuContext ctx, ulong address, out byte[]? icon)
+    {
+        icon = null;
+        if (address == 0)
+        {
+            return true;
+        }
+
+        if (!ctx.TryReadUInt64(address, out var buffer) || !ctx.TryReadUInt64(address + 0x08, out var size))
+        {
+            return false;
+        }
+
+        if (buffer == 0 || size == 0)
+        {
+            return true;
+        }
+
+        icon = new byte[Math.Min(size, SaveDataIconMaxSize)];
+        return ctx.Memory.TryRead(buffer, icon);
+    }
+
+    private static bool TryWriteMemoryIcon(CpuContext ctx, ulong address, string slotDir)
+    {
+        if (!ctx.TryReadUInt64(address, out var buffer) || !ctx.TryReadUInt64(address + 0x08, out var size))
+        {
+            return false;
+        }
+
+        var iconPath = SaveDataStorage.IconPath(slotDir);
+        var icon = File.Exists(iconPath) ? File.ReadAllBytes(iconPath) : [];
+        var copy = icon.AsSpan(0, (int)Math.Min((ulong)icon.Length, size));
+        return (buffer == 0 || copy.IsEmpty || ctx.Memory.TryWrite(buffer, copy)) &&
+            ctx.TryWriteUInt64(address + 0x10, (ulong)icon.Length);
+    }
+
+    private static void WriteMemoryMetadata(string slotDir, byte[]? rawParam, byte[]? icon)
+    {
+        if (rawParam is not null)
+        {
+            WriteParamMetadata(slotDir, rawParam);
+        }
+
+        if (icon is not null)
+        {
+            var iconPath = SaveDataStorage.IconPath(slotDir);
+            Directory.CreateDirectory(Path.GetDirectoryName(iconPath)!);
+            File.WriteAllBytes(iconPath, icon);
         }
     }
 }
