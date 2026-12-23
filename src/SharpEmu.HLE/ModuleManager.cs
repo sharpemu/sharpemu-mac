@@ -14,6 +14,11 @@ public sealed class ModuleManager : IModuleManager
     private readonly ConcurrentDictionary<string, ExportedFunction> _exportNameTable = new(StringComparer.Ordinal);
     private readonly object _registrationGate = new();
     private readonly HashSet<Assembly> _warmupAssemblies = new();
+
+    // Handlers of an assembly with HleWarmupAttribute: their outermost classes, closures included, and what it names.
+    private readonly HashSet<Type> _warmupHandlers = new();
+    private readonly HashSet<Assembly> _warmupReachable = new();
+    private readonly HashSet<(Assembly Assembly, string? Namespace)> _warmupNamespaces = new();
     private bool _isFrozen;
 
     public int RegisterExports(IReadOnlyList<ExportedFunction> exports)
@@ -40,13 +45,38 @@ public sealed class ModuleManager : IModuleManager
                 _exportNameTable.TryAdd(export.Name, export);
                 // The warm sweep in Freeze() covers every assembly that contributed a
                 // handler (generated thunks resolve to their home assembly too).
-                _warmupAssemblies.Add(export.Function.Method.Module.Assembly);
+                AddToWarmup(export.Function.Method);
                 registeredCount++;
             }
 
             return registeredCount;
         }
     }
+
+    // Caller holds the gate.
+    private void AddToWarmup(MethodInfo handler)
+    {
+        var assembly = handler.Module.Assembly;
+        if (handler.DeclaringType is not { } type || assembly.GetCustomAttribute<HleWarmupAttribute>() is not { } warmup)
+        {
+            _warmupAssemblies.Add(assembly);
+            return;
+        }
+
+        while (type.DeclaringType is { } outer)
+        {
+            type = outer;
+        }
+
+        if (_warmupHandlers.Add(type))
+        {
+            _warmupReachable.UnionWith(warmup.Reachable.Select(static reachable => reachable.Assembly));
+            _warmupNamespaces.UnionWith(warmup.Namespaces.Select(static named => (named.Assembly, named.Namespace)));
+        }
+    }
+
+    /// <summary>The types and methods the last <see cref="Freeze"/> warmed.</summary>
+    internal (int Types, int Methods) Warmed { get; private set; }
 
     public void Freeze()
     {
@@ -63,13 +93,15 @@ public sealed class ModuleManager : IModuleManager
     private void WarmHleTypeInitializers()
     {
         Assembly[] assemblies;
+        Type[] handlers, named;
         lock (_registrationGate)
         {
-            assemblies = new Assembly[_warmupAssemblies.Count];
-            _warmupAssemblies.CopyTo(assemblies);
+            assemblies = [.. WithGuestReachableDependencies([.. _warmupAssemblies]).Union(_warmupReachable)];
+            handlers = [.. _warmupHandlers.SelectMany(WithNestedTypes)];
+            named = [.. _warmupNamespaces.Where(part => !assemblies.Contains(part.Assembly))
+                .SelectMany(static part => TypesOf(part.Assembly).Where(type => type.Namespace == part.Namespace))];
         }
 
-        assemblies = WithGuestReachableDependencies(assemblies);
         var bclWarmed = WarmFrameworkTypeInitializers();
 
         var warmed = 0;
@@ -78,18 +110,8 @@ public sealed class ModuleManager : IModuleManager
         var jitFailed = 0;
         var methods = new List<MethodBase>();
         var failures = new List<string>();
-        foreach (var assembly in assemblies)
+        foreach (var types in assemblies.Select(TypesOf).Append(handlers).Append(named))
         {
-            Type[] types;
-            try
-            {
-                types = assembly.GetTypes();
-            }
-            catch (ReflectionTypeLoadException ex)
-            {
-                types = ex.Types.Where(t => t is not null).ToArray()!;
-            }
-
             const BindingFlags allMembers = BindingFlags.Public | BindingFlags.NonPublic |
                 BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
 
@@ -157,6 +179,7 @@ public sealed class ModuleManager : IModuleManager
 
         Console.Error.WriteLine(
             $"[HLE] Warmed {warmed} type initializers ({failed} threw) + JIT-compiled {jitted} methods ({jitFailed} skipped) across {assemblies.Length} HLE assemblies, plus {bclWarmed} framework type initializers.");
+        Warmed = (warmed, jitted);
         foreach (var failure in failures)
         {
             Console.Error.WriteLine($"[HLE][WARN] Type initializer threw during warm-up: {failure}");
@@ -164,6 +187,21 @@ public sealed class ModuleManager : IModuleManager
     }
 
     private const int MaxReportedInitializerFailures = 8;
+
+    private static Type[] TypesOf(Assembly assembly)
+    {
+        try
+        {
+            return assembly.GetTypes();
+        }
+        catch (ReflectionTypeLoadException ex)
+        {
+            return ex.Types.Where(t => t is not null).ToArray()!;
+        }
+    }
+
+    private static IEnumerable<Type> WithNestedTypes(Type type) =>
+        type.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic).SelectMany(WithNestedTypes).Prepend(type);
 
     // Framework .cctors too (but not JIT — the BCL is too large).
     private static int WarmFrameworkTypeInitializers()
