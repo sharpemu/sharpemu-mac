@@ -84,7 +84,7 @@ public sealed class EmittedStubLayoutTests
                     DirectExecutionBackend.GuestFastPathStub.ProcessTimeMicroseconds;
                 yield return ($"fast path {kind}", clock
                     ? DirectExecutionBackend.EmitGuestClockStub(kind, clocks, Trampoline)
-                    : DirectExecutionBackend.EmitGuestFastPathStub(kind, 40, Trampoline), 256);
+                    : DirectExecutionBackend.EmitGuestFastPathStub(kind, 40, Trampoline, 0x7777_3000), (int)DirectExecutionBackend.FastPathStubAllocationSize);
             }
         }
     }

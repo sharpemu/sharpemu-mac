@@ -114,11 +114,9 @@ public sealed unsafe partial class DirectExecutionBackend
 		return null;
 	}
 
-	// The prefix asks ReadOnlyPageMap, which PageGuard fills in the process that owns it. On macOS that is the GPU host
-	// process (the split is the default), so the guest's copy of the map stays empty: the prefix would only add a scan of
-	// it to every copy, and a map of 64 MiB. Left out, the map is never allocated and PageGuard's notes cost one test.
-	// In one process (SHARPEMU_GPU_PROCESS=0) the map is filled, but the copy the prefix asks for (TryWriteProtected)
-	// writes the backing alias without the ordinary-write admission and the single-copy restore a macOS backing needs.
+	// Off on macOS, whose own stubs answer first and test GuestCopyWatchMap (WithCopyWatchTest). The prefix asks
+	// ReadOnlyPageMap, which stays empty under the GPU process, and the copy it asks for (TryWriteProtected) writes the
+	// backing alias without the ordinary-write admission and the single-copy restore a macOS backing needs.
 	// The prefix also gives the offset of the instruction after its own call, which AsInstalled moves where it rewrites a stub.
 	internal static bool CopyReleasePrefixSupported =>
 		PlatformHas(DirectExecutionCapabilities.GuestCopyReleasePrefix) && !GuestAddressWindow.Enabled;
