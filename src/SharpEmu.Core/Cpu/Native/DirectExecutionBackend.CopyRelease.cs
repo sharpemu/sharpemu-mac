@@ -22,6 +22,11 @@ public sealed unsafe partial class DirectExecutionBackend
 	internal const ulong CopyRequestRunStub = 0;
 	internal const ulong CopyRequestDone = 1;
 
+	// R8 of a request. CopyRequestThroughExport is the one of the stubs with GuestCopyWatchMap's test: the export makes the
+	// copy and answers with the destination, unless the guest may not make it.
+	internal const ulong CopyRequestFill = 1;
+	internal const ulong CopyRequestThroughExport = 2;
+
 	// The stub with the destination test in front. returnOffset is the offset of the instruction after the call.
 	// The test reads RDI and RDX only, so it serves the copies (destination, source, length) and the fill (destination,
 	// value, length) alike, and it changes only registers the stubs themselves overwrite (RAX, RCX, R8-R11). The
@@ -92,6 +97,14 @@ public sealed unsafe partial class DirectExecutionBackend
 		returnOffset = checked((int)result.GetLabelRIP(resume));
 		return writer.Bytes;
 	}
+
+	/// <summary>
+	/// Whether the guest may make a request's copy or fill itself. The export would make it through the backing, past the
+	/// protection the guest gave its pages, and the guest would miss the fault it may have set them up for.
+	/// </summary>
+	internal static bool GuestMayCopy(nint argPackPtr) =>
+		GuestGpuMemoryHook.Current is not { } memory || memory.GuestPermitsCopy(*(ulong*)argPackPtr, *(ulong*)(argPackPtr + 8),
+			*(ulong*)(argPackPtr + 16), fill: (*(ulong*)(argPackPtr + 32) & CopyRequestFill) != 0);
 
 	private static ulong ReleaseCopyDestination(nint argPackPtr)
 	{

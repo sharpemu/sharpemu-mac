@@ -331,6 +331,11 @@ public sealed unsafe partial class DirectExecutionBackend
 
 		FlushInstructionCache(GetCurrentProcess(), memory, (nuint)code.Count);
 		address = (nint)memory;
+		if (kind is GuestFastPathStub.MemoryCopy or GuestFastPathStub.MemorySet && CallReturnOffset(code) is not 0 and var requestReturn)
+		{
+			_copyReleaseReturns[(ulong)address + (ulong)requestReturn] = 0;
+		}
+
 		_importHandlerTrampolines.Add(address);
 		_guestFastPathStubCount++;
 		if (kind == GuestFastPathStub.ConstantZero)
@@ -366,7 +371,8 @@ public sealed unsafe partial class DirectExecutionBackend
 			var copy = kind == GuestFastPathStub.MemoryCopy
 				? EmitGuestRosettaMemoryCopyStub(fallbackTrampoline)
 				: EmitGuestRosettaMemorySetStub(fallbackTrampoline);
-			return copyWatchCell == 0 ? copy : WithCopyWatchTest(copy, fallbackTrampoline, copyWatchCell);
+			return copyWatchCell == 0 ? copy
+				: WithCopyWatchTest(copy, kind == GuestFastPathStub.MemorySet, fallbackTrampoline, copyWatchCell);
 		}
 
 		if (kind == GuestFastPathStub.ConstantZero)
