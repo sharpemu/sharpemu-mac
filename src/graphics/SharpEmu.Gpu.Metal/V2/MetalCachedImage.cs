@@ -652,6 +652,9 @@ internal sealed partial class MetalCachedImage : IDisposable
     /// </summary>
     public bool DeviceCopiedSinceRefresh;
 
+    /// <summary>The texture whose levels the guest had unmapped were zeroed (MetalImageCache.UnmappedLevels.cs), or 0.</summary>
+    public nint ZeroedLevelsTexture;
+
     /// <summary>The most stale runs, and the most published runs, an image holds apart with run sets on.</summary>
     public const int MaxRuns = 4;
 

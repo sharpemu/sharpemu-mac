@@ -331,6 +331,29 @@ public sealed unsafe class SplitInProcessTests
         }
     }
 
+    // The GPU process's image cache tells a level the guest unmapped from memory that was never mapped by these notes.
+    [MacOSFact]
+    public void MapsAndUnmapsReachTheGpuSidesImageStoreInOrder()
+    {
+        using var split = new InProcessSplit();
+        var address = split.Guest.Address;
+        var second = address + SharedGuestMemory.Chunk;
+        split.GuestMemory.Register(address, 2 * SharedGuestMemory.Chunk, ReadWrite);
+        split.GuestMemory.Unregister(second, 2 * SharedGuestMemory.Chunk);
+        split.GuestMemory.Register(second, SharedGuestMemory.Chunk, ReadWrite);
+
+        // Only the part of the unmapped range that was mapped loses backing.
+        Assert.Equal(
+            [
+                ("mapped", address, 2 * SharedGuestMemory.Chunk),
+                ("unbacked", second, SharedGuestMemory.Chunk),
+                ("unregister", second, 2 * SharedGuestMemory.Chunk),
+                ("mapped", second, SharedGuestMemory.Chunk),
+            ],
+            split.GpuStore.Calls.Where(call => call.Call is "mapped" or "unbacked" or "unregister")
+                .Select(call => (call.Call, call.Address, call.Size)));
+    }
+
     [MacOSFact]
     public void AReservedDisplayBufferCannotCrossBridgeInstances() => CheckReservationInvalidation(crossBridge: true);
 

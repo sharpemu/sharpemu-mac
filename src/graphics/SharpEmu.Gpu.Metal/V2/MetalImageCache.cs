@@ -3616,7 +3616,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return;
         }
 
-        if (TryRefreshDirtyRun(image, reads))
+        if (TryRefreshHeldLevels(image) || TryRefreshDirtyRun(image, reads))
         {
             return;
         }

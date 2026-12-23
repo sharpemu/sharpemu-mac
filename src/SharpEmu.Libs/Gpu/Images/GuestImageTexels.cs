@@ -21,7 +21,9 @@ public static class GuestImageTexels
     /// Whether the texels an image of this description reads are mapped. The upload reads the whole range of an image from
     /// level 0; a streamed texture (FirstLevel above 0) reads the mapped prefix its resident levels lie in. A descriptor the
     /// guest left in a table names memory it may have unmapped since, whole or in part (Rayman Legends Retold unmaps a
-    /// texture's 64 KiB pages one by one and keeps its T# in the bindless heap).
+    /// texture's 64 KiB pages one by one and keeps its T# in the bindless heap). A chain whose largest levels the guest
+    /// unmapped whole uploads the levels it holds; which holes are that only a cache that saw the unmaps can say, so it adds
+    /// those to this answer.
     /// </summary>
     public static bool HoldsMappedTexels(IGuestBackedSpace backing, in ImageDescription description) =>
         IsBackedImageRange(backing, description.Data) &&
@@ -32,10 +34,14 @@ public static class GuestImageTexels
     /// mapped, and DCC keys a sample reads have their slice layout. The GPU reads a T# only when a shader samples it, so
     /// words that fail this are no texture to anything that has not seen a shader read them.
     /// </summary>
-    public static bool CanMakeImageOf(IGuestBackedSpace backing, in ImageRequest request)
+    public static bool CanMakeImageOf(IGuestBackedSpace backing, in ImageRequest request) =>
+        CanMakeImageOf(backing, request, HoldsMappedTexels(backing, request.Description));
+
+    /// <summary><see cref="CanMakeImageOf(IGuestBackedSpace, in ImageRequest)"/> with the cache's own answer for the texels.</summary>
+    public static bool CanMakeImageOf(IGuestBackedSpace backing, in ImageRequest request, bool holdsMappedTexels)
     {
         var description = request.Description;
-        if (!HoldsMappedTexels(backing, description))
+        if (!holdsMappedTexels)
         {
             return false;
         }

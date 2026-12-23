@@ -205,6 +205,18 @@ internal interface IMetalImageTransfer
     bool TryEncodeLayerSubsetCopy(IMetalSubmissionContext context, nint sourceTexture, uint sourceFirstLayer,
         nint targetTexture, uint targetFirstLayer, uint layers, uint width, uint height) => false;
 
+    // The guest bytes each level of each layer of a tiled image lies in; false for an image that has no such plan
+    // (MetalImageTransfer.LevelRuns).
+    bool TryGetTiledLevelRuns(in ImageDescription description, List<MetalLevelRun> runs)
+    {
+        runs.Clear();
+        return false;
+    }
+
+    // As EncodeGuestToTexture, of guest bytes that are all zero.
+    bool TryEncodeZeroLevels(IMetalSubmissionContext context, in ImageDescription description, SubresourceRange range,
+        nint texture, ulong guestBase, ulong pieceSize, uint textureFirstLevel) => false;
+
     // Which levels and layers of a block-compressed image an image of integer words holds the blocks of
     // (MetalImageTransfer.BlockLevels). False keeps the round trip through guest memory.
     bool TryMatchBlockLevels(in ImageDescription words, in ImageDescription blocks, out MetalBlockLevels match)
