@@ -6,6 +6,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Threading;
 using Iced.Intel;
+using SharpEmu.Core.Memory;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GuestMemory;
 using SharpEmu.Libs.Kernel;
@@ -628,6 +629,7 @@ public sealed partial class DirectExecutionBackend
     /// Whether the guest can write the bytes a short site's jump would lean on, as a JIT does. Nothing says when it does,
     /// and the jump would go wherever the new bytes point, so there such a site keeps its instruction and faults. What
     /// this cannot see: code the guest writes through a second mapping of the same memory, or makes writable later.
+    /// The loader's trampolines are writable too, but hold instructions of the image that only the emulator moved.
     /// </summary>
     private static unsafe bool LeansOnWritableCode(WindowSite site)
     {
@@ -635,6 +637,7 @@ public sealed partial class DirectExecutionBackend
             (IsWritable(site.Address) || IsWritable(site.Address + (ulong)site.LongestJump - 1));
 
         static bool IsWritable(ulong address) =>
+            !EmulatorCodeBlocks.Contains(address) &&
             VirtualQuery((void*)address, out var region, (nuint)sizeof(MEMORY_BASIC_INFORMATION64)) != 0 &&
             (region.Protect & 0xFF) is not (PAGE_EXECUTE or PAGE_EXECUTE_READ);
     }

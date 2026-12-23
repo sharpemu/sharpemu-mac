@@ -1482,6 +1482,34 @@ public sealed class BlockedWindowExecutionTests
         });
 
     /// <summary>
+    /// The loader moves instructions of the image into trampolines of its own, in memory that is writable. Nobody writes
+    /// there afterwards, so a short access is rewritten as in the image. Taken for the guest's own code, 2,811 accesses of
+    /// one title kept faulting, 3.9 million times in four minutes, and it ran at 2 to 7 fps instead of 43.
+    /// </summary>
+    [Fact]
+    public Task AShortSiteInTheLoadersTrampolinesIsRewritten() =>
+        InWorker(nameof(AShortSiteInTheLoadersTrampolinesIsRewritten), guest =>
+        {
+            var window = guest.MapFixed(0x16_0000_0000, 0x10000);
+            Assert.True(guest.Memory.TryWrite(window, BitConverter.GetBytes(0x7_0000_0000UL)));
+            Assert.True(guest.Memory.TryAllocateWithinRange(0xB_0000_0000, 0xB_1000_0000, 0x1000, out var trampolines));
+            byte[] code =
+            [
+                0x48, 0x8B, 0x07,                               // mov rax, [rdi]
+                0xB9, 0x21, 0x32, 0x43, 0x14,                   // mov ecx, 0x14433221
+                0x48, 0x01, 0xC8, 0xC3,                         // add rax, rcx; ret
+            ];
+            Assert.True(guest.Memory.TryWrite(trampolines, code));
+            for (var call = 0; call < 4; call++)
+            {
+                Assert.Equal(0x7_1443_3221UL, guest.Call(trampolines, window));
+            }
+
+            var counters = guest.Backend.WindowAccessCounters;
+            Assert.Equal((1L, 0L, 0L), (counters.Patched, counters.Unpatched, counters.SlowFaults));
+        });
+
+    /// <summary>
     /// The instruction behind a short site is to be moved, its first byte is written and the rest cannot be: it lies
     /// across the end of the memory code can be written to. #UD stands there from then on and has to lead to what the
     /// instruction did.

@@ -482,7 +482,19 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
         }
     }
 
+    /// <summary>Executable memory for the emulator's own code in reach of a guest image; see <see cref="EmulatorCodeBlocks"/>.</summary>
     internal bool TryAllocateWithinRange(ulong start, ulong end, ulong size, out ulong address)
+    {
+        if (!TryFindRoomWithinRange(start, end, size, out address))
+        {
+            return false;
+        }
+
+        EmulatorCodeBlocks.Add(this, address, AlignUp(size, PageSize));
+        return true;
+    }
+
+    private bool TryFindRoomWithinRange(ulong start, ulong end, ulong size, out ulong address)
     {
         address = 0;
         if (size == 0 || size > ulong.MaxValue - (PageSize - 1) ||
@@ -2244,6 +2256,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
             {
                 lock (_fixedAllocationGate)
                 {
+                    EmulatorCodeBlocks.Remove(this);
                     var freedBases = new HashSet<ulong>();
                     foreach (var region in _regions)
                     {
