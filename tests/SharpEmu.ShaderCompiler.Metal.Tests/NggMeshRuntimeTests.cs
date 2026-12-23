@@ -582,6 +582,44 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
         Assert.Equal(0.0f, Green(pixels, 1, 1), 3);
     }
 
+    // A mesh hands over at most 124 scalars: the position and the clip distances (5), its parameters, and what the
+    // primitive carries (three float4 and three W here). One parameter more fails the pipeline, which ends the process.
+    [Theory]
+    [InlineData(29, 0u, 125)]
+    [InlineData(26, 1u, 128)]
+    public void OutputsOverMetalsInterfaceLimitAreRefused(int parameters, uint perVertexMask, int refusedScalars)
+    {
+        ShaderCompileRequest Request(int count) => Gen5NggFixtures.Request(Gen5NggFixtures.CullingTriangle(),
+            requiredVertexOutputCount: count, meshPerVertexParameterMask: perVertexMask);
+        Assert.False(Gen5MslTranslator.TryCompileProgram(Request(parameters + 1), out _, out var refusal));
+        Assert.Contains($"{refusedScalars} scalars, Metal allows 124", refusal, StringComparison.Ordinal);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(Request(parameters), out var shader, out var error), error);
+
+        if (SkipWithoutMetalDevice("the mesh interface limit test")) return;
+
+        var mesh = shader.MeshInfo!;
+        Assert.True(MetalNative.TryCompileLibrary(shader.Source + FragmentSource, out var library, out error), error);
+        Assert.True(
+            MetalNative.TryRenderMesh(
+                library,
+                shader.EntryPoint,
+                "gen5_mesh_test_fs",
+                [
+                    (BuildArgumentBuffer(shader), 0u),
+                    (new byte[64], 1u),
+                    (BuildDrawInfo(mesh), mesh.DrawInfoBufferIndex),
+                    (new byte[16], mesh.IndexBufferIndex),
+                ],
+                threadgroups: 1,
+                mesh.ThreadsPerThreadgroup,
+                TargetSize,
+                TargetSize,
+                out var pixels,
+                out error),
+            error);
+        Assert.Equal(1.0f, Green(pixels, TargetSize / 2, TargetSize / 2), 3);
+    }
+
     [Theory]
     [InlineData(false, 0u)]
     [InlineData(true, 0u)]

@@ -133,6 +133,107 @@ public static partial class Gen5ShaderTranslator
         return true;
     }
 
+    private static bool TryGetJumpRegister(Gen5ShaderInstruction instruction, out uint register)
+    {
+        register = 0;
+        if (instruction.Opcode != "SSetpcB64" && !IsSwapProgramCounterWithoutReturnAddress(instruction) ||
+            instruction.Sources is not [{ Kind: Gen5OperandKind.ScalarRegister } source] ||
+            source.Value + 1 >= NullScalarRegister)
+        {
+            return false;
+        }
+
+        register = source.Value;
+        return true;
+    }
+
+    // S_BRANCH reaches 128 KB either way, so a compiler writes a longer branch as s_getpc_b64, a 64-bit add or subtract of
+    // the constant distance, and s_setpc_b64. The last instruction, when it is such a jump: the offset of its target.
+    private static bool TryResolveConstantJump(List<Gen5ShaderInstruction> instructions, uint? maximumBytes, out uint target)
+    {
+        target = 0;
+        var jumpIndex = instructions.Count - 1;
+        if (!TryGetJumpRegister(instructions[jumpIndex], out var register))
+        {
+            return false;
+        }
+
+        var highIndex = LastWriter(instructions, jumpIndex, register + 1);
+        var lowIndex = LastWriter(instructions, jumpIndex, register);
+        if (lowIndex < 0 || lowIndex >= highIndex)
+        {
+            return false;
+        }
+
+        var getpcIndex = LastWriter(instructions, lowIndex, register);
+        if (getpcIndex < 0 || getpcIndex != LastWriter(instructions, highIndex, register + 1) ||
+            instructions[getpcIndex] is not { Opcode: "SGetpcB64", Destinations: [{ Kind: Gen5OperandKind.ScalarRegister } pair] } getpc ||
+            pair.Value != register ||
+            instructions[lowIndex] is not { Destinations: [{ } low] } || low != Gen5Operand.Scalar(register) ||
+            instructions[highIndex] is not { Destinations: [{ } high] } || high != Gen5Operand.Scalar(register + 1) ||
+            // The carry must be the low half's own.
+            instructions.Skip(lowIndex + 1).Take(highIndex - lowIndex - 1).Any(static between => !IsInertScalar(between)))
+        {
+            return false;
+        }
+
+        ulong distance;
+        if (instructions[lowIndex].Opcode == "SAddU32" && instructions[highIndex].Opcode == "SAddcU32" &&
+            TryOtherSource(instructions[lowIndex], register, out var addLow) && TryGetScalarConstant(addLow, out var lowBits) &&
+            TryOtherSource(instructions[highIndex], register + 1, out var addHigh) && TryGetScalarConstant(addHigh, out var highBits))
+        {
+            distance = (ulong)highBits << 32 | lowBits;
+        }
+        else if (instructions[lowIndex] is { Opcode: "SSubU32", Sources: [var minuendLow, var subtrahendLow] } &&
+            instructions[highIndex] is { Opcode: "SSubbU32", Sources: [var minuendHigh, var subtrahendHigh] } &&
+            IsScalarRegister(minuendLow, register) && TryGetScalarConstant(subtrahendLow, out lowBits) &&
+            IsScalarRegister(minuendHigh, register + 1) && TryGetScalarConstant(subtrahendHigh, out highBits))
+        {
+            distance = unchecked(0ul - ((ulong)highBits << 32 | lowBits));
+        }
+        else
+        {
+            return false;
+        }
+
+        var address = unchecked(getpc.Pc + (ulong)getpc.Words.Count * sizeof(uint) + distance);
+        var jumpPc = instructions[jumpIndex].Pc;
+        if (address >= Math.Min(maximumBytes ?? MaximumDeclaredShaderSizeBytes, MaximumDeclaredShaderSizeBytes) || (address & 3) != 0 ||
+            address <= jumpPc && !instructions.Exists(instruction => instruction.Pc == address))
+        {
+            return false;
+        }
+
+        target = (uint)address;
+        return true;
+    }
+
+    private static bool TryGetScalarConstant(Gen5Operand operand, out uint value)
+    {
+        value = operand switch
+        {
+            { Kind: Gen5OperandKind.LiteralConstant } => operand.Value,
+            { Kind: Gen5OperandKind.EncodedConstant, Value: >= 128 and <= 192 } => operand.Value - 128,
+            { Kind: Gen5OperandKind.EncodedConstant, Value: >= 193 and <= 208 } => unchecked(192u - operand.Value),
+            _ => 0,
+        };
+        return operand is { Kind: Gen5OperandKind.LiteralConstant } or { Kind: Gen5OperandKind.EncodedConstant, Value: >= 128 and <= 208 };
+    }
+
+    // Whether the decode stopped at a jump whose target the program computes from its own address: code of this program
+    // is missing then. A jump through an argument leads to another program, a function's return say.
+    private static bool EndsAtUnresolvedInternalJump(Gen5ShaderProgram program, out uint jumpPc)
+    {
+        jumpPc = 0;
+        if (program.Instructions is not [.., { } jump] || !TryGetJumpRegister(jump, out var register))
+        {
+            return false;
+        }
+
+        jumpPc = jump.Pc;
+        return program.Instructions.Any(instruction => instruction.Opcode == "SGetpcB64" && WritesScalar(instruction, register));
+    }
+
     private static bool WritesScalar(Gen5ShaderInstruction instruction, uint register)
     {
         var width = instruction.DestinationWidth;

@@ -105,6 +105,20 @@ public static class Gen5ManualInterpolation
         out string reason)
     {
         var attributes = PerVertexAttributes(program);
+        for (var attribute = 0; attribute < Math.Min(controls.Length, 32); attribute++)
+        {
+            var defaults = Gen5PixelInputMapping.DefaultChannel(controls[attribute], 0).Mask;
+            if (defaults == uint.MaxValue)
+            {
+                attributes &= ~(1u << attribute);
+            }
+            else if (defaults != 0 && (attributes & (1u << attribute)) != 0)
+            {
+                reason = $"input {attribute} reads a default value in one half";
+                return null;
+            }
+        }
+
         if (attributes == 0)
         {
             reason = "no per-vertex input";

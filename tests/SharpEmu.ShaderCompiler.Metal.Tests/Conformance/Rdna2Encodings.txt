@@ -1560,7 +1560,10 @@
 32	v_rsq_f64_e64 v[7:8], v[1:2] clamp	D5B18007 00000101
 32	v_rsq_f64_e64 v[7:8], v[1:2] clamp div:2	D5B18007 18000101
 32	v_rsq_f64_e64 v[7:8], v[1:2] mul:2	D5B10007 08000101
+32	v_sad_hi_u8 v7, v1, v3, v5	D55B0007 04160701
+32	v_sad_u16 v7, v1, v3, v5	D55C0007 04160701
 32	v_sad_u32 v7, v1, v3, v5	D55D0007 04160701
+32	v_sad_u8 v7, v1, v3, v5	D55A0007 04160701
 32	v_sat_pk_u8_i16_e32 v7, v1	7E0EC501
 32	v_sat_pk_u8_i16_e64 v7, v1	D5E20007 00000101
 32	v_sin_f32_e32 v7, v1	7E0E6B01
@@ -2834,7 +2837,10 @@
 64	v_rndne_f64_e32 v[7:8], v[1:2]	7E0E3301
 64	v_rsq_f32_e32 v7, v1	7E0E5D01
 64	v_rsq_f64_e32 v[7:8], v[1:2]	7E0E6301
+64	v_sad_hi_u8 v7, v1, v3, v5	D55B0007 04160701
+64	v_sad_u16 v7, v1, v3, v5	D55C0007 04160701
 64	v_sad_u32 v7, v1, v3, v5	D55D0007 04160701
+64	v_sad_u8 v7, v1, v3, v5	D55A0007 04160701
 64	v_sat_pk_u8_i16_e32 v7, v1	7E0EC501
 64	v_sin_f32_e32 v7, v1	7E0E6B01
 64	v_sqrt_f32_e32 v7, v1	7E0E6701
