@@ -31,34 +31,45 @@ public sealed class ImageFillSceneTests(ITestOutputHelper output) : SceneTestBas
         0xBF810000,                // s_endpgm
     ];
 
-    private sealed class Scene(SceneRig rig, bool d16)
+    private sealed class Scene(SceneRig rig, bool d16, uint layers = 1)
     {
+        // A layer of either format is one 64 KiB block.
+        public const uint LayerBytes = 0x10000;
+
         public SceneRig Rig { get; } = rig;
-        public ulong Map { get; } = rig.Memory.Allocate(N * N * 4 + 0x10000, 0x10000);
+        public ulong Map { get; } = rig.Memory.Allocate(layers * LayerBytes, 0x10000);
         public ScenePm4 Pm4 { get; } = new();
 
         private uint MapFormat => d16 ? 7u : 22u;
 
-        public Scene Clear(float value, uint groupsX = Groups, uint? format = null)
+        public Scene Clear(float value, uint groupsX = Groups, uint? clearedLayers = null)
         {
             var constants = Rig.Memory.Upload<float>([value, 0.125f, 0.25f, 1f]);
             uint[] userData =
             [
-                .. Descriptors.Texture(Map, format ?? MapFormat, N, N, type: 13, tileMode: 24),
+                .. Descriptors.Texture(Map, MapFormat, N, N, type: 13, tileMode: 24, depthOrLastLayer: layers - 1),
                 .. Descriptors.Buffer(constants, 16, 1),
             ];
-            Rig.Dispatch(Pm4, ClearProgram, userData, groupsX, Groups, threadsX: 8, threadsY: 8, groupIdY: true, groupIdZ: true,
+            Rig.Dispatch(Pm4, ClearProgram, userData, groupsX, Groups, clearedLayers ?? layers, threadsX: 8, threadsY: 8, groupIdY: true, groupIdZ: true,
                 threadIdComponents: 1);
             return this;
         }
 
-        // A quad over the left part of the map, nearer than what is there.
-        public Scene Cast(float z, float right = 0f)
+        // A quad over the left part of the map, where it is nearer than what is there.
+        public Scene Cast(float z, float left = -1f, float right = 0f) => Cast(CastState(), z, left, right);
+
+        public Scene Cast(SceneState state, float z, float left = -1f, float right = 0f)
+        {
+            Rig.DrawMesh(Pm4, state, SceneDraws.Quad(z, 1, 1, 1, left: left, right: right));
+            return this;
+        }
+
+        public SceneState CastState()
         {
             var state = new SceneState(N, N).ColorTarget(0, Rig.ColorTarget(N, N), N, N)
                 .DepthTarget(Map, N, N, zFormat: d16 ? 1u : 3u).DepthControl(test: true, write: true, CompareFunc.Less);
-            Rig.DrawMesh(Pm4, state, SceneDraws.Quad(z, 1, 1, 1, right: right));
-            return this;
+            state.Context[Cx.DbDepthView] = (layers - 1) << 13;
+            return state;
         }
 
         // The map's texels, as a draw samples them; attached, with the map bound as its own (read-only) depth target too.
@@ -76,7 +87,6 @@ public sealed class ImageFillSceneTests(ITestOutputHelper output) : SceneTestBas
             return target;
         }
 
-        public float Stored(float z) => d16 ? MathF.Round(z * 65535f) / 65535f : z;
     }
 
     private sealed record Outcome(float[][] Images, long Fills, long Twins, long FoldedDepth, string Counters);
@@ -198,22 +208,45 @@ public sealed class ImageFillSceneTests(ITestOutputHelper output) : SceneTestBas
         Assert.Equal(0, both.Cleared.FoldedDepth);
     }
 
-    // The guest's own bytes, once the clear is written back.
+    // The second draw has the targets of the first and could be drawn in its pass, where the clear would never land.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void TheGuestReadsTheClearedMap(bool d16)
+    public void AClearBetweenTwoDrawsIntoTheSameTargetsLandsBetweenThem(bool d16)
+    {
+        var outcome = RunBoth(d16,
+            static scene =>
+            {
+                var state = scene.CastState();
+                scene.Clear(1f).Cast(state, 0.25f).Clear(1f).Cast(state, 0.5f, left: 0f, right: 1f);
+                return [scene.Sample()];
+            },
+            Halves(1f, Stored(0.5f, d16)));
+        if (outcome is not { } both) return;
+        Assert.Equal(1, both.Cleared.Fills);
+        Assert.Equal(1, both.Cleared.FoldedDepth);
+    }
+
+    // The guest's own bytes, once the clear is written back; of a map of two layers, every layer the shader stores in.
+    [Theory]
+    [InlineData(true, 1u, 1u)]
+    [InlineData(false, 1u, 1u)]
+    [InlineData(true, 2u, 2u)]
+    [InlineData(false, 2u, 2u)]
+    [InlineData(true, 2u, 1u)]
+    public void TheGuestReadsTheClearedMap(bool d16, uint layers, uint clearedLayers)
     {
         byte[]? Bytes(bool fills)
         {
             using var rig = CreateRig();
             if (rig is null) return null;
             rig.Host.ImageCache.ImageFillsEnabled = fills;
-            var scene = new Scene(rig, d16);
-            scene.Clear(1f).Cast(0.5f).Clear(1f);
+            var scene = new Scene(rig, d16, layers);
+            scene.Clear(1f).Cast(0.5f).Clear(1f, clearedLayers: clearedLayers);
             rig.Submit(scene.Pm4);
-            var bytes = rig.Read(scene.Map, (int)(N * N * (d16 ? 2u : 4u)));
+            var bytes = rig.Read(scene.Map, (int)(layers * Scene.LayerBytes));
             Assert.Empty(rig.Fatals);
+            Assert.Equal(fills && clearedLayers == layers ? 1 : 0, Counter(rig.Host.TakeKernelFillCounters(), "image_fills"));
             return bytes;
         }
 
