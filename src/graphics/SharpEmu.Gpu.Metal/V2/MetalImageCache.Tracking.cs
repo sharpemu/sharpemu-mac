@@ -2122,8 +2122,19 @@ internal sealed partial class MetalImageCache
     public bool ClearRewrittenHtile(ulong address, ulong size)
     {
         using var held = _lock.Hold();
-        if (!_surfaceMetadata.TryGetValue(address, out var found) || found.Kind != SurfaceMetadataKind.HTile ||
-            found.Invalidated || found.HasStencil || found.Size == 0 || size < found.Size)
+        if (!_surfaceMetadata.TryGetValue(address, out var found) || found.Kind != SurfaceMetadataKind.HTile)
+        {
+            // No depth target named it yet, and the dispatch's own store was just noted as data: the surface that registers
+            // starts cleared if these are all of its words (RegisteredHtileClearMaskLocked).
+            if (_unregisteredHtileStores.TryGetValue(address, out var store))
+            {
+                _unregisteredHtileStores[address] = store with { ClearedBytes = size };
+            }
+
+            return false;
+        }
+
+        if (found.Invalidated || found.HasStencil || found.Size == 0 || size < found.Size)
         {
             return false;
         }
@@ -2195,7 +2206,11 @@ internal sealed partial class MetalImageCache
     // depth's HTILE before the material pass registers it: registered as cleared, the frame lost
     // every Nanite material (Black Myth: Wukong's trunks, rocks and ground blinking out). Only
     // the last stores count, so one long before cannot vouch for a surface placed there since.
-    private readonly Dictionary<ulong, long> _unregisteredHtileStores = new();
+    private readonly Dictionary<ulong, UnregisteredHtileStore> _unregisteredHtileStores = new();
+
+    // ClearedBytes: the last of them zeroed every tile's ZMask in place over this many bytes (ClearRewrittenHtile), or 0.
+    private readonly record struct UnregisteredHtileStore(long Stamp, ulong ClearedBytes);
+
     private readonly HashSet<ulong> _loggedWrittenHtileRegistrations = new();
     private long _unregisteredHtileStoreCount;
     private const long UnregisteredHtileStoreWindow = 8192;
@@ -2209,8 +2224,9 @@ internal sealed partial class MetalImageCache
             _everHtileAddresses.Add(address);
         }
 
-        if (!_unregisteredHtileStores.Remove(address, out var stamp) ||
-            _unregisteredHtileStoreCount - stamp >= UnregisteredHtileStoreWindow)
+        if (!_unregisteredHtileStores.Remove(address, out var store) ||
+            _unregisteredHtileStoreCount - store.Stamp >= UnregisteredHtileStoreWindow ||
+            (!description.HasStencil && description.Metadata.Range.Size != 0 && store.ClearedBytes >= description.Metadata.Range.Size))
         {
             if (SharpEmu.Libs.Gpu.Rendering.RenderExecutor.TraceHtile)
             {
@@ -2233,7 +2249,7 @@ internal sealed partial class MetalImageCache
     private void NoteUnregisteredHtileStoreLocked(ulong address)
     {
         var stamp = ++_unregisteredHtileStoreCount;
-        _unregisteredHtileStores[address] = stamp;
+        _unregisteredHtileStores[address] = new UnregisteredHtileStore(stamp, 0);
         if (_unregisteredHtileStores.Count <= 2 * UnregisteredHtileStoreWindow)
         {
             return;
@@ -2242,7 +2258,7 @@ internal sealed partial class MetalImageCache
         var stale = new List<ulong>();
         foreach (var (candidate, at) in _unregisteredHtileStores)
         {
-            if (stamp - at >= UnregisteredHtileStoreWindow)
+            if (stamp - at.Stamp >= UnregisteredHtileStoreWindow)
             {
                 stale.Add(candidate);
             }
