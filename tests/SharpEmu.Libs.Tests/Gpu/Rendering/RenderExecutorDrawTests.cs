@@ -1856,8 +1856,19 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.Contains("draw 4 1 2 0", _host.Calls);
         Assert.Contains("draw 4 1 6 0", _host.Calls);
 
-        var fatal = Assert.Throws<RenderExecutorFatalException>(() => _executor.DrawAuto(1, Banks(primitiveType: 19), Auto(6)));
-        Assert.Contains("count=6", fatal.Message);
+    }
+
+    // The assembler drops an incomplete primitive at the end of a list.
+    [Theory]
+    [InlineData(6u, 1)]
+    [InlineData(3u, 0)]
+    public void LegacyQuadList_DropsAnIncompleteLastQuad(uint count, int quads)
+    {
+        _executor.DrawAuto(1, Banks(primitiveType: 19), Auto(count));
+        Assert.Equal(quads, _host.Calls.Count(call => call.StartsWith("draw ", StringComparison.Ordinal)));
+
+        _executor.DrawIndexed(1, Banks(primitiveType: 19), Indexed(count));
+        Assert.Equal(quads, _host.Calls.Count(call => call.StartsWith("draw_indexed ", StringComparison.Ordinal)));
     }
 
     [Fact]
