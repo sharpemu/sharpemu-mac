@@ -21,7 +21,7 @@ dotnet test SharpEmu.slnx -c Release
 | `tests/SharpEmu.Libs.Tests` | HLE and shared GPU engine: command stream, image requests, pipeline cache, video out. |
 | `tests/SharpEmu.Gpu.Metal.Tests` | The Metal backend: image cache, transfers, guest windows, command-stream ordering, pipelines. macOS only. |
 | `tests/SharpEmu.Gpu.Metal.LeakTests` | Native memory growth across many flushes, with tiered compilation off. macOS only. |
-| `tests/SharpEmu.ShaderCompiler.Metal.Tests` | MSL translation, numerical execution of translated shaders, golden MSL output, and an RDNA2 ALU conformance suite. macOS only. |
+| `tests/SharpEmu.ShaderCompiler.Metal.Tests` | MSL translation, numerical execution of translated shaders, golden MSL output, an RDNA2 ALU conformance suite, and a sweep of every instruction in several operand forms. macOS only. |
 | `tests/SharpEmu.ShaderCompiler.Tests` | The shared shader decoder and IR. |
 | `tests/SharpEmu.Core.Memory.Tests`, `tests/SharpEmu.Host.Memory.Tests` | Guest memory and the macOS host memory layer. |
 | `tests/SharpEmu.Application.Tests`, `tests/SharpEmu.Fonts.Tests`, `tests/SharpEmu.SourceGenerators.Tests` | Launcher logic, fonts, source generators. |
