@@ -338,6 +338,41 @@ public sealed class RtcExportsTests
         Assert.Equal(unchecked((int)0x80B50002), RtcExports.RtcConvertLocalTimeToUtc(_ctx));
     }
 
+    // Days, hours and weeks are a 32-bit int: a caller loads a negative one with "mov edx, -7", which clears the upper
+    // half of the register. The finer units take 64 bits.
+    [Theory]
+    [InlineData("sceRtcTickAddDays", -604_800_000_000L)]
+    [InlineData("sceRtcTickAddHours", -25_200_000_000L)]
+    [InlineData("sceRtcTickAddWeeks", -4_233_600_000_000L)]
+    public void TickAdd_TakesANegativeCountFromA32BitRegister(string export, long expectedMicroseconds)
+    {
+        Func<CpuContext, int> add = export switch
+        {
+            "sceRtcTickAddDays" => RtcExports.RtcTickAddDays,
+            "sceRtcTickAddHours" => RtcExports.RtcTickAddHours,
+            _ => RtcExports.RtcTickAddWeeks,
+        };
+        Assert.True(_ctx.TryWriteUInt64(TickAddress, Y2KTick));
+        _ctx[CpuRegister.Rdi] = OutAddress;
+        _ctx[CpuRegister.Rsi] = TickAddress;
+        _ctx[CpuRegister.Rdx] = unchecked((uint)-7);
+        Assert.Equal(0, add(_ctx));
+        Assert.True(_ctx.TryReadUInt64(OutAddress, out var tick));
+        Assert.Equal(expectedMicroseconds, unchecked((long)(tick - Y2KTick)));
+    }
+
+    [Fact]
+    public void TickAddSeconds_TakesA64BitCount()
+    {
+        Assert.True(_ctx.TryWriteUInt64(TickAddress, Y2KTick));
+        _ctx[CpuRegister.Rdi] = OutAddress;
+        _ctx[CpuRegister.Rsi] = TickAddress;
+        _ctx[CpuRegister.Rdx] = 0xFFFF_FFF9;
+        Assert.Equal(0, RtcExports.RtcTickAddSeconds(_ctx));
+        Assert.True(_ctx.TryReadUInt64(OutAddress, out var tick));
+        Assert.Equal(0xFFFF_FFF9UL * 1_000_000, tick - Y2KTick);
+    }
+
     private void WriteRtc(ulong address, int year, int month, int day, int hour, int minute, int second, uint microsecond)
     {
         Span<byte> buffer = stackalloc byte[16];
