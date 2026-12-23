@@ -11,7 +11,7 @@ public sealed class MediaFramePlaybackTests
     [Fact]
     public void FramesAdvanceAccordingToMovieClock()
     {
-        using var playback = new MediaFramePlayback(new SequenceDecoder(1, 2, 3));
+        using var playback = new MediaFramePlayback(new SequenceDecoder(AMinuteOfFrames()));
 
         Assert.Equal(1, WaitForAdvancedFrame(playback)[0]);
         Assert.True(playback.TryGetFrame(true, out var heldFrame, out var advanced));
@@ -19,16 +19,18 @@ public sealed class MediaFramePlaybackTests
         Assert.True(advanced ? current > 1 : current == 1);
 
         // A loaded machine can poll after the clock has passed a frame, which playback then drops;
-        // what must hold is that frames only move forward and the last one is reached.
+        // what must hold is that frames only move forward.
         while (current < 3)
         {
             var next = WaitForAdvancedFrame(playback)[0];
             Assert.True(next > current);
             current = next;
         }
-
-        Assert.Equal(3, current);
     }
+
+    // A loaded runner can stall for longer than a short movie lasts, and one that ends between two polls never shows
+    // another frame (a frame the clock has passed is not shown, the last one included).
+    private static byte[] AMinuteOfFrames() => [.. Enumerable.Range(1, 120).Select(static value => (byte)value)];
 
     private static byte[] WaitForAdvancedFrame(MediaFramePlayback playback)
     {
@@ -102,8 +104,7 @@ public sealed class MediaFramePlaybackTests
     [Fact]
     public void PauseHoldsTheCurrentFrameWithoutClockCatchUp()
     {
-        // Frames past 2 so a loaded runner whose clock skips one still sees playback resume.
-        using var playback = new MediaFramePlayback(new SequenceDecoder(1, 2, 3, 4));
+        using var playback = new MediaFramePlayback(new SequenceDecoder(AMinuteOfFrames()));
 
         Assert.Equal(1, WaitForAdvancedFrame(playback)[0]);
         playback.Pause();

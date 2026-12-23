@@ -23,7 +23,7 @@ namespace SharpEmu.Gpu.Metal.Tests;
 /// GPU address for the bytes and would not see it. The backing here is a real shared-memory
 /// object mapped twice, once whole (the canonical alias) and once scattered (the guest).
 /// </summary>
-public sealed unsafe class MetalGuestViewTests(ITestOutputHelper output)
+public sealed unsafe partial class MetalGuestViewTests(ITestOutputHelper output)
 {
     private const ulong Mib = 1024 * 1024;
     private const ulong BackingBytes = 160 * Mib;
@@ -495,6 +495,7 @@ internal sealed unsafe class ShmScatteredBacking : IGuestBackedSpace, ICpuMemory
     private readonly ulong _backingBytes;
     private readonly ulong _viewBytes;
     private readonly ulong[] _offsets;
+    private readonly HashSet<ulong> _unbacked = [];
 
     public ShmScatteredBacking(ulong backingBytes, ulong viewBytes)
     {
@@ -550,6 +551,9 @@ internal sealed unsafe class ShmScatteredBacking : IGuestBackedSpace, ICpuMemory
         _offsets[piece] = backingOffset;
     }
 
+    /// <summary>Takes one guest page out of the backing: the CPU still reads and writes it, no window can hold it.</summary>
+    public void Unback(int piece) => _unbacked.Add((ulong)piece);
+
     /// <summary>Fills the backing through the alias with a word pattern that differs everywhere.</summary>
     public void FillAliasPattern(uint seed)
     {
@@ -596,9 +600,14 @@ internal sealed unsafe class ShmScatteredBacking : IGuestBackedSpace, ICpuMemory
 
         var first = (address - Base) / Piece;
         var last = (address + size - 1 - Base) / Piece;
+        if (_unbacked.Contains(last))
+        {
+            return false;
+        }
+
         for (var piece = first; piece < last; piece++)
         {
-            if (_offsets[piece + 1] != _offsets[piece] + Piece)
+            if (_unbacked.Contains(piece) || _offsets[piece + 1] != _offsets[piece] + Piece)
             {
                 return false;
             }

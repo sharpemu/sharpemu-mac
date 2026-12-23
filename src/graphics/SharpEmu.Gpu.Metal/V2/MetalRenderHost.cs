@@ -1997,18 +1997,11 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
-        var range = _guestMemory.ResolveWritable(address, size);
-        if (!range.IsValid)
+        // Not backed: the managed path writes it, which is what a non-backed range
+        // means on this backend (device-local allocations are all backed).
+        if (!TryResolveFillPieces(address, size))
         {
-            // Not backed: the managed path writes it, which is what a non-backed range
-            // means on this backend (device-local allocations are all backed).
-            if (!allowHost)
-            {
-                MetalV2Diagnostics.WarnOnce("cp-fill-without-window",
-                    $"A command-processor fill has no window and is written as parsed: address=0x{address:X16} size=0x{size:X}.");
-            }
-
-            WriteGuestPattern(address, size, value);
+            FillWithoutWindows(address, size, value, allowHost);
             return;
         }
 
@@ -2021,16 +2014,26 @@ internal sealed partial class MetalRenderHost :
         _imageCache.PublishUnderGpuWrite(address, size);
         // A label held for the commit over these bytes lands first, so the fill overwrites it in stream order.
         OrderAfterDeferredCopies(address, size, LabelLandCause.Transfer);
-        if (TryDeferFillToPassEnd(address, size, value, in range) ||
-            TryFillInComputeEncoder(address, size, value, in range))
+        if (!FillPiecesHold(address, size))
         {
-            _imageCache.InvalidateMemoryFromGpu(address, size);
-            NoteGuestMemoryWrite(address, size, MetalGpuWriteOrigin.Fill);
-            Interlocked.Increment(ref _gpuFills);
+            FillWithoutWindows(address, size, value, allowHost);
+            return;
+        }
+
+        if (TryDeferFillToPassEnd(address, size, value) || TryFillInComputeEncoder(address, size, value))
+        {
+            NoteFillRecorded(address, size, value, allowHost);
             return;
         }
 
         var context = ((IMetalImageCacheOwner)this).BeginTransfer(MetalTransferCause.GuestFill);
+        // The transfer commits what was recorded before it when that passed the staging budget.
+        if (!FillPiecesHold(address, size))
+        {
+            FillWithoutWindows(address, size, value, allowHost);
+            return;
+        }
+
         var encoder = PassProfileEnabled
             ? PassProfileOpenEncoder(context.CommandBuffer, MetalProfiledEncoder.Blit, "GuestFill")
             : MetalNative.Send(context.CommandBuffer, SelBlitEncoder);
@@ -2043,7 +2046,13 @@ internal sealed partial class MetalRenderHost :
         WaitForPreviousEncoder(encoder, render: false);
         try
         {
-            EncodeBlitFill(encoder, range.Buffer, range.Offset, range.Size, value);
+            foreach (var piece in _fillPieces)
+            {
+                if (piece.Range.IsValid)
+                {
+                    EncodeBlitFill(encoder, piece.Range.Buffer, piece.Range.Offset, piece.Range.Size, value);
+                }
+            }
         }
         finally
         {
@@ -2055,9 +2064,8 @@ internal sealed partial class MetalRenderHost :
         {
             ((IMetalSubmissionContext)this).ProfileEncoded($"fill bytes=0x{size:X}");
         }
-        _imageCache.InvalidateMemoryFromGpu(address, size);
-        NoteGuestMemoryWrite(address, size, MetalGpuWriteOrigin.Fill);
-        Interlocked.Increment(ref _gpuFills);
+
+        NoteFillRecorded(address, size, value, allowHost);
     }
 
     // A fill of size bytes at buffer + offset, in an open blit encoder.
@@ -2163,22 +2171,9 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
-        var target = _guestMemory.ResolveWritable(destination, size);
-        var origin = _guestMemory.Resolve(source, size);
-        // A source too large to stage resolves to a prefix, which a blit of the whole
-        // size would overrun.
-        if (!target.IsValid || !origin.IsValid || origin.Size < size)
+        if (!TryResolveCopyPieces(destination, source, size))
         {
-            if (!allowHost)
-            {
-                MetalV2Diagnostics.WarnOnce("cp-copy-without-window",
-                    $"A command-processor copy has no window and is copied as parsed: destination=0x{destination:X16} " +
-                    $"source=0x{source:X16} size=0x{size:X}.");
-            }
-
-            CopyGuestBytesOnHost(destination, source, size);
-            _stagedStorageCopies?.Forget(destination, size);
-            _stagedRanges?.OnHostWrite(destination, size);
+            CopyWithoutWindows(destination, source, size, allowHost);
             return;
         }
 
@@ -2208,14 +2203,26 @@ internal sealed partial class MetalRenderHost :
         // A label held for the commit over the source or the destination lands first, as a boundary used to land it.
         OrderAfterDeferredCopies(source, size, LabelLandCause.Transfer);
         OrderAfterDeferredCopies(destination, size, LabelLandCause.Transfer);
-        if (TryCopyInComputeEncoder(destination, source, size, in target, in origin))
+        if (!CopyPiecesHold(destination, source, size))
         {
-            _imageCache.InvalidateMemoryFromGpu(destination, size);
-            NoteGuestMemoryWrite(destination, size, MetalGpuWriteOrigin.Copy);
+            CopyWithoutWindows(destination, source, size, allowHost);
+            return;
+        }
+
+        if (TryCopyInComputeEncoder(destination, source, size))
+        {
+            NoteCopyRecorded(destination, size);
             return;
         }
 
         var context = ((IMetalImageCacheOwner)this).BeginTransfer(MetalTransferCause.GuestCopy);
+        // The transfer commits what was recorded before it when that passed the staging budget.
+        if (!CopyPiecesHold(destination, source, size))
+        {
+            CopyWithoutWindows(destination, source, size, allowHost);
+            return;
+        }
+
         var encoder = PassProfileEnabled
             ? PassProfileOpenEncoder(context.CommandBuffer, MetalProfiledEncoder.Blit, "GuestCopy")
             : MetalNative.Send(context.CommandBuffer, SelBlitEncoder);
@@ -2228,14 +2235,17 @@ internal sealed partial class MetalRenderHost :
         WaitForPreviousEncoder(encoder, render: false);
         try
         {
-            MetalNative.SendCopyBuffer(
-                encoder,
-                SelCopyBuffer,
-                origin.Buffer,
-                (nuint)origin.Offset,
-                target.Buffer,
-                (nuint)target.Offset,
-                (nuint)size);
+            foreach (var piece in _copyPieces)
+            {
+                MetalNative.SendCopyBuffer(
+                    encoder,
+                    SelCopyBuffer,
+                    piece.Origin.Buffer,
+                    (nuint)piece.Origin.Offset,
+                    piece.Target.Buffer,
+                    (nuint)piece.Target.Offset,
+                    (nuint)piece.Size);
+            }
         }
         finally
         {
@@ -2247,8 +2257,8 @@ internal sealed partial class MetalRenderHost :
         {
             context.ProfileEncoded($"copy bytes=0x{size:X}");
         }
-        _imageCache.InvalidateMemoryFromGpu(destination, size);
-        NoteGuestMemoryWrite(destination, size, MetalGpuWriteOrigin.Copy);
+
+        NoteCopyRecorded(destination, size);
     }
 
     // SHARPEMU_METAL_V2_HOST_COPY_PENDING_SOURCE=1 copies on the host even when recorded work
@@ -3431,6 +3441,8 @@ internal sealed partial class MetalRenderHost :
             .Append(" cleared_fills=").Append(Interlocked.Exchange(ref _absorbedFills, 0))
             .Append(" host_copies=").Append(Interlocked.Exchange(ref _hostCopies, 0))
             .Append(" host_copies_declined=").Append(Interlocked.Exchange(ref _hostCopiesDeclined, 0))
+            .Append(" scattered_copies=").Append(Interlocked.Exchange(ref _scatteredCopies, 0))
+            .Append(" scattered_fills=").Append(Interlocked.Exchange(ref _scatteredFills, 0))
             .Append(" speculative_waits_abandoned=").Append(Interlocked.Exchange(ref _speculativeWaitsAbandoned, 0))
             .Append(TakeCopyReadCounters())
             .Append(" inline_eop=").Append(TakeInlineCompletions())

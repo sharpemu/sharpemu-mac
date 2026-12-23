@@ -985,6 +985,13 @@ internal sealed partial class MetalImageCache
         return [.. images];
     }
 
+    /// <summary>Test probe: the clear code a recorded fill left for these keys, or null.</summary>
+    internal byte? RecordedDccFillForTest(ulong address, ulong size)
+    {
+        using var hold = _lock.Hold();
+        return TryFindRecordedDccFillLocked(address, size, out var code) ? code : null;
+    }
+
     /// <summary>Runs <paramref name="body"/> under the cache lock, as a writeback encoded inside a lookup does.</summary>
     internal void RunLockedForTest(Action body)
     {

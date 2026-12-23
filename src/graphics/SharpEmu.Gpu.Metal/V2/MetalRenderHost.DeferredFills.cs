@@ -53,17 +53,24 @@ internal sealed partial class MetalRenderHost
     }
 
     // Holds the fill for the end of the open pass; false leaves it to be encoded now.
-    private bool TryDeferFillToPassEnd(ulong address, ulong size, uint value, in MetalGuestRange range)
+    private bool TryDeferFillToPassEnd(ulong address, ulong size, uint value)
     {
         if (!DeferPassFills || !_renderingActive || _renderEncoder == 0 || size > MaxDeferredFillBytes ||
-            _deferredFills.Count >= MaxDeferredFills || DeferredLabelCopiesTouch(address, size) ||
+            _deferredFills.Count + _fillPieces.Count > MaxDeferredFills || DeferredLabelCopiesTouch(address, size) ||
             (_stagedStorageCopies is { Count: > 0 } staged && staged.HasRecordedStoresOver(address, size)) ||
             _imageCache.MayOwn(address, size))
         {
             return false;
         }
 
-        _deferredFills.Add(new DeferredFill(address, size, value, range.Buffer, range.Offset));
+        foreach (var piece in _fillPieces)
+        {
+            if (piece.Range.IsValid)
+            {
+                _deferredFills.Add(new DeferredFill(piece.Address, piece.Range.Size, value, piece.Range.Buffer, piece.Range.Offset));
+            }
+        }
+
         _deferredFillLow = Math.Min(_deferredFillLow, address);
         _deferredFillHigh = Math.Max(_deferredFillHigh, address + size);
         _transferCauses[(int)MetalTransferCause.GuestFill]++;
