@@ -185,4 +185,71 @@ public sealed class JsonValueExportsTests
         Assert.Equal(JsonValueKind.String, state.Kind);
         Assert.Equal(string.Empty, state.Text);
     }
+
+    [Fact]
+    public void StringCStr_ReturnsTheConstructedText()
+    {
+        ConstructString("from C1");
+        Assert.Equal("from C1", CStr());
+
+        _ctx[CpuRegister.Rdi] = StringAddress;
+        JsonValueExports.StringDestructor(_ctx);
+        ConstructString("again");
+        Assert.Equal("again", CStr());
+    }
+
+    [Fact]
+    public void ReferValue_FindsTheMemberNamedByAConstructedString()
+    {
+        const string Json = "{\"key\":7}";
+        Assert.True(_memory.TryWrite(TextAddress, System.Text.Encoding.ASCII.GetBytes(Json)));
+        _ctx[CpuRegister.Rdi] = ThisAddress;
+        _ctx[CpuRegister.Rsi] = TextAddress;
+        _ctx[CpuRegister.Rdx] = (ulong)Json.Length;
+        JsonExports.ParserParseBuffer(_ctx);
+
+        ConstructString("key");
+        _ctx[CpuRegister.Rdi] = ThisAddress;
+        _ctx[CpuRegister.Rsi] = StringAddress;
+        JsonExports.ValueReferValue(_ctx);
+
+        Assert.NotEqual(0UL, _ctx[CpuRegister.Rax]);
+    }
+
+    [Fact]
+    public void ToString_FillsAStringAValueCanBeSetFrom()
+    {
+        const ulong target = 0x1_0000_0100;
+        ConstructString("text");
+        _ctx[CpuRegister.Rdi] = ThisAddress;
+        _ctx[CpuRegister.Rsi] = StringAddress;
+        JsonValueExports.ValueSetString(_ctx);
+
+        const ulong copied = 0x1_0000_1100;
+        _ctx[CpuRegister.Rdi] = copied;
+        JsonValueExports.StringDefaultConstructor(_ctx);
+        _ctx[CpuRegister.Rdi] = ThisAddress;
+        _ctx[CpuRegister.Rsi] = copied;
+        JsonExports.ValueToString(_ctx);
+        _ctx[CpuRegister.Rdi] = target;
+        JsonValueExports.ValueSetString(_ctx);
+
+        Assert.Equal("text", JsonObjectHeap.Values[target].Text);
+    }
+
+    private void ConstructString(string text)
+    {
+        Assert.True(_memory.TryWrite(TextAddress + 0x100, System.Text.Encoding.UTF8.GetBytes(text + '\0')));
+        _ctx[CpuRegister.Rdi] = StringAddress;
+        _ctx[CpuRegister.Rsi] = TextAddress + 0x100;
+        JsonValueExports.StringCStringConstructor(_ctx);
+    }
+
+    private string CStr()
+    {
+        _ctx[CpuRegister.Rdi] = StringAddress;
+        JsonExports.StringCStr(_ctx);
+        Assert.True(_ctx.TryReadNullTerminatedUtf8(_ctx[CpuRegister.Rax], 64, out var text));
+        return text;
+    }
 }

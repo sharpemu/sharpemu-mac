@@ -75,8 +75,16 @@ public static partial class Ngs2Exports
 
                 foreach (var (handle, voice) in Voices)
                 {
-                    if (!voice.Playing || voice.Paused || PcmSampleBytes(voice.WaveformType) == 0 && voice.WaveformType is not (0x1c or 0x40) ||
+                    if (!voice.Playing && !voice.Stopped ||
                         !Racks.TryGetValue(voice.RackHandle, out var rack) || rack.SystemHandle != systemHandle) continue;
+                    if (voice.Stopped && voice.ErrorCode == 0)
+                    {
+                        // No envelope is modelled, so a release has nothing left to play.
+                        voice.InUse = voice.Stopped = false;
+                        continue;
+                    }
+
+                    if (!voice.Playing || voice.Paused || PcmSampleBytes(voice.WaveformType) == 0 && voice.WaveformType is not (0x1c or 0x40)) continue;
                     var samples = ArrayPool<float>.Shared.Rent(system.GrainSamples * voice.Channels);
                     try
                     {

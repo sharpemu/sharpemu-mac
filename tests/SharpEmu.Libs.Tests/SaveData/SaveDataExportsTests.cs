@@ -27,6 +27,7 @@ public sealed class SaveDataExportsTests : IDisposable
     private const ulong MountPointStr = Base + 0x340;
     private const ulong EventOut = Base + 0x400;
     private const ulong ParamStruct = Base + 0x500;
+    private const ulong ParamSize = 0x530;
     private const ulong DeleteParam = Base + 0xC00;
     private const ulong SyncParam = Base + 0xC80;
     private const ulong SetupParam = Base + 0xD00;
@@ -47,6 +48,7 @@ public sealed class SaveDataExportsTests : IDisposable
     private const ulong BackupParam = Base + 0x1300;
     private const ulong BackupTitleId = Base + 0x1380;
     private const ulong BackupDirName = Base + 0x13C0;
+    private const ulong GotSize = Base + 0x1400;
     private const ulong Unmapped = Base + 0x2_0000;
 
     private const int NotFound = unchecked((int)0x809F0008);
@@ -459,7 +461,7 @@ public sealed class SaveDataExportsTests : IDisposable
         {
             Assert.Equal(MountBusy, second);
             WriteAscii(ParamStruct, "Original mount");
-            Assert.Equal(0, SaveDataExports.SaveDataSetParam(Reg(rdi: MountResult, rdx: ParamStruct)));
+            Assert.Equal(0, SaveDataExports.SaveDataSetParam(Reg(rdi: MountResult, rdx: ParamStruct, rcx: ParamSize)));
             Assert.Equal("Original mount", SaveDataStorage.ReadMetadata(SlotDir).Title);
         }
         finally
@@ -552,7 +554,7 @@ public sealed class SaveDataExportsTests : IDisposable
         Encoding.ASCII.GetBytes("2h 30m").CopyTo(param[0x100..]);         // +0x100 detail
         BinaryPrimitives.WriteUInt32LittleEndian(param[0x500..], 7);      // +0x500 userParam
         Assert.True(_memory.TryWrite(ParamStruct, param));
-        Assert.Equal(0, SaveDataExports.SaveDataSetParam(Reg(rdi: MountPointStr, rdx: ParamStruct)));
+        Assert.Equal(0, SaveDataExports.SaveDataSetParam(Reg(rdi: MountPointStr, rdx: ParamStruct, rcx: ParamSize)));
 
         Assert.True(File.Exists(SaveDataStorage.ParamPath(SlotDir)));
         var meta = SaveDataStorage.ReadMetadata(SlotDir);
@@ -565,10 +567,114 @@ public sealed class SaveDataExportsTests : IDisposable
         Span<byte> zero = stackalloc byte[0x530];
         zero.Clear();
         Assert.True(_memory.TryWrite(ParamStruct, zero));
-        Assert.Equal(0, SaveDataExports.SaveDataGetParam(Reg(rdi: MountPointStr, rdx: ParamStruct)));
+        Assert.Equal(0, SaveDataExports.SaveDataGetParam(Reg(rdi: MountPointStr, rdx: ParamStruct, rcx: ParamSize)));
         var title = new byte[7];
         Assert.True(_memory.TryRead(ParamStruct, title));
         Assert.Equal("My Save", Encoding.ASCII.GetString(title));
+    }
+
+    // A game may set one field at a time; the other fields keep their values.
+    [Fact]
+    public void SetParam_OneField_KeepsTheOthers()
+    {
+        Assert.Equal(0, Mount());
+        WriteAscii(MountPointStr, MountPoint);
+
+        Assert.Equal(0, SetText(1, "Title", 0x80));
+        Assert.Equal(0, SetText(2, "Subtitle", 0x80));
+        Assert.Equal(0, SetText(3, "Detail", 0x400));
+        Assert.True(_ctx.TryWriteUInt32(ParamStruct, 7));
+        Assert.Equal(0, SaveDataExports.SaveDataSetParam(Reg(MountPointStr, 4, ParamStruct, 4)));
+
+        var meta = SaveDataStorage.ReadMetadata(SlotDir);
+        Assert.Equal(("Title", "Subtitle", "Detail", 7u), (meta.Title, meta.SubTitle, meta.Detail, meta.UserParam));
+
+        // The size bounds a text without a terminator.
+        Assert.Equal(0, SetText(1, "Longer", 4));
+        Assert.Equal("Long", SaveDataStorage.ReadMetadata(SlotDir).Title);
+    }
+
+    private int SetText(ulong type, string text, ulong size)
+    {
+        Assert.True(_memory.TryWrite(ParamStruct, new byte[0x530]));
+        WriteAscii(ParamStruct, text);
+        return SaveDataExports.SaveDataSetParam(Reg(MountPointStr, type, ParamStruct, size));
+    }
+
+    [Theory]
+    [InlineData(0ul, 0x530ul, 0x530)]
+    [InlineData(1ul, 0x80ul, 6)]
+    [InlineData(1ul, 3ul, 3)]
+    [InlineData(2ul, 0x80ul, 9)]
+    [InlineData(3ul, 0x400ul, 7)]
+    [InlineData(4ul, 4ul, 4)]
+    [InlineData(5ul, 8ul, 8)]
+    public void GetParam_WritesOnlyTheRequestedField(ulong type, ulong size, int written)
+    {
+        Assert.Equal(0, Mount());
+        WriteAscii(MountPointStr, MountPoint);
+        SaveDataStorage.WriteMetadata(SlotDir,
+            new SaveDataMetadata { Title = "Title", SubTitle = "Subtitle", Detail = "Detail", UserParam = 7 });
+
+        var filler = new byte[0x540];
+        Array.Fill(filler, (byte)0xCC);
+        Assert.True(_memory.TryWrite(ParamStruct, filler));
+        _ctx[CpuRegister.R8] = GotSize;
+        Assert.Equal(0, SaveDataExports.SaveDataGetParam(Reg(MountPointStr, type, ParamStruct, size)));
+
+        Assert.True(_ctx.TryReadUInt64(GotSize, out var got));
+        Assert.Equal((ulong)written, got);
+        var buffer = new byte[filler.Length];
+        Assert.True(_memory.TryRead(ParamStruct, buffer));
+        Assert.All(buffer[written..], value => Assert.Equal(0xCC, value));
+        switch (type)
+        {
+            case 1: Assert.Equal(size == 3 ? "Ti\0" : "Title\0", Encoding.ASCII.GetString(buffer, 0, written)); break;
+            case 2: Assert.Equal("Subtitle\0", Encoding.ASCII.GetString(buffer, 0, written)); break;
+            case 3: Assert.Equal("Detail\0", Encoding.ASCII.GetString(buffer, 0, written)); break;
+            case 4: Assert.Equal(7u, BinaryPrimitives.ReadUInt32LittleEndian(buffer)); break;
+            case 5: Assert.InRange(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - BinaryPrimitives.ReadInt64LittleEndian(buffer), 0, 60); break;
+        }
+    }
+
+    [Theory]
+    [InlineData(0ul, 0x52Ful)]
+    [InlineData(1ul, 0ul)]
+    [InlineData(4ul, 3ul)]
+    [InlineData(6ul, 0x530ul)]
+    public void GetAndSetParam_BadTypeOrShortBuffer_ReturnParameter(ulong type, ulong size)
+    {
+        Assert.Equal(0, Mount());
+        WriteAscii(MountPointStr, MountPoint);
+        _ctx[CpuRegister.R8] = 0;
+        Assert.Equal(ParameterError, SaveDataExports.SaveDataGetParam(Reg(MountPointStr, type, ParamStruct, size)));
+        Assert.Equal(ParameterError, SaveDataExports.SaveDataSetParam(Reg(MountPointStr, type, ParamStruct, size)));
+    }
+
+    // SceSaveDataIcon.dataSize is a size_t; a game reads all eight bytes.
+    [Fact]
+    public void LoadIcon_WritesTheWholeDataSize()
+    {
+        Assert.Equal(0, Mount());
+        WriteAscii(MountPointStr, MountPoint);
+        Directory.CreateDirectory(Path.GetDirectoryName(SaveDataStorage.IconPath(SlotDir))!);
+        File.WriteAllBytes(SaveDataStorage.IconPath(SlotDir), new byte[5]);
+
+        Assert.True(_ctx.TryWriteUInt64(MountInfo, ParamStruct));
+        Assert.True(_ctx.TryWriteUInt64(MountInfo + 0x08, 0x100));
+        Assert.True(_ctx.TryWriteUInt64(MountInfo + 0x10, ulong.MaxValue));
+        Assert.Equal(0, SaveDataExports.SaveDataLoadIcon(Reg(MountPointStr, MountInfo)));
+        Assert.True(_ctx.TryReadUInt64(MountInfo + 0x10, out var dataSize));
+        Assert.Equal(5ul, dataSize);
+    }
+
+    [Fact]
+    public void GetProgress_WritesOneFloat()
+    {
+        Assert.True(_ctx.TryWriteUInt64(EventOut, ulong.MaxValue));
+        Assert.Equal(0, SaveDataExports.SaveDataGetProgress(Reg(EventOut)));
+        Assert.True(_ctx.TryReadUInt64(EventOut, out var written));
+        Assert.Equal(0xFFFFFFFF_00000000ul | BitConverter.SingleToUInt32Bits(1f), written);
     }
 
     [Fact]
@@ -578,7 +684,7 @@ public sealed class SaveDataExportsTests : IDisposable
         Assert.True(_memory.TryWrite(ParamStruct, new byte[0x530]));
         Assert.Equal(
             unchecked((int)0x809F0004),
-            SaveDataExports.SaveDataSetParam(Reg(rdi: MountPointStr, rdx: ParamStruct)));
+            SaveDataExports.SaveDataSetParam(Reg(rdi: MountPointStr, rdx: ParamStruct, rcx: ParamSize)));
     }
 
     // The delete parameter: user id, then the title id (null: this title) and the directory name.
