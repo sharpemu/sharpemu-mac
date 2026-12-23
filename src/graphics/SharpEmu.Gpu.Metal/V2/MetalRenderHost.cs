@@ -3280,12 +3280,15 @@ internal sealed partial class MetalRenderHost :
         var culture = System.Globalization.CultureInfo.InvariantCulture;
         var frequency = System.Diagnostics.Stopwatch.Frequency;
         var (loadsElided, loadElidedBytes) = TakeElidedLoads();
+        var (positionsFetched, positionsUnknown) = TakeFetchedPositions();
         var (refreshesSkipped, refreshSkippedBytes) = _imageCache.TakeSkippedRefreshes();
         var (pageWatches, pageWatchPeak) = _imageCache.TakePageWatchCounters();
         Console.Error.WriteLine(
             $"[METAL-V2][PERF] seconds={seconds.ToString("F2", culture)} submissions={_submissionsStarted} " +
             // Colour loads a full-screen first draw made dead (MetalPassLoads).
             $"load_elided={loadsElided} load_elided_mb={(loadElidedBytes / (1024.0 * 1024.0)).ToString("F1", culture)} " +
+            // Full-screen candidates whose corners were read from guest memory first, and those that could not be.
+            $"positions_fetched={positionsFetched} positions_unknown={positionsUnknown} " +
             // Uploads of CPU-written targets a pass cleared or overwrote whole (DeferredRefresh).
             $"refresh_skipped={refreshesSkipped} refresh_skipped_mb={(refreshSkippedBytes / (1024.0 * 1024.0)).ToString("F1", culture)} " +
             // Slices are what the queue actually ran: a submission that suspends is

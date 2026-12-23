@@ -142,6 +142,17 @@ public readonly record struct DrawScopeToken(long Scope, ulong Lookups, long Met
     public bool IsActive => Scope != 0;
 }
 
+// The vertices of a draw about to be recorded. VertexCount is zero when they are not known here (an indirect draw, or
+// indices the host makes itself); IndexAddress is the guest address of an indexed draw's first index, zero for a draw
+// of the vertices FirstVertex names. VertexInput holds the streams and buffers its vertex program reads.
+public readonly record struct UpcomingDraw(
+    uint VertexCount,
+    uint FirstVertex,
+    VertexInputInfo? VertexInput = null,
+    ulong IndexAddress = 0,
+    GpuIndexType IndexType = GpuIndexType.Uint16,
+    int VertexOffset = 0);
+
 // Everything the executor needs from the renderer, the caches and the pipeline objects.
 public interface IRenderHost
 {
@@ -473,10 +484,9 @@ public interface IRenderHost
     void PrepareMemoryWritingDraw() { }
 
     // The first host draw call the next BeginRendering is for, so a host can choose its
-    // render pass's load actions from what that draw covers: its pipeline and, for a direct
-    // non-indexed draw, the vertices it draws. vertexCount is zero when the draw is indexed
-    // or indirect and its vertices are not known here.
-    void NoteUpcomingDraw(in PipelineHandle pipeline, uint vertexCount, uint firstVertex) { }
+    // render pass's load actions from what that draw covers: its pipeline and the vertices
+    // it draws.
+    void NoteUpcomingDraw(in PipelineHandle pipeline, in UpcomingDraw draw) { }
 
     void BindPipeline(GpuBindPoint bindPoint, in PipelineHandle pipeline);
 

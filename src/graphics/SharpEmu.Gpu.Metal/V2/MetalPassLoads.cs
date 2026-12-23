@@ -103,8 +103,8 @@ internal static class MetalPassLoads
         return CoversRectangle(in draw, width, height);
     }
 
-    /// <summary>Whether the draw's primitives together cover the window rectangle
-    /// [0, width] x [0, height].</summary>
+    /// <summary>Whether the draw's primitives together cover every pixel of the window
+    /// rectangle [0, width] x [0, height].</summary>
     public static bool CoversRectangle(in Draw draw, uint width, uint height)
     {
         var positions = draw.Positions;
@@ -302,9 +302,17 @@ internal static class MetalPassLoads
         var maxX = Math.Max(a.X, Math.Max(b.X, c.X));
         var minY = Math.Min(a.Y, Math.Min(b.Y, c.Y));
         var maxY = Math.Max(a.Y, Math.Max(b.Y, c.Y));
-        return minX <= 0 && minY <= 0 && maxX >= width && maxY >= height;
+        return minX <= EdgeSlack && minY <= EdgeSlack && maxX >= width - EdgeSlack && maxY >= height - EdgeSlack;
     }
 
+    // A fragment is made where a pixel's centre is covered, half a pixel inside the target's edge. A
+    // corner a target size and its rounded reciprocal put a hair short of the edge covers the same
+    // pixels; a quarter of a pixel leaves the rasteriser's own grid (1/256) no say.
+    private const double EdgeSlack = 0.25;
+
     private static (double X, double Y)[] Corners(uint width, uint height) =>
-        [(0, 0), (width, 0), (0, height), (width, height)];
+    [
+        (EdgeSlack, EdgeSlack), (width - EdgeSlack, EdgeSlack),
+        (EdgeSlack, height - EdgeSlack), (width - EdgeSlack, height - EdgeSlack),
+    ];
 }

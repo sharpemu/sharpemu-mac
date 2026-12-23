@@ -9,8 +9,8 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 
 /// <summary>
 /// What the translator proves for the host's colour-load elision: the clip position of a
-/// vertex program that makes it from the vertex index alone, and a pixel program whose
-/// valid mask is the restored entry EXEC and so cannot discard.
+/// vertex program that makes it from the vertex index alone, how one that fetches it makes it,
+/// and a pixel program whose valid mask is the entry EXEC and so cannot discard.
 /// </summary>
 public sealed class Gen5MslLoadElisionTests
 {
@@ -113,7 +113,121 @@ public sealed class Gen5MslLoadElisionTests
         Assert.Null(shader.ConstantPositions);
     }
 
+    // ---- fetched positions ----
+
+    [Fact]
+    public void AScaledAttributePositionIsDescribed()
+    {
+        // Unreal's full-screen vertex program: x = 2a.x - 1, y = 1 - 2a.y, z and w plain numbers.
+        var shader = CompileFetching(FetchedQuad(scaledByConstants: false));
+
+        Assert.Null(shader.ConstantPositions);
+        var position = Assert.IsType<Gen5MslVertexPosition>(shader.FetchedPosition);
+        Assert.True(position.IsWellFormed());
+        // The texture coordinate made from the other attribute is no part of it.
+        Assert.DoesNotContain(position.Nodes, static node =>
+            node is { Operation: Gen5MslVertexPosition.Operation.Attribute, A: 1 });
+
+        var inputs = new Inputs([[0f, 0f], [1f, 0.25f]], []);
+        Span<float> positions = stackalloc float[8];
+        Assert.True(position.TryEvaluate(ref inputs, 2, positions));
+        Assert.Equal([-1f, 1f, 0f, 1f, 1f, 0.5f, 0f, 1f], positions.ToArray());
+    }
+
+    [Fact]
+    public void APositionScaledByAConstantBufferIsDescribed()
+    {
+        // Unreal's DrawRectangle: (a * scale + bias) * inverse target size, then to clip space, y
+        // negated by flipping its sign bit.
+        var shader = CompileFetching(FetchedQuad(scaledByConstants: true));
+
+        var position = Assert.IsType<Gen5MslVertexPosition>(shader.FetchedPosition);
+        var inputs = new Inputs([[0f, 0f], [1f, 1f]], new()
+        {
+            [(0, 0)] = 1280f, [(0, 4)] = 720f, [(0, 8)] = 0f, [(0, 12)] = 0f,
+            [(0, 32)] = 1f / 1280f, [(0, 36)] = 1f / 720f,
+        });
+        Span<float> positions = stackalloc float[8];
+        Assert.True(position.TryEvaluate(ref inputs, 2, positions));
+        Assert.Equal([-1f, 1f, 0f, 1f, 1f, -1f, 0f, 1f], positions.ToArray());
+        // Each constant is read once for the draw, not for every vertex.
+        Assert.Equal(6, inputs.WordReads);
+
+        // A constant that cannot be read leaves the positions unknown.
+        inputs = new Inputs([[0f, 0f], [1f, 1f]], new() { [(0, 0)] = 1280f });
+        Assert.False(position.TryEvaluate(ref inputs, 2, positions));
+    }
+
+    [Fact]
+    public void HostClipSpaceTransformAndPlanesApplyToAFetchedPosition()
+    {
+        var shader = CompileFetching(FetchedQuad(scaledByConstants: false), clip: new ShaderClipSpaceTransform(false, 0, 0, 0, 0, 0, 0)
+        {
+            PositionYDown = true,
+            DepthNegativeOneToOne = true,
+            UserClipPlanes = [1f, 0f, 0f, 2f],
+        });
+
+        var position = Assert.IsType<Gen5MslVertexPosition>(shader.FetchedPosition);
+        Span<float> positions = stackalloc float[4];
+        var inputs = new Inputs([[0f, 0f]], []);
+        Assert.True(position.TryEvaluate(ref inputs, 1, positions));
+        Assert.Equal([-1f, -1f, 0.5f, 1f], positions.ToArray());
+
+        // x = -3 is on the clipped side of x + 2w >= 0.
+        inputs = new Inputs([[-1f, 0f]], []);
+        Assert.False(position.TryEvaluate(ref inputs, 1, positions));
+    }
+
+    [Fact]
+    public void APositionMadeAnyOtherWayIsNotDescribed()
+    {
+        // An attribute fetched once per instance, or as an integer.
+        var program = FetchedQuad(scaledByConstants: false);
+        Assert.Null(CompileFetching(program, static input => input with { PerInstance = true }).FetchedPosition);
+        Assert.Null(CompileFetching(program, static input => input with { NumberFormat = 4 }).FetchedPosition);
+
+        // A term of the vertex index, and an operation that is not described.
+        Assert.Null(CompileFetching(WithBeforeExport(program,
+            Instruction(0, "VCvtF32U32", Gen5ShaderEncoding.Vop1, [Gen5Operand.Vector(5)], [Gen5Operand.Vector(9)]),
+            Instruction(0, "VAddF32", Gen5ShaderEncoding.Vop2, [Gen5Operand.Vector(9), Gen5Operand.Vector(6)], [Gen5Operand.Vector(6)])))
+            .FetchedPosition);
+        Assert.Null(CompileFetching(WithBeforeExport(program,
+            Instruction(0, "VRcpF32", Gen5ShaderEncoding.Vop1, [Gen5Operand.Vector(6)], [Gen5Operand.Vector(6)])))
+            .FetchedPosition);
+
+        // More arithmetic than a full-screen program has.
+        var many = Enumerable.Range(0, Gen5MslVertexPosition.MaxNodes).Select(static _ =>
+            Instruction(0, "VAddF32", Gen5ShaderEncoding.Vop2, [Gen5Operand.Vector(6), Gen5Operand.Vector(6)], [Gen5Operand.Vector(6)]));
+        Assert.Null(CompileFetching(WithBeforeExport(program, [.. many])).FetchedPosition);
+
+        // A position from the vertex index alone keeps its own description.
+        Assert.Null(CompileVertex(PresentQuad()).FetchedPosition);
+    }
+
     // ---- valid mask ----
+
+    [Fact]
+    public void AProgramThatNeverTouchesExecCannotDiscard()
+    {
+        var program = RestoredEntryExecPixel(kill: false);
+        var plain = program.Instructions.Where(static instruction => !instruction.Opcode.Contains("B64", StringComparison.Ordinal)).ToList();
+        var shader = CompilePixel(Renumber(plain));
+
+        Assert.True(shader.CannotDiscard);
+        Assert.Contains("pixel_valid_mask_active = true;", shader.Source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void WholeQuadModeWithoutTheSavedMaskKeepsTheDiscard()
+    {
+        // EXEC widened and never put back: not the entry mask.
+        var program = RestoredEntryExecPixel(kill: false);
+        var widened = program.Instructions.Where(static instruction => instruction.Opcode != "SMovB64").ToList();
+        var shader = CompilePixel(Renumber(widened));
+
+        Assert.False(shader.CannotDiscard);
+    }
 
     [Fact]
     public void RestoredEntryExecValidMaskCannotDiscard()
@@ -193,6 +307,119 @@ public sealed class Gen5MslLoadElisionTests
             new Gen5ExportControl(32, 0xF, false, false, false));
         Add("SEndpgm", Gen5ShaderEncoding.Sopp, [], []);
         return new Gen5ShaderProgram(0, instructions);
+    }
+
+    private const uint PositionFetchPc = 4;
+
+    /// <summary>A program that fetches a position (location 0) and a texture coordinate (location 1),
+    /// takes the position from [0, 1] to clip space and exports both. With
+    /// <paramref name="scaledByConstants"/> a constant buffer at s8 scales it first.</summary>
+    private static Gen5ShaderProgram FetchedQuad(bool scaledByConstants)
+    {
+        var instructions = new List<Gen5ShaderInstruction>();
+        void Add(string opcode, Gen5ShaderEncoding encoding, Gen5Operand[] sources, Gen5Operand[] destinations,
+            Gen5InstructionControl? control = null) =>
+            instructions.Add(Instruction((uint)instructions.Count * 4, opcode, encoding, sources, destinations, control));
+
+        static Gen5BufferMemoryControl Fetch(uint count, uint destination) =>
+            new(count, 5, destination, 0, 0, IndexEnabled: true, OffsetEnabled: false, Glc: false, Slc: false);
+
+        void Load(uint offset, uint destination)
+        {
+            var destinations = Enumerable.Range(0, 4).Select(index => Gen5Operand.Scalar(destination + (uint)index)).ToArray();
+            Add("SBufferLoadDwordx4", Gen5ShaderEncoding.Smem, [Gen5Operand.Scalar(8)], destinations,
+                new Gen5ScalarMemoryControl(4, (int)offset, null));
+        }
+
+        Add("SNop", Gen5ShaderEncoding.Sopp, [], []);
+        Add("BufferLoadFormatXy", Gen5ShaderEncoding.Mubuf, [], [], Fetch(2, 0));
+        Add("BufferLoadFormatXy", Gen5ShaderEncoding.Mubuf, [], [], Fetch(2, 2));
+        var mad = new Gen5Vop3Control(0, 0, 0, false, 0, null);
+        if (scaledByConstants)
+        {
+            Load(0, 12);
+            Load(32, 16);
+            Add("VMadF32", Gen5ShaderEncoding.Vop3, [Gen5Operand.Vector(0), Gen5Operand.Scalar(12), Gen5Operand.Scalar(14)], [Gen5Operand.Vector(0)], mad);
+            Add("VMadF32", Gen5ShaderEncoding.Vop3, [Gen5Operand.Vector(1), Gen5Operand.Scalar(13), Gen5Operand.Scalar(15)], [Gen5Operand.Vector(1)], mad);
+            Add("VMulF32", Gen5ShaderEncoding.Vop2, [Gen5Operand.Scalar(16), Gen5Operand.Vector(0)], [Gen5Operand.Vector(0)]);
+            Add("VMulF32", Gen5ShaderEncoding.Vop2, [Gen5Operand.Scalar(17), Gen5Operand.Vector(1)], [Gen5Operand.Vector(1)]);
+            Add("VMadF32", Gen5ShaderEncoding.Vop3, [Gen5Operand.Vector(1), Literal(Bits(2f)), Literal(Bits(-1f))], [Gen5Operand.Vector(7)], mad);
+            Add("VXorB32", Gen5ShaderEncoding.Vop2, [Literal(0x80000000), Gen5Operand.Vector(7)], [Gen5Operand.Vector(7)]);
+        }
+        else
+        {
+            Add("VFmaF32", Gen5ShaderEncoding.Vop3, [Gen5Operand.Vector(1), Literal(Bits(-2f)), Literal(Bits(1f))], [Gen5Operand.Vector(7)], mad);
+        }
+
+        Add("VMadF32", Gen5ShaderEncoding.Vop3, [Gen5Operand.Vector(0), Literal(Bits(2f)), Literal(Bits(-1f))], [Gen5Operand.Vector(6)], mad);
+        Add("VMovB32", Gen5ShaderEncoding.Vop1, [Inline(0)], [Gen5Operand.Vector(8)]);
+        Add("VMovB32", Gen5ShaderEncoding.Vop1, [Literal(Bits(1f))], [Gen5Operand.Vector(10)]);
+        Add("VMulF32", Gen5ShaderEncoding.Vop2, [Literal(Bits(0.5f)), Gen5Operand.Vector(2)], [Gen5Operand.Vector(2)]);
+        Add("Exp", Gen5ShaderEncoding.Exp,
+            [Gen5Operand.Vector(6), Gen5Operand.Vector(7), Gen5Operand.Vector(8), Gen5Operand.Vector(10)], [],
+            new Gen5ExportControl(Pos0, 0xF, false, true, false));
+        Add("Exp", Gen5ShaderEncoding.Exp,
+            [Gen5Operand.Vector(2), Gen5Operand.Vector(3), Gen5Operand.Vector(8), Gen5Operand.Vector(8)], [],
+            new Gen5ExportControl(32, 0xF, false, false, false));
+        Add("SEndpgm", Gen5ShaderEncoding.Sopp, [], []);
+        return new Gen5ShaderProgram(0, instructions);
+    }
+
+    private static Gen5ShaderProgram WithBeforeExport(Gen5ShaderProgram program, params Gen5ShaderInstruction[] added)
+    {
+        var instructions = program.Instructions.ToList();
+        instructions.InsertRange(instructions.FindIndex(static instruction => instruction.Control is Gen5ExportControl), added);
+        return Renumber(instructions);
+    }
+
+    private static Gen5MslShader CompileFetching(
+        Gen5ShaderProgram program, Func<ShaderVertexInput, ShaderVertexInput>? change = null, ShaderClipSpaceTransform clip = default)
+    {
+        var userData = new uint[16];
+        userData[8] = 0x200000;
+        userData[8 + 2] = 0x1000;
+        userData[8 + 3] = DescriptorConstants.IdentityDestinationSelect;
+        var plan = ShaderResourcePlan.Extract(
+            program, ShaderStage.Vertex, 1, 0, 16, new HashSet<uint> { PositionFetchPc, PositionFetchPc + 4 });
+        var snapshot = new ResourceSnapshot();
+        var specialization = ResourceSpecialization.Default(plan.Info);
+        Assert.True(ResourceMaterializer.Materialize(
+            plan, new ResourceRuntimeInputs { UserData = userData }, ref snapshot, ref specialization, out var failure), $"{failure}");
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(
+            resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 16, 0), false, false, false);
+        change ??= static input => input;
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            ClipSpace = clip,
+            VertexInputs =
+            [
+                change(new ShaderVertexInput(PositionFetchPc, 0, 2, 7, false, [])),
+                new ShaderVertexInput(PositionFetchPc + 4, 1, 2, 7, false, []),
+            ],
+        };
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        return shader;
+    }
+
+    private struct Inputs(float[][] vertices, Dictionary<(uint Buffer, uint Offset), float> words) : Gen5MslVertexPosition.IInputs
+    {
+        public int WordReads { get; private set; }
+
+        public readonly bool TryReadAttribute(int vertex, uint location, uint component, out uint bits)
+        {
+            Assert.Equal(0u, location);
+            bits = Bits(vertices[vertex][component]);
+            return true;
+        }
+
+        public bool TryReadBufferWord(uint buffer, uint byteOffset, out uint bits)
+        {
+            WordReads++;
+            var found = words.TryGetValue((buffer, byteOffset), out var value);
+            bits = Bits(value);
+            return found;
+        }
     }
 
     /// <summary>Save EXEC, widen it for whole-quad mode, put the copy back and export MRT0

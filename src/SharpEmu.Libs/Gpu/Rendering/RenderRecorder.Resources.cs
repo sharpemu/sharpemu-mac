@@ -279,21 +279,33 @@ internal sealed partial class RenderRecorder
         return true;
     }
 
-    // The vertices of the first host draw call EmitDraw makes; a zero count for an indexed or
-    // indirect draw, whose vertices are not known before it runs.
-    private static (uint Count, uint First) UpcomingVertices(
-        GuestPrimitiveType primitiveType, in DrawCall draw, in DrawEmission emission)
+    // The vertices of the first host draw call EmitDraw makes; none for a draw that says nothing,
+    // for an indirect one, whose vertices are not known before it runs, and for one drawn from
+    // indices made here (a triangulated fan, widened bytes), which are not the guest's.
+    internal static UpcomingDraw UpcomingVertices(
+        GuestPrimitiveType primitiveType, VertexInputInfo vertexInput, in DrawCall draw, in DrawEmission emission,
+        in IndexSource indexSource)
     {
-        if (emission.Indexed || emission.IndirectArgumentsAddress != 0 || emission.PatchControlPoints != 0)
+        if (emission.IndirectArgumentsAddress != 0 || emission.PatchControlPoints != 0 || draw.InstanceCount == 0)
         {
-            return (0, 0);
+            return default;
         }
 
-        return primitiveType switch
+        var count = primitiveType == GuestPrimitiveType.QuadListLegacy ? Math.Min(draw.Count, 4) : draw.Count;
+        if (!emission.Indexed)
         {
-            GuestPrimitiveType.QuadListLegacy => (4, emission.FirstVertex),
-            _ => (draw.Count, emission.FirstVertex),
-        };
+            return new UpcomingDraw(count, emission.FirstVertex, vertexInput);
+        }
+
+        var indexBytes = indexSource.Type == GpuIndexType.Uint32 ? sizeof(uint) : sizeof(ushort);
+        if (emission.TriangleListIndices != 0 || indexSource.HostData is not null || indexSource.Address == 0 ||
+            ((ulong)emission.FirstIndex + count) * (ulong)indexBytes > indexSource.Size)
+        {
+            return default;
+        }
+
+        return new UpcomingDraw(count, 0, vertexInput,
+            indexSource.Address + ((ulong)emission.FirstIndex * (ulong)indexBytes), indexSource.Type, emission.VertexOffset);
     }
 
     private void EmitDraw(GuestPrimitiveType primitiveType, VertexInputInfo vertexInput, in DrawCall draw, in DrawEmission emission)

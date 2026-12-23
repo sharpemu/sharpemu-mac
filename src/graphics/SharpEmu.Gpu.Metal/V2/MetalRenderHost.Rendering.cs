@@ -781,8 +781,7 @@ internal sealed partial class MetalRenderHost
     // The draw the next BeginRendering is for (IRenderHost.NoteUpcomingDraw), taken by
     // that BeginRendering whether or not it opens a pass, so it never outlives its draw.
     private MetalPipelineEntry? _upcomingPipeline;
-    private uint _upcomingVertexCount;
-    private uint _upcomingFirstVertex;
+    private UpcomingDraw _upcomingDraw;
 
     // The colour attachments of the pass being opened whose load became DontCare, and the
     // attachments and bytes that saved since the last report.
@@ -790,13 +789,12 @@ internal sealed partial class MetalRenderHost
     private long _loadsElided;
     private long _loadElidedBytes;
 
-    public void NoteUpcomingDraw(in PipelineHandle pipeline, uint vertexCount, uint firstVertex)
+    public void NoteUpcomingDraw(in PipelineHandle pipeline, in UpcomingDraw draw)
     {
         _upcomingPipeline = _pipelineEntries.TryGetValue(pipeline.Pipeline, out var entry) && entry.Graphics
             ? entry
             : null;
-        _upcomingVertexCount = vertexCount;
-        _upcomingFirstVertex = firstVertex;
+        _upcomingDraw = draw;
     }
 
     internal (long Attachments, long Bytes) TakeElidedLoads() =>
@@ -812,12 +810,12 @@ internal sealed partial class MetalRenderHost
     private void ChooseElidedLoads(
         in RenderingState state,
         MetalPipelineEntry? entry,
-        uint vertexCount,
-        uint firstVertex)
+        in UpcomingDraw upcoming)
     {
         Array.Clear(_elidedLoads);
-        if (!MetalV2Diagnostics.ElideLoads || entry is null || entry.ConstantPositions is null ||
-            entry.OverwriteMask == 0 || entry.Mesh is not null || entry.CullsEverything || vertexCount == 0)
+        if (!MetalV2Diagnostics.ElideLoads || entry is null ||
+            (entry.ConstantPositions is null && entry.FetchedPosition is null) ||
+            entry.OverwriteMask == 0 || entry.Mesh is not null || entry.CullsEverything || upcoming.VertexCount == 0)
         {
             return;
         }
@@ -843,10 +841,30 @@ internal sealed partial class MetalRenderHost
                 _dynamicState.DepthCompare != GpuCompareOp.Always) ||
             (depthAttached && depthStencil.HasDepth && _dynamicState.DepthBoundsTestEnabled) ||
             (depthAttached && depthStencil.HasStencil && _dynamicState.StencilTestEnabled);
+        var positions = entry.ConstantPositions;
+        var vertexCount = upcoming.VertexCount;
+        var firstVertex = upcoming.FirstVertex;
+        if (positions is null)
+        {
+            // What rules the draw out whatever its positions are is tested first: they are read from guest memory.
+            if (rejects || entry.CullMode != Mtl.CullModeNone || !LoadsAnOverwrittenAttachment(in state, entry.OverwriteMask) ||
+                !TryFetchUpcomingPositions(entry, in upcoming))
+            {
+                return;
+            }
+
+            positions = _upcomingPositions;
+            firstVertex = 0;
+        }
+        else if (upcoming.IndexAddress != 0)
+        {
+            return;
+        }
+
         var viewport = HostViewport(in _dynamicState);
         var scissor = _dynamicState.Scissor;
         var draw = new MetalPassLoads.Draw(
-            entry.ConstantPositions,
+            positions,
             entry.PrimitiveType,
             entry.RectangleStates is not null,
             vertexCount,
@@ -876,6 +894,19 @@ internal sealed partial class MetalRenderHost
         }
     }
 
+    private bool LoadsAnOverwrittenAttachment(in RenderingState state, uint overwriteMask)
+    {
+        for (var index = 0; index < state.ColorAttachmentCount && index < MaxColorAttachments; index++)
+        {
+            if ((overwriteMask & (1u << index)) != 0 && !state.ColorAttachments[index].IsClear && !_overrideClear[index])
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     // The pass about to open, for SHARPEMU_METAL_V2_TRACE_TRANSFERS.
     private string DescribeUpcomingPass(in RenderingState state, MetalPipelineEntry? entry, uint vertexCount)
     {
@@ -888,7 +919,7 @@ internal sealed partial class MetalRenderHost
         ref readonly var depth = ref state.DepthStencilAttachment;
         return $"pass {state.Width}x{state.Height} vs={entry?.VertexHash:X16} vertices={vertexCount} " +
             $"colors=[{colors}] depth={(depth.HasDepth ? depth.DepthClear ? "clear" : "load" : "-")} mesh={entry?.Mesh is not null} " +
-            $"positions={entry?.ConstantPositions is not null} overwrites=0x{entry?.OverwriteMask:X} cull={entry?.CullMode}";
+            $"positions={(entry?.ConstantPositions is not null ? "constant" : entry?.FetchedPosition is not null ? "fetched" : "unknown")} overwrites=0x{entry?.OverwriteMask:X} cull={entry?.CullMode}";
     }
 
     /// <summary>
@@ -993,10 +1024,9 @@ internal sealed partial class MetalRenderHost
 
         var upcoming = _upcomingPipeline;
         var scratchMask = ScratchAttachmentMask(in state, upcoming);
-        var upcomingVertexCount = _upcomingVertexCount;
-        var upcomingFirstVertex = _upcomingFirstVertex;
+        var upcomingDraw = _upcomingDraw;
         _upcomingPipeline = null;
-        _upcomingVertexCount = 0;
+        _upcomingDraw = default;
         var launch = _requestedLaunch;
         _requestedLaunch = null;
         // An attachment still waiting for its upload was not the open pass's target when
@@ -1102,10 +1132,10 @@ internal sealed partial class MetalRenderHost
             opening = unionState;
         }
 
-        ChooseElidedLoads(in state, upcoming, upcomingVertexCount, upcomingFirstVertex);
+        ChooseElidedLoads(in state, upcoming, in upcomingDraw);
         if (MetalImageCache.TransferTraceActive)
         {
-            MetalImageCache.TraceTransferLine(DescribeUpcomingPass(in state, upcoming, upcomingVertexCount));
+            MetalImageCache.TraceTransferLine(DescribeUpcomingPass(in state, upcoming, upcomingDraw.VertexCount));
         }
 
         ResolveDeferredRefreshes(in opening);

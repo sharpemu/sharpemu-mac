@@ -408,7 +408,7 @@ public sealed unsafe class MetalDepthOnlyJoinTests(ITestOutputHelper output)
                 attachment.View, GpuFormat.R8G8B8A8Unorm,
                 0, 0, 0, 0, false, false, false, false, false);
             state.DepthStencilAttachment = DepthAttachment(depthClear);
-            host.NoteUpcomingDraw(in pipeline, 6, 0);
+            host.NoteUpcomingDraw(in pipeline, new UpcomingDraw(6, 0));
             host.BeginRendering(in state);
             host.BindPipeline(GpuBindPoint.Graphics, pipeline);
             host.SetDynamicState(Dynamic(depthTest, colorWrites: 1));
@@ -420,7 +420,7 @@ public sealed unsafe class MetalDepthOnlyJoinTests(ITestOutputHelper output)
             var host = Host;
             var state = new RenderingState { Width = Width, Height = Height, Layers = 1, ColorAttachmentCount = 0, Samples = 1 };
             state.DepthStencilAttachment = DepthAttachment(clear: false);
-            host.NoteUpcomingDraw(in pipeline, 6, 0);
+            host.NoteUpcomingDraw(in pipeline, new UpcomingDraw(6, 0));
             host.BeginRendering(in state);
             host.BindPipeline(GpuBindPoint.Graphics, pipeline);
             host.SetDynamicState(Dynamic(GpuCompareOp.Always, colorWrites: 0));

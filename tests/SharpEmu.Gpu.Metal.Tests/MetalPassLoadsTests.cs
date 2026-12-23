@@ -44,6 +44,26 @@ public sealed class MetalPassLoadsTests
         Assert.True(MetalPassLoads.OverwritesAttachment(rectangle, 0, Width, Height));
     }
 
+    [Theory]
+    [InlineData(0.2, true)]
+    [InlineData(0.3, false)]
+    [InlineData(0.6, false)]
+    public void AnEdgeAHairShortStillCoversEveryPixelCentre(double shortBy, bool covers)
+    {
+        // The right edge, shortBy pixels left of the target's: 1 - 2 * shortBy / Width in clip space.
+        var right = (float)(1 - (2 * shortBy / Width));
+        var strip = FullScreen() with
+        {
+            Positions = Positions((-1, 1), (right, 1), (-1, -1), (right, -1), (0, 0), (0, 0)),
+            PrimitiveType = Mtl.PrimitiveTriangleStrip,
+            VertexCount = 4,
+        };
+        Assert.Equal(covers, MetalPassLoads.OverwritesAttachment(strip, 0, Width, Height));
+
+        var rectangle = strip with { PrimitiveType = FullScreen().PrimitiveType, RectangleList = true, VertexCount = 3 };
+        Assert.Equal(covers, MetalPassLoads.OverwritesAttachment(rectangle, 0, Width, Height));
+    }
+
     [Fact]
     public void BlendedOrMaskedAttachmentKeepsItsLoad()
     {

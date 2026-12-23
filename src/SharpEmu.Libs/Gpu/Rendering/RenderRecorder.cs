@@ -1260,8 +1260,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 in pipeline, emission.IndirectArgumentsAddress, indirectArguments, emission.Indexed, emission.IndirectIndexLimit);
         }
 
-        var (upcomingCount, upcomingFirst) = UpcomingVertices(record.PrimitiveType, in draw, in emission);
-        _host.NoteUpcomingDraw(in pipeline, upcomingCount, upcomingFirst);
+        _host.NoteUpcomingDraw(in pipeline, UpcomingVertices(record.PrimitiveType, vertexInput, in draw, in emission, in indexSource));
         BeginDrawRendering(ref state, reusedAttachments);
         if (MeshDrawTrace.Active) MeshDrawTrace.Write("rendering", $"width={state.Rendering.Width} height={state.Rendering.Height} layers={state.Rendering.Layers} colors={state.ColorCount}");
         _host.BindPipeline(GpuBindPoint.Graphics, in pipeline);
@@ -1711,8 +1710,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 in pipeline, emission.IndirectArgumentsAddress, indirectArguments, emission.Indexed, emission.IndirectIndexLimit);
         }
 
-        var (upcomingCount, upcomingFirst) = UpcomingVertices(record.PrimitiveType, in draw, in emission);
-        _host.NoteUpcomingDraw(in pipeline, upcomingCount, upcomingFirst);
+        _host.NoteUpcomingDraw(in pipeline, UpcomingVertices(record.PrimitiveType, vertexInput, in draw, in emission, in indexSource));
         BeginDrawRendering(ref state, reusedAttachments: true);
         _host.BindPipeline(GpuBindPoint.Graphics, in pipeline);
         if (record.SetAutoDebug)

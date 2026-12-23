@@ -25,12 +25,22 @@ namespace SharpEmu.ShaderCompiler.Metal;
 // that then become unknown.
 public static partial class Gen5MslTranslator
 {
+    /// <summary>
+    /// The host clip-space position of a guest one, as HostClipSpaceStatements computes it in the
+    /// program, in the same order and precision; false when a plane the program clips could cut it.
+    /// </summary>
+    internal static bool TryHostClipPosition(
+        ReadOnlySpan<float> guest, ShaderClipSpaceTransform clip, Span<float> host) =>
+        CompilationContext.TryHostClipPosition(guest, clip, host);
+
     private sealed partial class CompilationContext
     {
         /// <summary>The vertex indices <see cref="Gen5MslShader.ConstantPositions"/> covers.</summary>
         internal const int ConstantPositionVertices = Gen5MslShader.ConstantPositionVertexCount;
 
-        private readonly record struct KnownBits(uint Known, uint Value)
+        // Node: in a PositionGraph run, one more than the node that makes the whole dword; zero
+        // when no node does. Every operation that does not say otherwise drops it.
+        private readonly record struct KnownBits(uint Known, uint Value, int Node = 0)
         {
             public static readonly KnownBits Unknown = new(0, 0);
 
@@ -47,75 +57,90 @@ public static partial class Gen5MslTranslator
             IReadOnlyList<Gen5ShaderInstruction> instructions,
             ShaderClipSpaceTransform clip)
         {
-            var planes = clip.DepthPlanes != ShaderDepthPlanes.None || clip.UserClipPlanes is { Length: > 0 };
-            if (planes && !ClippedPositionsEvaluated)
-            {
-                // The program clips planes these positions do not describe.
-                return null;
-            }
-
             var positions = new float[ConstantPositionVertices * 4];
+            Span<float> position = stackalloc float[4];
             for (uint vertex = 0; vertex < ConstantPositionVertices; vertex++)
             {
-                if (!TryEvaluatePosition(instructions, vertex, out var position) ||
-                    (planes && !PlanesKeepWhole(position, clip)))
+                if (!TryRunPosition(instructions, vertex, graph: null, out var exported) ||
+                    !exported[0].IsConstant || !exported[1].IsConstant ||
+                    !exported[2].IsConstant || !exported[3].IsConstant)
                 {
                     return null;
                 }
 
-                // HostClipSpaceStatements, in the same order and precision.
-                var x = position[0];
-                var y = position[1];
-                var z = position[2];
-                var w = position[3];
-                if (clip.WReciprocal)
+                for (var component = 0; component < 4; component++)
                 {
-                    w = 1.0f / w;
+                    position[component] = BitConverter.UInt32BitsToSingle(exported[component].Value);
                 }
 
-                if (clip.XyPreDivided)
+                if (!TryHostClipPosition(position, clip, positions.AsSpan((int)vertex * 4, 4)))
                 {
-                    x *= w;
-                    y *= w;
+                    return null;
                 }
-
-                if (clip.ZPreDivided)
-                {
-                    z *= w;
-                }
-
-                if (clip.Enabled)
-                {
-                    x = ((x * clip.ScaleX) + (clip.OffsetX * w)) / clip.HalfExtentX - w;
-                    y = ((y * clip.ScaleY) + (clip.OffsetY * w)) / clip.HalfExtentY - w;
-                }
-
-                if (clip.PositionXMirror)
-                {
-                    x = -x;
-                }
-
-                if (clip.PositionYDown)
-                {
-                    y = -y;
-                }
-
-                if (clip.DepthRemap)
-                {
-                    z = (z * clip.DepthScale) + (w * clip.DepthOffset);
-                }
-                else if (clip.DepthNegativeOneToOne)
-                {
-                    z = (z + w) * 0.5f;
-                }
-
-                positions[(vertex * 4) + 0] = x;
-                positions[(vertex * 4) + 1] = y;
-                positions[(vertex * 4) + 2] = z;
-                positions[(vertex * 4) + 3] = w;
             }
 
             return positions;
+        }
+
+        internal static bool TryHostClipPosition(
+            ReadOnlySpan<float> guest, ShaderClipSpaceTransform clip, Span<float> host)
+        {
+            var planes = clip.DepthPlanes != ShaderDepthPlanes.None || clip.UserClipPlanes is { Length: > 0 };
+            if (planes && (!ClippedPositionsEvaluated || !PlanesKeepWhole(guest, clip)))
+            {
+                return false;
+            }
+
+            var x = guest[0];
+            var y = guest[1];
+            var z = guest[2];
+            var w = guest[3];
+            if (clip.WReciprocal)
+            {
+                w = 1.0f / w;
+            }
+
+            if (clip.XyPreDivided)
+            {
+                x *= w;
+                y *= w;
+            }
+
+            if (clip.ZPreDivided)
+            {
+                z *= w;
+            }
+
+            if (clip.Enabled)
+            {
+                x = ((x * clip.ScaleX) + (clip.OffsetX * w)) / clip.HalfExtentX - w;
+                y = ((y * clip.ScaleY) + (clip.OffsetY * w)) / clip.HalfExtentY - w;
+            }
+
+            if (clip.PositionXMirror)
+            {
+                x = -x;
+            }
+
+            if (clip.PositionYDown)
+            {
+                y = -y;
+            }
+
+            if (clip.DepthRemap)
+            {
+                z = (z * clip.DepthScale) + (w * clip.DepthOffset);
+            }
+            else if (clip.DepthNegativeOneToOne)
+            {
+                z = (z + w) * 0.5f;
+            }
+
+            host[0] = x;
+            host[1] = y;
+            host[2] = z;
+            host[3] = w;
+            return true;
         }
 
         // SHARPEMU_METAL_V2_ELIDE_CLIPPED_LOADS=0 gives up on every program that clips guest depth
@@ -167,12 +192,15 @@ public static partial class Gen5MslTranslator
             return true;
         }
 
-        private static bool TryEvaluatePosition(
+        // Runs the program over what is known at entry up to its position export. With a graph the
+        // vertex index is unknown and the attributes and constant-buffer dwords become its nodes.
+        private static bool TryRunPosition(
             IReadOnlyList<Gen5ShaderInstruction> instructions,
-            uint vertex,
-            out float[] position)
+            uint? vertex,
+            PositionGraph? graph,
+            out KnownBits[] exported)
         {
-            position = [];
+            exported = [KnownBits.Of(0), KnownBits.Of(0), KnownBits.Of(0), KnownBits.Of(0)];
             var scalars = new KnownBits[ScalarRegisterFileCount];
             var vectors = new KnownBits[VectorRegisterFileCount];
             scalars[VccLoRegister] = KnownBits.Of(0);
@@ -180,8 +208,11 @@ public static partial class Gen5MslTranslator
             // A single-lane stage's entry ballot is its own lane, bit 0.
             scalars[ExecLoRegister] = new KnownBits(1u, 1u);
             scalars[ExecHiRegister] = KnownBits.Of(0);
-            vectors[5] = KnownBits.Of(vertex);
-            var exported = new KnownBits[] { KnownBits.Of(0), KnownBits.Of(0), KnownBits.Of(0), KnownBits.Of(0) };
+            if (vertex is { } vertexIndex)
+            {
+                vectors[5] = KnownBits.Of(vertexIndex);
+            }
+
 
             foreach (var instruction in instructions)
             {
@@ -235,6 +266,11 @@ public static partial class Gen5MslTranslator
                     continue;
                 }
 
+                if (graph is not null && graph.TryLoad(instruction, scalars, vectors))
+                {
+                    continue;
+                }
+
                 if (instruction.Encoding is Gen5ShaderEncoding.Sop1 or Gen5ShaderEncoding.Sop2 or
                         Gen5ShaderEncoding.Sopk or Gen5ShaderEncoding.Sopc or Gen5ShaderEncoding.Sopp &&
                     TryEvaluateScalar(instruction, scalars, vectors, out var scalarHandled))
@@ -249,7 +285,7 @@ public static partial class Gen5MslTranslator
 
                 if (opcode.StartsWith('V') && instruction.Encoding is Gen5ShaderEncoding.Vop1 or
                         Gen5ShaderEncoding.Vop2 or Gen5ShaderEncoding.Vop3 &&
-                    TryEvaluateVector(instruction, scalars, vectors, out var value))
+                    TryEvaluateVector(instruction, scalars, vectors, graph, out var value))
                 {
                     if (instruction.Destinations is not [{ Kind: Gen5OperandKind.VectorRegister, Value: var target }, ..] ||
                         target >= VectorRegisterFileCount)
@@ -269,19 +305,6 @@ public static partial class Gen5MslTranslator
                 ForgetDestinations(instruction, scalars, vectors);
             }
 
-            if (!exported[0].IsConstant || !exported[1].IsConstant ||
-                !exported[2].IsConstant || !exported[3].IsConstant)
-            {
-                return false;
-            }
-
-            position =
-            [
-                BitConverter.UInt32BitsToSingle(exported[0].Value),
-                BitConverter.UInt32BitsToSingle(exported[1].Value),
-                BitConverter.UInt32BitsToSingle(exported[2].Value),
-                BitConverter.UInt32BitsToSingle(exported[3].Value),
-            ];
             return true;
         }
 
@@ -496,6 +519,7 @@ public static partial class Gen5MslTranslator
             Gen5ShaderInstruction instruction,
             KnownBits[] scalars,
             KnownBits[] vectors,
+            PositionGraph? graph,
             out KnownBits value)
         {
             value = KnownBits.Unknown;
@@ -512,26 +536,29 @@ public static partial class Gen5MslTranslator
                 ? ReadScalarOperand(scalars, vectors, instruction.Sources[index])
                 : KnownBits.Unknown;
 
-            static float AsFloat(uint bits) => BitConverter.UInt32BitsToSingle(bits);
             static uint Bits(float value) => BitConverter.SingleToUInt32Bits(value);
+
+            KnownBits Float(Gen5MslVertexPosition.Operation operation, KnownBits a, KnownBits b, KnownBits c = default) =>
+                FloatOperation(graph, operation, a, b, c);
 
             KnownBits? result = instruction.Opcode switch
             {
                 "VMovB32" => Source(0),
-                "VAddF32" => Arithmetic(Source(0), Source(1), static (a, b) => Bits(AsFloat(a) + AsFloat(b))),
-                "VSubF32" => Arithmetic(Source(0), Source(1), static (a, b) => Bits(AsFloat(a) - AsFloat(b))),
-                "VSubrevF32" => Arithmetic(Source(0), Source(1), static (a, b) => Bits(AsFloat(b) - AsFloat(a))),
-                "VMulF32" => Arithmetic(Source(0), Source(1), static (a, b) => Bits(AsFloat(a) * AsFloat(b))),
-                "VFmaF32" or "VFmaAkF32" or "VFmaMkF32" => Fma(Source(0), Source(1), Source(2)),
+                "VAddF32" => Float(Gen5MslVertexPosition.Operation.Add, Source(0), Source(1)),
+                "VSubF32" => Float(Gen5MslVertexPosition.Operation.Subtract, Source(0), Source(1)),
+                "VSubrevF32" => Float(Gen5MslVertexPosition.Operation.Subtract, Source(1), Source(0)),
+                "VMulF32" => Float(Gen5MslVertexPosition.Operation.Multiply, Source(0), Source(1)),
+                "VFmaF32" or "VFmaAkF32" or "VFmaMkF32" =>
+                    Float(Gen5MslVertexPosition.Operation.FusedMultiplyAdd, Source(0), Source(1), Source(2)),
                 // V_MAD_F32 and V_MAC_F32 round the product before the add.
                 "VMadF32" or "VMadAkF32" or "VMadMkF32" =>
-                    Arithmetic(Arithmetic(Source(0), Source(1), static (a, b) => Bits(AsFloat(a) * AsFloat(b))), Source(2),
-                        static (p, c) => Bits(AsFloat(p) + AsFloat(c))),
+                    Float(Gen5MslVertexPosition.Operation.Add,
+                        Float(Gen5MslVertexPosition.Operation.Multiply, Source(0), Source(1)), Source(2)),
                 "VFmacF32" when instruction.Destinations is [{ Kind: Gen5OperandKind.VectorRegister } target, ..] =>
-                    Fma(Source(0), Source(1), ReadVector(vectors, target)),
+                    Float(Gen5MslVertexPosition.Operation.FusedMultiplyAdd, Source(0), Source(1), ReadVector(vectors, target)),
                 "VMacF32" when instruction.Destinations is [{ Kind: Gen5OperandKind.VectorRegister } target, ..] =>
-                    Arithmetic(Arithmetic(Source(0), Source(1), static (a, b) => Bits(AsFloat(a) * AsFloat(b))),
-                        ReadVector(vectors, target), static (p, c) => Bits(AsFloat(p) + AsFloat(c))),
+                    Float(Gen5MslVertexPosition.Operation.Add,
+                        Float(Gen5MslVertexPosition.Operation.Multiply, Source(0), Source(1)), ReadVector(vectors, target)),
                 "VCvtF32I32" => Arithmetic(Source(0), KnownBits.Of(0), static (a, _) => Bits((float)unchecked((int)a))),
                 "VCvtF32U32" => Arithmetic(Source(0), KnownBits.Of(0), static (a, _) => Bits((float)a)),
                 "VAddU32" or "VAddI32" => Arithmetic(Source(0), Source(1), static (a, b) => a + b),
@@ -551,6 +578,11 @@ public static partial class Gen5MslTranslator
                 "VAndOrB32" => Or(And(Source(0), Source(1)), Source(2)),
                 "VAndB32" => And(Source(0), Source(1)),
                 "VOrB32" => Or(Source(0), Source(1)),
+                // A flipped sign bit is a negation of what a node makes.
+                "VXorB32" when graph is not null && Source(0) is { Node: not 0 } negated && Source(1) is { IsConstant: true, Value: SignBit } =>
+                    Float(Gen5MslVertexPosition.Operation.Negate, negated, KnownBits.Of(0)),
+                "VXorB32" when graph is not null && Source(1) is { Node: not 0 } negated && Source(0) is { IsConstant: true, Value: SignBit } =>
+                    Float(Gen5MslVertexPosition.Operation.Negate, negated, KnownBits.Of(0)),
                 "VXorB32" => Xor(Source(0), Source(1)),
                 "VLshlrevB32" => ShiftLeft(Source(1), Source(0)),
                 "VLshrrevB32" => ShiftRight(Source(1), Source(0)),
@@ -588,13 +620,35 @@ public static partial class Gen5MslTranslator
             null => KnownBits.Unknown,
         };
 
-        private static KnownBits Fma(KnownBits a, KnownBits b, KnownBits c) =>
-            a.IsConstant && b.IsConstant && c.IsConstant
-                ? KnownBits.Of(BitConverter.SingleToUInt32Bits(MathF.FusedMultiplyAdd(
-                    BitConverter.UInt32BitsToSingle(a.Value),
-                    BitConverter.UInt32BitsToSingle(b.Value),
-                    BitConverter.UInt32BitsToSingle(c.Value))))
-                : KnownBits.Unknown;
+        private const uint SignBit = 0x80000000u;
+
+        /// <summary>A float operation over whole known operands, or over the nodes of a graph.</summary>
+        private static KnownBits FloatOperation(
+            PositionGraph? graph,
+            Gen5MslVertexPosition.Operation operation,
+            KnownBits a,
+            KnownBits b,
+            KnownBits c)
+        {
+            var fused = operation == Gen5MslVertexPosition.Operation.FusedMultiplyAdd;
+            if (a.IsConstant && b.IsConstant && (!fused || c.IsConstant))
+            {
+                var x = BitConverter.UInt32BitsToSingle(a.Value);
+                var y = BitConverter.UInt32BitsToSingle(b.Value);
+                return KnownBits.Of(BitConverter.SingleToUInt32Bits(operation switch
+                {
+                    Gen5MslVertexPosition.Operation.Add => x + y,
+                    Gen5MslVertexPosition.Operation.Subtract => x - y,
+                    Gen5MslVertexPosition.Operation.Multiply => x * y,
+                    Gen5MslVertexPosition.Operation.FusedMultiplyAdd =>
+                        MathF.FusedMultiplyAdd(x, y, BitConverter.UInt32BitsToSingle(c.Value)),
+                    Gen5MslVertexPosition.Operation.Negate => -x,
+                    _ => throw new InvalidOperationException($"{operation} is not a float operation."),
+                }));
+            }
+
+            return graph?.Combine(operation, a, b, c) ?? KnownBits.Unknown;
+        }
 
         private static KnownBits Arithmetic(KnownBits a, KnownBits b, Func<uint, uint, uint> operation) =>
             a.IsConstant && b.IsConstant ? KnownBits.Of(unchecked(operation(a.Value, b.Value))) : KnownBits.Unknown;

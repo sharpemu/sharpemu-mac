@@ -17,6 +17,9 @@ namespace SharpEmu.ShaderCompiler.Metal;
 // host to keep its render pass's colour load, since a discarded pixel keeps what was
 // there; one that provably cannot lets a full-screen draw skip the load.
 //
+// A program with no whole-quad mode may not touch EXEC at all, and without a branch either its
+// exports see the entry mask just the same.
+//
 // The proof is kept narrow on purpose. The copy has to be the first thing the program
 // does with EXEC, on the straight-line entry no branch reaches back into; nothing else
 // may ever write the copy's two registers; and the export has to follow the restore with
@@ -46,6 +49,21 @@ public static partial class Gen5MslTranslator
                 {
                     return exports;
                 }
+            }
+
+            // A program that neither branches nor writes EXEC has it as it started everywhere,
+            // so every export of it is one.
+            if (targets.Count == 0 && !instructions.Any(MayWriteExec))
+            {
+                foreach (var instruction in instructions)
+                {
+                    if (instruction.Control is Gen5ExportControl { ValidMask: true })
+                    {
+                        exports.Add(instruction.Pc);
+                    }
+                }
+
+                return exports;
             }
 
             var copyIndex = -1;
