@@ -82,6 +82,57 @@ public sealed class HostCompileStallTests
     }
 
     [Fact]
+    public void AnActiveWaitHoldsFramesFromItsStart()
+    {
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true);
+        Assert.False(stall.HeldFramesRecently(out _));
+
+        using var compile = stall.Begin();
+        Thread.Sleep(20);
+        Assert.True(stall.HeldFramesRecently(out var elapsed));
+        Assert.True(elapsed >= TimeSpan.FromMilliseconds(10), $"elapsed {elapsed.TotalMilliseconds} ms");
+    }
+
+    [Fact]
+    public void FramesCountAsHeldThroughTheGapsOfAStall()
+    {
+        // The grace of the first is one no late thread outlasts, that of the second one a short sleep does.
+        var stall = new HostCompileStall(LongSleep, MissedEndHold, enabled: true);
+        Assert.False(stall.HeldFramesRecently(out _));
+
+        stall.Begin().Dispose();
+        Assert.True(stall.HeldFramesRecently(out _));
+
+        var over = new HostCompileStall(LongSleep, Grace, enabled: true);
+        over.Begin().Dispose();
+        Thread.Sleep(Grace + TimeSpan.FromMilliseconds(50));
+        Assert.False(over.HeldFramesRecently(out _));
+    }
+
+    // Under the two-process split the frames wait in the GPU process, and the guest process asks.
+    [Fact]
+    public void FramesTheOtherProcessHoldsCountAsHeld()
+    {
+        var channel = new FakeChannel();
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true) { Remote = channel };
+        Assert.False(stall.HeldFramesRecently(out _));
+
+        var gpuProcess = new HostCompileStall(LongSleep, Grace, enabled: true) { Publisher = channel };
+        using var wait = gpuProcess.BeginWorkerWait();
+        Thread.Sleep(20);
+        Assert.True(stall.HeldFramesRecently(out var elapsed));
+        Assert.True(elapsed >= TimeSpan.FromMilliseconds(10), $"elapsed {elapsed.TotalMilliseconds} ms");
+    }
+
+    [Fact]
+    public void ADisabledGateHoldsNoFrames()
+    {
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: false);
+        using var compile = stall.Begin();
+        Assert.False(stall.HeldFramesRecently(out _));
+    }
+
+    [Fact]
     public void ALongSleepReturnsOnlyAfterTheStallAndItsGrace()
     {
         var stall = new HostCompileStall(LongSleep, Grace, enabled: true);

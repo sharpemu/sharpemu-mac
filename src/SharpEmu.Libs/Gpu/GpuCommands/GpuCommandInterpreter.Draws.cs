@@ -56,7 +56,7 @@ public sealed partial class GpuCommandInterpreter
             if (!_indexExtents.TryGetValue(IndexBaseAddress, out var extent)) return 0;
             indexCount = (uint)(extent / IndexElementSize);
         }
-        if (indexCount == 0 || (ulong)indexCount * IndexElementSize > 64ul << 20) return 0;
+        if (indexCount == 0 || (ulong)indexCount * IndexElementSize > Rendering.RenderExecutor.MaxIndirectIndexBufferBytes) return 0;
 
         Span<uint> offsets = stackalloc uint[MaxIndexedRunDraws];
         ulong first = DrawIndirectArgumentsBase + words[1];
@@ -381,15 +381,22 @@ public sealed partial class GpuCommandInterpreter
         var baseVertex = indexedRecord[3];
         var indexedStartInstance = indexedRecord[4];
         var indexAddress = IndexBaseAddress + (startIndex * IndexElementSize);
-        var indexCount = IndexBufferSize != 0 ? Math.Min(indexCountPerInstance, IndexBufferSize) : indexCountPerInstance;
-        if (IndirectInstanceInherit != IndirectInstanceInheritance.None) InstanceCount = indexedInstanceCount;
+        // A record read on the CPU gets the clamps the GPU argument guard gives one the GPU reads.
+        var guarded = Rendering.IndirectArgumentGuard.ClampDrawIndexed(
+            [indexCountPerInstance, indexedInstanceCount, startIndex, baseVertex, indexedStartInstance],
+            IndexBufferSize != 0 ? IndexBufferSize : uint.MaxValue);
+        var indexCount = guarded.IndexCount;
+        var instanceCapped = guarded.InstanceCapped;
+
+        // A capped count draws nothing and is not passed on to later draws either.
+        if (IndirectInstanceInherit != IndirectInstanceInheritance.None && !instanceCapped) InstanceCount = indexedInstanceCount;
         if (IndexBufferSize == 0 && IndexTypeAndSize is 0 or 1)
         {
             LearnIndexExtent(startIndex, indexCountPerInstance);
         }
 
         WriteDrawRegisters(locations, baseVertex, indexedStartInstance, drawIndex, vertexInRegister, instanceInRegister);
-        if (indexedInstanceCount == 0) return;
+        if (indexedInstanceCount == 0 || instanceCapped) return;
         DrawIndexed(packetAddress, opcode, indexCount, indexAddress, indexedInstanceCount,
             vertexInRegister ? 0 : unchecked((int)baseVertex),
             instanceInRegister ? 0 : indexedStartInstance, DrawOffsetSource.IndirectArguments, vertexInRegister, instanceInRegister,

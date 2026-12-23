@@ -145,6 +145,25 @@ public sealed class KernelRuntimeCompatExportsTests
     }
 
     [Fact]
+    public void ASystemModuleIsReportedUnloadedUntilTheGuestLoadsIt()
+    {
+        const ulong imeDialogModule = 0x96;
+        var context = new CpuContext(new FakeCpuMemory(MemoryBase, 1), Generation.Gen5);
+        uint Call(Func<CpuContext, int> export)
+        {
+            context[CpuRegister.Rdi] = imeDialogModule;
+            export(context);
+            return (uint)context[CpuRegister.Rax];
+        }
+
+        Call(KernelRuntimeCompatExports.SysmoduleUnloadModule);
+        Assert.Equal(0x805A1001u, Call(KernelRuntimeCompatExports.SysmoduleIsLoaded));
+        Assert.Equal(0u, Call(KernelRuntimeCompatExports.SysmoduleLoadModule));
+        Assert.Equal(0u, Call(KernelRuntimeCompatExports.SysmoduleIsLoaded));
+        Call(KernelRuntimeCompatExports.SysmoduleUnloadModule);
+    }
+
+    [Fact]
     public void ProcessTimespecAndMicrosecondsUseTheSameElapsedCounter()
     {
         var before = KernelRuntimeCompatExports.ReadProcessTimeMicroseconds();
@@ -189,6 +208,42 @@ public sealed class KernelRuntimeCompatExportsTests
         finally
         {
             GuestClockHold.Resume();
+        }
+    }
+
+    // A frame timer divides the counter's frequency by the difference of two reads: equal reads divide by zero.
+    [Fact]
+    public void TheProcessTimeCounterNeverReturnsOneValueTwiceAcrossHolds()
+    {
+        var context = new CpuContext(new FakeCpuMemory(MemoryBase, 1), Generation.Gen5);
+        var previous = Read();
+        for (var hold = 0; hold < 3; hold++)
+        {
+            GuestClockHold.Pause();
+            try
+            {
+                for (var read = 0; read < 1000; read++)
+                    AssertLater();
+            }
+            finally
+            {
+                GuestClockHold.Resume();
+            }
+
+            AssertLater();
+        }
+
+        ulong Read()
+        {
+            Assert.Equal(0, KernelRuntimeCompatExports.KernelGetProcessTimeCounter(context));
+            return context[CpuRegister.Rax];
+        }
+
+        void AssertLater()
+        {
+            var now = Read();
+            Assert.True(now > previous, $"the counter read {now} after {previous}");
+            previous = now;
         }
     }
 

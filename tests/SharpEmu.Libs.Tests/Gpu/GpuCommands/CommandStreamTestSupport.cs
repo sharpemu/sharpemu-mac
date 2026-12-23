@@ -89,6 +89,11 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost, ICommandS
         OrderPointRuns?.Invoke();
     }
 
+    // Passed waits and completion releases (NoteGuestSync).
+    public int GuestSyncs { get; private set; }
+
+    public void NoteGuestSync() => GuestSyncs++;
+
     public List<string> Calls { get; } = new();
 
     public List<(string Operation, ulong Address, ulong Size, byte[] Bytes)> TracedWrites { get; } = new();

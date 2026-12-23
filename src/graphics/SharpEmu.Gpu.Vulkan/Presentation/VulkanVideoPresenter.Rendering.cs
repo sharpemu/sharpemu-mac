@@ -161,6 +161,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 Committed = false;
                 CommandsRecorded = false;
                 WritesDeviceAddresses = false;
+                GpuCountedDispatch = false;
                 BindTick = owner._scheduler.CurrentTick;
                 return this;
             }
@@ -182,6 +183,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
             public bool CommandsRecorded { get; set; }
             public bool WritesDeviceAddresses { get; set; }
+
+            // The dispatch reads group or thread counts only the GPU knows (PrepareIndirectDispatchArguments): it may run no
+            // group, so a device-address range that starts unmapped binds nothing (ObtainDeviceAddressRanges).
+            public bool GpuCountedDispatch { get; set; }
 
             public void Dispose()
             {
@@ -214,7 +219,7 @@ internal static unsafe partial class VulkanVideoPresenter
                             }
                             finally
                             {
-                                owner._scheduler.QueueCompletionAction(storage.Dispose);
+                                owner._scheduler.QueueCompletionAction(storage.RetireStencilStorage);
                             }
                         }
                     }
@@ -282,6 +287,8 @@ internal static unsafe partial class VulkanVideoPresenter
         internal bool _renderingWritesMemory;
         private bool _nextDrawWritesMemory;
         internal bool _globalBarrierAfterRendering;
+        // A graphics worker segment: see BeginRendering.
+        private bool _writerScopes;
         // Attachment barriers that order this rendering scope before later work; see TryDeferUntilRenderingEnds.
         private readonly List<ImageMemoryBarrier2> _barriersAfterRendering = new();
         private PipelineStageFlags _afterRenderingSourceStages;
@@ -308,6 +315,8 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         IImageFormatSupport IRenderHost.FormatSupport => _deviceInfo;
+
+        public bool IsRecordingWorker => _worker;
 
         public bool IsRecording
         {
@@ -344,12 +353,26 @@ internal static unsafe partial class VulkanVideoPresenter
             recording.SetDebugInfo((uint)operation, submitId, argument0, argument1, argument2, argument3, argument4);
         }
 
-        // The part of the range that is mapped from its start; unmapped starts are fatal as the executor cannot bind them.
         public ulong ClampMappedSize(ulong address, ulong size)
             => ClampMappedSize(address, size, null, -1, out _);
 
+        ulong IRenderHost.ClampMappedIndexSize(ulong address, ulong size)
+        {
+            var mapped = ClampMappedSize(address, size, null, -1, out _, allowUnmappedStart: true);
+            // CanRead can stop at a region boundary even when the next region is mapped.
+            // Extend through adjacent regions until the first actual gap.
+            while (mapped != 0 && mapped < size)
+            {
+                var next = ClampMappedSize(address + mapped, size - mapped, null, -1, out _, allowUnmappedStart: true);
+                if (next == 0) break;
+                mapped += next;
+            }
+            return mapped;
+        }
+
         // sparse: the range was kept whole over unmapped pages and binds through a sparse arena (see GuestBufferCache.SparseSpans).
-        private ulong ClampMappedSize(ulong address, ulong size, PreparedStageBindings? prepared, int bufferIndex, out bool sparse)
+        private ulong ClampMappedSize(ulong address, ulong size, PreparedStageBindings? prepared, int bufferIndex, out bool sparse,
+            bool allowUnmappedStart = false)
         {
             sparse = false;
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.BufferMappedRangeValidation);
@@ -362,6 +385,11 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (!valid || !_guestMemory.CanRead(address, 1))
             {
+                if (allowUnmappedStart)
+                {
+                    return 0;
+                }
+
                 // The render thread can unmap a PRT page after a worker's earlier read found it mapped. The render thread
                 // then records the item again, in order; a range that is really invalid stays fatal there.
                 if (valid && _worker)
@@ -655,6 +683,18 @@ internal static unsafe partial class VulkanVideoPresenter
             _hasBoundDepth = true;
             _boundDepth = depth;
             _boundDepthLoadState = depth.LoadState;
+            if (_imageCache.PeekImage(depth.Image) is { } image)
+            {
+                var written = depth.LoadState.AttachmentWriteAspects(depth.Target.Target.Format).ToVk();
+                if (_worker)
+                {
+                    _hazards!.NoteAttachmentWrites(image, written);
+                }
+                else if (image.Backing.SubresourceStates is null)
+                {
+                    image.Backing.State = DepthAspectRule.NoteAttachmentWrites(image.Backing.State, written);
+                }
+            }
         }
 
         private readonly StagePreparationMemo?[] _keptTextureSets = new StagePreparationMemo?[2];
@@ -691,10 +731,11 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void TransitionDepthAttachment(in DepthAttachmentState depth, GpuImageAspect writeAspects)
         {
-            var command = BeginBatchedGuestCommands();
+            var command = BeginBatchedGuestStateCommands();
             var image = Image(depth.Image);
             var view = depth.Target.Target.Request.View;
             var access = AccessFlags.DepthStencilAttachmentReadBit | (writeAspects != 0 ? AccessFlags.DepthStencilAttachmentWriteBit : 0);
+            // The aspect rule records sampling, not attachment tests: an earlier scope's depth writes still order this scope.
             TransitionImage(image, access, new SubresourceRange(view.BaseLevel, view.LevelCount, view.BaseLayer, view.LayerCount), command);
             _hasBoundDepth = true;
             _boundDepth = depth;
@@ -753,10 +794,12 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_worker)
             {
                 var (sliceBuffer, sliceOffset) = ObtainBufferForSlice(address, size, isWritten, isTexelBuffer: false);
+                _lastObtainedBuffer = sliceBuffer;
                 return new BufferBinding(sliceBuffer.Handle.Handle, sliceOffset);
             }
 
             var (buffer, offset) = _bufferCache.ObtainBuffer(address, size, isWritten);
+            _lastObtainedBuffer = buffer;
             return new BufferBinding(buffer.Handle.Handle, offset);
         }
 
@@ -791,7 +834,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public void BindVertexBuffers(ReadOnlySpan<BufferBinding> bindings, VertexInputInfo input)
         {
             if (bindings.IsEmpty) return;
-            var command = BeginBatchedGuestCommands();
+            var command = BeginBatchedGuestStateCommands();
             if (VertexBuffersAlreadyBound(command, bindings))
             {
                 return;
@@ -813,7 +856,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void BindIndexBuffer(BufferBinding binding, GpuIndexType type)
         {
-            var command = BeginBatchedGuestCommands();
+            var command = BeginBatchedGuestStateCommands();
             if (!IndexBufferAlreadyBound(command, new VkBuffer(binding.Handle), binding.Offset, type.ToVk()))
             {
                 using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
@@ -1025,7 +1068,8 @@ internal static unsafe partial class VulkanVideoPresenter
             PrepareDepthFeedback(bindings);
             PrepareStencilFeedback(bindings);
 
-            var command = BeginBatchedGuestTransferCommands();
+            // The loop records image barriers only.
+            var command = BeginBatchedGuestStateCommands();
             for (var index = 0; index < bindings.Length; index++)
             {
                 var binding = bindings[index];
@@ -1061,7 +1105,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     var attachmentAccess = overlaps
                         ? AccessFlags.DepthStencilAttachmentReadBit | (writes != 0 ? AccessFlags.DepthStencilAttachmentWriteBit : 0)
                         : 0;
-                    TransitionImage(image, AccessFlags.ShaderReadBit | attachmentAccess, range, command);
+                    TransitionImage(image, AccessFlags.ShaderReadBit | attachmentAccess, range, command,
+                        depth: overlaps ? DepthAspectUse.Named(sampledAspects, writes.ToVk()) : default);
                 }
                 else if ((imageBinding.ForceGeneral || imageBinding.IsTarget) && !image.Description.IsDepth)
                 {
@@ -1112,8 +1157,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 for (var layer = view.BaseLayer; layer < view.BaseLayer + view.LayerCount; layer++)
                 {
                     if (ImageClearTrace.Enabled) _imageCache.TraceVolumeClear("before-sampled-decision", binding.Request, image, $"layer={layer}");
-                    var tracked = _imageCache.IsMetadataCleared(metadataAddress, layer, out var metadataValue) && (byte)metadataValue == DccClearToZero;
+                    // Every fixed clear code carries its own colour; only the register code (0x20) needs
+                    // the CB clear word, which is known when the surface binds as a target. A target
+                    // fast-cleared to (0,0,0,1) and only sampled must still read that clear, not stale zeros.
                     var clearValue = default(ClearColorValue);
+                    var tracked = _imageCache.IsMetadataCleared(metadataAddress, layer, out var metadataValue) &&
+                        TryDecodeDccClear((byte)metadataValue, false, (byte)metadataValue == DccClearToZero || fixedClearSupported, default, out clearValue);
                     ulong guestSlice = 0;
                     if (!tracked &&
                         (sliceSize == 0 || !_imageCache.TryReadGuestDccClear(metadataAddress, sliceSize, layer, out guestSlice, out var code) ||
@@ -1203,7 +1252,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw GpuFatal.Fatal("The draw's front and back faces take different polygon offsets, which this host does not split.");
             }
 
-            var command = BeginBatchedGuestCommands();
+            var command = BeginBatchedGuestStateCommands();
             if (_gpuCommandProfile is not null)
             {
                 _profileMeshDrawState = new(0, 0, state.ViewportWidth, state.ViewportHeight,
@@ -1513,8 +1562,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
+            // A draw guard batch recorded for this draw (no scope open since) goes to the scope it begins.
+            var takesDrawBatch = _drawBatchPending && !_renderingActive;
             EndRendering();
-            if (DeferGlobalBarriers && BatchBarriers)
+            // A scope whose first draw writes memory never defers a guest flush: a flush inside it ends the scope
+            // and orders all preceding draws. After the segment entry barrier it needs no speculative barrier.
+            if (DeferGlobalBarriers && BatchBarriers &&
+                !(_writerScopes && _nextDrawWritesMemory && _workerBuffer!.CanOmitScopeRequest))
             {
                 // A guest cache flush inside this scope may be deferred to its end; this keeps
                 // everything recorded before the scope ordered before its draws either way.
@@ -1609,6 +1663,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 _vk.CmdBeginRendering(command, &rendering);
             }
             _renderingScopesBegun++;
+            if (takesDrawBatch)
+            {
+                _drawBatchScope = _renderingScopesBegun;
+            }
+
             _keptTextureSets[0] = null;
             _keptTextureSets[1] = null;
             if (GpuSyncProfile.Enabled)
@@ -1633,6 +1692,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void EndRendering()
         {
+            _drawBatchPending = false;
+            _drawBatchScope = -1;
             if (!_renderingActive)
             {
                 return;
@@ -1783,7 +1844,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     else _bufferCache.NoteDeviceAddressWriter();
                 }
             }
-            Interlocked.Increment(ref _perfDrawCount);
+            _perfDrawCount.Increment();
             PerfOverlay.RecordDraw();
             if (_worker)
             {
@@ -2022,84 +2083,45 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool RunsYOnlyGroupsOnX => true;
 
-        public bool TryDispatchIndirect(ulong argumentsAddress, ReadOnlySpan<int> physicalAxisOfLogical)
+        // Growing the buffer happens on the render thread; a worker records with a buffer that already holds the slots. One
+        // binding holds at most maxStorageBufferRange bytes (LocalDataShareSpill.Capacity).
+        public uint LocalDataShareSpillCapacity => ShaderCompiler.LocalDataShareSpill.Capacity(_deviceInfo.MaxStorageBufferRange);
+
+        public uint ReserveLocalDataShareSpill(ulong groups)
         {
-            using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
-            var permuted = physicalAxisOfLogical is not [0, 1, 2];
-            if (permuted && _worker)
+            var slots = ShaderCompiler.LocalDataShareSpill.Slots(groups, LocalDataShareSpillCapacity);
+            if (_bufferCache.HasLocalDataShareSpill(slots))
             {
-                throw Serial("permuted indirect dispatch");
+                return slots;
             }
 
-            var (obtainedBuffer, offset) = _worker
-                ? ObtainBufferForSlice(argumentsAddress, 3u * sizeof(uint), isWritten: false, isTexelBuffer: false)
-                : _bufferCache.ObtainBuffer(argumentsAddress, 3u * sizeof(uint), false);
-            RecordIndirectDispatch(obtainedBuffer.Handle, offset, physicalAxisOfLogical);
-            return true;
-        }
-
-        // The arguments were registered before the stage's resources (PrepareIndirectDispatchArguments), so the dispatch
-        // acquires no guest range here: an acquisition after binding could merge an owner the shader already writes.
-        public bool TryDispatchIndirect(IIndirectDispatchArguments arguments, ReadOnlySpan<int> physicalAxisOfLogical)
-        {
-            if (arguments is SliceDispatchArguments slice)
+            if (_worker)
             {
-                return TryDispatchIndirect(slice.Address, physicalAxisOfLogical);
+                throw Serial("LDS slots", resumable: true);
             }
 
-            using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
-            if (_worker && physicalAxisOfLogical is not [0, 1, 2]) throw Serial("permuted indirect dispatch");
-            var binding = DispatchArgumentBinding(arguments);
-            RecordIndirectDispatch(new VkBuffer(binding.Handle), binding.Offset, physicalAxisOfLogical);
-            return true;
+            _bufferCache.ReserveLocalDataShareSpill(slots);
+            return slots;
         }
 
-        private void RecordIndirectDispatch(VkBuffer buffer, ulong offset, ReadOnlySpan<int> physicalAxisOfLogical)
+        public (uint X, uint Y, uint Z) MaxComputeWorkGroupCount => _deviceInfo.MaxComputeWorkGroupCount;
+
+        public void DispatchLocalDataShareSpillChunk(in ShaderCompiler.LocalDataShareSpill.Chunk chunk, bool afterPrevious)
         {
-            var permuted = physicalAxisOfLogical is not [0, 1, 2];
-            var permutedArguments = permuted ? UploadTransient(stackalloc byte[3 * sizeof(uint)], 16) : default;
+            using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
+            if (afterPrevious)
+            {
+                RecordMemoryBarrier(PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.ComputeShaderBit,
+                    AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit, AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit);
+            }
+
             var command = BeginBatchedGuestCommands();
-            _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
-            var barrier = new BufferMemoryBarrier2
-            {
-                SType = StructureType.BufferMemoryBarrier2,
-                SrcAccessMask = AccessFlags2.ShaderWriteBit | AccessFlags2.TransferWriteBit | AccessFlags2.MemoryWriteBit,
-                DstAccessMask = permuted ? AccessFlags2.TransferReadBit : AccessFlags2.IndirectCommandReadBit,
-                SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
-                DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
-                Buffer = buffer,
-                Offset = offset,
-                Size = 3u * sizeof(uint),
-            };
-            VulkanSynchronization.PipelineBarrier(_vk,command, PipelineStageFlags.AllCommandsBit,
-                permuted ? PipelineStageFlags.TransferBit : PipelineStageFlags.DrawIndirectBit, 0, 0, null, 1, &barrier, 0, null, BarrierSource.IndirectDispatch);
-            if (permuted)
-            {
-                var permutedBuffer = new VkBuffer(permutedArguments.Handle);
-                var regions = stackalloc BufferCopy[3];
-                for (var axis = 0; axis < 3; axis++)
-                {
-                    regions[axis] = new BufferCopy(offset + (ulong)axis * sizeof(uint),
-                        permutedArguments.Offset + (ulong)physicalAxisOfLogical[axis] * sizeof(uint), sizeof(uint));
-                }
-
-                _vk.CmdCopyBuffer(command, buffer, permutedBuffer, 3, regions);
-                barrier.SrcAccessMask = AccessFlags2.TransferWriteBit;
-                barrier.DstAccessMask = AccessFlags2.IndirectCommandReadBit;
-                barrier.Buffer = permutedBuffer;
-                barrier.Offset = permutedArguments.Offset;
-                VulkanSynchronization.PipelineBarrier(_vk, command, PipelineStageFlags.TransferBit, PipelineStageFlags.DrawIndirectBit,
-                    0, 0, null, 1, &barrier, 0, null, BarrierSource.IndirectDispatch);
-                buffer = permutedBuffer;
-                offset = permutedArguments.Offset;
-            }
-
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
-                MarkComputeCheckpoint(command, GpuHangReport.RecordKind.DispatchIndirect);
-                _vk.CmdDispatchIndirect(command, buffer, offset);
+                MarkComputeCheckpoint(command, GpuHangReport.RecordKind.Dispatch);
+                _vk.CmdDispatchBase(command, chunk.BaseX, chunk.BaseY, chunk.BaseZ, chunk.GroupsX, chunk.GroupsY, chunk.GroupsZ);
             }
-            _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.DispatchIndirect, _profileComputePipeline);
+
             CountDraw();
             SharpEmu.Libs.VideoOut.Overlay.OverlayTelemetry.RecordDispatch();
             NoteShaderMayWriteMappedMemory();
@@ -2314,6 +2336,17 @@ internal static unsafe partial class VulkanVideoPresenter
             return _imageCache.ClearMetadata(address);
         }
 
+        public bool ClearRewrittenHtile(ulong address, ulong size)
+        {
+            if (_worker)
+            {
+                return _imageCache.PeekSurfaceMetadataKind(address) == SurfaceMetadataKind.HTile ? throw Serial("htile rewrite clear") : false;
+            }
+
+            EnsureBatchedGuestCommands();
+            return _imageCache.ClearRewrittenHtile(address, size);
+        }
+
         public bool TryClearImageFromBuffer(ulong address, ulong size, uint packedClear)
         {
             if (_worker)
@@ -2360,6 +2393,9 @@ internal static unsafe partial class VulkanVideoPresenter
                    fillValue == (fillValue & 0xFF) * 0x01010101u &&
                    !_imageCache.QueryRegion(address, size).ImageBytes;
         }
+
+        // This host copies on the CPU: a large copy stays the dispatch the guest made.
+        public bool TakesLargeWordCopies => false;
 
         public bool TryCopyWordsOnHost(ulong destination, ulong source, ulong sourceWords, ulong words)
         {

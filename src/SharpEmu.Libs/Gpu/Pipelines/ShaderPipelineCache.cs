@@ -2126,6 +2126,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     {
         var outputs = _boundOutputs;
         outputs.Clear();
+        var objectIdSlot = ObjectIdOutput.SlotFor(context);
+        var objectId = ObjectIdOutput.AddsPrimitiveId(context) ? Gen5PixelObjectId.ObjectIdAndPrimitiveId : Gen5PixelObjectId.ObjectId;
         var location = 0u;
         var routing = PixelExportRouting.Routing.Of(context.ShaderInterface);
         foreach (var slot in boundSlots)
@@ -2154,11 +2156,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             outputModes[(int)slot] = (byte)(((uint)kind + 1) | (uint)((exportTarget + 1) << 4));
             outputMappings[(int)slot] = new ColorComponentMap(mapping.Packed);
             // No EXP target reaches 8 and above, so an unfed slot is declared but never written.
+            // The ObjPrimID slot has no export: the program stores its value at entry.
+            var isObjectId = slot == objectIdSlot;
             outputs.Add(new Gen5PixelOutputBinding(slot, location++, kind, mapping)
             {
-                ExportTarget = exportTarget >= 0 ? (uint)exportTarget : ContextRegisters.ColorTargetCount + slot,
+                ExportTarget = exportTarget >= 0 && !isObjectId ? (uint)exportTarget : ContextRegisters.ColorTargetCount + slot,
                 ExportFormat = ExportFormatOf(context.ShaderInterface, exportTarget),
                 ClampToUnit = ClampsFloatOutput(context, slot),
+                ObjectId = isObjectId ? objectId : Gen5PixelObjectId.None,
             });
         }
 
@@ -2591,7 +2596,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                     var rebound = !ahead && !indirect && Tickets is { } tickets &&
                         tickets.TryTake(kept, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ) is { } ticket
                         ? TakeComputeTicket(tickets, ticket, kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ)
-                        : RebindComputeProgram(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ, ahead);
+                        : indirect && !ShaderProgramCache.SpeculativeResolve
+                            ? RebindIndirect(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ, ahead)
+                            : RebindComputeProgram(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ, ahead);
                     KeepComputeProgram(kept, rebound, compute, dimensionX, dimensionY, dimensionZ);
                     return ahead
                         ? Ahead(rebound, kept.Kernel, kept.Source, out refusal)
@@ -2787,6 +2794,17 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         kept.DimensionZ = dimensionZ;
     }
 
+    // An indirect dispatch's rebind on the command thread: a host that reads a level of descriptors in one group
+    // (MaterializationProgram.ILevelReader) may do so for it.
+    private ComputeProgram RebindIndirect(KeptComputeProgram kept, ProgramSourceEntry entry, ComputeStageRegisters compute,
+        uint initiator, uint x, uint y, uint z, bool ahead)
+    {
+        var previous = MaterializationProgram.IndirectRebind;
+        MaterializationProgram.IndirectRebind = true;
+        try { return RebindComputeProgram(kept, entry, compute, initiator, x, y, z, ahead); }
+        finally { MaterializationProgram.IndirectRebind = previous; }
+    }
+
     // The kept program's entry with this dispatch's user data: its code is not read or hashed again.
     private ComputeProgram RebindComputeProgram(KeptComputeProgram kept, ProgramSourceEntry entry, ComputeStageRegisters compute, uint dispatchInitiator,
         uint dimensionX, uint dimensionY, uint dimensionZ, bool ahead)
@@ -2908,7 +2926,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             }
         }
 
-        return kept is { Entry: { HasShaderCalls: false } entry, Source: not null } && (!forDeferral || kept.Kernel is null) &&
+        return kept is { Entry: { HasShaderCalls: false } entry, Source: not null } &&
+            (!forDeferral || (kept.Kernel is null && !kept.WorkerRefused)) &&
             SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan)
             ? kept
             : null;
@@ -2957,7 +2976,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     // On the command thread: takes a direct dispatch for a deferred dispatch worker. The kept state is left as the rebind
     // path leaves it, but for the program, which the worker resolves: the program's next dispatch on the command thread
-    // rebinds. An identity recheck turn moves to that dispatch, unless a recheck already waits for one.
+    // rebinds. A pending identity check covers the deferred uses up to the next boundary, which refuses the
+    // deferral so that dispatch resolves on the command thread and runs the check.
     internal bool ClaimDeferral(KeptComputeProgram kept, ComputeStageRegisters compute, uint dimensionX, uint dimensionY, uint dimensionZ,
         uint dispatchInitiator, DeferredDispatchInputs inputs)
     {
@@ -3732,8 +3752,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             var exportTarget = color.Slot == 0 && context.BlendControls[0].UsesSecondarySource &&
                 (context.ColorTargets[0].Info & (1u << 16)) == 0
                 ? 0 : routing.ExportForSlot(color.Slot);
+            // The ObjPrimID slot has no export: the program stores its value itself (ObjectIdOutput).
             var exported = pixelStage is not null &&
-                (exportTarget >= 0 && ((pixelStage.PixelColorExportMasks >> (exportTarget * 4)) & 0xFu) != 0);
+                ((exportTarget >= 0 && ((pixelStage.PixelColorExportMasks >> (exportTarget * 4)) & 0xFu) != 0) ||
+                 color.Slot == ObjectIdOutput.SlotFor(context));
             var colorMask = exported ? color.Resolution.ExportMapping.ApplyMask(context.ColorWriteMaskForSlot(color.Slot)) : 0;
             parameters.SetColorMask(index, colorMask);
             if (RenderTrace.Enabled && RenderTrace.Pipeline())
@@ -4086,6 +4108,7 @@ internal sealed class KeptComputeProgram
     // The identity recheck turn came while one of the program's dispatches was deferred: its next dispatch on the command
     // thread resolves it from scratch.
     public bool RecheckDue;
+    public volatile bool WorkerRefused;
     public long Registrations;
     public uint DispatchInitiator;
     public bool GpuThreadCounts;

@@ -5,8 +5,7 @@ namespace SharpEmu.ShaderCompiler.Metal;
 
 public static partial class Gen5MslTranslator
 {
-    // ShaderCompileRequest.GraphicsPartialSubgroupLanes (SHARPEMU_GRAPHICS_PARTIAL_LANES=1), as the SPIR-V
-    // translator lowers it (Gen5SpirvTranslator HostSubgroupMayBePartial, ReadGraphicsLane). A fragment
+    // As the SPIR-V translator lowers it (Gen5SpirvTranslator HostSubgroupMayBePartial, ReadGraphicsLane). A fragment
     // simdgroup can be partly empty: the lanes past the quads the rasterizer packed into it were never
     // launched. The PS5 wave behind it still has those lanes, dead but with registers, and whole-wave code
     // (S_OR_SAVEEXEC of EXEC and the like) turns them on. A shuffle from a thread that does not exist is
@@ -14,13 +13,22 @@ public static partial class Gen5MslTranslator
     // value, and the lane counts as active when the guest EXEC mask has its bit. The pixel stage clamps
     // EXEC to the running lanes (ClampExecToLanes), so the guest mask, dead lanes' bits included, is kept
     // beside it in sharpemu_guest_exec. Only the pixel stage has real lanes that can be absent: the vertex
-    // stage runs one lane per thread, and compute and mesh simdgroups are full.
+    // stage runs one lane per thread, and compute and mesh simdgroups are full. A program without such a read
+    // needs none of this, and keeps the text, and so the compiled pipeline, it always had.
     private sealed partial class CompilationContext
     {
         private const string GuestExecName = "sharpemu_guest_exec";
 
         private bool HostSubgroupMayBePartial =>
-            _request.GraphicsPartialSubgroupLanes && _stage == Gen5MslStage.Pixel && !IsSingleLaneStage && !IsWave64;
+            _stage == Gen5MslStage.Pixel && !IsSingleLaneStage && !IsWave64 && ReadsOtherLanes;
+
+        private bool? _readsOtherLanes;
+
+        private bool ReadsOtherLanes =>
+            _readsOtherLanes ??= _request.Program.Instructions.Any(static instruction =>
+                instruction.Control is Gen5DppControl or Gen5Dpp8Control ||
+                instruction.Opcode.StartsWith("VReadlane", StringComparison.Ordinal) ||
+                instruction.Opcode.StartsWith("VPermlane", StringComparison.Ordinal));
 
         private void DeclareGuestExec(System.Text.StringBuilder source)
         {

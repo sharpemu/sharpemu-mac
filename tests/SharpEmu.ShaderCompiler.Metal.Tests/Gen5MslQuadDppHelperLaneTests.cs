@@ -46,17 +46,15 @@ public sealed class Gen5MslQuadDppHelperLaneTests(ITestOutputHelper output)
         }
         """;
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void AQuadPermReadOfAHelperLaneSeesItsValue(bool partialSubgroupLanes)
+    [Fact]
+    public void AQuadPermReadOfAHelperLaneSeesItsValue()
     {
         if (SkipWithoutMetalDevice("the quad DPP helper lane draw")) return;
 
         var program = Gen5ComputeFixtures.DecodeOrThrow(new Gen5ComputeFixture("quad-dpp-helper", Words, 0, 0));
         var request = Gen5ComputeFixtures.RequestOrThrow(program, ShaderStage.Pixel,
             pixelOutputs: [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Uint)],
-            enableGraphicsSubgroupOperations: true, graphicsPartialSubgroupLanes: partialSubgroupLanes);
+            enableGraphicsSubgroupOperations: true);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         Assert.True(
             MetalNative.TryCompileLibrary(shader.Source + VertexSource, out var library, out error),

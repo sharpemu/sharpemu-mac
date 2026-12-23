@@ -205,6 +205,8 @@ public sealed class ShaderCompileRequest
         UsesFlattenedTable = RequiresFlattenedTable(plan, resources);
         UsesGlobalDataShare = BindingLayout.UsesGlobalDataShare(Program);
         ReadsShaderBase = BindingLayout.ReadsShaderBase(Program);
+        DynamicStorageImageIndexing = plan.ImageLimits.DynamicStorageImageIndexing;
+        NonUniformStorageImageIndexing = plan.ImageLimits.NonUniformStorageImageIndexing;
 
         FlattenedSlotByMemoryIndex = new Dictionary<int, uint>(plan.FlattenedSlotByMemoryIndex);
         FlattenedTableReservedWords = (uint)plan.FlattenedTableReservedCount;
@@ -265,7 +267,10 @@ public sealed class ShaderCompileRequest
     public static bool RequiresFlattenedTable(ShaderResourcePlan plan, SpecializedResourceInfo resources) =>
         plan.TableReads.Count != 0 || plan.WrittenRangeCount != 0 ||
         plan.BufferCandidateTables.Count != 0 ||
-        resources.Info.Images.Any(image => image.IndirectSearchIterations != 0);
+        resources.Info.Images.Any(image => image.IndirectSearchIterations is not (0 or DescriptorConstants.DenseImageTable));
+
+    public bool DynamicStorageImageIndexing { get; }
+    public bool NonUniformStorageImageIndexing { get; }
 
     public Gen5ShaderProgram Program { get; private set; }
 
@@ -401,6 +406,12 @@ public sealed class ShaderCompileRequest
     // True when the pipeline runs on a 64-lane host subgroup, so one subgroup is one guest Wave64.
     public bool HostWave64Supported { get; init; }
     public bool HostComputeSubgroup32 { get; init; }
+    public bool EnableWave64PrivateSpills { get; init; } = DefaultWave64PrivateSpills;
+
+    // SHARPEMU_WAVE64_PRIVATE_SPILLS=0 keeps paired lanes for programs whose only LDS use is private per-lane spills.
+    private static readonly bool DefaultWave64PrivateSpills =
+        Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_PRIVATE_SPILLS") != "0";
+
     public uint MaxComputeSharedMemoryBytes { get; init; } = OfflineComputeSharedMemoryBytes;
     public bool EnableExecGuardElision { get; init; } = true;
     public bool IeeeMode { get; init; }
@@ -416,14 +427,6 @@ public sealed class ShaderCompileRequest
     public bool PixelGuestWave32 { get; init; }
     public uint ScratchDwords { get; init; }
     public bool EnableGraphicsSubgroupOperations { get; init; } = true;
-
-    // Graphics lane reads (DPP, DPP8, PERMLANE, V_READLANE) follow the ISA for lanes a partial host subgroup never
-    // launched, through a ballot and the guest EXEC mask. Off (main's lowering) unless SHARPEMU_GRAPHICS_PARTIAL_LANES=1:
-    // it changes every vertex and pixel shader with cross-lane operations, and was proven on Ghost of Yotei only.
-    public bool GraphicsPartialSubgroupLanes { get; init; } = DefaultGraphicsPartialSubgroupLanes;
-
-    private static readonly bool DefaultGraphicsPartialSubgroupLanes =
-        Environment.GetEnvironmentVariable("SHARPEMU_GRAPHICS_PARTIAL_LANES") == "1";
 
     public bool FragmentSubgroupQuad { get; init; }
 
@@ -474,6 +477,10 @@ public sealed class ShaderCompileRequest
     // denormals and kept signed zero, infinity and NaN, so an f16 value widens and narrows with OpFConvert as the guest
     // converts it.
     public bool NativeFloat16Conversions { get; init; }
+
+    // The device rounds an f16 multiply-add once (VK_KHR_shader_fma shaderFmaFloat16), so with NativeFloat16Conversions the
+    // f16 multiply-adds are one OpFmaKHR instead of the round-to-odd sequence in f32.
+    public bool SupportsFmaFloat16 { get; init; }
     public Gen5ComputeSystemRegisters? ComputeSystemRegisters { get; init; }
 
     public IReadOnlyList<Gen5PixelOutputBinding> PixelOutputs { get; init; } = [];

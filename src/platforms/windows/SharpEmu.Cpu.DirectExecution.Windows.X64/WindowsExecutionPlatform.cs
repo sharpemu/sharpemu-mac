@@ -43,7 +43,8 @@ public sealed unsafe class WindowsExecutionPlatform : IDirectExecutionPlatform
         DirectExecutionCapabilities.StrayReadsSurfaceAsManagedExceptions |
         DirectExecutionCapabilities.EmittedThreadBlockTlsSlots |
         DirectExecutionCapabilities.EmittedYieldStub |
-        DirectExecutionCapabilities.GuestSignalDelivery;
+        DirectExecutionCapabilities.GuestSignalDelivery |
+        DirectExecutionCapabilities.GuestCopyReleasePrefix;
 
     public ulong GuestThreadStackBaseAddress => 0x7FFF_E000_0000UL;
 

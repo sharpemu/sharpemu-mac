@@ -107,7 +107,9 @@ public static partial class VideoOutExports
 
     // int sceVideoOutGetOutputStatusWithVrr(int handle, void* status): an 80-byte status whose
     // first 48 bytes are sceVideoOutGetOutputStatus's. The console fills bytes 48..53 from a
-    // VRR query whose fields are not established; with no VRR on this host they stay zero.
+    // VRR query whose fields are not established; with no VRR on this host they stay zero. A title
+    // was seen to take bit 4 of the flags at 0x10 as "the output has a VRR range" and to read refresh
+    // rates from 0x30 on: that bit is never set here, and those bytes are zero.
     [SysAbiExport(
         Nid = "gWT7X8H0bYs",
         ExportName = "sceVideoOutGetOutputStatusWithVrr",

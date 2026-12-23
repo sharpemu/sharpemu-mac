@@ -270,14 +270,19 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         }
         var classes = new byte[5];
         var method = RecordingHostType.GetMethod("ClassifySamplerViews", BindingFlags.Static | BindingFlags.NonPublic)!;
-        method.Invoke(null, [info, images, classes]);
+        Func<Format, bool> allFilterable = _ => true;
+        method.Invoke(null, [info, images, classes, allFilterable]);
         Assert.Equal(new byte[] { 1, 3, 0, 0, 0 }, classes);
+        // A paired view whose format cannot be min/max filtered marks its sampler (bit 4).
+        Func<Format, bool> floatOnly = format => format == Format.R32Sfloat;
+        method.Invoke(null, [info, images, classes, floatOnly]);
+        Assert.Equal(new byte[] { 1 | 4, 3 | 4, 0, 0, 0 }, classes);
         TextureResourceType.GetField("Request")!.SetValue(images.GetValue(0),
             new ImageRequest { View = default(ImageViewDescription) with { Format = GpuFormat.R32Sfloat } });
-        method.Invoke(null, [info, images, classes]);
+        method.Invoke(null, [info, images, classes, floatOnly]);
         Assert.Equal(new byte[] { 2, 2, 0, 0, 0 }, classes);
         info.SampledPairs.Clear();
-        method.Invoke(null, [info, images, classes]);
+        method.Invoke(null, [info, images, classes, allFilterable]);
         Assert.All(classes, value => Assert.Equal(0, value));
     }
 
@@ -415,6 +420,19 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
     }
 
     [Fact]
+    public void DepthReadsCanShareStencilWritesUntilTheSampledAspectChanges()
+    {
+        var stencil = DepthAspectUse.Named(0, ImageAspectFlags.StencilBit);
+        var depth = DepthAspectUse.Named(ImageAspectFlags.DepthBit, 0);
+        var state = DepthAspectRule.Begin(default, stencil);
+        Assert.False(DepthAspectRule.Conflicts(state, depth));
+        state = DepthAspectRule.Join(state, AccessFlags.ShaderReadBit, PipelineStageFlags.FragmentShaderBit, depth);
+        Assert.True(DepthAspectRule.Conflicts(state, DepthAspectUse.Named(0, ImageAspectFlags.DepthBit)));
+        Assert.True(DepthAspectRule.Conflicts(state, DepthAspectUse.Named(ImageAspectFlags.StencilBit, 0)));
+        Assert.False(DepthAspectRule.NoteAttachmentWrites(state, ImageAspectFlags.DepthBit).AspectsKnown);
+    }
+
+    [Fact]
     public void StencilStorage_OfAnotherDepthSurface_ResolvesToTheOwnerOfThatPlane()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
@@ -439,7 +457,8 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
                 var target = new GuestDepthTarget(depthAddress, depthAddress, 64, 64, 3, 0, 1f, false,
                     Registers: RegisterWords.Depth(depthAddress, 64, 64, stencilBase: stencilAddress));
                 var depth = presenter.InvokeMethod("DiscoverDepthTarget", target)!;
-                presenter.InvokeMethod("AcquireDepthAttachment", depth, GuestDepthState.Default);
+                // The bind tests stencil, so the depth target claims the plane (a bind that leaves stencil alone does not).
+                presenter.InvokeMethod("AcquireDepthAttachment", depth, GuestDepthState.Default with { StencilTestEnable = true });
                 return depth;
             }
 
@@ -660,6 +679,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
                     recycledTextures = textures;
                     var working = (CachedImage)GetFieldValue(textures.GetValue(textures.Length - 1)!, "CachedImage");
                     workingImages.Add(working);
+                    if (dispatchIndex != 0) Assert.NotSame(workingImages[0], working);
                     Assert.NotSame(attachment, working);
                     Assert.Equal(GpuFormat.R8Uint, working.Backing.Format.ToNeutral());
                     // A view smaller than the attachment (dynamic resolution) gets a storage image of the view's size.
@@ -701,6 +721,13 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         });
 
         harness.Finish();
+        presenter.Run(() =>
+        {
+            harness.Scheduler.WaitForAllPriorityOperations();
+            if (!ImageBackingPool.Enabled) return;
+            using var reused = attachment.CreateStencilStorageImage(viewSize, viewSize);
+            Assert.Same(Assert.Single(workingImages, image => image.Backing.Exists), reused);
+        });
         Assert.All(workingImages, image => Assert.False(image.Backing.Exists));
         var stencil = harness.ReadImageBytes(attachment, GpuImageAspect.StencilBit);
         for (var layer = 0; layer < layers; layer++)
@@ -713,6 +740,31 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         Assert.True(attachment.IsGpuModified);
         Assert.True(harness.ProxyAt(stencilAddress, attachment.Description.Stencil.Size).IsValid);
         harness.Shutdown();
+    }
+
+    [Theory]
+    [InlineData((byte)0x00, true, 0f, 0f, 0f, 0f)]
+    [InlineData((byte)0x40, true, 0f, 0f, 0f, 1f)]
+    [InlineData((byte)0x80, true, 1f, 1f, 1f, 0f)]
+    [InlineData((byte)0xc0, true, 1f, 1f, 1f, 1f)]
+    [InlineData((byte)0x40, false, 0f, 0f, 0f, 0f)]
+    [InlineData((byte)0x20, true, 0f, 0f, 0f, 0f)]
+    public void SampledDccClear_FixedCodesCarryTheirOwnColour(byte code, bool fixedSupported, float r, float g, float b, float a)
+    {
+        // A surface fast-cleared and only sampled has no CB clear word: the register code (0x20)
+        // never decodes there, every fixed code decodes to its own colour.
+        // On main the decoder lives in a nested recording type of the presenter.
+        var decode = PresenterUnderTest.PresenterType.GetMethod("TryDecodeDccClear", BindingFlags.NonPublic | BindingFlags.Static) ??
+            PresenterUnderTest.PresenterType.DeclaringType!.GetNestedTypes(BindingFlags.NonPublic)
+                .Select(type => type.GetMethod("TryDecodeDccClear", BindingFlags.NonPublic | BindingFlags.Static))
+                .First(method => method is not null)!;
+        var arguments = new object?[] { code, false, fixedSupported, default(ClearColorValue), default(ClearColorValue) };
+        var decoded = (bool)decode.Invoke(null, arguments)!;
+        var value = (ClearColorValue)arguments[4]!;
+        var expected = code != 0x20 && (code == 0x00 || fixedSupported);
+        Assert.Equal(expected, decoded);
+        if (expected)
+            Assert.Equal((r, g, b, a), (value.Float32_0, value.Float32_1, value.Float32_2, value.Float32_3));
     }
 
     private static byte[] CreateStencilIncrementShader(uint imageBinding)

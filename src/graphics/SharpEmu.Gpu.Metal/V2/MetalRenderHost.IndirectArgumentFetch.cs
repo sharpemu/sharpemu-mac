@@ -120,30 +120,15 @@ internal sealed partial class MetalRenderHost
         return new FetchedDispatchArguments(groups[0], groups[1], groups[2]);
     }
 
-    // The recorder hands a kept operand here (RenderRecorder.TryDispatchIndirect): its counts are known, so they are
-    // dispatched directly, placed on the physical axes as a direct dispatch's are. A zero axis dispatches nothing, as an
-    // indirect dispatch of that record would.
-    public bool TryDispatchIndirect(IIndirectDispatchArguments arguments, ReadOnlySpan<int> physicalAxisOfLogical)
+    // A kept operand's counts are known, so they are dispatched directly. A zero axis dispatches nothing, as an indirect
+    // dispatch of that record would.
+    private void DispatchFetched(FetchedDispatchArguments fetched)
     {
-        if (arguments is not FetchedDispatchArguments fetched)
-        {
-            throw Fatal($"The Metal host was handed indirect dispatch arguments it did not prepare: {arguments.GetType().Name}.");
-        }
-
-        Span<uint> logical = [fetched.X, fetched.Y, fetched.Z];
-        Span<uint> physical = stackalloc uint[3];
-        for (var axis = 0; axis < 3; axis++)
-        {
-            physical[physicalAxisOfLogical.Length == 3 ? physicalAxisOfLogical[axis] : axis] = logical[axis];
-        }
-
         Interlocked.Increment(ref _fetchedArgumentDispatches);
-        if (physical[0] != 0 && physical[1] != 0 && physical[2] != 0)
+        if (fetched.X != 0 && fetched.Y != 0 && fetched.Z != 0)
         {
-            Dispatch(physical[0], physical[1], physical[2]);
+            Dispatch(fetched.X, fetched.Y, fetched.Z);
         }
-
-        return true;
     }
 
     private sealed class FetchedDispatchArguments(uint x, uint y, uint z) : IIndirectDispatchArguments

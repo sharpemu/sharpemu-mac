@@ -107,6 +107,23 @@ public static class PixelStageInputResolver
         PixelInputArrays? reuse = null,
         uint[]? semantics = null,
         bool stencilBound = true)
+        => ResolveWithPrior(context, shader, shaderInterface, targetOutputModes, targetExportMapping, inputCount, semantics, stencilBound, null,
+            depthAspectBound, stencilAspectBound, reuse);
+
+    // prior: an earlier result of the same program, returned as it is when these registers describe the same inputs.
+    internal static PixelInputInfo ResolveWithPrior(
+        CpuContext context,
+        RegisteredShader shader,
+        ShaderInterfaceRegisters shaderInterface,
+        ReadOnlySpan<byte> targetOutputModes,
+        ReadOnlySpan<ColorComponentMap> targetExportMapping,
+        uint inputCount,
+        uint[]? semantics,
+        bool stencilBound,
+        PixelInputInfo? prior,
+        bool depthAspectBound = true,
+        bool stencilAspectBound = false,
+        PixelInputArrays? reuse = null)
     {
         var activeInputs = shaderInterface.PixelInputEnable & shaderInterface.PixelInputAddress;
         var semanticCount = Math.Min(Math.Min(shader.InputSemanticsCount, inputCount), (uint)PixelInputInfo.InterpolatorCount);
@@ -137,14 +154,40 @@ public static class PixelStageInputResolver
         reuse ??= new PixelInputArrays();
         var control = shaderInterface.DepthShaderControl;
         var stencilExport = stencilBound && control.StencilRefExportEnable;
+        var systemBase = CountSystemInputRegisters(shaderInterface, shader.CodeAddress);
+        var perspectiveCenter = (activeInputs & InputPerspectiveCenter) != 0
+            ? ((shaderInterface.PixelInputAddress & InputPerspectiveSample) != 0 ? 2u : 0u)
+            : PixelInputInfo.NoPerspectiveCenterRegister;
+        var frontMask = (activeInputs & InputFrontFace) != 0 && (shaderInterface.BarycentricControl & BarycentricFrontFaceAllBits) != 0;
+        // Without a depth aspect the DB drops the exported depth, and Metal rejects a
+        // fragment function that writes depth into a pipeline without one.
+        var depthExport = control.DepthExportEnable && depthAspectBound;
+        // Likewise Metal rejects a stencil-writing fragment function without a stencil
+        // attachment.
+        var stencilWrite = control.StencilExportEnable && stencilAspectBound;
+        SharpEmu.ShaderCompiler.Gen5ColorExportFormat? depthFormat = shaderInterface.DepthExportFormat is var zFormat and > 0 and <= 9
+            ? (SharpEmu.ShaderCompiler.Gen5ColorExportFormat)zFormat
+            : null;
+        var early = TestsDepthBeforeShader(control, shaderInterface.AlphaToMask, stencilExport);
+        // The caller checks the program, output bindings, IEEE mode and PixelInputEnable; the address only widens it.
+        if (prior is not null && prior.InputCount == inputCount && prior.SystemInputBase == systemBase &&
+            prior.PerspectiveCenterRegister == perspectiveCenter && prior.CustomInterpolationMask == customMask &&
+            prior.ScratchDwords == shader.ScratchDwords && prior.FrontFaceAllBits == frontMask &&
+            prior.KillEnable == control.KillEnable && prior.DepthExportEnable == depthExport &&
+            prior.StencilExportEnable == stencilWrite && prior.DepthExportFormat == depthFormat &&
+            prior.StencilRefExportEnable == stencilExport && prior.SampleMaskExportEnable == control.MaskExportEnable &&
+            prior.ExecuteOnNoop == control.ExecuteOnNoop && prior.EarlyDepth == early &&
+            interpolators[..(int)inputCount].SequenceEqual(prior.InterpolatorSettings.AsSpan(0, (int)inputCount)) &&
+            outputModes.SequenceEqual(prior.TargetOutputModes) && mappings.SequenceEqual(prior.TargetExportMappings) &&
+            shaderInterface.TargetOutputModes.AsSpan().SequenceEqual(prior.TargetExportFormats))
+            return prior;
+
         return new PixelInputInfo
         {
             InputCount = inputCount,
-            SystemInputBase = CountSystemInputRegisters(shaderInterface, shader.CodeAddress),
+            SystemInputBase = systemBase,
             CustomInterpolationMask = customMask,
-            PerspectiveCenterRegister = (activeInputs & InputPerspectiveCenter) != 0
-                ? ((shaderInterface.PixelInputAddress & InputPerspectiveSample) != 0 ? 2u : 0u)
-                : PixelInputInfo.NoPerspectiveCenterRegister,
+            PerspectiveCenterRegister = perspectiveCenter,
             InterpolatorSettings = PixelInputArrays.Share(interpolators, ref reuse.Interpolators),
             TargetOutputModes = PixelInputArrays.Share(outputModes, ref reuse.OutputModes),
             TargetExportMappings = PixelInputArrays.Share(mappings, ref reuse.ExportMappings),
@@ -155,22 +198,16 @@ public static class PixelStageInputResolver
             PositionZ = (activeInputs & InputPositionZ) != 0,
             PositionW = (activeInputs & InputPositionW) != 0,
             FrontFace = (activeInputs & InputFrontFace) != 0,
-            FrontFaceAllBits = (activeInputs & InputFrontFace) != 0 && (shaderInterface.BarycentricControl & BarycentricFrontFaceAllBits) != 0,
+            FrontFaceAllBits = frontMask,
             SampleShading = (activeInputs & (InputPerspectiveSample | InputLinearSample)) != 0,
             NoPerspective = (activeInputs & InputLinearCenter) != 0,
             KillEnable = control.KillEnable,
-            // Without a depth aspect the DB drops the exported depth, and Metal rejects a
-            // fragment function that writes depth into a pipeline without one.
-            DepthExportEnable = control.DepthExportEnable && depthAspectBound,
-            // Likewise Metal rejects a stencil-writing fragment function without a stencil
-            // attachment.
-            StencilExportEnable = control.StencilExportEnable && stencilAspectBound,
+            DepthExportEnable = depthExport,
+            StencilExportEnable = stencilWrite,
             StencilRefExportEnable = stencilExport,
             SampleMaskExportEnable = control.MaskExportEnable,
-            DepthExportFormat = shaderInterface.DepthExportFormat is var zFormat and > 0 and <= 9
-                ? (SharpEmu.ShaderCompiler.Gen5ColorExportFormat)zFormat
-                : null,
-            EarlyDepth = TestsDepthBeforeShader(control, shaderInterface.AlphaToMask, stencilExport),
+            DepthExportFormat = depthFormat,
+            EarlyDepth = early,
             ExecuteOnNoop = control.ExecuteOnNoop,
         };
     }

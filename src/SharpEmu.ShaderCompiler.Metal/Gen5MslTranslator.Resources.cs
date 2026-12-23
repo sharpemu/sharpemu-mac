@@ -1561,18 +1561,9 @@ public static partial class Gen5MslTranslator
             error = string.Empty;
             if (!_request.BufferCandidateTableByMemoryIndex.TryGetValue(memoryIndex, out var table))
             {
-                // No finite, safe candidate set exists; a formatted load reads zero rather than
-                // reinterpreting an arbitrary device address with a guessed format.
-                if (instruction.Opcode.StartsWith("BufferLoadFormat", StringComparison.Ordinal))
-                {
-                    // A D16 load writes zero halves and keeps the halves it does not write.
-                    var components = FormatComponentCount(instruction.Opcode, control, out var d16);
-                    StoreFormatLoadComponents(control.VectorData, Enumerable.Repeat("0u", (int)components).ToArray(), d16, "4u");
-                    return true;
-                }
-
-                // Any other access reads the V# its scalar registers hold when it runs and goes
-                // through the device-address page table, which the tracker bound for it.
+                // No finite, safe candidate set exists. The access reads the V# its scalar registers hold when it
+                // runs, as the hardware does: address, bounds and, for a formatted access, the format in word 3. It
+                // goes through the device-address page table, which the tracker bound for it.
                 return TryEmitDeviceDescriptorBufferMemory(instruction, control, out error);
             }
 

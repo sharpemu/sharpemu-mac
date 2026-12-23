@@ -45,17 +45,23 @@ public sealed unsafe class SharedBackingTransferTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void CopyReservationWaitsForAnAdmittedAccess(bool aliasAccess)
+    [InlineData("view")]
+    [InlineData("alias")]
+    [InlineData("lease")]
+    public void CopyReservationWaitsForAnAdmittedAccess(string kind)
     {
         if (!Supported) return;
         using var mapping = new TransferMappings();
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
         var access = typeof(SharedBackingViews).GetMethod("TryAccessSingleView", flags)!;
         var blocked = typeof(SharedBackingViews).GetField("_copyAccessBlocked", flags)!;
-        Assert.True(aliasAccess ? mapping.Store.TryEnterAliasAccess() :
-            (bool)access.Invoke(mapping.Store, [mapping.Address, 8UL, 0UL])!);
+        var lease = 0;
+        Assert.True(kind switch
+        {
+            "alias" => mapping.Store.TryEnterAliasAccess(),
+            "lease" => mapping.Store.TryEnterAliasAccess(out lease),
+            _ => (bool)access.Invoke(mapping.Store, [mapping.Address, 8UL, 0UL])!,
+        });
         Exception? failure = null;
         using var reserved = new ManualResetEventSlim();
         var transfer = new Thread(() =>
@@ -76,13 +82,23 @@ public sealed unsafe class SharedBackingTransferTests
             Assert.True(transfer.IsAlive);
             Assert.False(mapping.Store.TryReadSingleView(mapping.Address, new byte[8]));
             Assert.False(mapping.Store.TryEnterAliasAccess());
+            Assert.False(mapping.Store.TryEnterAliasAccess(out _));
         }
         finally
         {
             // Release the private access lease held by this test. No other lease can enter.
-            // A single-view access is an alias access that also pins the backing, so both
-            // kinds are released the same way.
-            mapping.Store.ExitAliasAccess();
+            // A single-view access is an alias access that also pins the backing, so it is
+            // released the same way. A lease may end on another thread than it began on.
+            if (kind == "lease")
+            {
+                var release = new Thread(() => mapping.Store.ExitAliasAccess(lease)) { IsBackground = true };
+                release.Start();
+                Assert.True(release.Join(TimeSpan.FromSeconds(10)));
+            }
+            else
+            {
+                mapping.Store.ExitAliasAccess();
+            }
             Assert.True(transfer.Join(TimeSpan.FromSeconds(10)));
         }
         Assert.Null(failure);

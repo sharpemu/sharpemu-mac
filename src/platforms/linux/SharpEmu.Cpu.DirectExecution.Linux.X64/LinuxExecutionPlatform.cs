@@ -23,13 +23,13 @@ public sealed unsafe class LinuxExecutionPlatform : IDirectExecutionPlatform
     public string Name => "linux-x64";
 
     /// <remarks>
-    /// None yet. Linux has no swappable thread stack bounds for emitted code,
+    /// Only the guest copy stubs' page release. Linux has no swappable thread stack bounds for emitted code,
     /// delivers faults as signals rather than as a Win64 exception record, has
     /// no suspended thread-context capture here, and its emitted TLS read is a
     /// real <c>pthread_getspecific</c> call rather than a single load, so the
     /// import fast path keeps using the managed gateway.
     /// </remarks>
-    public DirectExecutionCapabilities Capabilities => DirectExecutionCapabilities.None;
+    public DirectExecutionCapabilities Capabilities => DirectExecutionCapabilities.GuestCopyReleasePrefix;
 
     /// <remarks>
     /// The 0x7FFx window Windows leaves free is not reliably free on Linux, so

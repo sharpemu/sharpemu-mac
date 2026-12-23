@@ -42,7 +42,7 @@ public sealed class GuestMutexStubArmingTests
             Assert.Equal(!off, Field<bool>(backend, "_mutexStubsReady"));
             Assert.False(Field<bool>(backend, "_threadStubsReady"));
             var stub = (List<byte>?)typeof(DirectExecutionBackend).GetMethod("TryEmitGuestStub", Instance)!
-                .Invoke(backend, [DirectExecutionBackend.MutexLockStubNid, (nint)0x1000]);
+                .Invoke(backend, [DirectExecutionBackend.MutexLockStubNid, (nint)0x1000, null]);
             if (off)
             {
                 Assert.Null(stub);

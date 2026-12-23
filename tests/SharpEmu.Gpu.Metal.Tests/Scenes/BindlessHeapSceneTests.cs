@@ -255,6 +255,8 @@ public sealed partial class BindlessHeapSceneTests(ITestOutputHelper output) : S
         using var rig = CreateRig();
         if (rig is null) return;
         rig.Host.HeapBulkReadsOverride = bulkReads;
+        // Records resolve when their marks come back, which tells the two sets apart (HeapEagerSceneTests has the eager ones).
+        rig.Host.HeapEagerEnabled = false;
         const int textures = 4;
         var heap = Build(rig, textures, records: 8, tableRecords: 8);
         var lowKeys = Enumerable.Range(0, Lanes).Select(lane => lane % 4).ToArray();
@@ -339,6 +341,7 @@ public sealed partial class BindlessHeapSceneTests(ITestOutputHelper output) : S
         using var rig = CreateRig();
         if (rig is null) return;
         rig.Host.HeapScanEnabled = scan;
+        rig.Host.HeapEagerEnabled = false;
         const int textures = 8;
         var heap = Build(rig, textures, records: 8, tableRecords: 32);
         var oldKeys = Enumerable.Range(0, Lanes).Select(lane => lane % 8).ToArray();

@@ -77,6 +77,8 @@ public static class DrawRepeat
         HostOwedStores,
         // GPU work may still write the indirect record.
         RecordPending,
+        // The index range is not mapped whole: the full path stops it at the mapped part.
+        IndexUnmapped,
         IndexMoved,
         Count,
     }
@@ -104,7 +106,7 @@ public static class DrawRepeat
         "not_adjacent", "other_banks", "other_kind", "indirect",
         "automatic", "snapshots", "queue", "arguments", "argument_window", "zero_count", "no_template", "trace", "pending_stores",
         "host_off", "host_sequence", "host_relay", "host_serial", "host_pass", "host_images", "host_pipeline",
-        "host_bindings", "host_owed_stores", "record_pending", "index_moved",
+        "host_bindings", "host_owed_stores", "record_pending", "index_unmapped", "index_moved",
     ];
 
     private static readonly string[] ArmRefusalNames =

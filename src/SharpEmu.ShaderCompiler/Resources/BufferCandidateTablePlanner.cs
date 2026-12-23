@@ -190,7 +190,8 @@ internal static class BufferCandidateTablePlanner
     // add-recurrence, and a branch guarded by an unsigned comparison against the phi
     // lives at the loop header or one of its predecessors. With exitGuards, a header whose
     // branch leaves the loop when the comparison fails (a top-tested loop: s_cmp_lt_u32 then
-    // s_cbranch_scc0 past the latch) bounds it as well.
+    // s_cbranch_scc0 past the latch) bounds it as well. allowSigned accepts signed comparisons too; the caller must
+    // then know the induction starts non-negative and cannot wrap before reaching the limit.
     internal static bool TryProveInductionBound(
         ShaderResourcePlan plan,
         ScalarValue index,
@@ -198,8 +199,9 @@ internal static class BufferCandidateTablePlanner
         out uint step,
         out ScalarValue? limit,
         out bool inclusive,
-        bool exitGuards = false) =>
-        TryProveInductionBound(plan, index, out initial, out step, out limit, out inclusive, out _, exitGuards, signedGuards: false);
+        bool exitGuards = false,
+        bool allowSigned = false) =>
+        TryProveInductionBound(plan, index, out initial, out step, out limit, out inclusive, out _, exitGuards, signedGuards: allowSigned);
 
     // The counter's start and step alone, for a loop whose bound the branch conditions do not tie to this phi (they were
     // recorded against the counter's earlier version in a nested loop).
@@ -263,7 +265,7 @@ internal static class BufferCandidateTablePlanner
 
         // An inner loop carries the counter through a phi that only merges it with itself, and the increment at the
         // outer latch adds to that phi: it is the counter.
-        bool IsIndex(ScalarValue value) => ReferenceEquals(value, index) || ForwardsIndex(value, index);
+        bool IsIndex(ScalarValue value) => ReferenceEquals(value, index) || IsInduction(plan, value, index);
 
         ScalarValue? found = null;
         var initialCount = 0;
@@ -271,6 +273,8 @@ internal static class BufferCandidateTablePlanner
         {
             if (operand.Kind == ScalarValueKind.Operation && operand.Operation == ScalarOperation.IAdd32)
             {
+                // The increment may read a phi that stands for the induction itself (an inner loop that does not
+                // redefine the register).
                 if (IsIndex(operand.Operands[0]) && operand.Operands[1].IsConstant)
                 {
                     step = operand.Operands[1].ConstantU32;
@@ -457,8 +461,52 @@ internal static class BufferCandidateTablePlanner
         return taken >= 0 && (taken > latch || taken < header) && fallThrough >= header && fallThrough <= latch;
     }
 
-    // The guard compares either the induction value itself or its next value; both bound
-    // the same executed set, so a one-step add of the phi is accepted.
+    // The value passes the counter on, by either proof: a web of phis that merges nothing but the counter
+    // (ForwardsIndex), or a chain of phis that each merge one outer value with themselves, where that value is the
+    // counter or equal to it.
+    private static bool IsInduction(ShaderResourcePlan plan, ScalarValue value, ScalarValue index) =>
+        ForwardsIndex(value, index) ||
+        (ResolveForwardingPhi(plan, value) is var resolved && (ReferenceEquals(resolved, index) || plan.Graph.Equivalent(resolved, index)));
+
+    // A phi that only merges one outer value with itself (the register is untouched by an
+    // inner loop) stands for that outer value, even when it is itself an induction phi,
+    // which ResolveInvariantPhi does not see through.
+    internal static ScalarValue ResolveForwardingPhi(ShaderResourcePlan plan, ScalarValue value)
+    {
+        for (var depth = 0; depth < 8 && value.Kind == ScalarValueKind.Phi; depth++)
+        {
+            if (plan.Graph.ResolveInvariantPhi(value) is { } invariant)
+            {
+                return invariant;
+            }
+
+            ScalarValue? other = null;
+            foreach (var operand in value.Operands)
+            {
+                if (ReferenceEquals(operand, value))
+                {
+                    continue;
+                }
+
+                if (other is not null && !ReferenceEquals(other, operand))
+                {
+                    return value;
+                }
+
+                other = operand;
+            }
+
+            if (other is null)
+            {
+                return value;
+            }
+
+            value = other;
+        }
+
+        return value;
+    }
+
     // Whether a phi only passes the counter on: every operand, through the phis between them, is the counter itself or
     // one of those phis - an inner loop's copy of the outer loop's counter, which the increment at the outer latch reads.
     internal static bool ForwardsIndex(ScalarValue value, ScalarValue index)
@@ -491,14 +539,16 @@ internal static class BufferCandidateTablePlanner
         return true;
     }
 
+    // The guard compares either the induction value itself or its next value; both bound
+    // the same executed set, so a one-step add of the phi is accepted.
     private static bool MatchesIndex(ShaderResourcePlan plan, ScalarValue operand, ScalarValue index, uint step)
     {
-        if (plan.Graph.Equivalent(operand, index) || ForwardsIndex(operand, index))
+        bool IsIndex(ScalarValue value) => plan.Graph.Equivalent(value, index) || IsInduction(plan, value, index);
+
+        if (IsIndex(operand))
         {
             return true;
         }
-
-        bool IsIndex(ScalarValue value) => plan.Graph.Equivalent(value, index) || ForwardsIndex(value, index);
 
         if (operand.Kind != ScalarValueKind.Operation || operand.Operation != ScalarOperation.IAdd32)
         {

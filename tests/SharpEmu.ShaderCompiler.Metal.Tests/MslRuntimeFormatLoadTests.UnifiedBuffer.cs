@@ -27,7 +27,10 @@ public sealed partial class MslRuntimeFormatLoadTests
     public void BufferOnlyUnifiedFormatsDecodeTheirPackedComponents(uint format)
     {
         Assert.True(Gfx10UnifiedFormat.TryDecodeBuffer(format, out var dataFormat, out var numberFormat));
-        Assert.False(Gfx10UnifiedFormat.TryDecode(format, out _, out _));
+        // The image table names the 10_11_11 and 11_11_10 ones too (upstream 6b234a242), and the two agree. The scaled
+        // 10_10_10_2 ones stay reserved there.
+        Assert.Equal(format is not (46 or 47), Gfx10UnifiedFormat.TryDecode(format, out var imageDataFormat, out var imageNumberFormat));
+        if (format is not (46 or 47)) Assert.Equal((dataFormat, numberFormat), (imageDataFormat, imageNumberFormat));
         var (shader, layout) = Compile(Fixture(3), false);
         if (!RequireDevice()) return;
         Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var error), error);

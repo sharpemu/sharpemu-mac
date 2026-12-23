@@ -254,7 +254,11 @@ public static class Gen5WaveLaneLocalAnalysis
         "VAddCoU32", "VSubCoU32", "VSubrevCoU32",
     };
 
-    public static bool IsLaneLocal(Gen5ShaderProgram program, IReadOnlySet<uint> sharedFlatPcs, out string reason)
+    public static bool IsLaneLocal(Gen5ShaderProgram program, IReadOnlySet<uint> sharedFlatPcs, out string reason) =>
+        IsLaneLocal(program, sharedFlatPcs, 0, out reason);
+
+    // Only a single fully launched wave may claim its declared LDS. A second wave reuses the same lane numbers.
+    public static bool IsLaneLocal(Gen5ShaderProgram program, IReadOnlySet<uint> sharedFlatPcs, uint singleWaveLdsDwords, out string reason)
     {
         var instructions = program.Instructions;
         if (instructions.Count == 0)
@@ -275,7 +279,9 @@ public static class Gen5WaveLaneLocalAnalysis
             return false;
         }
 
-        return new Analysis(ops, blocks).Run(out reason);
+        var privateSpills = singleWaveLdsDwords >= 64 && sharedFlatPcs.Count == 0 &&
+            HasPrivateSpills(instructions, ops, blocks, singleWaveLdsDwords);
+        return new Analysis(ops, blocks, privateSpills).Run(out reason);
     }
 
     private static readonly IReadOnlySet<uint> NoPcs = new HashSet<uint>();
@@ -300,6 +306,56 @@ public static class Gen5WaveLaneLocalAnalysis
 
         return op.Destination.Kind == Kind.Vector ? (op.Destination.Register, 1, op.Wide ? 1 : 0) : (-1, 0, 0);
     }
+
+    private static bool HasPrivateSpills(IReadOnlyList<Gen5ShaderInstruction> instructions, Op[] ops, Block[] blocks, uint ldsDwords)
+    {
+        // Require the zero base and every ADDTID in one basic block. No branch can bypass the definition
+        // or enter between spills. ScalarDefs includes pair writes, scalar loads and carry destinations.
+        Block? region = null;
+        foreach (var block in blocks)
+        {
+            for (var index = block.Start; index < block.End; index++)
+            {
+                var op = ops[index];
+                var instruction = instructions[index];
+                if (instruction.Control is Gen5GlobalMemoryControl { UsesFlatAddress: true } ||
+                    instruction.Sources.Any(static source => source.Kind == Gen5OperandKind.EncodedConstant && source.Value is 235 or 236))
+                {
+                    return false;
+                }
+
+                if (Test(ScalarDefs(op, false), M0))
+                {
+                    if (region is not null || op.Destination.ScalarIndex != M0 || !MovesZero(instruction))
+                    {
+                        return false;
+                    }
+
+                    region = block;
+                }
+
+                // The address is slot + 4 * lane. A repeated slot is safe, distinct aligned slots cannot
+                // overlap, and the whole slot must fit before the emitter wraps the dword index.
+                if (op.Family == Family.Ds &&
+                    (block != region || op.Opcode is not ("DsWriteAddtidB32" or "DsReadAddtidB32") ||
+                     op.Source(0).ScalarIndex != M0 || instruction.Control is not Gen5DataShareControl { Gds: false } ds ||
+                     ds.SingleOffsetBytes % (64 * sizeof(uint)) != 0 || ds.SingleOffsetBytes / sizeof(uint) + 64 > ldsDwords))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return region is not null;
+    }
+
+    private static bool MovesZero(Gen5ShaderInstruction instruction) => instruction switch
+    {
+        { Encoding: Gen5ShaderEncoding.Sopk, Opcode: "SMovkI32", Words: [var word] } => (word & 0xFFFF) == 0,
+        { Encoding: Gen5ShaderEncoding.Sop1, Opcode: "SMovB32" } => instruction.Sources is
+            [{ Kind: Gen5OperandKind.EncodedConstant, Value: 128 } or { Kind: Gen5OperandKind.LiteralConstant, Value: 0 }],
+        _ => false,
+    };
 
     private static Op Normalize(Gen5ShaderInstruction instruction, IReadOnlySet<uint> sharedFlatPcs)
     {
@@ -681,13 +737,25 @@ public static class Gen5WaveLaneLocalAnalysis
             return "scalar atomic";
         }
 
-        if (family == Family.Ds || (family == Family.Flat && sharedFlatPcs.Contains(instruction.Pc)))
+        if (family == Family.Flat && sharedFlatPcs.Contains(instruction.Pc))
         {
             return "LDS";
         }
 
+        if (WaitsForTheWavesStores(instruction))
+        {
+            return "a wait for the wave's stores";
+        }
+
         return null;
     }
+
+    // s_waitcnt_vscnt null, n below 63 (63 = no wait): vector stores of the wave have completed, so what follows may
+    // load what any of its lanes stored (a merge sort's next pass). Two halves that never meet cannot give it the
+    // other half's stores.
+    public static bool WaitsForTheWavesStores(Gen5ShaderInstruction instruction) =>
+        instruction.Opcode == "SWaitcnt" && instruction.Words.Count != 0 && ((instruction.Words[0] >> 23) & 0x1F) == 0x17 &&
+        ((instruction.Words[0] >> 16) & 0x7F) == 125 && (instruction.Words[0] & 0x3F) != 0x3F;
 
     private static bool LaneLocalDpp(uint control) =>
         control <= 0xFF ||
@@ -970,7 +1038,7 @@ public static class Gen5WaveLaneLocalAnalysis
         return defs;
     }
 
-    private sealed class Analysis(Op[] ops, Block[] blocks)
+    private sealed class Analysis(Op[] ops, Block[] blocks, bool privateSpills)
     {
         private readonly Op[] _ops = ops;
         private readonly Block[] _blocks = blocks;
@@ -1543,6 +1611,11 @@ public static class Gen5WaveLaneLocalAnalysis
             if (op.Refused is { } refused)
             {
                 return refused;
+            }
+
+            if (op.Family == Family.Ds && !privateSpills)
+            {
+                return "LDS";
             }
 
             var written = ScalarDefs(op, false);

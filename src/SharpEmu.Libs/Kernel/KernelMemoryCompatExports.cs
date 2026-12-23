@@ -4078,21 +4078,10 @@ public static partial class KernelMemoryCompatExports
                 return MemoryFault;
             }
             CommitReplacedLocked(replaced);
-            // v1 maps with the type the allocation was made with.
-            var type = memoryType ??
-                (TryFindDirectAllocationLocked(directMemoryStart, out var allocation) ? allocation.MemoryType : 0);
-            ReplaceMappedRegionRangeLocked(new MappedRegion(address, length, protection,
+            var type = memoryType ?? AllocatedMemoryTypeLocked(directMemoryStart);
+            RecordDirectMappingLocked(new MappedRegion(address, length, protection,
                 false, true, directMemoryStart, directMemoryStart, MemoryType: type, Name: name,
-                Traits: TraitsFromMapFlags(flags)));
-            GuestGpuMemoryHook.NoteMapped(address, length, mode);
-            // Direct memory the GPU may write gets its buffer owners when mapped, as AMM memory does
-            // (AmprExports.MapAmmRunsLocked): a device-address store into a fresh page before any binding names it would
-            // otherwise be dropped until the fault pass gives the page an owner.
-            // AMM maps are covered by their caller (AmprExports.MapAmmRunsLocked).
-            if ((protection & OrbisProtGpuWrite) != 0 && !AmprExports.ContainsAmmRange(address, length))
-                GuestGpuMemoryHook.Current?.EnsureGpuCoverage(address, length);
-            GuestWriteWatch.OnDirectMapping(address, length, protection);
-            SharpEmu.HLE.GpuMemory.GuestSlotTrap.OnDirectMapping(address, length, protection);
+                Traits: TraitsFromMapFlags(flags)), mode);
             if (ShouldTraceDirectMemory())
                 Console.Error.WriteLine($"[LOADER][TRACE] map_direct applied address=0x{address:X} requested=0x{requested:X} size=0x{length:X} offset=0x{directMemoryStart:X} flags=0x{flags:X}");
             return 0;
@@ -4311,27 +4300,38 @@ public static partial class KernelMemoryCompatExports
             var space = ResolveBackingSpace(ctx);
             if (space is null && regions.Any(region => region.IsBacked || region.IsReserved))
                 return MemoryAccessDenied;
-            foreach (var region in regions)
+            for (var index = 0; index < regions.Length;)
             {
-                if (region.IsBacked || region.IsReserved)
+                // Backed mappings that follow each other are unmapped together, so a host view that holds several of
+                // them is unmapped once (TryUnmapViews).
+                var first = index;
+                if (IsBackedOrReserved(regions[index]))
                 {
-                    if (!TryUnmapViews(space!, [region]))
+                    while (++index < regions.Length && IsBackedOrReserved(regions[index])) { }
+                    if (!TryUnmapViews(space!, regions[first..index]))
                         return MemoryAccessDenied;
                 }
                 else if (_directMappingTransaction)
                 {
-                    UnregisterFreeRange(region.Address, region.Length);
+                    UnregisterFreeRange(regions[index].Address, regions[index].Length);
+                    index++;
                 }
                 else
                 {
-                    GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
+                    GuestGpuMemoryHook.NoteUnmapped(regions[index].Address, regions[index].Length);
+                    index++;
                 }
-                ReleaseBackingOwnershipLocked(region);
-                RemoveMappingLocked(region.Address, region.Length);
+                for (var part = first; part < index; part++)
+                {
+                    ReleaseBackingOwnershipLocked(regions[part]);
+                    RemoveMappingLocked(regions[part].Address, regions[part].Length);
+                }
             }
             if (regions.Any(region => region.IsJit))
                 ReleaseUnreferencedJitObjectsLocked();
             return 0;
+
+            static bool IsBackedOrReserved(MappedRegion region) => region.IsBacked || region.IsReserved;
         }
     }
 
@@ -5607,7 +5607,7 @@ public static partial class KernelMemoryCompatExports
             return guestPath;
         }
 
-        guestPath = ApplyGuestWorkingDirectory(guestPath);
+        guestPath = CollapseLeadingSlashes(ApplyGuestWorkingDirectory(guestPath));
 
         if (_resolvedGuestPaths.TryGetValue(guestPath, out var memoized) &&
             string.Equals(memoized.Root, roots, StringComparison.Ordinal))
@@ -7116,8 +7116,11 @@ public static partial class KernelMemoryCompatExports
         var processedOutAddress = ctx[CpuRegister.Rdx];
         var processedCount = 0;
         var result = (int)OrbisGen2Result.ORBIS_GEN2_OK;
+        List<CarvedRun> carved = [];
         if (entryCount < 0 || (entriesAddress == 0 && entryCount != 0))
             result = MemoryInvalidArgument;
+        else
+            carved = CarveBatchMapRuns(ctx, flags, entriesAddress, entryCount);
 
         for (var index = 0; result == 0 && index < entryCount; index++)
         {
@@ -7132,6 +7135,19 @@ public static partial class KernelMemoryCompatExports
             }
 
             var entryStarted = SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            if (entry.Operation == OrbisKernelMapOpMapDirect &&
+                TryMapDirectGroup(ctx, flags, entriesAddress, index, entryCount, out var grouped))
+            {
+                // A group counts as one map entry in the phase times: it costs one host view.
+                if (entryStarted != 0)
+                    SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NotePhase(
+                        SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.MappingPhase.MapDirectEntry,
+                        System.Diagnostics.Stopwatch.GetTimestamp() - entryStarted);
+                index += grouped - 1;
+                processedCount += grouped;
+                continue;
+            }
+
             result = entry.Operation switch
             {
                 OrbisKernelMapOpMapDirect => InvokeKernelMemoryOperation(
@@ -7185,6 +7201,16 @@ public static partial class KernelMemoryCompatExports
             processedCount++;
         }
 
+        // The cut made up front removed the old mappings of entries the batch did not reach; they get them back.
+        if (result != (int)OrbisGen2Result.ORBIS_GEN2_OK && carved.Count != 0)
+        {
+            lock (_memoryGate)
+            {
+                if (ResolveBackingSpace(ctx) is { } space)
+                    RestoreCarvedRunsLocked(space, carved);
+            }
+        }
+
         if (processedOutAddress != 0 && !TryWriteInt32(ctx, processedOutAddress, processedCount))
         {
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
@@ -7192,6 +7218,216 @@ public static partial class KernelMemoryCompatExports
 
         return result;
     }
+
+    // Each host view costs one native map and, later, one native unmap, and with little free host memory each of those
+    // waits on paging for a millisecond or more. A streaming batch maps runs of pages that sit next to each other in both
+    // guest and direct memory, so consecutive fixed direct maps with the same protection that continue each other in both
+    // are mapped as one host view. Every entry still gets its own mapping record, GPU note and write watch, as if mapped
+    // alone; a later unmap of part of the run cuts the view like any partial unmap. Only when every entry of the run passes
+    // the checks the entry would make, and the run is left to the per-entry path if the run's own checks or its map fail
+    // before anything is recorded (with what the destination held put back), so a failing entry still stops the batch at
+    // its own index. An entry over the batch's own table ends the run before it: the entries after it must be read from
+    // what it maps there.
+    private static bool TryMapDirectGroup(CpuContext ctx, int flags, ulong entriesAddress, int index, int entryCount,
+        out int count)
+    {
+        count = 0;
+        if (!CanMapBatchRuns(flags))
+            return false;
+        var tableEnd = entriesAddress + (ulong)entryCount * OrbisKernelBatchMapEntrySize;
+        var group = new List<BatchMapEntry>();
+        for (var next = index; next < entryCount; next++)
+        {
+            var entryAddress = entriesAddress + (ulong)(next * OrbisKernelBatchMapEntrySize);
+            if (!TryReadBatchMapEntry(ctx, entryAddress, out var entry) || !IsPlainFixedDirectMap(entry) ||
+                (entry.Start < tableEnd && entriesAddress < entry.Start + entry.Length) ||
+                // The entry's address is written back as the entry alone would; a table that cannot take it stops the run.
+                !ctx.TryWriteUInt64(entryAddress + OrbisKernelBatchMapEntryStartOffset, entry.Start))
+                break;
+            if (group.Count != 0)
+            {
+                var last = group[^1];
+                if (entry.Start != last.Start + last.Length || entry.Offset != last.Offset + last.Length ||
+                    entry.Protection != last.Protection)
+                    break;
+            }
+            group.Add(entry);
+        }
+
+        if (group.Count < 2)
+            return false;
+        // RunBatchMap may run the entries outside a transaction, each deciding for itself whether it needs the GPU
+        // worker. The run decides like one entry of its whole range; inside a batch's transaction it just runs.
+        var start = group[0].Start;
+        var length = group[^1].Start + group[^1].Length - start;
+        var mapped = false;
+        _ = RunMappingTransaction(() =>
+        {
+            mapped = TryMapDirectGroupCore(ctx, unchecked((uint)flags), group, length);
+            return 0;
+        }, () => IsUntouchedByGpu(start, length));
+        if (mapped)
+            count = group.Count;
+        return mapped;
+    }
+
+    private static bool TryMapDirectGroupCore(CpuContext ctx, ulong flags, List<BatchMapEntry> group, ulong length)
+    {
+        var first = group[0];
+        if (!TryDecodeMappedProtection(first.Protection, out var mode))
+            return false;
+        using var mapProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelDirectMap);
+        lock (_memoryGate)
+        {
+            // A failed selection keeps what was there.
+            if (!HasPhysicalSpan(first.Offset, length) || ResolveBackingSpace(ctx) is not { } space ||
+                !TrySelectReplacingBackingAddress(space, first.Start, length, OrbisPageSize, flags, out var address, out var replaced))
+                return false;
+            if (!space.TryMapBacked(address, length, first.Offset, mode, out _))
+            {
+                RestoreReplacedLocked(space, address, length, replaced);
+                return false;
+            }
+            CommitReplacedLocked(replaced);
+            foreach (var entry in group)
+                RecordDirectMappingLocked(new MappedRegion(entry.Start, entry.Length, entry.Protection,
+                    false, true, entry.Offset, entry.Offset, MemoryType: AllocatedMemoryTypeLocked(entry.Offset),
+                    Traits: TraitsFromMapFlags(flags)), mode);
+            if (ShouldTraceDirectMemory())
+                Console.Error.WriteLine(
+                    $"[LOADER][TRACE] map_direct applied address=0x{address:X} size=0x{length:X} offset=0x{first.Offset:X} " +
+                    $"flags=0x{flags:X} entries={group.Count}");
+            return true;
+        }
+    }
+
+    // The flags of a batch whose direct maps replace what they cover and pass the flag checks of sceKernelMapDirectMemory.
+    private static bool CanMapBatchRuns(int flags) =>
+        (flags & OrbisKernelMapFixed) != 0 && (unchecked((uint)flags) & OrbisKernelMapNoOverwrite) == 0 &&
+        TryResolveMapAlignment(unchecked((uint)flags), MapDirectAllowedFlags, 0, out _);
+
+    // A direct map that passes every argument check MapDirectMemoryTransaction makes and lands where it asks. An entry in
+    // the host's blocked window does not (GuestVaHole moves or refuses it): only its own call handles that.
+    private static bool IsPlainFixedDirectMap(BatchMapEntry entry) =>
+        entry.Operation == OrbisKernelMapOpMapDirect && IsValidMapRange(entry.Length, 0) &&
+        entry.Start != 0 && IsAligned(entry.Start, OrbisPageSize) && entry.Start <= ulong.MaxValue - entry.Length &&
+        (long)entry.Offset >= 0 && IsAligned(entry.Offset, OrbisPageSize) && entry.Offset <= ulong.MaxValue - entry.Length &&
+        (entry.Protection & OrbisProtCpuExec) == 0 && TryDecodeMappedProtection(entry.Protection, out _) &&
+        !(GuestVaHole.BlocksFixed && GuestVaHole.Overlaps(entry.Start, entry.Length)) &&
+        GuestVaHole.TranslateRange(entry.Start, entry.Length) == entry.Start;
+
+    // What CarveBatchMapRuns cut out of one run: the slices that were there, reservations included.
+    private readonly record struct CarvedRun(ulong Address, ulong Length, MappedRegion[] Replaced);
+
+    // A host view can only be unmapped whole, so a fixed map over part of a larger mapping unmaps all of it and maps the
+    // rest again. A batch that maps pages one by one over a large mapping (a streaming pool) would pay that for every
+    // entry, each time for the whole rest of the mapping. Each run of adjacent entries is cut out once here, and the
+    // entries then map into reserved space. Only when every entry is a fixed direct map that will pass its checks and
+    // none maps over the batch's own table. Returns what was cut out: a batch that fails puts it back where it did not
+    // map (only runs whose old mappings are all direct are cut), so it leaves the mappings after the failed entry as they
+    // were.
+    private static List<CarvedRun> CarveBatchMapRuns(CpuContext ctx, int flags, ulong entriesAddress, int entryCount)
+    {
+        var carved = new List<CarvedRun>();
+        // Cutting unmaps memory the GPU may hold, so it needs the batch's own transaction. A batch whose entries run on
+        // their own (RunBatchMap) has at most one entry over mapped GPU memory, and cutting for one entry saves nothing.
+        if (!CanMapBatchRuns(flags) || entryCount < 2 || entryCount > 4096 ||
+            (!_insideMappingTransaction && GuestGpuMemoryHook.Current is not null))
+            return carved;
+        var tableEnd = entriesAddress + (ulong)entryCount * OrbisKernelBatchMapEntrySize;
+        var entries = new BatchMapEntry[entryCount];
+        for (var index = 0; index < entryCount; index++)
+        {
+            if (!TryReadBatchMapEntry(ctx, entriesAddress + (ulong)(index * OrbisKernelBatchMapEntrySize), out var entry) ||
+                !IsPlainFixedDirectMap(entry) ||
+                (entry.Start < tableEnd && entriesAddress < entry.Start + entry.Length))
+                return carved;
+            entries[index] = entry;
+        }
+
+        Array.Sort(entries, static (left, right) => left.Start.CompareTo(right.Start));
+        lock (_memoryGate)
+        {
+            var space = ResolveBackingSpace(ctx);
+            if (space is null)
+                return carved;
+            foreach (var entry in entries)
+                if (!HasPhysicalSpan(entry.Offset, entry.Length))
+                    return carved;
+            for (var index = 0; index < entries.Length;)
+            {
+                var start = entries[index].Start;
+                var end = start + entries[index].Length;
+                var longest = entries[index].Length;
+                while (++index < entries.Length && entries[index].Start <= end)
+                {
+                    end = Math.Max(end, entries[index].Start + entries[index].Length);
+                    longest = Math.Max(longest, entries[index].Length);
+                }
+
+                // Mappings no longer than an entry are replaced whole by the entries, which costs nothing extra.
+                if (!GetMappingSlices(start, end - start, clip: false).Any(region => !region.IsReserved && region.Length > longest))
+                    continue;
+                if (GetMappingSlices(start, end - start).Any(region => !region.IsReserved && !region.IsDirect))
+                    continue;
+                if (!TryReplaceWithHole(space, start, end - start, noOverwrite: false, out var replaced))
+                    return carved;
+                carved.Add(new CarvedRun(start, end - start, replaced));
+            }
+        }
+        return carved;
+    }
+
+    // Puts back what CarveBatchMapRuns cut out wherever the batch did not map: direct mappings with their views,
+    // reservations with their records (a memory pool's, a named one), and nothing where nothing was mapped.
+    private static void RestoreCarvedRunsLocked(IGuestBackedSpace space, List<CarvedRun> carved)
+    {
+        foreach (var run in carved)
+        {
+            foreach (var hole in GetMappingSlices(run.Address, run.Length))
+            {
+                if (!hole.IsReserved)
+                    continue;
+                var holeEnd = hole.Address + hole.Length;
+                RemoveMappingLocked(hole.Address, hole.Length);
+                foreach (var region in run.Replaced)
+                {
+                    var start = Math.Max(region.Address, hole.Address);
+                    var end = Math.Min(region.Address + region.Length, holeEnd);
+                    if (start >= end)
+                        continue;
+                    var part = SliceMapping(region, start, end);
+                    if (part.IsReserved)
+                    {
+                        ReplaceMappedRegionRangeLocked(part);
+                        continue;
+                    }
+                    RestoreViews(space, [part]);
+                    _ = TryDecodeMappedProtection(part.Protection, out var mode);
+                    RecordDirectMappingLocked(part, mode);
+                }
+            }
+        }
+    }
+
+    // A direct mapping's record and everything that follows from it, once its view stands.
+    private static void RecordDirectMappingLocked(MappedRegion region, GuestPageProtection mode)
+    {
+        ReplaceMappedRegionRangeLocked(region);
+        GuestGpuMemoryHook.NoteMapped(region.Address, region.Length, mode);
+        // Direct memory the GPU may write gets its buffer owners when mapped, as AMM memory does
+        // (AmprExports.MapAmmRunsLocked): a device-address store into a fresh page before any binding names it would
+        // otherwise be dropped until the fault pass gives the page an owner.
+        // AMM maps are covered by their caller (AmprExports.MapAmmRunsLocked).
+        if ((region.Protection & OrbisProtGpuWrite) != 0 && !AmprExports.ContainsAmmRange(region.Address, region.Length))
+            GuestGpuMemoryHook.Current?.EnsureGpuCoverage(region.Address, region.Length);
+        GuestWriteWatch.OnDirectMapping(region.Address, region.Length, region.Protection);
+        SharpEmu.HLE.GpuMemory.GuestSlotTrap.OnDirectMapping(region.Address, region.Length, region.Protection);
+    }
+
+    // A map that names no memory type gets the type the allocation was made with.
+    private static int AllocatedMemoryTypeLocked(ulong directStart) =>
+        TryFindDirectAllocationLocked(directStart, out var allocation) ? allocation.MemoryType : 0;
 
     internal static int InvokeKernelMemoryOperation(
         CpuContext ctx,
@@ -9008,11 +9244,15 @@ public static partial class KernelMemoryCompatExports
         return !string.IsNullOrEmpty(hostPath) && TrustsIndexAbsence(hostPath) ? normalized : null;
     }
 
+    // Several slashes at the start of a path are the same as one.
+    private static string CollapseLeadingSlashes(string guestPath) =>
+        guestPath.StartsWith("//", StringComparison.Ordinal) ? "/" + guestPath.TrimStart('/') : guestPath;
+
     private static string? NormalizeGuestStatCachePath(string guestPath)
     {
         // Mount names are matched exactly (ordinal, '/' only): the PS5 VFS is
         // case-sensitive and '\' is an ordinary filename character there.
-        var normalized = guestPath.TrimEnd('/');
+        var normalized = CollapseLeadingSlashes(guestPath).TrimEnd('/');
         if (normalized.Length == 0)
         {
             return null;

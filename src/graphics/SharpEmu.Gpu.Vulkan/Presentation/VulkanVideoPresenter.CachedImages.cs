@@ -334,7 +334,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             target.View = _imageCache.AcquireColorTargetView(target.ImageIdentifier, target.Request, target.Resolution.Proxy, out target.Packed);
             // The view acquisition can end the tick; the transition records into the buffer that is current now.
-            var command = BeginBatchedGuestCommands();
+            var command = BeginBatchedGuestStateCommands();
             var image = _imageCache.GetImage(target.ImageIdentifier);
             target.Image = image;
             if (image.Backing.Samples != target.Resolution.Samples || target.View.Handle == 0)
@@ -667,7 +667,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private Sampler ResolveSampler(in GuestSampler sampler, Format viewFormat)
         {
             Span<uint> words = stackalloc uint[4] { sampler.Word0, sampler.Word1, sampler.Word2, sampler.Word3 };
-            return _samplerStore.GetSampler(new SamplerDescriptorWords(words), ViewFormatRules.IsIntegerFormat(viewFormat.ToNeutral()));
+            return _samplerStore.GetSampler(new SamplerDescriptorWords(words), ViewFormatRules.IsIntegerFormat(viewFormat.ToNeutral()),
+                minmaxFilterable: _deviceInfo.SupportsMinmaxFiltering(viewFormat));
         }
 
         // Views for every cached binding after the targets are bound; a stale image is found again first.
@@ -1225,7 +1226,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            Interlocked.Increment(ref _perfDrawCount);
+            _perfDrawCount.Increment();
             PerfOverlay.RecordDraw();
             EnsureGuestSubmissionCapacity();
             Recording.EndRendering();

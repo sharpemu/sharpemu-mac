@@ -3082,6 +3082,24 @@ internal sealed partial class MetalRenderHost :
             return NoteReplayClamp(address, size, size);
         }
 
+        return NoteReplayClamp(address, size, MappedPrefix(address, size));
+    }
+
+    // An index range is asked about before the draw binds anything, so it takes no part in the replay capture, and one that
+    // starts in unmapped memory fetches nothing instead of ending the session.
+    public ulong ClampMappedIndexSize(ulong address, ulong size)
+    {
+        if (address == 0 || size == 0 || size > ulong.MaxValue - address || !_memory.CanRead(address, 1))
+        {
+            return 0;
+        }
+
+        return _memory.CanRead(address, size) ? size : MappedPrefix(address, size);
+    }
+
+    // The mapped bytes from an address that is mapped, of a range that is not mapped whole.
+    private ulong MappedPrefix(ulong address, ulong size)
+    {
         var clamped = 1UL;
         var rejected = size;
         while (rejected - clamped > 1)
@@ -3097,7 +3115,7 @@ internal sealed partial class MetalRenderHost :
             }
         }
 
-        return NoteReplayClamp(address, size, clamped);
+        return clamped;
     }
 
     public BufferBinding NullBuffer => new((ulong)_guestMemory.NullBuffer, 0);

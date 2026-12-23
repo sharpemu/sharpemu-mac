@@ -1699,7 +1699,7 @@ public sealed class BlockedWindowExecutionTests
                     gpu.Pages.AddWatch(window + 0x4000, 0x4000, blockReads: false);
                     Assert.Equal(value, guest.Call(write, window + 0x4000, value));
                     Assert.Equal(value, guest.Read(window + 0x4018));
-                    Assert.Equal(window + 0x4000, Assert.Single(store.Writes)); // the page, by the guest's address
+                    Assert.Equal(window + 0x4018, Assert.Single(store.Writes)); // the store, by the guest's address
                     store.Writes.Clear();
                 }
             }

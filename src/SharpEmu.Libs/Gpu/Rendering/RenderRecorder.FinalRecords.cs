@@ -26,11 +26,13 @@ internal sealed partial class RenderRecorder
             return;
         }
 
-        draw = draw with { Count = words[0], InstanceCount = words[1], FirstInstance = words[4] };
+        // The same bounds as a record the interpreter or the GPU's guard reads.
+        var guarded = IndirectArgumentGuard.ClampDrawIndexed(words, emission.IndirectIndexLimit);
+        draw = draw with { Count = guarded.IndexCount, InstanceCount = guarded.InstanceCount, FirstInstance = words[4] };
         emission = emission with
         {
             IndirectArgumentsAddress = 0,
-            FirstIndex = words[2],
+            FirstIndex = guarded.FirstIndex,
             VertexOffset = unchecked((int)words[3]),
             FirstInstance = words[4],
         };

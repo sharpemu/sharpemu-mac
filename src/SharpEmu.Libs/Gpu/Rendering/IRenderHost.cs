@@ -231,6 +231,8 @@ public interface IRenderHost
     // True while a command buffer is recording.
     bool IsRecording { get; }
 
+    bool IsRecordingWorker => false;
+
     void RunPendingOperations();
 
     void SetDebugInformation(RecordedOperation operation, ulong submitId, uint argument0, uint argument1, uint argument2, uint argument3, ulong argument4);
@@ -243,6 +245,13 @@ public interface IRenderHost
 
     // The part of the range that is mapped from its start; zero when the start is unmapped.
     ulong ClampMappedSize(ulong address, ulong size);
+
+    // Index fetches may be skipped when there is no mapping at the start.
+    ulong ClampMappedIndexSize(ulong address, ulong size) => ClampMappedSize(address, size);
+
+    // Whether GPU work may have written the range (or may still write it before the reader runs): false only when its
+    // guest bytes are the ones the GPU would read, so the CPU can read them now without waiting for the GPU.
+    bool MayHoldGpuWrites(ulong address, ulong size) => true;
 
     ResourceSlotIdentifier FindImage(ref ImageRequest request, bool exactFormat);
     ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref GpuExtent2D extent, bool exactFormat);
@@ -410,6 +419,9 @@ public interface IRenderHost
     // uploads again and binds by pushing that one descriptor.
     bool TryReplayDispatch(in PipelineHandle pipeline, in ShaderStageResources stage, bool replaceTable) => false;
 
+    bool TryReplayDrawTables(in PipelineHandle pipeline, in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive,
+        bool vertexTable, bool pixelTable) => false;
+
     void RebindBuffers(IPreparedBindings prepared)
     {
     }
@@ -497,6 +509,30 @@ public interface IRenderHost
     // One indexed draw whose counts the GPU reads from the buffer (VkDrawIndexedIndirectCommand layout).
     bool CanShareIndexedBindings(IPreparedBindings stage, ReadOnlySpan<ColorTargetState> colors, in DepthAttachmentState depth) => false;
 
+    // True when the host guards GPU-read indirect draw/dispatch arguments via a compute clamp pass. Draws read the guest's
+    // record as it is otherwise; a dispatch goes through GuardIndirectDispatch either way.
+    bool GuardsIndirectArguments => false;
+
+    // Clamps and copies one or more GPU-read indexed indirect draw argument structs into scratch slots before Graphics bindings commit.
+    BufferBinding GuardIndirectIndexedDraw(BufferBinding arguments, uint boundIndexRange, ReadOnlySpan<uint> offsets) => arguments;
+
+    // Clamps and copies one GPU-read non-indexed indirect draw argument struct into a scratch slot before Graphics bindings commit.
+    BufferBinding GuardIndirectDraw(BufferBinding arguments) => arguments;
+
+    // Guards the records of one draw without leaving the open rendering scope; false when that needs its own guard pass.
+    bool TryGuardIndirectDrawInScope(BufferBinding arguments, bool indexed, uint boundIndexRange, ReadOnlySpan<uint> offsets,
+        out BufferBinding guarded)
+    {
+        guarded = default;
+        return false;
+    }
+
+    bool TryGuardKnownIndirectDraw(ulong address, bool indexed, uint boundIndexRange, ReadOnlySpan<uint> offsets, out BufferBinding guarded)
+    {
+        guarded = default;
+        return false;
+    }
+
     void DrawIndexedIndirect(BufferBinding arguments) =>
         throw new NotSupportedException("The render host does not draw from indirect arguments.");
 
@@ -557,14 +593,36 @@ public interface IRenderHost
 
     void Dispatch(uint groupsX, uint groupsY, uint groupsZ);
 
-    // The next Dispatch or TryDispatchIndirect may run beside the dispatch before it: the
+    // The next Dispatch or DispatchIndirect may run beside the dispatch before it: the
     // stream put no barrier, wait or other ordering between them. Consumed by that dispatch.
     bool NextDispatchMayOverlap { get => false; set { } }
 
-    // Executes a dispatch from three uint32 group counts in guest memory when the backend can
-    // consume the guest buffer directly. Backends without native indirect dispatch return false.
-    // physicalAxisOfLogical is the group axis order the program was compiled for.
-    bool TryDispatchIndirect(ulong argumentsAddress, ReadOnlySpan<int> physicalAxisOfLogical);
+    // Clamps and copies GPU-read indirect dispatch arguments into a scratch slot before Compute bindings commit. The slot
+    // holds the counts on the physical axes: physicalAxisOfLogical is the group axis order the program was compiled for.
+    // Called for every dispatch whose group counts only the GPU knows, whatever GuardsIndirectArguments says: the record's
+    // own counts are not the guest's, so a host that returns no slot (the default) stops the recorder. The next
+    // DispatchIndirect takes NextDispatchMayOverlap, not a pass recorded here.
+    BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
+        ReadOnlySpan<int> physicalAxisOfLogical) => default;
+
+    // Executes vkCmdDispatchIndirect from pre-guarded scratch arguments.
+    void DispatchIndirect(BufferBinding arguments) =>
+        throw new NotSupportedException("The render host does not dispatch from indirect arguments.");
+
+    // Before the bindings of a dispatch of a program whose LDS is in device memory (ShaderCompiler.LocalDataShareSpill): the
+    // slots it binds, for its groups up to what one binding holds; the dispatch runs in chunks of at most that many groups.
+    uint ReserveLocalDataShareSpill(ulong groups);
+
+    // The slots one binding of the device holds (LocalDataShareSpill.Capacity of maxStorageBufferRange): a dispatch of a
+    // given group count reserves LocalDataShareSpill.Slots(groups, this), so its chunks are known before it reserves.
+    uint LocalDataShareSpillCapacity { get; }
+
+    // One chunk of such a dispatch, at its group base (vkCmdDispatchBase). A chunk after another of the same dispatch uses
+    // the same slots, so it first waits for the one before.
+    void DispatchLocalDataShareSpillChunk(in ShaderCompiler.LocalDataShareSpill.Chunk chunk, bool afterPrevious);
+
+    // The device's maxComputeWorkGroupCount per physical axis: a chunk's base plus its groups stays within it.
+    (uint X, uint Y, uint Z) MaxComputeWorkGroupCount { get; }
 
     // True when the host's compute programs run the groups of a one-dimensional program that reads
     // only its Y group ID on the X axis (Gen5WorkgroupAxisOrder.ComputeGroups), so the executor
@@ -584,17 +642,15 @@ public interface IRenderHost
     bool TryDispatchThreadsIndirect(ulong argumentsAddress, uint localX, uint localY, uint localZ, ReadOnlySpan<int> axisOrder) => false;
 
     // Registers three uint32 argument words before binding; call Rebind after resource preparation. A backend that
-    // returns null takes the dispatch through TryDispatchIndirect(ulong, ...) or the direct dispatch fallback.
+    // returns null takes the dispatch through GuardIndirectDispatch or the direct dispatch fallback. Only the GPU
+    // knows these counts (fetched ones go through PrepareFetchedDispatchArguments), so the dispatch may run no group: the
+    // resource preparation that follows does not fail on a range that starts in unmapped memory.
     IIndirectDispatchArguments? PrepareIndirectDispatchArguments(ulong argumentsAddress) => null;
 
     // The three group-count words the command processor fetched for an indirect dispatch whose own shader then overwrote
     // its record (ResolvedDispatch.FetchedArguments): the dispatch runs these counts, not what the record holds when it runs.
     IIndirectDispatchArguments PrepareFetchedDispatchArguments(byte[] words) =>
         throw new NotSupportedException("The render host cannot bind fetched indirect arguments.");
-
-    // Records the command from prepared arguments without acquiring more guest resources; the group counts are
-    // permuted to the pipeline's physical axis order as for TryDispatchIndirect(ulong, ...).
-    bool TryDispatchIndirect(IIndirectDispatchArguments arguments, ReadOnlySpan<int> physicalAxisOfLogical) => false;
 
     // True when an indirect dispatch whose guest arguments count threads keeps the counts on the GPU (PrepareThreadDispatch),
     // so the interpreter need not read them back first.
@@ -702,6 +758,9 @@ public interface IRenderHost
     {
     }
 
+    // A dispatch read and rewrote these bytes in place: a registered HTile they cover is cleared.
+    bool ClearRewrittenHtile(ulong address, ulong size);
+
     bool TryClearImageFromBuffer(ulong address, ulong size, uint packedClear);
 
     bool TryAbsorbDccFill(ulong address, ulong size, uint fillValue);
@@ -709,6 +768,12 @@ public interface IRenderHost
     bool TryFillDccMetadata(ulong address, ulong size, uint fillValue);
 
     bool TryCopyWordsOnHost(ulong destination, ulong source, ulong sourceWords, ulong words);
+
+    // Whether a copy of 1 MiB or more between disjoint ranges (BoundedCopyCandidate.LargeLinearCopy) is offered to
+    // TryCopyWordsOnHost too. A host that makes such a copy on the CPU answers false: staging the source and writing the
+    // destination costs more than the guest's own dispatch. A host that keeps the copy on the GPU, drops one whose
+    // destination already holds its result, or answers reads of the destination from the source answers true.
+    bool TakesLargeWordCopies => true;
 
     // A compute fill of repeating dwords over [address, address + size), the pattern starting at
     // address, that a host may do as an image clear instead; false leaves the dispatch to run.

@@ -16,9 +16,10 @@ internal static class IndirectImageLayout
             while (end < images.Count && images[end].IndirectRoot == root) end++;
             // The fork's V#-described tables (BindlessTable, read through a device handle table) pick their variant by
             // the handle table's variant index (BindlessImageTable.VariantImages), not by a key map: their run keeps
-            // its order, and their root's IndirectMappingOffset names no key map to rewrite.
+            // its order, and their root's IndirectMappingOffset names no key map to rewrite. A fixed dense storage
+            // table has no key map either: its bindings stay in key order.
             if (root < baseCount && images[(int)root].IndirectRoot == root && !IsBindlessRun(images, first, end) &&
-                NeedsOrdering(images, first, end))
+                images[(int)root].IndirectSearchIterations != DescriptorConstants.DenseImageTable && NeedsOrdering(images, first, end))
             {
                 var order = Enumerable.Range(first, end - first).OrderBy(i => images[i].Dimension)
                     .ThenBy(i => images[i].EmulatedCompareFunction).ToArray();

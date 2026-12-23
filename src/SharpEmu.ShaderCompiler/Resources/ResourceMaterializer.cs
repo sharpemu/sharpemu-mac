@@ -41,6 +41,7 @@ public static partial class ResourceMaterializer
         public uint SelectorStride;
         public uint SelectorOffset;
         public bool Shared;
+        public IndirectImageSelector? FixedDense;
         public int KeyCapacity;
         public IndirectSelectorDiagnostic? SelectorDiagnostic;
         // The search has no analysis of the values its selector takes, so it reads every key the table holds.
@@ -1307,11 +1308,12 @@ public static partial class ResourceMaterializer
         return "other";
     }
 
-    private static bool SameUnlessStatistics(ReadOnlySpan<uint> key, ReadOnlySpan<uint> current)
+    private static bool SameUnlessStatistics(ReadOnlySpan<uint> key, ReadOnlySpan<uint> current,
+        uint ignoredEnableBits = ResourceSnapshot.MipStatisticsEnableWordMask)
     {
         for (var word = 0; word < current.Length; word++)
         {
-            var mask = word == 5 ? ResourceSnapshot.MipStatisticsEnableWordMask : word == 6 ? ResourceSnapshot.MipStatisticsSlotWordMask : 0u;
+            var mask = word == 5 ? ignoredEnableBits : word == 6 ? ResourceSnapshot.MipStatisticsSlotWordMask : 0u;
             if (((current[word] ^ key[word]) & ~mask) != 0)
             {
                 return Fail();
@@ -1570,6 +1572,14 @@ public static partial class ResourceMaterializer
         return DescriptorBindingAliases.Group(images, images.Length, views, uses);
     }
 
+    // An exact descriptor hit needs neither the per-word mask nor a second equality check.
+    // A changed descriptor can still match when only the recorded statistics differ.
+    internal static bool MatchImageWords(ReadOnlySpan<uint> key, ReadOnlySpan<uint> current, uint ignoredEnableBits, out bool changed)
+    {
+        changed = !current.SequenceEqual(key);
+        return !changed || (current.Length == key.Length && SameUnlessStatistics(key, current, ignoredEnableBits));
+    }
+
     private static bool MatchesOutput(SpecializationMemo memo, MaterializationProgram.Output output, int bufferCount, int imageCount, int samplerCount,
         out bool statisticsDiffer)
     {
@@ -1598,14 +1608,12 @@ public static partial class ResourceMaterializer
 
         for (var index = 0; index < imageCount; index++)
         {
-            var current = output.Source(bufferCount + index);
-            var key = memo.KeyImages[index];
-            if (current.Length != key.Length || !SameUnlessStatistics(key, current))
+            if (!MatchImageWords(memo.KeyImages[index], output.Source(bufferCount + index), ResourceSnapshot.MipStatisticsEnableWordMask, out var changed))
             {
                 return Fail();
             }
 
-            statisticsDiffer |= !current.SequenceEqual(key);
+            statisticsDiffer |= changed;
         }
 
         return true;
@@ -2513,7 +2521,7 @@ public static partial class ResourceMaterializer
             $"pending_pointer={inputs.DataWritePending?.Invoke(addresses[0])} words={string.Join(" ", neighbourhood)}");
     }
 
-    private static bool ValidImageDescriptor(ReadOnlySpan<uint> descriptor, bool r128)
+    internal static bool ValidImageDescriptor(ReadOnlySpan<uint> descriptor, bool r128)
     {
         var type = GuestImageFormat.ImageTypeOf(descriptor);
         var format = GuestImageFormat.FormatOf(descriptor);
@@ -2650,6 +2658,7 @@ public static partial class ResourceMaterializer
             heaps[index] = BindlessHeapDescriptor.FromWords(view.Sampler, words[index].Dwords, view.Immediate, view.R128) with
             {
                 Demand = HeapViewDemand(plan.Hash, index),
+                PointeeOffset = view.PointeeOffset,
             };
         }
 
@@ -2803,6 +2812,12 @@ public static partial class ResourceMaterializer
             failure = ResourceMaterializationFailure.ImageCapacityExceeded;
             return Fail();
         }
+        else if (plan.ReplanOversizedImageTables && !plan.NullIncompatibleImageCandidates)
+        {
+            // The heap can read the descriptor of the record each lane picks, which no binding enumeration can.
+            failure = ResourceMaterializationFailure.OversizedImageTable;
+            return false;
+        }
         else
         {
             // A table this large cannot be enumerated into bindings. The access reads the null image, as a heap record at
@@ -2910,6 +2925,16 @@ public static partial class ResourceMaterializer
             if (!UsableTableCandidate(candidate, image))
                 Array.Clear(candidate);
             probed.Add(candidate);
+        }
+
+        // A fixed dense table keeps one binding per key, in key order: the shader indexes it directly, so no
+        // descriptor is folded into an equal one and no key mapping is built.
+        if (plan.FixedDenseStorageTables && image.ResourceClass == ImageResourceClass.Storage)
+        {
+            result.FixedDense = indirect;
+            result.Descriptors = probed.Select(words => new DescriptorWords(words)).ToList();
+            result.Candidates.Add(0);
+            return true;
         }
 
         return FinishIndirectImage(
@@ -3347,6 +3372,28 @@ public static partial class ResourceMaterializer
     private static bool SampledArrayRead(ImageResource image) =>
         image.ResourceClass != ImageResourceClass.Storage && image.Dimension == ImageDimension.Dim2DArray;
 
+    // A null texture reads zero through every component of its placeholder. Keep a volume sample's
+    // coordinate count and binding type when the descriptor is absent, including on an untaken branch.
+    // Queries can observe the shape, and a real 2D descriptor still needs its own view.
+    private static ImageDimension NullImageDimension(ShaderResourcePlan plan, uint index, ImageResource image)
+    {
+        if (SampledArrayRead(image)) return ImageDimension.Dim2DArray;
+        if (image.Dimension != ImageDimension.Dim3D || image.ResourceClass != ImageResourceClass.Sampled ||
+            image.DepthCompare || image.Cube || plan.DescriptorSources[(int)image.Source].IndirectImage is not null)
+            return ImageDimension.Dim2D;
+
+        var sampled = false;
+        for (var i = 0; i < plan.Memory.Count; i++)
+        {
+            var access = plan.Memory[i];
+            if (access.Kind != MemoryResourceKind.Image || access.Resource != index) continue;
+            if (access.ImageDimension != ImageDimension.Dim3D || !access.Opcode.StartsWith("ImageSample", StringComparison.Ordinal))
+                return ImageDimension.Dim2D;
+            sampled = true;
+        }
+        return sampled ? ImageDimension.Dim3D : ImageDimension.Dim2D;
+    }
+
     private static ImageDimension DescriptorDimension(ReadOnlySpan<uint> descriptor, ImageResource image)
     {
         var dimension = DescriptorDimension(descriptor, image.Dimension);
@@ -3450,7 +3497,7 @@ public static partial class ResourceMaterializer
         return true;
     }
 
-    private static uint StorageMipCount(ImageResource image, ReadOnlySpan<uint> descriptor)
+    internal static uint StorageMipCount(ImageResource image, ReadOnlySpan<uint> descriptor)
     {
         if (image.MipMode != ImageMipMode.DynamicStorage || NullImageDescriptor(descriptor))
         {
@@ -3492,7 +3539,8 @@ public static partial class ResourceMaterializer
             }
 
             imageCount = checked(imageCount + table.Descriptors.Count - 1);
-            mappingWordCount = checked(mappingWordCount + 1 + MappingCapacity(table) * 2);
+            if (table.FixedDense is null)
+                mappingWordCount = checked(mappingWordCount + 1 + MappingCapacity(table) * 2);
         }
 
         foreach (var table in snapshot.BufferCandidateTables)
@@ -3536,6 +3584,18 @@ public static partial class ResourceMaterializer
                 snapshot.Images[imageCursor++] = table.Descriptors[candidate].Dwords;
             }
 
+            snapshot.Images[(int)table.Resource] = table.Descriptors[0].Dwords;
+            if (table.FixedDense is { } dense)
+            {
+                images[(int)table.Resource] = rootImage with
+                {
+                    IndirectRoot = table.Resource,
+                    IndirectMappingOffset = dense.DynamicOffsetBase,
+                    IndirectSearchIterations = DescriptorConstants.DenseImageTable,
+                };
+                continue;
+            }
+
             var mappingOffset = (uint)mappingCursor;
             images[(int)table.Resource] = rootImage with
             {
@@ -3554,7 +3614,6 @@ public static partial class ResourceMaterializer
                 snapshot.FlattenedTable[offset + 1] = table.Candidates[source];
             }
 
-            snapshot.Images[(int)table.Resource] = table.Descriptors[0].Dwords;
         }
 
         // A bindless table's variants follow the indirect candidates; each binds a null texture
@@ -3666,7 +3725,8 @@ public static partial class ResourceMaterializer
                 packedStride &= ~(3u << 16);
             }
 
-            var formatted = info.Buffers[index].Formatted;
+            // A buffer whose format the shader reads at run time keeps the invalid format, whatever the dispatch binds.
+            var formatted = info.Buffers[index].Formatted && !HasRuntimeFormat(info.Buffers[index], (words[3] >> 12) & 0x7F);
             var specialized = new BufferSpecialization(
                 packedStride,
                 formatted ? (words[3] >> 12) & 0x7F : DescriptorConstants.InvalidFormat,
@@ -3739,7 +3799,7 @@ public static partial class ResourceMaterializer
                     NumericClass = baseImage.Atomic64
                         ? ImageNumericClass.Uint64
                         : baseImage.Atomic ? ImageNumericClass.Uint : ImageNumericClass.Float,
-                    Dimension = SampledArrayRead(baseImage) ? ImageDimension.Dim2DArray : ImageDimension.Dim2D,
+                    Dimension = NullImageDimension(plan, baseIndex, baseImage),
                     Cube = false,
                 };
                 continue;
@@ -3894,8 +3954,9 @@ public static partial class ResourceMaterializer
             }
 
             var keyCount = root.IndirectMappingOffset < snapshot.FlattenedTable.Length ? snapshot.FlattenedTable[(int)root.IndirectMappingOffset] : 0;
-            if (root.IndirectSearchIterations == 0 || keyCount < 2 ||
-                (ulong)root.IndirectMappingOffset + 1 + (ulong)keyCount * 2 > (ulong)snapshot.FlattenedTable.Length)
+            var fixedDense = root.IndirectSearchIterations == DescriptorConstants.DenseImageTable;
+            if (!fixedDense && (root.IndirectSearchIterations == 0 || keyCount < 2 ||
+                (ulong)root.IndirectMappingOffset + 1 + (ulong)keyCount * 2 > (ulong)snapshot.FlattenedTable.Length))
             {
                 return Fail("indirect image specialization has an invalid key mapping");
             }
@@ -3916,11 +3977,13 @@ public static partial class ResourceMaterializer
                 }
             }
 
-            if (resourceCount < 2 || exemplar == DescriptorConstants.NoIndex)
+            if (resourceCount < 2 || (!fixedDense && exemplar == DescriptorConstants.NoIndex))
             {
                 return Fail("indirect image specialization has no typed candidate");
             }
 
+            // A fixed dense table may hold nothing but null descriptors: its root names the class then.
+            exemplar = exemplar == DescriptorConstants.NoIndex ? (uint)rootIndex : exemplar;
             var separateSampledDimensions = info.Images[rootIndex].ResourceClass == ImageResourceClass.Sampled;
             exemplar = MostCommonCandidateClass(images, snapshot, rootIndex, exemplar, separateSampledDimensions);
             var imageClass = images[(int)exemplar];
@@ -4125,8 +4188,12 @@ public static partial class ResourceMaterializer
             Buffers = buffers,
             Images = images,
             BufferCandidateTables = candidateTables,
-            ImageDescriptorGroups = plan.StableImageBindings ? [] : DescriptorBindingAliases.Group(snapshot.Images, snapshot.Images.Length, images, info.Images),
-            SamplerDescriptorGroups = DescriptorBindingAliases.Group(snapshot.Samplers, Math.Min(info.Samplers.Count, snapshot.Samplers.Length)),
+            ImageDescriptorGroups = plan.StableImageBindings || plan.FixedDenseStorageTables
+                ? []
+                : DescriptorBindingAliases.Group(snapshot.Images, snapshot.Images.Length, images, info.Images),
+            SamplerDescriptorGroups = plan.FixedDenseStorageTables
+                ? []
+                : DescriptorBindingAliases.Group(snapshot.Samplers, Math.Min(info.Samplers.Count, snapshot.Samplers.Length)),
             Samplers = samplers,
         };
         specialization = IndexSampledTables(plan, specialization, snapshot);
@@ -4453,6 +4520,10 @@ public static partial class ResourceMaterializer
     /// </summary>
     public const string ImageBindingPolicyMismatch = "shader image binding policy does not match the plan";
 
+    // How ApplyTo's message starts for a specialization recorded before its plan bound a storage image table as a fixed
+    // dense one (ShaderResourcePlan.FixedDenseStorageTables): a stale record, like one of another binding policy.
+    public const string FixedStorageTableMissing = "shader resource specialization lacks the fixed storage image table";
+
     private static bool HasRuntimeFormat(BufferResource buffer, uint format) => buffer.FormatSlot >= 0 &&
         (!buffer.Written || format == 0 || Gfx10UnifiedFormat.TryDecodeBuffer(format, out _, out _));
 
@@ -4460,6 +4531,19 @@ public static partial class ResourceMaterializer
     {
         var canonical = RuntimeImageSwizzle.Canonical(plan, specialization);
         canonical = RuntimeDepthCompare.Canonical(plan, canonical);
+        // A record written with a run-time format baked in translates the module the session now uses.
+        for (var index = 0; index < Math.Min(plan.Info.Buffers.Count, canonical.Buffers.Count); index++)
+        {
+            var unformatted = canonical.Buffers[index] with
+            {
+                DescriptorFormat = DescriptorConstants.InvalidFormat,
+                DescriptorSwizzle = DescriptorConstants.IdentityDestinationSelect,
+            };
+            if (canonical.Buffers[index] == unformatted || !HasRuntimeFormat(plan.Info.Buffers[index], canonical.Buffers[index].DescriptorFormat))
+                continue;
+            if (ReferenceEquals(canonical, specialization)) canonical = canonical.Clone();
+            canonical.Buffers[index] = unformatted;
+        }
         if (CanUseIndependentBindings(plan, canonical))
         {
             canonical = canonical.Clone();
@@ -4588,6 +4672,19 @@ public static partial class ResourceMaterializer
             throw new ResourcePlanException(
                 $"shader resource specialization does not match the plan: hash=0x{plan.Hash:X16} stage={plan.Stage} " +
                 $"buffers={source.Buffers.Count}/{specialization.BaseBufferCount} images={source.Images.Count}/{specialization.Images.Count}");
+        }
+
+        if (plan.FixedDenseStorageTables)
+        {
+            for (var index = 0; index < source.Images.Count; index++)
+            {
+                if (plan.DescriptorSources[(int)source.Images[index].Source].IndirectImage is not { } table) continue;
+                var root = specialization.Images[index];
+                if (root.IndirectRoot != index || root.IndirectMappingOffset != table.DynamicOffsetBase ||
+                    root.IndirectSearchIterations != DescriptorConstants.DenseImageTable ||
+                    specialization.Images.Count(candidate => candidate.IndirectRoot == index) != table.KeyBound)
+                    throw new ResourcePlanException($"{FixedStorageTableMissing} at pc 0x{source.Images[index].FirstUsePc:X}");
+            }
         }
 
         var info = source.Clone();

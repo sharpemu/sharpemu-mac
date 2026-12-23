@@ -3151,7 +3151,10 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         // instead, Demon's Souls' 3840x2160 four-layer R32Uint G-buffer and the 2D target
         // of its first layer took ownership from each other on every draw - a whole
         // writeback and upload of both and a broken render pass, 19 times a frame.
-        var requestedMip = requested.FindMatchingMipLevel(cachedInfo);
+        // An uncompressed view of a compressed level's blocks, or the other way round, matches too, but Metal has no texture
+        // view with another block size (it aborts): those stay two images and hand their blocks over as aliases.
+        var blockView = requested.ViewsBlocksOf(cachedInfo);
+        var requestedMip = blockView ? -1 : requested.FindMatchingMipLevel(cachedInfo);
         if (requestedMip >= 0)
         {
             var layer = requested.FindMatchingArraySlice(cachedInfo, requestedMip);
@@ -3163,7 +3166,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
         // The cached image is a piece of the requested one: its GPU contents go back to
         // guest memory, from where the new, larger image uploads them.
-        if (cachedInfo.FindMatchingMipLevel(requested) >= 0)
+        if (!blockView && cachedInfo.FindMatchingMipLevel(requested) >= 0)
         {
             ReportRelease(MetalImageReleaseCause.SubsetOfLarger, cachedInfo, requested, default);
             ReleaseImage(cachedImageIdentifier, MetalImageReleaseCause.SubsetOfLarger);

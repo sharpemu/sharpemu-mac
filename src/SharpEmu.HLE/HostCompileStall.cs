@@ -131,6 +131,34 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
         return new Scope(this, compile);
     }
 
+    // Whether the host holds frames, or did within the grace. A stall can be many short waits, with moments between them in
+    // which none is active; one look at such a moment must not take the stall for over. The other process's waits count as
+    // this one's. A wait for another GPU thread (BeginWorkerWait) holds frames too, so a caller must not take the answer
+    // for progress of the GPU side: that is GuestGpuProgress's to say.
+    public bool HeldFramesRecently(out TimeSpan elapsed)
+    {
+        lock (_gate)
+        {
+            if (HeldRecently(_active, _lastEnd))
+            {
+                elapsed = Stopwatch.GetElapsedTime(_joinedStart);
+                return true;
+            }
+
+            if (_remote?.Read() is { } state && HeldRecently(state.Active, state.LastEnd))
+            {
+                elapsed = Stopwatch.GetElapsedTime(state.JoinedStart);
+                return true;
+            }
+
+            elapsed = default;
+            return false;
+        }
+
+        bool HeldRecently(long active, long lastEnd) =>
+            active > 0 || (lastEnd != 0 && Stopwatch.GetElapsedTime(lastEnd) < grace);
+    }
+
     // Returns once no compile has held a frame for the grace period, or after maxHold (DefaultMaxHold if none). A sleep shorter
     // than longSleep returns at once.
     public void HoldLongSleep(TimeSpan requested)

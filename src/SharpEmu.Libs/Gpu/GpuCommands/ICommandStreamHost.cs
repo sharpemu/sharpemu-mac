@@ -43,6 +43,9 @@ public readonly record struct DrawIndexedArguments(
 {
     // Predicated, or inside an occlusion query: never left out while its pipeline compiles.
     public bool MustExecute { get; init; }
+
+    // Retained when CPU argument resolution folds firstIndex into IndexAddress.
+    internal uint FirstIndex { get; init; }
 }
 
 // Arguments of a non-indexed draw as the packet stream describes them.
@@ -326,6 +329,13 @@ public interface ICommandStreamHost
     // label in guest memory, or a rewind whose valid bit is set. Commands after it must see the CPU's earlier stores, so
     // a host that captures guest memory once per stretch of the stream starts a new stretch here.
     void NoteGuestOrderPoint()
+    {
+    }
+
+    // The stream passed a wait (on memory, a semaphore, an atomic compare, a rewind, a flip or a display buffer), signaled
+    // a semaphore, applied an atomic operation or released a completion (a label, an interrupt, a flip): the guest may
+    // rely on the order of the dispatches on either side of it, so the host orders them as the rule before did.
+    void NoteGuestSync()
     {
     }
 

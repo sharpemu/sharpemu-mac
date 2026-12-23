@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
+using SharpEmu.HLE.Diagnostics;
 
 namespace SharpEmu.Libs.VideoOut;
 
@@ -41,7 +42,7 @@ public static partial class PerfOverlay
     private static long _submittedInWindow;
     private static long _guestPresentedInWindow;
     private static volatile bool _trackPresentedGuestFrames;
-    private static long _drawsInWindow;
+    private static readonly ThreadCounter _drawsInWindow = new();
     private static long _guestBufferCacheBytes;
     private static long _guestImageCacheBytes;
     private static int _liveDeviceAllocations;
@@ -224,7 +225,7 @@ public static partial class PerfOverlay
     /// <summary>Called per translated draw/dispatch executed.</summary>
     public static void RecordDraw()
     {
-        Interlocked.Increment(ref _drawsInWindow);
+        _drawsInWindow.Increment();
         Overlay.OverlayTelemetry.RecordDraw();
     }
 
@@ -291,7 +292,7 @@ public static partial class PerfOverlay
             // at, so the published value is averaged over the last few windows.
             _fps = _fpsAverage.Add(windowFrames, seconds);
             _presentFps = Interlocked.Exchange(ref _presentedInWindow, 0) / seconds;
-            _drawsPerSecond = Interlocked.Exchange(ref _drawsInWindow, 0) / seconds;
+            _drawsPerSecond = _drawsInWindow.Take() / seconds;
 
             var allocated = GC.GetTotalAllocatedBytes(precise: false);
             _allocatedMbPerSecond = (allocated - _lastAllocatedBytes) / seconds / (1024.0 * 1024.0);

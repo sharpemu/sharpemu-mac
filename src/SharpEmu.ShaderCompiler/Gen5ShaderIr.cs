@@ -135,6 +135,15 @@ public enum Gen5ColorExportFormat
     Abgr32 = 9,
 }
 
+// What the hardware writes to a color target the pixel program does not export to (VGT_DRAW_PAYLOAD_CNTL.OBJPRIM_ID_EN):
+// the draw's VGT_OBJECT_ID, plus the primitive index with PA_CL_OBJPRIM_ID_CNTL.ADD_PIPED_PRIM_ID.
+public enum Gen5PixelObjectId : byte
+{
+    None,
+    ObjectId,
+    ObjectIdAndPrimitiveId,
+}
+
 public readonly record struct Gen5PixelOutputBinding(
     uint GuestSlot,
     uint HostLocation,
@@ -158,6 +167,9 @@ public readonly record struct Gen5PixelOutputBinding(
     // the host alpha channel: the program also writes that alpha to the dual-source output
     // (Location 0, Index 1) so the pipeline can blend with SRC1_ALPHA.
     public bool DualSourceAlpha { get; init; }
+
+    // The binding is the ObjPrimID output: the program stores it at entry and no export feeds it.
+    public Gen5PixelObjectId ObjectId { get; init; }
 
     // SPI_SHADER_COL_FORMAT of the export target; null when the registers name no format, and
     // then the export's own layout (COMPR or not) decides.

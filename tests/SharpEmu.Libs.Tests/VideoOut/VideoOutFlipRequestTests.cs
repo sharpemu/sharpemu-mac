@@ -683,6 +683,22 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         }
     }
 
+    [Fact]
+    public void VariableRefreshRateRangeIsEmpty()
+    {
+        Assert.True(_memory.TryWrite(StatusAddress, Enumerable.Repeat((byte)0xFF, 0x60).ToArray()));
+        _context[CpuRegister.Rdi] = (ulong)_handle;
+        _context[CpuRegister.Rsi] = StatusAddress;
+        Assert.Equal(0, VideoOutExports.VideoOutGetOutputStatusWithVrr(_context));
+
+        // Bit 4 of the flags at 0x10 says that there is a range, whose refresh rates start at 0x30.
+        var bytes = new byte[0x60];
+        Assert.True(_memory.TryRead(StatusAddress, bytes));
+        Assert.Equal(0, bytes[0x10] & 0x10);
+        Assert.All(bytes[0x30..0x50], value => Assert.Equal(0, value));
+        Assert.All(bytes[0x50..], value => Assert.Equal(0xFF, value));
+    }
+
     private void AssertOutputModeEvent(ulong queue, ulong expectedMode, ulong userData)
     {
         var timeoutAddress = MemoryBase + 0x400;

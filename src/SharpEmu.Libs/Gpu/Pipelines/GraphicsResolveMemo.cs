@@ -329,6 +329,9 @@ internal sealed class GraphicsResolveMemo
         at = Put(ref key, at, shaderInterface.ColorShaderMask);
         at = Put(ref key, at, shaderInterface.ScanShaderControl);
         at = Put(ref key, at, shaderInterface.DepthShaderControl);
+        // Whether the pixel stage writes the object id (ObjectIdOutput).
+        at = Put(ref key, at, shaderInterface.DrawPayloadControl);
+        at = Put(ref key, at, shaderInterface.ObjectPrimitiveIdControl);
 
         // The user data words each stage resolves with (ShaderPipelineCache.UserData): its declared count, else the
         // registers the guest wrote.

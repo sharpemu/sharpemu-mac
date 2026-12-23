@@ -125,6 +125,7 @@ public sealed partial class GpuCommandInterpreter
         uint interruptContextId)
     {
         IndirectArguments?.Clear();
+        _host.NoteGuestSync();
         _ = cachePolicy;
         if (eventWriteDestination > 1)
         {
@@ -276,6 +277,9 @@ public sealed partial class GpuCommandInterpreter
         PublishLabel(new EndOfPipeWrite(kind, SubmitId, destination, value, eventId, contextId), true);
     }
 
+    // One-based while the interpreter posts the label store on this thread.
+    [ThreadStatic] internal static int PostingLabelQueue;
+
     // A host that publishes labels after its work (TryDeferEndOfPipe) owns the write; a host
     // that defers one kind itself (DefersEndOfPipeLabel) records the pending value; any other
     // host takes the write now.
@@ -294,8 +298,17 @@ public sealed partial class GpuCommandInterpreter
         // A label the host defers (DefersEndOfPipeLabel) is not in guest memory yet: it takes a soft-wait hint only on a
         // host that records the landings of deferred labels (another queue's wait reads it from the pending labels).
         var takesNoLanding = _host.DefersEndOfPipeLabel(write.Kind) && !_host.RecordsDeferredLabelLandings;
-        if (is64Bit) WriteEndOfPipeQword(write.Destination, write.Value, write.Kind);
-        else WriteEndOfPipeDword(write.Destination, (uint)write.Value, write.Kind);
+        var previous = PostingLabelQueue;
+        PostingLabelQueue = QueueId + 1;
+        try
+        {
+            if (is64Bit) WriteEndOfPipeQword(write.Destination, write.Value, write.Kind);
+            else WriteEndOfPipeDword(write.Destination, (uint)write.Value, write.Kind);
+        }
+        finally
+        {
+            PostingLabelQueue = previous;
+        }
         // SHARPEMU_END_OF_PIPE_SOFT_WAITS: the label is visible now; the host names the tick its release completes at.
         if (Landings is { } landings)
         {
@@ -474,6 +487,7 @@ public sealed partial class GpuCommandInterpreter
                 EmitOrderingBarrier(release: true);
             }
 
+            _host.NoteGuestSync();
             TriggerReleaseInterrupt(interruptSelector, interruptContextId);
             return;
         }
@@ -484,6 +498,7 @@ public sealed partial class GpuCommandInterpreter
             EmitOrderingBarrier(release: true);
         }
 
+        _host.NoteGuestSync();
         // A GL2 write-back makes the label a write-back write, as the EOP cache action does.
         var writeBack = (gcrControl & GcrGl2Writeback) != 0 && data != EndOfPipeData.Gds;
         CompleteEndOfPipe(data, writeBack, destination, value, interruptSelector, interruptContextId);
@@ -731,6 +746,7 @@ public sealed partial class GpuCommandInterpreter
     private void FinishFlip(EndOfPipeWrite write, bool deferred)
     {
         IndirectArguments?.Clear();
+        _host.NoteGuestSync();
         var hasLabel = write.Kind != EndOfPipeWriteKind.Flip;
         if (deferred && _host.TryPostPublicationFlip(QueueId,
             write with { WaitForGpu = hasLabel && CompletionLabelsRequireGpu }, out var immediate))
@@ -766,6 +782,9 @@ public sealed partial class GpuCommandInterpreter
         if (!_host.IsFlipDone((int)videoOutHandle, (int)displayBufferIndex))
         {
             SuspendOn(CommandWaitCondition.Flip((int)videoOutHandle, (int)displayBufferIndex));
+            return;
         }
+
+        _host.NoteGuestSync();
     }
 }

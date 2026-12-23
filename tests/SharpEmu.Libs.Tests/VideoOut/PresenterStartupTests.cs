@@ -120,6 +120,9 @@ public sealed class PresenterStartupTests
         Assert.True(runner.Host.Memory.TryWrite(StreamRunner.CommandAddress, new byte[] { 0, 16, 0, 192, 0, 0, 0, 0 }));
         using var state = new StartupState();
         state.Set(undecided ? "_shaderPrewarmDecided" : "_shaderPrewarmRunning", !undecided);
+        // Another holder reports the hold and watches the start key: this one would start the host's input, which a test
+        // process may not have.
+        state.Set("_shaderPrewarmHoldReported", 1);
         state.Publish(queue);
         Exception? failure = null;
         var thread = new Thread(() =>
@@ -130,7 +133,8 @@ public sealed class PresenterStartupTests
         thread.Start();
         try
         {
-            Assert.True(SpinWait.SpinUntil(() => (thread.ThreadState & ThreadState.WaitSleepJoin) != 0, 10000));
+            Assert.True(SpinWait.SpinUntil(() => (thread.ThreadState & ThreadState.WaitSleepJoin) != 0 || !thread.IsAlive, 10000));
+            Assert.True(thread.IsAlive, $"the submission ended before the prewarm did: {failure}");
             Assert.False(thread.Join(200));
             Assert.Equal(0, queue.PendingSubmissionCount);
             state.Set("_shaderPrewarmDecided", true);

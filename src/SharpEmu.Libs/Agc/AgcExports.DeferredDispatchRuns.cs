@@ -21,6 +21,7 @@ public static partial class AgcExports
         public readonly DeferredDispatchInputs Inputs = new();
         public ulong SubmitId;
         public long Sequence;
+        public long GuestSyncs;
         public int Index;
         public int TableMark;
         public int Depth;
@@ -31,6 +32,7 @@ public static partial class AgcExports
         public long FrontendImageVersion;
         public ResolvedDispatch? Record;
         // The worker could not resolve the member: the run rolls back to it and the command thread runs it.
+        public Gpu.Pipelines.KeptComputeProgram? Kept;
         public bool Refused;
         public bool Cancelled;
         // 1 once the worker no longer touches the member.
@@ -46,6 +48,7 @@ public static partial class AgcExports
         {
             Inputs.Reset();
             Record = null;
+            Kept = null;
             Refused = false;
             Cancelled = false;
             Resolved = 0;
@@ -118,9 +121,8 @@ public static partial class AgcExports
             runs.Return(deferred);
         }
 
-        private void CompleteDeferredDispatch(DeferredDispatch deferred)
+        private void RecycleDeferredDispatch(DeferredDispatch deferred)
         {
-            _executor!.PendingWrites.Release(deferred.Sequence);
             if (Volatile.Read(ref deferred.Resolved) == 1 && deferred.Record is { } record)
             {
                 _pool!.Return(record);
@@ -172,6 +174,7 @@ public static partial class AgcExports
             var record = executor.ResolveDeferredDispatch(deferred.SubmitId, inputs.Compute, inputs.GroupsX, inputs.GroupsY, inputs.GroupsZ, inputs.Initiator,
                 program, serialOnly: true) ?? throw _host.Fatal("The serial resolve of a deferred dispatch produced no record.");
             record.Sequence = deferred.Sequence;
+            record.GuestSyncs = deferred.GuestSyncs;
             return record;
         }
 
@@ -214,10 +217,12 @@ public static partial class AgcExports
             private bool _suppressed;
             private KeptComputeProgram? _lastKept;
             private int _sameCount;
+            private readonly (uint X, uint Y, uint Z) _maxComputeWorkGroupCount;
 
             public DeferredDispatchRuns(CommandStreamTranslation owner, IRenderHost host, int workers)
             {
                 _owner = owner;
+                _maxComputeWorkGroupCount = host.MaxComputeWorkGroupCount;
                 _threads = new Thread[workers];
                 for (var index = 0; index < workers; index++)
                 {
@@ -261,7 +266,9 @@ public static partial class AgcExports
 
                 var state = _owner.RequireCurrent();
                 var compute = _owner.RequireTypedRegisters(state).Shader.Compute;
-                if (compute.Address == 0 || RenderExecutor.IsEmptyDirectDispatch(compute, initiator, groupsX, groupsY, groupsZ))
+                // Group counts past the device's run nothing; Dispatch rejects them before the program is resolved.
+                if (compute.Address == 0 || RenderExecutor.IsEmptyDirectDispatch(compute, initiator, groupsX, groupsY, groupsZ) ||
+                    RenderExecutor.ExceedsDeviceGroups(compute, initiator, groupsX, groupsY, groupsZ, _maxComputeWorkGroupCount))
                 {
                     BreakChain();
                     if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Empty);
@@ -312,10 +319,12 @@ public static partial class AgcExports
                 if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Issued);
 
                 var index = _issued;
+                item.Kept = kept;
                 item.ArgumentWindow = _owner._executor!.IndirectArguments;
                 item.WindowGeneration = item.ArgumentWindow?.Generation ?? 0;
                 item.ArgumentReads = item.ArgumentWindow?.WorkerReads ?? [];
                 item.SubmitId = site.SubmitId;
+                item.GuestSyncs = _owner._executor!.GuestSyncs;
                 item.Index = index;
                 item.TableMark = _tableCount;
                 item.Depth = site.Depth;
@@ -522,11 +531,13 @@ public static partial class AgcExports
                         executor.ResolveDeferredDispatch(item.SubmitId, inputs.Compute, inputs.GroupsX, inputs.GroupsY, inputs.GroupsZ, inputs.Initiator,
                             program, serialOnly: false) is not { } record)
                     {
+                        item.Kept!.WorkerRefused = true;
                         item.Refused = true;
                         return;
                     }
 
                     record.Sequence = item.Sequence;
+                    record.GuestSyncs = item.GuestSyncs;
                     executor.CollectDispatchWrites(record, item.Marks);
                     item.Record = record;
                     foreach (var read in item.ArgumentReads)

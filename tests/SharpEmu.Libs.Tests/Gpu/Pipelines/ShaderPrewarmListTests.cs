@@ -45,7 +45,7 @@ public sealed class ShaderPrewarmListTests : IDisposable
         });
         guest.Host.ShaderPrewarm = list;
         guest.Host.ImageInt64AtomicsEnabled = imageInt64Atomics;
-        guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.FormatLoadProgram);
+        guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.FormatStoreProgram);
         var userData = PipelineTestGuest.BufferDescriptor(BufferAddress, 4, 64, format);
         var cursor = 0u;
         var options = PipelineTestGuest.ComputeOptions(threadsX: 64);
@@ -260,7 +260,9 @@ public sealed class ShaderPrewarmListTests : IDisposable
     // values there are 0x02CF5B84, 0xA551E1DB, 0x4B232CD0 and 0xE97A53DF. Against the fork's previous values (0xED32237B,
     // 0x8310BACE, 0x5190EAC3, 0x4A03CFB5) the schema text gains ImageSpecialization.RawFormat, PixelPrewarmRecord.SampleZeroState
     // and StageCompileOptions.PixelSampleZeroState (ad3cecef7), PipelineStaticParameters.PolygonMode (458c18e18), and drops
-    // PixelInputInfo.FrontFaceAllBits, now written in the FrontFaceFlags byte (3b5896ee4).
+    // PixelInputInfo.FrontFaceAllBits, now written in the FrontFaceFlags byte (3b5896ee4). The merge of upstream 749a2347c keeps
+    // the fork's values: upstream wrote Gen5PixelOutputBinding.ObjectId as a byte of its own, which moved its pixel and graphics
+    // values to 0xD7815680 and 0xF8D2BC45, while here it shares the clamp's byte (OutputFlags) and stays out of the schema.
     [Fact]
     public void TheSchemaFingerprintsKeepTheValuesOfTheRecordedLists()
     {
@@ -268,6 +270,55 @@ public sealed class ShaderPrewarmListTests : IDisposable
         Assert.Equal(0x5984AD2Au, ShaderPrewarmList.PixelSchemaFingerprint);
         Assert.Equal(0xF2D4F2B1u, ShaderPrewarmList.VertexSchemaFingerprint);
         Assert.Equal(0xFD07B939u, ShaderPrewarmList.GraphicsSchemaFingerprint);
+    }
+
+    // An output's object id form rides in the byte that held the unit clamp alone: both survive a reload, no record grows by a
+    // byte, and an output without the form keeps the bytes, and so the identity, of a list recorded before it existed.
+    [Theory]
+    [InlineData(Gen5PixelObjectId.None, false)]
+    [InlineData(Gen5PixelObjectId.None, true)]
+    [InlineData(Gen5PixelObjectId.ObjectId, false)]
+    [InlineData(Gen5PixelObjectId.ObjectId, true)]
+    [InlineData(Gen5PixelObjectId.ObjectIdAndPrimitiveId, false)]
+    [InlineData(Gen5PixelObjectId.ObjectIdAndPrimitiveId, true)]
+    public void APixelOutputsObjectIdSharesTheClampByte(Gen5PixelObjectId objectId, bool clampToUnit)
+    {
+        static (long Length, Gen5PixelOutputBinding Output) RoundTrip(string directory, Gen5PixelObjectId objectId, bool clampToUnit)
+        {
+            var code = new ShaderCodeCapture
+            {
+                Hash = 0x1234_5678_9ABC_DEF0, CodeSize = 4, Address = CodeAddress, Generation = SharpEmu.HLE.Generation.Gen5,
+                Ranges = [new CodeRange(CodeAddress, [1, 2, 3, 4])],
+            };
+            var record = new PixelPrewarmRecord
+            {
+                Hash = code.Hash,
+                CodeSize = code.CodeSize,
+                Address = code.Address,
+                UserDataBase = 0,
+                UserDataCount = 4,
+                PushDataCursor = 0,
+                Info = new PixelInputInfo { InputCount = 1 },
+                Outputs = [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Uint) { ClampToUnit = clampToUnit, ObjectId = objectId }],
+                InputEnable = 0x2,
+                InputAddress = 0x2,
+                Specialization = new ResourceSpecialization(),
+            };
+            using (var list = ShaderPrewarmList.Open(directory)!)
+            {
+                list.RecordPixel(code, record);
+            }
+
+            using var reloaded = ShaderPrewarmList.Open(directory)!;
+            var (loaded, _, _) = Assert.IsType<PixelPrewarmItem>(Assert.Single(reloaded.LoadedGraphicsPrewarm()));
+            Assert.Equal(ShaderPrewarmList.Identity(record), ShaderPrewarmList.Identity(loaded));
+            return (new FileInfo(Path.Combine(directory, ShaderPrewarmList.ExtensionFileName)).Length, Assert.Single(loaded.Outputs));
+        }
+
+        var plain = RoundTrip(Path.Combine(_directory, "plain"), Gen5PixelObjectId.None, clampToUnit: false);
+        var formed = RoundTrip(Path.Combine(_directory, "formed"), objectId, clampToUnit);
+        Assert.Equal((objectId, clampToUnit), (formed.Output.ObjectId, formed.Output.ClampToUnit));
+        Assert.Equal(plain.Length, formed.Length);
     }
 
     private sealed class SchemaSample

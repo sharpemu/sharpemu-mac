@@ -294,13 +294,13 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
         Assert.Equal(Translate(pixelFixture, ShaderStage.Pixel, false), Translate(pixelFixture, ShaderStage.Pixel, true));
     }
 
-    // The two-row pattern compiles in a fragment function with the partial-lane lowering on as well: the reduction
-    // reads no other lane, so it does not depend on how absent lanes are read.
+    // The two-row pattern compiles in a fragment function next to the guest mask that absent lanes are read
+    // through: the reduction reads no other lane, so it does not depend on how those are read.
     [Fact]
-    public void TheReductionDoesNotDependOnThePartialLaneLowering()
+    public void TheReductionCompilesInAFragmentFunction()
     {
         var program = Decode(Program("VXorB32", Reads.Both, pixel: true));
-        var partial = Translate(program, ShaderStage.Pixel, true, graphicsPartialSubgroupLanes: true);
+        var partial = Translate(program, ShaderStage.Pixel, true);
         Assert.Equal(2, Occurrences(partial, "simd_xor("));
         if (SkipWithoutMetalDevice("the partial-lane reduction compile")) return;
 
@@ -461,21 +461,19 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
     }
 
     private static ShaderCompileRequest Request(Gen5ShaderProgram program, ShaderStage stage, bool subgroupArithmetic,
-        uint waveLaneCount = 32, uint localSizeX = 32, bool enableGraphicsSubgroupOperations = true, bool? graphicsPartialSubgroupLanes = null) =>
+        uint waveLaneCount = 32, uint localSizeX = 32, bool enableGraphicsSubgroupOperations = true) =>
         Gen5ComputeFixtures.RequestOrThrow(program, stage, waveLaneCount: waveLaneCount, localSizeX: localSizeX,
             pixelOutputs: stage == ShaderStage.Pixel ? [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Uint)] : null,
             runtimeInputs: stage == ShaderStage.Compute && program.Instructions.Any(instruction => instruction.Control is Gen5BufferMemoryControl)
                 ? StoreInputs(localSizeX) : null,
             enableGraphicsSubgroupOperations: enableGraphicsSubgroupOperations,
             pixelGuestWave32: true,
-            graphicsPartialSubgroupLanes: graphicsPartialSubgroupLanes,
             subgroupArithmetic: subgroupArithmetic);
 
     private static string Translate(Gen5ShaderProgram program, ShaderStage stage, bool subgroupArithmetic,
-        uint waveLaneCount = 32, uint localSizeX = 32, bool enableGraphicsSubgroupOperations = true, bool? graphicsPartialSubgroupLanes = false)
+        uint waveLaneCount = 32, uint localSizeX = 32, bool enableGraphicsSubgroupOperations = true)
     {
-        var request = Request(program, stage, subgroupArithmetic, waveLaneCount, localSizeX, enableGraphicsSubgroupOperations,
-            graphicsPartialSubgroupLanes);
+        var request = Request(program, stage, subgroupArithmetic, waveLaneCount, localSizeX, enableGraphicsSubgroupOperations);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         return shader.Source;
     }
@@ -483,7 +481,7 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
     private (uint S1, uint S2)[] RunCompute(string operation, Reads reads, uint threads, bool subgroupArithmetic)
     {
         var request = Request(Decode(Program(operation, reads, pixel: false)), ShaderStage.Compute, subgroupArithmetic,
-            localSizeX: threads, graphicsPartialSubgroupLanes: false);
+            localSizeX: threads);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var compileError), $"{compileError}\n{shader.Source}");
         Assert.True(
@@ -525,8 +523,7 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
 
     private static byte[] Render(string operation, Reads reads, bool subgroupArithmetic)
     {
-        var request = Request(Decode(Program(operation, reads, pixel: true)), ShaderStage.Pixel, subgroupArithmetic,
-            graphicsPartialSubgroupLanes: false);
+        var request = Request(Decode(Program(operation, reads, pixel: true)), ShaderStage.Pixel, subgroupArithmetic);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         Assert.True(
             MetalNative.TryCompileLibrary(shader.Source + VertexSource, out var library, out error),

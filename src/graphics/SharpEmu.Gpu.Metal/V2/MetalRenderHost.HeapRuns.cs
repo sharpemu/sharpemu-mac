@@ -151,8 +151,7 @@ internal sealed partial class MetalRenderHost
     {
         entries.ValidatedSerial = serial;
         entries.ValidatedEpoch = _heapMemoryEpoch;
-        // Every entry of a view's list holds that view's region while the view keeps it.
-        if (entries.Order.Find(static entry => entry.Region is not null)?.Region is not { } region)
+        if (EntriesRegion(entries) is not { } region)
         {
             return;
         }
@@ -168,6 +167,40 @@ internal sealed partial class MetalRenderHost
         var visitor = new HeapRunVisitor(this, order, region);
         VisitHeapRuns(ref visitor, records, 0, order.Length, region.Heap.Sampler,
             (_heapRunBytes ??= new byte[HeapRunMaxBytes]).AsSpan(), scratch);
+    }
+
+    // Compares the entries of a view with their records and resolves nothing (HeapRegionChanged).
+    private struct HeapChangeVisitor(MetalRenderHost owner, HeapEntry[] order, BindlessHeapViewTable.Region region) : IHeapRunVisitor
+    {
+        public bool Changed;
+
+        public readonly BindlessHeapDescriptor Heap(bool sampler) => region.Descriptors with { Sampler = sampler };
+
+        public readonly bool TryRead(ulong address, Span<byte> destination) => owner.TryReadResidentGuestBytes(address, destination, clean: true);
+
+        public readonly int ReadRecord(int position, Span<uint> words) => Changed ? 0 : owner.ReadHeapRecord(order[position], words);
+
+        public bool Visit(int position, ReadOnlySpan<uint> words)
+        {
+            // An R128 T# is its four words; the rest of the T# is zero.
+            var held = order[position].Words.AsSpan();
+            var same = words.Length == 4 && held.Length == 8
+                ? held[..4].SequenceEqual(words) && !held[4..].ContainsAnyExcept(0u)
+                : held.SequenceEqual(words);
+            Changed |= !same;
+            return false;
+        }
+    }
+
+    private bool HeapRegionChangedInRuns(HeapRegionEntries entries, BindlessHeapViewTable.Region region)
+    {
+        var order = entries.Order.ToArray();
+        var records = Array.ConvertAll(order, entry => entry.Index - region.View.First);
+        Span<uint> scratch = stackalloc uint[8];
+        var visitor = new HeapChangeVisitor(this, order, region);
+        VisitHeapRuns(ref visitor, records, 0, order.Length, region.Heap.Sampler,
+            (_heapRunBytes ??= new byte[HeapRunMaxBytes]).AsSpan(), scratch);
+        return visitor.Changed;
     }
 
     // One entry compared with the words of its record (RevalidateHeapRegion's step): resolved again when they changed, or

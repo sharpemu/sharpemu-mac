@@ -36,6 +36,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private readonly VertexBufferRange[] _vertexRanges = new VertexBufferRange[VertexInputInfo.MaxBuffers];
     private readonly KeptPipeline _pipeline = new();
     private readonly InPlaceDraw _inPlace = new();
+    private DrawState _scratchState = DrawState.Create();
     private long _sequence;
     private static int _meshDrawsOverLimits;
     private static readonly ThreadCounter _inPlaceDraws = new();
@@ -122,12 +123,17 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     // done (see IsReplayCandidate).
     private ShaderProgram _replayVertexProgram;
     private ShaderProgram _replayPixelProgram;
+    private bool _replayCanShareRun;
+
+    private static bool OnlyTableInputsDiffer(int mismatch, in ShaderStageResources current, in ShaderStageResources kept) =>
+        mismatch is 3 or 4 && current.Program?.Bindings is { UsesTableBlock: true, UsesPushData: true } &&
+        StageInputMismatchAfterTable(in current, in kept) < 0;
 
     private static readonly string[] ReplayMissNames =
         ["sequence", "pixel_active", "vertex_program", "vertex_images", "vertex_samplers", "vertex_buffers", "vertex_table", "vertex_extras",
          "vertex_ranges", "vertex_heaps", "vertex_mips",
          "pixel_program", "pixel_images", "pixel_samplers", "pixel_buffers", "pixel_table", "pixel_extras", "pixel_ranges", "pixel_heaps", "pixel_mips",
-         "vertex_input", "targets", "host", "program_handles"];
+         "vertex_input", "targets", "host", "program_handles", "guard"];
     private static readonly ThreadCounter[] _replayMisses = Array.ConvertAll(ReplayMissNames, _ => new ThreadCounter());
 
     private static bool ReplayMiss(int reason)
@@ -625,6 +631,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         // By reference: DrawState holds arrays of references, and a copy per draw was ~2.5% of GTA V's GPU
         // worker. Nothing reads the record's state after it is recorded; the pool's next use begins it again.
         ref var state = ref record.State;
+        if (!RenderExecutor.WideTargetReuse || !_host.ReusesTargetsAcrossPrograms)
+        {
+            // This host compares the next draw's targets with the ones this draw asked for (SameResolvedTargets), and the
+            // acquisition below changes the state in place: it works on a copy, so NoteFoundTargets still finds them in the record.
+            state = ref _scratchState;
+            DrawState.CopyBound(ref state, in record.State);
+        }
+
         var skippedInPlace = SkippedDrawRepeatsTargets(record, in state);
         if (record.Kind != ResolvedDrawKind.Draw && !skippedInPlace)
         {
@@ -720,7 +734,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     {
         for (var index = 0; index < state.ColorCount; index++)
         {
-            state.Colors[index] = FindColorTarget(state.Colors[index], exactFormat: false);
+            FindColorTarget(ref state.Colors[index], exactFormat: false);
         }
 
         if (state.DepthResolved)
@@ -735,7 +749,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
     }
 
-    private ColorTargetState FindColorTarget(ColorTargetState target, bool exactFormat)
+    private void FindColorTarget(ref ColorTargetState target, bool exactFormat)
     {
         var request = target.Resolution.Request;
         var extent = target.Resolution.Extent;
@@ -745,13 +759,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             Request = request, Extent = extent, BaseMipLevel = request.View.BaseLevel, BaseArrayLayer = request.View.BaseLayer,
         };
         _host.BindRenderTarget(target.Image);
-        return target;
     }
 
     private void ResolveMultisample(ResolvedDraw record)
     {
-        var from = FindColorTarget(record.ResolveSource, exactFormat: true);
-        var to = FindColorTarget(record.ResolveDestination, exactFormat: true);
+        var from = record.ResolveSource;
+        var to = record.ResolveDestination;
+        FindColorTarget(ref from, exactFormat: true);
+        FindColorTarget(ref to, exactFormat: true);
         if (!from.Image.IsValid || !to.Image.IsValid)
         {
             return;
@@ -895,7 +910,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         // done, so the wait would find nothing compiling, and whether it may be left out is asked again by
         // ResolvePipeline on either path. Everything else before the preparation stays: owed stores land into what
         // the replay reads too, and the host's replay restores into the open preparation.
-        var replayCandidate = meshInput is null && IsReplayCandidate(record, in state, inPlace, vertexInput, pixelInput);
+        var vertexTable = false;
+        var pixelTable = false;
+        var replayCandidate = meshInput is null && IsReplayCandidate(record, in state, inPlace, vertexInput, pixelInput, in emission,
+            out vertexTable, out pixelTable);
         var preludeScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawReplayPrelude);
         if (!replayCandidate &&
             !MayLeaveOutBeforeAcquiring(record, ref state, vertexInput.Stage, state.PixelActive ? pixelInput.Stage : null,
@@ -963,8 +981,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             : null,
             static program => UnreplayableReason(program, ignoreFlattenedTable: true));
 
-        if (replayCandidate && TryReplayDraw(record, ref state, vertexInput, pixelInput, in indexSource, in emission, in draw))
+        if (replayCandidate && TryReplayDraw(record, ref state, vertexInput, pixelInput, in indexSource, in emission, in draw, vertexTable, pixelTable))
         {
+            issuedRun = record.IndirectOffsets is not null;
             return;
         }
 
@@ -1037,6 +1056,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             };
             vertexInput = vertexInput.WithoutStage();
             vertexInput.Stage = meshStage;
+        }
+
+        // The kept programs serve other draws: this draw's object id goes on a copy of the stage.
+        if (state.PixelActive && pixelInput.Stage.Program?.Bindings is { UsesObjectId: true })
+        {
+            var objectStage = pixelInput.Stage with { ObjectId = record.ObjectId };
+            pixelInput = pixelInput.WithoutStage();
+            pixelInput.Stage = objectStage;
         }
 
         IPreparedBindings vertexBindings;
@@ -1154,7 +1181,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 $"raster={state.Rendering.Samples} color={(state.Rendering.ColorSamples != 0 ? state.Rendering.ColorSamples : state.Rendering.SubstitutedColorSamples != 0 ? state.Rendering.SubstitutedColorSamples : state.Rendering.Samples)} " +
                 $"colors={state.ColorCount} depth={state.Depth.HasTarget} extent={state.Rendering.Width}x{state.Rendering.Height} " +
                 $"ps=0x{(state.PixelActive ? pixelInput.Stage.Program?.Hash ?? 0 : 0):X16} " +
-                $"ps.sampleInputs={(state.PixelActive && pixelInput is not null && pixelInput.SampleShading)} " +
+                $"ps.sampleInputs={(state.PixelActive && pixelInput.SampleShading)} " +
                 $"eqaa.psIterLog2={eqaa.PixelShaderIterationSamples} eqaa.maxAnchorLog2={eqaa.MaxAnchorSamples} eqaa.maskExportLog2={eqaa.MaskExportSamples} " +
                 $"aa.samplesLog2={aa.SampleCountLog2} aa.exposedLog2={aa.ExposedSamplesLog2} " +
                 $"scModeCntl1=0x{context.ScanModeControl1:X8} psIterSample={(context.ScanModeControl1 >> 16) & 1} " +
@@ -1183,7 +1210,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 $"colors={state.ColorCount} extent={state.Rendering.Width}x{state.Rendering.Height} " +
                 $"topology={record.Topology} indexed={emission.Indexed} " +
                 $"depthTest={state.Depth.HasTarget} " +
-                (state.PixelActive && pixelInput is not null
+                (state.PixelActive
                     ? $"ps.sampleShading={pixelInput.SampleShading} ps.kill={pixelInput.KillEnable} ps.depthExport={pixelInput.DepthExportEnable} " +
                       $"ps.sampleMaskExport={pixelInput.SampleMaskExportEnable} ps.stencilExport={pixelInput.StencilRefExportEnable} " +
                       $"ps.earlyDepth={pixelInput.EarlyDepth} ps.inputs={pixelInput.InputCount} ps.scratch={pixelInput.ScratchDwords}"
@@ -1211,6 +1238,25 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             DropInPlace(InPlaceDrop.Compiling);
             IndexedDrawTrace.Write(record.IndexedTrace, "pipeline-compiling", submitId, record.PacketAddress);
             return;
+        }
+
+        // Guard GPU-read indirect draw arguments before binding Graphics state or opening dynamic rendering,
+        // because the clamp pass executes a compute dispatch with its own push constants outside rendering.
+        // The guard covers every record of a run (IndirectOffsets, one slot each). Whether the run is drawn whole is
+        // decided once, where it is drawn: the guard ends the rendering scope, which publishes a packed or mixed-sample
+        // attachment, so CanShareIndexedBindings can answer differently here than there.
+        var guarded = false;
+        var drawIndirectArguments = indirectArguments;
+        if (meshInput is null && emission.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments)
+        {
+            guarded = true;
+            if (!_host.TryGuardKnownIndirectDraw(emission.IndirectArgumentsAddress, emission.Indexed, draw.Count,
+                    emission.Indexed ? record.IndirectOffsets : null, out drawIndirectArguments))
+            {
+                drawIndirectArguments = emission.Indexed
+                    ? _host.GuardIndirectIndexedDraw(indirectArguments, draw.Count, record.IndirectOffsets)
+                    : _host.GuardIndirectDraw(indirectArguments);
+            }
         }
 
         if (record.SetBindDebug)
@@ -1257,7 +1303,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         if (meshInput is null && emission.IndirectArgumentsAddress != 0)
         {
             _host.PrepareIndirectDraw(
-                in pipeline, emission.IndirectArgumentsAddress, indirectArguments, emission.Indexed, emission.IndirectIndexLimit);
+                in pipeline, emission.IndirectArgumentsAddress, drawIndirectArguments, emission.Indexed, emission.IndirectIndexLimit);
         }
 
         _host.NoteUpcomingDraw(in pipeline, UpcomingVertices(record.PrimitiveType, vertexInput, in draw, in emission, in indexSource));
@@ -1290,17 +1336,23 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 (pixelBindings is null || _host.CanShareIndexedBindings(pixelBindings, targets, in state.Depth));
             if (issuedRun)
             {
-                foreach (var offset in record.IndirectOffsets!)
-                    _host.DrawIndexedIndirect(indirectArguments with { Offset = indirectArguments.Offset + offset });
+                // A guarded run draws the guard's slots; only a host without the guard draws the guest's records.
+                for (var index = 0; index < record.IndirectOffsets!.Length; index++)
+                {
+                    _host.DrawIndexedIndirect(guarded
+                        ? drawIndirectArguments with { Offset = drawIndirectArguments.Offset + (ulong)index * IndirectArgumentGuard.SlotBytes }
+                        : indirectArguments with { Offset = indirectArguments.Offset + record.IndirectOffsets[index] });
+                }
             }
             else
             {
-                _host.DrawIndexedIndirect(indirectArguments);
+                // The first record (offset 0), from its guarded slot; RecordDraw records the others one at a time.
+                _host.DrawIndexedIndirect(drawIndirectArguments);
             }
         }
         else if (emission.IndirectArgumentsAddress != 0)
         {
-            _host.DrawIndirect(indirectArguments);
+            _host.DrawIndirect(drawIndirectArguments);
         }
         else if (record.Kind == ResolvedDrawKind.Tessellation)
         {
@@ -1362,7 +1414,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             KeepTargets(record, ref state);
             if (meshInput is null && indirectMesh is null && imageSnapshot == 0)
             {
-                SealReplay(record, in state, vertexInput, pixelInput);
+                var canShareRun = issuedRun || (record.IndirectOffsets is null && _host.IsRecordingWorker &&
+                    _host.CanShareIndexedBindings(vertexBindings, DrawState.BoundColors(ref state), in state.Depth) &&
+                    (pixelBindings is null || _host.CanShareIndexedBindings(pixelBindings, DrawState.BoundColors(ref state), in state.Depth)));
+                SealReplay(record, in state, vertexInput, pixelInput, canShareRun);
                 ArmRepeat(record, in state, vertexInput, pixelInput, in draw, in emission);
             }
         }
@@ -1437,12 +1492,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             : program.UsesDeviceAddresses ? "device_addresses"
             : program.CallRecordCallees.Count != 0 || layout.CallTargetCount != 0 || layout.CallArgumentCount != 0 ? "calls"
             : layout.UsesTessellationData ? "tessellation"
+            : layout.UsesObjectId ? "object_id"
             : program.Frontend is { RequiresOrderedImagePreparation: true } ? "frontend"
             : layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.ShaderData) is not null ? "shader_data"
             : !ignoreFlattenedTable && layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.FlattenedResourceTable) is not null ? "flattened_table"
             : layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.CallRecords) is not null ||
               layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.CallMarks) is not null ? "call_records"
             : layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.GlobalDataShare) is not null ? "gds"
+            : layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.LocalDataShareSpill) is not null ? "lds_spill"
             : layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.DeviceAddressFallback) is not null ? "device_address_fallback"
             : null;
     }
@@ -1499,7 +1556,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return 0;
         }
 
-        if ((compareThreadLimits && current.ThreadLimits != kept.ThreadLimits) || current.MeshDraw != kept.MeshDraw || current.TessellationData is { Length: > 0 } ||
+        if ((compareThreadLimits && current.ThreadLimits != kept.ThreadLimits) || current.MeshDraw != kept.MeshDraw || current.ObjectId != kept.ObjectId || current.TessellationData is { Length: > 0 } ||
             kept.TessellationData is { Length: > 0 } ||
             !(current.CallArguments ?? []).AsSpan().SequenceEqual(kept.CallArguments ?? []))
         {
@@ -1555,9 +1612,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         (ReferenceEquals(vertexInput.Buffers, _replayVertexBuffers) || vertexInput.Buffers.AsSpan().SequenceEqual(_replayVertexBuffers)) &&
         (ReferenceEquals(vertexInput.Attributes, _replayVertexAttributes) || vertexInput.Attributes.AsSpan().SequenceEqual(_replayVertexAttributes));
 
-    private void SealReplay(ResolvedDraw record, in DrawState state, VertexInputInfo vertexInput, PixelInputInfo pixelInput)
+    private void SealReplay(ResolvedDraw record, in DrawState state, VertexInputInfo vertexInput, PixelInputInfo pixelInput, bool canShareRun = false)
     {
         _replayValid = false;
+        _replayCanShareRun = false;
         if (!DrawReplayEnabled)
         {
             return;
@@ -1590,6 +1648,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         _replayVertexProgram = state.Programs.Vertex;
         _replayPixelProgram = state.PixelActive ? state.Programs.Pixel : default;
         _replaySequence = sequence;
+        _replayCanShareRun = canShareRun;
         _replayValid = true;
         _host.SealDrawReplay();
     }
@@ -1597,11 +1656,23 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     // The replay's comparisons of the draw with the sealed one: what the record and the resolved programs say, nothing
     // the preparation produces, so they run before it (RecordDrawCommands). The item sequence is asked again once the
     // preparation is open (TryReplayDraw): landing owed stores may run work between the two.
-    private bool IsReplayCandidate(ResolvedDraw record, in DrawState state, bool inPlace, VertexInputInfo vertexInput, PixelInputInfo pixelInput)
+    // vertexTable, pixelTable: the stage differs from the sealed one only in its table block, which a host that records on its
+    // own worker uploads again for the replay (IRenderHost.TryReplayDrawTables).
+    private bool IsReplayCandidate(ResolvedDraw record, in DrawState state, bool inPlace, VertexInputInfo vertexInput, PixelInputInfo pixelInput,
+        in DrawEmission emission, out bool vertexTable, out bool pixelTable)
     {
         using var phaseScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawReplay);
-        if (record.IndirectOffsets is not null || !DrawReplayEnabled || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || record.WritesMemory ||
+        vertexTable = false;
+        pixelTable = false;
+        var tables = _host.IsRecordingWorker;
+        var offsets = record.IndirectOffsets;
+        if ((offsets is not null && !tables) || !DrawReplayEnabled || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || record.WritesMemory ||
             record.WriteStages != GpuPipelineStage.None || record.IndexedTrace is not null || MeshDrawTrace.Active)
+        {
+            return false;
+        }
+
+        if (offsets is not null && (!_replayCanShareRun || emission.IndirectArgumentsAddress == 0 || !emission.Indexed))
         {
             return false;
         }
@@ -1626,12 +1697,19 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         if (StageInputMismatch(vertexInput.Stage, _replayVertex) is var vertexMismatch and >= 0)
         {
-            return ReplayMiss(2 + vertexMismatch);
+            if (!tables || !OnlyTableInputsDiffer(vertexMismatch, vertexInput.Stage, _replayVertex))
+                return ReplayMiss(2 + vertexMismatch);
+            vertexTable = true;
         }
 
         if (state.PixelActive && StageInputMismatch(pixelInput.Stage, _replayPixel) is var pixelMismatch and >= 0)
         {
-            return ReplayMiss(11 + pixelMismatch);
+            if (!tables || !OnlyTableInputsDiffer(pixelMismatch, pixelInput.Stage, _replayPixel))
+            {
+                return ReplayMiss(11 + pixelMismatch);
+            }
+
+            pixelTable = true;
         }
 
         if (!SameVertexInput(vertexInput))
@@ -1644,9 +1722,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
     // The rest of the replay, inside the open preparation, for a draw IsReplayCandidate passed.
     private bool TryReplayDraw(ResolvedDraw record, ref DrawState state, VertexInputInfo vertexInput, PixelInputInfo pixelInput,
-        in IndexSource indexSource, in DrawEmission emission, in DrawCall draw)
+        in IndexSource indexSource, in DrawEmission emission, in DrawCall draw, bool vertexTable, bool pixelTable)
     {
         using var phaseScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawReplay);
+        var offsets = record.IndirectOffsets;
         var sequence = _host.CurrentItemSequence;
         if (sequence != _replaySequence + 1)
         {
@@ -1662,6 +1741,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         var indexBuffer = AcquireIndexBuffer(in indexSource);
         var indirectArguments = emission.IndirectArgumentsAddress != 0
             ? _host.ObtainBuffer(emission.IndirectArgumentsAddress,
+                offsets is not null ? record.IndirectBytes :
                 emission.Indexed ? RenderExecutor.IndexedIndirectArgumentsSize : RenderExecutor.AutoIndirectArgumentsSize, isWritten: false)
             : default;
         if (!ResolvePipeline(record, ref state, vertexInput, state.PixelActive ? pixelInput : null,
@@ -1674,8 +1754,23 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return true;
         }
 
-        if (!_host.TryReplayDraw(in pipeline, vertexInput.Stage.Resources.UserData,
-                state.PixelActive ? pixelInput.Stage.Resources.UserData : ReadOnlySpan<uint>.Empty))
+        // A guard pass of its own would end the scope whose bindings the replay keeps.
+        var guarded = emission.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments;
+        if (guarded && _host.TryGuardKnownIndirectDraw(emission.IndirectArgumentsAddress, emission.Indexed, draw.Count, offsets, out var knownArguments))
+        {
+            indirectArguments = knownArguments;
+        }
+        else if (guarded && !_host.TryGuardIndirectDrawInScope(indirectArguments, emission.Indexed, draw.Count, offsets, out indirectArguments))
+        {
+            return ReplayMiss(24);
+        }
+
+        var replayed = vertexTable || pixelTable
+            ? _host.TryReplayDrawTables(in pipeline, vertexInput.Stage, state.PixelActive ? pixelInput.Stage : default,
+                state.PixelActive, vertexTable, pixelTable)
+            : _host.TryReplayDraw(in pipeline, vertexInput.Stage.Resources.UserData,
+                state.PixelActive ? pixelInput.Stage.Resources.UserData : ReadOnlySpan<uint>.Empty);
+        if (!replayed)
         {
             return ReplayMiss(22);
         }
@@ -1718,7 +1813,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             SetDrawDebugPhase(submitId, in draw, 0x500);
         }
 
-        if (emission.IndirectArgumentsAddress != 0 && emission.Indexed)
+        if (offsets is not null)
+        {
+            for (var index = 0; index < offsets.Length; index++)
+                _host.DrawIndexedIndirect(indirectArguments with { Offset = indirectArguments.Offset + (guarded ? (ulong)index * IndirectArgumentGuard.SlotBytes : offsets[index]) });
+        }
+        else if (emission.IndirectArgumentsAddress != 0 && emission.Indexed)
         {
             _host.DrawIndexedIndirect(indirectArguments);
         }

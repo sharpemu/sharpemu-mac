@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Iced.Intel;
+using SharpEmu.Core.Cpu.Native.Platform;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GuestMemory;
 using SharpEmu.Libs.Agc;
@@ -34,7 +35,7 @@ public sealed unsafe partial class DirectExecutionBackend
 			return false;
 		}
 
-		if (TryEmitGuestStub(nid, fallbackTrampoline) is not { } emitted)
+		if (TryEmitGuestStub(nid, fallbackTrampoline, out var copyReturn) is not { } emitted)
 		{
 			return false;
 		}
@@ -66,13 +67,15 @@ public sealed unsafe partial class DirectExecutionBackend
 
 		FlushInstructionCache(GetCurrentProcess(), memory, (nuint)code.Count);
 		address = (nint)memory;
+		if (copyReturn != 0) _copyReleaseReturns[(ulong)address + (ulong)copyReturn] = 0;
 		_importHandlerTrampolines.Add(address);
 		_guestStubCount++;
 		return true;
 	}
 
-	private List<byte>? TryEmitGuestStub(string nid, nint fallbackTrampoline)
+	private List<byte>? TryEmitGuestStub(string nid, nint fallbackTrampoline, out int copyReturn)
 	{
+		copyReturn = 0;
 		if (_modeGuestStubs?.Invoke(nid, fallbackTrampoline) is { } modeStub)
 		{
 			return modeStub;
@@ -87,7 +90,10 @@ public sealed unsafe partial class DirectExecutionBackend
 
 		if (IsMemoryStubImport(nid))
 		{
-			return MemoryStubsEnabled ? EmitGuestMemoryStub(nid, fallbackTrampoline) : null;
+			if (!MemoryStubsEnabled) return null;
+			if (!CopyReleasePrefixSupported) return EmitGuestMemoryStub(nid, fallbackTrampoline);
+			return EmitCopyReleasePrefix(EmitGuestMemoryStub(nid, fallbackTrampoline), nid == MemsetStubNid,
+				fallbackTrampoline, SharpEmu.HLE.GpuMemory.ReadOnlyPageMap.Address, out copyReturn);
 		}
 
 		if (IsMutexStubImport(nid))
@@ -107,6 +113,15 @@ public sealed unsafe partial class DirectExecutionBackend
 
 		return null;
 	}
+
+	// The prefix asks ReadOnlyPageMap, which PageGuard fills in the process that owns it. On macOS that is the GPU host
+	// process (the split is the default), so the guest's copy of the map stays empty: the prefix would only add a scan of
+	// it to every copy, and a map of 64 MiB. Left out, the map is never allocated and PageGuard's notes cost one test.
+	// In one process (SHARPEMU_GPU_PROCESS=0) the map is filled, but the copy the prefix asks for (TryWriteProtected)
+	// writes the backing alias without the ordinary-write admission and the single-copy restore a macOS backing needs.
+	// The prefix also gives the offset of the instruction after its own call, which AsInstalled moves where it rewrites a stub.
+	internal static bool CopyReleasePrefixSupported =>
+		PlatformHas(DirectExecutionCapabilities.GuestCopyReleasePrefix) && !GuestAddressWindow.Enabled;
 
 	private int _oversizedStubs;
 

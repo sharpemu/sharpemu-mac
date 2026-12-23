@@ -68,8 +68,10 @@ public sealed partial class GpuCommandInterpreter
                 ? CommandWaitCondition.WatchedCompare(atomic.Address, atomic.Is64Bit, priorValue, atomic.LoopReferenceValue,
                     atomic.Is64Bit ? ulong.MaxValue : uint.MaxValue, 3)
                 : CommandWaitCondition.WatchedMemory(atomic.Address, atomic.Is64Bit, priorValue));
+            return 8;
         }
 
+        _host.NoteGuestSync();
         return 8;
     }
 
@@ -99,6 +101,7 @@ public sealed partial class GpuCommandInterpreter
             _host.ExecuteCommandMemoryOperation(CommandMemoryOperation.Semaphore(semaphore));
             GuestMemoryWritten?.Invoke(semaphore.Address, sizeof(ulong));
 
+            _host.NoteGuestSync();
             return 3;
         }
 
@@ -121,12 +124,11 @@ public sealed partial class GpuCommandInterpreter
         {
             // A token is a nonzero count, which a signal from the guest's CPU adds unseen.
             SuspendOn(CommandWaitCondition.WatchedCompare(semaphore.Address, is64Bit: true, 0, 0, ulong.MaxValue, 4));
-        }
-        else
-        {
-            GuestMemoryWritten?.Invoke(semaphore.Address, sizeof(ulong));
+            return 3;
         }
 
+        GuestMemoryWritten?.Invoke(semaphore.Address, sizeof(ulong));
+        _host.NoteGuestSync();
         return 3;
     }
 

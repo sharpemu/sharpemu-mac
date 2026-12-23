@@ -1862,6 +1862,16 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
         Interlocked.Decrement(ref _activeAccesses);
     }
 
+    // The form callers that carry a stripe index use (IGuestBackedSpace). It is the same access on the same stripes: the
+    // drainers take the signed sum of them all, so an exit needs no index to balance, on whichever thread it runs.
+    public bool TryEnterAliasAccess(out int lease)
+    {
+        lease = 0;
+        return TryEnterAliasAccess();
+    }
+
+    public void ExitAliasAccess(int lease) => ExitAliasAccess();
+
     // Alias accesses in flight, for the drainers (copy reservation, Dispose); they set their
     // flag with a full fence first. A negative stripe sum is fatal (HostAccessStripes.Sum).
     private long ActiveAliasAccesses() =>

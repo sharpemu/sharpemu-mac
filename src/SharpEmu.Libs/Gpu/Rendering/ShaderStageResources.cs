@@ -57,6 +57,8 @@ public class ShaderProgramInfo
     public Pipelines.IShaderFrontend? Frontend { get; init; }
     public uint UserDataBase { get; init; }
     public uint UserDataCount { get; init; }
+    internal Gen5ComputeSystemRegisters? ComputeSystemRegisters { get; init; }
+    internal ShaderResourcePlan? Plan { get; init; }
     public uint ParameterExportMask { get; init; }
     public uint? InputLocationMask { get; init; }
     internal bool PixelProvokingVertexLast { get; init; }
@@ -85,6 +87,7 @@ public class ShaderProgramInfo
     public Pipelines.ImageFill? ImageFill { get; init; }
     internal Pipelines.HtileMaskShader? HtileMaskShader { get; init; }
     public Pipelines.BoundedCopy? BoundedCopy { get; init; }
+    public Pipelines.HtileMaskedFill? HtileMaskedFill { get; init; }
     public bool StoresUniformValues { get; init; }
     public BufferResourceInfo[] Buffers { get; init; } = [];
 
@@ -171,6 +174,9 @@ public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, R
 
     public MeshDrawParameters? MeshDraw { get; init; }
 
+    // The draw's VGT_OBJECT_ID, for a pixel program that writes the ObjPrimID output.
+    public uint ObjectId { get; init; }
+
     public uint[]? TessellationData { get; init; }
 
     internal TessellationBufferRanges? TessellationBuffers { get; init; }
@@ -232,6 +238,17 @@ public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, R
             shaderData[offset++] = (uint)address;
             shaderData[offset++] = (uint)(address >> 32);
         }
+    }
+
+    public void WriteObjectId(Span<uint> shaderData)
+    {
+        if (Program?.Bindings is not { UsesObjectId: true } layout) return;
+        if (shaderData.Length != layout.ShaderDataDwordCount)
+        {
+            throw GpuFatal.Fatal("The pixel stage has invalid shader data for its object id.");
+        }
+
+        shaderData[(int)layout.ObjectIdDword()] = ObjectId;
     }
 
     public void WriteMeshDrawParameters(Span<uint> shaderData)
@@ -484,6 +501,8 @@ public sealed class PixelInputInfo
         return copy;
     }
 
+    // A refreshed input shares the template's arrays and changes only its stage. Cloned whole, not field by field: a field
+    // added later is carried along instead of going back to its default.
     internal PixelInputInfo CopyWithStage(in ShaderStageResources stage)
     {
         var copy = (PixelInputInfo)MemberwiseClone();

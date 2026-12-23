@@ -66,6 +66,22 @@ internal struct DrawState
         BaseVertexUserData = baseVertexUserData;
     }
 
+    public static void CopyBound(ref DrawState destination, in DrawState source)
+    {
+        destination.Targets = source.Targets;
+        var count = (int)source.ColorCount;
+        ((ReadOnlySpan<ColorTargetState>)source.Colors)[..count].CopyTo((Span<ColorTargetState>)destination.Colors);
+        destination.ColorCount = source.ColorCount;
+        destination.Depth = source.Depth;
+        destination.DepthResolved = source.DepthResolved;
+        destination.WritesStencil = source.WritesStencil;
+        destination.PixelActive = source.PixelActive;
+        destination.Rendering = source.Rendering;
+        destination.Programs = source.Programs;
+        destination.StartInstanceUserData = source.StartInstanceUserData;
+        destination.BaseVertexUserData = source.BaseVertexUserData;
+    }
+
     public static ReadOnlySpan<ColorTargetState> BoundColors(ref DrawState state) =>
         ((ReadOnlySpan<ColorTargetState>)state.Colors)[..(int)state.ColorCount];
 }
@@ -112,6 +128,7 @@ internal sealed class ResolvedDraw
     public GpuPrimitiveTopology Topology;
     public bool PrimitiveRestart;
     public GuestPrimitiveType PrimitiveType;
+    public uint ObjectId;
     public DrawEmission Emission;
     public uint[]? IndirectOffsets;
     public uint IndirectBytes;
@@ -166,10 +183,11 @@ internal sealed class ResolvedDraw
         TargetsResolved = source.TargetsResolved;
         SubmitId = source.SubmitId;
         Draw = source.Draw;
-        State = source.State;
+        DrawState.CopyBound(ref State, in source.State);
         Topology = source.Topology;
         PrimitiveRestart = source.PrimitiveRestart;
         PrimitiveType = source.PrimitiveType;
+        ObjectId = source.ObjectId;
         Emission = source.Emission;
         Index = source.Index;
         TessellationIndexAddress = source.TessellationIndexAddress;
@@ -189,15 +207,21 @@ internal sealed class ResolvedDraw
         IndexedTrace = source.IndexedTrace;
         PacketAddress = source.PacketAddress;
         Clear = source.Clear;
-        ResolveSource = source.ResolveSource;
-        ResolveDestination = source.ResolveDestination;
-        CopyRead = source.CopyRead;
-        CopyWrite = source.CopyWrite;
-        CopyReadFormat = source.CopyReadFormat;
-        CopyWriteFormat = source.CopyWriteFormat;
-        CopyExtent = source.CopyExtent;
-        CopyAspects = source.CopyAspects;
-        TargetCopyFieldsWritten = source.TargetCopyFieldsWritten;
+        // Only the resolve and copy kinds write these, and flag it. The flag is only ever raised here: a record that held
+        // such fields before keeps it, so its next Reset still clears them.
+        if (source.TargetCopyFieldsWritten)
+        {
+            ResolveSource = source.ResolveSource;
+            ResolveDestination = source.ResolveDestination;
+            CopyRead = source.CopyRead;
+            CopyWrite = source.CopyWrite;
+            CopyReadFormat = source.CopyReadFormat;
+            CopyWriteFormat = source.CopyWriteFormat;
+            CopyExtent = source.CopyExtent;
+            CopyAspects = source.CopyAspects;
+            TargetCopyFieldsWritten = true;
+        }
+
         TessellationHull = source.TessellationHull;
         MustExecute = source.MustExecute;
         RepeatableArguments = source.RepeatableArguments;
@@ -222,6 +246,7 @@ internal sealed class ResolvedDraw
         Topology = default;
         PrimitiveRestart = false;
         PrimitiveType = default;
+        ObjectId = 0;
         Emission = default;
         IndirectOffsets = null;
         IndirectBytes = 0;
@@ -268,7 +293,20 @@ internal sealed class ResolvedDraw
 internal readonly record struct ConstantFillCandidate(ulong Address, ulong Size, uint Value);
 internal readonly record struct HtileDepthClear(ulong Address, ulong Size, float Depth);
 
-internal readonly record struct BoundedCopyCandidate(ulong Destination, ulong Source, ulong Modulus, ulong Words);
+internal readonly record struct BoundedCopyCandidate(ulong Destination, ulong Source, ulong Modulus, ulong Words)
+{
+    // The longest word copy a host makes in place of the kernel (IRenderHost.TryCopyWordsOnHost, TryPostWordCopy): 16 MiB.
+    internal const ulong MaxHostCopyWords = 4 * 1024 * 1024;
+
+    // A copy of at least 1 MiB of distinct words between disjoint ranges runs as the guest's own dispatch: on the device
+    // it is cheaper than staging the source and writing the destination through the host.
+    internal bool LargeLinearCopy =>
+        Words is >= 262144 and <= MaxHostCopyWords &&
+        Modulus >= Words && Modulus <= MaxHostCopyWords &&
+        Source != 0 && Destination != 0 && ((Source | Destination) & 3) == 0 &&
+        Math.Max(Source, Destination) <= ulong.MaxValue - Words * sizeof(uint) &&
+        Math.Max(Source, Destination) - Math.Min(Source, Destination) >= Words * sizeof(uint);
+}
 
 internal sealed class ResolvedDispatch
 {
@@ -324,15 +362,21 @@ internal sealed class ResolvedDispatch
     public KernelFillCandidate? BoundedFill;
     public HtileDepthClear? MaskedHtileClear;
     public BoundedCopyCandidate? BoundedCopy;
+    public bool DeviceCopy;
     public ComputeImageClear? ImageClear;
     public ImageFillCandidate? ImageFill;
+    // The HTile range a masked fill clears the depth of (RenderExecutor.DecodeHtileDepthClear).
+    public (ulong Address, ulong Size)? HtileDepthClear;
     public bool HasStorageWrites;
+    // The guest waits and completion releases the stream passed before this dispatch (RenderExecutor.NoteGuestSync).
+    public long GuestSyncs;
 
     public ReadOnlySpan<MetadataClearProbe> MetadataClear => MetadataClearBuffer.AsSpan(0, MetadataClearCount);
 
     public void Reset()
     {
         Sequence = 0;
+        GuestSyncs = 0;
         Debug = default;
         Skipped = false;
         SubmitId = 0;
@@ -357,8 +401,10 @@ internal sealed class ResolvedDispatch
         BoundedFill = null;
         MaskedHtileClear = null;
         BoundedCopy = null;
+        DeviceCopy = false;
         ImageClear = null;
         ImageFill = null;
+        HtileDepthClear = null;
         HasStorageWrites = false;
     }
 }

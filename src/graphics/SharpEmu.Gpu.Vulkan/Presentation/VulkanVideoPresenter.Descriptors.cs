@@ -10,6 +10,7 @@ using SharpEmu.Gpu.Vulkan.Scheduling;
 namespace SharpEmu.Gpu.Vulkan.Presentation;
 
 using System.IO.Hashing;
+using System.Runtime.InteropServices;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Agc;
@@ -27,6 +28,9 @@ using VkBuffer = Silk.NET.Vulkan.Buffer;
 // This partial binds the resources of one stage: storage buffers, images, samplers and push data.
 internal static unsafe partial class VulkanVideoPresenter
 {
+    [Flags]
+    private enum WindowProof { None = 0, Narrowed = 1, Unknown = 2 }
+
     // The shader bounds a storage binding in whole dwords (OpArrayLength), so the view ends on a dword: a 16-bit element
     // in the binding's last partial dword stays in range. A view that would not fit ends on the dword before, which
     // ArrayLength leaves out as well, so robustBufferAccess2 bounds a dword where ArrayLength does; under four bytes it
@@ -606,6 +610,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             stage.WriteDispatchThreadLimits(shaderData);
             stage.WriteMeshDrawParameters(shaderData);
+            stage.WriteObjectId(shaderData);
             stage.WriteTessellationData(shaderData);
             stage.WriteCallData(shaderData);
             return shaderData;
@@ -1059,8 +1064,12 @@ internal static unsafe partial class VulkanVideoPresenter
             _presenter.PooledTextures.Enqueue(texture);
         }
 
-        // A float view overrides integer views. Unpaired and movie-only samplers stay unclassified.
-        private static void ClassifySamplerViews(ShaderResourceInfo info, TextureResource[] images, byte[] classes)
+        // A float view overrides integer views (bit 1 integer, bit 2 float); bit 4 marks a paired view whose format cannot be
+        // min/max filtered. Unpaired and movie-only samplers stay unclassified.
+        internal const byte UnfilterableMinmaxView = 4;
+
+        private static void ClassifySamplerViews(ShaderResourceInfo info, TextureResource[] images, byte[] classes,
+            Func<Format, bool> minmaxFilterable)
         {
             Array.Clear(classes);
             if (classes.Length == 0) return;
@@ -1071,13 +1080,17 @@ internal static unsafe partial class VulkanVideoPresenter
                     continue;
                 }
 
-                classes[pair.Sampler] |= ViewFormatRules.IsIntegerFormat(images[pair.Image].Request.View.Format)
-                    ? (byte)1 : (byte)2;
+                var format = images[pair.Image].Request.View.Format;
+                classes[pair.Sampler] |= ViewFormatRules.IsIntegerFormat(format) ? (byte)1 : (byte)2;
+                if (!minmaxFilterable(format.ToVk()))
+                {
+                    classes[pair.Sampler] |= UnfilterableMinmaxView;
+                }
             }
         }
 
         private Sampler ResolveSampler(SamplerResource sampler, uint[] words, ShaderProgramInfo program, int index, ShaderStageResources stage,
-            bool integerView)
+            bool integerView, bool minmaxFilterable)
         {
             if (words.Length < 4)
             {
@@ -1113,7 +1126,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     $"user_data=[{string.Join(",", stage.Resources.UserData.Select(word => $"{word:X8}"))}]");
             }
 
-            return _samplerStore.GetSampler(descriptor, integerView, sampler.DepthCompare);
+            return _samplerStore.GetSampler(descriptor, integerView, sampler.DepthCompare, minmaxFilterable);
         }
 
         // The guest textures the movie path matches; built only while a decoded frame is active.
@@ -1283,11 +1296,12 @@ internal static unsafe partial class VulkanVideoPresenter
             try
             {
                 using var samplerProfile = DescriptorStallProfile.Measure(DescriptorStallProfile.Operation.ResolveSamplers, program.Hash, info.Buffers.Count, info.Images.Count, info.Samplers.Count);
-                ClassifySamplerViews(info, descriptors.Images, samplerClasses);
+                ClassifySamplerViews(info, descriptors.Images, samplerClasses, _presenter._deviceInfo.SupportsMinmaxFiltering);
                 for (var index = 0; index < info.Samplers.Count; index++)
                 {
+                    var classes = samplerClasses[index];
                     descriptors.Samplers[index] = ResolveSampler(info.Samplers[index], snapshot.Samplers[index], program, index, stage,
-                        samplerClasses[index] == 1);
+                        (classes & 3) == 1, (classes & UnfilterableMinmaxView) == 0);
                 }
             }
             finally
@@ -1417,7 +1431,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if ((found && !range.Written) || !range.Planned || range.Size == 0 ||
                     range.Base >= PageOwnerTable.AddressSpaceSize || range.Size > PageOwnerTable.AddressSpaceSize - range.Base ||
-                    (!range.Written && !CanReadDeviceAddressRange(range.Base)))
+                    ((!range.Written || _preparation is { GpuCountedDispatch: true }) && !CanReadDeviceAddressRange(range.Base)))
                 {
                     continue;
                 }
@@ -1721,6 +1735,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (windowed)
                     {
                         Requests.BdaWindows.AddRange(_bdaWindows);
+                        Requests.FiniteProof |= CollectFiniteWindows(preparation, Requests.FiniteWindows);
                     }
                     else
                     {
@@ -1754,11 +1769,84 @@ internal static unsafe partial class VulkanVideoPresenter
             if (windowed)
             {
                 GuestBufferCache.ClipSpansToWindows(spans, _bdaWindows, _bdaWindowSpans);
-                _bufferCache.PrepareWindowedBda(_bdaWindowSpans, GuestBufferCache.MappingKey(_bdaWindowSpans), _bdaSpanMapping);
+                _finiteWindows.Clear();
+                var proof = CollectFiniteWindows(preparation, _finiteWindows);
+                if (proof == WindowProof.Unknown && BoundedDeviceAddressReads && !preparation.WritesDeviceAddresses &&
+                    preparation.Stages.Count == 1 && preparation.Stages[0] is { CallRecordRanges.Length: 0 } stage &&
+                    stage.Stage.Resources.DeviceAddressRanges is { Length: 2 } ranges)
+                {
+                    _finiteWindows.Clear();
+                    if (ActiveAddressWindows.TryAppend(stage.Program, ranges, stage.Stage.Resources.FlattenedResourceTable,
+                        _finiteWindows, out var narrower, mixed: true) && narrower)
+                        proof = WindowProof.Narrowed;
+                }
+                PrepareWindows(_bdaWindowSpans, _bdaSpanMapping, _finiteWindows, proof);
                 return;
             }
 
             _bufferCache.PrepareBda(spans, _bdaSpanMapping);
+        }
+
+        private readonly List<(ulong Start, ulong End)> _finiteWindows = [];
+        private readonly List<GuestSpan> _finiteMapped = [];
+
+        private static WindowProof CollectFiniteWindows(RenderPreparation preparation, List<(ulong Start, ulong End)> windows)
+        {
+            if (!BoundedDeviceAddressReads || preparation.WritesDeviceAddresses) return WindowProof.Unknown;
+            var proof = WindowProof.None;
+            foreach (var stage in preparation.Stages)
+            {
+                var program = stage.Program;
+                if (!program.UsesDeviceAddresses) continue;
+                var ranges = stage.Stage.Resources.DeviceAddressRanges;
+                if (stage.CallRecordRanges.Length != 0 || program.Plan is not { } plan || ranges.Length != plan.DeviceAddressRanges.Count)
+                    return WindowProof.Unknown;
+                for (var index = 0; index < ranges.Length; index++)
+                {
+                    var range = ranges[index];
+                    if (range.Handle != index || !SnapshotAddressWindows.MatchesBase(program, range, stage.ShaderData, stage.Stage.Resources.FlattenedResourceTable))
+                    {
+                        if (index == 0 && program.Stage == ShaderStageKind.Compute &&
+                            ActiveAddressWindows.TryAppend(program, ranges, stage.Stage.Resources.FlattenedResourceTable, windows, out var narrowed))
+                        {
+                            if (narrowed) proof |= WindowProof.Narrowed;
+                            break;
+                        }
+                        return WindowProof.Unknown;
+                    }
+                    if (!program.DeviceAddressReadsWindowed || range.Size < DeviceAddressRangePlanner.MaxRangeBytes)
+                    {
+                        if (range.Size != 0) windows.Add((range.Base, range.Base + range.Size));
+                        continue;
+                    }
+                    if (FiniteAddressWindows.ForHandle(program.Plan, range.Handle) is { } bands &&
+                        plan.DeviceAddressWindowBytes == program.DeviceAddressWindowBytes)
+                    {
+                        foreach (var band in bands) windows.Add((range.Base + band.Address, range.Base + band.End));
+                        proof |= WindowProof.Narrowed;
+                    }
+                    else if (SnapshotAddressWindows.TryAppend(program, range.Handle,
+                        range.Base, stage.ShaderData, stage.Stage.Resources.FlattenedResourceTable, windows))
+                        proof |= WindowProof.Narrowed;
+                    else windows.Add((range.Base, range.Base + program.DeviceAddressWindowBytes));
+                }
+            }
+            return proof;
+        }
+
+        internal void PrepareWindows(List<GuestSpan> wide, ulong mapping, List<(ulong Start, ulong End)> windows, WindowProof proof)
+        {
+            var key = GuestBufferCache.MappingKey(wide);
+            if (proof == WindowProof.Narrowed && GuestGpuMemoryHook.TraceAddress == 0)
+            {
+                GuestBufferCache.ClipSpansToWindows(wide, windows, _finiteMapped);
+                if (!CollectionsMarshal.AsSpan(wide).SequenceEqual(CollectionsMarshal.AsSpan(_finiteMapped)))
+                {
+                    _bufferCache.PrepareFiniteWindowedBda(wide, key, mapping, _finiteMapped);
+                    return;
+                }
+            }
+            _bufferCache.PrepareWindowedBda(wide, key, mapping);
         }
 
         // Every device-address stage is bounded, with ranges that pass the bounded checks, or windowed, with planned read-only
@@ -2331,6 +2419,14 @@ internal static unsafe partial class VulkanVideoPresenter
                     continue;
                 }
 
+                // A dispatch of counts only the GPU knows may run no group (the indirect guard zeroes counts past the device's),
+                // so a range that starts unmapped binds nothing, written or not, instead of failing the dispatch before the GPU
+                // decides whether it runs. The page table drops the loads and stores a running shader makes there.
+                if (_preparation is { GpuCountedDispatch: true } && !CanReadDeviceAddressRange(range.Base))
+                {
+                    continue;
+                }
+
                 if (range.Base >= PageOwnerTable.AddressSpaceSize || range.Size > PageOwnerTable.AddressSpaceSize - range.Base)
                 {
                     throw SubmissionScheduler.Fatal($"A device-address range is outside the cache: handle={range.Handle} base=0x{range.Base:X16} size=0x{range.Size:X} hash=0x{program.Hash:X16}.");
@@ -2489,7 +2585,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     if (_worker)
                     {
-                        StopBeforePendingMetadataWrite(binding.Request, binding.CachedImage);
+                        StopBeforePendingMetadataWrite(binding.Request, binding.CachedImage, binding.ImageIdentifier);
                         Requests.AddImageUse(binding.ImageIdentifier, binding.CachedImage, binding.Request);
                     }
 
@@ -2865,6 +2961,14 @@ internal static unsafe partial class VulkanVideoPresenter
                                         ? throw Serial("device address fallback", resumable: true)
                                         : _bufferCache.DeviceAddressFallbackBuffer;
                                     bufferInfos[bufferIndex++] = new DescriptorBufferInfo { Buffer = fallback.Handle, Offset = 0, Range = fallback.Size };
+                                    break;
+                                }
+                                case DescriptorBindingKind.LocalDataShareSpill:
+                                {
+                                    // Reserved for this dispatch before its bindings (ReserveLocalDataShareSpill).
+                                    var slots = _bufferCache.LocalDataShareSpill ??
+                                        throw SubmissionScheduler.Fatal($"The LDS slots were not reserved: hash=0x{program.Hash:X16}.");
+                                    bufferInfos[bufferIndex++] = new DescriptorBufferInfo { Buffer = slots.Handle, Offset = 0, Range = slots.Size };
                                     break;
                                 }
                                 case DescriptorBindingKind.DeviceAddressPageTable:

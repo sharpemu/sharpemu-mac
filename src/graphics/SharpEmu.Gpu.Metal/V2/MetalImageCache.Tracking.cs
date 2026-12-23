@@ -1945,6 +1945,7 @@ internal sealed partial class MetalImageCache
                 ClearMask = RegisteredHtileClearMaskLocked(address, in description, "none"),
                 Size = description.Metadata.Range.Size,
                 SliceCount = description.Resources.Layers,
+                HasStencil = description.HasStencil,
             };
             _surfaceMetadata.Add(address, registered);
             NoteHtileClearPendingLocked();
@@ -1969,6 +1970,7 @@ internal sealed partial class MetalImageCache
         {
             metadata.Size = description.Metadata.Range.Size;
             metadata.SliceCount = description.Resources.Layers;
+            metadata.HasStencil = description.HasStencil;
             ApplyMaskedHtileDepthClearLocked(address, metadata);
         }
     }
@@ -2066,6 +2068,26 @@ internal sealed partial class MetalImageCache
             NoteHtileClearPendingLocked();
         }
 
+        return true;
+    }
+
+    /// <summary>
+    /// A dispatch read and rewrote the HTile words at [address, address + size) in place so that every tile's ZMask is zero:
+    /// the depth surface behind them loads as cleared at its next bind, with the clear value its target has then. Not for a
+    /// surface with stencil, whose words say more than the depth, and not for a fill that leaves some of the words.
+    /// </summary>
+    public bool ClearRewrittenHtile(ulong address, ulong size)
+    {
+        using var held = _lock.Hold();
+        if (!_surfaceMetadata.TryGetValue(address, out var found) || found.Kind != SurfaceMetadataKind.HTile ||
+            found.Invalidated || found.HasStencil || found.Size == 0 || size < found.Size)
+        {
+            return false;
+        }
+
+        _maskedHtileDepthClears.Remove(address);
+        found.ClearMask = uint.MaxValue;
+        NoteHtileClearPendingLocked();
         return true;
     }
 

@@ -27,6 +27,9 @@ public static partial class AjmExports
     // SceAjmDecAt9InitializeParameters { uint8_t configData[4]; uint32_t reserved; }.
     private const int Atrac9InitializeParametersBytes = 8;
 
+    // The channel count, sample rate and channel mapping AjmOpusDecoder.Initialize reads.
+    private const int OpusInitializeParametersBytes = 12;
+
     // SceAjmSidebandResampleInfo { float ratio; int32_t samples; uint32_t reserved[8]; }.
     private const int AjmSidebandResampleInfoBytes = 40;
 
@@ -114,16 +117,25 @@ public static partial class AjmExports
         var gaplessBytes = (flags & AjmJobSidebandFlagGaplessDecode) != 0
             ? AjmSidebandGaplessDecodeBytes
             : 0;
-        var initializeBytes = (flags & AjmJobControlFlagInitialize) != 0 && instance.Codec == Atrac9CodecType
-            ? Atrac9InitializeParametersBytes
+        var initializeBytes = (flags & AjmJobControlFlagInitialize) == 0 ? 0
+            : instance.Opus is not null ? OpusInitializeParametersBytes
+            : instance.Codec == Atrac9CodecType ? Atrac9InitializeParametersBytes
             : 0;
-        if (inputSize < (ulong)(gaplessBytes + initializeBytes))
+        // Ghost of Yotei initializes ATRAC9 voices with a 16-byte sideband: eight bytes shaped like the gapless
+        // section, then the parameters. Without the gapless flag that section is skipped, not applied. Only the size
+        // tells the two layouts apart: the section can start with the config's own sync byte, 0xFE.
+        var skippedBytes = gaplessBytes == 0 && initializeBytes == Atrac9InitializeParametersBytes &&
+            inputSize >= AjmSidebandGaplessDecodeBytes + Atrac9InitializeParametersBytes
+            ? AjmSidebandGaplessDecodeBytes
+            : 0;
+        var parametersOffset = gaplessBytes + skippedBytes;
+        if (inputSize < (ulong)(parametersOffset + initializeBytes))
         {
             return Atrac9DecodeState.ResultInvalidParameter;
         }
 
-        Span<byte> input = stackalloc byte[AjmSidebandGaplessDecodeBytes + Atrac9InitializeParametersBytes];
-        input = input[..(gaplessBytes + initializeBytes)];
+        Span<byte> input = stackalloc byte[AjmSidebandGaplessDecodeBytes + OpusInitializeParametersBytes];
+        input = input[..(parametersOffset + initializeBytes)];
         if (input.Length != 0 && !ctx.Memory.TryRead(inputAddress, input))
         {
             return Atrac9DecodeState.ResultInvalidParameter;
@@ -134,17 +146,29 @@ public static partial class AjmExports
         {
             instance.Atrac9?.Reset();
             instance.Mp3?.Reset();
+            instance.Opus?.Reset();
         }
 
         var status = 0;
-        if (initializeBytes != 0 &&
-            !instance.Atrac9!.TryInitialize(input.Slice(gaplessBytes, 4)))
+        if (initializeBytes != 0)
         {
-            status = Atrac9DecodeState.ResultInvalidParameter;
+            var parameters = input.Slice(parametersOffset, initializeBytes);
+            if (instance.Opus is not null)
+            {
+                status = instance.Opus.Initialize(parameters);
+            }
+            else if (!instance.Atrac9!.TryInitialize(parameters[..4]))
+            {
+                status = Atrac9DecodeState.ResultInvalidParameter;
+            }
         }
 
         if (gaplessBytes != 0)
         {
+            instance.Opus?.SetGapless(
+                BinaryPrimitives.ReadUInt32LittleEndian(input),
+                BinaryPrimitives.ReadUInt16LittleEndian(input[4..]),
+                reset);
             instance.Atrac9?.SetGapless(
                 BinaryPrimitives.ReadUInt32LittleEndian(input),
                 BinaryPrimitives.ReadUInt16LittleEndian(input[4..]),

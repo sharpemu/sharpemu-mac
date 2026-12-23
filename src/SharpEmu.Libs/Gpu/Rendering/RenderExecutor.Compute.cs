@@ -65,6 +65,16 @@ public sealed partial class RenderExecutor
         (dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0 && indirectArgumentsAddress != 0 &&
         _host.ResolvesIndirectThreadDispatchOnGpu;
 
+    // The stream passed a wait on memory or released a completion. Each dispatch carries the count at its place in the
+    // stream, so the dispatch chain sees one between two dispatches whichever thread resolves and records them.
+    internal long GuestSyncs { get; private set; }
+
+    public void NoteGuestSync() => GuestSyncs++;
+
+    // The indirect dispatch operand the command processor kept for this packet, if it kept one: from the window the packet saw
+    // when the dispatch was deferred whole, from the interpreter's own window when it runs in place.
+    private byte[]? DispatchOperand => DeferredArguments is { } deferred ? deferred.Operand : IndirectArguments?.DispatchOperand;
+
     public void Dispatch(ulong submitId, RegisterBanks banks, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator, ulong indirectArgumentsAddress = 0)
     {
         if (SharpEmu.HLE.Diagnostics.DiagDelay.WorkerDispatch)
@@ -77,6 +87,7 @@ public sealed partial class RenderExecutor
         var compute = banks.Shader.Compute;
         var record = _pool.RentDispatch();
         record.MayOverlap = mayOverlap;
+        record.GuestSyncs = GuestSyncs;
         record.Debug = new DebugInformation(RecordedOperation.DispatchDirect, submitId, groupsX, groupsY, groupsZ, dispatchInitiator, compute.Address);
         record.Skipped = true;
         record.SubmitId = submitId;
@@ -127,7 +138,7 @@ public sealed partial class RenderExecutor
         // the GPU must not read the record, and the thread counts are known here, so they are converted below as counts
         // the CPU read are (a zero axis skips the dispatch).
         var keptThreads = false;
-        if (threadsOnGpu && (DeferredArguments is { } deferred ? deferred.Operand : IndirectArguments?.DispatchOperand) is { Length: >= 12 } kept)
+        if (threadsOnGpu && DispatchOperand is { Length: >= 12 } kept)
         {
             threadsOnGpu = false;
             keptThreads = true;
@@ -147,6 +158,13 @@ public sealed partial class RenderExecutor
 
             Interlocked.Increment(ref ZeroGroupSkips);
             TraceFrameDispatch(_host, "zero-sized", compute.Address, 0, groupsX, groupsY, groupsZ, indirectArgumentsAddress);
+            Record(record);
+            return;
+        }
+
+        if (!useThreadDimensions && ExceedsDeviceGroups(compute, groupsX, groupsY, groupsZ, indirectArgumentsAddress))
+        {
+            TraceFrameDispatch(_host, "past-device-limit", compute.Address, 0, groupsX, groupsY, groupsZ, indirectArgumentsAddress);
             Record(record);
             return;
         }
@@ -230,6 +248,33 @@ public sealed partial class RenderExecutor
 
         var input = computeProgram.Input;
         var program = input.Stage.Program ?? throw _host.Fatal($"The compute program is missing: shader=0x{compute.Address:X16}.");
+        if (indirectArgumentsAddress != 0 && program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.LocalDataShareSpill) is not null)
+        {
+            // A program whose LDS is in device memory binds a slot for each group it runs at once, so its host needs the
+            // group counts: GPU-written ones are read here (waiting for the GPU, as SHARPEMU_CPU_INDIRECT_DISPATCH does),
+            // and the dispatch is recorded as a direct one of those counts.
+            Span<byte> words = stackalloc byte[3 * sizeof(uint)];
+            if (DispatchOperand is { Length: >= 3 * sizeof(uint) } fetched)
+            {
+                fetched.AsSpan(0, words.Length).CopyTo(words);
+            }
+            else if (!_host.TryReadGuest(indirectArgumentsAddress, words))
+            {
+                throw _host.Fatal($"The indirect dispatch arguments cannot be read: address=0x{indirectArgumentsAddress:X16} shader=0x{compute.Address:X16}.");
+            }
+
+            _pool.Return(record);
+            Dispatch(submitId, banks, BitConverter.ToUInt32(words), BitConverter.ToUInt32(words[4..]), BitConverter.ToUInt32(words[8..]),
+                dispatchInitiator | (mayOverlap ? DispatchMayOverlapBit : 0));
+            return;
+        }
+
+        if (indirectArgumentsAddress == 0 && NeedsTooManySpillChunks(input, program, compute, groupsX, groupsY, groupsZ, dispatchInitiator))
+        {
+            Record(record);
+            return;
+        }
+
         if (Diagnostics.DccWriterTrace.Enabled)
         {
             Diagnostics.DccWriterTrace.CurrentProgram = program.Hash;
@@ -258,11 +303,11 @@ public sealed partial class RenderExecutor
 
             record.ConstantFill = DecodeConstantFill(input, groupsX, groupsY, groupsZ);
             record.BoundedFill = DecodeBoundedFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.MaskedHtileClear = DecodeMaskedHtileClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.ImageFill = DecodeImageFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            if (record.BoundedCopy is { } wordCopy && PostedWordCopyEnabled &&
+            record.DeviceCopy = PostedWordCopyEnabled && record.BoundedCopy is { LargeLinearCopy: true };
+            if (!record.DeviceCopy && record.BoundedCopy is { } wordCopy && PostedWordCopyEnabled &&
                 _host.TryPostWordCopy(wordCopy.Destination, wordCopy.Source, wordCopy.Modulus, wordCopy.Words))
             {
                 // A store at the stream position in its place: a dispatch resolved ahead of it does not stand.
@@ -272,9 +317,18 @@ public sealed partial class RenderExecutor
                 record.BoundedFill = null;
                 record.BoundedCopy = null;
                 record.ImageClear = null;
+                record.ImageFill = null;
                 Record(record);
                 return;
             }
+        }
+
+        // Not consumers: what the recorder notes about the depth image once this dispatch has run, so one that suspended on
+        // its pipeline is decoded again for its retry.
+        if (indirectArgumentsAddress == 0)
+        {
+            record.MaskedHtileClear = DecodeMaskedHtileClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+            record.HtileDepthClear = DecodeHtileDepthClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
         }
 
         if (useThreadDimensions && !threadsOnGpu && !gpuThreadCounts)
@@ -318,13 +372,124 @@ public sealed partial class RenderExecutor
         record.ThreadsOnGpu = threadsOnGpu;
         record.GpuThreadCounts = gpuThreadCounts;
         record.HasStorageWrites = hasStorageWrites;
-        var resources = input.Stage.Resources;
-        Diagnostics.DispatchRunTally.NoteResolved(computeProgram.Program.Id, resources.Images, resources.Samplers, program.Bindings?.UsesTableBlock == true,
-            program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.GlobalDataShare) is not null,
-            record.MetadataClearCount != 0 || record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null ||
-            record.ImageClear is not null || record.ImageFill is not null,
-            computeProgram.KnownWrite is not null);
+        if (RenderPhaseProfile.Enabled)
+        {
+            var resources = input.Stage.Resources;
+            Diagnostics.DispatchRunTally.NoteResolved(computeProgram.Program.Id, resources.Images, resources.Samplers, program.Bindings?.UsesTableBlock == true,
+                program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.GlobalDataShare) is not null,
+                record.MetadataClearCount != 0 || record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null ||
+                record.ImageClear is not null || record.ImageFill is not null,
+                computeProgram.KnownWrite is not null);
+        }
+
         Record(record);
+    }
+
+    // Group counts the CPU knows (a direct dispatch's, or the fetched record an indirect one reads) past the device's
+    // maxComputeWorkGroupCount on any physical axis run nothing, as the indirect argument guard runs nothing for the
+    // counts only the GPU knows: decided before the program is resolved, so nothing of the dispatch is evaluated,
+    // decoded, consumed, bound or recorded. Thread counts are not group counts: their groups are clamped instead
+    // (RenderRecorder.DeviceGroups), as the GPU thread count conversion clamps them.
+    private bool ExceedsDeviceGroups(ComputeStageRegisters compute, uint groupsX, uint groupsY, uint groupsZ, ulong indirectArgumentsAddress)
+    {
+        if (indirectArgumentsAddress != 0)
+        {
+            if (DispatchOperand is not { Length: >= 3 * sizeof(uint) } fetched)
+            {
+                return false;
+            }
+
+            (groupsX, groupsY, groupsZ) = (BitConverter.ToUInt32(fetched, 0), BitConverter.ToUInt32(fetched, 4), BitConverter.ToUInt32(fetched, 8));
+        }
+
+        var physical = PhysicalGroups(compute, groupsX, groupsY, groupsZ, _host.RunsYOnlyGroupsOnX);
+        var max = _host.MaxComputeWorkGroupCount;
+        if (!ShaderCompiler.LocalDataShareSpill.ExceedsDevice(physical.X, physical.Y, physical.Z, max))
+        {
+            return false;
+        }
+
+        WarnDispatchLimit(
+            $"Groups {physical.X}x{physical.Y}x{physical.Z} past the device's group count {max.X}x{max.Y}x{max.Z} run nothing: shader=0x{compute.Address:X16}");
+        return true;
+    }
+
+    // The physical axes of a dispatch's groups from its registers, as RenderRecorder.PhysicalGroups takes them from the
+    // resolved program's input (ComputeStageInputResolver: the thread sizes' low 16 bits and the group ID enables).
+    // runsYOnlyGroupsOnX: IRenderHost.RunsYOnlyGroupsOnX.
+    internal static (uint X, uint Y, uint Z) PhysicalGroups(ComputeStageRegisters compute, uint groupsX, uint groupsY, uint groupsZ,
+        bool runsYOnlyGroupsOnX)
+    {
+        Span<int> axisOrder = stackalloc int[3];
+        RenderRecorder.GroupAxisOrder(compute.ThreadsX & 0xFFFFu, compute.ThreadsY & 0xFFFFu, compute.ThreadsZ & 0xFFFFu,
+            compute.ThreadGroupIdXEnable, compute.ThreadGroupIdYEnable, compute.ThreadGroupIdZEnable, runsYOnlyGroupsOnX, axisOrder);
+        Span<uint> logical = [groupsX, groupsY, groupsZ];
+        Span<uint> physical = stackalloc uint[3];
+        for (var axis = 0; axis < 3; axis++)
+        {
+            physical[axisOrder[axis]] = logical[axis];
+        }
+
+        return (physical[0], physical[1], physical[2]);
+    }
+
+    // Whether a direct dispatch's group counts are past the device's (the deferred runs leave such a dispatch to Dispatch).
+    // Only a host with a resolve pool defers dispatch runs, and its programs run a Y-only program's groups on X.
+    internal static bool ExceedsDeviceGroups(ComputeStageRegisters compute, uint dispatchInitiator, uint groupsX, uint groupsY, uint groupsZ,
+        (uint X, uint Y, uint Z) max, bool runsYOnlyGroupsOnX = true)
+    {
+        if ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0)
+        {
+            return false;
+        }
+
+        var physical = PhysicalGroups(compute, groupsX, groupsY, groupsZ, runsYOnlyGroupsOnX);
+        return ShaderCompiler.LocalDataShareSpill.ExceedsDevice(physical.X, physical.Y, physical.Z, max);
+    }
+
+    // A direct dispatch of a program whose LDS is in device memory runs its groups in chunks of the slots it binds; one
+    // that needs more chunks than a dispatch records (LocalDataShareSpill.MaxChunks) runs nothing, decided before anything
+    // of it is decoded, posted, consumed, reserved or recorded (RenderRecorder checks the same count before it reserves).
+    private bool NeedsTooManySpillChunks(ComputeInputInfo input, ShaderProgramInfo program, ComputeStageRegisters compute,
+        uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)
+    {
+        if (program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.LocalDataShareSpill) is null)
+        {
+            return false;
+        }
+
+        if ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0)
+        {
+            groupsX = GroupsFromThreads(groupsX, compute.ThreadsX);
+            groupsY = GroupsFromThreads(groupsY, compute.ThreadsY);
+            groupsZ = GroupsFromThreads(groupsZ, compute.ThreadsZ);
+        }
+
+        var physical = RenderRecorder.PhysicalGroups(input, groupsX, groupsY, groupsZ, _host.RunsYOnlyGroupsOnX);
+        var groups = ShaderCompiler.LocalDataShareSpill.ClampGroups(physical.X, physical.Y, physical.Z, _host.MaxComputeWorkGroupCount);
+        var slots = ShaderCompiler.LocalDataShareSpill.Slots(ShaderCompiler.LocalDataShareSpill.GroupCount(groups.X, groups.Y, groups.Z),
+            _host.LocalDataShareSpillCapacity);
+        var chunks = ShaderCompiler.LocalDataShareSpill.ChunkCount(groups.X, groups.Y, groups.Z, slots);
+        if (chunks <= ShaderCompiler.LocalDataShareSpill.MaxChunks)
+        {
+            return false;
+        }
+
+        RenderRecorder.WarnLocalDataShareSpill($"groups {groups.X}x{groups.Y}x{groups.Z} need {chunks} chunks of {slots} slots, " +
+            $"past {ShaderCompiler.LocalDataShareSpill.MaxChunks}, and run nothing: shader=0x{compute.Address:X16}");
+        return true;
+    }
+
+    private static long _dispatchLimitWarnings;
+
+    // Rate-limited: the first dispatch past a device limit and each one that doubles their count are reported.
+    internal static void WarnDispatchLimit(string message)
+    {
+        var count = Interlocked.Increment(ref _dispatchLimitWarnings);
+        if ((count & (count - 1)) == 0)
+        {
+            Console.Error.WriteLine($"[GPU][WARN][DISPATCH_LIMIT] {message}: dispatches={count}.");
+        }
     }
 
     // Whether a direct dispatch runs no group (Dispatch records it skipped).
@@ -343,6 +508,11 @@ public sealed partial class RenderExecutor
         record.Skipped = true;
         record.SubmitId = submitId;
         record.ShaderAddress = compute.Address;
+        if ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) == 0 && ExceedsDeviceGroups(compute, groupsX, groupsY, groupsZ, 0))
+        {
+            return record;
+        }
+
         if (computeProgram.ImageCopy is not null || computeProgram.Consumed || !computeProgram.Available || computeProgram.KnownWrite is not null)
         {
             if (!serialOnly)
@@ -384,6 +554,11 @@ public sealed partial class RenderExecutor
             }
         }
 
+        if (NeedsTooManySpillChunks(input, program, compute, groupsX, groupsY, groupsZ, dispatchInitiator))
+        {
+            return record;
+        }
+
         // As Dispatch decodes it (a program with an exclusive or is never a metadata clear here).
         if ((ulong)groupsX * groupsY * groupsZ >= MetadataClearMinimumGroups)
         {
@@ -396,6 +571,7 @@ public sealed partial class RenderExecutor
         record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
         record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
         record.ImageFill = DecodeImageFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+        record.HtileDepthClear = DecodeHtileDepthClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
         if (!serialOnly && (record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null ||
                             record.ImageClear is not null || record.ImageFill is not null || record.MaskedHtileClear is not null))
         {
@@ -495,14 +671,8 @@ public sealed partial class RenderExecutor
             // A completed compile whose pipeline is not ready yet polls with sleeps, as no compile does: the wait never spins.
             if (completion() is { IsCompleted: false } task)
             {
-                try
-                {
-                    task.Wait(TimeSpan.FromSeconds((double)left / System.Diagnostics.Stopwatch.Frequency));
-                }
-                catch (AggregateException)
-                {
-                    // A failed compile surfaces where the pipeline is taken, as for an unlinked dispatch.
-                }
+                // A failed compile surfaces where the pipeline is taken, as for an unlinked dispatch.
+                VideoOut.HostWindowPump.Wait(task, TimeSpan.FromSeconds((double)left / System.Diagnostics.Stopwatch.Frequency));
             }
             else
             {
@@ -611,8 +781,9 @@ public sealed partial class RenderExecutor
             return 0;
         }
 
+        // (threads - 1) / size + 1 rounds up without overflow, as the GPU conversion does (SpirvDispatchThreads).
         var size = Math.Max(groupSize, 1u);
-        return (threads + size - 1) / size;
+        return (threads - 1) / size + 1;
     }
 
     // SHARPEMU_SKIP_CS and the live skip list: what the program contributes, by its absence.
@@ -689,6 +860,47 @@ public sealed partial class RenderExecutor
         }
 
         record.MetadataClearCount = anyWritten ? program.Buffers.Length : 0;
+    }
+
+    // AGC's masked fill (HtileMaskedFill) is a depth clear when it zeroes the ZMask (bits 3:0) of every HTile dword it
+    // stores, so every tile reads the clear value (DB_DEPTH_CLEAR), and it stores every record of its buffer: keep and
+    // set have no ZMask bit, the buffer's records are four raw dwords (32_32_32_32_UINT, identity selects, no swizzle),
+    // and the threads that run reach the last record (groups of 64 threads, or the thread count of a dispatch that counts
+    // threads). The host takes it only over a whole registered HTile. Any other fill (one that keeps the ZMask, keeps the
+    // depth, or reaches part of the buffer) is not a clear. Only a direct dispatch is decoded: the same kernel dispatched
+    // with GPU-read counts runs unrecognized, and its HTile stays as the kernel wrote it.
+    private (ulong Address, ulong Size)? DecodeHtileDepthClear(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)
+    {
+        const uint ZMask = 0xF;
+        const uint IdentitySelects = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+        var program = input.Stage.Program!;
+        var userData = input.Stage.Resources.UserData;
+        if (program.HtileMaskedFill is not { } fill || program.UserDataBase != 0 ||
+            fill.GroupScalarRegister != (uint)input.WorkgroupRegister || !input.GroupIdX || input.GroupIdY || input.GroupIdZ ||
+            input.ThreadsX != ImageClearWaveSize || input.ThreadsY != 1 || input.ThreadsZ != 1 || groupsY != 1 || groupsZ != 1 ||
+            Math.Max(fill.ResourceScalarRegister, Math.Max(fill.KeepScalarRegister, fill.SetScalarRegister)) + 4 > userData.Length)
+        {
+            return null;
+        }
+
+        var descriptor = BufferDescriptorWords.From(userData.AsSpan((int)fill.ResourceScalarRegister, 4));
+        if (descriptor.Stride != 4 * sizeof(uint) || descriptor.Format != BufferDescriptorWords.Format32x4UInt ||
+            descriptor.DestinationSelectXYZW != IdentitySelects || descriptor.SwizzleEnabled || descriptor.AddThreadId ||
+            descriptor.RecordCount == 0 || (ulong)groupsX * ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0 ? 1 : ImageClearWaveSize) <
+                descriptor.RecordCount)
+        {
+            return null;
+        }
+
+        for (var word = 0; word < 4; word++)
+        {
+            if ((userData[(int)fill.KeepScalarRegister + word] & ZMask) != 0 || (userData[(int)fill.SetScalarRegister + word] & ZMask) != 0)
+            {
+                return null;
+            }
+        }
+
+        return (descriptor.Address, (ulong)descriptor.RecordCount * descriptor.Stride);
     }
 
     // Recognizes a dispatch that fills one formatted buffer with a single value over every record.

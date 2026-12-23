@@ -66,7 +66,21 @@ internal sealed partial class MetalRenderHost
     // Tests: compares of a view because its epoch was old.
     internal long HeapEpochRevalidations { get; private set; }
 
-    internal void NoteHeapMemoryChanged() => _heapMemoryEpoch++;
+    internal void NoteHeapMemoryChanged()
+    {
+        _heapMemoryEpoch++;
+        _heapPointerEpoch++;
+    }
+
+    // Views whose records hold pointers to their descriptors (BindlessHeapDescriptor.PointeeOffset): the descriptors the
+    // held records lead to, and where a write to the table itself, not only to those descriptors, may have moved a pointer.
+    private readonly SharpEmu.HLE.GpuMemory.SpanSet _heapPointeeSpans = new();
+    private readonly List<(ulong Address, ulong Size)> _heapPointeeRanges = [];
+    private bool _heapPointeeSpansDirty;
+    private long _heapPointerEpoch;
+
+    // A pointer field the host could not read; no guest pointer has these bits.
+    private const ulong UnreadableHeapPointer = ulong.MaxValue;
 
     // Bytes from the heap base to the end of the last descriptor a view reads. A record's descriptor starts FieldOffset
     // into its stride (HeapView.DescriptorAddress), so the last one can end past Records * Stride.
@@ -77,8 +91,8 @@ internal sealed partial class MetalRenderHost
             return 0;
         }
 
-        var lastDescriptorEnd = (ulong)(view.Records - 1) * view.Stride + view.FieldOffset + heap.DescriptorBytes;
-        return Math.Max(lastDescriptorEnd, (ulong)view.Records * Math.Max(heap.Stride, heap.DescriptorBytes));
+        var lastDescriptorEnd = (ulong)(view.Records - 1) * view.Stride + view.FieldOffset + heap.FieldBytes;
+        return Math.Max(lastDescriptorEnd, (ulong)view.Records * Math.Max(heap.Stride, heap.FieldBytes));
     }
 
     // Worker: a command write or transfer of the stream landed on these bytes.
@@ -105,9 +119,71 @@ internal sealed partial class MetalRenderHost
         }
 
         size = Math.Min(size, ulong.MaxValue - address);
-        if (size != 0 && !_heapSpans.IsEmpty && _heapSpans.Overlaps(address, size))
+        if (size == 0)
+        {
+            return;
+        }
+
+        if (!_heapSpans.IsEmpty && _heapSpans.Overlaps(address, size))
+        {
+            NoteHeapMemoryChanged();
+            return;
+        }
+
+        if (_heapPointeeSpansDirty)
+        {
+            RebuildHeapPointeeSpans();
+        }
+
+        // The pointers are as they were: only the descriptors behind them are compared again.
+        if (!_heapPointeeSpans.IsEmpty && _heapPointeeSpans.Overlaps(address, size))
         {
             _heapMemoryEpoch++;
+        }
+    }
+
+    private void RebuildHeapPointeeSpans()
+    {
+        _heapPointeeSpansDirty = false;
+        _heapPointeeSpans.Clear();
+        var ranges = _heapPointeeRanges;
+        ranges.Clear();
+        foreach (var (region, scan) in _heapRecordScans)
+        {
+            foreach (var address in scan.Pointees)
+            {
+                if (address is not (0 or UnreadableHeapPointer))
+                {
+                    ranges.Add((address, region.Heap.DescriptorBytes));
+                }
+            }
+        }
+
+        // The scan covers image views; a sampler view, or any view with the scan off, watches the records it holds.
+        foreach (var (region, entries) in _heapRegionEntries)
+        {
+            if (region.Heap.PointeeOffset is null)
+            {
+                continue;
+            }
+
+            foreach (var entry in entries.Order)
+            {
+                if (entry.Pointee is not (0 or UnreadableHeapPointer))
+                {
+                    ranges.Add((entry.Pointee, region.Heap.DescriptorBytes));
+                }
+            }
+        }
+
+        // In address order, so a fragmented table does not shift the span set for every descriptor.
+        ranges.Sort(static (left, right) => left.Address.CompareTo(right.Address));
+        foreach (var (address, size) in ranges)
+        {
+            if (!_heapPointeeSpans.Contains(address, size))
+            {
+                _heapPointeeSpans.Add(address, size);
+            }
         }
     }
 
@@ -128,6 +204,8 @@ internal sealed partial class MetalRenderHost
         public uint Index;
         public BindlessHeapViewTable.Region? Region;
         public uint[] Words = [];
+        // Where the record's pointer leads, in a view whose records hold pointers.
+        public ulong Pointee;
         public bool Resolved;
         public ImageNumericClass NumericClass;
         public ResourceSlotIdentifier Image;
@@ -296,13 +374,13 @@ internal sealed partial class MetalRenderHost
     private void WriteHeapViews(ReadOnlySpan<BindlessHeapDescriptor> heaps, Span<uint> words)
     {
         var serial = SubmissionSerial;
-        var completed = CompletedSerial;
+        var completed = HeapCompletedSerialForTest ?? CompletedSerial;
         var frame = Interlocked.Read(ref _flips);
         for (var index = 0; index < heaps.Length; index++)
         {
             ref readonly var heap = ref heaps[index];
-            var region = (heap.Sampler ? _heapSamplerViews : _heapImageViews).Acquire(
-                heap, serial, completed, _heapRegionReleased!, out var moved, out var grownFrom, frame);
+            var table = heap.Sampler ? _heapSamplerViews : _heapImageViews;
+            var region = table.Acquire(heap, serial, completed, _heapRegionReleased!, out var moved, out var grownFrom, frame);
             if (region is not null && grownFrom is not null)
             {
                 CopyHeapEntries(grownFrom, region);
@@ -313,7 +391,28 @@ internal sealed partial class MetalRenderHost
                 }
             }
 
-            var view = region?.View ?? HeapView.None;
+            // The GPU reads the element table when a command runs, so an element a command not yet completed reads must not
+            // change under it. A small view the guest rewrote while such commands still read its run gets another run for
+            // this one (Fork); the old run keeps its textures for them.
+            var compared = false;
+            if (HeapEagerEnabled && region is { ReadByPending: true } && !moved && region.View.Records <= EagerHeapRecords &&
+                _heapRegionEntries.TryGetValue(region, out var pending) && HeapCompareDue(pending, serial))
+            {
+                if (!HeapRegionChanged(pending))
+                {
+                    compared = true;
+                }
+                else if (table.Fork(region, serial, completed, _heapRegionReleased!, out _, frame) is { } fork)
+                {
+                    // A new run is resolved whole below; one taken over from an idle view is compared as moved.
+                    HeapForks++;
+                    region = fork;
+                    moved = true;
+                }
+            }
+
+            // A run can hold more pointer records than this access's V# can read.
+            var view = region?.View.ForAccess(heap) ?? HeapView.None;
             words[index * (int)HeapView.DwordCount] = view.Word0;
             words[index * (int)HeapView.DwordCount + 1] = view.Word1;
             if (region is null)
@@ -326,6 +425,13 @@ internal sealed partial class MetalRenderHost
                 }
 
                 continue;
+            }
+
+            // A small access needs its descriptors before its first read, even when a longer V# shares the run: the records it
+            // can name are resolved, and the shared tail is left to its own users.
+            if (HeapEagerEnabled && view.Records is > 0 and <= EagerHeapRecords)
+            {
+                ResolveEagerHeapRecords(region, view.Records);
             }
 
             var scanned = !heap.Sampler && HeapScanEnabled;
@@ -355,14 +461,24 @@ internal sealed partial class MetalRenderHost
             }
 
             var stale = HeapEpochEnabled && entries.ValidatedEpoch != _heapMemoryEpoch;
-            if (moved || stale || serial - entries.ValidatedSerial >= HeapRevalidationSerials)
+            if (moved || HeapCompareDue(entries, serial))
             {
                 if (stale && !moved)
                 {
                     HeapEpochRevalidations++;
                 }
 
-                RevalidateHeapRegion(entries, serial);
+                if (compared)
+                {
+                    // Compared above, and no record changed: only the ones without a texture are looked at again.
+                    entries.ValidatedSerial = serial;
+                    entries.ValidatedEpoch = _heapMemoryEpoch;
+                    RetryUnresolvedHeapEntries(entries);
+                }
+                else
+                {
+                    RevalidateHeapRegion(entries, serial);
+                }
             }
 
             if (scanned)
@@ -376,6 +492,115 @@ internal sealed partial class MetalRenderHost
             }
         }
     }
+
+    // Views of at most this many records are resolved before their first read; a larger one, a title's texture heap of tens
+    // of thousands of records, resolves only the records the shaders mark and the ones the guest writes.
+    internal const uint EagerHeapRecords = 1024;
+
+    // SHARPEMU_METAL_V2_HEAP_EAGER=0: a small view's records wait for a shader's mark or a guest write, and a record the
+    // guest rewrites changes its element in place, also while commands not yet completed read it.
+    internal static readonly bool HeapEagerConfigured =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_HEAP_EAGER") != "0";
+
+    // Tests set them: the eager records, and the last submission the views count as completed.
+    internal bool HeapEagerEnabled { get; set; } = HeapEagerConfigured;
+
+    internal ulong? HeapCompletedSerialForTest { get; set; }
+
+    internal BindlessHeapViewTable HeapImageViews => _heapImageViews;
+
+    internal ulong HeapElementForTest(int slot, uint index) => ElementSpan(slot)[(int)index];
+
+    // Report counters (worker): elements made before a shader read them, and views given another run because commands not
+    // yet completed read the one they had.
+    internal long HeapEagerEntries, HeapForks;
+
+    // Whether the view's records are to be compared with the guest's: its memory may have changed, or they were not
+    // compared for a while.
+    private bool HeapCompareDue(HeapRegionEntries entries, ulong serial) =>
+        (HeapEpochEnabled && entries.ValidatedEpoch != _heapMemoryEpoch) || serial - entries.ValidatedSerial >= HeapRevalidationSerials;
+
+    // Gives the records an access can name an entry in each array the shaders have read the run through, or one of its
+    // shape before it (BindlessHeapViewTable.Region.Slots). A shape no shader has read yet waits for its first marks, which
+    // name the arrays. No shader has asked for these records either, so an image one is held to the record scan's rules
+    // (IsScanOnly): it takes only a T# the cache can make an image of, leaves the images the GPU writes as they are, and is
+    // dropped when it resolves to nothing, until a shader marks it.
+    private void ResolveEagerHeapRecords(BindlessHeapViewTable.Region region, uint records)
+    {
+        var slots = region.Slots;
+        var newSlots = (slots & ~region.ResolvedSlots) != 0;
+        if (slots == 0 || (!newSlots && records <= region.ResolvedRecords))
+        {
+            return;
+        }
+
+        for (var remaining = slots; remaining != 0; remaining &= remaining - 1)
+        {
+            var slot = BitOperations.TrailingZeroCount(remaining);
+            for (var record = 0u; record < records; record++)
+            {
+                var index = region.View.First + record;
+                if (_heapEntries.ContainsKey((slot, index)))
+                {
+                    continue;
+                }
+
+                _heapMarked[slot * (int)BindlessHeap.FeedbackWordsPerArray + (int)(index >> 5)] |= 1u << (int)(index & 31);
+                HeapEagerEntries++;
+                AddHeapEntry(slot, index, region, written: slot < BindlessHeap.ImageKinds.Length);
+            }
+        }
+
+        // The resolved records are complete in every resolved array, including any this access added.
+        region.ResolvedRecords = newSlots ? records : Math.Max(region.ResolvedRecords, records);
+        region.ResolvedSlots = slots;
+    }
+
+    // Whether a record of the view's entries no longer holds the words its entry was resolved from.
+    private bool HeapRegionChanged(HeapRegionEntries entries)
+    {
+        if (HeapBulkReadsActive && EntriesRegion(entries) is { Heap.PointeeOffset: null } region)
+        {
+            return HeapRegionChangedInRuns(entries, region);
+        }
+
+        Span<uint> words = stackalloc uint[8];
+        foreach (var entry in entries.Order)
+        {
+            if (!words[..ReadHeapRecord(entry, words)].SequenceEqual(entry.Words))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // A T# that had no texture when it was last looked at (its memory was not mapped) is looked at again.
+    private void RetryUnresolvedHeapEntries(HeapRegionEntries entries)
+    {
+        List<HeapEntry>? unresolved = null;
+        foreach (var entry in entries.Order)
+        {
+            if (!entry.Resolved && entry.Slot < BindlessHeap.ImageKinds.Length &&
+                HeapRecordClass(entry, entry.Words) != ImageNumericClass.Unsupported)
+            {
+                (unresolved ??= []).Add(entry);
+            }
+        }
+
+        foreach (var entry in unresolved ?? [])
+        {
+            if (_heapEntries.TryGetValue((entry.Slot, entry.Index), out var current) && ReferenceEquals(current, entry))
+            {
+                ResolveHeapEntry(entry);
+            }
+        }
+    }
+
+    // Every entry of a view's list holds that view's region while the view keeps it.
+    private static BindlessHeapViewTable.Region? EntriesRegion(HeapRegionEntries entries) =>
+        entries.Order.Find(static entry => entry.Region is not null)?.Region;
 
     // A heap that grew past its run takes a larger one: the records its shaders read through the old run get their
     // elements in the new run now, so a draw reads them at once instead of null until the next marks come back.
@@ -403,6 +628,7 @@ internal sealed partial class MetalRenderHost
     {
         HeapMarked++;
         var entry = new HeapEntry { Slot = slot, Index = index, Region = region, Written = written };
+        region.Slots |= 1u << slot;
         _heapEntries[(slot, index)] = entry;
         if (!_heapRegionEntries.TryGetValue(region, out var entries))
         {
@@ -435,6 +661,7 @@ internal sealed partial class MetalRenderHost
             _heapSpansDirty = true;
         }
 
+        _heapPointeeSpansDirty |= region.Heap.PointeeOffset is not null;
         if (_heapRegionEntries.Remove(region, out var entries))
         {
             _heapSpansDirty = true;
@@ -458,7 +685,7 @@ internal sealed partial class MetalRenderHost
         var firstSlot = sampler ? BindlessHeap.SamplerSlot : 0;
         var endSlot = sampler ? BindlessHeap.ArrayCount : BindlessHeap.ImageKinds.Length;
         var firstWord = (int)(region.View.First >> 5);
-        var endWord = (int)((region.View.First + region.Extent + 31) >> 5);
+        var endWord = (int)((region.View.First + region.Length + 31) >> 5);
         var feedback = FeedbackWords;
         for (var slot = firstSlot; slot < endSlot; slot++)
         {
@@ -529,9 +756,10 @@ internal sealed partial class MetalRenderHost
     // The entries of one view, in record order, compared with their records now: a changed record is resolved again.
     private void RevalidateHeapRegion(HeapRegionEntries entries, ulong serial)
     {
-        if (HeapBulkReadsActive)
+        if (HeapBulkReadsActive && EntriesRegion(entries) is not { Heap.PointeeOffset: not null })
         {
-            // Records read in runs (MetalRenderHost.HeapRuns.cs, SHARPEMU_HEAP_BULK_READS).
+            // Records read in runs (MetalRenderHost.HeapRuns.cs, SHARPEMU_HEAP_BULK_READS). The records of a pointer view
+            // hold where each descriptor is, so each is read on its own.
             RevalidateHeapRegionInRuns(entries, serial);
             return;
         }
@@ -638,17 +866,27 @@ internal sealed partial class MetalRenderHost
         }
 
         var count = checked((int)(region.Heap.DescriptorBytes / sizeof(uint)));
-        var address = region.View.DescriptorAddress(region.Heap, entry.Index - region.View.First);
         var record = words[..count];
-        if (!TryReadResidentGuestBytes(address, System.Runtime.InteropServices.MemoryMarshal.AsBytes(record), clean: true))
+        if (region.Heap.PointeeOffset is null)
         {
-            // Bytes a recorded GPU write may still own: read word by word, which waits for the write.
-            for (var word = 0; word < count; word++)
+            if (!TryReadHeapWords(region.View.DescriptorAddress(region.Heap, entry.Index - region.View.First), record))
             {
-                if (!TryReadGuestWord(address + (ulong)word * sizeof(uint), out record[word]))
-                {
-                    return 0;
-                }
+                return 0;
+            }
+        }
+        else
+        {
+            var pointee = ReadHeapPointee(region.Heap, region.View, entry.Index - region.View.First, waitForWrites: true);
+            if (entry.Pointee != pointee)
+            {
+                entry.Pointee = pointee;
+                _heapPointeeSpansDirty = true;
+            }
+
+            // A null pointer, or a target that cannot be read, is a descriptor of zeros, as the record scan sees it.
+            if (pointee is 0 or UnreadableHeapPointer || !TryReadHeapWords(pointee, record))
+            {
+                record.Clear();
             }
         }
 
@@ -660,6 +898,46 @@ internal sealed partial class MetalRenderHost
         }
 
         return count;
+    }
+
+    private bool TryReadHeapWords(ulong address, Span<uint> words)
+    {
+        if (TryReadResidentGuestBytes(address, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words), clean: true))
+        {
+            return true;
+        }
+
+        // Bytes a recorded GPU write may still own: read word by word, which waits for the write.
+        for (var word = 0; word < words.Length; word++)
+        {
+            if (!TryReadGuestWord(address + (ulong)word * sizeof(uint), out words[word]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // The address of the descriptor a pointer record leads to: 0 for a null pointer, UnreadableHeapPointer when the pointer
+    // cannot be read (without waitForWrites, also while a recorded GPU write may own it). The shader loads the pointer
+    // through the table's V#: a dword past its range reads zero, and a scalar load reads the dword-aligned address.
+    private ulong ReadHeapPointee(in BindlessHeapDescriptor heap, in HeapView view, uint record, bool waitForWrites)
+    {
+        Span<uint> pointer = stackalloc uint[2];
+        pointer.Clear();
+        var offset = (ulong)record * view.Stride + view.FieldOffset;
+        var dwords = heap.PointerDwordsInRange(offset);
+        if (dwords == 0)
+        {
+            return 0;
+        }
+
+        var address = (heap.Base + (offset & ~3ul)) & DeviceAddressPaging.AddressMask & ~3ul;
+        var read = waitForWrites
+            ? TryReadHeapWords(address, pointer[..dwords])
+            : TryReadResidentGuestBytes(address, System.Runtime.InteropServices.MemoryMarshal.AsBytes(pointer[..dwords]), clean: true);
+        return read ? heap.PointeeAddress(pointer) : UnreadableHeapPointer;
     }
 
     private void ResolveHeapEntry(HeapEntry entry)

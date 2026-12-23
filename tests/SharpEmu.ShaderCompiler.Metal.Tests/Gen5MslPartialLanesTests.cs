@@ -8,10 +8,9 @@ using Xunit.Abstractions;
 namespace SharpEmu.ShaderCompiler.Metal.Tests;
 
 /// <summary>
-/// ShaderCompileRequest.GraphicsPartialSubgroupLanes (SHARPEMU_GRAPHICS_PARTIAL_LANES=1) in MSL, as the SPIR-V
-/// translator lowers it: a pixel lane read (DPP, DPP8, PERMLANE16, V_READLANE) of a lane the fragment simdgroup
+/// Absent fragment lanes in MSL, as the SPIR-V translator lowers them: a pixel lane read (DPP, DPP8, PERMLANE16, V_READLANE) of a lane the fragment simdgroup
 /// never launched reads the reading lane's own value, and such a lane counts as active when the guest EXEC mask
-/// has its bit (whole-wave code turned it on). Off, the translation is the one it always was.
+/// has its bit (whole-wave code turned it on).
 /// </summary>
 public sealed class Gen5MslPartialLanesTests(ITestOutputHelper output)
 {
@@ -61,18 +60,12 @@ public sealed class Gen5MslPartialLanesTests(ITestOutputHelper output)
         """;
 
     [Fact]
-    public void OffTheTranslationIsUnchanged()
+    public void ThePixelStageKeepsTheGuestMaskBesideExec()
     {
-        var unset = Compile(Words(PartialLaneWords), ShaderStage.Pixel, null).Source;
-        Assert.Equal(unset, Compile(Words(PartialLaneWords), ShaderStage.Pixel, false).Source);
-        Assert.DoesNotContain("sharpemu_guest_exec", unset, StringComparison.Ordinal);
-        // The prelude defines the nearest-present-lane helper; off, V_READLANE calls it.
-        Assert.Equal(2, Occurrences(unset, "sharpemu_present_lane("));
-
-        var on = Compile(Words(PartialLaneWords), ShaderStage.Pixel, true).Source;
-        Assert.NotEqual(unset, on);
-        Assert.Contains("ulong sharpemu_guest_exec = 0ul;", on, StringComparison.Ordinal);
-        Assert.Equal(1, Occurrences(on, "sharpemu_present_lane("));
+        var source = Compile(Words(PartialLaneWords), ShaderStage.Pixel).Source;
+        Assert.Contains("ulong sharpemu_guest_exec = 0ul;", source, StringComparison.Ordinal);
+        // The prelude defines the nearest-present-lane helper; V_READLANE does not call it here.
+        Assert.Equal(1, Occurrences(source, "sharpemu_present_lane("));
     }
 
     // The vertex stage runs one lane per thread and a compute simdgroup is full: no lane is absent.
@@ -80,9 +73,7 @@ public sealed class Gen5MslPartialLanesTests(ITestOutputHelper output)
     public void OnlyThePixelStageReadsAbsentLanes()
     {
         var compute = Words(PartialLaneWords[..^4].Concat([0xBF810000u]).ToArray());
-        Assert.Equal(
-            Compile(compute, ShaderStage.Compute, false).Source,
-            Compile(compute, ShaderStage.Compute, true).Source);
+        Assert.DoesNotContain("sharpemu_guest_exec", Compile(compute, ShaderStage.Compute).Source, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -92,14 +83,10 @@ public sealed class Gen5MslPartialLanesTests(ITestOutputHelper output)
 
         // Covers only the center of pixel (1,1): its quad runs, the rest of the simdgroup does not.
         var triangle = new[] { -0.8f, 0.8f, -0.4f, 0.8f, -0.8f, 0.4f };
-        var on = Render(true, triangle);
-        var off = Render(false, triangle);
-
-        var (r, g, b, running) = Texel(on, 1, 1);
+        var (r, g, b, running) = Texel(Render(triangle), 1, 1);
         var lane = r & 31u;
         output.WriteLine($"pixel (1,1) ran on lane {lane}, wave lanes 0x{running:X8}");
         Assert.Equal(3u, lane & 3u);
-        Assert.Equal(Texel(off, 1, 1).A, running);
         bool Runs(uint other) => ((running >> (int)other) & 1u) != 0;
 
         // row_shl:4 under EXEC -1: a source in the row that never ran is on in the guest mask.
@@ -107,24 +94,20 @@ public sealed class Gen5MslPartialLanesTests(ITestOutputHelper output)
         var target = lane + 4u;
         var expectedShift = !inRow ? Untouched : Runs(target) ? Value(target) : Value(lane);
         Assert.Equal(expectedShift, g);
-        // Off: the source is not a running lane, so it is EXEC-clear and the lane keeps v3.
-        Assert.Equal(!inRow ? Untouched : Runs(target) ? Value(target) : Untouched, Texel(off, 1, 1).G);
 
-        // dpp8 lane 7 of the group of eight under EXEC -1; off, an absent source reads zero.
+        // dpp8 lane 7 of the group of eight under EXEC -1.
         var group = (lane & ~7u) + 7u;
         Assert.Equal(Runs(group) ? Value(group) : Value(lane), b);
-        Assert.Equal(Runs(group) ? Value(group) : 0u, Texel(off, 1, 1).B);
 
-        // EXEC restored: the absent source's guest bit is clear, so v4 is kept in both translations.
+        // EXEC restored: the absent source's guest bit is clear, so v4 is kept.
         var expectedRestored = !inRow ? Untouched : Runs(target) ? Value(target) : Untouched;
         Assert.Equal(expectedRestored, (r >> 8) & 0xFFu);
-        Assert.Equal(expectedRestored, (Texel(off, 1, 1).R >> 8) & 0xFFu);
 
         // V_READLANE of lane 31: an absent lane reads as the reader.
         Assert.Equal(Runs(31) ? Value(31) : Value(lane), (r >> 16) & 0xFFu);
     }
 
-    // V_PERMLANE16 with and without FI (OP_SEL[0]) takes the same lane reads; Metal accepts both translations.
+    // V_PERMLANE16 with and without FI (OP_SEL[0]) takes the same lane reads, and Metal accepts them.
     [Fact]
     public void Permlane16ReadsThroughTheGuestMask()
     {
@@ -141,14 +124,11 @@ public sealed class Gen5MslPartialLanesTests(ITestOutputHelper output)
             0xF800180F, 0x04030100, // exp mrt0 v0, v1, v3, v4 done vm
             0xBF810000,             // s_endpgm
         ];
-        var off = Compile(Words(words), ShaderStage.Pixel, false).Source;
-        var on = Compile(Words(words), ShaderStage.Pixel, true).Source;
-        Assert.NotEqual(off, on);
-        Assert.Contains("sharpemu_guest_exec >> ", on, StringComparison.Ordinal);
+        var source = Compile(Words(words), ShaderStage.Pixel).Source;
+        Assert.Contains("sharpemu_guest_exec >> ", source, StringComparison.Ordinal);
         if (SkipWithoutMetalDevice("the permlane16 compile")) return;
 
-        Assert.True(MetalNative.CompilesOnDevice(on + VertexSource, out var error), $"{error}\n{on}");
-        Assert.True(MetalNative.CompilesOnDevice(off + VertexSource, out error), error);
+        Assert.True(MetalNative.CompilesOnDevice(source + VertexSource, out var error), $"{error}\n{source}");
     }
 
     private static uint Value(uint lane) => (3 * lane) + 7;
@@ -159,22 +139,21 @@ public sealed class Gen5MslPartialLanesTests(ITestOutputHelper output)
     private static Gen5ShaderProgram Words(uint[] words) =>
         Gen5ComputeFixtures.DecodeOrThrow(new Gen5ComputeFixture("pixel-partial-lanes", words, 0, 0));
 
-    private static Gen5MslShader Compile(Gen5ShaderProgram program, ShaderStage stage, bool? partialLanes)
+    private static Gen5MslShader Compile(Gen5ShaderProgram program, ShaderStage stage)
     {
         Gen5PixelOutputBinding[] outputs = stage == ShaderStage.Pixel
             ? [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Uint)]
             : [];
         var request = Gen5ComputeFixtures.RequestOrThrow(program, stage,
             pixelOutputs: outputs,
-            enableGraphicsSubgroupOperations: true,
-            graphicsPartialSubgroupLanes: partialLanes);
+            enableGraphicsSubgroupOperations: true);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         return shader;
     }
 
-    private byte[] Render(bool partialLanes, float[] triangle)
+    private byte[] Render(float[] triangle)
     {
-        var shader = Compile(Words(PartialLaneWords), ShaderStage.Pixel, partialLanes);
+        var shader = Compile(Words(PartialLaneWords), ShaderStage.Pixel);
         Assert.True(
             MetalNative.TryCompileLibrary(shader.Source + VertexSource, out var library, out var error),
             $"Metal rejected the partial-lane MSL: {error}\n{shader.Source}");

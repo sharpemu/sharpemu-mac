@@ -2497,16 +2497,66 @@ internal sealed partial class MetalRenderHost
         Console.Error.WriteLine($"[METAL-V2][INDIRECT-DISPATCH] ran hash=0x{entry.VertexHash:X16} gds[0x928..]={TracedGdsWindow()}");
     }
 
-    // Metal's programs keep the thread axis order for their groups (no Y-only swap), and the
-    // indirect counts are dispatched as the guest wrote them, as before; the order is not used.
-    public bool TryDispatchIndirect(ulong argumentsAddress, ReadOnlySpan<int> physicalAxisOfLogical)
+    // The indirect dispatch between GuardIndirectDispatch and DispatchIndirect: its guest arguments, or the counts the
+    // command processor kept for it (FetchedDispatchArguments).
+    private ulong _indirectDispatchArguments;
+    private FetchedDispatchArguments? _indirectDispatchFetched;
+
+    // The counts of an indirect dispatch as DispatchIndirect takes them. The recorder asks before it commits the bindings;
+    // the ordering against earlier writers belongs to the dispatch itself and is done there. Metal's programs keep the
+    // thread axis order for their groups (RunsYOnlyGroupsOnX is false), so the guest's counts are on the physical axes.
+    public BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
+        ReadOnlySpan<int> physicalAxisOfLogical)
     {
+        for (var axis = 0; axis < physicalAxisOfLogical.Length; axis++)
+        {
+            if (physicalAxisOfLogical[axis] != axis)
+            {
+                throw Fatal($"An indirect dispatch asks for the group axes in another order: arguments=0x{argumentsAddress:X16}.");
+            }
+        }
+
+        if (arguments is not null)
+        {
+            _indirectDispatchFetched = arguments as FetchedDispatchArguments ??
+                throw Fatal($"The Metal host was handed indirect dispatch arguments it did not prepare: {arguments.GetType().Name}.");
+            _indirectDispatchArguments = 0;
+            return NullBuffer;
+        }
+
+        var range = _guestMemory.Resolve(argumentsAddress, 3 * sizeof(uint));
+        if (!range.IsValid)
+        {
+            throw Fatal($"The arguments of an indirect dispatch are not in guest memory: arguments=0x{argumentsAddress:X16}.");
+        }
+
+        _indirectDispatchFetched = null;
+        _indirectDispatchArguments = argumentsAddress;
+        return new BufferBinding((ulong)range.Buffer, (ulong)range.Offset);
+    }
+
+    public void DispatchIndirect(BufferBinding arguments)
+    {
+        if (_indirectDispatchFetched is { } fetched)
+        {
+            _indirectDispatchFetched = null;
+            DispatchFetched(fetched);
+            return;
+        }
+
+        var argumentsAddress = _indirectDispatchArguments;
+        _indirectDispatchArguments = 0;
+        if (argumentsAddress == 0)
+        {
+            throw Fatal("An indirect dispatch has no guarded arguments.");
+        }
+
         using var overlapOp = SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Op(dispatch: true);
         OrderAfterCompletionStores(argumentsAddress, 3 * sizeof(uint));
         var range = _guestMemory.Resolve(argumentsAddress, 3 * sizeof(uint));
         if (!range.IsValid)
         {
-            return false;
+            throw Fatal($"The arguments of an indirect dispatch left guest memory: arguments=0x{argumentsAddress:X16}.");
         }
 
         // The GPU reads the group counts where the dispatch sits in the stream.
@@ -2542,7 +2592,6 @@ internal sealed partial class MetalRenderHost
             "dispatch-indirect",
             WorkShape.Threads(entry.ThreadsPerThreadgroup));
         CommitAfterWrittenGuestViews();
-        return true;
     }
 
     // A rectangle list: one three-control-point patch per rectangle, through the vertex
