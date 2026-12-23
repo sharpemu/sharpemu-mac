@@ -8,11 +8,11 @@ using SharpEmu.HLE;
 namespace SharpEmu.Libs.Acm;
 
 /// <summary>
-/// The shared-input convolution reverb job as first ported (upstream sync 2026-12-17), kept unchanged as the
+/// The shared-input convolution reverb job as first ported (upstream sync 2026-12-17), kept as the
 /// reference the optimised job in <see cref="AcmExports"/> is tested against, and run in its place when
 /// SHARPEMU_ACM_FAST_REVERB=0. Its kernels are the scalar ones that build ran on Apple silicon: Vector256 is not
 /// hardware accelerated on arm64 nor in the x64 process under Rosetta 2, so its Vector256 branches never ran there
-/// and are left out here.
+/// and are left out here. Only the reading of its arguments has changed (<see cref="AcmReverbRequest"/>).
 /// </summary>
 internal static class AcmConvReverbReference
 {
@@ -23,21 +23,10 @@ internal static class AcmConvReverbReference
 
     // The input descriptor owns the ring position and the number of valid history partitions for all its channels.
     // Each history entry points to its spectra and block metadata. Callers can rebuild that entry for every batch.
-    internal static OrbisGen2Result Run(
-        CpuContext ctx,
-        ulong inputAddress,
-        uint outputCount,
-        ulong impulseDescriptors,
-        ulong gains,
-        ulong outputDescriptors)
+    internal static OrbisGen2Result Run(CpuContext ctx, AcmReverbRequest request)
     {
         Span<byte> input = stackalloc byte[0x28];
-        if (inputAddress == 0 || outputCount == 0 || impulseDescriptors == 0 || outputDescriptors == 0)
-        {
-            return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
-        }
-
-        if (!ctx.Memory.TryRead(inputAddress, input))
+        if (!ctx.Memory.TryRead(request.InputAddress, input))
         {
             return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
@@ -111,35 +100,20 @@ internal static class AcmConvReverbReference
         Span<byte> impulse = stackalloc byte[0x20];
         Span<byte> output = stackalloc byte[0x18];
         Span<byte> impulseEntry = stackalloc byte[0x10];
-        Span<byte> gainBytes = stackalloc byte[sizeof(float)];
         var inputBinBytes = AcmConvolution.BinBytes(format);
         var accumulator = Fit(ref scratch.Accumulator, n * 2).AsSpan(0, n * 2);
         var accReal = Fit(ref scratch.AccumulatorReal, n).AsSpan(0, n);
         var accImaginary = Fit(ref scratch.AccumulatorImaginary, n).AsSpan(0, n);
         var samples = Fit(ref scratch.Samples, n * 2).AsSpan(0, n * 2);
         var tail = Fit(ref scratch.Tail, n).AsSpan(0, n);
-        for (var index = 0u; index < Math.Min(outputCount, 64u); index++)
+        for (var index = 0; index < request.OutputCount; index++)
         {
-            if (!ctx.TryReadUInt64(impulseDescriptors + (index * sizeof(ulong)), out var impulseAddress) ||
-                !ctx.TryReadUInt64(outputDescriptors + (index * sizeof(ulong)), out var outputAddress) ||
-                impulseAddress == 0 || outputAddress == 0 ||
-                !ctx.Memory.TryRead(impulseAddress, impulse) ||
-                !ctx.Memory.TryRead(outputAddress, output))
+            if (!request.TryReadOutput(ctx.Memory, index, impulse, output) || !request.TryGetGain(index, out var gain))
             {
                 return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
             }
 
-            var gain = 1f;
-            if (gains != 0)
-            {
-                if (!ctx.Memory.TryRead(gains + (index * sizeof(float)), gainBytes))
-                {
-                    return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
-                }
-
-                gain = BinaryPrimitives.ReadSingleLittleEndian(gainBytes);
-            }
-
+            var impulseAddress = request.Impulse(index);
             var impulsePartitions = BinaryPrimitives.ReadUInt32LittleEndian(impulse[4..]);
             var impulseChannels = BinaryPrimitives.ReadUInt32LittleEndian(impulse[8..]);
             var impulseFormat = BinaryPrimitives.ReadUInt32LittleEndian(impulse[12..]);
@@ -289,7 +263,7 @@ internal static class AcmConvReverbReference
 
         BinaryPrimitives.WriteUInt32LittleEndian(input[0x10..], newestBlock);
         BinaryPrimitives.WriteUInt32LittleEndian(input[0x14..], validBlocks);
-        return ctx.Memory.TryWrite(inputAddress + 0x10, input[0x10..0x18])
+        return ctx.Memory.TryWrite(request.InputAddress + 0x10, input[0x10..0x18])
             ? OrbisGen2Result.ORBIS_GEN2_OK
             : OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
     }

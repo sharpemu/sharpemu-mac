@@ -288,6 +288,11 @@ public static class LiveSwitches
         ParseOverlayHzEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_OVERLAY_HZ")),
         ParseOverlayHz, static value => value.ToString(CultureInfo.InvariantCulture)));
 
+    // The ACM reverb runs beside the guest thread that starts its batch instead of in the job call (AcmReverbBatches).
+    public static readonly LiveSwitch AcmReverbThread = Add(new LiveSwitch("SHARPEMU_ACM_REVERB_THREAD", LiveOwner.Immediate, "0|1",
+        ParseFlagEnvironment("SHARPEMU_ACM_REVERB_THREAD", Environment.GetEnvironmentVariable("SHARPEMU_ACM_REVERB_THREAD")),
+        ParseFlag, static value => value != 0 ? "1" : "0"));
+
     /// <summary>The delay probe's sites (<see cref="DiagDelay"/>), named delay.&lt;site&gt;; values in microseconds.</summary>
     public static readonly LiveSwitch[] Delays = CreateDelays();
 

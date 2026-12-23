@@ -190,6 +190,63 @@ public sealed class AjmBatchJobExportsTests : IDisposable
     public void StrErrorNamesTheAjmErrorCodes(int code, string? name) =>
         Assert.Equal(name, AjmExports.GetErrorName(code));
 
+    // The runtime unmaps guest memory once the guest's threads have stopped, and the AJM thread is not one of them.
+    [Fact]
+    public void ATeardownWaitsForABatchThatStillWritesGuestMemory()
+    {
+        AjmExports.AsyncBatches = true;
+        var instance = CreateInstance(codec: 1, flags: 0x401);
+        InitializeBatch();
+        Assert.Equal(0, Control(instance, ControlReset, 0, 0, 8));
+
+        using var held = new HeldMemory(_memory, ResultAddress);
+        var start = new CpuContext(held, Generation.Gen5);
+        start[CpuRegister.Rdi] = ReadUInt32(ContextAddress);
+        start[CpuRegister.Rsi] = BatchInfoAddress;
+        start[CpuRegister.R8] = MemoryBase + 0x1F0;
+        Assert.Equal(0, AjmExports.AjmBatchStart(start));
+        try
+        {
+            Assert.True(held.Reached.Wait(10_000));
+            var teardown = Task.Run(AjmExports.WaitForStartedBatches);
+            Assert.False(teardown.Wait(50));
+            held.Release.Set();
+            Assert.True(teardown.Wait(10_000));
+        }
+        finally
+        {
+            held.Release.Set();
+            AjmExports.WaitForStartedBatches();
+        }
+    }
+
+    // Stops the thread that writes to one address until it is let go.
+    private sealed class HeldMemory(ICpuMemory inner, ulong address) : ICpuMemory, IDisposable
+    {
+        public ManualResetEventSlim Reached { get; } = new();
+
+        public ManualResetEventSlim Release { get; } = new();
+
+        public bool TryRead(ulong virtualAddress, Span<byte> destination) => inner.TryRead(virtualAddress, destination);
+
+        public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source)
+        {
+            if (virtualAddress == address)
+            {
+                Reached.Set();
+                Release.Wait(10_000);
+            }
+
+            return inner.TryWrite(virtualAddress, source);
+        }
+
+        public void Dispose()
+        {
+            Reached.Dispose();
+            Release.Dispose();
+        }
+    }
+
     public void Dispose() => AjmExports.ResetForTests();
 
     private uint CreateInstance(uint codec, ulong flags)
