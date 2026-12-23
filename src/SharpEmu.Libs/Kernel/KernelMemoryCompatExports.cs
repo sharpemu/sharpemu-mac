@@ -5187,11 +5187,9 @@ public static partial class KernelMemoryCompatExports
 
                 case 'p':
                     {
-                        var value = argumentSource.NextGpArg();
-                        var formatted = value == 0
-                            ? "(nil)"
-                            : $"0x{value:X}";
-                        sb.Append(formatted);
+                        // The console's libc prints bare lower-case hex, 0 for a null pointer.
+                        var digits = argumentSource.NextGpArg().ToString("x", CultureInfo.InvariantCulture);
+                        AppendNumber(sb, "", digits, precision, width, leftAlign, padWithZero);
                     }
                     break;
 

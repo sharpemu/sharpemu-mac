@@ -66,6 +66,19 @@ public sealed class KernelPrintfConsoleOutputTests
     public void IntegerPrecisionCanBeAnArgument(string format, long precision, long value, string expected) =>
         AssertPrints(expected, format, precision, value);
 
+    [Theory]
+    [InlineData("%p", 0x7FFF1234ABCDL, "7fff1234abcd")]
+    [InlineData("%p", 0L, "0")]
+    [InlineData("%20p|", 0xABCL, "                 abc|")]
+    [InlineData("%-20p|", 0xABCL, "abc                 |")]
+    [InlineData("%016p", 0xABCL, "0000000000000abc")]
+    [InlineData("0x%p", 0xABCL, "0xabc")]
+    public void PointersAreBareLowerCaseHex(string format, long value, string expected)
+    {
+        AssertPrints(expected, format, value);
+        Assert.Equal(expected, FormatWide(format, value));
+    }
+
     private static string Print(string format, params object[] arguments)
     {
         var (context, memory) = Prepare(Encoding.Latin1.GetBytes(format), arguments);
