@@ -1510,10 +1510,10 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "proc_pidinfo")]
     private static extern int ProcessThreadInfo(int pid, int flavor, ulong argument, ref ulong buffer, int size);
 
-    // The job is finished with: nothing reads its assumptions again.
     // The host decided this job's take by a shortcut whose verify mode asks for a fresh resolution to compare.
     private bool TakeVerifies(Job job) => job.Assumptions is { } assumptions && _concurrent.TakeVerifies(assumptions);
 
+    // The job is finished with: nothing reads its assumptions again.
     private void ReleaseAssumptions(Job job)
     {
         if (job.Assumptions is { } assumptions)
