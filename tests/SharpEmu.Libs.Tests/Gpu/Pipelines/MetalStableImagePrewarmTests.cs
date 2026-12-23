@@ -26,7 +26,11 @@ public sealed class MetalStableImagePrewarmTests : IDisposable
     private const uint ImageType2D = 9;
 
     // The Metal host's answer on an Apple7/Apple8 device, SHARPEMU_METAL_STABLE_IMAGE_BINDINGS on.
-    internal static readonly StableImageDescriptorLimits MetalLimits = new(1_000_000, 1_000_000, 996, uint.MaxValue, 1_000_000);
+    internal static readonly StableImageDescriptorLimits MetalLimits = new(1_000_000, 1_000_000, 996, uint.MaxValue, 1_000_000)
+    {
+        DynamicStorageImageIndexing = true,
+        NonUniformStorageImageIndexing = true,
+    };
 
     // MRT0 = (T#0.r, T#0.g, T#1.r, T#1.g): T#0 s[0:7], T#1 s[8:15], S# s[16:19] at PARAM0.xy (s20 is the primitive mask).
     private static readonly uint[] TwoSlotProgram =
@@ -162,6 +166,23 @@ public sealed class MetalStableImagePrewarmTests : IDisposable
         Assert.Empty(compiler.Requests);
     }
 
+    // Whether storage images are indexed is not part of a graphics record's budget: a list recorded before the host
+    // answered it is still translated, with the answer of now.
+    [Fact]
+    public void TheGraphicsPrewarmTakesARecordMadeBeforeStorageImagesWereIndexed()
+    {
+        var drawn = DrawPixel(MetalLimits with { DynamicStorageImageIndexing = false, NonUniformStorageImageIndexing = false }, true);
+        using var list = GraphicsPrewarmList.Open(_directory);
+        Assert.NotNull(list);
+        var item = Assert.Single(list.Loaded());
+        var compiler = new FakeShaderCompiler(Msl);
+        Assert.True(ShaderPrewarmCompiler.TryCompileGraphicsPrewarm(item, compiler, MetalLimits, out var compiled, out var error,
+            out var stale), error);
+        Assert.False(stale);
+        Assert.True(Assert.Single(compiler.Requests).NonUniformStorageImageIndexing);
+        Assert.Equal(Assert.Single(drawn), Encoding.UTF8.GetString(((FakeCompiledShader)compiled!).Spirv));
+    }
+
     // The static precompile predicts the plan's binding policy, so its specialization applies to the plan.
     [Theory]
     [InlineData(true)]
@@ -290,5 +311,51 @@ public sealed class MetalStableImagePrewarmTests : IDisposable
         SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.NoteComputeRefusal(record, "the record has no specialization");
         Assert.Equal(stale + 1, SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.ComputeStale);
         Assert.Equal(failed + 1, SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.ComputeFailed);
+    }
+
+    // A store to an image picked from a table of 32 T# by a key the host cannot evaluate (MetalDenseStorageTableTests).
+    private static readonly uint[] DenseStorageTableProgram =
+    [
+        0xF4080200, 0xFA000000, 0x34040082, 0x7E0E0502, 0xF42001C4, 0x0E000000, 0x4A080081, 0x360A009F,
+        0x7E0C0280, 0x9390FF07, 0x00050010, 0x8F6A8510, 0x811BFF6A, 0x00000830, 0xBE970380, 0xF40C0700,
+        0x36000000, 0xF0201108, 0x00070405, 0x81178117, 0xBF048217, 0xBF85FFF9, 0xBF810000,
+    ];
+
+    // A compute record made while the program's storage table was resolved per key (a budget its entries do not fit) has
+    // no fixed table: the prewarm counts it as stale, and the session records the program anew.
+    [Fact]
+    public void TheMetalComputePrewarmCountsARecordWithoutTheFixedStorageTableAsStale()
+    {
+        using (var list = ShaderPrewarmList.Open(_directory))
+        {
+            Assert.NotNull(list);
+            var guest = new PipelineTestGuest(static _ => [1, 2, 3, 4]);
+            guest.Host.ShaderPrewarm = list;
+            guest.Host.ComputeImageDescriptorLimits = MetalLimits with { StorageImages = 16 };
+            guest.RegisterProgram(CodeAddress, HeaderAddress, DenseStorageTableProgram);
+            guest.WriteWords(BufferAddress, PipelineTestGuest.BufferDescriptor(BufferAddress + 0x2000, 0, 0x1000, 20));
+            for (var entry = 0u; entry < 32; entry++)
+            {
+                guest.WriteWords(BufferAddress + 0x830 + entry * 32, 0x20u + entry, 20u << 20, 0, 0xFACu | (ImageType2D << 28), 0, 0, 0, 0);
+            }
+
+            var cursor = 0u;
+            guest.Programs.GetOrCompile(guest.Source(CodeAddress, ShaderStage.Compute,
+                    [unchecked((uint)BufferAddress), (uint)(BufferAddress >> 32)]),
+                PipelineTestGuest.ComputeOptions(), ref cursor, out _);
+        }
+
+        using var reloaded = ShaderPrewarmList.Open(_directory);
+        Assert.NotNull(reloaded);
+        var (record, code) = Assert.Single(reloaded.LoadedComputes());
+        var compiler = new FakeShaderCompiler(Msl);
+        Assert.False(SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.TryCompileCompute(record, code, compiler, MetalLimits, out _, out var error));
+        Assert.StartsWith(ResourceMaterializer.FixedStorageTableMissing, error, StringComparison.Ordinal);
+        Assert.Empty(compiler.Requests);
+        var stale = SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.ComputeStale;
+        var failed = SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.ComputeFailed;
+        SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.NoteComputeRefusal(record, error);
+        Assert.Equal(stale + 1, SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.ComputeStale);
+        Assert.Equal(failed, SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.ComputeFailed);
     }
 }

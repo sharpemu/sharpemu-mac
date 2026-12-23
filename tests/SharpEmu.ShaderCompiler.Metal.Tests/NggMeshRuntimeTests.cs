@@ -201,7 +201,7 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
     [InlineData(4)]
     [InlineData(8)]
     [InlineData(10)]
-    public void HotLdsBankPreservesColdFallbackAliasingAndWrap(int mutation)
+    public void HotLdsBankPreservesColdFallbackAliasingAndBounds(int mutation)
     {
         if (SkipWithoutMetalDevice("compact hot LDS bank")) return;
         foreach (var baseAddress in new[] { 0u, 500u, 1024u, 4096u, 8048u, 0xFFFFFF80u })
@@ -231,6 +231,8 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
                     2 or 10 => 999u, 3 => readLane ^ 1, _ => readLane,
                 };
                 expected += 100384; // 1<<5 + 2<<10 + 3<<15: check every loaded component.
+                // Past the allocation the record was never written and reads 0.
+                if (unchecked(baseAddress + readLane * 16 + 128) > stage.LocalDataShareBytes - 16) expected = 0;
                 Assert.Equal((float)expected, Red(pixels, 16, 16), 2);
                 Assert.Equal(1f, Green(pixels, 16, 16), 3);
                 if (!enabled) baseline = pixels;
@@ -318,6 +320,7 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
                 {
                     1 when readLane < 8 => readLane + 100,
                     2 => 999u, 3 => readLane ^ 1, 5 => 127u, 6 => readLane + 1,
+                    7 => 0u, // 1024 bytes up is past the allocation, not the same record again.
                     _ => readLane,
                 };
                 Assert.Equal((float)expected, Red(pixels, 16, 16), 2);
@@ -1214,7 +1217,7 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
 
     // The stage argument buffer; the synthetic programs touch no resources, so zeros are
     // enough — only its size has to match the layout.
-    private static byte[] BuildArgumentBuffer(Gen5MslShader shader) =>
+    internal static byte[] BuildArgumentBuffer(Gen5MslShader shader) =>
         new byte[Math.Max(shader.ArgumentLayout?.ByteSize ?? 0, 8)];
 
     // Gen5MeshDrawInfo, in field order.

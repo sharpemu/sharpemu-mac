@@ -37,6 +37,9 @@ internal struct MetalTileTransfer
     // The surface row this transfer's first row is, for a transfer cut down to a run
     // of block rows; zero for one that covers its subresource from the top.
     public uint BaseY;
+
+    // A detile that reads every element as the first one of its 256-byte block (DCC key 0x10).
+    public bool ExpandBlocks;
 }
 
 // One buffer-to-texture (or texture-to-buffer) blit region. The Metal twin of

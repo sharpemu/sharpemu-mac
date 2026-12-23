@@ -40,6 +40,23 @@ public sealed class SplitSharedStateTests
         Assert.False(state.MayInterest(0x40_0000, 0x40_0000));
     }
 
+    // The guest's copy stubs read the summary by themselves: 64 pages a word, the lowest page in the lowest bit.
+    [MacOSFact]
+    public unsafe void TheInterestMapHasTheLayoutTheCopyStubsRead()
+    {
+        using var channel = GpuRemoteChannel.Create(SharedMemoryRegion.CreateUniqueName("sesplit"), SplitSharedState.Layout);
+        var state = new SplitSharedState(channel);
+        var map = (ulong*)state.InterestMap;
+        foreach (var address in new[] { 0UL, 0x12_3456_7000UL, TrackerLayout.SpaceBytes - 1 })
+        {
+            var page = address >> 12;
+            state.SetPage(address);
+            Assert.Equal(1UL << (int)(page & 63), map[page >> 6]);
+            state.ClearPage(address);
+            Assert.Equal(0UL, map[page >> 6]);
+        }
+    }
+
     [MacOSFact]
     public void AWriteToAnUnwatchedPageNextToAWatchedOneIsNotOfInterest()
     {

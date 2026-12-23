@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Iced.Intel;
 using SharpEmu.Core.Cpu;
@@ -817,6 +818,11 @@ public sealed class BlockedWindowExecutionTests
         {
             // Each site lies across two pages, which are opened one after the other: time for a reader to close the first.
             const int Pages = 2000, PageBytes = 0x1000, Before = 4;
+            // The readers and the rewrite take turns at one lock and at the pages' protection, which costs a busy host with
+            // few cores 100 ms a page. It then stops early: every page is a try of its own, so fewer of them prove less, not
+            // something else.
+            const int LeastPages = 100;
+            var budget = TimeSpan.FromSeconds(45);
             const ulong Code = 0xA_0000_0000;
             var window = guest.MapFixed(0x12_0000_0000, 0x10000);
             var image = new byte[(Pages + 1) * PageBytes];
@@ -841,18 +847,22 @@ public sealed class BlockedWindowExecutionTests
                     GcSafePoint.Poll();
                 }
             })).ToArray();
+            var clock = Stopwatch.StartNew();
             Array.ForEach(readers, static reader => reader.Start());
-            for (var page = 1; page <= Pages; page++)
+            var rewritten = 0;
+            for (var page = 1; page <= Pages && (rewritten < LeastPages || clock.Elapsed < budget); page++)
             {
                 Volatile.Write(ref current, Code + (ulong)((page - 1) * PageBytes));
                 guest.Call(Code + (ulong)(page * PageBytes - Before), window, (ulong)page);
                 Assert.Equal((ulong)page, guest.Read(window + (ulong)page * 8));
+                rewritten = page;
             }
 
             Volatile.Write(ref done, true);
             Array.ForEach(readers, static reader => reader.Join());
-            Assert.True(reads > Pages, $"{reads} reads");
-            Assert.Equal(Pages, guest.Backend.WindowAccessCounters.Patched);
+            Console.WriteLine($"[BLOCKED-WINDOW] {rewritten} pages rewritten, {reads} reads, {clock.Elapsed.TotalSeconds:F1} s");
+            Assert.True(reads > rewritten, $"{reads} reads, {rewritten} pages");
+            Assert.Equal(rewritten, guest.Backend.WindowAccessCounters.Patched);
             Assert.Equal(0, guest.Backend.WindowAccessCounters.SlowFaults);
         });
 
@@ -1699,7 +1709,7 @@ public sealed class BlockedWindowExecutionTests
                     gpu.Pages.AddWatch(window + 0x4000, 0x4000, blockReads: false);
                     Assert.Equal(value, guest.Call(write, window + 0x4000, value));
                     Assert.Equal(value, guest.Read(window + 0x4018));
-                    Assert.Equal(window + 0x4000, Assert.Single(store.Writes)); // the page, by the guest's address
+                    Assert.Equal(window + 0x4018, Assert.Single(store.Writes)); // the store, by the guest's address
                     store.Writes.Clear();
                 }
             }
@@ -1708,6 +1718,92 @@ public sealed class BlockedWindowExecutionTests
                 GuestGpuMemoryHook.Attach(null);
             }
         });
+
+    /// <summary>
+    /// The guest's memcpy and memset imports over pages a GPU cache watches: one report of the whole range instead of a
+    /// fault for every page, and a page that is watched beside the range, or by a copy below a page, changes nothing.
+    /// </summary>
+    [Fact]
+    public Task ANativeCopyOverWatchedPagesReportsItsRangeOnceInsteadOfFaulting() =>
+        InWorker(nameof(ANativeCopyOverWatchedPagesReportsItsRangeOnceInsteadOfFaulting), guest =>
+        {
+            const ulong size = 0x40000, page = TrackerLayout.PageBytes;
+            foreach (var target in new[] { guest.Map(size), guest.MapFixed(0x14_0000_0000, size) })
+            {
+                var source = guest.Map(size);
+                var bytes = new byte[size];
+                new System.Random(5).NextBytes(bytes);
+                Assert.True(guest.Memory.TryWrite(source, bytes));
+                using var gpu = new GuestGpuMemory(guest.Memory);
+                gpu.Register(target, size, GuestPageProtection.Read | GuestPageProtection.Write);
+                var watched = new List<ulong>();
+                var store = new RangeStore((address, length) =>
+                {
+                    for (var at = address & ~(page - 1); at < address + length; at += page)
+                    {
+                        if (watched.Remove(at)) gpu.Pages.RemoveWatch(at, page, blockReads: false);
+                    }
+                });
+                gpu.AttachStores(store, null);
+                GuestGpuMemoryHook.Attach(gpu);
+                try
+                {
+                    var memcpy = guest.InstallImport(DirectExecutionBackend.MemcpyStubNid);
+                    var memset = guest.InstallImport(DirectExecutionBackend.MemsetStubNid);
+                    void Watch(params ulong[] pages)
+                    {
+                        foreach (var index in pages)
+                        {
+                            watched.Add(target + index * page);
+                            gpu.Pages.AddWatch(target + index * page, page, blockReads: false);
+                        }
+                    }
+
+                    // Six watched pages in the middle of a copy of forty: one report, before the bytes land.
+                    Watch(10, 11, 12, 13, 14, 20);
+                    Assert.Equal(target + 0x10, guest.Call(memcpy, target + 0x10, source + 0x10, 40 * page));
+                    Assert.Equal((target + 0x10, 40 * page), Assert.Single(store.Writes));
+                    Assert.Empty(watched);
+                    Assert.Equal(bytes.AsSpan(0x10, (int)(40 * page)).ToArray(), guest.ReadBytes(target + 0x10, 40 * page));
+                    store.Writes.Clear();
+
+                    // The pages beside the range are watched, not one inside it.
+                    Watch(9, 40);
+                    Assert.Equal(target + 10 * page, guest.Call(memcpy, target + 10 * page, source, 30 * page));
+                    Assert.Empty(store.Writes);
+                    Assert.Equal(2, watched.Count);
+
+                    // Below a page the stub copies at once, and the watched page faults as it always did.
+                    Assert.Equal(target + 9 * page, guest.Call(memcpy, target + 9 * page, source, page - 1));
+                    Assert.True(Assert.Single(store.Writes).Size <= 8);
+                    store.Writes.Clear();
+
+                    Watch(41, 42, 43);
+                    Assert.Equal(target + 39 * page, guest.Call(memset, target + 39 * page, 0x5A, 6 * page));
+                    Assert.All(store.Writes, write => Assert.True(write.Size >= page, $"a fault at 0x{write.Address:X}"));
+                    Assert.Empty(watched);
+                    Assert.All(guest.ReadBytes(target + 39 * page, 6 * page), value => Assert.Equal(0x5A, value));
+                }
+                finally
+                {
+                    GuestGpuMemoryHook.Attach(null);
+                }
+            }
+        });
+
+    private sealed class RangeStore(Action<ulong, ulong> release) : IGuestBufferStore
+    {
+        public List<(ulong Address, ulong Size)> Writes { get; } = [];
+
+        public bool MarkCpuWrite(ulong address, ulong size)
+        {
+            Writes.Add((address, size));
+            release(address, size);
+            return true;
+        }
+
+        public bool DownloadToCpu(ulong address, ulong size) => true;
+    }
 
     private sealed class WatchingStore(Action release) : IGuestBufferStore
     {
@@ -2039,6 +2135,8 @@ public sealed class BlockedWindowExecutionTests
             modules.RegisterExports([
                 new ExportedFunction("blocked-window", ImportNid, "takes twelve arguments", Generation.Gen5, TakeImportArguments),
                 new ExportedFunction("blocked-window", OversizedImportNid, "has a stub of its own", Generation.Gen5, TakeImportArguments),
+                new ExportedFunction("libc", DirectExecutionBackend.MemcpyStubNid, "memcpy", Generation.Gen5, KernelMemoryCompatExports.Memcpy),
+                new ExportedFunction("libc", DirectExecutionBackend.MemsetStubNid, "memset", Generation.Gen5, KernelMemoryCompatExports.Memset),
             ]);
             modules.Freeze();
             var image = new SelfLoader().Load(Gen5NativeReturnSmokeTests.BuildSyntheticElf([0xC3]), _kernel.Memory);

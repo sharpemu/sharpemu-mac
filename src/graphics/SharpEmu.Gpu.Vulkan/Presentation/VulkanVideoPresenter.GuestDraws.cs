@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.ShaderCompiler;
 using Silk.NET.Vulkan;
 
@@ -9,7 +10,7 @@ namespace SharpEmu.Gpu.Vulkan.Presentation;
 internal static unsafe partial class VulkanVideoPresenter
 {
 
-    private static long _perfDrawCount;
+    private static readonly ThreadCounter _perfDrawCount = new();
     private static long _perfDrawTicks;
     private static long _perfPipelineCreations;
     private static long _perfSpirvCompilations;
@@ -17,7 +18,7 @@ internal static unsafe partial class VulkanVideoPresenter
     internal static (long Draws, double DrawMs, long Pipelines, long SpirvCompilations)
         ReadAndResetPerfCounters()
     {
-        var draws = Interlocked.Exchange(ref _perfDrawCount, 0);
+        var draws = _perfDrawCount.Take();
         var ticks = Interlocked.Exchange(ref _perfDrawTicks, 0);
         var pipelines = Interlocked.Exchange(ref _perfPipelineCreations, 0);
         var spirv = Interlocked.Exchange(ref _perfSpirvCompilations, 0);

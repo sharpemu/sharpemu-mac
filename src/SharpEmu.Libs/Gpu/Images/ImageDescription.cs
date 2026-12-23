@@ -294,16 +294,23 @@ public struct ImageDescription
         return -1;
     }
 
-    // Return the matching slice in the containing mip level, or -1 if none matches.
+    // An uncompressed image whose texels are as large as a compressed image's blocks, or the other way round: a GPU texture
+    // encoder writes the blocks of one level and layer of a compressed image through such an image.
+    public readonly bool ViewsBlocksOf(in ImageDescription other) =>
+        IsBlock != other.IsBlock && Samples == other.Samples && BytesPerBlock == other.BytesPerBlock;
+
+    // Return the matching slice in the containing mip level, or -1 if none matches. A view of the other block class is
+    // compared in blocks: a compressed side states its extent, pitch and height in texels.
     public readonly int FindMatchingArraySlice(in ImageDescription container, int mip)
     {
         // A view inside another image's chain is found by guest level; an image holding only the
         // resident tail of its chain numbers its levels from another one, so it never matches.
+        var blockView = ViewsBlocksOf(container);
         if (FirstLevel != 0 || container.FirstLevel != 0 ||
-            !IsCompatible(container) || !SameTiling(container) || Type != container.Type || IsVolume ||
+            !(IsCompatible(container) || blockView) || !SameTiling(container) || Type != container.Type || IsVolume ||
             Resources.Levels != 1 || Resources.Layers == 0 || container.Resources.Layers == 0 || mip < 0 ||
             (uint)mip >= container.Resources.Levels || container.Resources.Levels > MaxLevels ||
-            !IsValidRange(Data) || !IsValidRange(container.Data) || Data.Address < container.Data.Address || Data.End > container.Data.End)
+            !IsValidRange(Data) || !IsValidRange(container.Data) || Data.Address < container.Data.Address || Data.Address >= container.Data.End)
         {
             return -1;
         }
@@ -315,8 +322,12 @@ public struct ImageDescription
         }
 
         var layout = container.MipLayout[mip];
-        if (Extent.Width != Math.Max(container.Extent.Width >> mip, 1) || Extent.Height != Math.Max(container.Extent.Height >> mip, 1) ||
-            Extent.Depth != container.Extent.Depth || MipLayout[0].Pitch != layout.Pitch || MipLayout[0].Height != layout.Height ||
+        var shift = blockView && IsBlock ? 2 : 0;
+        var containerShift = blockView && container.IsBlock ? 2 : 0;
+        if (Blocks(Extent.Width, shift) != Blocks(Math.Max(container.Extent.Width >> mip, 1), containerShift) ||
+            Blocks(Extent.Height, shift) != Blocks(Math.Max(container.Extent.Height >> mip, 1), containerShift) ||
+            Extent.Depth != container.Extent.Depth || MipLayout[0].Pitch >> shift != layout.Pitch >> containerShift ||
+            MipLayout[0].Height >> shift != layout.Height >> containerShift ||
             layout.Size == 0 || layout.Size % container.Resources.Layers != 0 ||
             container.Data.Size % container.Resources.Layers != 0 || Data.Size % Resources.Layers != 0)
         {
@@ -337,9 +348,19 @@ public struct ImageDescription
         // probe faces take their 16x16 to 2x2 levels from one-level images at +0x800, +0x600, +0x500 and +0x400 of
         // each face's tail block. Matched only at the block's start, those were aliases of the cube, and every use of
         // one reloaded the whole cube from guest memory over the levels the GPU had written.
+        // The location is worked out here and not read from MipLevelLayout.TailOffset, because a mip-chained color target
+        // leaves that field empty; the address test before it keeps the work to images inside the level's block.
         var addressDelta = Data.Address - container.Data.Address;
-        var levelOffset = layout.Offset + layout.TailOffset;
-        if (addressDelta < levelOffset || (addressDelta - levelOffset) % sliceStride != 0)
+        var tailOffset = 0ul;
+        if (layout.Offset == 0 &&
+            (addressDelta % sliceStride >= childStride || !TryGetTailLocationOffset(container, mip, out tailOffset)))
+        {
+            return -1;
+        }
+
+        // A tail level's image spans a whole block from its tail location: it ends that far past the layer's tail block.
+        var levelOffset = layout.Offset + tailOffset;
+        if (addressDelta < levelOffset || (addressDelta - levelOffset) % sliceStride != 0 || Data.End - tailOffset > container.Data.End)
         {
             return -1;
         }
@@ -351,6 +372,51 @@ public struct ImageDescription
         }
 
         return (int)layer;
+    }
+
+    private static uint Blocks(uint texels, int shift) => (texels + (1u << shift) - 1) >> shift;
+
+    // The levels in a tiled chain's mip tail share one block of each layer: a level's element (0,0) is at its tail location
+    // in that block, which is where an image of that level alone starts. The image holds the level's elements where the chain
+    // does only if the block's swizzle keeps the location's address bits apart from those of the level's own elements; tile
+    // modes that fold x and y into shared address bits put them elsewhere, so there the image is not the level.
+    private static bool TryGetTailLocationOffset(in ImageDescription container, int mip, out ulong offset)
+    {
+        offset = 0;
+        if (!container.IsTiled || container.Resources.Levels <= 1 ||
+            !TileGeometry.TryGetTiledTextureLayout(
+                new TiledSurfaceDescription(container.GuestFormat, container.TileMode, TileSurfaceDimension.Flat2D,
+                    container.Extent.Width, container.Extent.Height, 1, container.Resources.Levels),
+                out var surface) ||
+            (uint)mip < surface.FirstTailLevel)
+        {
+            return true;
+        }
+
+        var block = surface.Texture.Block;
+        var level = surface.Mips[mip];
+        if (!TileGeometry.TryGetBlockOffset(block, level.TailX, level.TailY, 0, out var location))
+        {
+            return false;
+        }
+
+        // The swizzle XORs bits of x and y into the offset, so the level's elements reach exactly the bits of its single-bit
+        // coordinates.
+        uint levelBits = 0;
+        for (uint x = 1; x < level.Width; x <<= 1)
+        {
+            if (!TileGeometry.TryGetBlockOffset(block, x, 0, 0, out var bits)) return false;
+            levelBits |= bits;
+        }
+
+        for (uint y = 1; y < level.Height; y <<= 1)
+        {
+            if (!TileGeometry.TryGetBlockOffset(block, 0, y, 0, out var bits)) return false;
+            levelBits |= bits;
+        }
+
+        offset = location;
+        return (location & levelBits) == 0;
     }
 
     public readonly bool IsSupportedDepthTarget

@@ -1,0 +1,107 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace SharpEmu.ShaderCompiler.Metal;
+
+public static partial class Gen5MslTranslator
+{
+    private sealed partial class CompilationContext
+    {
+        // An LDS access past the allocation reads 0 and writes nothing, as on the hardware. An operand of several dwords
+        // (B64, B96, B128, each address of a READ2/WRITE2 of qwords) is checked as one: any dword outside makes all of it 0,
+        // or drops all of it. LdsIndex still wraps the index, so nothing reaches past the array where a check is absent or
+        // the compiler loads ahead of it.
+
+        /// <summary>The dwords the guest allocated for the group; 0 when the program's state does not say (a graphics stage's
+        /// own scratch, an undeclared size), and its accesses wrap onto the array.</summary>
+        private readonly uint _ldsGuestDwords;
+
+        private static uint LdsGuestDwordCount(ShaderCompileRequest request, Gen5MslStage stage, uint arrayDwords)
+        {
+            var declared = stage switch
+            {
+                Gen5MslStage.Compute => request.LocalDataShareDwords,
+                Gen5MslStage.Mesh => DeclaredMeshLdsDwords(request),
+                _ => 0u,
+            };
+            return Math.Min(declared, arrayDwords);
+        }
+
+        private uint LdsArrayDwords => _stage switch
+        {
+            Gen5MslStage.Compute => _computeLdsDwords,
+            Gen5MslStage.Mesh => _meshLdsDwords,
+            _ => PrivateLdsDwordCount,
+        };
+
+        /// <summary>The bound of an access that never wraps: the allocation, or the array when that is unknown.</summary>
+        private uint LdsBoundDwords => _ldsGuestDwords != 0 ? _ldsGuestDwords : LdsArrayDwords;
+
+        /// <summary>Whether the dwords from a DS address and offset lie in the allocation; null when it is unknown.</summary>
+        private string? LdsInRange(string address, uint offsetBytes, uint dwords = 1)
+        {
+            if (_ldsGuestDwords == 0)
+            {
+                return null;
+            }
+
+            return _ldsGuestDwords < dwords
+                ? "false"
+                : Temp("bool", offsetBytes == 0
+                    ? $"(({address}) >> 2) <= {_ldsGuestDwords - dwords}u"
+                    : $"((({address}) + {offsetBytes}u) >> 2) <= {_ldsGuestDwords - dwords}u");
+        }
+
+        // Down to its last byte: a sub-dword or FLAT address need not be dword aligned.
+        private string LdsBytesInRange(string byteAddress, uint bytes, uint dwords) =>
+            dwords * sizeof(uint) < bytes ? "false" : Temp("bool", $"{byteAddress} <= {(dwords * sizeof(uint)) - bytes}u");
+
+        private static string LdsOrZero(string? inRange, string value) =>
+            inRange is null ? value : $"({inRange} ? {value} : 0u)";
+
+        private void StoreLds(string? inRange, string index, string value)
+        {
+            // Exec-guarded like every other lane-visible write.
+            var store = $"sharpemu_lds[{index}] = {value};";
+            Line(ExecGuarded(inRange is null ? store : $"if ({inRange}) {{ {store} }}"));
+        }
+
+        private void BeginLdsGuard(string? inRange)
+        {
+            if (inRange is null)
+            {
+                return;
+            }
+
+            Line($"if ({inRange})");
+            Line("{");
+            _indent++;
+        }
+
+        private void EndLdsGuard(string? inRange)
+        {
+            if (inRange is null)
+            {
+                return;
+            }
+
+            _indent--;
+            Line("}");
+        }
+
+        // An atomic past the allocation changes nothing and returns 0.
+        private string EmitBoundedDataShareAtomicWord(string name, string? inRange, string index, string first, string second)
+        {
+            if (inRange is null)
+            {
+                return EmitLockedDataShareAtomicWord(name, index, first, second);
+            }
+
+            var original = Temp("uint", "0u");
+            BeginLdsGuard(inRange);
+            Line($"{original} = {EmitLockedDataShareAtomicWord(name, index, first, second)};");
+            EndLdsGuard(inRange);
+            return original;
+        }
+    }
+}

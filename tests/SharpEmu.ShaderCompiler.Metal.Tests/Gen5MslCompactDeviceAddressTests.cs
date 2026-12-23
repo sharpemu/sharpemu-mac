@@ -22,7 +22,7 @@ public sealed class Gen5MslCompactDeviceAddressTests(ITestOutputHelper output)
         var fixture = CopyFixture(dwords);
         var plan = ShaderResourcePlan.Extract(Gen5ComputeFixtures.DecodeOrThrow(fixture), ShaderStage.Compute, 0, 0, 16);
         Assert.Equal(dwords, CompactMemoryAccessPolicy.CountDeviceAddressDwords(plan));
-        var selected = CompactMemoryAccessPolicy.Prefers(plan, ShaderStage.Compute);
+        var selected = CompactMemoryAccessPolicy.Prefers(plan);
         Assert.Equal(dwords >= CompactMemoryAccessPolicy.DefaultThreshold, selected);
         var request = Gen5ComputeFixtures.CreateComputeRequest(fixture);
         Assert.Equal(selected, request.Resources.Info.UsesDeviceAddressFallback);

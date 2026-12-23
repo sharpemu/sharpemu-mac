@@ -1395,6 +1395,10 @@ public sealed partial class ShaderPrewarmList : IDisposable
                 if (type == typeof(PixelInputInfo) && property.Name == nameof(PixelInputInfo.FrontFaceAllBits))
                     continue;
 
+                // An output's ObjPrimID form occupies spare bits of the historical clamp byte (OutputFlags).
+                if (type == typeof(Gen5PixelOutputBinding) && property.Name == nameof(Gen5PixelOutputBinding.ObjectId))
+                    continue;
+
                 // A vertex record holds none: tessellated programs are not recorded, and the start instance and base vertex
                 // registers follow the record as optional fields (SerializeVertex), so the lists recorded before them still load.
                 if (vertexRecord && type == typeof(VertexInputInfo) &&
@@ -1911,7 +1915,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
             writer.Write(output.BlendSourceIndex);
             writer.Write(output.ExportFormat.HasValue);
             writer.Write((byte)(output.ExportFormat ?? 0));
-            writer.Write(output.ClampToUnit);
+            writer.Write(OutputFlags(output));
         }
 
         writer.Write(record.InputEnable);
@@ -1992,14 +1996,15 @@ public sealed partial class ShaderPrewarmList : IDisposable
                 var exportTarget = reader.ReadUInt32();
                 var blendSourceIndex = reader.ReadUInt32();
                 var exportFormat = reader.ReadBoolean() ? (Gen5ColorExportFormat)reader.ReadByte() : SkipFormat(reader);
-                var clampToUnit = reader.ReadBoolean();
+                var outputFlags = reader.ReadByte();
                 outputs[index] = new Gen5PixelOutputBinding(guestSlot, hostLocation, kind, mapping)
                 {
                     DualSourceAlpha = dualSourceAlpha,
                     ExportTarget = exportTarget,
                     BlendSourceIndex = blendSourceIndex,
                     ExportFormat = exportFormat,
-                    ClampToUnit = clampToUnit,
+                    ClampToUnit = ClampOf(outputFlags),
+                    ObjectId = ObjectIdOf(outputFlags),
                 };
             }
 
@@ -2111,7 +2116,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
             writer.Write(output.BlendSourceIndex);
             writer.Write(output.ExportFormat.HasValue);
             writer.Write((byte)(output.ExportFormat ?? 0));
-            writer.Write(output.ClampToUnit);
+            writer.Write(OutputFlags(output));
         }
 
         writer.Write(options.PixelInputEnable);
@@ -2165,15 +2170,16 @@ public sealed partial class ShaderPrewarmList : IDisposable
         var outputs = new Gen5PixelOutputBinding[CheckedCount(reader.ReadInt32(), limit)];
         for (var index = 0; index < outputs.Length; index++)
         {
-            outputs[index] = new Gen5PixelOutputBinding(
+            var output = new Gen5PixelOutputBinding(
                 reader.ReadUInt32(), reader.ReadUInt32(), (Gen5PixelOutputKind)reader.ReadInt32(), new Gen5ColorComponentMapping(reader.ReadByte()))
             {
                 DualSourceAlpha = reader.ReadBoolean(),
                 ExportTarget = reader.ReadUInt32(),
                 BlendSourceIndex = reader.ReadUInt32(),
                 ExportFormat = reader.ReadBoolean() ? (Gen5ColorExportFormat)reader.ReadByte() : SkipFormat(reader),
-                ClampToUnit = reader.ReadBoolean(),
             };
+            var outputFlags = reader.ReadByte();
+            outputs[index] = output with { ClampToUnit = ClampOf(outputFlags), ObjectId = ObjectIdOf(outputFlags) };
         }
 
         var pixelInputEnable = reader.ReadUInt32();
@@ -2340,6 +2346,14 @@ public sealed partial class ShaderPrewarmList : IDisposable
         _ = reader.ReadByte();
         return null;
     }
+
+    // An output's unit clamp (bit 0) and its ObjPrimID form (from bit 1) share the byte that held the clamp alone: a record
+    // written before the form existed reads as an exported output, and a record of one keeps its bytes and its identity.
+    private static byte OutputFlags(in Gen5PixelOutputBinding output) => (byte)((output.ClampToUnit ? 1 : 0) | (int)output.ObjectId << 1);
+
+    private static bool ClampOf(byte outputFlags) => (outputFlags & 1) != 0;
+
+    private static Gen5PixelObjectId ObjectIdOf(byte outputFlags) => (Gen5PixelObjectId)(outputFlags >> 1);
 
     private static PixelInputInfo ReadPixelInfo(BinaryReader reader, int limit) => new()
     {

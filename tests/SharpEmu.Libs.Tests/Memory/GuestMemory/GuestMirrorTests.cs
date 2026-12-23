@@ -187,8 +187,17 @@ public sealed unsafe class GuestMirrorTests : IDisposable
         Assert.True(owner.SetAccess(address + Chunk, page, HostPageProtection.ReadWrite));
         Assert.Equal(2, translator.Snapshot().Length);
 
-        // A partial unmap removes exactly that range; the restored sides keep translating.
+        // A partial unmap removes exactly that range, in one change where the host takes the part out: the other process
+        // never misses the sides, which keep translating.
+        logged = table.LogSequence;
         Assert.True(owner.UnmapShared(address + Chunk, Chunk));
+        if (host.UnmapsPartsOfViews)
+        {
+            Assert.True(table.TryReadLog(logged, out record));
+            Assert.Equal((GuestViewLogKind.Unmap, address + Chunk, Chunk), (record.Kind, record.Address, record.Size));
+            Assert.Equal(logged + 1, table.LogSequence);
+        }
+
         Assert.False(translator.TryTranslate(address + Chunk + 0x18, 8, out _));
         Assert.True(translator.TryTranslate(address + 2 * Chunk, 8, out pointer));
         Assert.Equal(mirror.AliasBase + 18 * Chunk, pointer);

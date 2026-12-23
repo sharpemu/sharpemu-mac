@@ -24,6 +24,8 @@ namespace SharpEmu.ShaderCompiler.Metal;
 //    values in lane order). A group of several waves has to put a barrier between one wave's
 //    stores and another's loads anyway; Ghost of Tsushima's 512-thread D54E1E3E does, and
 //    its 64-thread twin 3E05938E, one wave, does not.
+//  - a wait for the vector stores of the wave whose data can be seen after it
+//    (Gen5MslTranslator.WaveStoreWaits.cs);
 //  - a scalar op on a wave's own state (S_GETREG, S_SETREG, scalar stores and atomics,
 //    relative scalar addressing, a message);
 //  - a lane mask (EXEC, or what a V_CMP or a carry wrote) read as data: by anything but the
@@ -74,6 +76,12 @@ public static partial class Gen5MslTranslator
             var instructions = _request.Program.Instructions;
             if (ProgramUsesLds && LdsSeenWithinAWave(instructions, out reason))
             {
+                return true;
+            }
+
+            if (WaveStoreWaits.Count != 0)
+            {
+                reason = "a wait for the wave's stores";
                 return true;
             }
 

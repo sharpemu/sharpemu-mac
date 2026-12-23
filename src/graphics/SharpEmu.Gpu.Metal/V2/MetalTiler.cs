@@ -32,7 +32,7 @@ internal struct MetalDepthConversionLayout
     public ulong TargetSliceStride;
 }
 
-// The 15 dwords every block-copy kernel reads; the MSL TileArgs struct, field for field.
+// The 16 dwords every block-copy kernel reads; the MSL TileArgs struct, field for field.
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 internal struct MetalTileArguments
 {
@@ -51,6 +51,7 @@ internal struct MetalTileArguments
     public uint Tail;
     public uint BaseY;
     public uint PipeBankXor;
+    public uint OffsetMask;
 }
 
 // The MSL RepackArgs struct.
@@ -654,6 +655,13 @@ internal sealed unsafe partial class MetalTiler : IDisposable
                 $"pipeBankXor=0x{transfer.PipeBankXor:x} blockSize={block.BlockSize}.");
         }
 
+        if (transfer.ExpandBlocks && (tile || !CanExpandBlocks(transfer)))
+        {
+            throw GpuFatal.Fatal(
+                $"The tile transfer cannot expand its 256-byte blocks: tile={tile} tail={transfer.Tail} " +
+                $"tiled=0x{transfer.TiledOffset:x} bytes={transfer.BytesPerElement}.");
+        }
+
         var alignment = Math.Min(transfer.BytesPerElement, 4u);
         if (((transfer.LinearOffset | transfer.TiledOffset | pitchBytes | sliceBytes) & (alignment - 1u)) != 0)
         {
@@ -686,8 +694,16 @@ internal sealed unsafe partial class MetalTiler : IDisposable
             Tail = transfer.Tail ? 1u : 0u,
             BaseY = transfer.BaseY,
             PipeBankXor = transfer.PipeBankXor,
+            OffsetMask = transfer.ExpandBlocks ? ~(NativeColorClear.DccBlockBytes - 1) : uint.MaxValue,
         };
     }
+
+    // Whether a detile of this transfer can read each 256-byte block's first element for the whole block (upstream
+    // GpuTiler.CanExpandBlocks): a tail level starts inside a block, and so does a tile smaller than one.
+    internal static bool CanExpandBlocks(in MetalTileTransfer transfer) =>
+        !transfer.Tail && (transfer.TiledOffset & (NativeColorClear.DccBlockBytes - 1)) == 0 &&
+        TileGeometry.TryGetBlockLayout(transfer.Kind, transfer.BytesPerElement, out var block) &&
+        block.BlockSize % NativeColorClear.DccBlockBytes == 0;
 
     // The fast variant of a block copy. Four bytes and wider means whole-element vector
     // loads, which need the element's own alignment on both sides; the block offsets and

@@ -139,6 +139,7 @@ public sealed partial class GpuCommandInterpreter
             _host.NoteGuestOrderPoint();
         }
 
+        _host.NoteGuestSync();
         // Met by the label bytes in guest memory, not a deferred label, a pending label or this queue's own write; or by
         // another queue's pending label on a host that records the landings of deferred labels.
         if (!deferred && (!causal || pendingLabelAnswer is not null) && Landings is { } landings && _execution is { } execution &&
@@ -423,6 +424,7 @@ public sealed partial class GpuCommandInterpreter
 
         // The CPU sets the valid bit after it wrote the rest of the buffer and the memory its commands read.
         _host.NoteGuestOrderPoint();
+        _host.NoteGuestSync();
     }
 
     internal uint WaitRegisterMemory32Packet(in PacketContext packet, ReadOnlySpan<uint> payload) =>

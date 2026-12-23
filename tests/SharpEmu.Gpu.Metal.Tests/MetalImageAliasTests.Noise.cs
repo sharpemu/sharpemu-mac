@@ -140,7 +140,8 @@ public sealed unsafe partial class MetalImageAliasTests
         rig.Cache.InvalidateMemoryFromGpu(ImageAddress + TiledOffset, SecondRow);
         Assert.True(image.IsGpuModified);
 
-        Draw(rig, new Surface(TiledOffset, 128, 512, Tiled: true));
+        // From a tile before it: at its start it would be another size of the same surface (MetalImageCache.ResizeSiblings.cs).
+        Draw(rig, new Surface(TiledOffset - 0x10000, 128, 640, Tiled: true));
         Assert.Equal([(SecondRow, 2 * SecondRow)], image.NoiseRuns.ToArray());
         Sample(rig, surface);
 

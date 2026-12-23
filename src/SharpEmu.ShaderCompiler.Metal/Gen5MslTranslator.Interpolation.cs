@@ -260,8 +260,8 @@ public static partial class Gen5MslTranslator
 
             // Several PS input slots may read one VS parameter (the guest compiler emits a
             // slot per use). Slots of one kind share one host input; when a V_INTERP_MOV
-            // slot is among them, the others read the per-vertex values (interpolated with
-            // the barycentrics, or vertex 0 for a flat slot).
+            // slot is among them, the others read the per-vertex values (interpolated as the
+            // guest does, or vertex 0 for a flat slot).
             bool IsFlatSlot(uint attribute) =>
                 (PixelInputControl(attribute) & 0x400u) != 0 ||
                 _flatParameterAttributes.Contains(attribute);
@@ -313,7 +313,7 @@ public static partial class Gen5MslTranslator
             // center approximation as mixed locations; exact multisample locations need
             // a separate implementation. Ordinary user interpolants keep their qualifiers.
             var enabled = EnabledPixelInputs;
-            if ((enabled & 0xFu) != 0 || _perVertexSourcedAttributes.ContainsValue(false))
+            if ((enabled & 0xFu) != 0)
             {
                 _perspectiveBarycentric = "center_perspective";
             }
@@ -459,38 +459,20 @@ public static partial class Gen5MslTranslator
             ? $"{field}_v{vertex}[{channel}]"
             : $"{field}.get(vertex_index::{VertexIndexNames[vertex]})[{channel}]";
 
-        // A smooth or flat slot read from a per-vertex input: the vertices weighted by the
-        // perspective barycentrics, or vertex 0 (the provoking vertex) for a flat slot.
-        private void EmitPerVertexSourcedInterpolation(
-            Gen5InterpolationControl interpolation,
-            uint destination,
-            bool flat)
+        // A flat slot read from a per-vertex input: vertex 0, the provoking vertex.
+        private void EmitPerVertexSourcedFlat(Gen5InterpolationControl interpolation, uint destination)
         {
             var field = PixelInputField(interpolation.Attribute);
             var packed = IsPackedPixelAttribute(interpolation.Attribute);
-            if (flat && packed)
-            {
-                StoreVector(destination, VertexBits(field, 0, interpolation.Channel, packed));
-                return;
-            }
-
-            var value = VertexValue(field, 0, interpolation.Channel, packed);
-            if (!flat)
-            {
-                // A slot at PERSP_SAMPLE reads sample 0's location when the draw asks for it (PixelSampleZero).
-                var barycentrics = InterpolationBit(interpolation.Attribute) == 0 && SampleZeroPerspectiveBarycentrics
-                    ? SampleZeroPerspectiveField
-                    : PerspectiveBarycentricField;
-                value = $"({value} * {barycentrics}.x + " +
-                    $"{VertexValue(field, 1, interpolation.Channel, packed)} * {barycentrics}.y + " +
-                    $"{VertexValue(field, 2, interpolation.Channel, packed)} * {barycentrics}.z)";
-            }
-
-            StoreVector(destination, AsUInt(value));
+            StoreVector(destination, packed
+                ? VertexBits(field, 0, interpolation.Channel, packed)
+                : AsUInt(VertexValue(field, 0, interpolation.Channel, packed)));
         }
 
-        // V_INTERP_MOV P10/P20/P0 and V_INTERP_P1/P2 over the three vertex values. A
-        // custom-interpolated slot hands the raw vertex values instead of the deltas.
+        // V_INTERP_MOV P10/P20/P0 and V_INTERP_P1/P2 over the three vertex values: P0 + I(P1 - P0) + J(P2 - P0) in the
+        // guest's order, so equal vertex values stay exact whatever the host's weights sum to, and with the guest's own
+        // I/J registers (perspective or linear, and where they are evaluated). A custom-interpolated flat slot, or a move,
+        // hands the raw vertex values instead of the deltas.
         private bool TryEmitInterpolationParameter(
             Gen5ShaderInstruction instruction,
             Gen5InterpolationControl interpolation,
@@ -498,8 +480,8 @@ public static partial class Gen5MslTranslator
             out string error)
         {
             error = string.Empty;
-            var custom = interpolation.Attribute < 32 &&
-                (_request.PixelCustomInterpolationMask & (1u << (int)interpolation.Attribute)) != 0;
+            var custom = IsCustomInterpolated(interpolation.Attribute) &&
+                (instruction.Opcode == "VInterpMovF32" || IsFlatShadedSlot(interpolation.Attribute));
             var field = PixelInputField(interpolation.Attribute);
             var packed = IsPackedPixelAttribute(interpolation.Attribute);
             // A FLAT_SHADE packed slot has no vertex differences: P10 and P20 are zero, so every form gives P0

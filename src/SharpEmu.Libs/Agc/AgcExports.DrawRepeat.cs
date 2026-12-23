@@ -215,6 +215,11 @@ public static partial class AgcExports
                 return DrawRepeat.Refuse(DrawRepeat.Refusal.RecordPending);
             }
 
+            if (!_recorder.RepeatIndexMapped(in repeated))
+            {
+                return DrawRepeat.Refuse(DrawRepeat.Refusal.IndexUnmapped);
+            }
+
             switch (DrawRepeat.Mode)
             {
                 case DrawRepeat.RepeatMode.Census:

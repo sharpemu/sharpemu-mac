@@ -52,7 +52,7 @@ public sealed unsafe class DescriptorHeap : IDisposable
     {
         public readonly DescriptorSet[] Sets = new DescriptorSet[SetBatch];
         public uint Size;
-        public uint Allocation = SetBatch;
+        public uint Allocation = 2;
     }
 
     private readonly GpuDeviceInfo _device;
@@ -154,6 +154,7 @@ public sealed unsafe class DescriptorHeap : IDisposable
         }
 
         batch.Size = batch.Allocation;
+        batch.Allocation = Math.Min(SetBatch, batch.Allocation * 2);
         return true;
     }
 

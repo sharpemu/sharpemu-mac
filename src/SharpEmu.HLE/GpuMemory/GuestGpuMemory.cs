@@ -175,11 +175,7 @@ public sealed class GuestGpuMemory : IDisposable
         var storeStart = SplitCrossingStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         if (kind == FaultKind.Write)
         {
-            var groupAddress = address & ~(GuestWriteGranule - 1);
-            var (markAddress, markSize) = CoversWrites(groupAddress, GuestWriteGranule) && GuestPermits(kind, groupAddress) && GuestPermits(kind, groupAddress + GuestWriteGranule - 1)
-                ? (groupAddress, GuestWriteGranule)
-                : (address, faultSize);
-            handled = (buffers?.MarkCpuWrite(markAddress, markSize) ?? false) | (images?.MarkCpuWrite(address, faultSize) ?? false);
+            handled = (buffers?.MarkCpuWrite(address, faultSize) ?? false) | (images?.MarkCpuWrite(address, faultSize) ?? false);
         }
         else
         {
@@ -218,6 +214,85 @@ public sealed class GuestGpuMemory : IDisposable
         }
     }
 
+    // Only a mapped and permitted destination can bypass the faulting stores. Keep
+    // the usual reservation and both image and buffer notifications for the write.
+    internal unsafe bool TryWriteProtected(ulong destination, ulong argument, ulong size, bool fill)
+    {
+        if (size == 0 || size > int.MaxValue || AddressSpace is not IGuestBackedSpace backing ||
+            !Covers(destination, size) || !GuestPermitsThroughout(destination, size, GuestPageProtection.Write))
+            return false;
+        if (!fill && (Overlaps(destination, argument, size) || !Covers(argument, size) ||
+            !GuestPermitsThroughout(argument, size, GuestPageProtection.Read) || Buffers?.MayHoldGpuData(argument, size) == true))
+            return false;
+        if (!backing.TryResolveBackingAlias(destination, size, out _) ||
+            (!fill && !backing.TryResolveBackingAlias(argument, size, out _))) return false;
+
+        var write = BeginManagedWrite(destination, size, emulatorWrite: true);
+        var changed = t_changedRuns ??= [];
+        var compared = false;
+        try
+        {
+            if (!backing.TryEnterBackingAliasAccess(out var lease)) return false;
+            try
+            {
+                ulong source = 0;
+                if (!backing.TryResolveBackingAlias(destination, size, out var target) || target == 0 ||
+                    (!fill && (!backing.TryResolveBackingAlias(argument, size, out source) || source == 0 ||
+                        Overlaps(source, target, size)))) return false;
+
+                changed.Clear();
+                WriteChangedPages(destination, (byte*)source, (byte)argument, (byte*)target, size, changed);
+                compared = true;
+                return true;
+            }
+            finally
+            {
+                backing.ExitBackingAliasAccess(lease);
+            }
+        }
+        finally
+        {
+            if (compared) write.LandChangedRuns(changed);
+            else write.Dispose();
+        }
+
+        static bool Overlaps(ulong left, ulong right, ulong length) =>
+            left < right ? right - left < length : left - right < length;
+    }
+
+    internal void ReleaseCopyDestination(ulong destination, ulong size)
+    {
+        if (size == 0 || !new GuestSpan(destination, size).IsValid) return;
+        var end = destination + size;
+        for (var page = destination & ~(TrackerLayout.PageBytes - 1); page < end; page += TrackerLayout.PageBytes)
+        {
+            if (!ReadOnlyPageMap.IsSet(page)) continue;
+            TryResolveFault(FaultKind.Write, Math.Max(page, destination));
+            if (ReadOnlyPageMap.IsSet(page)) ReadOnlyPageMap.Clear(page);
+        }
+    }
+
+    /// <summary>
+    /// Whether the guest's own protection lets it write all of the destination and, for a copy, read all of the source.
+    /// Memory without a record counts as permitted (<see cref="GuestPermissionLedger.Lookup(ulong, out ulong)"/>). No lock
+    /// is taken, and one lookup answers for a whole mapping.
+    /// </summary>
+    internal bool GuestPermitsCopy(ulong destination, ulong source, ulong size, bool fill) =>
+        GuestPermitsThroughout(destination, size, GuestPageProtection.Write) &&
+        (fill || GuestPermitsThroughout(source, size, GuestPageProtection.Read));
+
+    private bool GuestPermitsThroughout(ulong address, ulong size, GuestPageProtection needed)
+    {
+        var end = address + size;
+        for (var cursor = address; cursor < end;)
+        {
+            if ((_pages.Permissions.Lookup(cursor, out var validEnd) & needed) == 0 || validEnd <= cursor) return false;
+            cursor = validEnd;
+        }
+
+        return true;
+    }
+
     private bool TryRetryReleasedWrite(ulong address, ulong size)
     {
         var version = _pages.GetWriteRestorationVersion(address);
@@ -236,8 +311,6 @@ public sealed class GuestGpuMemory : IDisposable
         _lastWriteRetryVersion = version;
         return true;
     }
-
-    private const ulong GuestWriteGranule = 0x4000;
 
     // Both hooks execute outside admission/tracker/image locks. The reserved hook is for
     // deterministic tests only: it must never request work from the GPU queue.
@@ -261,6 +334,73 @@ public sealed class GuestGpuMemory : IDisposable
                 else attempt?.Dispose();
             }
         }
+
+        public void LandChangedRuns(List<(ulong Address, ulong Size)> changed)
+        {
+            if (memory is null || attempt?.Released == true) return;
+            try
+            {
+                memory.NoteEmulatorWriteRuns(address, size, changed);
+            }
+            finally
+            {
+                if (unleased) GuestWriteReservations.ExitUnleasedWrite();
+                else attempt?.Dispose();
+            }
+        }
+    }
+
+    private void NoteEmulatorWriteRuns(ulong address, ulong size, List<(ulong Address, ulong Size)> changed)
+    {
+        if (!CoversWrites(address, size))
+        {
+            return;
+        }
+
+        Interlocked.MemoryBarrier();
+        if (Buffers is { } buffers)
+        {
+            foreach (var (runAddress, runSize) in changed) _ = buffers.NoteEmulatorWrite(runAddress, runSize);
+        }
+
+        _ = Images?.MarkCpuWriteLanded(address, size);
+    }
+
+    [ThreadStatic] private static List<(ulong Address, ulong Size)>? t_changedRuns;
+
+    // Compare clipped pages, treating GPU-owned bytes as unknown. Only changed
+    // runs need a new buffer upload. The image store still receives the entire write.
+    private unsafe void WriteChangedPages(ulong destination, byte* from, byte value, byte* to, ulong size,
+        List<(ulong Address, ulong Size)> runs)
+    {
+        var buffers = Buffers;
+        var gpuData = buffers?.MayHoldGpuData(destination, size) == true;
+        ulong runStart = 0, runEnd = 0;
+        for (ulong offset = 0; offset < size;)
+        {
+            var address = destination + offset;
+            var length = Math.Min(size - offset, TrackerLayout.PageBytes - (address & (TrackerLayout.PageBytes - 1)));
+            var target = new Span<byte>(to + offset, (int)length);
+            var unchanged = from != null
+                ? new ReadOnlySpan<byte>(from + offset, (int)length).SequenceEqual(target)
+                : target.IndexOfAnyExcept(value) < 0;
+            if (unchanged && !(gpuData && buffers!.MayHoldGpuData(address, length)))
+            {
+                if (runEnd != 0) runs.Add((runStart, runEnd - runStart));
+                runEnd = 0;
+            }
+            else
+            {
+                if (from != null) new ReadOnlySpan<byte>(from + offset, (int)length).CopyTo(target);
+                else target.Fill(value);
+                if (runEnd == 0) runStart = address;
+                runEnd = address + length;
+            }
+
+            offset += length;
+        }
+
+        if (runEnd != 0) runs.Add((runStart, runEnd - runStart));
     }
 
     // emulatorWrite: the write goes through one backing view, so the stores take PrepareEmulatorWrite before it and
@@ -578,6 +718,24 @@ public sealed class GuestGpuMemory : IDisposable
         return snapshot.Overlaps(address, size);
     }
 
+    private List<GuestSpan> RegisteredParts(ulong address, ulong size)
+    {
+        if (size == 0 || !new GuestSpan(address, size).IsValid)
+        {
+            return [];
+        }
+
+        _spansLock.EnterReadLock();
+        try
+        {
+            return _spans.GetOverlappingRanges(address, size);
+        }
+        finally
+        {
+            _spansLock.ExitReadLock();
+        }
+    }
+
     // The host mapping takes the guest protection here; the views themselves are mapped read-write.
     public void Register(ulong address, ulong size, GuestPageProtection protection)
     {
@@ -634,6 +792,7 @@ public sealed class GuestGpuMemory : IDisposable
     private void MarkMappedContent(ulong address, ulong size)
     {
         Interlocked.Increment(ref _mappedContentInvalidations);
+        Images?.NoteMapped(address, size);
         var buffers = Buffers?.MarkCpuWrite(address, size) ?? false;
         var images = Images?.MarkCpuWrite(address, size) ?? false;
         if (buffers || images)
@@ -815,7 +974,18 @@ public sealed class GuestGpuMemory : IDisposable
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterBuffers))
                 _ = Buffers?.MarkCpuWrite(address, size);
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterImages))
-                Images?.Unregister(address, size);
+            {
+                if (Images is { } images)
+                {
+                    // Only the mapped parts lose backing: releasing a bare reservation unmaps nothing.
+                    foreach (var mapped in RegisteredParts(address, size))
+                    {
+                        images.NoteBackingUnmapped(mapped.Address, mapped.Size);
+                    }
+
+                    images.Unregister(address, size);
+                }
+            }
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterSpans))
             {
                 _spansLock.EnterWriteLock();

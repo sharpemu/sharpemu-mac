@@ -244,6 +244,16 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         NoteHeapMemoryChanged();
     }
 
+    // Nothing to do: the rule that lets dispatches share buffers without an order acts here on the stream's overlap mark
+    // alone (DispatchChain.KeepsOverlap), and every packet that counts as a guest sync clears the mark
+    // (DispatchOverlap.Keeps). The dispatch behind it takes a barrier against everything before it (OrderGuestDispatch).
+    // DispatchChain.NeedsHazardBarrier, which reads the count, decides nothing here: a serial encoder orders its
+    // dispatches itself, and in a concurrent one its barrier is the pending one. A rule that did use the count would have
+    // to take it when the dispatch is queued, not when it resolves.
+    void ICommandStreamHost.NoteGuestSync()
+    {
+    }
+
     void ICommandStreamHost.Flush()
     {
         // A commit orders GPU work only: the resolutions of the draws after it are not held for it.
@@ -2354,6 +2364,28 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     /// <summary>Where the once-per-host error lines go: standard error; tests read them.</summary>
     internal TextWriter ErrorLines { get; set; } = Console.Error;
+
+    // Whether a store not landed yet lies in these bytes, for a reader that is not made to wait for it.
+    private bool OwesCompletionStoreIn(ulong address, ulong size)
+    {
+        if (!CompletionStoresMayOverlap(address, size))
+        {
+            return false;
+        }
+
+        lock (_completionStores)
+        {
+            foreach (var store in _completionStores)
+            {
+                if (!store.Landed && store.OrdersBefore(address, size))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
 
     // An image upload under the cache lock reads these bytes from guest memory, and it cannot wait there (the completion
     // takes the lock). Every upload is ordered before the lock instead: the binds, transfers, flips and resolves land the

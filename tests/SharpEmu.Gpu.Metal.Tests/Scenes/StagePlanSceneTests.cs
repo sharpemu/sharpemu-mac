@@ -12,7 +12,8 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 /// A stage whose snapshot arrays were prepared before takes its texture memo entries and samplers from that
 /// preparation (the stage binding plan, MetalRenderHost.StagePlan.cs). Every draw renders a stripe of one target with
 /// the texture it binds, under =verify (each planned answer checked against a fresh lookup), and each case that
-/// retires a plan or one of its answers must render what the full path renders.
+/// retires a plan or one of its answers must render what the full path renders. A replayed draw prepares no stage and never
+/// asks the plan, so what the plan counts is checked with the draw replay off and the picture with it on as well, as in a game.
 /// </summary>
 public sealed class StagePlanSceneTests(ITestOutputHelper output) : SceneTestBase(output)
 {
@@ -34,11 +35,12 @@ public sealed class StagePlanSceneTests(ITestOutputHelper output) : SceneTestBas
             SceneVertex.At(1, -1, 0.5f, 1, 1, 0, 1), SceneVertex.At(1, 1, 0.5f, 1, 0, 0, 1),
         ];
 
-        public Scene(SceneRig rig, bool plan)
+        public Scene(SceneRig rig, bool plan, bool replay)
         {
             _rig = rig;
             rig.Host.StagePlanEnabled = plan;
             rig.Host.StagePlanVerify = plan;
+            rig.Host.DrawReplayEnabled = replay;
             _target = rig.ColorTarget(Width, Width, 16, 0xFF);
             _state = new SceneState(Width, Width).ColorTarget(0, _target, Width, Width, format: 14, numberType: 7);
         }
@@ -84,35 +86,40 @@ public sealed class StagePlanSceneTests(ITestOutputHelper output) : SceneTestBas
     // A material bound again takes the plan: its first draw stores it, the next finds its texture's memo entry
     // (made by the first draw's binding), and the ones after take the entry from the plan.
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void RepeatedMaterialsAreAnsweredFromTheirPlanAndRenderAsWithout(bool plan)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void RepeatedMaterialsAreAnsweredFromTheirPlanAndRenderAsWithout(bool plan, bool replay)
     {
         using var rig = CreateRig();
         if (rig is null) return;
-        var scene = new Scene(rig, plan);
+        var scene = new Scene(rig, plan, replay);
         var red = scene.Solid(Red);
         var green = scene.Solid(Green);
         scene.Submit(
-            pm4 => scene.Stripe(pm4, 0, 3, red),
-            pm4 => scene.Stripe(pm4, 3, 6, red),
+            pm4 => scene.Stripe(pm4, 0, 2, red),
+            pm4 => scene.Stripe(pm4, 2, 4, red),
+            pm4 => scene.Stripe(pm4, 4, 6, red),
             pm4 => scene.Stripe(pm4, 6, 9, green),
             pm4 => scene.Stripe(pm4, 9, 12, red),
             pm4 => scene.Stripe(pm4, 12, 16, green));
         scene.AssertColour(1, Red);
-        scene.AssertColour(4, Red);
+        scene.AssertColour(3, Red);
+        scene.AssertColour(5, Red);
         scene.AssertColour(7, Green);
         scene.AssertColour(10, Red);
         scene.AssertColour(14, Green);
         var counts = rig.Host.StagePlanCounts;
-        output.WriteLine($"plan={plan} {counts}");
-        if (plan)
+        output.WriteLine($"plan={plan} replays={rig.Host.ReplayCounts.Draws} {counts}");
+        Assert.Equal(replay, rig.Host.ReplayCounts.Draws != 0);
+        if (plan && !replay)
         {
             Assert.True(counts.Hits >= 3, $"the repeated materials took {counts.Hits} plans");
             Assert.True(counts.ImageLookups >= 1, "no plan took the memo entry its first binding made");
             Assert.True(counts.Verified > 0, "no planned answer was verified");
         }
-        else
+        else if (!plan)
         {
             Assert.Equal(0L, counts.Hits);
             Assert.Equal(0L, counts.Stores);
@@ -123,12 +130,14 @@ public sealed class StagePlanSceneTests(ITestOutputHelper output) : SceneTestBas
 
     // Another image over a planned texture's bytes (the same address through a T# of another extent) moves the owner
     // versions its memo stamp holds: the planned binding is resolved again and memoised as on a lookup miss.
-    [Fact]
-    public void AnImageAddedOverAPlannedTextureSendsItsBindingDownTheFullPath()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnImageAddedOverAPlannedTextureSendsItsBindingDownTheFullPath(bool replay)
     {
         using var rig = CreateRig();
         if (rig is null) return;
-        var scene = new Scene(rig, plan: true);
+        var scene = new Scene(rig, plan: true, replay);
         var red = scene.Solid(Red);
         scene.Submit(
             pm4 => scene.Stripe(pm4, 0, 4, red),
@@ -141,9 +150,14 @@ public sealed class StagePlanSceneTests(ITestOutputHelper output) : SceneTestBas
             pm4 => scene.Stripe(pm4, 0, 8, red, extent: Size / 2),
             pm4 => scene.Stripe(pm4, 8, 16, red));
         var after = rig.Host.StagePlanCounts;
-        output.WriteLine($"{before} -> {after}");
-        Assert.True(after.Hits > before.Hits, "the original material took no plan after the other image came");
-        Assert.True(after.StaleImages > before.StaleImages, "the planned binding's stamp held over a new image");
+        output.WriteLine($"replays={rig.Host.ReplayCounts.Draws} {before} -> {after}");
+        Assert.Equal(replay, rig.Host.ReplayCounts.Draws != 0);
+        if (!replay)
+        {
+            Assert.True(after.Hits > before.Hits, "the original material took no plan after the other image came");
+            Assert.True(after.StaleImages > before.StaleImages, "the planned binding's stamp held over a new image");
+        }
+
         scene.AssertColour(12, Red);
         Assert.Empty(rig.Fatals);
     }
@@ -154,7 +168,7 @@ public sealed class StagePlanSceneTests(ITestOutputHelper output) : SceneTestBas
     {
         using var rig = CreateRig();
         if (rig is null) return;
-        var scene = new Scene(rig, plan: true);
+        var scene = new Scene(rig, plan: true, replay: false);
         var red = scene.Solid(Red);
         var green = scene.Solid(Green);
         scene.Submit(pm4 => scene.Stripe(pm4, 0, 8, red), pm4 => scene.Stripe(pm4, 8, 16, red));

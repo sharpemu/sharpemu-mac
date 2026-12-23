@@ -113,6 +113,7 @@ public sealed partial class GpuCommandInterpreter
             }
 
             IndirectArguments?.Clear();
+            _host.NoteGuestSync();
             try
             {
                 _host.PrepareRecordedGpuFlip(QueueId, flip.Handle, flip.Index, id, flip.Mode, flip.Arg);
@@ -330,7 +331,11 @@ public sealed partial class GpuCommandInterpreter
                 }
                 _host.Flush();
                 if (VideoOut.VideoOutBackendServices.IsAgcBufferSafe((int)payload[1], (int)payload[2],
-                    Address(payload[3], payload[4]), _displayWaitOrder)) _displayWaitAddress = 0;
+                    Address(payload[3], payload[4]), _displayWaitOrder))
+                {
+                    _displayWaitAddress = 0;
+                    _host.NoteGuestSync();
+                }
                 else Suspend();
                 return packet.Length - 1;
             }
@@ -434,7 +439,7 @@ public sealed partial class GpuCommandInterpreter
         }
 
         var before = TypedRegisters.Context;
-        TypedRegisters.ApplyContextState(ContextStateOperation.Clear);
+        ApplyContextOperation(ContextStateOperation.Clear);
         if (Rendering.ScissorTrace.Instance is { Active: true } trace)
             trace.ContextOperation(SubmitId, QueueId, packet.PacketAddress, $"ClearState(flags=0x{payload[0]:X8})", TypedRegisters, before);
         return 1;
@@ -449,7 +454,7 @@ public sealed partial class GpuCommandInterpreter
 
         var before = TypedRegisters.Context;
         var operation = (ContextStateOperation)payload[0];
-        TypedRegisters.ApplyContextState(operation);
+        ApplyContextOperation(operation);
         if (Rendering.ScissorTrace.Instance is { Active: true } trace)
             trace.ContextOperation(SubmitId, QueueId, packet.PacketAddress, operation.ToString(), TypedRegisters, before);
         return packet.Length - 1;

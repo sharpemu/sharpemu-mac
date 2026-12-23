@@ -129,6 +129,7 @@ internal sealed partial class MetalRenderHost
         $"indirect_written={Interlocked.Exchange(ref _indirectLaunchesWritten, 0)} " +
         $"indirect_reused={Interlocked.Exchange(ref _indirectLaunchesReused, 0)} " +
         $"{TakeIndirectMeshlets()} " +
+        $"{TakeIndirectGuardCounters()} " +
         $"dispatch_threads_gpu={TakeThreadIndirectDispatches()} " +
         $"dispatches_overlapped={Interlocked.Exchange(ref _guestDispatchesOverlapped, 0)} " +
         SharpEmu.Libs.Gpu.Rendering.DispatchChainTally.TakeOverlapReport();
@@ -255,6 +256,12 @@ internal sealed partial class MetalRenderHost
         // The draw reads its record: a fill the open pass holds over it lands first.
         LandDeferredFillsOver(argumentsAddress, 64);
         var entry = RequirePipelineEntry(in pipeline);
+        if (indexed && GuardedRecord(arguments) >= 0)
+        {
+            // The guard's bound stops at the mapped part of the index range.
+            indexLimit = Math.Min(indexLimit, _drawGuard.Bound);
+        }
+
         if (entry.RectangleStates is not null && indexed)
         {
             // Built in the pass from the record; only the bound index count is needed.
@@ -273,6 +280,7 @@ internal sealed partial class MetalRenderHost
             throw Fatal($"An indirect launch has no argument buffer: pipeline={entry.Id} {entry.Profile}.");
         }
 
+        arguments = UnguardedRecord(arguments);
         var key = new IndirectLaunchKey(
             entry,
             argumentsAddress,
@@ -371,12 +379,16 @@ internal sealed partial class MetalRenderHost
                     launch.Indexed,
                     launch.IndexType,
                     launch.IndexLimit,
-                    MaxIndirectLaunchThreadgroups);
+                    MaxIndirectLaunchThreadgroups,
+                    IndirectArgumentGuard.MaxInstanceCount,
+                    IndirectArgumentGuard.MaxAutoVertexCount);
                 (meshlets, meshletIndices, meshletFirstIndex) = OfferMeshlets(parameters, launch, mesh, ahead: index != 0);
             }
             else
             {
-                Gen5MslMeshLaunch.WriteRectangleParameters(parameters, launch.Offset, MaxIndirectLaunchThreadgroups);
+                Gen5MslMeshLaunch.WriteRectangleParameters(
+                    parameters, launch.Offset, MaxIndirectLaunchThreadgroups,
+                    IndirectArgumentGuard.MaxInstanceCount, IndirectArgumentGuard.MaxAutoVertexCount);
             }
 
             _preparedLaunches[launch] = new IndirectLaunch(

@@ -852,6 +852,39 @@ public sealed partial class SpirvModuleBuilder
     private bool Defines(uint id, SpirvOp opcode, out Definition definition) =>
         _definitions.TryGetValue(id, out definition) && definition.Opcode == opcode;
 
+    // Return the same value on every invocation where active is true, including a mask narrowed by a compare.
+    internal uint ValueWhenActive(uint value, uint active)
+    {
+        if (!Defines(value, SpirvOp.Select, out var select)) return value;
+
+        var guard = select.Operands[0];
+        if (active == guard || Defines(active, SpirvOp.LogicalAnd, out var both) &&
+            (both.Operands[0] == guard || both.Operands[1] == guard))
+        {
+            return select.Operands[1];
+        }
+
+        return value;
+    }
+
+    // A short proof for chains of scaled fractions. NaN is allowed because the caller uses an ordered
+    // comparison. Stop at unknown inputs and bound the work even when an expression shares both operands.
+    internal bool IsNonNegativeOrNanF32(uint id, uint glsl, int depth = 6)
+    {
+        if (_floatConstantBits.TryGetValue(id, out var bits)) return (bits >> 31) == 0;
+        if (depth == 0 || !_definitions.TryGetValue(id, out var value) || !IsFloat32Type(value.Type)) return false;
+
+        bool Known(uint operand) => IsNonNegativeOrNanF32(operand, glsl, depth - 1);
+        return (value.Opcode, value.Operands) switch
+        {
+            (SpirvOp.ExtInst, [var set, 10, _]) when set == glsl => true, // Fract
+            (SpirvOp.ExtInst, [var set, GlslFma, var a, var b, var c]) when set == glsl => Known(a) && Known(b) && Known(c),
+            (SpirvOp.FMul or SpirvOp.FAdd, [var a, var b]) => Known(a) && Known(b),
+            (SpirvOp.Select, [_, var a, var b]) => Known(a) && Known(b),
+            _ => false,
+        };
+    }
+
     // The largest value a 32-bit unsigned id can hold, from its definition: a constant, a logical right shift by a constant
     // or an AND with a constant.
     private ulong UpperBound(uint id)
@@ -904,7 +937,7 @@ public sealed partial class SpirvModuleBuilder
             SpirvOp.CopyObject or SpirvOp.ConvertFToU or SpirvOp.ConvertFToS or SpirvOp.ConvertSToF or SpirvOp.ConvertUToF or
             SpirvOp.ConvertUToPtr or SpirvOp.UConvert or SpirvOp.SConvert or SpirvOp.FConvert or SpirvOp.Bitcast or
             SpirvOp.SNegate or SpirvOp.FNegate or SpirvOp.IAdd or SpirvOp.FAdd or SpirvOp.ISub or SpirvOp.FSub or
-            SpirvOp.IMul or SpirvOp.FMul or SpirvOp.UDiv or SpirvOp.SDiv or SpirvOp.FDiv or SpirvOp.UMod or SpirvOp.SRem or
+            SpirvOp.IMul or SpirvOp.FMul or SpirvOp.FmaKhr or SpirvOp.UDiv or SpirvOp.SDiv or SpirvOp.FDiv or SpirvOp.UMod or SpirvOp.SRem or
             SpirvOp.SMod or SpirvOp.FRem or SpirvOp.FMod or SpirvOp.IAddCarry or SpirvOp.ISubBorrow or
             SpirvOp.UMulExtended or SpirvOp.SMulExtended or SpirvOp.Any or SpirvOp.All or SpirvOp.IsNan or SpirvOp.IsInf or
             SpirvOp.LogicalEqual or SpirvOp.LogicalNotEqual or SpirvOp.LogicalOr or SpirvOp.LogicalAnd or

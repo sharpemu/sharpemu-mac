@@ -539,6 +539,20 @@ public sealed partial class DirectExecutionBackend
 			cpuContext[CpuRegister.Rax] = 1uL;
 			return 1uL;
 		}
+		// A memory stub asking to release its watched destination, not a guest call (DirectExecutionBackend.CopyRelease.cs),
+		// or asking for the export where the guest may make the copy (DirectExecutionBackend.CopyWatch.cs).
+		if (*(ulong*)(argPackPtr + 24) == CopyReleaseRequest && _copyReleaseReturns.ContainsKey(*(ulong*)(argPackPtr + 96)))
+		{
+			if ((*(ulong*)(argPackPtr + 32) & CopyRequestThroughExport) == 0)
+			{
+				return ReleaseCopyDestination(argPackPtr);
+			}
+
+			if (!GuestMayCopy(argPackPtr))
+			{
+				return CopyRequestRunStub;
+			}
+		}
 		// By reference: the entry is 48 bytes of per-import classification that
 		// nothing here mutates, and copying it was pure cost on every guest call.
 		ref readonly ImportStubEntry importStubEntry = ref _importEntries[importIndex];

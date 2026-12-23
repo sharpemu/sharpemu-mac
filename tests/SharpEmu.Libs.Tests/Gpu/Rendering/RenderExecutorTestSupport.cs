@@ -473,6 +473,102 @@ internal sealed class RecordingRenderHost : IRenderHost
     public void PrepareIndirectDraw(in PipelineHandle pipeline, ulong argumentsAddress, BufferBinding arguments, bool indexed, uint indexLimit) =>
         Calls.Add($"prepare_indirect {argumentsAddress:X} {arguments.Handle:X}:{arguments.Offset:X} indexed={indexed} limit={indexLimit}");
 
+    public bool GuardsIndirectArguments { get; set; }
+
+    // Whether GPU work may have written a range the executor asks about (IRenderHost.MayHoldGpuWrites).
+    public bool GpuWrittenRanges { get; set; } = true;
+
+    public bool MayHoldGpuWrites(ulong address, ulong size) => GpuWrittenRanges;
+
+    public bool ShareIndexedBindings { get; set; }
+
+    // The answer CanShareIndexedBindings gives once an indexed guard pass ran: the presenter's guard ends the rendering
+    // scope, which publishes a packed or mixed-sample attachment the draw reads.
+    public bool? ShareIndexedBindingsAfterGuard { get; set; }
+
+    public ulong GuardScratchHandle { get; set; } = 0x7700_0000;
+
+    private ulong _guardScratchOffset;
+
+    public bool CanShareIndexedBindings(IPreparedBindings stage, ReadOnlySpan<ColorTargetState> colors, in DepthAttachmentState depth) =>
+        ShareIndexedBindings;
+
+    public BufferBinding GuardIndirectIndexedDraw(BufferBinding arguments, uint boundIndexRange, ReadOnlySpan<uint> offsets)
+    {
+        var count = offsets.IsEmpty ? 1 : offsets.Length;
+        var offset = _guardScratchOffset;
+        _guardScratchOffset += (ulong)count * IndirectArgumentGuard.SlotBytes;
+        Calls.Add($"guard_indexed bound={boundIndexRange} count={count} src={arguments.Handle:X}:{arguments.Offset:X} -> {GuardScratchHandle:X}:{offset:X}");
+        if (ShareIndexedBindingsAfterGuard is { } after)
+        {
+            ShareIndexedBindings = after;
+        }
+
+        return new BufferBinding(GuardScratchHandle, offset);
+    }
+
+    // Whether a guard fits the open rendering scope (the presenter's batch), and whether a draw may keep its bindings.
+    public bool GuardsInScope { get; set; }
+
+    // AcceptDrawReplay for the guard's tests.
+    public bool ReplaysDraws
+    {
+        get => AcceptDrawReplay;
+        set => AcceptDrawReplay = value;
+    }
+
+    public bool TryGuardIndirectDrawInScope(BufferBinding arguments, bool indexed, uint boundIndexRange, ReadOnlySpan<uint> offsets,
+        out BufferBinding guarded)
+    {
+        guarded = default;
+        if (!GuardsInScope) return false;
+        guarded = new BufferBinding(GuardScratchHandle, _guardScratchOffset);
+        _guardScratchOffset += (ulong)(offsets.IsEmpty ? 1 : offsets.Length) * IndirectArgumentGuard.SlotBytes;
+        Calls.Add($"guard_in_scope bound={boundIndexRange} src={arguments.Handle:X}:{arguments.Offset:X}");
+        return true;
+    }
+
+    public BufferBinding GuardIndirectDraw(BufferBinding arguments)
+    {
+        var offset = _guardScratchOffset;
+        _guardScratchOffset += IndirectArgumentGuard.SlotBytes;
+        Calls.Add($"guard_draw src={arguments.Handle:X}:{arguments.Offset:X} -> {GuardScratchHandle:X}:{offset:X}");
+        return new BufferBinding(GuardScratchHandle, offset);
+    }
+
+    private sealed class FetchedDispatchCounts : IIndirectDispatchArguments
+    {
+        public void Rebind()
+        {
+        }
+
+        public void Dispose()
+        {
+        }
+    }
+
+    public IIndirectDispatchArguments PrepareFetchedDispatchArguments(byte[] words)
+    {
+        Calls.Add($"fetched_dispatch {BitConverter.ToUInt32(words, 0)} {BitConverter.ToUInt32(words, 4)} {BitConverter.ToUInt32(words, 8)}");
+        return new FetchedDispatchCounts();
+    }
+
+    public BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
+        ReadOnlySpan<int> physicalAxisOfLogical)
+    {
+        var offset = _guardScratchOffset;
+        _guardScratchOffset += IndirectArgumentGuard.SlotBytes;
+        Calls.Add($"guard_dispatch addr={argumentsAddress:X} axes={physicalAxisOfLogical[0]},{physicalAxisOfLogical[1]},{physicalAxisOfLogical[2]} -> {GuardScratchHandle:X}:{offset:X}");
+        return new BufferBinding(GuardScratchHandle, offset);
+    }
+
+    public void DispatchIndirect(BufferBinding arguments)
+    {
+        Calls.Add($"dispatch_indirect {arguments.Handle:X}:{arguments.Offset:X}");
+        DispatchOverlaps.Add(NextDispatchMayOverlap);
+        NextDispatchMayOverlap = false;
+    }
+
     public void DrawIndirect(BufferBinding arguments) =>
         Calls.Add($"draw_indirect {arguments.Handle:X}:{arguments.Offset:X}");
 
@@ -522,7 +618,25 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public bool NextDispatchMayOverlap { get; set; }
 
-    public bool TryDispatchIndirect(ulong argumentsAddress, ReadOnlySpan<int> physicalAxisOfLogical) => false;
+    // The slots one binding holds (LocalDataShareSpill.Capacity of the device's maxStorageBufferRange).
+    public uint LocalDataShareSpillCapacity { get; set; } = SharpEmu.ShaderCompiler.LocalDataShareSpill.MaxSlots;
+
+    // Vulkan's minimum maxComputeWorkGroupCount.
+    public (uint X, uint Y, uint Z) MaxComputeWorkGroupCount { get; set; } = (65535, 65535, 65535);
+
+    // The Metal host's cap on the groups of an indirect record (IRenderHost.MaxIndirectWorkGroups).
+    public ulong MaxIndirectWorkGroups { get; set; } = ulong.MaxValue;
+
+    public uint ReserveLocalDataShareSpill(ulong groups)
+    {
+        var slots = SharpEmu.ShaderCompiler.LocalDataShareSpill.Slots(groups, LocalDataShareSpillCapacity);
+        Calls.Add($"lds spill {groups} slots {slots}");
+        return slots;
+    }
+
+    public void DispatchLocalDataShareSpillChunk(in SharpEmu.ShaderCompiler.LocalDataShareSpill.Chunk chunk, bool afterPrevious) =>
+        Calls.Add($"dispatch_base {chunk.BaseX} {chunk.BaseY} {chunk.BaseZ} {chunk.GroupsX} {chunk.GroupsY} {chunk.GroupsZ}{(afterPrevious ? " after" : "")}");
+
 
     public void ShaderWriteBarrier(GpuPipelineStage sourceStages) => Calls.Add($"write_barrier {sourceStages}");
 
@@ -581,6 +695,19 @@ internal sealed class RecordingRenderHost : IRenderHost
     bool IRenderHost.TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData)
     {
         Calls.Add("replay_draw");
+        return AcceptDrawReplay;
+    }
+
+    public bool RebindsReplayedStages { get; set; }
+
+    public bool KeepsReboundDraw { get; set; }
+
+    bool IRenderHost.RebindsReplayedStages(ShaderProgramInfo? program) => RebindsReplayedStages;
+
+    bool IRenderHost.TryReplayDrawTables(in PipelineHandle pipeline, in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive,
+        bool vertexTable, bool pixelTable)
+    {
+        Calls.Add($"replay_rebound vertex={vertexTable} pixel={pixelTable}");
         return AcceptDrawReplay;
     }
 
@@ -657,6 +784,12 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public void NoteHtileCleared(ulong address) => Calls.Add($"htile_cleared {address:X}");
 
+    public bool ClearRewrittenHtile(ulong address, ulong size)
+    {
+        Calls.Add($"clear_rewritten_htile {address:X} {size:X}");
+        return ClearableMetadata.Contains(address);
+    }
+
     public bool TryClearImageFromBuffer(ulong address, ulong size, uint packedClear)
     {
         Calls.Add($"clear_image {address:X} {size:X} {packedClear:X8}");
@@ -676,6 +809,9 @@ internal sealed class RecordingRenderHost : IRenderHost
     }
 
     public bool HostCopyAccepted { get; set; } = true;
+
+    // Whether the recorder also offers this host the copies it would run as the guest's own dispatch (LargeLinearCopy).
+    public bool TakesLargeWordCopies { get; set; }
 
     public bool TryCopyWordsOnHost(ulong destination, ulong source, ulong sourceWords, ulong words)
     {
@@ -991,7 +1127,7 @@ internal static class RenderExecutorFixtures
         return banks;
     }
 
-    public static ShaderProgramInfo Program(ShaderStageKind stage, BufferResourceInfo[]? buffers = null, ImageResourceInfo[]? images = null, uint userDataBase = 0, bool usesDeviceAddresses = false, bool writesDeviceAddresses = false, bool exclusiveOr = false, int vertexOffsetScalar = ShaderProgramInfo.NoScalarRegister, int instanceOffsetScalar = ShaderProgramInfo.NoScalarRegister, uint parameterExportMask = 1, uint? constantStore = null) =>
+    public static ShaderProgramInfo Program(ShaderStageKind stage, BufferResourceInfo[]? buffers = null, ImageResourceInfo[]? images = null, uint userDataBase = 0, bool usesDeviceAddresses = false, bool writesDeviceAddresses = false, bool exclusiveOr = false, int vertexOffsetScalar = ShaderProgramInfo.NoScalarRegister, int instanceOffsetScalar = ShaderProgramInfo.NoScalarRegister, uint parameterExportMask = 1, uint? constantStore = null, SharpEmu.ShaderCompiler.Resources.BindingLayout? bindings = null) =>
         new()
         {
             Stage = stage,
@@ -1000,6 +1136,7 @@ internal static class RenderExecutorFixtures
             ParameterExportMask = parameterExportMask,
             Buffers = buffers ?? [],
             Images = images ?? [],
+            Bindings = bindings,
             UsesDeviceAddresses = usesDeviceAddresses,
             WritesDeviceAddresses = writesDeviceAddresses,
             HasBitwiseExclusiveOr = exclusiveOr,

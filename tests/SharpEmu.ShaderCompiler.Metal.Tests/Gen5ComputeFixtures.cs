@@ -887,7 +887,7 @@ internal static class Gen5ComputeFixtures
         uint floatMode = ShaderCompileRequest.DefaultFloatMode, bool dx10Clamp = true, bool pixelGuestWave32 = false,
         uint meshPerVertexParameterMask = 0, IReadOnlyList<uint>? vertexInterpolants = null,
         Gen5TessellationLaunch? tessellation = null, bool pixelEarlyDepth = false, bool supportsDrawParameters = false,
-        int baseVertexUserData = -1, int startInstanceUserData = -1, bool? graphicsPartialSubgroupLanes = null,
+        int baseVertexUserData = -1, int startInstanceUserData = -1,
         bool subgroupArithmetic = false, uint packedParameterMask = 0, Action<ResourceSnapshot>? materializedSnapshot = null,
         uint localSizeY = 1, uint threadCountX = ShaderCompileRequest.UnboundedThreadCount)
     {
@@ -940,9 +940,6 @@ internal static class Gen5ComputeFixtures
             SupportsDrawParameters = supportsDrawParameters,
             BaseVertexUserData = baseVertexUserData,
             StartInstanceUserData = startInstanceUserData,
-            // Unset keeps the request's own default (SHARPEMU_GRAPHICS_PARTIAL_LANES).
-            GraphicsPartialSubgroupLanes = graphicsPartialSubgroupLanes ??
-                new ShaderCompileRequest(plan, resources, layout).GraphicsPartialSubgroupLanes,
             SubgroupArithmetic = subgroupArithmetic,
         };
     }

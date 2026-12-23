@@ -31,6 +31,7 @@ internal sealed class FailingHostViews : IHostViewMemory
     public FailingHostViews(IHostViewMemory inner)
     {
         _inner = inner;
+        UnmapsPartsOfViews = inner.UnmapsPartsOfViews;
     }
 
     public List<Op> Log { get; } = new();
@@ -43,11 +44,17 @@ internal sealed class FailingHostViews : IHostViewMemory
 
     public Func<ulong, ulong, bool>? FailReserveHoleWhen { get; set; }
 
+    // Fails a view map at (address, backing offset, size) when this returns true.
+    public Func<ulong, ulong, ulong, bool>? FailMapViewWhen { get; set; }
+
     public Action<ulong, ulong>? BeforeChangeAccess { get; set; }
 
     public ulong PageSize => _inner.PageSize;
 
     public ulong Granularity => _inner.Granularity;
+
+    // Off for a test of the hosts that cannot: there the rest of a partly unmapped view is mapped again.
+    public bool UnmapsPartsOfViews { get; set; }
 
     public void FailNext(Op op, int afterCalls = 0, HostViewFailure failure = HostViewFailure.FixedMapFailed)
     {
@@ -115,7 +122,7 @@ internal sealed class FailingHostViews : IHostViewMemory
 
     public bool TryMapView(HostBackingObject backing, ulong address, ulong offset, ulong size, HostPageProtection protection, out HostViewFailure failure)
     {
-        if (ShouldFail(Op.MapView))
+        if (ShouldFail(Op.MapView) || FailMapViewWhen?.Invoke(address, offset, size) == true)
         {
             failure = _failure;
             return false;

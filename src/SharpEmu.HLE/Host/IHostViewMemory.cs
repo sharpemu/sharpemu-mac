@@ -43,6 +43,11 @@ public interface IHostViewMemory
 
     bool UnmapView(ulong address, ulong size);
 
+    // Whether UnmapView takes any whole host pages of a view and leaves the rest of it mapped, with the access its pages
+    // have. Where it does not (a Windows view goes as a whole), what stays has to be mapped again, and is not there for a
+    // moment.
+    bool UnmapsPartsOfViews => false;
+
     bool CommitPrivate(ulong address, ulong size, HostPageProtection protection);
 
     bool ReleasePrivate(ulong address, ulong size);

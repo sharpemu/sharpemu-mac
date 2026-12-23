@@ -76,6 +76,12 @@ public static partial class Gen5MslTranslator
         private string? StoreWidthCode(int resourceIndex, out string error)
         {
             error = string.Empty;
+            if (_indexedStoreWidthSlot is { } indexed)
+            {
+                var word = Temp("uint", $"{_request.Bindings.StorageImageWidthsDword}u + ({indexed} / {ImageStoreWidth.SlotsPerDword}u)");
+                return Temp("uint", $"({ShaderDataDword(word)} >> (({indexed} % {ImageStoreWidth.SlotsPerDword}u) * {ImageStoreWidth.BitsPerSlot}u)) & 3u");
+            }
+
             var slot = resourceIndex < 0 ? -1
                 : ImageStoreWidth.Slot(_request.Resources.Info.Images, resourceIndex, _request.Resources.Info.UsesRuntimeImageSwizzles);
             if (slot < 0 || slot >= _request.Bindings.StorageImageWidthCount)

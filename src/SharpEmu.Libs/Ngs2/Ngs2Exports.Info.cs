@@ -38,7 +38,6 @@ public static partial class Ngs2Exports
     private const int GeomListenerWorkSize = 96;
     private const int GeomSourceParamSize = 108;
     private const int WaveformFormatSize = 24;
-    private const int WaveformBlockSize = Ngs2WaveformParser.BlockSize;
 
     private const uint RackIdSampler = 0x1000;
     private const uint RackIdSubmixer = 0x2000;
@@ -949,9 +948,10 @@ public static partial class Ngs2Exports
             return SetReturn(ctx, Ngs2ErrorInvalidOutAddress);
         }
 
-        Span<byte> block = stackalloc byte[WaveformBlockSize];
+        var layout = Ngs2WaveformParser.BlockLayout(ctx.TargetGeneration);
+        Span<byte> block = stackalloc byte[layout.Size];
         block.Clear();
-        var status = CalcWaveformBlock(ctx, formatAddress, samplePosition, sampleCount, block);
+        var status = CalcWaveformBlock(ctx, formatAddress, samplePosition, sampleCount, layout, block);
         if (status != 0)
         {
             return SetReturn(ctx, status);
@@ -965,6 +965,7 @@ public static partial class Ngs2Exports
         ulong formatAddress,
         uint samplePosition,
         uint sampleCount,
+        Ngs2WaveformParser.WaveformBlockLayout layout,
         Span<byte> block)
     {
         // SceNgs2WaveformFormat { waveformType, numChannels, sampleRate, configData,
@@ -1028,18 +1029,17 @@ public static partial class Ngs2Exports
                 return Ngs2ErrorUnknownWaveformFormat;
         }
 
-        // SceNgs2WaveformBlock { u32 dataOffset, dataSize, numRepeats, numSkipSamples,
-        // numSamples, reserved; uintptr_t userData; } (upstream #1234): the offsets and
-        // sizes are 32-bit, so a range past 4 GiB is not representable.
-        if (dataOffset > uint.MaxValue || dataSize > uint.MaxValue)
+        // SceNgs2WaveformBlock { dataOffset, dataSize; u32 numRepeats, numSkipSamples, numSamples,
+        // reserved; uintptr_t userData; }: the offset and size are 64-bit on Gen5 and 32-bit on Gen4,
+        // where a range past 4 GiB is not representable.
+        if (dataOffset > layout.MaxDataValue || dataSize > layout.MaxDataValue)
         {
             return OrbisNgs2ErrorInvalidWaveformFormat;
         }
 
-        BinaryPrimitives.WriteUInt32LittleEndian(block[Ngs2WaveformParser.BlockDataOffsetOffset..], (uint)dataOffset);
-        BinaryPrimitives.WriteUInt32LittleEndian(block[Ngs2WaveformParser.BlockDataSizeOffset..], (uint)dataSize);
-        BinaryPrimitives.WriteUInt32LittleEndian(block[Ngs2WaveformParser.BlockNumSkipSamplesOffset..], skipSamples);
-        BinaryPrimitives.WriteUInt32LittleEndian(block[Ngs2WaveformParser.BlockNumSamplesOffset..], sampleCount);
+        layout.WriteData(block, dataOffset, dataSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(block[layout.NumSkipSamplesOffset..], skipSamples);
+        BinaryPrimitives.WriteUInt32LittleEndian(block[layout.NumSamplesOffset..], sampleCount);
         return 0;
     }
 }

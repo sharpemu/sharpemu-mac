@@ -56,7 +56,8 @@ public static class SaveDataExports
     // Emulator guard against corrupt or misread sizes, not a platform limit.
     private const ulong SaveDataMemoryMaxSize = 64UL * 1024 * 1024;
     private static readonly object _stateGate = new();
-    private static readonly HashSet<int> _preparedTransactionResources = [];
+    private static readonly Dictionary<int, string> _preparedTransactionResources = [];
+    private const uint UmountModeCommit = 1u << 0;
     private static readonly HashSet<int> _transactionResources = [];
     private static int _nextTransactionResource = 1;
     private static string? _titleId;
@@ -1413,7 +1414,7 @@ public static class SaveDataExports
                 return SetReturn(ctx, OrbisSaveDataErrorResourceInvalid);
             }
 
-            if (_preparedTransactionResources.Contains(resource))
+            if (_preparedTransactionResources.ContainsKey(resource))
             {
                 return SetReturn(ctx, OrbisSaveDataErrorResourceBusy);
             }
@@ -1437,6 +1438,17 @@ public static class SaveDataExports
         return UmountSaveData(ctx, ctx[CpuRegister.Rsi], mode);
     }
 
+    private static void CommitPreparedResources(string mountPoint)
+    {
+        lock (_stateGate)
+        {
+            foreach (var resource in _preparedTransactionResources.Where(prepared => prepared.Value == mountPoint).Select(prepared => prepared.Key).ToArray())
+            {
+                _preparedTransactionResources.Remove(resource);
+            }
+        }
+    }
+
     private static int UmountSaveData(CpuContext ctx, ulong mountPointAddress, uint mode)
     {
         if (mountPointAddress == 0)
@@ -1457,6 +1469,12 @@ public static class SaveDataExports
                 // Unregistered under the gate, so a mount that reuses the point cannot be undone by this umount.
                 KernelMemoryCompatExports.UnregisterGuestPathMount(mountPoint);
             }
+
+            if ((mode & UmountModeCommit) != 0)
+            {
+                CommitPreparedResources(mountPoint);
+            }
+
             TraceSaveData($"umount mount='{mountPoint}' mode=0x{mode:X}");
             return SetReturn(ctx, 0);
         }
@@ -2061,7 +2079,7 @@ public static class SaveDataExports
                 return ctx.SetReturn(OrbisSaveDataErrorResourceInvalid);
             }
 
-            _preparedTransactionResources.Add(resource);
+            _preparedTransactionResources[resource] = mountPoint;
         }
 
         TraceSaveData($"prepare mount_point={mountPoint} resource={resource} mode=0x{prepareMode:X}");

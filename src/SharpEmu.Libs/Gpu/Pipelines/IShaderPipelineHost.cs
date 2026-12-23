@@ -145,6 +145,8 @@ public interface IShaderPipelineHost
 
     // The device was created with shaderFloat16 and converts f16 exactly under float controls (NativeFloat16Conversions).
     bool NativeFloat16Conversions => false;
+    // The device was created with VK_KHR_shader_fma shaderFmaFloat16 (ShaderCompileRequest.SupportsFmaFloat16).
+    bool SupportsFmaFloat16 => false;
 
     // Wave-wide tests compile as ballot compares instead of subgroup votes (ShaderCompileRequest.SubgroupVotesAsBallots).
     bool SubgroupVotesAsBallots => false;

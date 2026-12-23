@@ -14,6 +14,8 @@ namespace SharpEmu.Gpu.Vulkan.Images;
 // Registration in the page owner index, page watches, CPU-write invalidation and unmapping.
 public sealed partial class GuestImageCache
 {
+    private readonly Dictionary<ulong, int> _registeredStarts = new();
+
     private void AddToIndex(ResourceSlotIdentifier imageIdentifier)
     {
         var image = _slots[imageIdentifier];
@@ -32,6 +34,9 @@ public sealed partial class GuestImageCache
             _pageOwners.GetOrCreate(page).Add(imageIdentifier);
         }
 
+        _registeredStarts[image.Description.Data.Address] = _registeredStarts.GetValueOrDefault(image.Description.Data.Address) + 1;
+        image.RegistrationCache = this;
+        image.RegistrationSlot = imageIdentifier;
         image.Registered = true;
         InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
         image.RecencyEntryIndex = _recencyQueue.Insert(imageIdentifier, _collectionTick);
@@ -62,6 +67,15 @@ public sealed partial class GuestImageCache
             }
         }
 
+        var start = image.Description.Data.Address;
+        if (!_registeredStarts.TryGetValue(start, out var registeredAtStart))
+        {
+            throw SubmissionScheduler.Fatal($"The image is missing from the start address index: address=0x{start:X16}.");
+        }
+
+        if (registeredAtStart == 1) _registeredStarts.Remove(start);
+        else _registeredStarts[start] = registeredAtStart - 1;
+
         _recencyQueue.Free(image.RecencyEntryIndex);
         var accounted = image.AccountedSize;
         if (accounted > _totalUsedMemory)
@@ -71,6 +85,7 @@ public sealed partial class GuestImageCache
 
         _totalUsedMemory -= accounted;
         image.Registered = false;
+        BumpStateEpoch();
         image.HeapChanged?.Invoke(image);
     }
 
@@ -99,26 +114,15 @@ public sealed partial class GuestImageCache
 
         if (!image.DepthOwner.IsValid)
         {
-            var associations = new List<ResourceSlotIdentifier>();
-            _slots.ForEach((candidate, associated) =>
+            foreach (var association in StencilProxiesOf(imageIdentifier))
             {
-                if (associated.DepthOwner == imageIdentifier)
-                {
-                    associations.Add(candidate);
-                }
-            });
-            foreach (var association in associations)
-            {
-                var associated = _slots[association];
-                ReportImageLifetime(associated, "delete-depth-association", deletion: true);
-                if (associated.IsGpuModified)
-                {
-                    associated.ClearGpuModified();
-                }
-
-                DeleteImage(association);
+                ReportImageLifetime(_slots[association], "delete-depth-association", deletion: true);
+                // Saves the plane when the caller prepared its buffer; otherwise its bytes are lost like an evicted image's.
+                ReleaseStencilProxy(association, StencilProxyFate.Delete);
             }
         }
+
+        _stencilProxiesByDepth.Remove(imageIdentifier);
 
         if (image.IsGpuModified)
         {
@@ -165,6 +169,7 @@ public sealed partial class GuestImageCache
             _bufferCache.QueueResourceRetirement(() =>
             {
                 _slots.Erase(imageIdentifier);
+                BumpStateEpoch();
                 if (discardBacking) Interlocked.Add(ref _pendingBudgetBytes, -bytes);
                 Interlocked.Add(ref _pendingDestroyBytes, -bytes);
             });
@@ -172,11 +177,13 @@ public sealed partial class GuestImageCache
         else if (callerHoldsLock)
         {
             _slots.Erase(imageIdentifier);
+                BumpStateEpoch();
         }
         else
         {
             using var held = _lock.Hold();
             _slots.Erase(imageIdentifier);
+                BumpStateEpoch();
         }
     }
 
@@ -184,6 +191,7 @@ public sealed partial class GuestImageCache
     {
         var image = _slots[imageIdentifier];
         TraceVolumeState("release", image, ImageRequest.Refresh(image.Description, ImageRole.Texture));
+        KeepStencilPlanesInProxies(imageIdentifier);
         if (image.IsGpuModified)
         {
             image.ClearGpuModified();
@@ -205,6 +213,7 @@ public sealed partial class GuestImageCache
 
         Interlocked.Increment(ref _parks);
         image.Parked = true;
+        BumpStateEpoch();
         image.ParkedTick = _collectionTick;
         _parked.Add(imageIdentifier);
     }

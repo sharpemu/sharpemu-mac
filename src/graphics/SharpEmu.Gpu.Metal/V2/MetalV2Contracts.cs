@@ -205,6 +205,44 @@ internal interface IMetalImageTransfer
     bool TryEncodeLayerSubsetCopy(IMetalSubmissionContext context, nint sourceTexture, uint sourceFirstLayer,
         nint targetTexture, uint targetFirstLayer, uint layers, uint width, uint height) => false;
 
+    // Copies the rectangle two single-layer textures of one format share, top left on top left, in every level both have.
+    bool TryEncodeSharedRectangle(IMetalSubmissionContext context, nint sourceTexture, in MetalTextureShape source,
+        nint targetTexture, in MetalTextureShape target) => false;
+
+    // The guest bytes each level of each layer of a tiled image lies in; false for an image that has no such plan
+    // (MetalImageTransfer.LevelRuns).
+    bool TryGetTiledLevelRuns(in ImageDescription description, List<MetalLevelRun> runs)
+    {
+        runs.Clear();
+        return false;
+    }
+
+    // As EncodeGuestToTexture for a tiled colour image, with every element read as the first one of its 256-byte block
+    // (DCC key 0x10). False when that is not how its bytes can be read, or the transfer refused the piece; nothing encoded.
+    bool TryEncodeExpandedBlocks(IMetalSubmissionContext context, in ImageDescription description, SubresourceRange range,
+        MetalGuestRange source, nint texture, ulong guestBase, ulong pieceSize) => false;
+
+    // As EncodeGuestToTexture, of guest bytes that are all zero.
+    bool TryEncodeZeroLevels(IMetalSubmissionContext context, in ImageDescription description, SubresourceRange range,
+        nint texture, ulong guestBase, ulong pieceSize, uint textureFirstLevel) => false;
+
+    // Which levels and layers of a block-compressed image an image of integer words holds the blocks of
+    // (MetalImageTransfer.BlockLevels). False keeps the round trip through guest memory.
+    bool TryMatchBlockLevels(in ImageDescription words, in ImageDescription blocks, out MetalBlockLevels match)
+    {
+        match = default;
+        return false;
+    }
+
+    // Where the image's texels end in its guest bytes; what follows is padding no transfer of it writes
+    // (MetalImageTransfer.BlockLevels).
+    ulong TexelEnd(in ImageDescription description) => description.Data.Size;
+
+    // Copies the blocks of matched word textures into the compressed texture, whose level 0 is guest level
+    // targetFirstLevel; false with nothing encoded.
+    bool TryEncodeBlockLevels(IMetalSubmissionContext context, ReadOnlySpan<MetalBlockLevelCopy> copies,
+        in ImageDescription blocks, nint target, uint targetFirstLevel) => false;
+
     bool HasDenseAliasCoverage(in ImageDescription description) => false;
 
     // How many of the surface's first bytes all belong to texels: a pass that writes every texel stores each of them.

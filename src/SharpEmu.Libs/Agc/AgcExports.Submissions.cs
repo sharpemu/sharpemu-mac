@@ -86,6 +86,7 @@ public static partial class AgcExports
                 return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
             var commandLength = (int)dwordCount * sizeof(uint);
             object? submitted;
+            SubmittedTableBlock? block = null;
             if (GuestGpu.Current.ConsumesSubmittedCommandBytes)
             {
                 var commandBytes = System.Buffers.ArrayPool<byte>.Shared.Rent(commandLength);
@@ -95,9 +96,10 @@ public static partial class AgcExports
                     return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
                 }
 
-                var registerTables = CaptureSubmittedTables(ctx, commandAddress, commandBytes.AsSpan(0, commandLength));
+                block = commandLength >= 512 ? new SubmittedTableBlock(commandAddress, commandLength) : null;
+                var registerTables = CaptureSubmittedTables(ctx, commandAddress, commandBytes.AsSpan(0, commandLength), block);
                 var snapshots = CaptureSubmittedGeometry(ctx, gpuState, commandAddress, dwordCount);
-                submitted = new SubmittedCommandBuffer(commandBytes, snapshots, registerTables) { Length = commandLength, Pooled = true };
+                submitted = new SubmittedCommandBuffer(commandBytes, snapshots, registerTables) { Length = commandLength, Pooled = true, TableBlock = block };
             }
             else
             {
@@ -131,6 +133,7 @@ public static partial class AgcExports
                 ++gpuState.SubmissionSequence,
                 submitted, out preparation))
             {
+                block?.Dispose();
                 return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_CANCELED);
             }
             if (profileEnabled)
@@ -552,7 +555,8 @@ public static partial class AgcExports
     private const int MaxRememberedTableBytes = 8192;
     [ThreadStatic] private static Dictionary<ulong, byte[]>? _lastSubmission;
 
-    internal static IReadOnlyDictionary<ulong, byte[]>? CaptureSubmittedTables(CpuContext ctx, ulong address, ReadOnlySpan<byte> commands)
+    internal static IReadOnlyDictionary<ulong, byte[]>? CaptureSubmittedTables(CpuContext ctx, ulong address, ReadOnlySpan<byte> commands,
+        SubmittedTableBlock? block = null)
     {
         var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(commands);
         Dictionary<ulong, byte[]>? tables = null;
@@ -575,6 +579,17 @@ public static partial class AgcExports
                 var size = (int)count * 8;
                 if (size != 0 && size <= remainingBytes)
                 {
+                    if (block is not null)
+                    {
+                        if (ctx.Memory.TryRead(target, block.Reserve(size)))
+                        {
+                            block.Commit(offset, size);
+                            remainingBytes -= size;
+                        }
+                        offset += length;
+                        continue;
+                    }
+
                     ulong key = address + (ulong)offset * 4;
                     byte[]? previousTable = null;
                     prior?.TryGetValue(key, out previousTable);

@@ -256,7 +256,7 @@ public static partial class Gen5MslTranslator
                 for (var index = blocks[block].StartIndex; index < blocks[block].EndIndex; index++)
                 {
                     var instruction = instructions[index];
-                    if (!IsHalfLocalBodyInstruction(instruction))
+                    if (!IsHalfLocalBodyInstruction(instruction) || WaveStoreWaits.Contains(instruction.Pc))
                     {
                         return RefuseHalfBranch($"instruction {instruction.Encoding}:{instruction.Opcode}{(instruction.Control is Gen5DppControl or Gen5Dpp8Control ? "+dpp" : string.Empty)}");
                     }

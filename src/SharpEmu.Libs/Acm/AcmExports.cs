@@ -6,6 +6,7 @@ using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 
 namespace SharpEmu.Libs.Acm;
 
@@ -45,6 +46,9 @@ public static class AcmExports
 
     private static readonly ConcurrentDictionary<string, byte> TracedReverbShapes = new();
 
+    private static readonly AcmReverbBatches ReverbBatches = new(static (ctx, request) =>
+        RunReverb(ctx, request, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null, DefaultReverbPaths));
+
     [SysAbiExport(
         Nid = "ZIXln2K3XMk",
         ExportName = "sceAcmContextCreate",
@@ -79,6 +83,7 @@ public static class AcmExports
     public static int AcmContextDestroy(CpuContext ctx)
     {
         var context = unchecked((uint)ctx[CpuRegister.Rdi]);
+        ReverbBatches.CompleteContext(context);
         Contexts.TryRemove(context, out _);
         Trace($"context_destroy context={context}");
         return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_OK);
@@ -104,7 +109,8 @@ public static class AcmExports
             return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
         }
 
-        return CompleteBatchStart(ctx, context, 1, errorAddress, batchAddress);
+        return CompleteBatchStart(
+            ctx, context, 1, errorAddress, batchAddress, [(commandsAddress, SaturatingEnd(commandsAddress, commandsSize))]);
     }
 
     [SysAbiExport(
@@ -127,11 +133,26 @@ public static class AcmExports
             return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
         }
 
-        return CompleteBatchStart(ctx, context, infoCount, errorAddress, batchAddress);
+        // rdx: pointers to batch infos, each a command buffer, the bytes built into it and its size.
+        var commands = new List<(ulong Start, ulong End)>();
+        for (var index = 0u; index < infoCount && ReverbBatches.HasStaged; index++)
+        {
+            if (!ctx.TryReadUInt64(infoArrayAddress + ((ulong)index * sizeof(ulong)), out var infoAddress))
+            {
+                break;
+            }
+
+            if (TryReadBatchInfo(ctx, infoAddress, out var buffer, out var built, out _))
+            {
+                commands.Add((buffer, SaturatingEnd(buffer, built)));
+            }
+        }
+
+        return CompleteBatchStart(ctx, context, infoCount, errorAddress, batchAddress, commands);
     }
 
-    // DSP batch submission and synchronization. The emulator runs no ACM DSP
-    // jobs (FFT/panner/reverb output stays silent), but Scream's workers trap
+    // DSP batch submission and synchronization. Of the ACM jobs only the shared-input
+    // reverb runs (FFT and panner output stays silent), but Scream's workers trap
     // with int 0x41/0x42 asserts whenever a submission call reports failure,
     // so the whole batch surface must report success.
     [SysAbiExport(
@@ -156,7 +177,7 @@ public static class AcmExports
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceAcm")]
     public static int AcmBatchStart(CpuContext ctx) =>
-        ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_OK);
+        StartUnnamedBatch(ctx);
 
     [SysAbiExport(
         Nid = "S3BPrjCfZ90",
@@ -164,7 +185,7 @@ public static class AcmExports
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceAcm")]
     public static int AcmBatchStartMultiple(CpuContext ctx) =>
-        ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_OK);
+        StartUnnamedBatch(ctx);
 
     [SysAbiExport(
         Nid = "uqDIauipRbo",
@@ -172,7 +193,7 @@ public static class AcmExports
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceAcm")]
     public static int AcmBatchProcess(CpuContext ctx) =>
-        ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_OK);
+        StartUnnamedBatch(ctx);
 
     [SysAbiExport(
         Nid = "RLN3gRlXJLE",
@@ -183,9 +204,9 @@ public static class AcmExports
     {
         // Only a started batch completes a wait. A title may wait on a batch it never started (FMOD's convolution
         // reverb waits on its "no batch" value before its first one) and reads the batch's outputs only when the
-        // wait succeeds, so a success here would hand it output memory no job has written. Batches run when they
-        // start and handles count up from 1, so every handle given out so far names a completed batch, and it stays
-        // completed for a later wait or poll on it.
+        // wait succeeds, so a success here would hand it output memory no job has written. Handles count up from 1, so
+        // every handle given out so far names a started batch; the wait completes it, and it stays completed for a
+        // later wait or poll on it.
         var context = unchecked((uint)ctx[CpuRegister.Rdi]);
         var batch = unchecked((uint)ctx[CpuRegister.Rsi]);
         if (!Contexts.ContainsKey(context) || batch == 0 || batch > unchecked((uint)Volatile.Read(ref _nextBatchHandle)))
@@ -194,7 +215,7 @@ public static class AcmExports
             return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
         }
 
-        return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_OK);
+        return ctx.SetReturn(ReverbBatches.Wait(batch));
     }
 
     [SysAbiExport(
@@ -205,9 +226,8 @@ public static class AcmExports
     public static int AcmBatchJobNotification(CpuContext ctx) =>
         AdvanceBatchInfo(ctx, 32);
 
-    // Sets the priority of the batch being built. No ACM DSP job runs here, so
-    // there is no queue to order: the request succeeds and the batch is left
-    // as built.
+    // Sets the priority of the batch being built. The reverb jobs run in the order
+    // their batches start: the request succeeds and the batch is left as built.
     [SysAbiExport(
         Nid = "GTfJ64qFCPw",
         ExportName = "sceAcmBatchJobPriority",
@@ -224,8 +244,31 @@ public static class AcmExports
         ExportName = "sceAcm_ConvReverb_SharedInput",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceAcm")]
-    public static int AcmConvReverbSharedInput(CpuContext ctx) =>
-        ConvReverbSharedInput(ctx, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null);
+    public static int AcmConvReverbSharedInput(CpuContext ctx)
+    {
+        if (LiveSwitches.AcmReverbThread.Value == 0 || !HostFloatingPointControl.IsSupported ||
+            !TryReadBatchInfo(ctx, ctx[CpuRegister.Rdi], out var buffer, out var built, out var size) ||
+            built > size || size - built < AcmReverbBatches.PacketBytes)
+        {
+            // No packet a start call could name the job by: it runs here, after the ones before it whose memory it shares.
+            return ConvReverbSharedInput(ctx, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null);
+        }
+
+        var request = ReadReverbRequest(ctx);
+        // What the job call reports about its arguments, it still does; what only the job finds, the wait reports.
+        var result = request is null
+            ? OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT
+            : CheckReverb(ctx.Memory, request);
+        if (result == OrbisGen2Result.ORBIS_GEN2_OK && !ReverbBatches.TryStage(buffer + built, request!))
+        {
+            ReverbBatches.CompleteBefore(ctx, request!);
+            result = RunReverb(ctx, request!, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null, DefaultReverbPaths);
+        }
+
+        return result != OrbisGen2Result.ORBIS_GEN2_OK
+            ? ctx.SetReturn(result)
+            : AdvanceBatchInfo(ctx, AcmReverbBatches.PacketBytes);
+    }
 
     /// <summary>The export with the implementation chosen by the caller: the optimised job, or the reference.</summary>
     internal static int ConvReverbSharedInput(CpuContext ctx, bool fast) =>
@@ -240,8 +283,22 @@ public static class AcmExports
 
     internal static int ConvReverbSharedInput(CpuContext ctx, bool fast, AcmSpectrumCache? cache, ReverbPaths paths)
     {
-        var startTicks = AcmReverbStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-        var startCpu = AcmReverbStats.Enabled ? AcmReverbStats.ThreadCpuNanoseconds() : 0;
+        var request = ReadReverbRequest(ctx);
+        if (request is not null)
+        {
+            ReverbBatches.CompleteBefore(ctx, request);
+        }
+
+        var result = request is null
+            ? OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT
+            : RunReverb(ctx, request, fast, cache, paths);
+        return result != OrbisGen2Result.ORBIS_GEN2_OK
+            ? ctx.SetReturn(result)
+            : AdvanceBatchInfo(ctx, AcmReverbBatches.PacketBytes);
+    }
+
+    private static AcmReverbRequest? ReadReverbRequest(CpuContext ctx)
+    {
         // rdi: batch info, rdx: input descriptor shared by every output, ecx: output count,
         // r8: impulse response descriptors, r9: output gains, stack arg 0: output descriptors.
         var inputAddress = ctx[CpuRegister.Rdx];
@@ -254,19 +311,27 @@ public static class AcmExports
             TraceReverbShape(ctx, inputAddress, outputCount, impulseDescriptors, gains, outputDescriptors);
         }
 
+        return AcmReverbRequest.Read(ctx, inputAddress, outputCount, impulseDescriptors, gains, outputDescriptors);
+    }
+
+    private static OrbisGen2Result RunReverb(
+        CpuContext ctx, AcmReverbRequest request, bool fast, AcmSpectrumCache? cache, ReverbPaths paths)
+    {
+        var startTicks = AcmReverbStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        var startCpu = AcmReverbStats.Enabled ? AcmReverbStats.ThreadCpuNanoseconds() : 0;
         var result = fast
-            ? RunConvReverbSharedInput(
-                ctx, inputAddress, outputCount, impulseDescriptors, gains, outputDescriptors, cache, paths)
-            : AcmConvReverbReference.Run(ctx, inputAddress, outputCount, impulseDescriptors, gains, outputDescriptors);
+            ? RunConvReverbSharedInput(ctx, request, cache, paths)
+            : AcmConvReverbReference.Run(ctx, request);
         if (AcmReverbStats.Enabled)
         {
             AcmReverbStats.Call(fast, startTicks, startCpu);
         }
 
-        return result != OrbisGen2Result.ORBIS_GEN2_OK
-            ? ctx.SetReturn(result)
-            : AdvanceBatchInfo(ctx, 1024);
+        return result;
     }
+
+    /// <summary>Drops or finishes every started reverb batch, so that guest memory can be unmapped.</summary>
+    internal static void AbandonReverbBatches() => ReverbBatches.Abandon();
 
     [SysAbiExport(
         Nid = "9nLbWmRDpa8",
@@ -303,20 +368,12 @@ public static class AcmExports
     // The input descriptor owns the ring position and the number of valid history partitions for all its channels.
     // Each history entry points to its spectra and block metadata. Callers can rebuild that entry for every batch.
     private static OrbisGen2Result RunConvReverbSharedInput(
-        CpuContext ctx,
-        ulong inputAddress,
-        uint outputCount,
-        ulong impulseDescriptors,
-        ulong gains,
-        ulong outputDescriptors,
-        AcmSpectrumCache? cache,
-        ReverbPaths paths)
+        CpuContext ctx, AcmReverbRequest request, AcmSpectrumCache? cache, ReverbPaths paths)
     {
         var scratch = t_convScratch ??= new ConvolutionScratch();
         try
         {
-            return RunConvReverbSharedInput(
-                ctx, inputAddress, outputCount, impulseDescriptors, gains, outputDescriptors, cache, paths, scratch);
+            return RunConvReverbSharedInput(ctx, request, cache, paths, scratch);
         }
         finally
         {
@@ -333,24 +390,16 @@ public static class AcmExports
 
     private static OrbisGen2Result RunConvReverbSharedInput(
         CpuContext ctx,
-        ulong inputAddress,
-        uint outputCount,
-        ulong impulseDescriptors,
-        ulong gains,
-        ulong outputDescriptors,
+        AcmReverbRequest request,
         AcmSpectrumCache? cache,
         ReverbPaths paths,
         ConvolutionScratch scratch)
     {
         Span<byte> input = stackalloc byte[0x28];
-        if (inputAddress == 0 || outputCount == 0 || impulseDescriptors == 0 || outputDescriptors == 0)
+        var checkedInput = ReadReverbInput(ctx.Memory, request.InputAddress, input);
+        if (checkedInput != OrbisGen2Result.ORBIS_GEN2_OK)
         {
-            return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
-        }
-
-        if (!ctx.Memory.TryRead(inputAddress, input))
-        {
-            return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+            return checkedInput;
         }
 
         var blockSize = BinaryPrimitives.ReadUInt32LittleEndian(input);
@@ -361,22 +410,9 @@ public static class AcmExports
         var availableBlocks = BinaryPrimitives.ReadUInt32LittleEndian(input[0x14..]);
         var historyEntries = BinaryPrimitives.ReadUInt64LittleEndian(input[0x18..]);
         var inputBlocks = BinaryPrimitives.ReadUInt64LittleEndian(input[0x20..]);
-        if (blockSize is < 16 or > 4096 || (blockSize & (blockSize - 1)) != 0 ||
-            partitions is 0 or > 65536 || channels is 0 or > 64 ||
-            (availableBlocks != 0 && currentBlock > partitions) || availableBlocks > partitions ||
-            !AcmConvolution.IsSupportedFormat(format) || historyEntries == 0 || inputBlocks == 0)
-        {
-            return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
-        }
-
         var n = (int)blockSize;
         var spectrumBytes = n * AcmConvolution.BinBytes(format);
         var historyBytes = (ulong)partitions * (uint)spectrumBytes;
-        if (historyBytes * channels > (ulong)Array.MaxLength)
-        {
-            return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
-        }
-
         var channelHistoryBytes = (int)historyBytes;
         var newestBlock = (availableBlocks == 0 || currentBlock == 0 ? partitions : currentBlock) - 1;
         var validBlocks = Math.Min(availableBlocks + 1, partitions);
@@ -386,7 +422,7 @@ public static class AcmExports
             ? ConvolutionScratch.Layout(ref scratch.HistoryLayout, (int)partitions, spectrumBytes)
             : default;
         var mixedBlocks = cache is not null
-            ? MixedBlocks(ctx, outputCount, impulseDescriptors, validBlocks)
+            ? MixedBlocks(ctx, request, validBlocks)
             : (int)validBlocks;
         var block = ConvolutionScratch.Fit(ref scratch.Block, n).AsSpan(0, n);
         var real = ConvolutionScratch.Fit(ref scratch.Real, n).AsSpan(0, n);
@@ -494,28 +530,16 @@ public static class AcmExports
         var samples = ConvolutionScratch.Fit(ref scratch.Samples, n * 2).AsSpan(0, n * 2);
         var tail = ConvolutionScratch.Fit(ref scratch.Tail, n).AsSpan(0, n);
         var widened = 0UL;
-        for (var index = 0u; index < Math.Min(outputCount, 64u); index++)
+        for (var index = 0; index < request.OutputCount; index++)
         {
-            if (!ctx.TryReadUInt64(impulseDescriptors + (index * sizeof(ulong)), out var impulseAddress) ||
-                !ctx.TryReadUInt64(outputDescriptors + (index * sizeof(ulong)), out var outputAddress) ||
-                impulseAddress == 0 || outputAddress == 0 ||
-                !ctx.Memory.TryRead(impulseAddress, impulse) ||
-                !ctx.Memory.TryRead(outputAddress, output))
+            var checkedOutput = ReadReverbOutput(ctx.Memory, request, index, blockSize, channels, impulse, output);
+            if (checkedOutput != OrbisGen2Result.ORBIS_GEN2_OK)
             {
-                return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+                return checkedOutput;
             }
 
-            var gain = 1f;
-            if (gains != 0)
-            {
-                if (!ctx.Memory.TryRead(gains + (index * sizeof(float)), gainBytes))
-                {
-                    return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
-                }
-
-                gain = BinaryPrimitives.ReadSingleLittleEndian(gainBytes);
-            }
-
+            _ = request.TryGetGain(index, out var gain);
+            var impulseAddress = request.Impulse(index);
             var impulsePartitions = BinaryPrimitives.ReadUInt32LittleEndian(impulse[4..]);
             var impulseChannels = BinaryPrimitives.ReadUInt32LittleEndian(impulse[8..]);
             var impulseFormat = BinaryPrimitives.ReadUInt32LittleEndian(impulse[12..]);
@@ -524,15 +548,6 @@ public static class AcmExports
             var outputChannels = BinaryPrimitives.ReadUInt32LittleEndian(output[4..]);
             var tails = BinaryPrimitives.ReadUInt64LittleEndian(output[8..]);
             var outputs = BinaryPrimitives.ReadUInt64LittleEndian(output[0x10..]);
-            if (BinaryPrimitives.ReadUInt32LittleEndian(impulse) != blockSize ||
-                BinaryPrimitives.ReadUInt32LittleEndian(output) != blockSize ||
-                impulsePartitions == 0 || impulseChannels is 0 or > 64 ||
-                (impulseChannels != channels && impulseChannels != 1 && channels != 1) ||
-                !AcmConvolution.IsSupportedFormat(impulseFormat) || impulseEntries == 0 ||
-                outputChannels != Math.Max(channels, impulseChannels) || tails == 0 || outputs == 0)
-            {
-                return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
-            }
 
             var impulseBinBytes = AcmConvolution.BinBytes(impulseFormat);
             var partitionsToMix = (int)Math.Min(impulsePartitions, validBlocks);
@@ -607,7 +622,7 @@ public static class AcmExports
                     : histories.AsSpan((int)inputChannel * channelHistoryBytes, channelHistoryBytes);
                 var historyFormat = format;
                 if (!planar && format == AcmConvolution.FormatHalf &&
-                    (outputChannels > channels || outputCount > 1))
+                    (outputChannels > channels || request.OutputCount > 1))
                 {
                     // Several filters read this input channel's history: widen it to floats once (exactly) instead
                     // of converting every half again in each multiply-accumulate.
@@ -723,9 +738,77 @@ public static class AcmExports
         AcmReverbStats.Lap(AcmReverbStats.Phase.Other, ref mark);
         BinaryPrimitives.WriteUInt32LittleEndian(input[0x10..], newestBlock);
         BinaryPrimitives.WriteUInt32LittleEndian(input[0x14..], validBlocks);
-        return ctx.Memory.TryWrite(inputAddress + 0x10, input[0x10..0x18])
+        return ctx.Memory.TryWrite(request.InputAddress + 0x10, input[0x10..0x18])
             ? OrbisGen2Result.ORBIS_GEN2_OK
             : OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+    }
+
+    /// <summary>Reads a job's input descriptor and checks what it says about the block, the ring and the format.</summary>
+    internal static OrbisGen2Result ReadReverbInput(ICpuMemory memory, ulong address, Span<byte> input)
+    {
+        if (!memory.TryRead(address, input))
+        {
+            return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        var blockSize = BinaryPrimitives.ReadUInt32LittleEndian(input);
+        var partitions = BinaryPrimitives.ReadUInt32LittleEndian(input[4..]);
+        var channels = BinaryPrimitives.ReadUInt32LittleEndian(input[8..]);
+        var format = BinaryPrimitives.ReadUInt32LittleEndian(input[12..]);
+        var currentBlock = BinaryPrimitives.ReadUInt32LittleEndian(input[0x10..]);
+        var availableBlocks = BinaryPrimitives.ReadUInt32LittleEndian(input[0x14..]);
+        if (blockSize is < 16 or > 4096 || (blockSize & (blockSize - 1)) != 0 ||
+            partitions is 0 or > 65536 || channels is 0 or > 64 ||
+            (availableBlocks != 0 && currentBlock > partitions) || availableBlocks > partitions ||
+            !AcmConvolution.IsSupportedFormat(format) ||
+            BinaryPrimitives.ReadUInt64LittleEndian(input[0x18..]) == 0 ||
+            BinaryPrimitives.ReadUInt64LittleEndian(input[0x20..]) == 0 ||
+            (ulong)partitions * blockSize * (uint)AcmConvolution.BinBytes(format) * channels > (ulong)Array.MaxLength)
+        {
+            return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+        }
+
+        return OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    /// <summary>Reads the descriptors of a job's output and checks that they fit its input.</summary>
+    internal static OrbisGen2Result ReadReverbOutput(
+        ICpuMemory memory, AcmReverbRequest request, int index, uint blockSize, uint channels, Span<byte> impulse, Span<byte> output)
+    {
+        if (!request.TryReadOutput(memory, index, impulse, output) || !request.TryGetGain(index, out _))
+        {
+            return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        var impulseChannels = BinaryPrimitives.ReadUInt32LittleEndian(impulse[8..]);
+        return BinaryPrimitives.ReadUInt32LittleEndian(impulse) != blockSize ||
+            BinaryPrimitives.ReadUInt32LittleEndian(output) != blockSize ||
+            BinaryPrimitives.ReadUInt32LittleEndian(impulse[4..]) == 0 || impulseChannels is 0 or > 64 ||
+            (impulseChannels != channels && impulseChannels != 1 && channels != 1) ||
+            !AcmConvolution.IsSupportedFormat(BinaryPrimitives.ReadUInt32LittleEndian(impulse[12..])) ||
+            BinaryPrimitives.ReadUInt64LittleEndian(impulse[0x18..]) == 0 ||
+            BinaryPrimitives.ReadUInt32LittleEndian(output[4..]) != Math.Max(channels, impulseChannels) ||
+            BinaryPrimitives.ReadUInt64LittleEndian(output[8..]) == 0 ||
+            BinaryPrimitives.ReadUInt64LittleEndian(output[0x10..]) == 0
+                ? OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT
+                : OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    // The checks a job makes of its descriptors, for a call that does not run it.
+    private static OrbisGen2Result CheckReverb(ICpuMemory memory, AcmReverbRequest request)
+    {
+        Span<byte> input = stackalloc byte[0x28];
+        Span<byte> impulse = stackalloc byte[0x20];
+        Span<byte> output = stackalloc byte[0x18];
+        var result = ReadReverbInput(memory, request.InputAddress, input);
+        for (var index = 0; result == OrbisGen2Result.ORBIS_GEN2_OK && index < request.OutputCount; index++)
+        {
+            result = ReadReverbOutput(
+                memory, request, index, BinaryPrimitives.ReadUInt32LittleEndian(input),
+                BinaryPrimitives.ReadUInt32LittleEndian(input[8..]), impulse, output);
+        }
+
+        return result;
     }
 
     /// <summary>One output of a reverb job: its impulse (filter) descriptor and its output descriptor, decoded.</summary>
@@ -1187,13 +1270,12 @@ public static class AcmExports
     /// How many history partitions, newest first, the job's filters mix: the most partitions of any filter, at most
     /// the valid blocks. A descriptor that cannot be read counts as all of them (the job then reports it).
     /// </summary>
-    private static int MixedBlocks(CpuContext ctx, uint outputCount, ulong impulseDescriptors, uint validBlocks)
+    private static int MixedBlocks(CpuContext ctx, AcmReverbRequest request, uint validBlocks)
     {
         var mixed = 1u;
-        for (var index = 0u; index < Math.Min(outputCount, 64u); index++)
+        for (var index = 0; index < request.OutputCount; index++)
         {
-            if (!ctx.TryReadUInt64(impulseDescriptors + (index * sizeof(ulong)), out var impulseAddress) ||
-                !ctx.TryReadUInt32(impulseAddress + 4, out var impulsePartitions))
+            if (request.Impulse(index) == 0 || !ctx.TryReadUInt32(request.Impulse(index) + 4, out var impulsePartitions))
             {
                 return (int)validBlocks;
             }
@@ -1359,6 +1441,7 @@ public static class AcmExports
 
     internal static void ResetForTests()
     {
+        ReverbBatches.Abandon();
         Contexts.Clear();
         AcmSpectrumCache.Shared.Clear();
         Interlocked.Exchange(ref _nextContextHandle, 0);
@@ -1370,7 +1453,8 @@ public static class AcmExports
         uint context,
         uint infoCount,
         ulong errorAddress,
-        ulong batchAddress)
+        ulong batchAddress,
+        List<(ulong Start, ulong End)> commands)
     {
         if (errorAddress != 0)
         {
@@ -1383,6 +1467,11 @@ public static class AcmExports
         }
 
         var batch = unchecked((uint)Interlocked.Increment(ref _nextBatchHandle));
+        if (ReverbBatches.HasStaged)
+        {
+            ReverbBatches.Start(ctx, batch, context, ReverbBatches.Take(CollectionsMarshal.AsSpan(commands)));
+        }
+
         Span<byte> batchBytes = stackalloc byte[sizeof(uint)];
         BinaryPrimitives.WriteUInt32LittleEndian(batchBytes, batch);
         if (!ctx.Memory.TryWrite(batchAddress, batchBytes))
@@ -1392,6 +1481,29 @@ public static class AcmExports
 
         Trace($"batch_start context={context} count={infoCount} batch={batch}");
         return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_OK);
+    }
+
+    // The start calls whose arguments are not known: they give out no handle to wait for, so what was built has to have
+    // run when they return.
+    private static int StartUnnamedBatch(CpuContext ctx)
+    {
+        ReverbBatches.RunStaged(ctx);
+        return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_OK);
+    }
+
+    private static bool TryReadBatchInfo(CpuContext ctx, ulong infoAddress, out ulong buffer, out ulong built, out ulong size)
+    {
+        Span<byte> info = stackalloc byte[24];
+        buffer = built = size = 0;
+        if (infoAddress == 0 || !ctx.Memory.TryRead(infoAddress, info))
+        {
+            return false;
+        }
+
+        buffer = BinaryPrimitives.ReadUInt64LittleEndian(info);
+        built = BinaryPrimitives.ReadUInt64LittleEndian(info[8..]);
+        size = BinaryPrimitives.ReadUInt64LittleEndian(info[16..]);
+        return buffer != 0 && size != 0;
     }
 
     private static int AdvanceBatchInfo(CpuContext ctx, ulong byteCount)

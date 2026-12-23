@@ -19,9 +19,10 @@ public sealed partial class BindlessHeapSceneTests
     {
         using var rig = CreateRig();
         if (rig is null) return;
-        // The scan would resolve the grown view's new records at once; without it they wait for their marks, which
-        // shows the request alone.
+        // The scan and the eager records would resolve the grown view's new records at once; without them they wait for
+        // their marks, which shows the request alone.
         rig.Host.HeapScanEnabled = false;
+        rig.Host.HeapEagerEnabled = false;
         rig.Host.HeapRequestsEnabled = requests;
         const int textures = 16;
         var heap = Build(rig, textures, records: 8, tableRecords: 16);

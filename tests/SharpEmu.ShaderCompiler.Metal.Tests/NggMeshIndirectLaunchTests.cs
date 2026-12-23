@@ -17,11 +17,14 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
 {
     private const uint TargetSize = 32;
     private const ulong MaxThreadgroups = 1UL << 26;
+    // IndirectArgumentGuard's caps, which the host passes.
+    private const uint MaxInstances = 1u << 20;
+    private const uint MaxVertices = 1u << 25;
     private const int RecordBytes = 32;
 
     private static readonly uint[] Counts = [0, 1, 2, 3, 29, 30, 31, 36, 64, 65, 1000, 0xFFFF_FFFF];
-    private static readonly uint[] Instances = [0, 1, 3];
-    private static readonly uint[] IndexLimits = [uint.MaxValue, 31];
+    private static readonly uint[] Instances = [0, 1, 3, MaxInstances, MaxInstances + 1];
+    private static readonly uint[] IndexLimits = [uint.MaxValue, 31, LaunchCase.FirstIndexOrVertex + 1, LaunchCase.FirstIndexOrVertex];
 
     [Fact]
     public void TheLaunchKernelWritesWhatTheCpuDrawWrites()
@@ -46,6 +49,7 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
                 }
             }
 
+            Assert.InRange(cases.Count, 1, 1024); // One threadgroup runs them all.
             var records = new byte[cases.Count * RecordBytes];
             var slots = new byte[cases.Count * (int)Gen5MslMeshLaunch.SlotBytes];
             for (var index = 0; index < cases.Count; index++)
@@ -60,7 +64,7 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
                     launch.Indexed,
                     IndexType32,
                     launch.IndexLimit,
-                    MaxThreadgroups);
+                    MaxThreadgroups, MaxInstances, MaxVertices);
             }
 
             Assert.True(
@@ -104,7 +108,7 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
         [
             (new LaunchCase(list, Indexed: true, 36, 1, uint.MaxValue), 36, first, true),
             (new LaunchCase(list, Indexed: true, 36, 3, uint.MaxValue), 36, first, true),
-            (new LaunchCase(list, Indexed: true, 1000, 1, 31), 31, first, true),
+            (new LaunchCase(list, Indexed: true, 1000, 1, 31), 31 - first, first, true),
             (new LaunchCase(list, Indexed: true, 36, 1, 31), 36, first, false),
             (new LaunchCase(list, Indexed: true, 36, 1, uint.MaxValue), 33, first, false),
             (new LaunchCase(list, Indexed: true, 36, 1, uint.MaxValue), 36, first + 3, false),
@@ -120,7 +124,7 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
                 WriteRecord(records.AsSpan(index * RecordBytes), cases[index].Launch);
                 Gen5MslMeshLaunch.WriteMeshParameters(
                     Parameters(slots, index), mesh, list, (ulong)(index * RecordBytes), cases[index].Launch.Indexed, IndexType32,
-                    cases[index].Launch.IndexLimit, MaxThreadgroups);
+                    cases[index].Launch.IndexLimit, MaxThreadgroups, MaxInstances, MaxVertices);
                 Gen5MslMeshLaunch.WriteMeshlets(Parameters(slots, index), cases[index].Count, cases[index].First, 2, 8, 40);
             }
 
@@ -183,7 +187,7 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
             WriteRecord(records.AsSpan(index * RecordBytes), cases[index]);
             Gen5MslMeshLaunch.WriteMeshParameters(
                 Parameters(slots, index), mesh, list, (ulong)(index * RecordBytes), true, IndexType32, cases[index].IndexLimit,
-                MaxThreadgroups);
+                MaxThreadgroups, MaxInstances, MaxVertices);
             Gen5MslMeshLaunch.WriteObservedSlot(Parameters(slots, index), entries[index]);
         }
 
@@ -191,7 +195,8 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
         Assert.True(
             MetalNative.TryRunMeshLaunchKernel(records, slots, observed, (uint)cases.Length, out _, out var error), error);
         Assert.Equal(
-            [9u, 9u, 36u, LaunchCase.FirstIndexOrVertex, 31u, LaunchCase.FirstIndexOrVertex, 9u, 9u, 9u, 9u, 9u, 9u],
+            [9u, 9u, 36u, LaunchCase.FirstIndexOrVertex, 31u - LaunchCase.FirstIndexOrVertex, LaunchCase.FirstIndexOrVertex,
+                9u, 9u, 9u, 9u, 9u, 9u],
             System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(observed).ToArray());
     }
 
@@ -221,21 +226,33 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
         if (SkipWithoutMetalDevice("the indirect launch kernel")) return;
 
         // (vertexCount, instanceCount, firstVertex, firstInstance): three rectangles from
-        // vertex 4, twice from instance 1; then an empty instance count draws nothing.
-        uint[] records = [9, 2, 4, 1, 0, 0, 0, 0, 9, 0, 4, 1, 0, 0, 0, 0];
+        // vertex 4, twice from instance 1; then an empty instance count, more instances and more
+        // vertices than a draw has, which draw nothing.
+        uint[] records =
+        [
+            9, 2, 4, 1, 0, 0, 0, 0,
+            9, 0, 4, 1, 0, 0, 0, 0,
+            9, MaxInstances + 1, 4, 1, 0, 0, 0, 0,
+            MaxVertices + 1, 1, 4, 1, 0, 0, 0, 0,
+        ];
         var recordBytes = new byte[records.Length * sizeof(uint)];
         Buffer.BlockCopy(records, 0, recordBytes, 0, recordBytes.Length);
-        var slots = new byte[2 * Gen5MslMeshLaunch.SlotBytes];
-        Gen5MslMeshLaunch.WriteRectangleParameters(Parameters(slots, 0), 0, MaxThreadgroups);
-        Gen5MslMeshLaunch.WriteRectangleParameters(Parameters(slots, 1), RecordBytes, MaxThreadgroups);
+        var slots = new byte[4 * Gen5MslMeshLaunch.SlotBytes];
+        for (var index = 0; index < 4; index++)
+        {
+            Gen5MslMeshLaunch.WriteRectangleParameters(
+                Parameters(slots, index), (ulong)(index * RecordBytes), MaxThreadgroups, MaxInstances, MaxVertices);
+        }
 
-        Assert.True(MetalNative.TryRunMeshLaunchKernel(recordBytes, slots, 2, out var written, out var error), error);
+        Assert.True(MetalNative.TryRunMeshLaunchKernel(recordBytes, slots, 4, out var written, out var error), error);
         var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(written);
         var grid = (int)Gen5MslMeshLaunch.GridByteOffset / 4;
         Assert.Equal([4u, 0u, 0u, 0u], words[..4].ToArray());
         Assert.Equal([3u, 2u, 0u, 1u], words.Slice(grid, 4).ToArray());
-        var second = (int)Gen5MslMeshLaunch.SlotBytes / 4;
-        Assert.Equal(0u, words[second + grid]);
+        for (var index = 1; index < 4; index++)
+        {
+            Assert.Equal(0u, words[(index * (int)Gen5MslMeshLaunch.SlotBytes / 4) + grid]);
+        }
     }
 
     // The CPU path reads the record back and draws through DrawMesh: an indexed draw binds
@@ -292,7 +309,7 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
         // The GPU draw: the guest record, the whole index buffer, the kernel's launch.
         var slot = new byte[Gen5MslMeshLaunch.SlotBytes];
         Gen5MslMeshLaunch.WriteMeshParameters(
-            Parameters(slot, 0), mesh, input, 0, indexed, IndexType32, uint.MaxValue, MaxThreadgroups);
+            Parameters(slot, 0), mesh, input, 0, indexed, IndexType32, uint.MaxValue, MaxThreadgroups, MaxInstances, MaxVertices);
         uint[] record = indexed ? [count, 1, firstIndex, 0, 0] : [count, 1, firstIndex, 0];
         var launch = new MeshIndirectLaunch(Bytes(record), slot, mesh.DrawInfoBufferIndex);
         var gpu = Render(
@@ -349,7 +366,7 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
         var cpu = instances == 1 ? RenderAmplified(library, shader, mesh, Bytes(words), subgroups, null) : null;
 
         var slot = new byte[Gen5MslMeshLaunch.SlotBytes];
-        Gen5MslMeshLaunch.WriteMeshParameters(Parameters(slot, 0), mesh, input, 0, false, 0, 0, MaxThreadgroups);
+        Gen5MslMeshLaunch.WriteMeshParameters(Parameters(slot, 0), mesh, input, 0, false, 0, 0, MaxThreadgroups, MaxInstances, MaxVertices);
         var launch = new MeshIndirectLaunch(Bytes([points, instances, firstVertex, 0]), slot, mesh.DrawInfoBufferIndex);
         var gpu = RenderAmplified(library, shader, mesh, new byte[Gen5MslMeshInfo.DrawInfoByteSize], 0, launch);
 
@@ -460,9 +477,13 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
     // of (subgroups, instances, 1), or nothing (an empty grid) when it would draw nothing.
     private static (uint[] Grid, uint[]? Words) CpuLaunch(Gen5MslMeshInfo mesh, LaunchCase launch)
     {
-        var count = launch.Indexed ? Math.Min(launch.Count, launch.IndexLimit) : launch.Count;
+        // The record as IndirectArgumentGuard clamps it for the CPU draw.
+        const uint first = LaunchCase.FirstIndexOrVertex;
+        var count = !launch.Indexed ? (launch.Count > MaxVertices ? 0u : launch.Count)
+            : first < launch.IndexLimit ? Math.Min(launch.Count, launch.IndexLimit - first) : 0u;
         var subgroups = Gen5MslMeshLaunch.SubgroupCount(mesh, launch.Input, count);
-        if (subgroups == 0 || launch.Instances == 0 || (ulong)subgroups * launch.Instances > MaxThreadgroups)
+        if (subgroups == 0 || launch.Instances == 0 || launch.Instances > MaxInstances ||
+            (ulong)subgroups * launch.Instances > MaxThreadgroups)
         {
             return ([0, 0, 1], null);
         }

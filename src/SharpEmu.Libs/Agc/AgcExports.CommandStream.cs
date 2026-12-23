@@ -212,6 +212,7 @@ public static partial class AgcExports
         private readonly SubmittedGpuState _gpuState;
         private SubmittedDcbState? _current;
         private int _currentQueueId;
+        internal bool PostingGraphics => _currentQueueId == 0;
         private readonly ShaderPipelineCache? _pipelines;
         private readonly RenderExecutor? _executor;
         private readonly RenderRecorder? _recorder;
@@ -821,27 +822,39 @@ public static partial class AgcExports
         }
 
         // A recorder for another recording thread: it neither releases pending writes nor returns the
-        // records; CompleteDeferred does both once the work is joined in stream order.
+        // records; ReleaseJoined and RecycleJoined do that once the work is joined in stream order.
         internal RenderRecorder CreateWorkerRecorder(IRenderHost host) =>
             new(host, _pipelines ?? throw _host.Fatal("The translation has no pipelines."), RenderExecutor.DefaultStrictDrawResources, pendingWrites: null, _pool, returnsRecords: false);
 
-        internal void CompleteDeferred(DeferredWork work)
+        internal static long ReleaseSequence(DeferredWork work) => work switch
+        {
+            ResolvedDrawWork draw => draw.Record.Sequence,
+            ResolvedDispatchWork dispatch => dispatch.Record.Sequence,
+            DeferredDraw deferred => deferred.Record!.Sequence,
+            DeferredDispatch dispatch => dispatch.Sequence,
+            _ => 0,
+        };
+
+        internal void ReleaseJoined(long sequence)
+        {
+            if (sequence != 0) _executor!.PendingWrites.Release(sequence);
+        }
+
+        internal void RecycleJoined(DeferredWork work)
         {
             switch (work)
             {
                 case ResolvedDrawWork draw:
-                    _executor!.PendingWrites.Release(draw.Record.Sequence);
                     _pool!.Return(draw.Record);
                     break;
                 case ResolvedDispatchWork dispatch:
-                    _executor!.PendingWrites.Release(dispatch.Record.Sequence);
                     _pool!.Return(dispatch.Record);
                     break;
                 case DeferredDraw deferred:
-                    CompleteDeferredDraw(deferred);
+                    RecycleDeferredDraw(deferred);
                     break;
                 case DeferredDispatch dispatch:
-                    CompleteDeferredDispatch(dispatch);
+                    RecycleDeferredDispatch(dispatch);
                     break;
             }
         }
@@ -880,7 +893,7 @@ public static partial class AgcExports
 
         private bool TryRunExecutorDraw(ulong submitId, SubmittedDcbState state, bool indexed, in DrawIndexedArguments indexedArguments, in DrawAutoArguments autoArguments)
         {
-            Diagnostics.DispatchRunTally.NoteDraw();
+            if (RenderPhaseProfile.Enabled) Diagnostics.DispatchRunTally.NoteDraw();
             if (_executor is null)
             {
                 return false;
@@ -910,11 +923,22 @@ public static partial class AgcExports
                 return true;
             }
 
-            if (_resolvePool is { } pool && producing && _executor.DrawHasTargets(banks) && DrawKnownNotToWrite(banks))
+            PendingMark[]? predicted = null;
+            HeldWriterTemplates.Template? template = null;
+            if (_resolvePool is { } pool && producing && _executor.DrawHasTargets(banks) &&
+                (DrawKnownNotToWrite(banks, out var writer) ||
+                 writer && indexed && _currentQueueId == 0 && indexedArguments.Opcode == PacketOpcode.DrawIndexOffset2 &&
+                 IndirectArguments is not null && indexedArguments.IndexCount != 0 && indexedArguments.InstanceCount != 0 &&
+                 indexedArguments.IndirectArgumentsAddress == 0 && state.CurrentIndexSnapshot is null && state.CurrentVertexSnapshot is null &&
+                 (predicted = HeldWriters.Predict((banks.Shader.Vertex.ExportAddress, banks.Shader.Pixel.Address),
+                     HeldWriterInputs(banks, indexedArguments.StartInstanceUserData, indexedArguments.BaseVertexUserData), banks, out template)) is not null))
             {
                 _executor.PrepareDeferredTargetWrites(banks);
+                // Preserve any indirect operands before taking the writer's sequence.
+                if (predicted is not null)
+                    foreach (var mark in predicted) IndirectArguments!.BeforeShaderWrite(mark.Address, mark.Size);
                 var deferStarted = DcbParseProfile.Begin();
-                DeferDraw(pool, submitId, banks, indexed, in indexedArguments, in autoArguments);
+                DeferDraw(pool, submitId, banks, indexed, in indexedArguments, in autoArguments, predicted: predicted, template: template);
                 DcbParseProfile.RecordDraw(deferStarted);
                 state.CurrentIndexSnapshot = null;
                 state.CurrentVertexSnapshot = null;
@@ -959,11 +983,24 @@ public static partial class AgcExports
             var executor = _executor!;
             var drawStarted = DcbParseProfile.Begin();
             _learningKey = (banks.Shader.Vertex.ExportAddress, banks.Shader.Pixel.Address);
+            _learningBanks = banks;
             try
             {
                 if (indexed && offsets is not null)
                 {
-                    executor.DrawIndexedRun(submitId, banks, in indexedArguments, offsets);
+                    if (!executor.DrawIndexedRun(submitId, banks, in indexedArguments, offsets))
+                    {
+                        // The record is the first draw's alone, so the others are drawn one by one, as a resolve-pool host
+                        // expands such a run when it records it (JoinDeferredDraw).
+                        for (var i = 1; i < offsets.Length; i++)
+                        {
+                            executor.DrawIndexed(submitId, banks, indexedArguments with
+                            {
+                                PacketAddress = indexedArguments.PacketAddress + ((uint)i * 20),
+                                IndirectArgumentsAddress = indexedArguments.IndirectArgumentsAddress + offsets[i],
+                            });
+                        }
+                    }
                 }
                 else if (indexed)
                 {
@@ -977,6 +1014,7 @@ public static partial class AgcExports
             finally
             {
                 _learningKey = default;
+                _learningBanks = null;
                 DcbParseProfile.RecordDraw(drawStarted);
                 // The snapshot fields belong to the interpreting thread when it is another one.
                 if (clearSnapshots)
@@ -1077,7 +1115,7 @@ public static partial class AgcExports
                     ? _executor.CanGroupIndexedConcurrently(banks, in first)
                     : _executor.CanGroupIndexed(banks, in first) &&
                       _executor.PrepareDeferredTargetWrites(banks, first.IndirectArgumentsAddress))) return false;
-            Diagnostics.DispatchRunTally.NoteDraw();
+            if (RenderPhaseProfile.Enabled) Diagnostics.DispatchRunTally.NoteDraw();
             RecordIndexedDrawState(in first);
             var run = offsets.ToArray();
             if (whole)
@@ -1182,8 +1220,12 @@ public static partial class AgcExports
                 state.FrameDispatchCount++;
                 var banks = RequireTypedRegisters(state);
                 var compute = banks.Shader.Compute;
-                Diagnostics.DispatchRunTally.NoteDispatch(state, compute.Address, compute.ThreadsX, compute.ThreadsY, compute.ThreadsZ, compute.LocalDataShareSize,
-                    compute.UserScalars.ValueSpan((int)Math.Min(compute.UserScalarCount, (uint)UserScalarRegisters.Capacity)), endX, endY, endZ, indirectArgumentsAddress != 0);
+                if (RenderPhaseProfile.Enabled)
+                {
+                    Diagnostics.DispatchRunTally.NoteDispatch(state, compute.Address, compute.ThreadsX, compute.ThreadsY, compute.ThreadsZ, compute.LocalDataShareSize,
+                        compute.UserScalars.ValueSpan((int)Math.Min(compute.UserScalarCount, (uint)UserScalarRegisters.Capacity)), endX, endY, endZ, indirectArgumentsAddress != 0);
+                }
+
                 if (_defersWholeWork && Producing)
                 {
                     var snapshot = banks.Snapshot();
@@ -1204,7 +1246,6 @@ public static partial class AgcExports
                         hasJob: job is not null);
                     return;
                 }
-
                 ExecuteDispatch(executor, submitId, banks, endX, endY, endZ, dispatchInitiator, indirectArgumentsAddress);
                 return;
             }
@@ -1275,6 +1316,8 @@ public static partial class AgcExports
                 $"agc.deferred_composite dst=0x{displayBuffer.Address:X16} export=0x{banks.Shader.Vertex.ExportAddress:X16} " +
                 $"pixel=0x{banks.Shader.Pixel.Address:X16} size={displayBuffer.Width}x{displayBuffer.Height}");
         }
+
+        public void NoteGuestSync() => _executor?.NoteGuestSync();
 
         // The interpreter cleared its banks; the translation state drops what it derived from them.
         public void QueueReset(int queueId)

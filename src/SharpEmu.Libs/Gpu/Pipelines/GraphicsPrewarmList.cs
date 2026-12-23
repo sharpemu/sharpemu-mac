@@ -4,7 +4,11 @@
 using System.Globalization;
 using System.IO.Compression;
 using System.IO.Hashing;
+using System.Reflection;
 using System.Text;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.ShaderCompiler;
+using SharpEmu.ShaderCompiler.Resources;
 
 namespace SharpEmu.Libs.Gpu.Pipelines;
 
@@ -433,6 +437,24 @@ public sealed class GraphicsPrewarmList : IDisposable
 
     private static readonly uint SchemaFingerprint = ComputeSchemaFingerprint();
 
+    // Properties added after the lists on disk got their name. A record written before one reads its default, and the
+    // default is what that session translated with, so these leave the name alone and the lists stay in use. A property
+    // whose default means something else must not be here: it has to rename the list.
+    private static bool IsAddedSinceNaming(Type type, string property) =>
+        (type == typeof(Gen5PixelOutputBinding) && property == nameof(Gen5PixelOutputBinding.ObjectId)) ||
+        // Dense storage tables are for compute programs; this list holds graphics.
+        (type == typeof(StableImageDescriptorLimits) &&
+            property is nameof(StableImageDescriptorLimits.DynamicStorageImageIndexing)
+                or nameof(StableImageDescriptorLimits.NonUniformStorageImageIndexing)) ||
+        (type == typeof(BindlessHeapDescriptor) &&
+            property is nameof(BindlessHeapDescriptor.PointeeOffset) or nameof(BindlessHeapDescriptor.FieldBytes)) ||
+        // A draw's own value, set after the program is found; and what only compute programs have.
+        (type == typeof(ShaderStageResources) && property == nameof(ShaderStageResources.ObjectId)) ||
+        (type == typeof(ShaderProgramInfo) && property == nameof(ShaderProgramInfo.HtileMaskedFill));
+
+    private static IEnumerable<PropertyInfo> NamedProperties(Type type) =>
+        type.GetProperties().Where(property => !IsAddedSinceNaming(type, property.Name));
+
     // Every type the record body serializes, by its properties, so a record from a build whose
     // translation inputs differ is not read as this one's.
     private static uint ComputeSchemaFingerprint()
@@ -458,7 +480,7 @@ public sealed class GraphicsPrewarmList : IDisposable
                 continue;
             }
 
-            foreach (var property in type.GetProperties())
+            foreach (var property in NamedProperties(type))
             {
                 pending.Push(property.PropertyType);
             }
@@ -468,7 +490,7 @@ public sealed class GraphicsPrewarmList : IDisposable
         foreach (var (name, type) in types)
         {
             builder.Append(name).Append('{');
-            foreach (var property in type.GetProperties().OrderBy(static property => property.Name, StringComparer.Ordinal))
+            foreach (var property in NamedProperties(type).OrderBy(static property => property.Name, StringComparer.Ordinal))
             {
                 builder.Append(property.PropertyType.ToString()).Append(' ').Append(property.Name).Append(';');
             }

@@ -131,4 +131,11 @@ public enum DirectExecutionCapabilities
     /// refuse every guest signal, logged and counted.
     /// </summary>
     GuestSignalDelivery = 1 << 14,
+
+    /// <summary>
+    /// The guest memcpy and memset stubs may ask <c>ReadOnlyPageMap</c> before a copy and have the watched pages of
+    /// the destination released in one call: this process fills the map (<c>PageGuard</c> runs here), and the
+    /// release may write a watched destination itself.
+    /// </summary>
+    GuestCopyReleasePrefix = 1 << 15,
 }

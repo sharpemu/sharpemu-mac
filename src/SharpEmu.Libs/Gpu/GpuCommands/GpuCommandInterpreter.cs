@@ -36,6 +36,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
     internal bool StrictHeaders { get; set; } = GpuStreamDiagnostics.StrictHeaders;
 
     private readonly ICommandStreamHost _host;
+    private readonly RegisterBanks.CommandStampBatch _commandStamps = new();
     private PacketHandler?[] _packetHandlers = PacketDispatchTable.Opcodes;
     private readonly List<uint[]> _payloadScratchByDepth = new();
     private readonly List<PacketWindow> _packetWindowsByDepth = new();
@@ -402,6 +403,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
         IndirectArguments?.Clear();
         Registers.Reset();
         TypedRegisters.Reset();
+        LoadContextDefaults();
         IndexTypeAndSize = 0;
         IndexBufferSize = 0;
         UserDataMarker = 0;
@@ -478,10 +480,19 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
         _runs = _host.DispatchRuns;
         try
         {
-            RunPackets(execution, 0);
+            var native = ReferenceEquals(_packetHandlers, PacketDispatchTable.Opcodes);
+            if (native) _commandStamps.Begin(TypedRegisters);
+            // The per-packet diagnostics need every packet to go through the general loop. With packet blocks on, the root
+            // comes from the submit-time copy only when blocks would serve it from there too.
+            var direct = native && QueueId == 0 && !RenderPhaseProfile.Enabled && !Diagnostics.PacketHandlerTally.Enabled &&
+                !PacketProfile.Enabled && !CommandStreamQueue.TraceBoundaryWaits && !CommandProcessorWriteHistory.Reuse &&
+                (ServeRootFromCopy || !UsePacketBlocks) && !commandBytes.IsEmpty &&
+                (ulong)commandBytes.Length == (ulong)dwordCount * sizeof(uint) && address <= ulong.MaxValue - (ulong)commandBytes.Length;
+            RunPackets(execution, 0, direct ? MemoryMarshal.Cast<byte, uint>(commandBytes.Span) : default);
         }
         finally
         {
+            TypedRegisters.EndCommandStamps();
             if (execution.IsEmpty) IndirectArguments?.Clear();
             _execution = null;
             _submittedCommands = default;
@@ -656,7 +667,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
     private PacketCursorStack RequireExecution() =>
         _execution ?? throw _host.Fatal($"No command stream is running: queue={QueueId}.");
 
-    private void RunPackets(PacketCursorStack execution, int stopDepth)
+    private void RunPackets(PacketCursorStack execution, int stopDepth, ReadOnlySpan<uint> submitted = default)
     {
         while (execution.Depth > stopDepth)
         {
@@ -720,8 +731,30 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
             // stream makes, and a guest read is not free: the backend has to decide
             // whether the GPU may still be writing those bytes.
             ReadOnlySpan<uint> window;
-            using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandPacketRead))
+            // Only the submitted root has immutable bytes. A chain can replace the cursor at the same depth.
+            var root = cursorIndex == 0 && cursor.DwordCount == submitted.Length && cursor.Address == _submittedCommandAddress &&
+                !cursor.FollowedChunkAdvance;
+            if (root)
             {
+                window = submitted[(int)cursor.Offset..];
+                if (RunSubmittedPackets(execution, ref cursor, window))
+                {
+                    if (YieldsNow(execution))
+                    {
+                        return;
+                    }
+
+                    continue;
+                }
+
+                if (UsePacketBlocks)
+                {
+                    SubmittedCopyServes++;
+                }
+            }
+            else
+            {
+                using var read = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandPacketRead);
                 window = ReadPacketWindow(cursorIndex, in cursor, packetAddress);
             }
 
@@ -863,7 +896,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandPacketHandler))
             {
                 var run = header == PacketHeader.Make(5, PacketOpcode.DrawIndexIndirect)
-                    ? TryDrawIndexedRun(in packet, RunWords(cursorIndex, in cursor, in packet)) : 0;
+                    ? TryDrawIndexedRun(in packet, root ? window : RunWords(cursorIndex, in cursor, in packet)) : 0;
                 consumed = run == 0 ? handler(this, in packet, payload) + 1 : (uint)run * 5;
                 if (run > 1)
                     _packetSerial += (uint)run - 1;
@@ -939,23 +972,124 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
                 length, consumed, cursorIndex);
             execution.At(cursorIndex).Offset += consumed;
             execution.MadeProgress = true;
-            if (_yieldRequested && HasPacketsLeft(execution))
+            if (YieldsNow(execution))
             {
-                // Another queue was woken while this one ran: stop after this whole packet, as a
-                // suspend would, so its work is encoded next instead of after the rest of this
-                // submission. The queue puts this submission back at its head, runnable. A
-                // submission with nothing left completes instead; the request then lapses.
-                _yieldRequested = false;
-                execution.Suspended = true;
-                execution.Yielded = true;
-                execution.SuspendCondition = CommandWaitCondition.Unknown;
                 return;
             }
         }
     }
 
+    private static bool IsInertNop(uint customCode, uint length, ReadOnlySpan<uint> payload) => customCode switch
+    {
+        PacketCustomCode.Zero => !(length == 17 && payload[0] == VideoOutExports.WaitFlipPadMagic) &&
+            !((payload[0] & 0xFFFF_0000u) == MarkerMagic && MarkerHasSideEffect(payload[0] & 0xFFFu)),
+        PacketCustomCode.PushMarker or PacketCustomCode.PopMarker => true,
+        _ => false,
+    };
+
+    // These handlers cannot change the cursor stack or suspend. Leave predicate checks, run closure
+    // and malformed packets to the general loop, including table reads that could rewind an open run.
+    // What the general loop records per packet (the packet trace, the dispatch overlap mark, the call
+    // read order) is recorded here as well.
+    private bool RunSubmittedPackets(PacketCursorStack execution, ref PacketCursor cursor, ReadOnlySpan<uint> words)
+    {
+        var start = cursor.Offset;
+        while (!words.IsEmpty)
+        {
+            var header = words[0];
+            var offset = cursor.Offset;
+            uint consumed = 1;
+            if (header != PacketHeader.FillerHeader && !PacketHeader.IsHeaderOnlyNop(header))
+            {
+                if (StrictHeaders && PacketHeader.PacketType(header) != 3) break;
+                var length = PacketHeader.Length(header);
+                if (length > words.Length || PacketHeader.IsPredicated(header)) break;
+                var opcode = PacketHeader.Opcode(header);
+                var payload = words.Slice(1, (int)length - 1);
+                if (opcode == PacketOpcode.Nop)
+                {
+                    if (!IsInertNop(PacketHeader.CustomCode(header), length, payload)) break;
+                }
+                else if (opcode is PacketOpcode.SetUserConfigRegister or PacketOpcode.SetUserConfigRegisterIndex or
+                    PacketOpcode.SetShaderRegisterIndirect or PacketOpcode.SetContextRegisterIndirect or PacketOpcode.SetUserConfigRegisterIndirect)
+                {
+                    if (_runs is { Active: true } or { IsOpen: true }) break;
+                }
+                else if (opcode is not (PacketOpcode.SetShaderRegister or PacketOpcode.IndexBase or
+                    PacketOpcode.IndexBufferSize or PacketOpcode.IndexType or PacketOpcode.NumInstances or PacketOpcode.SetBase)) break;
+
+                if (_runs is { } runs && !IsRunPacket(header, payload))
+                {
+                    if (runs.Active) break;
+                    runs.BreakChain();
+                }
+
+                if (opcode != PacketOpcode.Nop) _lastWriteLength = 0;
+                if (_dispatchMayOverlap && !DispatchOverlap.Keeps(opcode, header)) _dispatchMayOverlap = false;
+                if (!_callReadsBehindWork && !LeavesCallReadUnordered(opcode, header)) _callReadsBehindWork = true;
+                _packetAddress = cursor.Address + (ulong)offset * sizeof(uint);
+                var packet = new PacketContext(header, _packetAddress, offset, cursor.Remaining, cursor.DwordCount);
+                _packetSerial++;
+                consumed = opcode switch
+                {
+                    PacketOpcode.SetShaderRegister => SetShaderRegisterPacket(in packet, payload),
+                    PacketOpcode.SetUserConfigRegister or PacketOpcode.SetUserConfigRegisterIndex => SetUserConfigRegisterPacket(in packet, payload),
+                    PacketOpcode.SetShaderRegisterIndirect => SetShaderRegisterTablePacket(in packet, payload),
+                    PacketOpcode.SetContextRegisterIndirect => SetContextRegisterTablePacket(in packet, payload),
+                    PacketOpcode.SetUserConfigRegisterIndirect => SetUserConfigRegisterTablePacket(in packet, payload),
+                    PacketOpcode.IndexBase => IndexBasePacket(in packet, payload),
+                    PacketOpcode.IndexBufferSize => IndexBufferSizePacket(in packet, payload),
+                    PacketOpcode.IndexType => IndexTypePacket(in packet, payload),
+                    PacketOpcode.NumInstances => SetInstanceCountPacket(in packet, payload),
+                    PacketOpcode.SetBase => SetBasePacket(in packet, payload),
+                    _ => NopPacket(in packet, payload),
+                } + 1;
+                // A handler that reports fewer dwords than the header declares has not consumed its packet (RunPackets).
+                if (consumed < length) consumed = length;
+                if (consumed > cursor.Remaining)
+                {
+                    DumpPacketTrace();
+                    throw _host.Fatal($"The handler consumed more than the buffer holds: consumed={consumed} remaining={cursor.Remaining} header=0x{header:X8} address=0x{_packetAddress:X16}.");
+                }
+
+                Trace(PacketTraceOutcome.Advanced, in cursor, offset, header, length, consumed, 0);
+            }
+            else
+            {
+                _packetSerial++;
+                Trace(PacketTraceOutcome.Filler, in cursor, offset, header, 1, 1, 0);
+            }
+
+            if (UsePacketBlocks) SubmittedCopyServes++;
+            cursor.Offset += consumed;
+            execution.MadeProgress = true;
+            if (_yieldRequested || _pendingCommands.IsRaised) break;
+            words = words[(int)consumed..];
+        }
+
+        return cursor.Offset != start;
+    }
+
     // Set by the queue, from whichever thread delivered the wake; read between packets.
     private volatile bool _yieldRequested;
+
+    // Another queue was woken while this one ran: stop after this whole packet, as a
+    // suspend would, so its work is encoded next instead of after the rest of this
+    // submission. The queue puts this submission back at its head, runnable. A
+    // submission with nothing left completes instead; the request then lapses.
+    private bool YieldsNow(PacketCursorStack execution)
+    {
+        if (!_yieldRequested || !HasPacketsLeft(execution))
+        {
+            return false;
+        }
+
+        _yieldRequested = false;
+        execution.Suspended = true;
+        execution.Yielded = true;
+        execution.SuspendCondition = CommandWaitCondition.Unknown;
+        return true;
+    }
 
     private static bool HasPacketsLeft(PacketCursorStack execution)
     {

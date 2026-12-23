@@ -3043,6 +3043,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 		}
 		_importHandlerTrampolines.Clear();
 		_importHandlerTrampolineByIndex.Clear();
+		_copyReleaseReturns.Clear();
 	}
 
 	// TLS stub regions. A patched TLS access is a rel32 call, so its handler, the per-register
@@ -4132,23 +4133,36 @@ public sealed unsafe partial class DirectExecutionBackend :
 		}
 	}
 
-	private bool IsGuestOwnedLazyCommitAddress(ulong address, out string owner)
+	// Runs for every access fault in guest space, including each store to a page a GPU cache watches, so it neither copies
+	// the region list nor formats the owner: the caller formats it only for a traced fault.
+	private bool IsGuestOwnedLazyCommitAddress(ulong address, out (string Kind, ulong Base, ulong Size) owner)
 	{
 		var cpuContext = ActiveCpuContext;
 		if (cpuContext != null && TryGetVirtualMemory(cpuContext, out var virtualMemory))
 		{
 			if (virtualMemory.IsBackedView(address))
 			{
-				owner = string.Empty;
+				owner = default;
 				return false;
 			}
 
-			foreach (var region in virtualMemory.SnapshotRegions())
+			if (virtualMemory is PhysicalVirtualMemory physical)
 			{
-				if (ContainsAddress(region.VirtualAddress, region.MemorySize, address))
+				if (physical.TryGetMappingBounds(address, out var begin, out var end))
 				{
-					owner = $"vmem:0x{region.VirtualAddress:X16}+0x{region.MemorySize:X}";
+					owner = ("vmem", begin, end - begin);
 					return true;
+				}
+			}
+			else
+			{
+				foreach (var region in virtualMemory.SnapshotRegions())
+				{
+					if (ContainsAddress(region.VirtualAddress, region.MemorySize, address))
+					{
+						owner = ("vmem", region.VirtualAddress, region.MemorySize);
+						return true;
+					}
 				}
 			}
 		}
@@ -4159,13 +4173,13 @@ public sealed unsafe partial class DirectExecutionBackend :
 			{
 				if (ContainsAddress(range.BaseAddress, range.Size, address))
 				{
-					owner = $"prt:0x{range.BaseAddress:X16}+0x{range.Size:X}";
+					owner = ("prt", range.BaseAddress, range.Size);
 					return true;
 				}
 			}
 		}
 
-		owner = string.Empty;
+		owner = default;
 		return false;
 	}
 
@@ -8206,9 +8220,14 @@ public sealed unsafe partial class DirectExecutionBackend :
 				{
 					continue;
 				}
+				// Only named: a frame waiting for the host is no reason to go on by itself. A compile that gets anywhere is
+				// GPU progress above, and one that hangs, or a wait for a stuck GPU thread, must not keep the run alive.
+				var heldFrames = HostCompileStall.Shared.HeldFramesRecently(out var frameWait)
+					? $"a frame has waited for the host for {frameWait.TotalSeconds.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)}s"
+					: "no frame was waiting for the host";
 				LastError = $"Execution stalled with no import progress for {StallSeconds(silentSince, now)}s " +
 					$"(period={stallWatchdogSeconds}s load_factor={loadFactor:F1} imports={Volatile.Read(ref _importDispatchCount)}); " +
-					$"the GPU side did nothing for the period either ({gpu.Describe(now)}).";
+					$"the GPU side did nothing for the period either ({gpu.Describe(now)}), and {heldFrames}.";
 				Console.Error.WriteLine("[LOADER][ERROR] " + LastError);
 				LogStallWatchdogSnapshot("ERROR");
 				LogStallWaits("ERROR");

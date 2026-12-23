@@ -891,7 +891,7 @@ public static partial class Gen5MslTranslator
                 var source = Temp("ulong", RawSource64(instruction, 0));
                 var oldExec = Temp("ulong", Scalar64Expression(ExecLoRegister));
                 var written = andn1 ? $"(~{source} & {oldExec})" : $"({source} & ~{oldExec})";
-                if (HostSubgroupMayBePartial)
+                if (TracksGuestExec)
                 {
                     written = Temp("ulong", written);
                     RecordGuestExec64(written);
@@ -911,7 +911,7 @@ public static partial class Gen5MslTranslator
             var left = Temp("uint", RawSource(instruction, 0));
             var old = Temp("uint", $"s[{ExecLoRegister}]");
             var writtenLow = andn1 ? $"(~{left} & {old})" : $"({left} & ~{old})";
-            if (HostSubgroupMayBePartial)
+            if (TracksGuestExec)
             {
                 writtenLow = Temp("uint", writtenLow);
                 RecordGuestExecLow(writtenLow);

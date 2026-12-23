@@ -1680,6 +1680,9 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         }
 
         _aprSession?.Dispose();
+        // The AJM and ACM threads read and write guest memory on their own.
+        SharpEmu.Libs.Audio.AjmExports.WaitForStartedBatches();
+        SharpEmu.Libs.Acm.AcmExports.AbandonReverbBatches();
 
         if (HostSessionControl.IsShutdownRequested)
         {

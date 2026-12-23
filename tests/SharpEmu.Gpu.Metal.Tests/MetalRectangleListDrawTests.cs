@@ -29,6 +29,7 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
 {
     private const ulong GuestBase = 0x2_0000_0000;
     private const ulong TargetAddress = GuestBase + 0x4000;
+    private const ulong RecordAddress = GuestBase + 0x100000;
     private const uint Width = 64;
     private const uint Height = 8;
     private const uint HalfWidth = Width / 2;
@@ -109,6 +110,7 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
     [InlineData(true, 3u, 1u, 3u, 0, 9u, false, true)]
     [InlineData(true, 3u, 1u, 6u, 3, 9u, false, true)]
     [InlineData(true, 6u, 2u, 0u, 0, 3u, true, false)]
+    [InlineData(false, 6u, (1u << 20) + 1, 0u, 0, 9u, false, false)]
     public void AnIndirectDrawWhoseCountsStayOnTheGpuFillsTheRecordsRectangles(
         bool fetched, uint indexCount, uint instanceCount, uint firstIndex, int vertexOffset, uint indexLimit,
         bool left, bool right)
@@ -119,10 +121,11 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
         {
             // Indices 6..8 name the first rectangle's vertices, right-angle corner last.
             rig.BindIndices(host, [0, 1, 2, 3, 4, 5, 1, 2, 0]);
-            var record = new BufferBinding((ulong)rig.Record([indexCount, instanceCount, firstIndex, unchecked((uint)vertexOffset), 0]), 0);
+            var record = rig.Record([indexCount, instanceCount, firstIndex, unchecked((uint)vertexOffset), 0]);
             var pipeline = rig.Pipeline;
-            host.PrepareIndirectDraw(in pipeline, 0x1000, record, indexed: true, indexLimit);
-            ((IRenderHost)host).DrawIndexedIndirect(record);
+            var guarded = host.GuardIndirectIndexedDraw(record, indexLimit, []);
+            host.PrepareIndirectDraw(in pipeline, 0x1000, guarded, indexed: true, indexLimit);
+            ((IRenderHost)host).DrawIndexedIndirect(guarded);
         });
         AssertHalf(pixels, 0, left);
         AssertHalf(pixels, 1, right);
@@ -416,7 +419,14 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
 
         public PipelineHandle Pipeline => _pipeline ??= CreatePipeline();
 
-        public nint Record(uint[] words) => Buffer(MemoryMarshal.AsBytes(words.AsSpan()));
+        // In guest memory, as the recorder takes it: the guard reads it through its address, and a buffer nothing makes
+        // resident reads as zero there, unless one that is bound happens to share its page.
+        public BufferBinding Record(uint[] words)
+        {
+            var bytes = MemoryMarshal.AsBytes(words.AsSpan());
+            Assert.True(_backing.TryWrite(RecordAddress, bytes));
+            return Host.ObtainBuffer(RecordAddress, (ulong)bytes.Length, isWritten: false);
+        }
 
         public void BindIndices(MetalRenderHost host, ushort[] indices)
         {

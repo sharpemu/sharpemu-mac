@@ -92,6 +92,17 @@ public sealed class HostBackingObject : IDisposable
     public bool DemandCommitted { get; init; }
 
     /// <summary>
+    /// The ranges of a demand-committed backing its backend has committed (nothing decommits them),
+    /// and the lock it holds while it commits one. Empty where <see cref="DemandCommitted"/> is false.
+    /// </summary>
+    /// <remarks>Host-package contract; written by the owning backend.</remarks>
+    public GpuMemory.SpanSet Committed { get; } = new();
+
+    /// <summary>The native commit calls made for <see cref="Committed"/>.</summary>
+    /// <remarks>Host-package contract; written by the owning backend under that lock.</remarks>
+    public long NativeCommits { get; set; }
+
+    /// <summary>
     /// Bytes per purgeable object behind the chunks, a multiple of <see cref="ChunkBytes"/>
     /// (the last object may be short); 0 when <see cref="ChunkBytes"/> is 0. A no-copy GPU
     /// buffer costs about the square of the objects it spans under Rosetta, so windows over

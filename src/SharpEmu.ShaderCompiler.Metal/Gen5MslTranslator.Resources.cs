@@ -86,7 +86,7 @@ public static partial class Gen5MslTranslator
             return false;
         }
 
-        if (request.Stage == ShaderStage.Pixel && !ValidatePixelOutputs(request.PixelOutputs, out error))
+        if (request.Stage == ShaderStage.Pixel && !ValidatePixelOutputs(request.PixelOutputs, request.Bindings, out error))
         {
             return false;
         }
@@ -203,6 +203,8 @@ public static partial class Gen5MslTranslator
         // (TryIndexImageCandidates), which replace the constant case's.
         private string? _indexedImageElement;
         private string? _indexedImageResource;
+        // The same access's store width slot (ImageStoreWidth.Slot of the lane's candidate), for an integer storage table.
+        private string? _indexedStoreWidthSlot;
         private bool _hasGlobalDataShare;
         private bool _hasDeviceAddressTable;
         // CompactMemoryAccessPolicy chose the compact device-address lowering (the layout binds
@@ -302,14 +304,17 @@ public static partial class Gen5MslTranslator
                     _meshInfo = _meshInfo with { ThreadgroupMemoryBytes = MeshHotLdsWords * sizeof(uint) };
             }
 
-            if (_stage == Gen5MslStage.Compute)
+            SpillsLds = _stage == Gen5MslStage.Compute &&
+                request.Bindings.Find(DescriptorBindingKind.LocalDataShareSpill) is not null;
+            if (_stage == Gen5MslStage.Compute && !SpillsLds)
             {
-                NoteOversizeLds(request, request.LocalDataShareDwords);
+                CheckThreadgroupLds(request);
             }
 
-            _computeLdsDwords = options.DispatchThreadgroupMemory
-                ? ComputeLdsDwordCount(request)
+            _computeLdsDwords = SpillsLds ? SpilledLdsDwordCount(request)
+                : options.DispatchThreadgroupMemory ? ComputeLdsDwordCount(request)
                 : LdsDwordCount;
+            _ldsGuestDwords = LdsGuestDwordCount(request, _stage, LdsArrayDwords);
 
             _pixelOutputBindings = request.PixelOutputs;
             _usesPixelValidMask =
@@ -391,6 +396,9 @@ public static partial class Gen5MslTranslator
                         break;
                     case DescriptorBindingKind.CallMarks:
                         _hasCallMarks = true;
+                        break;
+                    case DescriptorBindingKind.LocalDataShareSpill:
+                        // The LDS array is a slot of this buffer (Gen5MslTranslator.LdsSpill.cs).
                         break;
                     case DescriptorBindingKind.ImageAtomicLocks:
                         // The byte image atomics lock pair-lock slots (Gen5MslTranslator.ByteImageAtomics.cs).
@@ -1561,18 +1569,9 @@ public static partial class Gen5MslTranslator
             error = string.Empty;
             if (!_request.BufferCandidateTableByMemoryIndex.TryGetValue(memoryIndex, out var table))
             {
-                // No finite, safe candidate set exists; a formatted load reads zero rather than
-                // reinterpreting an arbitrary device address with a guessed format.
-                if (instruction.Opcode.StartsWith("BufferLoadFormat", StringComparison.Ordinal))
-                {
-                    // A D16 load writes zero halves and keeps the halves it does not write.
-                    var components = FormatComponentCount(instruction.Opcode, control, out var d16);
-                    StoreFormatLoadComponents(control.VectorData, Enumerable.Repeat("0u", (int)components).ToArray(), d16, "4u");
-                    return true;
-                }
-
-                // Any other access reads the V# its scalar registers hold when it runs and goes
-                // through the device-address page table, which the tracker bound for it.
+                // No finite, safe candidate set exists. The access reads the V# its scalar registers hold when it
+                // runs, as the hardware does: address, bounds and, for a formatted access, the format in word 3. It
+                // goes through the device-address page table, which the tracker bound for it.
                 return TryEmitDeviceDescriptorBufferMemory(instruction, control, out error);
             }
 
@@ -2225,8 +2224,20 @@ public static partial class Gen5MslTranslator
                 }
             }
 
-            void Shared() => Emit(index =>
-                $"sharpemu_lds[{LdsIndex(offset, index * sizeof(uint))}]");
+            void Shared()
+            {
+                var inRange = LdsBytesInRange(offset, control.DwordCount * sizeof(uint), LdsBoundDwords);
+                string Word(uint index) => $"sharpemu_lds[{LdsIndex(offset, index * sizeof(uint))}]";
+                if (!store)
+                {
+                    Emit(index => LdsOrZero(inRange, Word(index)));
+                    return;
+                }
+
+                BeginLdsGuard(inRange);
+                Emit(Word);
+                EndLdsGuard(inRange);
+            }
 
             void Private() => Emit(index => ScratchWord(offset, index * sizeof(uint)));
 
@@ -2484,7 +2495,7 @@ public static partial class Gen5MslTranslator
 
             if (request.IndirectRootByMemoryIndex.TryGetValue(memoryIndex, out var keyMemoryIndex) && imageInfo.IndirectSearchIterations != 0)
             {
-                if (!_hasFlattenedTable)
+                if (imageInfo.IndirectSearchIterations != DescriptorConstants.DenseImageTable && !_hasFlattenedTable)
                 {
                     error = "indirect image access without a flattened table binding";
                     return false;
@@ -2527,17 +2538,18 @@ public static partial class Gen5MslTranslator
         // A runtime texture element costs more than a short case chain (shader bench, Ghost: 5
         // cases up to +36%, 9-13 cases -11 to -14%, 130 cases -20%), so short lists keep their cases.
         private const int IndexedCandidateMinimum = 8;
+        private const uint NoWidthSlot = uint.MaxValue;
 
         //
         // The runtime element differs between lanes, which the host allows only when it answers
         // NonUniformSampledImageIndexingEnabled (ShaderCompileRequest.SupportsNonUniformSampledImageIndexing, as
-        // Gen5SpirvTranslator.TryEmitIndexedImageCases reads it): a Metal argument buffer of tier 2 indexes its texture
-        // arrays with any per-lane value. Without it every candidate keeps its case.
+        // Gen5SpirvTranslator.ImageCandidateRun reads it), or NonUniformStorageImageIndexing for storage images: a Metal
+        // argument buffer of tier 2 indexes its texture arrays with any per-lane value. Without it every candidate keeps
+        // its case, and so does an atomic (its lock or element texture belongs to one image).
         private bool TryIndexImageCandidates(Gen5ShaderInstruction instruction, string selector, IReadOnlyList<(uint Resource, uint Element)> elements)
         {
             var request = _request;
-            if (!request.SupportsNonUniformSampledImageIndexing ||
-                !_options.IndexedImageCandidates || elements.Count < IndexedCandidateMinimum ||
+            if (!_options.IndexedImageCandidates || elements.Count < IndexedCandidateMinimum ||
                 !request.Memory.TryGetIndex(MemoryPc(instruction.Pc), 0, out var memoryIndex) ||
                 !request.IndirectRootByMemoryIndex.ContainsKey(memoryIndex))
             {
@@ -2554,9 +2566,17 @@ public static partial class Gen5MslTranslator
             }
 
             var first = info.Images[(int)elements[0].Resource];
-            var kind = ImageDescriptorBinding.ForImage(first);
-            foreach (var (resource, _) in elements)
+            var storage = first.ResourceClass == ImageResourceClass.Storage;
+            if (storage ? first.Atomic || !request.NonUniformStorageImageIndexing : !request.SupportsNonUniformSampledImageIndexing)
             {
+                return false;
+            }
+
+            var kind = ImageDescriptorBinding.ForImage(first);
+            var widthSlots = storage ? new uint[elements.Count] : [];
+            for (var index = 0; index < elements.Count; index++)
+            {
+                var resource = elements[index].Resource;
                 var candidate = info.Images[(int)resource];
                 // The conversion format decides how a texel is read and written (a packed 16-bit storage image's word),
                 // so candidates that differ in it keep their cases, as upstream's indexed path compares it.
@@ -2568,8 +2588,20 @@ public static partial class Gen5MslTranslator
                 {
                     return false;
                 }
+
+                if (storage)
+                {
+                    // A table's candidates take no store channel map; an integer store reads each one's own width slot.
+                    var slot = ImageStoreWidth.Slot(info.Images, (int)resource, info.UsesRuntimeImageSwizzles);
+                    widthSlots[index] = slot < 0 ? NoWidthSlot : (uint)slot;
+                    if (StoreChannelMapSlot((int)resource) >= 0 || (slot < 0) != (widthSlots[0] == NoWidthSlot))
+                    {
+                        return false;
+                    }
+                }
             }
 
+            _indexedStoreWidthSlot = storage && widthSlots[0] != NoWidthSlot ? CandidateMap(selector, widthSlots) : null;
             _indexedImageElement = CandidateMap(selector, elements.Select(static element => element.Element).ToArray());
             _indexedImageResource = first.MipStatistics
                 ? CandidateMap(selector, elements.Select(static element => element.Resource).ToArray())
@@ -2925,6 +2957,15 @@ public static partial class Gen5MslTranslator
 
         private string SelectIndirectCandidate(ImageResource imageInfo, string key, uint candidateCount)
         {
+            if (imageInfo.IndirectSearchIterations == DescriptorConstants.DenseImageTable)
+            {
+                // A fixed dense table (ShaderResourcePlan.FixedDenseStorageTables) has one candidate per 32-byte entry in
+                // key order and no key map: the key's distance from the first entry names it. A key between two entries
+                // or past the table is candidate 0, as in the SPIR-V path.
+                var relative = Temp("uint", $"{key} - {imageInfo.IndirectMappingOffset}u");
+                return Temp("uint", $"({relative} & 31u) == 0u && ({relative} >> 5u) < {candidateCount}u ? {relative} >> 5u : 0u");
+            }
+
             if ((imageInfo.IndirectMappingOffset & DescriptorConstants.IndirectMapPointer) != 0)
             {
                 // An indexed sampled table (ResourceMaterializer.IndexSampledTables): the flattened-table word at the
@@ -3023,9 +3064,12 @@ public static partial class Gen5MslTranslator
 
                 case "DsWriteB64":
                 {
-                    var index = Temp("uint", GlobalDataShareIndex(GlobalDataShareAddress(instruction), control.SingleOffsetBytes));
-                    StoreGlobalDataShareWord(index, RawSource(instruction, 1));
-                    StoreGlobalDataShareWord($"({index} + 1u)", RawSource(instruction, 2));
+                    // Each dword checks the window on its own: a pair straddling its end keeps the first.
+                    var address = Temp("uint", GlobalDataShareAddress(instruction));
+                    var first = Temp("uint", GlobalDataShareIndex(address, control.SingleOffsetBytes));
+                    var second = Temp("uint", GlobalDataShareIndex(address, control.SingleOffsetBytes + sizeof(uint)));
+                    StoreGlobalDataShareWord(first, RawSource(instruction, 1));
+                    StoreGlobalDataShareWord(second, RawSource(instruction, 2));
                     return true;
                 }
 
@@ -3061,19 +3105,24 @@ public static partial class Gen5MslTranslator
                     var shift = Temp("uint", $"({byteAddress} & 3u) << 3u");
                     StoreVector(
                         instruction.Destinations[0].Value,
-                        $"(uint)(((int)(({word} >> {shift}) << 24u)) >> 24)");
+                        opcode == "DsReadU8"
+                            ? $"({word} >> {shift}) & 0xFFu"
+                            : $"(uint)(((int)(({word} >> {shift}) << 24u)) >> 24)");
                     return true;
                 }
 
                 case "DsReadB64":
                 {
-                    var index = Temp("uint", GlobalDataShareIndex(GlobalDataShareAddress(instruction), control.SingleOffsetBytes));
-                    StoreVector(instruction.Destinations[0].Value, LoadGlobalDataShareWord(index));
-                    StoreVector(instruction.Destinations[1].Value, LoadGlobalDataShareWord($"({index} + 1u)"));
+                    var address = Temp("uint", GlobalDataShareAddress(instruction));
+                    var first = Temp("uint", GlobalDataShareIndex(address, control.SingleOffsetBytes));
+                    var second = Temp("uint", GlobalDataShareIndex(address, control.SingleOffsetBytes + sizeof(uint)));
+                    StoreVector(instruction.Destinations[0].Value, LoadGlobalDataShareWord(first));
+                    StoreVector(instruction.Destinations[1].Value, LoadGlobalDataShareWord(second));
                     return true;
                 }
 
                 case "DsRead2B64":
+                case "DsRead2St64B64":
                     return TryEmitDataShareReadPair64(instruction, control, out error);
                 case "DsRead2B32":
                 {
@@ -3110,15 +3159,23 @@ public static partial class Gen5MslTranslator
             var address = Temp("uint", control.Gds ? GlobalDataShareAddress(instruction) : RawSource(instruction, 0));
             // Equal offsets select only the first source pair.
             var componentCount = control.Offset0 == control.Offset1 ? 2 : 4;
+            string? inRange = null;
             for (var component = 0; component < componentCount; component++)
             {
                 var pairOffset = component < 2 ? control.Offset0 : control.Offset1;
                 var byteOffset = pairOffset * offsetStride + (uint)(component % 2) * sizeof(uint);
                 var value = RawSource(instruction, component + 1);
                 if (control.Gds)
-                    StoreGlobalDataShareWord(GlobalDataShareIndex(address, byteOffset), value);
-                else
-                    Line($"sharpemu_lds[{LdsIndex(address, byteOffset)}] = {value};");
+                {
+                    StoreGlobalDataShareWord(Temp("uint", GlobalDataShareIndex(address, byteOffset)), value);
+                    continue;
+                }
+
+                if (component % 2 == 0)
+                    inRange = LdsInRange(address, byteOffset, 2);
+                BeginLdsGuard(inRange);
+                Line($"sharpemu_lds[{LdsIndex(address, byteOffset)}] = {value};");
+                EndLdsGuard(inRange);
             }
             EndExecGuard();
             return true;
@@ -3136,15 +3193,18 @@ public static partial class Gen5MslTranslator
             BeginExecGuard();
             var address = Temp("uint", control.Gds ? GlobalDataShareAddress(instruction) : RawSource(instruction, 0));
             var values = new string[4];
+            string? inRange = null;
             // Capture both values before an overlapping destination changes the address.
             for (var component = 0; component < values.Length; component++)
             {
                 var pairOffset = component < 2 ? control.Offset0 : control.Offset1;
                 var stride = instruction.Opcode == "DsRead2St64B64" ? 512u : sizeof(ulong);
                 var byteOffset = pairOffset * stride + (uint)(component % 2) * sizeof(uint);
+                if (!control.Gds && component % 2 == 0)
+                    inRange = LdsInRange(address, byteOffset, 2);
                 values[component] = Temp("uint", control.Gds
-                    ? LoadGlobalDataShareWord(GlobalDataShareIndex(address, byteOffset))
-                    : $"sharpemu_lds[{LdsIndex(address, byteOffset)}]");
+                    ? LoadGlobalDataShareWord(Temp("uint", GlobalDataShareIndex(address, byteOffset)))
+                    : LdsOrZero(inRange, $"sharpemu_lds[{LdsIndex(address, byteOffset)}]"));
             }
             for (var component = 0; component < values.Length; component++)
                 StoreVector(instruction.Destinations[component].Value, values[component], guardWithExec: false);
@@ -3152,8 +3212,9 @@ public static partial class Gen5MslTranslator
             return true;
         }
 
-        // A GDS access addresses the data share from M0's base (bits 31:16, the size below it),
-        // as append and consume do: the ADDR VGPR and the offset are relative to it. Without it
+        // A GDS access addresses the window M0 gives, base in bits 31:16 and size in bytes below it:
+        // the ADDR VGPR and the offset are relative to the base, and past the size a load reads 0
+        // and a store is dropped. Without the base
         // every per-slot counter read the slot at the start of the share - Ghost of Tsushima's
         // grass draws took their instance count from a word that is never reset, and drew more
         // instances each frame until the frame took seconds.
@@ -3171,9 +3232,7 @@ public static partial class Gen5MslTranslator
                 TraceGlobalDataShareAddressing(instruction);
             }
 
-            return GdsM0Base
-                ? $"(({RawSource(instruction, 0)}) + ({ScalarExpression(M0Register)} >> 16u))"
-                : RawSource(instruction, 0);
+            return RawSource(instruction, 0);
         }
 
         private void TraceGlobalDataShareAddressing(Gen5ShaderInstruction instruction)
@@ -3205,7 +3264,20 @@ public static partial class Gen5MslTranslator
                 $"[MSL][GDS-M0] hash=0x{_request.Hash:X16} stage={_stage} pc=0x{instruction.Pc:X4} op={instruction.Opcode} m0_set_by=[{setter}]");
         }
 
-        private static string GlobalDataShareIndex(string address, uint offsetBytes) =>
+        // Past the window: an index outside the buffer, which every access checks.
+        private string GlobalDataShareIndex(string address, uint offsetBytes)
+        {
+            if (!GdsM0Base)
+            {
+                return GlobalDataShareWordIndex(address, offsetBytes);
+            }
+
+            var relative = offsetBytes == 0 ? $"({address})" : $"(({address}) + {offsetBytes}u)";
+            var m0 = ScalarExpression(M0Register);
+            return $"{relative} < ({m0} & 0xFFFFu) ? (({m0} >> 16u) + {relative}) >> 2u : 0xFFFFFFFFu";
+        }
+
+        private static string GlobalDataShareWordIndex(string address, uint offsetBytes) =>
             offsetBytes == 0 ? $"({address}) >> 2u" : $"(({address}) + {offsetBytes}u) >> 2u";
 
         private static string LoadGlobalDataShareWord(string index) =>
@@ -3256,17 +3328,19 @@ public static partial class Gen5MslTranslator
             }
 
             var index = Temp("uint", GlobalDataShareIndex(GlobalDataShareAddress(instruction), control.SingleOffsetBytes));
+            // Past the window it changes nothing and returns 0, as a load does.
+            var original = Temp("uint", "0u");
             Line($"if ({ExecCondition($"{index} < {GlobalDataShareWordsName}")})");
             Line("{");
             _indent++;
-            var original = Temp("uint", build($"{GlobalDataShareName} + {index}"));
-            if (instruction.Destinations.Count > 0)
-            {
-                Line($"v[{instruction.Destinations[0].Value}] = {original};");
-            }
-
+            Line($"{original} = {build($"{GlobalDataShareName} + {index}")};");
             _indent--;
             Line("}");
+            if (instruction.Destinations.Count > 0)
+            {
+                StoreVector(instruction.Destinations[0].Value, original);
+            }
+
             return true;
         }
 
@@ -3290,9 +3364,10 @@ public static partial class Gen5MslTranslator
 
         // DS_ORDERED_COUNT (RDNA2 ISA 12.13; LLVM's llvm.amdgcn.ds.ordered.add/swap lowering):
         // the ADDR-field VGPR of the wave's first active lane is the value, OFFSET0 bits 7:2
-        // the GDS dword (the ordered counter's index), OFFSET1 bit 0 wave_release, bit 1
+        // the GDS dword past M0's base (the ordered counter's index), OFFSET1 bit 0 wave_release, bit 1
         // wave_done, bits 3:2 the shader type, bit 4 swap instead of add and bits 7:6 the
-        // dword count less one. The wave adds (or swaps in) the value once and every active
+        // dword count less one. M0's low half is the wave's launch order, not a size; a pixel wave's
+        // two lowest bits are its packer, which picks the counter. The wave adds (or swaps in) the value once and every active
         // lane receives the counter's previous value.
         //
         // The hardware also orders the waves: a wave's add waits until every wave launched
@@ -3307,7 +3382,7 @@ public static partial class Gen5MslTranslator
         private bool TryEmitOrderedCount(Gen5ShaderInstruction instruction, Gen5DataShareControl control, out string error)
         {
             error = string.Empty;
-            if (instruction.Sources.Count < 1 || instruction.Destinations.Count < 1)
+            if (instruction.Sources.Count < 2 || instruction.Destinations.Count < 1)
             {
                 error = $"missing {instruction.Opcode} operand";
                 return false;
@@ -3326,7 +3401,9 @@ public static partial class Gen5MslTranslator
             }
 
             var swap = ((control.Offset1 >> 4) & 1) != 0;
-            var index = Temp("uint", $"{(control.Offset0 >> 2) & 0x3F}u");
+            var m0 = Temp("uint", RawSource(instruction, 1));
+            var packer = (control.Offset1 & 4) != 0 ? $" + ({m0} & 3u)" : string.Empty;
+            var index = Temp("uint", $"({GlobalDataShareWordIndex($"{m0} >> 16u", control.Offset0 & 0xFCu)}){packer}");
             var word = $"(device atomic_uint*)({GlobalDataShareName} + {index})";
             var operation = swap ? "atomic_exchange_explicit" : "atomic_fetch_add_explicit";
             var result = EmitWaveLeaderOperation(
@@ -3387,7 +3464,7 @@ public static partial class Gen5MslTranslator
             var m0 = Temp("uint", RawSource(instruction, 0));
             var baseAddress = Temp("uint", $"{m0} >> 16u");
             var sizeBytes = Temp("uint", $"{m0} & 0xFFFFu");
-            var index = Temp("uint", GlobalDataShareIndex(baseAddress, offset));
+            var index = Temp("uint", GlobalDataShareWordIndex(baseAddress, offset));
             var inBounds = Temp("bool", $"{sizeBytes} != 0u && {index} < {GlobalDataShareWordsName}");
             var destination = instruction.Destinations[0].Value;
             var operation = instruction.Opcode == "DsAppend" ? "add" : "sub";

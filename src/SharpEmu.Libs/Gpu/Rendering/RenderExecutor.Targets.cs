@@ -118,22 +118,36 @@ public sealed partial class RenderExecutor
     // the recorder reuses the previous draw's attachments for them (RenderRecorder.RepeatsPreviousTargets).
     // SHARPEMU_WIDE_TARGET_REUSE=0 re-resolves the targets whenever the programs change.
     internal static readonly bool WideTargetReuse = Environment.GetEnvironmentVariable("SHARPEMU_WIDE_TARGET_REUSE") != "0";
-    private GuestSpan[]? _targetWrites;
-    private int _targetWriteCount = -1;
 
-    // Deferred draws have read-only shader buffers. Their attachments still count as writes
+    internal (ulong Mapping, bool PixelActive, bool DepthBound) ProgramTargets(RegisterBanks banks)
+    {
+        var layout = ResolveTargetLayout(banks);
+        var mapping = 0x0101_0101_0101_0101ul * ColorComponentMap.Identity.Packed;
+        for (var index = 0; index < layout.ColorCount; index++)
+        {
+            var shift = (int)layout.ColorSlots[index] * 8;
+            mapping = (mapping & ~(0xFFul << shift)) | ((ulong)layout.Colors[index].ExportMapping.Packed << shift);
+        }
+
+        return (mapping, layout.PixelActive, layout.Depth is not null);
+    }
+
+    private DrawResolution?[]? _priorLayouts;
+    private int _evictLayout;
+
+    // Attachments of a deferred draw count as writes
     // in this queue's interval. A grouped call declines when its own records share a target.
     internal bool PrepareDeferredTargetWrites(RegisterBanks banks, ulong argumentPage = 0)
     {
         if (IndirectArguments is not { } window) return true;
         var layout = ResolveTargetLayout(banks);
-        if (_targetWriteCount < 0) CacheTargetWrites(layout);
-        return window.BeforeTargetWrites(_targetWrites.AsSpan(0, _targetWriteCount), argumentPage);
+        if (layout.TargetWriteCount < 0) CacheTargetWrites(layout);
+        return window.BeforeTargetWrites(layout.TargetWrites.AsSpan(0, layout.TargetWriteCount), argumentPage);
     }
 
-    private void CacheTargetWrites(DrawResolution layout)
+    private static void CacheTargetWrites(DrawResolution layout)
     {
-        var writes = _targetWrites ??= new GuestSpan[RenderingState.ColorAttachmentCapacity + 2];
+        var writes = layout.TargetWrites ??= new GuestSpan[RenderingState.ColorAttachmentCapacity + 2];
         var count = layout.ColorCount;
         for (var i = 0; i < count; i++) writes[i] = layout.Colors[i].Request.Description.Data;
         if (layout.Depth is { } depth)
@@ -141,7 +155,7 @@ public sealed partial class RenderExecutor
             writes[count++] = depth.Target.Request.Description.Data;
             if (layout.WritesStencil) writes[count++] = depth.Target.Request.Description.Stencil;
         }
-        _targetWriteCount = count;
+        layout.TargetWriteCount = count;
     }
 
     private DrawResolution ResolveTargetLayout(RegisterBanks banks)
@@ -176,7 +190,8 @@ public sealed partial class RenderExecutor
         }
 
         var context = banks.Context;
-        if (TargetValueReuse && resolution.TargetVersion != 0 && resolution.Inputs.Matches(context))
+        if (TargetValueReuse && resolution.TargetVersion != 0 && resolution.StencilExport == ExportsStencilReference(context) &&
+            resolution.Inputs.Matches(context))
         {
             // Target registers written again with the values they held (a material or program bind rewrites the
             // shader interface, the depth control or the target mask with each draw): the same targets, under the
@@ -203,14 +218,57 @@ public sealed partial class RenderExecutor
             return resolution;
         }
 
-        _targetValuesResolved.Increment();
+        if (!RenderTrace.Enabled)
+            return ResolveWithHistory(banks, color, depth, shaderInterface, programs);
         return RebuildTargetLayout(banks, resolution, color, depth, shaderInterface, programs);
+    }
+
+    // The shader interface bit DepthTargetResolver reads beside the TargetInputs, on a host that takes the exported reference.
+    private bool ExportsStencilReference(ContextRegisters context) =>
+        _host.SupportsShaderStencilExport && context.ShaderInterface.DepthShaderControl.StencilRefExportEnable;
+
+    // One of the last few layouts resolved under the same colour registers, when the depth values and the pixel stage are
+    // its own: passes that switch between a few depth states keep each state's targets and their version.
+    private DrawResolution ResolveWithHistory(RegisterBanks banks, ulong color, ulong depth, ulong shaderInterface, ulong programs)
+    {
+        var current = _drawResolution;
+        var key = new LayoutDepthInputs(banks.Context);
+        if (current.ColorStamp == color && current.DepthInputsValid)
+        {
+            var pixel = HasActivePixelShader(banks, _host.SupportsShaderStencilExport);
+            var export = ExportsStencilReference(banks.Context);
+            var prior = _priorLayouts ??= new DrawResolution?[3];
+            for (var slot = -1; slot < prior.Length; slot++)
+            {
+                var hit = slot < 0 ? current : prior[slot];
+                if (hit is null || !hit.DepthInputsValid || hit.ColorStamp != color || hit.PixelActive != pixel ||
+                    hit.StencilExport != export || !hit.DepthInputs.Matches(in key)) continue;
+                if (slot < 0 && hit.DepthStamp != depth) hit.Targets = hit.Targets.Next();
+                hit.DepthStamp = depth;
+                hit.TargetInterfaceStamp = shaderInterface;
+                hit.TargetProgramsStamp = programs;
+                if (slot >= 0) prior[slot] = current;
+                return _drawResolution = hit;
+            }
+            // Keep the previous layout intact. On failure no entry can refer to a partially updated result.
+            var victim = _evictLayout;
+            _evictLayout = (victim + 1) % prior.Length;
+            var next = prior[victim] ?? new DrawResolution();
+            prior[victim] = current;
+            _drawResolution = current = next;
+        }
+        RebuildTargetLayout(banks, current, color, depth, shaderInterface, programs);
+        current.DepthInputs = key;
+        current.DepthInputsValid = true;
+        return current;
     }
 
     private DrawResolution RebuildTargetLayout(RegisterBanks banks, DrawResolution resolution,
         ulong color, ulong depth, ulong shaderInterface, ulong programs)
     {
-        _targetWriteCount = -1;
+        _targetValuesResolved.Increment();
+        resolution.DepthInputsValid = false;
+        resolution.TargetWriteCount = -1;
         var resolveColors = color != resolution.ColorStamp || RenderTrace.Enabled;
         var resolveDepth = depth != resolution.DepthStamp || shaderInterface != resolution.TargetInterfaceStamp || RenderTrace.Enabled;
         if (resolveColors)
@@ -230,6 +288,7 @@ public sealed partial class RenderExecutor
 
         resolution.Inputs.Capture(banks.Context);
         resolution.PixelActive = HasActivePixelShader(banks, _host.SupportsShaderStencilExport);
+        resolution.StencilExport = ExportsStencilReference(banks.Context);
         resolution.ColorStamp = color;
         resolution.DepthStamp = depth;
         resolution.TargetInterfaceStamp = shaderInterface;
@@ -589,7 +648,7 @@ public sealed partial class RenderExecutor
     }
 
     // The export that reaches the slot is the one routed to it, not the export of the same
-    // number: exports are compacted onto the slots CB_SHADER_MASK enables.
+    // number: exports are compacted onto the slots CB_SHADER_MASK enables (MRT1 to target 7, say).
     internal static bool IsUnwrittenColorTarget(ContextRegisters context, uint slot, ColorComponentMap exportMapping, uint pixelColorExportMasks) =>
         IsUnwrittenColorTarget(context, PixelExportRouting.Routing.Of(context.ShaderInterface), slot, exportMapping, pixelColorExportMasks);
 
@@ -597,6 +656,12 @@ public sealed partial class RenderExecutor
     internal static bool IsUnwrittenColorTarget(
         ContextRegisters context, in PixelExportRouting.Routing routing, uint slot, ColorComponentMap exportMapping, uint pixelColorExportMasks)
     {
+        // The ObjPrimID write reaches its slot without an export.
+        if (ObjectIdOutput.SlotFor(context) == (int)slot)
+        {
+            return false;
+        }
+
         if (exportMapping.ApplyMask(context.RenderTargetMaskForSlot(slot)) == 0)
         {
             return true;

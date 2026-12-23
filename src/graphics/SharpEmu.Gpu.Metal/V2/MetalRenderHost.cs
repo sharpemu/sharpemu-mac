@@ -3082,6 +3082,24 @@ internal sealed partial class MetalRenderHost :
             return NoteReplayClamp(address, size, size);
         }
 
+        return NoteReplayClamp(address, size, MappedPrefix(address, size));
+    }
+
+    // An index range is asked about before the draw binds anything, so it takes no part in the replay capture, and one that
+    // starts in unmapped memory fetches nothing instead of ending the session.
+    public ulong ClampMappedIndexSize(ulong address, ulong size)
+    {
+        if (address == 0 || size == 0 || size > ulong.MaxValue - address || !_memory.CanRead(address, 1))
+        {
+            return 0;
+        }
+
+        return _memory.CanRead(address, size) ? size : MappedPrefix(address, size);
+    }
+
+    // The mapped bytes from an address that is mapped, of a range that is not mapped whole.
+    private ulong MappedPrefix(ulong address, ulong size)
+    {
         var clamped = 1UL;
         var rejected = size;
         while (rejected - clamped > 1)
@@ -3097,7 +3115,7 @@ internal sealed partial class MetalRenderHost :
             }
         }
 
-        return NoteReplayClamp(address, size, clamped);
+        return clamped;
     }
 
     public BufferBinding NullBuffer => new((ulong)_guestMemory.NullBuffer, 0);
@@ -3350,6 +3368,7 @@ internal sealed partial class MetalRenderHost :
             $"{TakeHeapReport()} " +
             // Pipelines specialized for a draw's buffer words, and the draws on them (FormatBufferWordCounters).
             $"buffer_words=[{FormatBufferWordCounters()}] " +
+            $"geometry_primitive_id_pipelines={GeometryPrimitiveIdPipelines} " +
             $"buffer_words_compute=[{FormatBufferWordComputeCounters()}] " +
             $"pipeline_waits_blocking={Interlocked.Exchange(ref _pipelineWaitsBlocking, 0)} " +
             $"async_compiles_inflight={PipelinesCompiling} " +
@@ -3381,7 +3400,7 @@ internal sealed partial class MetalRenderHost :
             $"sampled_dcc_clears={_imageCache.TakeSampledDccClears()} " +
             $"dcc_repeats_skipped={_imageCache.TakeDccRepeatsSkipped()} dcc_run_marker_hits={_imageCache.TakeDccRunMarkerHits()} " +
             $"dcc_slices_coalesced={_imageCache.TakeDccSlicesCoalesced()} " +
-            $"dcc_clears_dropped={_imageCache.TakeDccClearsDropped()} dcc_late_skipped={_imageCache.TakeDccLateClearsSkipped()} " +
+            $"dcc_clears_dropped={_imageCache.TakeDccClearsDropped()} dcc_late_skipped={_imageCache.TakeDccLateClearsSkipped()} dcc_block_expansions={_imageCache.TakeDccBlockExpansions()} " +
             $"cmask_clears={_imageCache.TakeCmaskClears()} cmask_dropped={_imageCache.TakeCmaskClearsDropped()} " +
             $"cmask_unsettled={_imageCache.TakeCmaskUnsettled()} cmask_waits={_imageCache.TakeCmaskWaits()} " +
             $"depth_clear_loads_ro={_imageCache.TakeReadOnlyDepthClearLoads()} stencil_planes_moved={_imageCache.TakeMovedStencilPlanes()} " +
@@ -3469,6 +3488,7 @@ internal sealed partial class MetalRenderHost :
             .Append(SharpEmu.ShaderCompiler.WorkerScratch.TakeCounters())
             .Append(" cp_overlay=").Append(_cpOverlay.Count)
             .Append(TakeWordLineCounters())
+            .Append(TakeLevelReadCounters())
             .Append(TakeResidentCompareCounters())
             .Append(" poll_flushes=").Append(TakePollFlushes())
             .Append(" transient_commits=").Append(TakeTransientCommits())
@@ -3781,7 +3801,7 @@ internal sealed partial class MetalRenderHost :
         {
             // The compile threads still end (bounded) before the host gives up on releasing.
             _ = DisposePipelines(keep: true);
-            kept.Add("label barrier events, occlusion, label scatter, thread dispatch, fill words, write fences, host movie, " +
+            kept.Add("label barrier events, occlusion, label scatter, thread dispatch, LDS slots, fill words, write fences, host movie, " +
                 "bindless heap and images, pipelines, image cache, guest memory mappings, staged ranges, transfer, shared event");
             KeptOnDispose = kept;
             ReportKept(left, kept);
@@ -3810,6 +3830,9 @@ internal sealed partial class MetalRenderHost :
         DisposeNativeOcclusion();
         DisposeLabelScatter();
         DisposeThreadDispatch();
+        DisposeLdsSpill();
+        DisposeIndirectGuard();
+        DisposeRefusedGroups();
         DisposeFillWords();
         DisposeOcclusionAudit();
         DisposeWriteFences();

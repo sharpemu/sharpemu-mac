@@ -76,4 +76,43 @@ public sealed unsafe partial class MetalDccMaterializationTests
         Assert.Equal(new GuestSpan(CubeHtileAddress, slice * CubeLayers),
             MetalImageCache.ImageHtileRange(in cube, in second));
     }
+
+    // Stores into HTILE words no depth target has named yet, before one does: the surface starts cleared when the last of
+    // them zeroed the ZMask of every tile in place, and as written otherwise. With stencil the words hold its state too,
+    // which such a clear keeps, so they are read as written.
+    [Theory]
+    [InlineData(false, 0ul, false, false, true)]
+    [InlineData(true, 0ul, false, false, false)]
+    [InlineData(true, 1ul, false, false, true)]
+    [InlineData(true, 2ul, false, false, false)]
+    [InlineData(true, 1ul, true, false, false)]
+    [InlineData(true, 1ul, false, true, false)]
+    public void AnUnnamedHtileStartsClearedOnlyAfterAClearOfAllItsWords(
+        bool stored, ulong clearedParts, bool storedAgain, bool stencil, bool cleared)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var request = CubeHtileRequest(0, 0);
+        if (!stencil)
+        {
+            var description = request.Description;
+            description.Stencil = default;
+            description.PixelFormat = GpuFormat.D32Sfloat;
+            request = new ImageRequest(
+                description, request.View with { Format = GpuFormat.D32Sfloat, Aspect = GpuImageAspect.DepthBit }, ImageRole.DepthTarget);
+        }
+
+        Assert.Equal(stencil, request.Description.HasStencil);
+        if (stored) rig.Cache.NoteHtileWritten(CubeHtileAddress);
+        if (clearedParts != 0)
+        {
+            Assert.False(rig.Cache.ClearRewrittenHtile(CubeHtileAddress, request.Description.Metadata.Range.Size / clearedParts));
+        }
+
+        if (storedAgain) rig.Cache.NoteHtileWritten(CubeHtileAddress);
+        rig.Cache.AcquireDepthTargetView(rig.Cache.FindImage(ref request), in request);
+
+        Assert.Equal(cleared, rig.Cache.IsMetadataCleared(CubeHtileAddress, 0));
+        rig.Harness.Submit();
+    }
 }

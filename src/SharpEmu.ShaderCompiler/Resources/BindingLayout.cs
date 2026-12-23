@@ -29,6 +29,10 @@ public enum DescriptorBindingKind : uint
     // access they do not make.
     DeviceAddressFallback,
     ImageAtomicLocks,
+
+    // Only compute programs whose LDS does not fit the device's shared memory bind this: the slots that hold it
+    // (LocalDataShareSpill).
+    LocalDataShareSpill,
 }
 
 // Thirty-two dwords of push data shared by the stages of one pipeline.
@@ -398,6 +402,9 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     public bool UsesDispatchThreadLimits { get; init; }
     public bool UsesTessellationData { get; init; }
     public bool UsesMeshDrawParameters { get; init; }
+    // The program writes the ObjPrimID output and reads the draw's VGT_OBJECT_ID at ObjectIdDword(). A field and a method,
+    // as BufferWordCount is and why.
+    public bool UsesObjectId;
     public bool UsesTableBlock { get; init; }
     public bool UsesFlattenedTable { get; init; }
     public uint BufferCount { get; init; }
@@ -477,15 +484,22 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
 
     public uint SamplerBiasesDword() => StorageImageWidthsDword + ImageStoreWidth.DwordCount(StorageImageWidthCount);
 
-    public uint ShaderDataDwordCount => SamplerBiasesDword() + RuntimeSamplerBias.DwordCount(SamplerBiasCount);
+    // The draw's VGT_OBJECT_ID of a pixel program that writes the ObjPrimID output, last in the shader data.
+    public uint ObjectIdDword() => SamplerBiasesDword() + RuntimeSamplerBias.DwordCount(SamplerBiasCount);
 
+    public uint ShaderDataDwordCount => ObjectIdDword() + (UsesObjectId ? 1u : 0u);
+
+    // Word 3 of each buffer whose format the shader reads (BufferResource.FormatSlot), as the materializer reads the V#: one
+    // with its type bits set, or an absent one, reads as null (word 3 zero), as the module with the word baked in did.
     public void WriteBufferFormats(uint[] data, IReadOnlyList<BufferResource> buffers, IReadOnlyList<uint[]> descriptors)
     {
         if (BufferFormatCount == 0) return;
         for (var i = 0; i < buffers.Count; i++)
         {
             var slot = buffers[i].FormatSlot;
-            if (slot >= 0) data[BufferFormatsDword + slot] = descriptors[i][3];
+            if (slot >= 0)
+                data[BufferFormatsDword + slot] = i < descriptors.Count && descriptors[i] is { Length: 4 } words && words[3] >> 30 == 0
+                    ? words[3] : 0;
         }
     }
 
@@ -751,9 +765,11 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         bool? portableBuffers = null,
         bool tableBlock = false,
         bool usesBufferLengths = false,
-        bool usesTessellationData = false)
+        bool usesTessellationData = false,
+        bool usesObjectId = false,
+        bool usesLocalDataShareSpill = false)
     {
-        var flattened = usesFlattenedTable || info.Images.Any(image => image.IndirectSearchIterations != 0);
+        var flattened = usesFlattenedTable || info.Images.Any(image => image.IndirectSearchIterations is not (0 or DescriptorConstants.DenseImageTable));
         var usesTableBlock = tableBlock && (info.Buffers.Count != 0 || flattened);
         var shaderBaseDword = usesShaderBase ? (uint)userDataRegisters.Count : NoShaderBase;
         var memoryOffsetDword = (uint)userDataRegisters.Count + (usesShaderBase ? ShaderBaseDwordCount : 0);
@@ -772,7 +788,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         var compareSamplerCount = info.Images.Any(image => image.EmulatedCompareFunction == RuntimeDepthCompare.SamplerFunction)
             ? (uint)info.Samplers.Count : 0;
         var compareImageCount = info.Images.Any(image => image.ColorCompareView >= 0) ? (uint)info.Images.Count : 0;
-        var bufferFormatCount = (uint)info.Buffers.Count(buffer => buffer.FormatSlot >= 0);
+        // Portable buffer words hold word 3 of every buffer already, so a program that reads those takes no format dwords.
+        var bufferFormatCount = bufferWordCount != 0 ? 0u : (uint)info.Buffers.Count(buffer => buffer.FormatSlot >= 0);
         var samplerBiasCount = RuntimeSamplerBias.SlotCount(info.Samplers);
         var shaderDataDwords = memoryOffsetDword + (usesTableBlock ? 2u : (memoryOffsetCount + 3) / 4) + bufferWordCount +
             (usesBufferLengths ? memoryOffsetCount : 0) +
@@ -780,7 +797,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             (usesTessellationData ? Gen5TessellationData.DwordCount : 0u) + callArgumentCount * 2 + callTargetCount * 2 +
             (bufferStrideCount + 1) / 2 + (storageImageSwizzleCount + 1) / 2 +
             (compareSamplerCount + 7) / 8 + (compareImageCount + 31) / 32 + bufferFormatCount + info.HeapViewCount * HeapView.DwordCount +
-            ImageStoreWidth.DwordCount(storageImageWidthCount) + RuntimeSamplerBias.DwordCount(samplerBiasCount);
+            ImageStoreWidth.DwordCount(storageImageWidthCount) + RuntimeSamplerBias.DwordCount(samplerBiasCount) +
+            (usesObjectId ? 1u : 0u);
         var pushStart = usesTessellationData ? PushData.NoStart
             : pushDataAtTop ? PushData.TopFor(pushDataStartDword, shaderDataDwords)
             : PushData.StartFor(pushDataStartDword, shaderDataDwords);
@@ -881,6 +899,11 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             descriptors.Add(new DescriptorBinding(DescriptorBindingKind.CallMarks, []));
         }
 
+        if (usesLocalDataShareSpill)
+        {
+            descriptors.Add(new DescriptorBinding(DescriptorBindingKind.LocalDataShareSpill, []));
+        }
+
         return new BindingLayout
         {
             PushDataStartDword = pushStart,
@@ -899,6 +922,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             MipStatisticsCount = mipStatisticsCount,
             BindlessImageTableCount = bindlessImageTableCount,
             UsesMeshDrawParameters = usesMeshDrawParameters,
+            UsesObjectId = usesObjectId,
             CallArgumentCount = callArgumentCount,
             CallTargetCount = callTargetCount,
             BufferStrideCount = bufferStrideCount,
@@ -939,6 +963,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             MipStatisticsCount != other.MipStatisticsCount ||
             BindlessImageTableCount != other.BindlessImageTableCount ||
             UsesMeshDrawParameters != other.UsesMeshDrawParameters ||
+            UsesObjectId != other.UsesObjectId ||
             CallArgumentCount != other.CallArgumentCount ||
             CallTargetCount != other.CallTargetCount ||
             BufferStrideCount != other.BufferStrideCount ||
@@ -1001,7 +1026,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
 
     public override int GetHashCode() => HashCode.Combine(PushDataStartDword, MemoryOffsetDword, MemoryOffsetCount,
         BufferWordCount, Descriptors.Count, UsesDispatchThreadLimits, UsesMeshDrawParameters,
-        HashCode.Combine(UsesBufferLengths, UsesTessellationData, UsesTableBlock));
+        HashCode.Combine(UsesBufferLengths, UsesTessellationData, UsesTableBlock, UsesObjectId));
 }
 
 // Recomputes the layout an emitter was given from the same inputs and the same push
@@ -1023,6 +1048,11 @@ public static class BindingLayoutValidator
             throw new ResourcePlanException("Only a compute shader can use dispatch thread limits.");
         }
 
+        if (layout.UsesObjectId && stage != ShaderStage.Pixel)
+        {
+            throw new ResourcePlanException("Only a pixel shader can use the object id.");
+        }
+
         if (layout.UsesMeshDrawParameters && stage != ShaderStage.Mesh)
         {
             throw new ResourcePlanException("Only a mesh shader can use mesh draw parameters.");
@@ -1032,7 +1062,8 @@ public static class BindingLayoutValidator
             usesFlattenedTable, usesShaderBase, layout.AllocationCursor,
             layout.UsesDispatchThreadLimits, layout.UsesMeshDrawParameters, layout.CallArgumentCount, layout.CallTargetCount,
             pushDataAtTop: layout.PushDataAtTop, portableBuffers: layout.BufferWordCount != 0,
-            tableBlock: layout.UsesTableBlock, usesBufferLengths: layout.UsesBufferLengths, usesTessellationData: layout.UsesTessellationData);
+            tableBlock: layout.UsesTableBlock, usesBufferLengths: layout.UsesBufferLengths, usesTessellationData: layout.UsesTessellationData,
+            usesObjectId: layout.UsesObjectId, usesLocalDataShareSpill: layout.Find(DescriptorBindingKind.LocalDataShareSpill) is not null);
         if (!expected.Equals(layout))
         {
             throw new ResourcePlanException(

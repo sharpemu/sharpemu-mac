@@ -33,6 +33,11 @@ public static class ShaderPrewarmCompiler
         out IGuestCompiledShader? compiled, out string error) =>
         TryCompileGraphicsPrewarm(item, compiler, null, out compiled, out error, out _);
 
+    // How a storage image table may be indexed is not part of the budget a graphics record is planned under: it only
+    // picks the translator's form, so a record made before the host answered it is current and is translated with it.
+    private static StableImageDescriptorLimits Budget(StableImageDescriptorLimits limits) =>
+        limits with { DynamicStorageImageIndexing = false, NonUniformStorageImageIndexing = false };
+
     /// <summary>
     /// As above; with <paramref name="imageLimits"/> (the stable image budget the host answers now), a record whose
     /// session answered another budget is not translated (<paramref name="stale"/>): its specialization follows the
@@ -46,12 +51,16 @@ public static class ShaderPrewarmCompiler
         try
         {
             var record = GraphicsPrewarmList.Decode(item);
-            if (imageLimits is { } limits &&
-                (record.Host.GraphicsImageLimits != limits || record.Host.ComputeImageLimits != limits))
+            if (imageLimits is { } limits)
             {
-                stale = true;
-                error = $"recorded under another stable image budget ({record.Host.GraphicsImageLimits}, now {limits})";
-                return false;
+                if (Budget(record.Host.GraphicsImageLimits) != Budget(limits) || Budget(record.Host.ComputeImageLimits) != Budget(limits))
+                {
+                    stale = true;
+                    error = $"recorded under another stable image budget ({record.Host.GraphicsImageLimits}, now {limits})";
+                    return false;
+                }
+
+                record = record with { Host = record.Host with { ComputeImageLimits = limits, GraphicsImageLimits = limits } };
             }
 
             if (!ShaderCorpus.TryBuildRequest(record, out var request, out error))

@@ -41,6 +41,8 @@ internal static class AcmReverbStats
     private static long _comparedBytes;
     private static long _zeroTransformsSkipped;
     private static long _sharedMixes;
+    private static long _ranOnWorker;
+    private static long _waitTicks;
     private static readonly long[] SharedMixRefusals = new long[(int)SharedMixRefusal.Count];
 
     /// <summary>Why a shared mix (one pass over a mono ring for every filter channel) was not taken.</summary>
@@ -199,6 +201,24 @@ internal static class AcmReverbStats
         MaybeReport();
     }
 
+    /// <summary>Jobs the reverb thread ran (the others ran in the guest's call or wait).</summary>
+    internal static void RanOnWorker(int jobs)
+    {
+        if (Enabled)
+        {
+            Interlocked.Add(ref _ranOnWorker, jobs);
+        }
+    }
+
+    /// <summary>Guest time in a wait for a batch that had not finished, since <paramref name="mark"/>.</summary>
+    internal static void WaitedForBatch(long mark)
+    {
+        if (Enabled)
+        {
+            Interlocked.Add(ref _waitTicks, Stopwatch.GetTimestamp() - mark);
+        }
+    }
+
     internal static void HistoryLookup(bool hit) => Count(ref hit ? ref _historyHits : ref _historyMisses);
 
     internal static void FilterLookup(bool hit) => Count(ref hit ? ref _filterHits : ref _filterMisses);
@@ -252,6 +272,8 @@ internal static class AcmReverbStats
             $"reference={reference} rate={(fast + reference) / seconds:F0}/s wall_ms_per_call={wallMs / calls:F3} " +
             $"cpu_ms_per_call={cpuMs / calls:F3} wall_cores={wallMs / 1000 / seconds:F3} " +
             $"cpu_cores={cpuMs / 1000 / seconds:F3} threads={Threads.TakeCount()} " +
+            $"on_worker={Interlocked.Exchange(ref _ranOnWorker, 0)} " +
+            $"guest_wait_ms={Interlocked.Exchange(ref _waitTicks, 0) * 1000.0 / Stopwatch.Frequency:F1} " +
             $"history_hit={Interlocked.Exchange(ref _historyHits, 0)} history_miss={Interlocked.Exchange(ref _historyMisses, 0)} " +
             $"filter_hit={Interlocked.Exchange(ref _filterHits, 0)} filter_miss={Interlocked.Exchange(ref _filterMisses, 0)} " +
             $"partitions_mixed={Interlocked.Exchange(ref _partitionsMixed, 0)} " +

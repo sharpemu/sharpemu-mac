@@ -11,8 +11,8 @@ using Xunit;
 namespace SharpEmu.Host.Memory.Tests;
 
 /// <summary>
-/// <see cref="IHostViewMemory.QueryAccess"/> on macOS answers from the region table, not the kernel. A partial unmap
-/// maps the rest of a view again with what it reports, so it must say what the kernel enforces: page by page, after
+/// <see cref="IHostViewMemory.QueryAccess"/> on macOS answers from the region table, not the kernel. Making a view
+/// executable maps it again with what it reports, so it must say what the kernel enforces: page by page, after
 /// page watches (no access, read-only) were set on single pages and runs, and nothing for a part that is unmapped.
 /// </summary>
 [SupportedOSPlatform("macos")]

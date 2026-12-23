@@ -421,14 +421,23 @@ public static partial class KernelMemoryCompatExports
             SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NotePhase(
                 SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.MappingPhase.UnmapGpuNotify,
                 System.Diagnostics.Stopwatch.GetTimestamp() - notifyStarted);
-        foreach (var region in regions)
+        // Mappings that follow each other go in one host call: their views (one view may hold several mappings, see
+        // TryMapDirectGroup) are then each unmapped once instead of cut once per mapping.
+        for (var index = 0; index < regions.Length;)
         {
-            if (region.IsReserved)
+            if (regions[index].IsReserved)
+            {
+                index++;
                 continue;
+            }
+            var first = index;
+            var end = regions[index].Address + regions[index].Length;
+            while (++index < regions.Length && !regions[index].IsReserved && regions[index].Address == end)
+                end += regions[index].Length;
             bool unmapped;
             var backingStarted = SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelUnmapBackingCall))
-                unmapped = space.TryUnmapBacked(region.Address, region.Length);
+                unmapped = space.TryUnmapBacked(regions[first].Address, end - regions[first].Address);
             if (backingStarted != 0)
                 SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NotePhase(
                     SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.MappingPhase.UnmapBacking,
@@ -440,7 +449,8 @@ public static partial class KernelMemoryCompatExports
                 RestoreGpuMappings(regions);
                 return false;
             }
-            removed.Add(region);
+            for (var part = first; part < index; part++)
+                removed.Add(regions[part]);
         }
         return true;
     }
@@ -788,18 +798,13 @@ public static partial class KernelMemoryCompatExports
         // race a GPU read and unregisters nothing. It runs here instead of queueing behind the GPU
         // worker, which during loading is busy compiling pipelines: Demon's Souls spent seconds per
         // reservation waiting for a queue slot while the change itself took a millisecond.
-        if (onlyAddsOutsideGpuMemory?.Invoke() == true)
-        {
-            // Another guest thread can map (and register with the GPU) the range between the
-            // unlocked check and the transaction. Every kernel mapping registers under this
-            // lock, so the recheck here holds until the transaction is done; when it fails
-            // the change goes through the GPU worker like any other.
-            lock (_memoryGate)
-            {
-                if (onlyAddsOutsideGpuMemory())
-                    return RunDirectMappingTransaction(transaction);
-            }
-        }
+        // Another guest thread can map (and register with the GPU) the range between a check made
+        // outside the mapping lock and the transaction, and the GPU would then hold a range the
+        // transaction replaces. Every kernel mapping registers under this lock, so TryRunNewMappings
+        // holds it across both; when the check fails the change goes through the GPU worker like any
+        // other.
+        if (onlyAddsOutsideGpuMemory is not null && TryRunNewMappings(onlyAddsOutsideGpuMemory, transaction, out var direct))
+            return direct;
 
         var result = MemoryFault;
         var changeStarted = SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;

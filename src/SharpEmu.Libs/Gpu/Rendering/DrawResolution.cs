@@ -3,6 +3,7 @@
 
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
@@ -20,8 +21,24 @@ internal readonly record struct TargetLayoutStamp(object? Epoch, uint Revision)
         : new(Epoch, Revision + 1);
 }
 
+internal readonly record struct LayoutDepthInputs(DepthTargetWords Target, StencilControlRegisters Operations,
+    StencilMaskRegisters Masks, float Clear, float Min, float Max, byte StencilClear)
+{
+    internal LayoutDepthInputs(ContextRegisters c) : this(c.DepthTarget, c.StencilControl, c.StencilMask,
+        c.DepthClearValue, c.DepthBoundsMin, c.DepthBoundsMax, c.StencilClearValue) { }
+
+    internal bool Matches(in LayoutDepthInputs other) =>
+        MemoryMarshal.AsBytes(new ReadOnlySpan<LayoutDepthInputs>(in this))
+            .SequenceEqual(MemoryMarshal.AsBytes(new ReadOnlySpan<LayoutDepthInputs>(in other)));
+}
+
 internal sealed class DrawResolution
 {
+    public GuestSpan[]? TargetWrites;
+    public int TargetWriteCount = -1;
+    public bool StencilExport, DepthInputsValid;
+    public LayoutDepthInputs DepthInputs;
+
     public ulong ColorStamp;
     public ulong DepthStamp;
     public ulong TargetInterfaceStamp;
@@ -167,7 +184,9 @@ internal readonly record struct PipelineKey(
 
 // Everything ColorTargetResolver and DepthTargetResolver read from the context bank (the colour target words, the
 // target mask, the depth words and the depth/stencil state fields beside them); the resolvers are pure functions of
-// these, so a draw whose target registers were written again with the same values resolves the same targets. Floats
+// these (and of the stencil reference export, DrawResolution.StencilExport), so a draw whose target registers were
+// written again with the same values resolves the same targets. DrawPayloadControl moves none of them, but it decides
+// which bound slot the object id write keeps without an export (ObjectIdOutput), so a change resolves again too. Floats
 // are compared by their bits (a -0 clear value is not a +0 one). DrawResolutionInputsTests writes every context
 // register and checks that one these fields do not cover leaves the resolved targets alone.
 internal struct TargetInputs
@@ -187,6 +206,7 @@ internal struct TargetInputs
     public byte StencilClearValue;
     public StencilControlRegisters StencilControl;
     public StencilMaskRegisters StencilMask;
+    public uint DrawPayloadControl;
     public bool Captured;
 
     public void Capture(ContextRegisters context)
@@ -200,6 +220,7 @@ internal struct TargetInputs
         StencilClearValue = context.StencilClearValue;
         StencilControl = context.StencilControl;
         StencilMask = context.StencilMask;
+        DrawPayloadControl = context.ShaderInterface.DrawPayloadControl;
         Captured = true;
     }
 
@@ -209,7 +230,7 @@ internal struct TargetInputs
             DepthClearBits != BitConverter.SingleToUInt32Bits(context.DepthClearValue) ||
             DepthBoundsMinBits != BitConverter.SingleToUInt32Bits(context.DepthBoundsMin) ||
             DepthBoundsMaxBits != BitConverter.SingleToUInt32Bits(context.DepthBoundsMax) ||
-            StencilClearValue != context.StencilClearValue ||
+            StencilClearValue != context.StencilClearValue || DrawPayloadControl != context.ShaderInterface.DrawPayloadControl ||
             !SameBytes(in StencilControl, in context.StencilControl) || !SameBytes(in StencilMask, in context.StencilMask))
         {
             return false;

@@ -545,5 +545,11 @@ internal sealed class RecordingImageStore : IGuestImageStore
     public void Unregister(ulong address, ulong size) =>
         Calls.Enqueue(("unregister", address, size, Environment.CurrentManagedThreadId));
 
+    public void NoteMapped(ulong address, ulong size) =>
+        Calls.Enqueue(("mapped", address, size, Environment.CurrentManagedThreadId));
+
+    public void NoteBackingUnmapped(ulong address, ulong size) =>
+        Calls.Enqueue(("unbacked", address, size, Environment.CurrentManagedThreadId));
+
     public bool Saw(string call, ulong address) => Calls.Any(entry => entry.Call == call && entry.Address == address);
 }

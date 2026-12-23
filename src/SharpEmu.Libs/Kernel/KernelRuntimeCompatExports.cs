@@ -754,13 +754,47 @@ public static partial class KernelRuntimeCompatExports
         LibraryName = "libKernel")]
     public static int KernelGetProcessTimeCounter(CpuContext ctx)
     {
-        ctx[CpuRegister.Rax] = ReadProcessTimeCounter();
+        ctx[CpuRegister.Rax] = ReadProcessTimeCounterForGuest();
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
-    // The process time counts on the guest clock: it stands still while GuestClockHold holds it.
-    internal static ulong ReadProcessTimeCounter()
-        => ReadProcessTimeCounterAt(GuestClockHold.GuestStopwatchTicks());
+    // The last value a guest read took ahead of the clock (ReadProcessTimeCounterForGuest); 0 before the first.
+    private static long _processTimeCounterFloor;
+
+    // The process time counts on the guest clock: it stands still while GuestClockHold holds it. It is never behind a
+    // value the guest has read.
+    internal static ulong ReadProcessTimeCounter() => Math.Max(
+        ReadProcessTimeCounterAt(GuestClockHold.GuestStopwatchTicks()),
+        unchecked((ulong)Volatile.Read(ref _processTimeCounterFloor)));
+
+    // The same reading for a guest call. A console never returns one counter value twice: a title that divides by the
+    // difference of two reads faults on it, and one that spins until the counter moves never leaves a held clock. So each
+    // guest read in a hold takes the value after the last one, and reads after the hold go on from there until the clock
+    // has passed it.
+    private static ulong ReadProcessTimeCounterForGuest()
+    {
+        // Paused first: a hold that begins after it leaves this read the value the clock stops at, and the first read in
+        // the hold takes the one after it.
+        var paused = GuestClockHold.Paused;
+        var counter = ReadProcessTimeCounterAt(GuestClockHold.GuestStopwatchTicks());
+        var floor = Volatile.Read(ref _processTimeCounterFloor);
+        if (!paused && counter > unchecked((ulong)floor))
+        {
+            return counter;
+        }
+
+        while (true)
+        {
+            var next = Math.Max(counter, unchecked((ulong)floor)) + 1;
+            var seen = Interlocked.CompareExchange(ref _processTimeCounterFloor, unchecked((long)next), floor);
+            if (seen == floor)
+            {
+                return next;
+            }
+
+            floor = seen;
+        }
+    }
 
     internal static ulong ReadProcessTimeCounterAt(long timestamp)
     {

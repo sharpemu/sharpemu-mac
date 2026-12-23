@@ -53,6 +53,12 @@ internal sealed partial class MetalRenderHost
                 }
 
                 Volatile.Write(ref feedback[word], 0);
+                // A pointer past the table's V# reads zero, so a view of pointers holds every record it can lead to.
+                if (region.Heap.PointeeOffset is not null)
+                {
+                    continue;
+                }
+
                 if (region.Demand == 0)
                 {
                     HeapViewRequestsUnattributed++;

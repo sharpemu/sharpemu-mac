@@ -343,7 +343,8 @@ public sealed unsafe partial class MetalImageAliasTests(ITestOutputHelper output
         var (image, _, stale) = GpuWrittenLarge(rig);
         _ = rig.Cache.AliasCounters;
 
-        var narrow = rig.Cache.GetImage(rig.Acquire(Rig.Request(ImageAddress, SmallSide, SmallSide, ImageRole.Texture)));
+        // Not at its start, where it would be another size of the same surface (MetalImageCache.ResizeSiblings.cs).
+        var narrow = rig.Cache.GetImage(rig.Acquire(Rig.Request(ImageAddress + 0x1000, SmallSide, SmallSide, ImageRole.Texture)));
         rig.Harness.Submit();
         rig.Harness.Begin();
 

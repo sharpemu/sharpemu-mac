@@ -260,6 +260,34 @@ public sealed class IndirectArgumentSceneTests(ITestOutputHelper output) : Scene
     }
 
     /// <summary>
+    /// Thread counts only the GPU knows. The output holds the first 512 threads. A count of more groups than a record may ask
+    /// for (MetalRenderHost.IndirectGroupCap.cs) runs nothing and is counted, up to the largest: it may not wrap round.
+    /// </summary>
+    [Theory]
+    [InlineData(0u, 0, 0)]
+    [InlineData(1u, 1, 0)]
+    [InlineData(65u, 65, 0)]
+    [InlineData(70000u * Threads, (int)(Threads * MaxGroups), 0)]
+    [InlineData((Threads << 24) + 1, 0, 1)]
+    [InlineData(0xFFFFFFFFu, 0, 1)]
+    public void AThreadUnitIndirectDispatchRunsTheThreadsTheGpuWrote(uint threads, int expected, int refused)
+    {
+        const uint threadDimensions = 1u | (1u << 5);
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var scene = Build(rig, [0u, 0u, 0u]);
+        var pm4 = new ScenePm4();
+        WriteRecordOnTheGpu(rig, pm4, scene.Arguments, threads, 1, 1);
+        Consumer(rig, pm4, scene).DispatchIndirect(scene.Arguments, threadDimensions);
+        rig.Submit(pm4);
+        Assert.Empty(rig.Fatals);
+        var words = rig.Read<uint>(scene.Output, (int)(Threads * MaxGroups * 2));
+        var ran = Enumerable.Range(0, (int)(Threads * MaxGroups)).Where(index => words[index * 2] != Untouched).ToArray();
+        Assert.Equal(Enumerable.Range(0, expected), ran);
+        Assert.Equal(refused, rig.Host.RefusedGroupCounts);
+    }
+
+    /// <summary>
     /// (b') for draws: an indirect draw (the CPU wrote six vertices) whose own pixel shader overwrites its record's vertex count
     /// with zero, then, with no synchronisation, a second indirect draw over the same record into another target. Upstream
     /// keeps the operand the first packet fetched (BeforeShaderWrite on the executing record) and the second packet draws from

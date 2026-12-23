@@ -34,6 +34,9 @@ internal sealed partial class MetalRenderHost
         public HeapView View;
         public byte[] Words = [];
         public byte[] Scratch = [];
+        // In a view whose records hold pointers: where each one leads, and the pointer epoch it was read in.
+        public ulong[] Pointees = [];
+        public long PointerEpoch;
     }
 
     private readonly Dictionary<BindlessHeapViewTable.Region, HeapRecordScan> _heapRecordScans =
@@ -110,7 +113,38 @@ internal sealed partial class MetalRenderHost
         var next = scan.Scratch.AsSpan();
         // Only bytes no recorded GPU write may still own: the scan never waits for the GPU. A view whose bytes a GPU write
         // owns is skipped until the next epoch; its records resolve when a shader marks them, as before the scan.
-        if (view.Stride == (uint)size)
+        if (heap.PointeeOffset is not null)
+        {
+            // Inside a frame, with the same view, only the descriptors behind the pointers may have changed.
+            var reusePointers = rescan && scan.PointerEpoch == _heapPointerEpoch;
+            scan.PointerEpoch = _heapPointerEpoch;
+            if (scan.Pointees.Length != records)
+            {
+                Array.Resize(ref scan.Pointees, records);
+                _heapPointeeSpansDirty = true;
+            }
+
+            for (var record = 0; record < records; record++)
+            {
+                var address = scan.Pointees[record];
+                if (!reusePointers || address == UnreadableHeapPointer)
+                {
+                    var current = ReadHeapPointee(heap, view, (uint)record, waitForWrites: false);
+                    if (address != current)
+                    {
+                        address = scan.Pointees[record] = current;
+                        _heapPointeeSpansDirty = true;
+                    }
+                }
+
+                var words = next.Slice(record * size, size);
+                if (address is 0 or UnreadableHeapPointer || !TryReadResidentGuestBytes(address, words, clean: true))
+                {
+                    words.Clear();
+                }
+            }
+        }
+        else if (view.Stride == (uint)size)
         {
             if (!TryReadResidentGuestBytes(view.DescriptorAddress(heap, 0), next, clean: true))
             {

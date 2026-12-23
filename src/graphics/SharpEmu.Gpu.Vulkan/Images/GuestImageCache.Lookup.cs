@@ -55,8 +55,14 @@ public sealed partial class GuestImageCache
 
     private void InvalidateLookups() => InvalidateLookups(0, ulong.MaxValue);
 
+    // Advance when registration or binding changes can invalidate a recorded image use.
+    private long _stateEpoch;
+    internal long StateEpoch => Volatile.Read(ref _stateEpoch);
+    internal void BumpStateEpoch() => Interlocked.Increment(ref _stateEpoch);
+
     private void InvalidateLookups(ulong begin, ulong end)
     {
+        BumpStateEpoch();
         _lookupGeneration++;
         _lookupEvents[_lookupEventCursor++ & (LookupEventSlots - 1)] = new LookupEvent(_lookupGeneration, begin, end);
         _totalGenerationBumps.Increment();
@@ -90,12 +96,13 @@ public sealed partial class GuestImageCache
     }
 
     // What a remembered lookup still does on reuse: the image counts as used now. False when the
-    // image is gone.
+    // image is gone, or when the texture must first take what another image drew into its memory.
     public bool TryReuseAcquired(ResourceSlotIdentifier imageIdentifier, ulong backing)
     {
         using var held = _lock.Hold();
         if (_slots.TryGet(imageIdentifier) is not { Registered: true, Parked: false } image || image.DepthOwner.IsValid ||
-            image.Binding.NeedsRebind || image.IsCpuDirty || image.IsBufferModified || image.Backing.Handle.Handle != backing)
+            image.Binding.NeedsRebind || image.IsCpuDirty || image.IsBufferModified || image.Backing.Handle.Handle != backing ||
+            HasNewerImageContents(imageIdentifier, image))
         {
             return false;
         }

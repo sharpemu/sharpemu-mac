@@ -118,6 +118,9 @@ public sealed unsafe class SplitSharedState : IInterestSummary, IHostCompileStal
     /// <summary>A: whether any 4 KiB page under [address, address + size) carries a watch.</summary>
     public bool MayInterest(ulong address, ulong size) => AnyPage(_summary, address, size);
 
+    /// <summary>A: the interest summary itself, one bit per page, for the guest's copy stubs (<see cref="GuestCopyWatchMap"/>).</summary>
+    public nint InterestMap => (nint)_summary;
+
     /// <summary>Whether B keeps the pending-writeback summary (until it does, every page counts as pending).</summary>
     public bool PendingLive => Volatile.Read(ref *_pendingLive) != 0;
 

@@ -116,11 +116,13 @@ internal sealed unsafe class MetalPassRig : IDisposable
             fetchedPosition: fetchedPosition));
 
     /// <summary>The description <see cref="Pipeline"/> creates, with its programs' modules made;
-    /// <paramref name="meshProgram"/> is a mesh function gen5_ms to draw with instead of the quad's.</summary>
+    /// <paramref name="meshProgram"/> is a mesh function gen5_ms to draw with instead of the quad's. With
+    /// <paramref name="readsPrimitiveId"/> the outputs may name sharpemu_primitive_id, as a translated ObjPrimID write does.</summary>
     public GraphicsPipelineDescription PipelineDescription(
         GpuFormat[] formats, string[] outputs, float left = -1f, float right = 1f, bool knownPositions = false, bool mesh = false,
         string? discardWhen = null, uint? layer = null, (string Source, Gen5MslMeshInfo Info)? meshProgram = null,
-        Gen5MslVertexPosition? fetchedPosition = null, PixelInputInfo? pixelInfo = null)
+        Gen5MslVertexPosition? fetchedPosition = null, PixelInputInfo? pixelInfo = null, bool readsPrimitiveId = false,
+        GraphicsPipelineDescription? vertexOf = null)
     {
         var overwrites = knownPositions || fetchedPosition is not null;
         mesh |= meshProgram is not null;
@@ -211,7 +213,7 @@ internal sealed unsafe class MetalPassRig : IDisposable
                 return h;
             }
 
-            fragment PixelOut fill_fs(PixelIn in [[stage_in]])
+            fragment PixelOut fill_fs(PixelIn in [[stage_in]]{{(readsPrimitiveId ? ", uint sharpemu_primitive_id [[primitive_id]]" : string.Empty)}})
             {
                 {{(discardWhen is null ? string.Empty : $"if ({discardWhen}) discard_fragment();")}}
                 PixelOut o;
@@ -257,8 +259,8 @@ internal sealed unsafe class MetalPassRig : IDisposable
             Rendering = rendering,
             VertexInput = new PipelineVertexInputState(),
             VertexInfo = new VertexInputInfo(),
-            VertexProgram = vertex,
-            VertexStage = new ShaderProgramInfo { Stage = ShaderStageKind.Vertex, Hash = id },
+            VertexProgram = vertexOf?.VertexProgram ?? vertex,
+            VertexStage = vertexOf?.VertexStage ?? new ShaderProgramInfo { Stage = ShaderStageKind.Vertex, Hash = id },
             PixelProgram = pixel,
             PixelInfo = pixelInfo,
             PixelStage = new ShaderProgramInfo { Stage = ShaderStageKind.Pixel, Hash = id + 1 },

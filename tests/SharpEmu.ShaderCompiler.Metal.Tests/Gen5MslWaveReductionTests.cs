@@ -8,7 +8,7 @@ using Xunit.Abstractions;
 namespace SharpEmu.ShaderCompiler.Metal.Tests;
 
 /// <summary>
-/// The wave32 row reductions of Gen5MslTranslator.WaveReductions (ShaderCompileRequest.SubgroupArithmetic), as the
+/// The row reductions of Gen5MslTranslator.WaveReductions (ShaderCompileRequest.SubgroupArithmetic), as the
 /// SPIR-V translator has them (WaveReductionDeviceTests in Libs.Tests): s80 copies the entry EXEC and drops lanes 19
 /// and up, lanes outside s0 = EXEC &amp; s80 take the identity, a DPP row_shr 1/2/4/8 scan runs, and lanes 15 and/or 31
 /// are read. On the PS5 every lane of the wave exists, so each read is the operation over its row's lanes in s0.
@@ -245,6 +245,164 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
         Assert.Equal(reductions, Occurrences(source, "simd_max("));
     }
 
+    // The wave64 form of a pixel shader (Ghost of Yotei's materials): the rows of each half are combined through
+    // V_PERMLANEX16 and lanes 31 and 63 read. A fragment simdgroup is one half, so lane 31 is the operation over the lanes
+    // that run and lane 63 the identity: folded onto lane 31, it gave the other half's result twice.
+    [Theory]
+    [MemberData(nameof(OperationData))]
+    public void Wave64RowScan_InAPixelSimdgroupWithAnEmptyRow(string operation)
+    {
+        if (SkipWithoutMetalDevice("the wave64 reduction pixel test")) return;
+
+        foreach (var form in new[] { "Halves", "SpilledEntry", "Rows" })
+        {
+            var program = Placed(Wave64Program(operation, form));
+            var on = Texel(Render(program, subgroupArithmetic: true, wave32: false), 1, 1);
+            Assert.NotEqual(0u, on.A);
+            // Only s80 leaves lanes 19 and up out; the spilled entry EXEC holds every running lane.
+            var lanes = form == "SpilledEntry" ? 32u : 19u;
+            var low = Fold(operation, 0, on.A, lanes);
+            var high = Fold(operation, 1, on.A, lanes);
+            Identity(operation, out var identity);
+            Assert.Equal((form, form == "Rows" ? high : Combine(operation, low, high)), (form, on.R));
+            Assert.Equal((form, identity), (form, on.G));
+        }
+    }
+
+    [Theory]
+    [InlineData("Halves", 1)]
+    [InlineData("HalvesSwappedSources", 1)]
+    [InlineData("SpilledEntry", 1)]
+    [InlineData("Rows", 1)]
+    [InlineData("AllRows", 2)]
+    [InlineData("SavedSourceKept", 1)]
+    [InlineData("SavedSourceLowOnly", 0)]
+    [InlineData("OtherRowLane", 0)]
+    [InlineData("OtherCombine", 0)]
+    [InlineData("RowReadAfterExchange", 0)]
+    [InlineData("MaskHighWritten", 0)]
+    [InlineData("EntryHighWritten", 0)]
+    [InlineData("SpilledLowOnly", 0)]
+    [InlineData("SpilledTwice", 0)]
+    [InlineData("SpilledThroughARegister", 0)]
+    [InlineData("SpilledAfterExecWrite", 0)]
+    [InlineData("SpilledRegisterReused", 0)]
+    [InlineData("SpilledHalvesSwapped", 0)]
+    public void Wave64RowScan_OnlyTheExactScanIsReduced(string variant, int reductions)
+    {
+        var source = Translate(Placed(Wave64Program("VMaxU32", variant)), ShaderStage.Pixel, true, pixelGuestWave32: false);
+        Assert.Equal(reductions, Occurrences(source, "simd_max("));
+    }
+
+    // A wave32 program has no _B64 masks, and a wave64 compute program meets its other half.
+    [Theory]
+    [InlineData(32u, 32u)]
+    [InlineData(64u, 64u)]
+    public void Wave64RowScan_IsAPixelForm(uint waveLaneCount, uint localSizeX)
+    {
+        var instructions = Wave64Program("VMaxU32", "Halves");
+        instructions.RemoveAll(static instruction => instruction.Encoding == Gen5ShaderEncoding.Exp);
+        Assert.Equal(0, Occurrences(
+            Translate(Placed(instructions), ShaderStage.Compute, true, waveLaneCount, localSizeX), "simd_max("));
+    }
+
+    // The wave32 pixel program in its wave64 form.
+    private static List<Gen5ShaderInstruction> Wave64Program(string operation, string variant)
+    {
+        var instructions = Decode(Program(operation, Reads.Both, pixel: true)).Instructions.ToList();
+        int Find(string opcode) => instructions.FindIndex(instruction => instruction.Opcode == opcode);
+        for (var index = 0; index < instructions.Count; index++)
+        {
+            var instruction = instructions[index];
+            // s9, the running lanes the pixel shows, stays a copy of the low half.
+            instructions[index] = instruction.Opcode switch
+            {
+                "SMovB32" when instruction.Destinations[0].Value is 80 or 126 => instruction with { Opcode = "SMovB64" },
+                "SAndn2B32" => instruction with { Opcode = "SAndn2B64" },
+                "SAndB32" => instruction with { Opcode = "SAndB64" },
+                "SOrn2SaveexecB32" => instruction with { Opcode = "SOrn2SaveexecB64" },
+                _ => instruction,
+            };
+        }
+
+        var minusOne = Gen5Operand.Source(193);
+        Gen5ShaderInstruction Exchange(Gen5Operand select) => new(0, Gen5ShaderEncoding.Vop3, "VPermlanex16B32", [0u, 0u],
+            [Gen5Operand.Vector(2), select, minusOne], [Gen5Operand.Vector(3)], new Gen5Vop3Control(0, 0, 0, false, 2, null));
+        var restore = instructions.FindIndex(static instruction => instruction is { Opcode: "SMovB64", Destinations: [{ Value: 126 }] });
+        var scan = instructions[restore - 1].Opcode;
+        var read = Find("VReadlaneB32");
+        if (variant is "Rows" or "AllRows")
+        {
+            instructions[read] = ReadLane(1, 2, 31);
+            instructions[read + 1] = ReadLane(2, 2, 47);
+            if (variant == "AllRows")
+            {
+                instructions.InsertRange(read + 2, [ReadLane(3, 2, 15), ReadLane(4, 2, 63)]);
+            }
+
+            return instructions;
+        }
+
+        instructions[read] = ReadLane(1, 2, variant == "RowReadAfterExchange" ? 14u : 31u);
+        instructions[read + 1] = ReadLane(2, 2, 63);
+        instructions.InsertRange(restore,
+        [
+            Exchange(variant == "OtherRowLane" ? Operand(0) : minusOne),
+            variant == "HalvesSwappedSources"
+                ? Vop2(scan, 2, Gen5Operand.Vector(3), Gen5Operand.Vector(2))
+                : Vop2(variant == "OtherCombine" ? "VMinU32" : scan, 2, Gen5Operand.Vector(2), Gen5Operand.Vector(3)),
+        ]);
+        var maskWrite = Find("SAndB64");
+        switch (variant)
+        {
+            case "SavedSourceKept":
+            case "SavedSourceLowOnly":
+                var savedAt = Find("SOrn2SaveexecB64");
+                instructions[savedAt] = Sop1("SOrn2SaveexecB64", 20, Gen5Operand.Scalar(4));
+                instructions.InsertRange(savedAt,
+                [
+                    Sop1("SMovB64", 4, Gen5Operand.Scalar(126)),
+                    variant == "SavedSourceKept" ? Sop1("SMovB64", 126, Gen5Operand.Scalar(4)) : MoveScalarRegister(126, 4),
+                ]);
+                break;
+            case "MaskHighWritten":
+                instructions.Insert(maskWrite + 1, MoveScalar(1, uint.MaxValue));
+                break;
+            case "EntryHighWritten":
+                instructions.Insert(maskWrite, MoveScalar(81, uint.MaxValue));
+                break;
+            case var spilled when spilled.StartsWith("Spilled", StringComparison.Ordinal):
+                // s[80:81] = EXEC goes to lanes 20 and 52 of v9 at entry and comes back into s[86:87] for the mask.
+                instructions[maskWrite] = Sop2("SAndB64", 0, Gen5Operand.Scalar(126), Gen5Operand.Scalar(86));
+                instructions.InsertRange(maskWrite, variant switch
+                {
+                    "SpilledLowOnly" => [ReadLane(86, 9, 20), MoveScalar(87, uint.MaxValue)],
+                    "SpilledHalvesSwapped" => [ReadLane(86, 9, 52), ReadLane(87, 9, 20)],
+                    "SpilledRegisterReused" => [Vop2("VAddU32", 9, Operand(0), Gen5Operand.Vector(0)), ReadLane(86, 9, 20), ReadLane(87, 9, 52)],
+                    _ => [ReadLane(87, 9, 52), ReadLane(86, 9, 20)],
+                });
+                var copy = instructions.FindIndex(static instruction => instruction is { Opcode: "SMovB64", Destinations: [{ Value: 80 }] });
+                instructions.InsertRange(copy + 1, variant switch
+                {
+                    "SpilledTwice" => [WriteLane(9, 80, Operand(20)), WriteLane(9, 81, Operand(52)), WriteLane(9, 8, Operand(20))],
+                    "SpilledThroughARegister" => [WriteLane(9, 80, Operand(20)), WriteLane(9, 81, Operand(52)), WriteLane(9, 8, Gen5Operand.Scalar(8))],
+                    _ => new List<Gen5ShaderInstruction> { WriteLane(9, 80, Operand(20)), WriteLane(9, 81, Operand(52)) },
+                });
+                if (variant == "SpilledAfterExecWrite")
+                {
+                    instructions.Insert(copy, Sop1("SMovB64", 126, Operand(1)));
+                }
+
+                break;
+        }
+
+        return instructions;
+    }
+
+    private static Gen5ShaderInstruction WriteLane(uint vector, uint scalar, Gen5Operand lane) =>
+        new(0, Gen5ShaderEncoding.Vop3, "VWritelaneB32", [0u, 0u], [Gen5Operand.Scalar(scalar), lane, Gen5Operand.Scalar(0)],
+            [Gen5Operand.Vector(vector)], null);
+
     // V_ADD_NC_U32 decodes as VAddI32 in its VOP2 (DPP) form and as VAddU32 in VOP3; the scan is the same add.
     [Theory]
     [InlineData("VAddI32", 2)]
@@ -294,13 +452,13 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
         Assert.Equal(Translate(pixelFixture, ShaderStage.Pixel, false), Translate(pixelFixture, ShaderStage.Pixel, true));
     }
 
-    // The two-row pattern compiles in a fragment function with the partial-lane lowering on as well: the reduction
-    // reads no other lane, so it does not depend on how absent lanes are read.
+    // The two-row pattern compiles in a fragment function next to the guest mask that absent lanes are read
+    // through: the reduction reads no other lane, so it does not depend on how those are read.
     [Fact]
-    public void TheReductionDoesNotDependOnThePartialLaneLowering()
+    public void TheReductionCompilesInAFragmentFunction()
     {
         var program = Decode(Program("VXorB32", Reads.Both, pixel: true));
-        var partial = Translate(program, ShaderStage.Pixel, true, graphicsPartialSubgroupLanes: true);
+        var partial = Translate(program, ShaderStage.Pixel, true);
         Assert.Equal(2, Occurrences(partial, "simd_xor("));
         if (SkipWithoutMetalDevice("the partial-lane reduction compile")) return;
 
@@ -351,13 +509,13 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
         _ => left + right,
     };
 
-    // The operation over the lanes of a row that run (present) and are in the scan mask (lanes 0 to 18).
-    private static uint Fold(string operation, uint row, uint present)
+    // The operation over the lanes of a row that run (present) and are in the scan mask (lanes 0 to 18, or below lanes).
+    private static uint Fold(string operation, uint row, uint present, uint lanes = 19)
     {
         Identity(operation, out var result);
         for (var lane = row * 16; lane < row * 16 + 16; lane++)
         {
-            if (((present >> (int)lane) & 1u) != 0 && lane <= 18) result = Combine(operation, result, Value(operation, lane));
+            if (((present >> (int)lane) & 1u) != 0 && lane < lanes) result = Combine(operation, result, Value(operation, lane));
         }
 
         return result;
@@ -461,21 +619,19 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
     }
 
     private static ShaderCompileRequest Request(Gen5ShaderProgram program, ShaderStage stage, bool subgroupArithmetic,
-        uint waveLaneCount = 32, uint localSizeX = 32, bool enableGraphicsSubgroupOperations = true, bool? graphicsPartialSubgroupLanes = null) =>
+        uint waveLaneCount = 32, uint localSizeX = 32, bool enableGraphicsSubgroupOperations = true, bool pixelGuestWave32 = true) =>
         Gen5ComputeFixtures.RequestOrThrow(program, stage, waveLaneCount: waveLaneCount, localSizeX: localSizeX,
             pixelOutputs: stage == ShaderStage.Pixel ? [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Uint)] : null,
             runtimeInputs: stage == ShaderStage.Compute && program.Instructions.Any(instruction => instruction.Control is Gen5BufferMemoryControl)
                 ? StoreInputs(localSizeX) : null,
             enableGraphicsSubgroupOperations: enableGraphicsSubgroupOperations,
-            pixelGuestWave32: true,
-            graphicsPartialSubgroupLanes: graphicsPartialSubgroupLanes,
+            pixelGuestWave32: pixelGuestWave32,
             subgroupArithmetic: subgroupArithmetic);
 
     private static string Translate(Gen5ShaderProgram program, ShaderStage stage, bool subgroupArithmetic,
-        uint waveLaneCount = 32, uint localSizeX = 32, bool enableGraphicsSubgroupOperations = true, bool? graphicsPartialSubgroupLanes = false)
+        uint waveLaneCount = 32, uint localSizeX = 32, bool enableGraphicsSubgroupOperations = true, bool pixelGuestWave32 = true)
     {
-        var request = Request(program, stage, subgroupArithmetic, waveLaneCount, localSizeX, enableGraphicsSubgroupOperations,
-            graphicsPartialSubgroupLanes);
+        var request = Request(program, stage, subgroupArithmetic, waveLaneCount, localSizeX, enableGraphicsSubgroupOperations, pixelGuestWave32);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         return shader.Source;
     }
@@ -483,7 +639,7 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
     private (uint S1, uint S2)[] RunCompute(string operation, Reads reads, uint threads, bool subgroupArithmetic)
     {
         var request = Request(Decode(Program(operation, reads, pixel: false)), ShaderStage.Compute, subgroupArithmetic,
-            localSizeX: threads, graphicsPartialSubgroupLanes: false);
+            localSizeX: threads);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var compileError), $"{compileError}\n{shader.Source}");
         Assert.True(
@@ -523,10 +679,12 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
         }
         """;
 
-    private static byte[] Render(string operation, Reads reads, bool subgroupArithmetic)
+    private static byte[] Render(string operation, Reads reads, bool subgroupArithmetic) =>
+        Render(Decode(Program(operation, reads, pixel: true)), subgroupArithmetic, wave32: true);
+
+    private static byte[] Render(Gen5ShaderProgram program, bool subgroupArithmetic, bool wave32)
     {
-        var request = Request(Decode(Program(operation, reads, pixel: true)), ShaderStage.Pixel, subgroupArithmetic,
-            graphicsPartialSubgroupLanes: false);
+        var request = Request(program, ShaderStage.Pixel, subgroupArithmetic, pixelGuestWave32: wave32);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         Assert.True(
             MetalNative.TryCompileLibrary(shader.Source + VertexSource, out var library, out error),

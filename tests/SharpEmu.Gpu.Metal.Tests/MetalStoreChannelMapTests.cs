@@ -118,6 +118,37 @@ public sealed class MetalStoreChannelMapTests
         Assert.Equal(shaderData, packet.ShaderData[..packet.ShaderDataCount]);
     }
 
+    // Without portable buffer words the format of a compute program's formatted loads is still a run-time word
+    // (BufferResource.FormatSlot): the shader data carries word 3 of those buffers, zero for a null descriptor.
+    [Fact]
+    public void TheShaderDataCarriesTheFormatWordOfEachRuntimeFormatBuffer()
+    {
+        var info = new ShaderResourceInfo
+        {
+            Buffers = [new BufferResource { Written = true }, new BufferResource { Formatted = true, FormatSlot = 0 },
+                new BufferResource { Formatted = true, FormatSlot = 1 }],
+        };
+        var resources = new SpecializedResourceInfo { Info = info };
+        var layout = new BindingLayout
+        {
+            UserDataRegisters = [0], MemoryOffsetDword = 8, MemoryOffsetCount = 3, BufferFormatCount = 2,
+        };
+        Assert.Equal(0u, layout.BufferWordCount);
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Resources = resources, Bindings = layout, UserDataBase = 0,
+        };
+        const uint Word3 = (74u << 12) | 0xFAC;
+        var snapshot = new ResourceSnapshot
+        {
+            Buffers = [[0x1000, 0, 64, 0], [0x2000, 0, 64, Word3], [0, 0, 0, 0]], Images = [], Samplers = [], UserData = [7],
+        };
+
+        var shaderData = new uint[layout.ShaderDataDwordCount];
+        Assert.True(MetalRenderHost.WriteStageShaderData(shaderData, program, layout, info, snapshot, 0));
+        Assert.Equal((Word3, 0u), (shaderData[layout.BufferFormatsDword], shaderData[layout.BufferFormatsDword + 1]));
+    }
+
     // A 16-bit float image's slot carries the shared HalfFloatStoreBit (bit 12) and the MSL store width code
     // (StoreWidthCodeShift) side by side: neither field may read the other's bits.
     [Fact]

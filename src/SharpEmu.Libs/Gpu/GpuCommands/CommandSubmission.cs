@@ -51,6 +51,7 @@ public sealed class PacketCursorStack
 
     private PacketCursor _root;
     private List<PacketCursor>? _nested;
+    internal SubmittedTableBlock? TableBlock;
 
     public bool Suspended { get; internal set; }
 
@@ -117,6 +118,8 @@ internal sealed record SubmittedCommandBuffer(byte[] Commands, object? GeometryS
 
     // Only the packet words were copied (the split's copy): register tables are read from memory, as without a copy.
     public bool PacketsOnly { get; init; }
+
+    internal SubmittedTableBlock? TableBlock { get; init; }
 }
 
 public sealed class CommandSubmission
@@ -134,6 +137,7 @@ public sealed class CommandSubmission
             _pooledCommands = submitted.Pooled ? submitted.Commands : null;
             RegisterTables = submitted.RegisterTables;
             CommandBytesPacketsOnly = submitted.PacketsOnly;
+            Commands.TableBlock = submitted.TableBlock;
             geometrySnapshots = submitted.GeometrySnapshots;
         }
         GeometrySnapshots = geometrySnapshots is CommandStreamCompletion ? null : geometrySnapshots;
@@ -162,6 +166,7 @@ public sealed class CommandSubmission
     {
         CommandBytes = default;
         RegisterTables = null;
+        Interlocked.Exchange(ref Commands.TableBlock, null)?.Dispose();
         if (Interlocked.Exchange(ref _pooledCommands, null) is { } pooled)
         {
             System.Buffers.ArrayPool<byte>.Shared.Return(pooled);

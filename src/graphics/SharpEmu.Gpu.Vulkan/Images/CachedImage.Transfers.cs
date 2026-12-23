@@ -38,7 +38,8 @@ public sealed unsafe partial class CachedImage
     private static readonly List<ImageMemoryBarrier2> NoBarriers = [];
 
     // Barriers for the requested state; a repeated write always gets a barrier.
-    public (List<ImageMemoryBarrier2> Barriers, PipelineStageFlags SourceStages) GetBarriers(AccessFlags access, PipelineStageFlags stage, SubresourceRange? range, bool guest = false)
+    public (List<ImageMemoryBarrier2> Barriers, PipelineStageFlags SourceStages) GetBarriers(AccessFlags access, PipelineStageFlags stage, SubresourceRange? range, bool guest = false,
+        DepthAspectUse depth = default)
     {
         List<ImageMemoryBarrier2>? barriers = null;
         PipelineStageFlags sourceStages = 0;
@@ -71,6 +72,30 @@ public sealed unsafe partial class CachedImage
         var partial = range is { } window &&
                       (window.BaseLevel != 0 || window.LevelCount != levels || window.BaseLayer != 0 || window.LayerCount != layers);
         var states = Backing.SubresourceStates;
+        // an access that does not name its aspects, or not of the whole image,
+        // makes the state forget them; one that names them decides by them on a named state.
+        var whole = !partial && states is null;
+        var named = depth.Known && whole && DepthAspectRule.Names(access);
+        if (Backing.State.AspectsKnown && !named)
+        {
+            Backing.State = Backing.State.WithoutAspects();
+        }
+        else if (named && DepthAspectRule.Decides(Backing.State, access))
+        {
+            var current = Backing.State;
+            if (!DepthAspectRule.Conflicts(current, depth))
+            {
+                Backing.State = DepthAspectRule.Join(current, access, stage, depth);
+                ImageAccessState.BarriersElided.Increment();
+                return (NoBarriers, sourceStages);
+            }
+
+            // Named aspects conflict: a barrier even where the access masks alone would take none.
+            ImageAccessState.Barriers.Increment();
+            Backing.State = DepthAspectRule.Begin(new ImageAccessState(stage, access, ReadyLayout, guest), depth);
+            return (new List<ImageMemoryBarrier2> { MakeBarrier(current, access, 0, Vk.RemainingMipLevels, 0, Vk.RemainingArrayLayers) }, current.Stage);
+        }
+
         // A valid slice of an already uniform sampled image has the same state before and after the read.
         if (partial && states is null && range is { } read &&
             read.LevelCount != 0 && read.BaseLevel < levels && read.LevelCount <= levels - read.BaseLevel &&
@@ -169,6 +194,12 @@ public sealed unsafe partial class CachedImage
         }
 
         Backing.State = new ImageAccessState(stage | keptStages, access | keptAccess, ReadyLayout, guest);
+        // the whole-image barrier above starts the named aspects afresh.
+        if (named)
+        {
+            Backing.State = DepthAspectRule.Begin(Backing.State, depth);
+        }
+
         return (barriers ?? NoBarriers, sourceStages);
     }
 
@@ -181,7 +212,7 @@ public sealed unsafe partial class CachedImage
         }
     }
 
-    public void Transition(AccessFlags access, SubresourceRange? range, CommandBuffer command, bool guest = false)
+    public void Transition(AccessFlags access, SubresourceRange? range, CommandBuffer command, bool guest = false, DepthAspectUse depth = default)
     {
         PipelineStageFlags stage = 0;
         if ((access & TransferAccess) != 0)
@@ -194,7 +225,7 @@ public sealed unsafe partial class CachedImage
             stage |= PipelineStageFlags.AllGraphicsBit | PipelineStageFlags.ComputeShaderBit;
         }
 
-        var (barriers, sourceStages) = GetBarriers(access, stage, range, guest);
+        var (barriers, sourceStages) = GetBarriers(access, stage, range, guest, depth);
         if (barriers.Count == 0)
         {
             return;
@@ -575,6 +606,8 @@ public sealed unsafe partial class CachedImage
         return (uint)Math.Min(rows, capacity / rowSize);
     }
 
+    private ImageBackingPool? _stencilStoragePool;
+
     // A storage image holds the stencil bytes while the shader runs; the attachment stays the owner.
     // `width` x `height` is the storage view the shader binds, which can cover only the top-left
     // part of the attachment (a dynamic-resolution pass): the shader then sees that size.
@@ -589,6 +622,12 @@ public sealed unsafe partial class CachedImage
                 $"view={width}x{height} attachment={Backing.Extent.Width}x{Backing.Extent.Height} mips={Backing.MipLevels} samples={Backing.Samples}.");
         }
 
+        var pool = _pool;
+        if (pool?.TakeStencilStorage(width, height, Backing.Layers) is { } completed)
+        {
+            return completed;
+        }
+
         var description = ImageDescription.Create();
         description.PixelFormat = GpuFormat.R8Uint;
         description.GuestFormat = GuestPixelFormat.Bits8UInt;
@@ -596,7 +635,14 @@ public sealed unsafe partial class CachedImage
         description.Resources = new SubresourceCount(1, Backing.Layers);
         description.Pitch = width;
         description.BytesPerBlock = 1;
-        return new CachedImage(_device, _scheduler, _guestBacking, description);
+        return new CachedImage(_device, _scheduler, _guestBacking, description) { _stencilStoragePool = pool };
+    }
+
+    // Called by the existing completion action, after all descriptors and both transfers have finished on the GPU.
+    internal void RetireStencilStorage()
+    {
+        if (_stencilStoragePool is not null && _stencilStoragePool.TryReturnStencilStorage(this)) return;
+        Dispose();
     }
 
     public void CopyStencilStorage(CachedImage storage, GpuBuffer buffer, bool writeBack)
@@ -709,7 +755,13 @@ public sealed unsafe partial class CachedImage
         var width = Math.Max(Backing.Extent.Width >> (int)mip, 1);
         var height = Math.Max(Backing.Extent.Height >> (int)mip, 1);
         var depth = Math.Max(Backing.Extent.Depth >> (int)mip, 1);
-        if (width != source.Backing.Extent.Width || height != source.Backing.Extent.Height)
+        // An uncompressed image of a compressed level's blocks (ImageDescription.ViewsBlocksOf) matches it in blocks. Vulkan
+        // measures a copy between the two classes in the source's texels.
+        var blockView = Description.IsBlock != source.Description.IsBlock;
+        var shift = blockView && Description.IsBlock ? 2 : 0;
+        var sourceShift = blockView && source.Description.IsBlock ? 2 : 0;
+        if ((width + (1u << shift) - 1) >> shift != (source.Backing.Extent.Width + (1u << sourceShift) - 1) >> sourceShift ||
+            (height + (1u << shift) - 1) >> shift != (source.Backing.Extent.Height + (1u << sourceShift) - 1) >> sourceShift)
         {
             throw SubmissionScheduler.Fatal($"The mip copy source extent does not match the target mip: source={source.Backing.Extent.Width}x{source.Backing.Extent.Height} mip={width}x{height}.");
         }
@@ -734,7 +786,7 @@ public sealed unsafe partial class CachedImage
             {
                 SrcSubresource = new ImageSubresourceLayers(aspect.ToVk(), 0, 0, sourceLayers),
                 DstSubresource = new ImageSubresourceLayers(aspect.ToVk(), mip, layer, destinationLayers),
-                Extent = new Extent3D(width, height, depth),
+                Extent = blockView ? new Extent3D(source.Backing.Extent.Width, source.Backing.Extent.Height, depth) : new Extent3D(width, height, depth),
             };
         }
 

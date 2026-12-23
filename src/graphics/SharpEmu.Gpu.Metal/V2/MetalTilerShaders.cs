@@ -31,7 +31,7 @@ internal static partial class MetalTilerShaders
     // The 15 dwords every block-copy kernel reads, and the subset the conversions use:
     // the 13 the Vulkan tiler shares, then baseY for a transfer cut down to a run of
     // block rows, then the image's pipe-bank XOR (the Vulkan tiler's 14th dword).
-    public const int ArgumentCount = 15;
+    public const int ArgumentCount = 16;
 
     public const int ArgumentBytes = ArgumentCount * sizeof(uint);
 
@@ -484,6 +484,8 @@ internal static partial class MetalTilerShaders
         // so it has to be told where the run sits in the surface. pipeBankXor is the
         // image's own XOR (the low address bits of an XOR tile mode's base), folded
         // into every element's in-block offset like the Vulkan tiler's 14th dword.
+        // offsetMask is all ones, or clears the low 8 bits of the offset a detile reads
+        // at: every element of a 256-byte block then reads as the block's first one.
         struct TileArgs
         {
             uint sourceBase;
@@ -501,6 +503,7 @@ internal static partial class MetalTilerShaders
             uint tail;
             uint baseY;
             uint pipeBankXor;
+            uint offsetMask;
         };
 
         """;
@@ -517,6 +520,11 @@ internal static partial class MetalTilerShaders
         source.Append($"static inline uint tiled_offset_{bytes}(uint sx, uint sy, uint sz)\n{{\n");
         source.Append($"    return {BlockOffset(kind, bytes)};\n}}\n\n");
     }
+
+    // An element's byte offset inside its block, as the two sides address it.
+    private static string InBlockOffset(uint bytes, string z, bool detile) => detile
+        ? $"((tiled_offset_{bytes}(sx, sy, {z}) ^ args.pipeBankXor) & args.offsetMask)"
+        : $"(tiled_offset_{bytes}(sx, sy, {z}) ^ args.pipeBankXor)";
 
     // The element-size body of a block copy: block index, both addresses and the copy itself.
     private static void AppendBody(StringBuilder source, TileBlockKind kind, MetalTileDirection direction, uint bytes)
@@ -542,7 +550,7 @@ internal static partial class MetalTilerShaders
         source.Append("        uint sz = gid.z + args.surfaceZ;\n");
         source.Append($"        uint block = tail ? 0u : ((gid.z >> {depthShift}u) * args.blocksPerSlice + " +
                       $"(gid.y >> {heightShift}u) * args.blocksPerRow + (gid.x >> {widthShift}u));\n");
-        source.Append($"        uint tiled = block * {block.BlockSize}u + (tiled_offset_{bytes}(sx, sy, sz) ^ args.pipeBankXor);\n");
+        source.Append($"        uint tiled = block * {block.BlockSize}u + {InBlockOffset(bytes, "sz", detile)};\n");
         source.Append($"        uint linear = gid.z * args.sliceBytes + gid.y * args.pitchBytes + gid.x * {bytes}u;\n");
         source.Append($"        uint from = args.sourceBase + {(detile ? "tiled" : "linear")};\n");
         source.Append($"        uint to = args.destinationBase + {(detile ? "linear" : "tiled")};\n");
@@ -623,7 +631,7 @@ internal static partial class MetalTilerShaders
         source.Append("                            uint sx = bx + i;\n");
         source.Append("                            if (sx >= args.width)\n                            {\n                                break;\n                            }\n\n");
         source.Append($"                            uint tiled = args.{(detile ? "sourceBase" : "destinationBase")} + blockBase + " +
-                      $"(tiled_offset_{bytes}(sx, sy, sz) ^ args.pipeBankXor);\n");
+                      $"{InBlockOffset(bytes, "sz", detile)};\n");
         source.Append($"                            uint linear = args.{(detile ? "destinationBase" : "sourceBase")} + " +
                       $"gid.z * args.sliceBytes + ly * args.pitchBytes + sx * {bytes}u;\n");
         source.Append($"                            uint from = {(detile ? "tiled" : "linear")};\n");
@@ -746,7 +754,7 @@ internal static partial class MetalTilerShaders
             source.Append($"    if (kElementBytes == {bytes}u)\n    {{\n");
             source.Append($"        uint block = tail ? 0u : (gid.y >> {Log2(block.BlockHeight)}u) * args.blocksPerRow + " +
                           $"(gid.x >> {Log2(block.BlockWidth)}u);\n");
-            source.Append($"        uint tiled = block * {block.BlockSize}u + (tiled_offset_{bytes}(sx, sy, args.surfaceZ) ^ args.pipeBankXor);\n");
+            source.Append($"        uint tiled = block * {block.BlockSize}u + {InBlockOffset(bytes, "args.surfaceZ", detile)};\n");
             var words = bytes / 4;
             if (detile && bytes < 4)
             {

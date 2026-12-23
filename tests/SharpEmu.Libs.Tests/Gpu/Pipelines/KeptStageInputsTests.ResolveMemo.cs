@@ -419,7 +419,8 @@ public sealed partial class KeptStageInputsTests
             "NoPerspective", "PerspectiveCenterRegister", "PositionW", "PositionX", "PositionY", "PositionZ", "SampleMaskExportEnable",
             "SampleShading", "ScratchDwords", "Stage", "StencilExportEnable", "StencilRefExportEnable", "SystemInputBase", "TargetExportFormats",
             "TargetExportMappings", "TargetOutputModes"], Names(typeof(PixelInputInfo)));
-        Assert.Equal(["CallArguments", "CallRecordRanges", "CallRecords", "CallTargets", "CompileFallback", "GpuThreadLimits", "MeshDraw",
+        // ObjectId is the draw's own value: the recorder sets it on each draw's copy of the stage, and it is 0 in a resolution.
+        Assert.Equal(["CallArguments", "CallRecordRanges", "CallRecords", "CallTargets", "CompileFallback", "GpuThreadLimits", "MeshDraw", "ObjectId",
             "Program", "Resources", "ShaderBase", "TessellationData", "ThreadLimits"], Names(typeof(ShaderStageResources)));
         // Origin and BindingPacket are the snapshot's bookkeeping, not what the draw binds; so is CompactImageSpecialization
         // (upstream 3b5896ee4), the specialization the stage's program was compiled with, which the comparer covers through

@@ -93,6 +93,61 @@ public sealed class HostKernelCopySceneTests(ITestOutputHelper output) : SceneTe
         Assert.Empty(rig.Fatals);
     }
 
+    // A copy of 1 MiB runs as the guest's own dispatch, but is offered to the host first (IRenderHost.TakesLargeWordCopies),
+    // which arms the read of its destination: a read of it takes the source's words while the GPU is still held.
+    [Fact]
+    public void AReadOfALargeCopysDestinationIsAnsweredFromItsSourceWithoutAWait()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        const uint words = 1 << 18;
+        var host = rig.Host;
+        var source = rig.Memory.Allocate(words * 4, 0x10000);
+        var table = rig.Memory.Allocate(words * 4, 0x10000);
+        var constants = rig.Memory.Upload<uint>([words, words - 1]);
+        var stored = rig.Memory.Allocate(16, 256);
+        var stream = rig.Dispatch(rig.Dispatch(new ScenePm4(), MaskedCopy,
+                [.. Descriptors.Buffer(source, 4, words, BufferFormat), .. Descriptors.Buffer(table, 4, words, BufferFormat),
+                    .. Descriptors.Buffer(constants, 4, 2, BufferFormat)], words / 64),
+            ComputeScenePrograms.ScalarLoadImmediateOffset,
+            [Descriptors.Lo(table), Descriptors.Hi(table), 0, 0, .. Descriptors.Buffer(stored, 4, 4, BufferFormat)], 1).ToArray();
+        // Once through first, so neither program parks on its pipeline below.
+        rig.Submit(stream);
+        var copied = Enumerable.Range(0, (int)words).Select(index => ((uint)index * 3) + 1).ToArray();
+        rig.Memory.Write<uint>(source, copied);
+
+        var gate = MetalNative.Send(DeviceOf(host), SelNewSharedEvent);
+        Assert.NotEqual(0, gate);
+        var released = 0;
+        using var watchdog = Watchdog(gate, () => Interlocked.Exchange(ref released, 1));
+        try
+        {
+            MetalV2Native.SendEventValue(host.CommandBuffer, SelEncodeWaitForEvent, gate, 1);
+            var waitsBefore = host.HostGpuWaits;
+            rig.Enqueue(stream);
+            rig.RecordPending();
+            Assert.Equal(waitsBefore, host.HostGpuWaits);
+            Assert.Equal(0, Volatile.Read(ref released));
+            Assert.True(((IMetalImageCacheOwner)host).HasPendingGpuWrite(table, words * 4), "the copy did not run on the GPU");
+            Assert.Equal(1, host.PendingCopyCount);
+            Assert.True(host.TryReadGuestWord(table + ((words - 1) * 4), out var last));
+            Assert.Equal(copied[^1], last);
+            Assert.Equal(waitsBefore, host.HostGpuWaits);
+            Assert.Equal(0, Volatile.Read(ref released));
+        }
+        finally
+        {
+            MetalNative.SendVoid(gate, SelSetSignaledValue, (nint)1);
+        }
+
+        rig.Drain();
+        Assert.Equal(copied[4..8], rig.Read<uint>(stored, 4));
+        Assert.Equal(copied, rig.Read<uint>(table, (int)words));
+        watchdog.Dispose();
+        MetalNative.SendVoid(gate, SelRelease);
+        Assert.Empty(rig.Fatals);
+    }
+
     // Under verify the identical copy runs on the GPU behind the blit of its table, and neither
     // side of the check finds a difference.
     [Fact]
