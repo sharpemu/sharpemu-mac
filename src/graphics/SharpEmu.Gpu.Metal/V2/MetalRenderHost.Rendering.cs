@@ -939,8 +939,9 @@ internal sealed partial class MetalRenderHost
         _imageCache.DrainDeferredRefreshes();
     }
 
-    public void BeginRendering(in RenderingState state)
+    public void BeginRendering(in RenderingState drawState)
     {
+        scoped ref readonly var state = ref drawState;
         using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.RenderPassBegin);
         _joinedPipeline = null;
         _joinedVariant = null;
@@ -979,7 +980,17 @@ internal sealed partial class MetalRenderHost
             }
         }
 
-        var foldedClear = FoldPendingClearsInto(in state);
+        var foldedClear = FoldPendingClearsInto(in state, out var foldedDepth);
+        RenderingState withDepthClear = default;
+        if (foldedDepth is { } clearDepth)
+        {
+            // From here on the pass is one whose own registers clear its depth.
+            withDepthClear = state;
+            ref var depthStencil = ref withDepthClear.DepthStencilAttachment;
+            depthStencil = depthStencil with { DepthClear = true, ClearWord0 = BitConverter.SingleToUInt32Bits(clearDepth) };
+            state = ref withDepthClear;
+        }
+
         var upcoming = _upcomingPipeline;
         var scratchMask = ScratchAttachmentMask(in state, upcoming);
         var upcomingVertexCount = _upcomingVertexCount;
@@ -990,8 +1001,9 @@ internal sealed partial class MetalRenderHost
         _requestedLaunch = null;
         // An attachment still waiting for its upload was not the open pass's target when
         // that pass began, so the pass cannot be continued: it is resolved below instead.
-        var continues = !foldedClear && _pendingClears.Count == 0 && !_imageCache.HasDeferredRefreshes &&
-            scratchMask == _passScratchMask && CanContinuePass(in state);
+        var keepsPass = !foldedClear && _pendingClears.Count == 0 && !_imageCache.HasDeferredRefreshes &&
+            !SamplesFoldedDepthClear(in state);
+        var continues = keepsPass && scratchMask == _passScratchMask && CanContinuePass(in state);
         if (continues && _openUnion is not null)
         {
             // A draw into the union pass's whole set: the extra attachments were wanted.
@@ -1007,15 +1019,14 @@ internal sealed partial class MetalRenderHost
         // continues it as it would have continued that set's own pass (MetalRenderHost.UnionPass.cs).
         // A pass drawn through mixed-sample colour temporaries (MetalRenderHost.MixedSampleColor.cs) is never joined.
         var mixedColor = state.SubstitutedColorSamples != 0 || (_renderingActive && _renderingState.SubstitutedColorSamples != 0);
-        if (!continues && launch is null && !foldedClear && _pendingClears.Count == 0 && scratchMask == 0 && !mixedColor &&
-            _passScratchMask == 0 && !_imageCache.HasDeferredRefreshes && ContinueUnionPass(in state, upcoming))
+        if (!continues && keepsPass && launch is null && scratchMask == 0 && !mixedColor &&
+            _passScratchMask == 0 && ContinueUnionPass(in state, upcoming))
         {
             return;
         }
 
-        if (!continues && launch is null && !foldedClear && _pendingClears.Count == 0 && !mixedColor &&
-            scratchMask == 0 && _passScratchMask == 0 &&
-            !_imageCache.HasDeferredRefreshes && (TryJoinDepthOnly(in state, upcoming) || TryJoinColorSubset(in state, upcoming)))
+        if (!continues && keepsPass && launch is null && !mixedColor && scratchMask == 0 && _passScratchMask == 0 &&
+            (TryJoinDepthOnly(in state, upcoming) || TryJoinColorSubset(in state, upcoming)))
         {
             return;
         }
@@ -1023,7 +1034,8 @@ internal sealed partial class MetalRenderHost
         if (!continues && CountJoinRefusals && _renderingActive && state.ColorAttachmentCount != 0)
         {
             _ = RefuseSubsetJoin(launch is not null ? "launch" : foldedClear ? "folded-clear" :
-                _pendingClears.Count != 0 ? "pending-clear" : _imageCache.HasDeferredRefreshes ? "deferred-refresh" : "tried");
+                _pendingClears.Count != 0 ? "pending-clear" : _imageCache.HasDeferredRefreshes ? "deferred-refresh" :
+                !keepsPass ? "samples-folded-clear" : "tried");
         }
 
         if (continues)
@@ -1058,6 +1070,7 @@ internal sealed partial class MetalRenderHost
         }
 
         EndRenderingBefore(in state);
+        _passFoldedDepthClear = foldedDepth is not null;
         EndComputeEncoder();
         NativeOcclusionMakeRoom();
         EncodeStagedStores();
@@ -3142,6 +3155,30 @@ internal sealed partial class MetalRenderHost
         bool clearStencil)
     {
         _imageCache.DrainDeferredRefreshes();
+        if (MetalV2Diagnostics.FoldClearsIntoPasses && clearDepth && !clearStencil && texture != 0 &&
+            MetalV2Formats.IsDepthFormat(pixelFormat))
+        {
+            // Waits for the pass that draws over it, as a colour clear does (ClearAttachmentTexture). A clear that also
+            // clears stencil is encoded: a pass that attaches the texture for its depth alone could not perform it.
+            QueueClear(texture, in range, width, height, new GpuClearColor { Float32_0 = depth }, pixelFormat);
+            return;
+        }
+
+        EncodeDepthStencilClearPass(texture, pixelFormat, in range, width, height, depth, stencil, clearDepth, clearStencil);
+    }
+
+    // One load-clear render pass of a depth texture's planes, with no draws.
+    private void EncodeDepthStencilClearPass(
+        nint texture,
+        ulong pixelFormat,
+        in SubresourceRange range,
+        uint width,
+        uint height,
+        float depth,
+        byte stencil,
+        bool clearDepth,
+        bool clearStencil)
+    {
         _clearPasses++;
         _clearDepthPasses++;
         _clearPixels += (long)Math.Max(width, 1) * Math.Max(height, 1) * Math.Max(range.LayerCount, 1);
@@ -3217,17 +3254,40 @@ internal sealed partial class MetalRenderHost
         // can look at the surface before the wait is over.
         if (MetalV2Diagnostics.FoldClearsIntoPasses)
         {
-            // Retained for as long as it waits. A clear is asked for while its image is
-            // being looked up and the lookups that follow can replace that image's
-            // texture; asking the cache whether it still exists is not an option, because
-            // the cache's lock is held over the call that queued this and is fatal to
-            // take twice. Clearing a texture nothing will read costs nothing.
-            MetalNative.Send(texture, SelRetain);
-            _pendingClears.Add(new PendingClear(texture, RootTexture(texture), range, width, height, color));
+            QueueClear(texture, in range, width, height, in color, depthPixelFormat: 0);
             return;
         }
 
         EncodeClearPass(texture, in range, width, height, in color);
+    }
+
+    private void QueueClear(
+        nint texture, in SubresourceRange range, uint width, uint height, in GpuClearColor color, ulong depthPixelFormat)
+    {
+        // Retained for as long as it waits. A clear is asked for while its image is
+        // being looked up and the lookups that follow can replace that image's
+        // texture; asking the cache whether it still exists is not an option, because
+        // the cache's lock is held over the call that queued this and is fatal to
+        // take twice. Clearing a texture nothing will read costs nothing.
+        MetalNative.Send(texture, SelRetain);
+        _pendingClears.Add(new PendingClear(texture, RootTexture(texture), range, width, height, color, depthPixelFormat));
+    }
+
+    private void EncodePendingClear(in PendingClear pending)
+    {
+        if (pending.IsDepth)
+        {
+            Interlocked.Increment(ref _clearsEncoded);
+            EncodeDepthStencilClearPass(
+                pending.Texture, pending.DepthPixelFormat, pending.Range, pending.Width, pending.Height,
+                pending.Color.Float32_0, stencil: 0, clearDepth: true, clearStencil: false);
+        }
+        else
+        {
+            EncodeClearPass(pending.Texture, pending.Range, pending.Width, pending.Height, pending.Color);
+        }
+
+        MetalNative.SendVoid(pending.Texture, SelRelease);
     }
 
     // A clear that has been asked for and not yet encoded. It is either folded into the
@@ -3236,19 +3296,29 @@ internal sealed partial class MetalRenderHost
     //
     // Root is the texture that owns the pixels: the clear may name a view of it, and
     // whatever else touches the same pixels may name the texture or another view.
+    // DepthPixelFormat is the texture's format for a clear of a depth plane, whose value is
+    // the colour's first component, and 0 for a colour clear.
     private readonly record struct PendingClear(
         nint Texture,
         nint Root,
         SubresourceRange Range,
         uint Width,
         uint Height,
-        GpuClearColor Color);
+        GpuClearColor Color,
+        ulong DepthPixelFormat)
+    {
+        public bool IsDepth => DepthPixelFormat != 0;
+    }
 
     private readonly List<PendingClear> _pendingClears = [];
     private readonly bool[] _overrideClear = new bool[MaxColorAttachments];
     private readonly MtlClearColor[] _overrideClearColor = new MtlClearColor[MaxColorAttachments];
     private long _clearsFolded;
+    private long _depthClearsFolded;
     private long _clearsEncoded;
+
+    /// <summary>The folded clears that were of a depth plane, since the last read.</summary>
+    internal long TakeFoldedDepthClears() => Interlocked.Exchange(ref _depthClearsFolded, 0);
 
     internal (long Folded, long Encoded) TakeClearFolding() =>
         (Interlocked.Exchange(ref _clearsFolded, 0), Interlocked.Exchange(ref _clearsEncoded, 0));
@@ -3271,9 +3341,7 @@ internal sealed partial class MetalRenderHost
             foreach (ref readonly var pending in
                 System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_pendingClears))
             {
-                EncodeClearPass(
-                    pending.Texture, pending.Range, pending.Width, pending.Height, pending.Color);
-                MetalNative.SendVoid(pending.Texture, SelRelease);
+                EncodePendingClear(in pending);
             }
 
             _pendingClears.Clear();
@@ -3323,9 +3391,7 @@ internal sealed partial class MetalRenderHost
                     continue;
                 }
 
-                EncodeClearPass(
-                    pending.Texture, pending.Range, pending.Width, pending.Height, pending.Color);
-                MetalNative.SendVoid(pending.Texture, SelRelease);
+                EncodePendingClear(in pending);
             }
 
             _pendingClears.RemoveRange(kept, _pendingClears.Count - kept);
@@ -3342,7 +3408,8 @@ internal sealed partial class MetalRenderHost
     /// buffers and device addresses reach guest memory, which a clear only reaches
     /// through the writeback of its texture - a transfer that names the texture and so
     /// encodes the clear first. Outside a resource preparation the bindings are not
-    /// known, and every clear is encoded.
+    /// known, and every clear is encoded. So is it for a dispatch that reaches textures
+    /// through a bindless table or the heap: those are made resident, not named here.
     /// </summary>
     private void MaterializePendingClearsForCompute()
     {
@@ -3351,7 +3418,7 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        if (_preparation is null)
+        if (_preparation is null || _bindlessDeclarations.Count != 0)
         {
             MaterializePendingClears();
             return;
@@ -3464,8 +3531,9 @@ internal sealed partial class MetalRenderHost
     /// Hands the pass about to begin every waiting clear it can perform itself, as a
     /// load action over the same pixels, and encodes the ones it cannot.
     /// </summary>
-    private bool FoldPendingClearsInto(in RenderingState state)
+    private bool FoldPendingClearsInto(in RenderingState state, out float? depthClear)
     {
+        depthClear = null;
         Array.Clear(_overrideClear);
         if (_pendingClears.Count == 0)
         {
@@ -3476,8 +3544,30 @@ internal sealed partial class MetalRenderHost
         for (var index = _pendingClears.Count - 1; index >= 0; index--)
         {
             var pending = _pendingClears[index];
+            if (pending.IsDepth)
+            {
+                if (!IsDepthAttachmentClear(in state, in pending) || NewerClearWaits(index))
+                {
+                    continue;
+                }
+
+                // As for a colour below: the newest clear is the one the pass performs, and
+                // a pass that clears its depth itself supersedes them all.
+                if (!state.DepthStencilAttachment.DepthClear && depthClear is null)
+                {
+                    depthClear = pending.Color.Float32_0;
+                    folded = true;
+                }
+
+                MetalNative.SendVoid(pending.Texture, SelRelease);
+                _pendingClears.RemoveAt(index);
+                Interlocked.Increment(ref _clearsFolded);
+                Interlocked.Increment(ref _depthClearsFolded);
+                continue;
+            }
+
             var attachment = MatchingAttachment(in state, in pending);
-            if (attachment < 0)
+            if (attachment < 0 || NewerClearWaits(index))
             {
                 continue;
             }
@@ -3506,6 +3596,65 @@ internal sealed partial class MetalRenderHost
         }
 
         return folded;
+    }
+
+    // Whether a newer clear of any of the same pixels stays in the queue: the walk above runs newest first and takes out
+    // what the pass performs, so what is left past this clear is encoded before the pass. As the pass's load action this
+    // one would then land over it.
+    private bool NewerClearWaits(int index)
+    {
+        ref readonly var older = ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_pendingClears)[index];
+        for (var newer = index + 1; newer < _pendingClears.Count; newer++)
+        {
+            ref readonly var other = ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_pendingClears)[newer];
+            if (other.Root == older.Root &&
+                other.Range.BaseLevel < older.Range.BaseLevel + older.Range.LevelCount &&
+                older.Range.BaseLevel < other.Range.BaseLevel + other.Range.LevelCount &&
+                other.Range.BaseLayer < older.Range.BaseLayer + older.Range.LayerCount &&
+                older.Range.BaseLayer < other.Range.BaseLayer + other.Range.LayerCount)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // The open pass clears its depth for a clear that waited, which was made before every draw of the pass.
+    private bool _passFoldedDepthClear;
+
+    /// <summary>
+    /// Whether a draw that could be drawn in the open pass samples the depth texture whose waiting clear is that pass's
+    /// load action. The memory it samples holds the clear once the pass has ended, so it begins a pass of its own.
+    /// </summary>
+    private bool SamplesFoldedDepthClear(in RenderingState state) =>
+        _passFoldedDepthClear && _renderingActive && state.DepthStencilAttachment.View.Handle != 0 &&
+        state.DepthStencilAttachment.View.Handle == _renderingState.DepthStencilAttachment.View.Handle &&
+        StagesSampleTexture((nint)state.DepthStencilAttachment.View.Handle, _depthAttachmentTexture);
+
+    /// <summary>
+    /// Whether a waiting clear of a depth plane covers exactly the depth attachment of the
+    /// pass about to begin. Not when the draw also samples that texture: a shader reads the
+    /// memory, which a load action has not cleared until the pass stores it.
+    /// </summary>
+    private bool IsDepthAttachmentClear(in RenderingState state, in PendingClear pending)
+    {
+        ref readonly var depth = ref state.DepthStencilAttachment;
+        return depth.HasDepth && depth.View.Handle != 0 &&
+            _depthAttachmentTexture == pending.Texture &&
+            _depthAttachmentRealLevel == pending.Range.BaseLevel &&
+            _depthAttachmentRealLayer == pending.Range.BaseLayer &&
+            MetalPassStores.ClearIsExactlyTheAttachment(
+                pending.Range.LevelCount,
+                pending.Range.LayerCount,
+                state.Layers,
+                state.Width,
+                state.Height,
+                pending.Width,
+                pending.Height,
+                _depthAttachmentWidth,
+                _depthAttachmentHeight) &&
+            !StagesSampleTexture((nint)depth.View.Handle, _depthAttachmentTexture);
     }
 
     /// <summary>

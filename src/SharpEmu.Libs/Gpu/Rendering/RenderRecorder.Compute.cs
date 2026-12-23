@@ -32,6 +32,11 @@ internal struct KernelFillCandidate
     public PatternWords Pattern;
 }
 
+// A dispatch that stores one value at every texel of a region that starts at the first: the threads it runs along each
+// axis (an axis the image does not have runs the same texels again) and the four components as the shader holds them.
+public readonly record struct ImageFillCandidate(
+    uint Width, uint Height, uint Layers, uint Component0, uint Component1, uint Component2, uint Component3);
+
 // The dispatches suspended on their pipeline, by submission: a submission runs its packets in
 // order, so the next dispatch it reaches is the one that suspended. The address and the indirect
 // arguments make sure of it; the retry itself checks everything else it read. Used only by a
@@ -175,7 +180,7 @@ internal sealed partial class RenderRecorder
             }
 
             var kinds = (record.MetadataClearCount != 0 ? 1 : 0) | (record.ConstantFill is not null ? 2 : 0) | (record.BoundedFill is not null ? 4 : 0) |
-                (record.BoundedCopy is not null ? 8 : 0) | (record.ImageClear is not null ? 16 : 0);
+                (record.BoundedCopy is not null ? 8 : 0) | (record.ImageClear is not null ? 16 : 0) | (record.ImageFill is not null ? 32 : 0);
             if (kinds != 0)
             {
                 Diagnostics.DispatchRunTally.NoteConsume(program.Hash, kinds, consumed);
@@ -700,6 +705,13 @@ internal sealed partial class RenderRecorder
 
             disposition = "image-clear";
             effect = DispatchEffectKind.ImageClear;
+            return true;
+        }
+
+        if (record.ImageFill is { } imageFill && _host.TryClearImageFromImageFill(record.Program.Input.Stage, in imageFill))
+        {
+            disposition = "image-fill";
+            effect = DispatchEffectKind.KernelFill;
             return true;
         }
 

@@ -185,7 +185,7 @@ public static class DispatchRunTally
         }
     }
 
-    private static readonly string[] ConsumeKindNames = ["metadata", "constant_fill", "bounded_fill", "bounded_copy", "image_clear"];
+    private static readonly string[] ConsumeKindNames = ["metadata", "constant_fill", "bounded_fill", "bounded_copy", "image_clear", "image_fill"];
     private static readonly long[] _consumeCandidatesByKind = new long[ConsumeKindNames.Length];
     private static readonly long[] _consumedByKind = new long[ConsumeKindNames.Length];
     private static readonly object _consumeLock = new();

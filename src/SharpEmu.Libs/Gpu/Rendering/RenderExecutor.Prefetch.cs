@@ -115,9 +115,9 @@ public interface IConcurrentResolveHost
     bool PrefetchedDrawsCrossDispatches => false;
 
     // A dispatch the recorder consumed as a kernel fill or copy (DispatchEffectKind.KernelFill, KernelCopy: the host's
-    // TryClearImageFromKernelFill, TryCopyWordsOnHost) changed what a resolution reads only as a recorded GPU write
-    // over its destination does, and logged that write where IsStillCurrentAcrossDispatches finds it, or wrote
-    // nothing. A dispatch job resolved ahead of such a dispatch is then checked as across any other dispatch, instead
+    // TryClearImageFromKernelFill, TryClearImageFromImageFill, TryCopyWordsOnHost) changed what a resolution reads only
+    // as a recorded GPU write over its destination does, and logged that write where IsStillCurrentAcrossDispatches
+    // finds it, or wrote nothing. A dispatch job resolved ahead of such a dispatch is then checked as across any other dispatch, instead
     // of refused for the effect (ParallelProgramPrefetch.ExactEffects). False keeps the blunt refusal.
     bool KernelFillWritesLogged => false;
 
@@ -173,7 +173,8 @@ public enum DispatchEffectKind : byte
     ConstantFill,
     // RenderRecorder.TryConsume: a bounded uniform fill of DCC metadata (TryFillDccMetadata).
     DccFill,
-    // RenderRecorder.TryConsume: a bounded fill as a kernel fill (TryClearImageFromKernelFill).
+    // RenderRecorder.TryConsume: a bounded fill or an image fill as a kernel fill (TryClearImageFromKernelFill,
+    // TryClearImageFromImageFill).
     KernelFill,
     // RenderRecorder.TryConsume: a bounded copy (TryCopyWordsOnHost).
     KernelCopy,
