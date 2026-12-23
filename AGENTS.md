@@ -36,7 +36,7 @@ dotnet test SharpEmu.slnx -c Release             # filter: --filter "FullyQualif
 SHARPEMU_TEST_REQUIRE_DEVICE=1 dotnet test tests/SharpEmu.Gpu.Metal.Tests -c Release
 SHARPEMU_TEST_REQUIRE_DEVICE=1 dotnet test tests/SharpEmu.ShaderCompiler.Metal.Tests -c Release
 python3 -m unittest discover -s tests/scripts -v
-uvx reuse lint                                    # REUSE compliance, first CI step
+uvx --from 'reuse[charset-normalizer]' reuse lint # REUSE compliance, first CI step
 scripts/macos/build-app.sh                        # -> artifacts/macos/SharpEmu.app (SHARPEMU_OUTPUT_DIR must be absolute)
 ```
 - Without `SHARPEMU_TEST_REQUIRE_DEVICE=1` device tests skip and count as passed. Set it only for the Metal projects
@@ -82,7 +82,7 @@ scripts/macos/build-app.sh                        # -> artifacts/macos/SharpEmu.
 - Batch related changes, test once across the affected games plus the smoke set. Why: game runs are serialized.
 - Defaults on: safe fixes need no switch; experimental ones ship default-on with a `SHARPEMU_*=0` off-switch.
 - Verify NIDs/exports against the SDK and game imports; never invent an export. AnyPS5/Kyty are GPL: semantics only.
-- Keep CI green: before push run `uvx reuse lint`, Release build, full test; new files need an SPDX header or a
+- Keep CI green: before push run the REUSE lint (section 3), Release build, full test; new files need an SPDX header or a
   `REUSE.toml` entry; watch `gh run list -R sharpemu/sharpemu-mac --branch <branch>` after pushing.
 - Never `pgrep -f <text>` in a command that contains that text; wait on PIDs or files instead.
 - Disk: worktrees cost ~3 GB plus build output. Under 40 GB free (`df -h /System/Volumes/Data`) prune finished

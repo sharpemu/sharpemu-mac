@@ -732,6 +732,11 @@ internal static partial class MetalNative
 
         SendVoid(commandBuffer, Selector("commit"));
         SendVoid(commandBuffer, Selector("waitUntilCompleted"));
+        if (Send(commandBuffer, Selector("error")) is var failure and not 0)
+        {
+            throw new InvalidOperationException("Fixture texture fill failed: " + DescribeError(failure));
+        }
+
         return texture;
     }
 
