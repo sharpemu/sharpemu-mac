@@ -376,7 +376,7 @@ public interface IRenderHost
 
     // Whether a draw whose vertex or pixel program reads a flattened resource table may seal a replay basis: the host
     // replays such a draw by binding the sealed draw's upload of the table, which is only sound while that upload stands
-    // (the engine replays only with the same table words). A host that does not keep that rule answers false.
+    // (the engine calls TryReplayDraw only with the same table words). A host that does not keep that rule answers false.
     bool ReplaysTableDraws => false;
 
     // Draw repeat (DrawRepeat, RenderRecorder.Repeat.cs). The stream items the worker has finished plus the commands other
@@ -419,6 +419,16 @@ public interface IRenderHost
     // uploads again and binds by pushing that one descriptor.
     bool TryReplayDispatch(in PipelineHandle pipeline, in ShaderStageResources stage, bool replaceTable) => false;
 
+    // Whether a draw that differs from the sealed one only in the buffers or the flattened table of a stage that runs the program
+    // is offered to TryReplayDrawTables. The recording worker's rule: such a stage finds both through a table block.
+    bool RebindsReplayedStages(ShaderProgramInfo? program) =>
+        IsRecordingWorker && program?.Bindings is { UsesTableBlock: true, UsesPushData: true };
+
+    // Which draw the one after a TryReplayDrawTables is compared with: the replayed one, when the host keeps what that one
+    // bound, or still the sealed one, when it keeps that.
+    bool KeepsReboundDraw => false;
+
+    // vertexTable, pixelTable: the stages whose buffers or table differ from the sealed draw's.
     bool TryReplayDrawTables(in PipelineHandle pipeline, in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive,
         bool vertexTable, bool pixelTable) => false;
 

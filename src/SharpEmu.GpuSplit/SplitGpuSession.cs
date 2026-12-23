@@ -309,6 +309,12 @@ public sealed class SplitGpuSession : IDisposable
         SystemUi.Start();
         // MouseLook is read here: the launch's mouse settings, the capture wish to B, menu changes to B without a launcher.
         Input.Start();
+        // The guest's native memcpy and memset ask the GPU process's watches before they write under one.
+        if (GuestCopyWatchMap.Enabled)
+        {
+            GuestCopyWatchMap.Publish(_state.InterestMap);
+        }
+
         _globalsInstalled = true;
     }
 
@@ -1040,6 +1046,7 @@ public sealed class SplitGpuSession : IDisposable
 
         if (_globalsInstalled)
         {
+            GuestCopyWatchMap.Retract(_state.InterestMap);
             AgcBackendServices.ShaderHeaderObserver = null;
             TessellationRings.Observer = null;
             Gen5ShaderTranslator.FusedProgramObserver = null;

@@ -3011,6 +3011,10 @@ internal sealed partial class MetalRenderHost
     private bool _computeBarrierPending;
     private bool _nextDispatchMayOverlap;
     private long _guestDispatchesOverlapped;
+    private long _concurrentComputeBarriers;
+
+    /// <summary>Guest dispatches left beside the ones before them, and barriers recorded in concurrent compute encoders, for tests.</summary>
+    internal (long Overlapped, long Barriers) GuestDispatchOrder => (_guestDispatchesOverlapped, _concurrentComputeBarriers);
 
     public bool NextDispatchMayOverlap
     {
@@ -3054,6 +3058,7 @@ internal sealed partial class MetalRenderHost
             }
             else
             {
+                _concurrentComputeBarriers++;
                 MetalV2Native.SendMemoryBarrierScope(
                     encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
             }
@@ -3084,6 +3089,11 @@ internal sealed partial class MetalRenderHost
         if (_computeEncoder != 0 && (_computeEncoderConcurrent || !MetalV2Diagnostics.SkipSerialComputeBarriers))
         {
             _computeBarrierPending = false;
+            if (_computeEncoderConcurrent)
+            {
+                _concurrentComputeBarriers++;
+            }
+
             // A compute encoder has no render targets to order against, and Metal
             // rejects a scope that names them: validation fails the assertion rather
             // than ignoring the bit, which ends the process.

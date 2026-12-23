@@ -196,6 +196,7 @@ internal static class MetalWarmupView
                 $"Warmed {Math.Max(0, done - failed)} / Failed {failed}",
                 string.Create(CultureInfo.InvariantCulture,
                     $"{MetalShaderPrewarm.WorkerCount} workers / {seconds:F0} seconds"),
+                .. gate.TakesStartKey ? new[] { "The game starts when this is done. Hold Enter or Cross to start now." } : [],
             ],
             seconds);
     }

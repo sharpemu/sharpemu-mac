@@ -121,6 +121,131 @@ public sealed class MetalShaderPrewarmGateTests
         Assert.Equal(released, progress.Sample().LastWork);
     }
 
+    // SHARPEMU_SHADER_PREWARM_WAIT=<seconds>: an unattended run starts its game even when a prewarm takes far longer. The
+    // library and static phases that follow hold nobody again, and what is left goes on behind the game for a while.
+    [Fact]
+    public void TheWaitLimitLetsTheGameGoOnceForAll()
+    {
+        var gate = new MetalShaderPrewarmGate(disabled: false, waitLimit: TimeSpan.FromMilliseconds(400));
+        gate.Begin();
+        gate.SetTotal(2);
+        gate.SetRunning(true);
+        Assert.False(gate.InBackground);
+        var waiters = new[] { WaitOn(gate), WaitOn(gate) };
+        Assert.False(Task.WaitAny(waiters, Held) >= 0);
+        Assert.True(Task.WaitAll(waiters, Released));
+        Assert.True(gate.InBackground);
+        Assert.False(gate.IsRunning);
+        Assert.False(gate.IsHolding);
+
+        gate.SetTotal(5, MetalWarmupPhase.Libraries);
+        gate.SetRunning(true);
+        Assert.False(gate.IsRunning);
+        Assert.False(gate.IsHolding);
+        Assert.True(WaitOn(gate).Wait(Released));
+
+        Assert.False(gate.BackgroundSpent(TimeSpan.FromHours(1)));
+        Assert.True(gate.BackgroundSpent(TimeSpan.Zero));
+    }
+
+    // A prewarm the game waited for to its end never ran behind it: no budget stops what the default leaves for later
+    // (the linked computes).
+    [Fact]
+    public void AHeldPrewarmHasNoBackgroundBudget()
+    {
+        var gate = new MetalShaderPrewarmGate(disabled: false, waitLimit: TimeSpan.FromHours(1));
+        gate.Begin();
+        gate.SetRunning(true);
+        var waiter = WaitOn(gate);
+        Assert.False(waiter.Wait(Held));
+        gate.SetRunning(false);
+        Assert.True(waiter.Wait(Released));
+        Assert.False(gate.InBackground);
+        Assert.False(gate.BackgroundSpent(TimeSpan.Zero));
+    }
+
+    [Fact]
+    public void HoldingTheStartKeyLetsTheGameGo()
+    {
+        var down = false;
+        var gate = new MetalShaderPrewarmGate(disabled: false, startKeyDown: () => Volatile.Read(ref down));
+        gate.Begin();
+        gate.SetRunning(true);
+        Assert.False(gate.TakesStartKey);
+        var waiter = WaitOn(gate);
+        Assert.True(SpinWait.SpinUntil(() => gate.TakesStartKey, Released));
+        Assert.False(waiter.Wait(Held));
+        Volatile.Write(ref down, true);
+        // Not at the press: a tap in the window skips nothing.
+        Assert.False(waiter.Wait(Held));
+        Assert.True(waiter.Wait(Released));
+        Assert.True(gate.InBackground);
+        Assert.False(gate.TakesStartKey);
+    }
+
+    // The first phase's end lets its holder go; the library phase's holder still offers the key.
+    [Fact]
+    public void ALaterPhaseTakesTheStartKeyToo()
+    {
+        var gate = new MetalShaderPrewarmGate(disabled: false, startKeyDown: static () => false);
+        gate.Begin();
+        gate.SetRunning(true);
+        var waiter = WaitOn(gate);
+        Assert.True(SpinWait.SpinUntil(() => gate.TakesStartKey, Released));
+        gate.SetRunning(false);
+        Assert.True(waiter.Wait(Released));
+        Assert.False(gate.TakesStartKey);
+
+        gate.SetRunning(true);
+        waiter = WaitOn(gate);
+        Assert.True(SpinWait.SpinUntil(() => gate.TakesStartKey, Released), "the second hold takes no start key");
+        gate.Cancel();
+        Assert.True(waiter.Wait(Released));
+    }
+
+    [Fact]
+    public void OnlyAKeyPressedAndHeldDuringTheWaitStartsTheGame()
+    {
+        var key = default(MetalShaderPrewarmGate.StartKey);
+        static TimeSpan At(double seconds) => TimeSpan.FromSeconds(seconds);
+        Assert.False(key.Update(true, At(0)));
+        Assert.False(key.Update(true, At(5)));
+        Assert.False(key.Update(false, At(6)));
+        Assert.False(key.Update(true, At(7)));
+        Assert.False(key.Update(false, At(7.5)));
+        Assert.False(key.Update(true, At(8)));
+        Assert.False(key.Update(true, At(8.9)));
+        Assert.True(key.Update(true, At(9)));
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("", null)]
+    [InlineData("1", null)]
+    [InlineData("on", null)]
+    [InlineData("-5", null)]
+    [InlineData("0", 0)]
+    [InlineData("45", 45)]
+    public void TheWaitVariableIsAnOptOutOrALimit(string? value, int? seconds) =>
+        Assert.Equal(seconds is { } limit ? TimeSpan.FromSeconds(limit) : null, MetalShaderPrewarmGate.WaitLimit(value));
+
+    // Enter in the window counts; precompile-only never lets the game go, by neither way.
+    [Fact]
+    public void PrecompileOnlyTakesNeitherKeyNorLimit()
+    {
+        foreach (var (mode, takes) in new[] { (MetalPrecompileMode.Recorded, true), (MetalPrecompileMode.Exit, false) })
+        {
+            var gate = MetalShaderPrewarm.CreateGate(mode, takes ? null : "2");
+            gate.Begin();
+            gate.SetRunning(true);
+            var waiter = WaitOn(gate);
+            Assert.Equal(takes, SpinWait.SpinUntil(() => gate.TakesStartKey, TimeSpan.FromSeconds(3)));
+            Assert.False(waiter.IsCompleted);
+            gate.Cancel();
+            Assert.True(waiter.Wait(Released));
+        }
+    }
+
     private static Task WaitOn(MetalShaderPrewarmGate gate) =>
         Task.Run(() => gate.Wait("test", static () => false));
 }

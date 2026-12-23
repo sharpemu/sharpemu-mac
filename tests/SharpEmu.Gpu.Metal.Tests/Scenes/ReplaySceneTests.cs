@@ -740,6 +740,16 @@ public sealed class ReplaySceneTests(ITestOutputHelper output) : SceneTestBase(o
         Assert.True(refusedFields >= 1, "with the table replay off, the table program was not refused at capture");
     }
 
+    // SHARPEMU_METAL_V2_DRAW_BUFFER_REPLAY=0: a draw with a table of its own binds in full (else DrawBufferReplaySceneTests).
+    private sealed class CapturedTablesOnly : IDisposable
+    {
+        private readonly int _rebinds = SharpEmu.HLE.Diagnostics.LiveSwitches.DrawBufferReplay.Value;
+
+        public CapturedTablesOnly() => SharpEmu.HLE.Diagnostics.LiveSwitches.DrawBufferReplay.SetNow(0);
+
+        public void Dispose() => SharpEmu.HLE.Diagnostics.LiveSwitches.DrawBufferReplay.SetNow(_rebinds);
+    }
+
     // Per stripe: which table it reads (index into TableStripeColours' tables) and that table's colour.
     private static readonly (int Table, float R, float G, float B)[] TableStripes =
     [
@@ -807,6 +817,7 @@ public sealed class ReplaySceneTests(ITestOutputHelper output) : SceneTestBase(o
     {
         if (CreateReplayRig() is not { } probe) return;
         probe.Dispose();
+        using var captured = new CapturedTablesOnly();
         var with = DrawTableStripes(replay: true, tableReplay: true, flushAfterAReplay: false, out var replays, out _);
         var without = DrawTableStripes(replay: false, tableReplay: true, flushAfterAReplay: false, out var none, out _);
         var off = DrawTableStripes(replay: true, tableReplay: false, flushAfterAReplay: false, out var offReplays, out _);
@@ -826,6 +837,7 @@ public sealed class ReplaySceneTests(ITestOutputHelper output) : SceneTestBase(o
     {
         if (CreateReplayRig() is not { } probe) return;
         probe.Dispose();
+        using var captured = new CapturedTablesOnly();
         _ = DrawTableStripes(replay: true, tableReplay: true, flushAfterAReplay: true, out var replays, out var serialMisses);
         Assert.True(serialMisses >= 1, "no table draw replay was refused across a committed command buffer");
         Assert.True(replays >= 1, "no table draw was replayed before the flush");

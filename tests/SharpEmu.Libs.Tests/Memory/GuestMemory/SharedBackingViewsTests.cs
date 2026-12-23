@@ -294,10 +294,10 @@ public sealed class SharedBackingViewsTests
         Assert.True(host.FreeHole(baseAddress, hole));
     }
 
-    // A partial unmap maps the rest of the view again. Every page of it keeps the access it had, as the GPU memory page
-    // watches set it: no access while the GPU data is newer, read-only while CPU writes must be seen. A page that comes
-    // back read-write takes guest stores without a fault. Case 0 leaves a right part, 1 a part on each side of the hole,
-    // 2 a left part.
+    // Whether a partial unmap maps the rest of the view again or leaves it alone, every page of the rest keeps the access
+    // it had, as the GPU memory page watches set it: no access while the GPU data is newer, read-only while CPU writes must
+    // be seen. A page that comes back read-write takes guest stores without a fault. Case 0 leaves a right part, 1 a part
+    // on each side of the hole, 2 a left part.
     [NativePageProtectionTheory]
     [InlineData(0)]
     [InlineData(1)]
@@ -379,7 +379,7 @@ public sealed class SharedBackingViewsTests
             return;
         }
 
-        var host = new FailingHostViews(HostViewMemory.Create());
+        var host = new FailingHostViews(HostViewMemory.Create()) { UnmapsPartsOfViews = false };
         using var store = new SharedBackingViews(host, BackingSize);
         var hole = HoleSize(host);
         var baseAddress = ReserveFreeHole(host, hole);

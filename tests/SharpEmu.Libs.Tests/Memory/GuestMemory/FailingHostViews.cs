@@ -31,6 +31,7 @@ internal sealed class FailingHostViews : IHostViewMemory
     public FailingHostViews(IHostViewMemory inner)
     {
         _inner = inner;
+        UnmapsPartsOfViews = inner.UnmapsPartsOfViews;
     }
 
     public List<Op> Log { get; } = new();
@@ -51,6 +52,9 @@ internal sealed class FailingHostViews : IHostViewMemory
     public ulong PageSize => _inner.PageSize;
 
     public ulong Granularity => _inner.Granularity;
+
+    // Off for a test of the hosts that cannot: there the rest of a partly unmapped view is mapped again.
+    public bool UnmapsPartsOfViews { get; set; }
 
     public void FailNext(Op op, int afterCalls = 0, HostViewFailure failure = HostViewFailure.FixedMapFailed)
     {

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.ShaderCompiler.Resources;
@@ -94,6 +95,12 @@ internal sealed class DispatchChain
     private readonly List<GuestSpan> _recordImageWritten = new();
     private bool _recordImagesUnresolved;
     private GuestSpan _recordIndirect;
+    // The accesses of the group and of this dispatch that go through no buffer descriptor: device-address ranges (which
+    // all count as reads) and the indirect arguments. They stay ordered when descriptor accesses do not.
+    private readonly List<GuestSpan> _groupAddressed = new();
+    private readonly List<GuestSpan> _groupAddressedWritten = new();
+    private readonly List<GuestSpan> _recordAddressed = new();
+    private readonly List<GuestSpan> _recordAddressedWritten = new();
 
     /// <summary>
     /// Called after <see cref="NeedsHazardBarrier"/> for the same dispatch: whether it may still run beside the dispatches
@@ -105,7 +112,8 @@ internal sealed class DispatchChain
     /// and counted (<see cref="DispatchChainTally.OverlapsOrdered"/>, by cause in the report). An image meets another
     /// only where their data does (<see cref="OverlapImageSpans"/>), and two writes of the same buffer or image bytes that
     /// neither reads are not ordered (<see cref="OverlapWritesApart"/>), nor atomics against atomics on buffers both sides access
-    /// solely through atomics (<see cref="OverlapAtomicsApart"/>). SHARPEMU_DISPATCH_OVERLAP_HAZARDS=0 runs every
+    /// solely through atomics (<see cref="OverlapAtomicsApart"/>), nor, while <see cref="LiveSwitches.OverlapBuffersApart"/>
+    /// is on, any two accesses through buffer descriptors. SHARPEMU_DISPATCH_OVERLAP_HAZARDS=0 runs every
     /// marked dispatch beside the ones before it again.
     /// </summary>
     public bool KeepsOverlap(bool marked)
@@ -127,6 +135,18 @@ internal sealed class DispatchChain
         else if (_recordIndirect.Size != 0 && Overlaps(_recordIndirect, _groupWritten))
         {
             cause = OverlapCause.Indirect;
+        }
+        else if (BuffersApart)
+        {
+            // The rule of EndSegment: the guest put no wait or cache event between these dispatches, so it does not rely
+            // on their order for what their shaders do to buffers. A guest wait clears the mark (DispatchOverlap.Keeps),
+            // and the dispatch behind it takes a barrier against everything before it. An access by address is still
+            // ordered: a reader ran beside the copy that writes what its pointer names, and read the bytes from before it.
+            cause = Overlaps(_recordAddressed, _groupWritten) || Overlaps(_groupRecordTouched, _groupAddressedWritten)
+                    ? OverlapCause.BufferReadAfterWrite
+                : Overlaps(_groupRecordWritten, _groupAddressed) || Overlaps(_recordAddressedWritten, _groupTouched)
+                    ? OverlapCause.BufferWriteAfterRead
+                : OverlapCause.None;
         }
         else if (Overlaps(_groupRecordRead, _groupPlainWritten) || Overlaps(_groupRecordRead, _groupAtomic) ||
                  Overlaps(_groupRecordAtomic, _groupPlainWritten))
@@ -196,6 +216,10 @@ internal sealed class DispatchChain
     /// <summary>A dispatch recorded without the mark whose own ordering the host decides: kept in the group, never ending it.</summary>
     public void JoinOverlapGroup() => AddToGroup();
 
+    // SHARPEMU_DISPATCH_OVERLAP_BUFFERS_APART (live, on by default). It includes the two finer rules below: with either of
+    // them off, every buffer access is compared as before.
+    private static bool BuffersApart => LiveSwitches.OverlapBuffersApart.Value != 0 && OverlapWritesApart && OverlapAtomicsApart;
+
     internal static bool OverlapHazardsChecked { get; set; } =
         Environment.GetEnvironmentVariable("SHARPEMU_DISPATCH_OVERLAP_HAZARDS") != "0";
 
@@ -223,6 +247,8 @@ internal sealed class DispatchChain
         _groupRead.Clear();
         _groupPlainWritten.Clear();
         _groupAtomic.Clear();
+        _groupAddressed.Clear();
+        _groupAddressedWritten.Clear();
         _groupConservative = false;
         _groupReadImages = false;
         _groupWroteImages = false;
@@ -238,6 +264,8 @@ internal sealed class DispatchChain
         _groupRead.AddRange(_groupRecordRead);
         _groupPlainWritten.AddRange(_recordPlainWritten);
         _groupAtomic.AddRange(_groupRecordAtomic);
+        _groupAddressed.AddRange(_recordAddressed);
+        _groupAddressedWritten.AddRange(_recordAddressedWritten);
         _groupConservative |= _recordConservative;
         _groupReadImages |= _recordReadsImages;
         _groupWroteImages |= _recordWritesImages;
@@ -391,6 +419,8 @@ internal sealed class DispatchChain
         _groupRecordRead.Clear();
         _recordPlainWritten.Clear();
         _groupRecordAtomic.Clear();
+        _recordAddressed.Clear();
+        _recordAddressedWritten.Clear();
         _recordConservative = false;
         _recordReadsImages = false;
         _recordWritesImages = false;
@@ -556,8 +586,10 @@ internal sealed class DispatchChain
             _recordRead.Add(span);
             _groupRecordTouched.Add(span);
             _groupRecordRead.Add(span);
+            _recordAddressed.Add(span);
             if (range.Written)
             {
+                _recordAddressedWritten.Add(span);
                 _recordWritten.Add(span);
                 _groupRecordWritten.Add(span);
                 _recordPlainWritten.Add(span);
@@ -576,6 +608,7 @@ internal sealed class DispatchChain
             _recordRead.Add(_recordIndirect);
             _groupRecordTouched.Add(_recordIndirect);
             _groupRecordRead.Add(_recordIndirect);
+            _recordAddressed.Add(_recordIndirect);
             _recordArguments.Add(_recordIndirect);
         }
     }

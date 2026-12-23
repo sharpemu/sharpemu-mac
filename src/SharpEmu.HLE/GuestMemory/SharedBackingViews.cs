@@ -1263,6 +1263,9 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
     private bool TryUnmapSingleView(ulong address, ulong size, out bool holePreserved)
     {
         holePreserved = false;
+        // The host takes the range out of the view: the rest is never unmapped, so its page access stays, no guest access to
+        // it can miss the page watches, and process B's view table keeps it.
+        var inPlace = _host.UnmapsPartsOfViews && address % _host.PageSize == 0 && size % _host.PageSize == 0;
         var old = default(ViewRecord);
         lock (_lock)
         {
@@ -1277,7 +1280,11 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
                 {
                     old = record;
                     using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.SharedViewUnmapRecordRemoval))
-                        RemoveViewAtLocked(index);
+                    {
+                        if (inPlace) CutViewAtLocked(index, address, size);
+                        else RemoveViewAtLocked(index);
+                    }
+
                     PublishSnapshot();
                 }
             }
@@ -1288,31 +1295,42 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
             return false;
         }
 
-        // The rest of a partly unmapped view is mapped again, which would drop every access change made on its pages since
-        // the view was mapped (the GPU memory page watches, a guest mprotect): a write to a page whose GPU data is newer
-        // would then land without a fault, and the GPU bytes would later overwrite it. The access is read before the view
-        // goes and put back on each part right after it is mapped again (RestoreAccess).
-        var access = address != old.Address || size != old.Size ? _host.QueryAccess(old.Address, old.Size) : [];
+        // Elsewhere the rest of a partly unmapped view is mapped again, which would drop every access change made on its
+        // pages since the view was mapped (the GPU memory page watches, a guest mprotect): a write to a page whose GPU data
+        // is newer would then land without a fault, and the GPU bytes would later overwrite it. The access is read before
+        // the view goes and put back on each part right after it is mapped again (RestoreAccess).
+        var access = !inPlace && (address != old.Address || size != old.Size) ? _host.QueryAccess(old.Address, old.Size) : [];
         bool unmapped;
         GuestMemoryProfile.RecordUnmapSizes(size, old.Size, address - old.Address,
             old.Address + old.Size - address - size);
         try
         {
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.SharedViewUnmapNativeCall))
-                unmapped = _host.UnmapView(old.Address, old.Size);
+                unmapped = inPlace ? _host.UnmapView(address, size) : _host.UnmapView(old.Address, old.Size);
         }
         catch (Exception error)
         {
             lock (_lock)
             {
+                if (inPlace) RemovePartBehindLocked(old, address, size);
                 SetViewLocked(old); // attempted scope retained, not a physical mapping assertion
                 _cleanupFailure = error; _disposeRequested = true; PublishSnapshot();
             }
             throw;
         }
-        if (!unmapped) { RestoreViewRecord(old); return false; }
+        if (!unmapped)
+        {
+            lock (_lock)
+            {
+                if (inPlace) RemovePartBehindLocked(old, address, size);
+                SetViewLocked(old);
+                PublishSnapshot();
+            }
 
-        if (address == old.Address && size == old.Size)
+            return false;
+        }
+
+        if (inPlace || (address == old.Address && size == old.Size))
         {
             holePreserved = true;
             return true;
@@ -2030,6 +2048,38 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
         _viewTable?.Unmap(removed.Address, removed.Size);
     }
 
+    // Takes [address, address + size) out of a view that contains it; what is left on each side becomes a view of its own.
+    // The view table loses only the range, in one change.
+    private void CutViewAtLocked(int index, ulong address, ulong size)
+    {
+        var old = _views.Values[index];
+        CountChunkViews(old, -1);
+        NoteViewChangeLocked(old);
+        _views.RemoveAt(index);
+        if (address != old.Address)
+        {
+            var left = old with { Size = address - old.Address };
+            _views.Add(left.Address, left);
+            CountChunkViews(left, 1);
+        }
+
+        var end = address + size;
+        if (end != old.Address + old.Size)
+        {
+            var right = old with { Address = end, Size = old.Address + old.Size - end, Offset = old.Offset + (end - old.Address) };
+            _views.Add(right.Address, right);
+            CountChunkViews(right, 1);
+        }
+
+        _viewTable?.Unmap(address, size);
+    }
+
+    // Before a cut view's record comes back whole: the part in front has the view's own address and is replaced by it.
+    private void RemovePartBehindLocked(in ViewRecord old, ulong address, ulong size)
+    {
+        if (address + size != old.Address + old.Size) RemoveViewAtLocked(_views.IndexOfKey(address + size));
+    }
+
     private void CountChunkViews(ViewRecord record, int delta)
     {
         if (_chunkViews is null || record.Size == 0 || record.Offset >= Size) return;
@@ -2258,15 +2308,6 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
     {
         var remainder = value % alignment;
         return remainder == 0 ? value : value + (alignment - remainder);
-    }
-
-    private void RestoreViewRecord(ViewRecord record)
-    {
-        lock (_lock)
-        {
-            SetViewLocked(record);
-            PublishSnapshot();
-        }
     }
 
     private void RestoreViewMapping(ViewRecord record)

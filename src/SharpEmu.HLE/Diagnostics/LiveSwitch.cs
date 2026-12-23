@@ -274,6 +274,12 @@ public static class LiveSwitches
     // The background shader precompile's planned units wait while the frame has no room for them (MetalStaticPrecompile).
     public static readonly LiveSwitch PrecompileYield = Add(Flag("SHARPEMU_SHADER_PRECOMPILE_YIELD"));
 
+    // Dispatches with no wait between them share a buffer without an order (DispatchChain.KeepsOverlap).
+    public static readonly LiveSwitch OverlapBuffersApart = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_BUFFERS_APART"));
+
+    // A draw with other buffers or another table than the sealed one replays with them bound again (MetalRenderHost.Replay.cs).
+    public static readonly LiveSwitch DrawBufferReplay = Add(Flag("SHARPEMU_METAL_V2_DRAW_BUFFER_REPLAY"));
+
     // Whether a mesh draw whose counts the GPU writes may run cached meshlets (MetalRenderHost.IndirectMeshlets.cs).
     public static readonly LiveSwitch IndirectMeshlets = Add(Flag("SHARPEMU_METAL_V2_INDIRECT_MESHLETS"));
 
@@ -281,6 +287,11 @@ public static class LiveSwitches
     public static readonly LiveSwitch OverlayHz = Add(new LiveSwitch("SHARPEMU_OVERLAY_HZ", LiveOwner.Immediate, "1..60",
         ParseOverlayHzEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_OVERLAY_HZ")),
         ParseOverlayHz, static value => value.ToString(CultureInfo.InvariantCulture)));
+
+    // The ACM reverb runs beside the guest thread that starts its batch instead of in the job call (AcmReverbBatches).
+    public static readonly LiveSwitch AcmReverbThread = Add(new LiveSwitch("SHARPEMU_ACM_REVERB_THREAD", LiveOwner.Immediate, "0|1",
+        ParseFlagEnvironment("SHARPEMU_ACM_REVERB_THREAD", Environment.GetEnvironmentVariable("SHARPEMU_ACM_REVERB_THREAD")),
+        ParseFlag, static value => value != 0 ? "1" : "0"));
 
     /// <summary>The delay probe's sites (<see cref="DiagDelay"/>), named delay.&lt;site&gt;; values in microseconds.</summary>
     public static readonly LiveSwitch[] Delays = CreateDelays();

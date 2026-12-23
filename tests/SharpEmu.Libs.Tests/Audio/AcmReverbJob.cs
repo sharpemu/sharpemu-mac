@@ -425,10 +425,13 @@ internal sealed class AcmReverbJob
         }
     }
 
-    /// <summary>Runs one block through the export, or through the given implementation.</summary>
-    public int Run(Func<CpuContext, int>? export = null)
+    /// <summary>
+    /// Runs one block through the export, or through the given implementation; with <paramref name="batchInfo"/> as a job
+    /// of the batch built there.
+    /// </summary>
+    public int Run(Func<CpuContext, int>? export = null, ulong batchInfo = 0)
     {
-        Context[CpuRegister.Rdi] = 0;
+        Context[CpuRegister.Rdi] = batchInfo;
         Context[CpuRegister.Rsi] = 1;
         Context[CpuRegister.Rdx] = _inputDescriptor;
         Context[CpuRegister.Rcx] = (ulong)_outputCount;
@@ -437,6 +440,14 @@ internal sealed class AcmReverbJob
         Context[CpuRegister.Rsp] = _stack;
         return (export ?? AcmExports.AcmConvReverbSharedInput)(Context);
     }
+
+    /// <summary>The job call's request, as the export reads it.</summary>
+    public AcmReverbRequest Request() =>
+        AcmReverbRequest.Read(Context, _inputDescriptor, (uint)_outputCount, _impulseDescriptors, _gains, _outputDescriptors)
+            ?? throw new InvalidOperationException("The job has no arguments.");
+
+    /// <summary>Points a filter channel's impulse entry at address 0, which only the running job finds out.</summary>
+    public void LoseFilter(int output, int channel) => WriteUInt64(Outputs[output].ImpulseEntries[channel], 0);
 
     private float NextSample() => (float)((_random.NextDouble() * 2) - 1);
 

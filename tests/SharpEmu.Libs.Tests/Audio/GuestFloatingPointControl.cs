@@ -32,6 +32,7 @@ internal sealed class GuestFloatingPointControl : IDisposable
     private GuestFloatingPointControl(bool roundDown)
     {
         Assert.Equal(0, fegetenv(_saved));
+        Assert.False(SubnormalsReadAsZero(), "An earlier test left this thread under the guest's control.");
         var guest = (byte[])_saved.Clone();
         if (RuntimeInformation.ProcessArchitecture == Architecture.X64)
         {
@@ -56,17 +57,17 @@ internal sealed class GuestFloatingPointControl : IDisposable
     /// <summary>Enters the guest's control on this thread; dispose on the same thread to leave it.</summary>
     public static GuestFloatingPointControl Enter(bool roundDown = false) => new(roundDown);
 
-    /// <summary>True when a subnormal operand reads as zero, the effect the tests rely on.</summary>
-    public static bool SubnormalsReadAsZero()
-    {
-        var subnormal = Opaque(BitConverter.UInt32BitsToSingle(0x0000_2000));
-        return subnormal * Opaque(BitConverter.UInt32BitsToSingle(0x7780_0000)) == 0f;
-    }
+    /// <summary>
+    /// True when a subnormal operand reads as zero, the effect the tests rely on. The bits go through an opaque integer:
+    /// the JIT runs on the calling thread, and a subnormal constant it folds under the guest's control becomes zero for good.
+    /// </summary>
+    public static bool SubnormalsReadAsZero() =>
+        BitConverter.UInt32BitsToSingle(Opaque(0x0000_2000)) * BitConverter.UInt32BitsToSingle(Opaque(0x7780_0000)) == 0f;
 
     public void Dispose() => Assert.Equal(0, fesetenv(_saved));
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    private static float Opaque(float value) => value;
+    private static uint Opaque(uint value) => value;
 
     [DllImport("libSystem.dylib")]
     private static extern int fegetenv(byte[] environment);

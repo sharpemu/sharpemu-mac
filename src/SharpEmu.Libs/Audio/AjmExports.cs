@@ -127,8 +127,9 @@ public static partial class AjmExports
         }
     }
 
-    // Instance, codec and memory teardown first waits for the started batches, which may still use them.
-    private static void WaitForStartedBatches()
+    // Instance, codec and memory teardown, and the runtime's before it unmaps guest memory, first waits for the started
+    // batches, which may still use them.
+    internal static void WaitForStartedBatches()
     {
         foreach (var batch in RunningBatches.Values)
         {

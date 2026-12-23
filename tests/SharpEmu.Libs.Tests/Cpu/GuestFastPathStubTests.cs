@@ -4,6 +4,7 @@
 using SharpEmu.Core.Cpu.Native;
 using SharpEmu.Core.Cpu.Native.Platform;
 using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.LibcStdio;
 using SharpEmu.Libs.Tests.Agc;
@@ -954,12 +955,99 @@ public sealed unsafe class GuestFastPathBlockStubTests
         }
     }
 
+    /// <summary>
+    /// The test in front of a copy of a page or more (GuestCopyWatchMap): any watched page under the destination, and
+    /// only one under it, sends the copy to the managed export before a byte is written.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MemoryStubs_LeaveADestinationUnderAWatchToTheManagedExport(bool memset)
+    {
+        if (!CanRunStubs())
+        {
+            return;
+        }
+
+        const int page = 4096, pages = 200;
+        byte* region = null;
+        for (var hint = 0x10_0000_0000UL; region == null && hint < TrackerLayout.SpaceBytes; hint += 0x10_0000_0000UL)
+        {
+            region = (byte*)HostMemory.Alloc((void*)hint, 2 * pages * page, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_READWRITE);
+        }
+
+        Assert.True(region != null && (ulong)region + 2 * pages * page <= TrackerLayout.SpaceBytes, "no free pages below the tracked space");
+        // One bit per page of the whole tracked space, as both maps have it; only the touched pages cost memory.
+        var map = (ulong*)HostMemory.Alloc(null, (nuint)(TrackerLayout.SpaceBytes >> 15), HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_READWRITE);
+        var cell = (nint*)NativeMemory.AllocZeroed((nuint)sizeof(nint));
+        Assert.True(map != null);
+        try
+        {
+            using var stub = new MemoryCopyStub(memset, (nint)cell);
+            var source = region + pages * page;
+            new Span<byte>(source, pages * page).Fill(0x5A);
+            var argument = memset ? (byte*)0x5A : source;
+            var first = (ulong)region >> 12;
+            // Page 57 starts another word of the map, or the ones around it do: every bit position is used.
+            foreach (var (offset, length) in new[]
+            {
+                (0, page), (0, page + 1), (1, page), (page - 1, page), (3 * page, 5 * page), (0x123, 70 * page), (0, 199 * page),
+            })
+            {
+                var destination = region + offset;
+                var last = (offset + length - 1) / page;
+                for (var watched = -1; watched < pages; watched++)
+                {
+                    *cell = (nint)map;
+                    var bit = first + (ulong)Math.Max(watched, 0);
+                    map[bit >> 6] = watched < 0 ? 0 : 1UL << (int)(bit & 63);
+                    new Span<byte>(region, pages * page).Clear();
+                    var hit = watched >= offset / page && watched <= last;
+                    Assert.Equal(hit ? MemoryCopySlowPathMarker : (ulong)destination, stub.Call(destination, argument, (nuint)length));
+                    Assert.Equal(hit ? -1 : offset, new ReadOnlySpan<byte>(region, pages * page).IndexOf((byte)0x5A));
+                    Assert.Equal(hit ? 0 : length, new ReadOnlySpan<byte>(region, pages * page).Count((byte)0x5A));
+                    if (hit)
+                    {
+                        // No map published: the copy runs, whatever a map would say.
+                        *cell = 0;
+                        Assert.Equal((ulong)destination, stub.Call(destination, argument, (nuint)length));
+                    }
+
+                    map[bit >> 6] = 0;
+                }
+            }
+
+            // A shorter copy is not tested.
+            *cell = (nint)map;
+            map[first >> 6] = 1UL << (int)(first & 63);
+            Assert.Equal((ulong)region, stub.Call(region, argument, page - 1));
+            // Nor one outside the tracked space, for which the map has no bits.
+            var outside = (byte*)NativeMemory.AlignedAlloc(2 * page, page);
+            try
+            {
+                Assert.True((ulong)outside >= TrackerLayout.SpaceBytes, "the heap lies below the tracked space");
+                Assert.Equal((ulong)outside, stub.Call(outside, argument, 2 * page));
+                Assert.Equal(-1, new ReadOnlySpan<byte>(outside, 2 * page).IndexOfAnyExcept((byte)0x5A));
+            }
+            finally
+            {
+                NativeMemory.AlignedFree(outside);
+            }
+        }
+        finally
+        {
+            NativeMemory.Free(cell);
+            _ = HostMemory.Free(map, 0, HostMemory.MEM_RELEASE);
+            _ = HostMemory.Free(region, 0, HostMemory.MEM_RELEASE);
+        }
+    }
+
     /// <summary>The memcpy stub called with the platform (SysV) convention the guest uses.</summary>
     private sealed class MemoryCopyStub : IDisposable
     {
         private readonly byte* _page;
 
-        public MemoryCopyStub(bool memset = false)
+        public MemoryCopyStub(bool memset = false, nint watchCell = 0)
         {
             _page = (byte*)HostMemory.Alloc(
                 null,
@@ -968,15 +1056,15 @@ public sealed unsafe class GuestFastPathBlockStubTests
                 HostMemory.PAGE_EXECUTE_READWRITE);
             Assert.True(_page != null);
 
-            // Fallback at +0x100: mov rax, marker / ret.
-            _page[0x100] = 0x48;
-            _page[0x101] = 0xB8;
-            *(ulong*)(_page + 0x102) = MemoryCopySlowPathMarker;
-            _page[0x10A] = 0xC3;
+            // Fallback at +0x400: mov rax, marker / ret.
+            _page[0x400] = 0x48;
+            _page[0x401] = 0xB8;
+            *(ulong*)(_page + 0x402) = MemoryCopySlowPathMarker;
+            _page[0x40A] = 0xC3;
 
-            var stub = memset
-                ? DirectExecutionBackend.EmitGuestRosettaMemorySetStub((nint)(_page + 0x100))
-                : DirectExecutionBackend.EmitGuestRosettaMemoryCopyStub((nint)(_page + 0x100));
+            var stub = DirectExecutionBackend.EmitGuestFastPathStub(
+                memset ? DirectExecutionBackend.GuestFastPathStub.MemorySet : DirectExecutionBackend.GuestFastPathStub.MemoryCopy,
+                0, (nint)(_page + 0x400), watchCell);
             for (var i = 0; i < stub.Count; i++)
             {
                 _page[i] = stub[i];

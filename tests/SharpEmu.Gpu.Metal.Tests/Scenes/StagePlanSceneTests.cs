@@ -39,6 +39,8 @@ public sealed class StagePlanSceneTests(ITestOutputHelper output) : SceneTestBas
             _rig = rig;
             rig.Host.StagePlanEnabled = plan;
             rig.Host.StagePlanVerify = plan;
+            // A replayed draw prepares no stage and never asks the plan: every draw here is bound in full.
+            rig.Host.DrawReplayEnabled = false;
             _target = rig.ColorTarget(Width, Width, 16, 0xFF);
             _state = new SceneState(Width, Width).ColorTarget(0, _target, Width, Width, format: 14, numberType: 7);
         }

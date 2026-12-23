@@ -678,6 +678,19 @@ internal sealed class RecordingRenderHost : IRenderHost
         return AcceptDrawReplay;
     }
 
+    public bool RebindsReplayedStages { get; set; }
+
+    public bool KeepsReboundDraw { get; set; }
+
+    bool IRenderHost.RebindsReplayedStages(ShaderProgramInfo? program) => RebindsReplayedStages;
+
+    bool IRenderHost.TryReplayDrawTables(in PipelineHandle pipeline, in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive,
+        bool vertexTable, bool pixelTable)
+    {
+        Calls.Add($"replay_rebound vertex={vertexTable} pixel={pixelTable}");
+        return AcceptDrawReplay;
+    }
+
     void IRenderHost.SealDispatchReplay() => Calls.Add("seal_dispatch");
 
     bool IRenderHost.TryReplayDispatch(in PipelineHandle pipeline, in ShaderStageResources stage, bool replaceTable)

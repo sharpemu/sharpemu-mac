@@ -335,7 +335,8 @@ internal static class MetalStaticPrecompile
         }
 
         Volatile.Write(ref _threads, threads);
-        _measuresHeadroom = !hold;
+        // A held one needs it too once the game was let go early (MetalShaderPrewarmGate.InBackground).
+        _measuresHeadroom = true;
         foreach (var thread in threads)
         {
             thread.Start();
@@ -445,9 +446,25 @@ internal static class MetalStaticPrecompile
         }
 
         var lastReport = Stopwatch.GetTimestamp();
-        Func<bool> planWaits = hold ? static () => false : MustYield;
+        Func<bool> planWaits = hold ? static () => MetalShaderPrewarm.Gate.InBackground && MustYield() : MustYield;
+        var lowered = !hold;
         while (!_stopping)
         {
+            // The game was let go early: what the hold was for goes on behind it, for as long as the prewarm does.
+            if (hold && MetalShaderPrewarm.Gate.InBackground)
+            {
+                if (MetalShaderPrewarm.BackgroundSpent())
+                {
+                    break;
+                }
+
+                if (!lowered)
+                {
+                    lowered = true;
+                    MetalCompileThread.ApplyToCurrent(HostThreadQos.Utility);
+                }
+            }
+
             if (!hold && (Volatile.Read(ref _stored) >= _budget ||
                           _startBytes + Interlocked.Read(ref _storedBytes) >= archive.Budget * ArchiveShare))
             {

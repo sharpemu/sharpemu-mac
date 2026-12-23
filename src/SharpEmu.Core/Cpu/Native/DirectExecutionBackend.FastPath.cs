@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
 
 using SharpEmu.Core.Cpu.Native.Platform;
 
@@ -302,8 +303,8 @@ public sealed unsafe partial class DirectExecutionBackend
 
 		var code = AsInstalled(kind is GuestFastPathStub.ClockGettime or GuestFastPathStub.GetTimeOfDay or GuestFastPathStub.ProcessTimeMicroseconds
 			? EmitGuestClockStub(kind, _clockStubTargets!.Value, fallbackTrampoline)
-			: EmitGuestFastPathStub(kind, _fastPathBlockTlsIndex, fallbackTrampoline));
-		var stubAllocationSize = 256u;
+			: EmitGuestFastPathStub(kind, _fastPathBlockTlsIndex, fallbackTrampoline, GuestCopyWatchMap.Enabled ? GuestCopyWatchMap.CellAddress : 0));
+		var stubAllocationSize = FastPathStubAllocationSize;
 		if (code.Count > stubAllocationSize)
 		{
 			ReportOversizedStub(nid, code.Count, stubAllocationSize);
@@ -336,9 +337,15 @@ public sealed unsafe partial class DirectExecutionBackend
 		{
 			_nativeConstantThunkCount++;
 		}
+		else if (kind is GuestFastPathStub.MemoryCopy or GuestFastPathStub.MemorySet)
+		{
+			GuestCopyWatchMap.PublishLocal();
+		}
 
 		return true;
 	}
+
+	internal const uint FastPathStubAllocationSize = 512;
 
 	/// <summary>
 	/// Emits one fast-path stub. The stubs obey the SysV ABI the guest calls
@@ -347,19 +354,19 @@ public sealed unsafe partial class DirectExecutionBackend
 	/// register - including the incoming RAX that carries the variadic vector
 	/// count - is restored before jumping to the trampoline.
 	/// </summary>
+	/// <param name="copyWatchCell">The cell of <see cref="GuestCopyWatchMap"/>, or 0 for copies that test no map.</param>
 	internal static List<byte> EmitGuestFastPathStub(
 		GuestFastPathStub kind,
 		uint blockTlsIndex,
-		nint fallbackTrampoline)
+		nint fallbackTrampoline,
+		nint copyWatchCell = 0)
 	{
-		if (kind == GuestFastPathStub.MemoryCopy)
+		if (kind is GuestFastPathStub.MemoryCopy or GuestFastPathStub.MemorySet)
 		{
-			return EmitGuestRosettaMemoryCopyStub(fallbackTrampoline);
-		}
-
-		if (kind == GuestFastPathStub.MemorySet)
-		{
-			return EmitGuestRosettaMemorySetStub(fallbackTrampoline);
+			var copy = kind == GuestFastPathStub.MemoryCopy
+				? EmitGuestRosettaMemoryCopyStub(fallbackTrampoline)
+				: EmitGuestRosettaMemorySetStub(fallbackTrampoline);
+			return copyWatchCell == 0 ? copy : WithCopyWatchTest(copy, fallbackTrampoline, copyWatchCell);
 		}
 
 		if (kind == GuestFastPathStub.ConstantZero)
