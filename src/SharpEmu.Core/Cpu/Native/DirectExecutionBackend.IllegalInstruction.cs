@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers.Binary;
+using System.Security.Cryptography;
 using System.Threading;
 using Iced.Intel;
 using SharpEmu.Core.Cpu.Emulation;
+using SharpEmu.Core.Loader;
 
 namespace SharpEmu.Core.Cpu.Native;
 
@@ -15,7 +17,8 @@ namespace SharpEmu.Core.Cpu.Native;
 // one of these extensions it raises #UD instead of executing the opcode; without this the title
 // simply aborts. Here we decode the faulting instruction, evaluate it against the trapped register
 // and memory state, write the result back into the CONTEXT, step RIP past the instruction and ask
-// the OS to continue. Only the register-only BMI/ABM forms are handled; anything else returns false
+// the OS to continue. RDPID and RDSEED, which Zen 2 has and Rosetta 2 refuses, are handled the same
+// way. Only the register-only forms are handled; anything else returns false
 // and falls through to the existing diagnostics unchanged, so this can never mis-handle an opcode it
 // does not fully model.
 public sealed partial class DirectExecutionBackend
@@ -75,7 +78,7 @@ public sealed partial class DirectExecutionBackend
         if (Interlocked.Exchange(ref _bmiSoftwareFallbackAnnounced, 1) == 0)
         {
             Console.Error.WriteLine(
-                "[LOADER][INFO] Host lacks a BMI/ABM extension used by the guest; " +
+                $"[LOADER][INFO] Host lacks an extension used by the guest (first {instruction.Mnemonic} at 0x{rip:X16}); " +
                 "emulating those instructions in software.");
         }
 
@@ -211,6 +214,25 @@ public sealed partial class DirectExecutionBackend
                 result = instruction.Mnemonic == Mnemonic.Pdep
                     ? BmiInstructionEmulator.Pdep(packSrc, packMask, size)
                     : BmiInstructionEmulator.Pext(packSrc, packMask, size);
+                return true;
+
+            // The guest CPU number, as a rewritten or trapped RDTSCP reports it in ECX.
+            case Mnemonic.Rdpid:
+                result = RdtscRewrite.GuestTscAux();
+                return true;
+
+            case Mnemonic.Rdseed:
+                Span<byte> seed = stackalloc byte[sizeof(ulong)];
+                RandomNumberGenerator.Fill(seed);
+                result = BinaryPrimitives.ReadUInt64LittleEndian(seed);
+                if (size == GprOperandSize.Bits32)
+                {
+                    result = (uint)result;
+                }
+
+                // CF reports a delivered value; OF, SF, ZF, AF and PF are cleared.
+                eflags = (eflags & ~0x8D5u) | 1;
+                flagsChanged = true;
                 return true;
 
             default:

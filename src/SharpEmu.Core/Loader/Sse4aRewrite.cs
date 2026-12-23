@@ -32,7 +32,8 @@ internal static class Sse4aRewrite
 
     // The forms the fault-time recovery takes.
     internal static bool CanRewrite(in Instruction instruction) =>
-        instruction.Code is Code.Extrq_xmm_xmm or Code.Extrq_xmm_imm8_imm8 or Code.Insertq_xmm_xmm_imm8_imm8;
+        instruction.Code is Code.Extrq_xmm_xmm or Code.Extrq_xmm_imm8_imm8 or Code.Insertq_xmm_xmm_imm8_imm8 or
+            Code.Insertq_xmm_xmm;
 
     internal static IList<Instruction> Expand(IList<Instruction> instructions)
     {
@@ -73,6 +74,10 @@ internal static class Sse4aRewrite
         if (instruction.Code == Code.Insertq_xmm_xmm_imm8_imm8)
         {
             EmitInsert(a, instruction);
+        }
+        else if (instruction.Code == Code.Insertq_xmm_xmm)
+        {
+            EmitRegisterInsert(a, instruction);
         }
         else
         {
@@ -138,5 +143,29 @@ internal static class Sse4aRewrite
         a.and(rax, rdx);
         a.or(rax, rcx);
         a.movq(destination, rax);
+    }
+
+    // The register form: the field length is in the source's bits 69:64 and the index in bits 77:72. A shift takes its
+    // count modulo 64, so -length shifts by 64 - length and length 0 keeps all 64 bits.
+    private static void EmitRegisterInsert(Assembler a, in Instruction instruction)
+    {
+        var destination = new AssemblerRegisterXMM(instruction.Op0Register);
+        var source = new AssemblerRegisterXMM(instruction.Op1Register);
+        a.pextrq(rdx, source, 1);
+        a.mov(ecx, edx);
+        a.neg(ecx);
+        a.mov(rax, -1L);
+        a.shr(rax, cl);
+        a.movq(rcx, source);
+        a.and(rcx, rax);
+        a.shr(edx, 8);
+        a.xchg(rcx, rdx);
+        a.shl(rdx, cl);
+        a.shl(rax, cl);
+        a.not(rax);
+        a.movq(rcx, destination);
+        a.and(rcx, rax);
+        a.or(rcx, rdx);
+        a.movq(destination, rcx);
     }
 }
