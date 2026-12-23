@@ -2808,6 +2808,11 @@ internal sealed partial class MetalImageCache
             image.NoteLayerWrite(range.BaseLayer, layerCount);
         }
 
+        if (fullImage)
+        {
+            image.NoteHoldsClear();
+        }
+
         NoteLinearGpuWrite(image);
         image.GpuWriteSerial = _owner.CurrentSerial;
     }
@@ -2919,6 +2924,11 @@ internal sealed partial class MetalImageCache
 
         // Every level and layer (the range above).
         CompleteKernelWriteLocked(image);
+        if (!description.HasStencil)
+        {
+            image.NoteHoldsClear();
+        }
+
         return true;
     }
 

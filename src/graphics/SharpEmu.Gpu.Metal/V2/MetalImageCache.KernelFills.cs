@@ -118,6 +118,7 @@ internal sealed partial class MetalImageCache
         }
 
         CompleteKernelWriteLocked(image);
+        image.NoteHoldsClear();
         return true;
     }
 

@@ -1153,6 +1153,7 @@ internal sealed class MetalCachedImage : IDisposable
         }
 
         _publishedCount = 0;
+        HoldsClear = false;
         GpuWriteSequence = Interlocked.Increment(ref _gpuWriteCounter);
         _priorWholeWriteSequence = _wholeWriteSequence;
         _wholeWriteSequence = GpuWriteSequence;
@@ -1167,6 +1168,15 @@ internal sealed class MetalCachedImage : IDisposable
             Epochs?.NoteBindingChanged();
         }
     }
+
+    /// <summary>
+    /// The newest GPU write of the image cleared all of it: every texel holds one value, which is the same bytes
+    /// through any layout of that element size (MetalImageCache.AliasNoise.cs).
+    /// </summary>
+    public bool HoldsClear { get; private set; }
+
+    /// <summary>After <see cref="MarkGpuModified(bool)"/>, for a write that cleared the whole image.</summary>
+    public void NoteHoldsClear() => HoldsClear = true;
 
     /// <summary>Records that <c>[start, end)</c> of this image now also sits in guest memory.</summary>
     public void MarkPublished(ulong start, ulong end)

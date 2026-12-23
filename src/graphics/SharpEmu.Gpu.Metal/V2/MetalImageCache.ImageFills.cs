@@ -145,6 +145,7 @@ internal sealed partial class MetalImageCache
         _owner.ClearTextureDepthStencil(
             image.Texture, shape.PixelFormat, in range, shape.Width, shape.Height, depth, 0, clearDepth: true, clearStencil: false);
         CompleteKernelWriteLocked(image);
+        image.NoteHoldsClear();
         fallback = null;
         return true;
     }

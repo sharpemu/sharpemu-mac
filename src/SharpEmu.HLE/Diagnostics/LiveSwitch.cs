@@ -237,6 +237,10 @@ public static class LiveSwitches
     // A GPU-written image publishes only what the loss of part of it needs (MetalImageCache.ReplacedRuns.cs).
     public static readonly LiveSwitch ReplacedRuns = Add(Flag("SHARPEMU_METAL_V2_REPLACED_RUNS"));
 
+    // A write over part of an image laid out differently does not take that image's bytes
+    // (MetalImageCache.AliasNoise.cs).
+    public static readonly LiveSwitch AliasNoiseRuns = Add(Flag("SHARPEMU_METAL_V2_ALIAS_NOISE_RUNS"));
+
     // The corners of a full-screen draw whose program fetches them are read before its pass, so that the pass need not
     // load a target the draw overwrites (MetalRenderHost.UpcomingPositions.cs).
     public static readonly LiveSwitch FetchedPositions = Add(Flag("SHARPEMU_METAL_V2_FETCHED_POSITIONS"));

@@ -956,6 +956,21 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 }
 
                 var (dirtyStart, dirtyEnd) = image.OverlapWithin(sharedStart, sharedSize);
+                var noise = takesGpuOwnership && !keepsDepthPlane && IsNoiseToWriter(in image.Description, other);
+                var otherOwnsRun = noise && !other.StaleOverlaps(otherStart, otherEnd);
+                if (noise && TryGiveUpReplacedRun(other, image, otherStart, otherEnd, replacesPadding: true))
+                {
+                    // Bytes the write cannot read as anything but noise (MetalImageCache.AliasNoise.cs).
+                    other.MarkCpuDirty(MetalImageDirtyCause.AliasWrite, otherStart, otherEnd);
+                    KeepTexelsOverNoise(image, dirtyStart, dirtyEnd, otherOwnsRun);
+                    _aliasWritesDiscarded++;
+                    _aliasLayoutSkips++;
+                    _aliasNoiseRuns++;
+                    _aliasNoiseBytes += (long)sharedSize;
+                    ClassifyAlias("layout-skip-run", image, other, sharedSize);
+                    continue;
+                }
+
                 var declined = MetalAliasFallbackReason.None;
                 if (takesGpuOwnership && TryHandOverAliasRun(other, otherStart, otherEnd, out declined))
                 {
@@ -996,6 +1011,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     // and the other keeps nothing outside the run, so its contents are dropped instead of
                     // going out through guest memory and back in. The trailing ownership step below still
                     // runs for it.
+                    if (noise)
+                    {
+                        KeepTexelsOverNoise(image, dirtyStart, dirtyEnd, otherOwnsRun);
+                    }
+
                     _aliasWritesDiscarded++;
                     _aliasLayoutSkips++;
                     ClassifyAlias("layout-skip-whole", image, other, sharedSize);
