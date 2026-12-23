@@ -662,7 +662,8 @@ internal sealed partial class ShaderProgramCache
         _compiler = compiler;
         _host = host;
         _readGuestWord = ReadGuestWord;
-        _prepareGuestWordReads = host.PrepareGuestWordReads;
+        _prepareGuestWordReads = PrepareGuestWordReads;
+        _levelReader = host as MaterializationProgram.ILevelReader;
         _readCleanGuestWord = ReadCleanGuestWord;
         _readResidentGuestBytes = ReadResidentGuestBytes;
         _prefetchResidentGuestBytes = PrefetchEnabled ? _readResidentGuestBytes : null;

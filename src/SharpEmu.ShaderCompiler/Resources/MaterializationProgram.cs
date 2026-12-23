@@ -246,10 +246,16 @@ internal sealed partial class MaterializationProgram
                     for (var i = run.Start + 1; i < run.End; i++) addresses[i] = address + (uint)offsets[i];
             }
 
-            // A recording evaluation (ReadProof) must note every word, which neither the host's level reader nor a linear
-            // store does: it takes the word loops below.
-            if (runs.Length > 1 && !scratch.Recording && LevelReader(inputs) is { } reader &&
-                reader.TryLevel(runs, addresses, targets, offsets, scratch.Values, scratch.Valid)) return true;
+            if (runs.Length > 1 && LevelReader(inputs) is { } reader &&
+                reader.TryLevel(runs, addresses, targets, offsets, scratch.Values, scratch.Valid))
+            {
+                // A recording evaluation (ReadProof) notes every word it reads, in the order the loops below do.
+                if (scratch.Recording)
+                    foreach (var run in runs)
+                        for (var i = run.Start; i < run.End; i++)
+                            scratch.NoteRead(addresses[run.Start] + (uint)offsets[i], (uint)scratch.Values[targets[i]]);
+                return true;
+            }
 
             prepare?.Invoke(addresses.AsSpan(0, reads.Length));
             foreach (var run in runs)
@@ -260,6 +266,7 @@ internal sealed partial class MaterializationProgram
                     var bytes = scratch.ReadBuffer(run.Bytes);
                     if (resident(address, bytes, inputs.ReadsClean))
                     {
+                        // A linear store notes no words.
                         if (run.LinearTarget >= 0 && !scratch.Recording)
                         {
                             StoreLinear(in run, bytes, scratch);

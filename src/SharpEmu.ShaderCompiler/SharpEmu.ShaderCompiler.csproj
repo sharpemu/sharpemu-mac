@@ -24,6 +24,9 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <!-- The backends implement MaterializationProgram.ILevelReader. -->
     <InternalsVisibleTo Include="SharpEmu.Gpu.Metal" />
     <InternalsVisibleTo Include="SharpEmu.Gpu.Vulkan" />
+    <!-- Their tests read through it. -->
+    <InternalsVisibleTo Include="SharpEmu.Gpu.Metal.Tests" />
+    <InternalsVisibleTo Include="SharpEmu.Libs.Tests" />
     <ProjectReference Include="..\SharpEmu.HLE\SharpEmu.HLE.csproj" />
   </ItemGroup>
 
