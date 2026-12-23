@@ -13,6 +13,7 @@ using System.Threading;
 using SharpEmu.Core.Cpu.Debugging;
 using SharpEmu.Core.Cpu;
 using SharpEmu.HLE;
+using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.DsTrace;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.SystemUi;
@@ -1790,8 +1791,27 @@ public sealed partial class DirectExecutionBackend
 			return *(ulong*)address;
 		}
 
-		return TryReadImportStackU64(address, out var value) ? value : 0;
+		if (TryReadImportStackU64(address, out var value))
+		{
+			return value;
+		}
+
+		// How many arguments an import takes is not known here, so the slots of a call close to the end of its
+		// stack are asked for too. An import that does take them gets a wrong answer.
+		if (Interlocked.Increment(ref _unreadableImportStackArguments) == 1)
+		{
+			Console.Error.WriteLine(
+				$"[LOADER][WARN] Stack argument {index} at 0x{address:X} of the import called from 0x{*(ulong*)returnSlot:X} cannot be read; " +
+				"the import sees 0. Harmless if it takes no such argument. Further ones are only counted.");
+		}
+
+		return 0;
 	}
+
+	private static long _unreadableImportStackArguments;
+
+	/// <summary>Stack arguments of imports that were passed on as 0 because their memory could not be read.</summary>
+	internal static long UnreadableImportStackArguments => Interlocked.Read(ref _unreadableImportStackArguments);
 
 	private static GuestCpuContinuation CaptureImportBoundaryContinuation(
 		CpuContext context,
@@ -3286,7 +3306,7 @@ public sealed partial class DirectExecutionBackend
 		}
 		try
 		{
-			destination[0] = Marshal.ReadByte((nint)address);
+			destination[0] = Marshal.ReadByte((nint)GuestAddressWindow.ToHost(address));
 			return true;
 		}
 		catch
@@ -3309,7 +3329,7 @@ public sealed partial class DirectExecutionBackend
 		}
 		try
 		{
-			value = unchecked((ulong)Marshal.ReadInt64((nint)address));
+			value = unchecked((ulong)Marshal.ReadInt64((nint)GuestAddressWindow.ToHost(address)));
 			return true;
 		}
 		catch
@@ -3332,7 +3352,7 @@ public sealed partial class DirectExecutionBackend
 		}
 		try
 		{
-			Marshal.WriteInt64((nint)address, unchecked((long)value));
+			Marshal.WriteInt64((nint)GuestAddressWindow.ToHost(address), unchecked((long)value));
 			return true;
 		}
 		catch
@@ -3349,30 +3369,17 @@ public sealed partial class DirectExecutionBackend
 		}
 		const ulong num = 0x0000000800EA020EuL;
 		nint num2 = unchecked((nint)num);
-		uint flNewProtect = default(uint);
 		try
 		{
-			if (Marshal.ReadByte(num2) != 232 || !VirtualProtect((void*)num, 5u, 64u, &flNewProtect))
+			if (Marshal.ReadByte(num2) != 232 || !HostMemory.WriteCode((void*)num, [0x90, 0x90, 0x90, 0x90, 0x90]))
 			{
 				return;
 			}
-			for (int i = 0; i < 5; i++)
-			{
-				Marshal.WriteByte(num2 + i, 144);
-			}
-			FlushInstructionCache(GetCurrentProcess(), (void*)num, 5u);
 			_patchedEa020eLookupCall = true;
 			Console.Error.WriteLine($"[LOADER][WARNING] Import#{dispatchIndex}: patched hash-lookup call at 0x{num:X16} -> NOP*5");
 		}
 		catch
 		{
-		}
-		finally
-		{
-			if (flNewProtect != 0)
-			{
-				VirtualProtect((void*)num, 5u, flNewProtect, &flNewProtect);
-			}
 		}
 	}
 }

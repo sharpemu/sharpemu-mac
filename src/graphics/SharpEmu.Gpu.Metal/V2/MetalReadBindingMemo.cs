@@ -86,9 +86,9 @@ internal sealed class MetalReadBindingMemo
     public long Evictions;
 
     // The caller's live refusals, one per refused lookup, the first that applied: a trace on, the range not mapped
-    // whole, a deferred fill, a held label copy or a staged copy at all, or a matched entry whose window no longer
-    // stands. StoreAfterRefusal: stores after a lookup refused for pending work.
-    public long RefusedTrace, RefusedUnmapped, RefusedFill, RefusedLabel, RefusedStaged, RefusedWindow;
+    // whole, a deferred fill, a held label copy or a staged copy at all, a depth image's stencil plane under the
+    // range, or a matched entry whose window no longer stands. StoreAfterRefusal: stores after a lookup refused for pending work.
+    public long RefusedTrace, RefusedUnmapped, RefusedFill, RefusedLabel, RefusedStaged, RefusedWindow, RefusedStencilPlane;
     public long StoreAfterRefusal;
 
     internal int SetOf(ulong address, ulong size, bool compute) => SetIndex(address, size, compute, _setMask);
@@ -194,10 +194,10 @@ internal sealed class MetalReadBindingMemo
             $"miss_by=(empty={MissEmpty},other_key={MissOtherKey},alias={MissAlias},serial={MissSerial}," +
             $"partition={MissPartition},trap={MissTrap},image_set={MissImageSet},gpu_modified={MissGpuModified}) " +
             $"refused_by=(trace={RefusedTrace},unmapped={RefusedUnmapped},window={RefusedWindow},fill={RefusedFill}," +
-            $"label={RefusedLabel},staged={RefusedStaged}) store_after_refusal={StoreAfterRefusal}";
+            $"label={RefusedLabel},staged={RefusedStaged},stencil_plane={RefusedStencilPlane}) store_after_refusal={StoreAfterRefusal}";
         Hits = Misses = Stores = Verified = Evictions = 0;
         MissEmpty = MissOtherKey = MissAlias = MissSerial = MissPartition = MissTrap = MissImageSet = MissGpuModified = 0;
-        RefusedTrace = RefusedUnmapped = RefusedFill = RefusedLabel = RefusedStaged = RefusedWindow = StoreAfterRefusal = 0;
+        RefusedTrace = RefusedUnmapped = RefusedFill = RefusedLabel = RefusedStaged = RefusedWindow = RefusedStencilPlane = StoreAfterRefusal = 0;
         return text;
     }
 }

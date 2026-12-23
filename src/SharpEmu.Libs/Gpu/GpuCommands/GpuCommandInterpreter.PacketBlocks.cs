@@ -33,7 +33,11 @@ public sealed partial class GpuCommandInterpreter
 
     private sealed class PacketBlock
     {
-        public readonly uint[] Words = new uint[PacketBlockDwords];
+        // A fill goes into the other array, so words served from the block stay as they are over one fill: the payload of
+        // an indexed indirect draw is still to be read when looking for a run behind the draw (RunWords) fills the block
+        // again from its packet on.
+        public uint[] Words = new uint[PacketBlockDwords];
+        private uint[] _other = new uint[PacketBlockDwords];
         public ulong Address;
 
         // Dwords the block covers; zero when it holds nothing (no block, or dropped).
@@ -49,6 +53,12 @@ public sealed partial class GpuCommandInterpreter
         public long FilledTicks;
 
         public ulong End => Address + ((ulong)Count * sizeof(uint));
+
+        public Span<uint> BeginFill(int count)
+        {
+            (Words, _other) = (_other, Words);
+            return Words.AsSpan(0, count);
+        }
     }
 
     private readonly List<PacketBlock> _packetBlocks = new();
@@ -135,7 +145,7 @@ public sealed partial class GpuCommandInterpreter
         block.Count = 0;
         RenderPhaseProfile.RecordCommandRead(RenderPhaseProfile.CommandReadKind.Block, count * sizeof(uint));
         block.Refused = !_host.TryReadCommandBlock(
-            packetAddress, MemoryMarshal.AsBytes(block.Words.AsSpan(0, count)), out block.Token);
+            packetAddress, MemoryMarshal.AsBytes(block.BeginFill(count)), out block.Token);
         block.Address = packetAddress;
         block.FilledTicks = System.Diagnostics.Stopwatch.GetTimestamp();
         block.Slice = _packetBlockSlice;

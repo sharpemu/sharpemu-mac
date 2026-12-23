@@ -15,7 +15,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// takes the new mode; a fence wait with no update before it in the buffer orders nothing, as for the first buffer.</item>
 /// </list>
 /// The host also hands the live controller its cumulative counters for the per-window line (draws, worker idle, GPU
-/// busy), read on the worker at each of its frames; they cost nothing unless a schedule or command file is set.
+/// busy), read on the worker at each of its frames while a schedule or command file is set or the static precompile
+/// watches the frames (PrecompileHeadroom).
 /// </summary>
 internal sealed partial class MetalRenderHost
 {
@@ -24,11 +25,13 @@ internal sealed partial class MetalRenderHost
     // Draws the performance overlay took out of the counter (ReadAndResetPerfCounters), on its thread.
     private long _liveDrawsReadElsewhere;
     private long _liveIdleTicks;
+    private long _liveGpuWaitTicks;
     private double _liveGpuMs;
 
     private void InitializeLive()
     {
         LiveSwitches.EncoderBarrier.Subscribe(this, static (host, value) => host.EncoderOrdering = (EncoderOrderingMode)value);
+        LiveSwitches.CommitWhenGpuDry.Subscribe(this, static (host, value) => host.CommitWhenGpuDry = value != 0);
         if (LiveAb.Enabled)
         {
             var self = new WeakReference<MetalRenderHost>(this);
@@ -37,8 +40,9 @@ internal sealed partial class MetalRenderHost
     }
 
     // ReportCounters took these out of the periodic counters; the live totals keep them.
-    private void NoteLiveCounters(long draws, long idleTicks, double gpuBusyMs)
+    private void NoteLiveCounters(long draws, long idleTicks, long gpuWaitTicks, double gpuBusyMs)
     {
+        _liveGpuWaitTicks += gpuWaitTicks;
         _liveDraws += draws;
         _liveIdleTicks += idleTicks;
         _liveGpuMs += gpuBusyMs;
@@ -48,4 +52,12 @@ internal sealed partial class MetalRenderHost
     internal (long Draws, long IdleTicks, double GpuMs) LiveCounters() =>
         (_liveDraws + Interlocked.Read(ref _liveDrawsReadElsewhere) + Interlocked.Read(ref _drawCount),
             _liveIdleTicks + Interlocked.Read(ref _idleTicks), _liveGpuMs + _gpuBusySeconds * 1000.0);
+
+    // On the worker, for PrecompileHeadroom: a worker that waits for the GPU leaves its core as free as an idle one, and
+    // the GPU's time counts already.
+    internal (long FreeTicks, double GpuMs) HeadroomCounters()
+    {
+        var (_, idleTicks, gpuMs) = LiveCounters();
+        return (idleTicks + _liveGpuWaitTicks + Interlocked.Read(ref _gpuWaitTicks), gpuMs);
+    }
 }

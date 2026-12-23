@@ -223,6 +223,7 @@ public static class KernelPthreadCompatExports
                 return;
             }
 
+            objectAddress = SharpEmu.HLE.GuestMemory.GuestAddressWindow.ToHost(objectAddress);
             var owner = (long*)(objectAddress + NativeMutexOwnerOffset);
             var recursion = (int*)(objectAddress + NativeMutexRecursionOffset);
             Volatile.Write(ref *owner, Volatile.Read(ref _ownerWord));

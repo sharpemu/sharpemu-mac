@@ -8,6 +8,7 @@ using System.Text;
 using SharpEmu.HLE;
 using SharpEmu.HLE.DsTrace;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.GuestMemory;
 
 namespace SharpEmu.Libs.Fiber;
 
@@ -646,8 +647,7 @@ public static class FiberExports
 
         if (contextAddress != 0 && contextSize != 0)
         {
-            _stackRanges[fiber] = new FiberStackRange(contextAddress, contextSize);
-            GuestGpuMemoryHook.NoteStack(fiber, contextAddress, contextSize);
+            NoteFiberStack(fiber, contextAddress, contextSize);
         }
 
         if (TraceEnabled)
@@ -868,7 +868,10 @@ public static class FiberExports
                 return false;
             }
 
-            stackEnd = fields.ContextAddress + fields.ContextSize;
+            if (!GuestAddressWindow.TryGetStackTop(fields.ContextAddress, fields.ContextSize, out stackEnd))
+            {
+                return false;
+            }
         }
 
         if (!TryCalculateInitialStackLayout(stackEnd, out var entryRsp, out var transferSlot))
@@ -1076,9 +1079,15 @@ public static class FiberExports
             ContextAddress = contextAddress,
             ContextSize = contextSize,
         };
+        NoteFiberStack(fiber, contextAddress, contextSize);
+        return 0;
+    }
+
+    private static void NoteFiberStack(ulong fiber, ulong contextAddress, ulong contextSize)
+    {
+        contextAddress = GuestAddressWindow.ToGuest(contextAddress);
         _stackRanges[fiber] = new FiberStackRange(contextAddress, contextSize);
         GuestGpuMemoryHook.NoteStack(fiber, contextAddress, contextSize);
-        return 0;
     }
 
     private static bool TryFindFiberByStack(CpuContext ctx, out ulong fiber)
@@ -1093,6 +1102,8 @@ public static class FiberExports
 
     private static bool TryFindFiberByStackAddress(ulong address, out ulong fiber)
     {
+        // RSP and frame pointers of a fiber whose stack is in the host's blocked window name the stack's twin.
+        address = GuestAddressWindow.ToGuest(address);
         if (address != 0)
         {
             foreach (var (candidate, range) in _stackRanges)

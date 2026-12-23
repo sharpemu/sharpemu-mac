@@ -1031,6 +1031,17 @@ internal sealed partial class MetalRenderHost :
     }
 
     /// <summary>
+    /// The seconds between two of Metal's command buffer times, which count from the host's boot. Metal has reported a
+    /// finished buffer with an end but no start (0): that is no interval, and taken as one it is the host's uptime (135,583 s
+    /// within one measured second, Demon's Souls 2026-12-23).
+    /// </summary>
+    internal static double ExecutionSeconds(double start, double end) => start > 0 && end > start ? end - start : 0;
+
+    /// <summary>The milliseconds from one of Metal's times to another for a log line, n/a when Metal has not given one of them (0).</summary>
+    internal static string SpanMs(double from, double to) =>
+        from > 0 && to > 0 ? ((to - from) * 1000.0).ToString("F2", System.Globalization.CultureInfo.InvariantCulture) : "n/a";
+
+    /// <summary>
     /// Commits, waits for the GPU to finish everything committed, and returns the GPU time
     /// the finished submissions took since the last call (the synthetic pass benchmark).
     /// </summary>
@@ -1148,17 +1159,23 @@ internal sealed partial class MetalRenderHost :
         // scheduling gap before it.
         var gpuStart = MetalNative.SendDouble(buffer, SelGpuStartTime);
         var gpuEnd = MetalNative.SendDouble(buffer, SelGpuEndTime);
-        if (gpuEnd > gpuStart)
+        var gpuSeconds = ExecutionSeconds(gpuStart, gpuEnd);
+        if (gpuSeconds > 0)
         {
-            _gpuBusySeconds += gpuEnd - gpuStart;
+            _gpuBusySeconds += gpuSeconds;
             _gpuBusySamples++;
             // The window title's GPU percentage: the overlay unions these intervals, so buffers
             // that overlapped are not counted twice (the sum above does count them twice).
             SharpEmu.Libs.VideoOut.PerfOverlay.RecordGpuBusy(gpuStart, gpuEnd);
         }
+        else if (gpuStart <= 0)
+        {
+            // Finished, but without its times: counted with those that had not finished.
+            _unsampledSubmissions++;
+        }
 
         OcclusionAuditResolve(serial, true);
-        PassProfileResolve(serial, true, Math.Max(gpuEnd - gpuStart, 0));
+        PassProfileResolve(serial, true, gpuSeconds);
 
         var kernelStart = MetalNative.SendDouble(buffer, SelKernelStartTime);
         var kernelEnd = MetalNative.SendDouble(buffer, SelKernelEndTime);
@@ -1167,10 +1184,7 @@ internal sealed partial class MetalRenderHost :
             DsEmitGpuTimes(serial, kernelStart, kernelEnd, gpuStart, gpuEnd, late: 0);
         }
 
-        if (kernelEnd > kernelStart)
-        {
-            _kernelSeconds += kernelEnd - kernelStart;
-        }
+        _kernelSeconds += ExecutionSeconds(kernelStart, kernelEnd);
 
         if (gpuStart > kernelEnd && gpuStart - kernelEnd < 10.0)
         {
@@ -1509,12 +1523,12 @@ internal sealed partial class MetalRenderHost :
             var kernelEnd = MetalNative.SendDouble(waited, SelKernelEndTime);
             // commit → the driver starting on it → the GPU starting on it: a long
             // commit-to-kernel gap is host or driver scheduling, not GPU work.
-            line.Append($"commit_to_kernel_ms={(kernelStart - commitTime) * 1000.0:F1} ")
-                .Append($"kernel_to_gpu_ms={(gpuStart - kernelEnd) * 1000.0:F1} ")
-                .Append($"gpu_exec_ms={(gpuEnd - gpuStart) * 1000.0:F2} gpu_end_age_ms={(now - gpuEnd) * 1000.0:F1} ")
-                .Append($"gpu_start_age_ms={(now - gpuStart) * 1000.0:F1} ")
-                .Append($"kernel_ms={(kernelEnd - kernelStart) * 1000.0:F2} ")
-                .Append($"kernel_end_age_ms={(now - kernelEnd) * 1000.0:F1}");
+            line.Append($"commit_to_kernel_ms={SpanMs(commitTime, kernelStart)} ")
+                .Append($"kernel_to_gpu_ms={SpanMs(kernelEnd, gpuStart)} ")
+                .Append($"gpu_exec_ms={SpanMs(gpuStart, gpuEnd)} gpu_end_age_ms={SpanMs(gpuEnd, now)} ")
+                .Append($"gpu_start_age_ms={SpanMs(gpuStart, now)} ")
+                .Append($"kernel_ms={SpanMs(kernelStart, kernelEnd)} ")
+                .Append($"kernel_end_age_ms={SpanMs(kernelEnd, now)}");
         }
 
         line.Append($" last={LastWorkDescription}");
@@ -1530,7 +1544,7 @@ internal sealed partial class MetalRenderHost :
                 var buffer = _inFlightBuffers[slot];
                 var start = MetalNative.SendDouble(buffer, SelGpuStartTime);
                 var end = MetalNative.SendDouble(buffer, SelGpuEndTime);
-                line.Append($"{_inFlightSerials[slot]}@c{(_inFlightCommitTimes[slot] - commitTime) * 1000.0:F0}:s{(start - commitTime) * 1000.0:F0}-e{(end - commitTime) * 1000.0:F0}({(end - start) * 1000.0:F1}ms {_inFlightDescs[slot]}) ");
+                line.Append($"{_inFlightSerials[slot]}@c{(_inFlightCommitTimes[slot] - commitTime) * 1000.0:F0}:s{SpanMs(commitTime, start)}-e{SpanMs(commitTime, end)}({SpanMs(start, end)}ms {_inFlightDescs[slot]}) ");
             }
 
             line.Append(']');
@@ -3214,10 +3228,7 @@ internal sealed partial class MetalRenderHost :
         var partial = Interlocked.Exchange(ref _partialWaits, 0);
         var waitTicks = Interlocked.Exchange(ref _gpuWaitTicks, 0);
         var idleTicks = Interlocked.Exchange(ref _idleTicks, 0);
-        if (SharpEmu.HLE.Diagnostics.LiveAb.Enabled)
-        {
-            NoteLiveCounters(draws, idleTicks, gpuBusyMs);
-        }
+        NoteLiveCounters(draws, idleTicks, waitTicks, gpuBusyMs);
 
         var pipelines = Interlocked.Exchange(ref _pipelineCreations, 0);
         var pipelineMs = Interlocked.Exchange(ref _pipelineTicks, 0) * 1000.0 /

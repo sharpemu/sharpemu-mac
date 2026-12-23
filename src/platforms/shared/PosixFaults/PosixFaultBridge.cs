@@ -7,6 +7,7 @@ using Iced.Intel;
 using SharpEmu.Core.Cpu.Native.Platform;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.GuestMemory;
 using static Iced.Intel.AssemblerRegisters;
 
 #if SHARPEMU_CPU_MACOS_X64
@@ -324,10 +325,14 @@ internal static unsafe class PosixFaultBridge
         try
         {
             invocation = BeginNativeSignalDiagnostics(signal, siginfo, ucontext);
+            // The guest's access named an address the host blocks: its site is not translated yet, and the
+            // recovery chain does that. The page trackers know the address as mapped memory; one that claimed
+            // this fault would resume into it forever.
+            var untranslated = !_signalWarmup && IsUntranslatedWindowAccess(signal, siginfo, ucontext);
             // Only a classified write can belong to guest-image tracking.
             // Use the same normalized address as the later fault bridge:
             // Darwin can provide the address in mcontext when si_addr is zero.
-            if (TryHandleTrackedImageWriteFaultForInvocation(signal, siginfo, ucontext, invocation))
+            if (!untranslated && TryHandleTrackedImageWriteFaultForInvocation(signal, siginfo, ucontext, invocation))
             {
                 recovered = true;
                 route = TraceEarlyImage;
@@ -338,7 +343,7 @@ internal static unsafe class PosixFaultBridge
             // GPU-tracked pages fault on every first CPU access after the GPU or an upload used them,
             // thousands of times a second in a frame. Resolving them needs only the address and the
             // access kind, so they skip the Win64 context conversion and the other handlers.
-            if (PosixGpuFaultFastPath && !_signalWarmup &&
+            if (PosixGpuFaultFastPath && !_signalWarmup && !untranslated &&
                 (signal == PosixSigSegv || signal == PosixSignalLayout.SigBus) &&
                 siginfo != 0 &&
                 TryResolveGpuFault(siginfo, ucontext))
@@ -592,9 +597,11 @@ internal static unsafe class PosixFaultBridge
         {
             ulong faultAddress = GetFaultAddress(siginfo, registers);
             record.ExceptionCode = 3221225477u;
-            record.NumberParameters = 2;
+            record.NumberParameters = 3;
             record.ExceptionInformation[0] = GetAccessType(registers, faultAddress, DirectExecutionFaultFrame.ReadRegister(contextRecord, DirectExecutionFaultFrame.RipOffset));
             record.ExceptionInformation[1] = faultAddress;
+            // Where the CPU looked, which differs from the guest's address for memory mapped at its twin.
+            record.ExceptionInformation[2] = GetNativeFaultAddress(siginfo, registers);
         }
 
         DirectExecutionFaultFrame.Pointers pointers;
@@ -666,7 +673,22 @@ internal static unsafe class PosixFaultBridge
         return true;
     }
 
-    private static ulong GetFaultAddress(nint siginfo, byte* registers)
+    /// <summary>The guest address of a fault: memory in the host's blocked window is mapped at its twin.</summary>
+    private static ulong GetFaultAddress(nint siginfo, byte* registers) =>
+        GuestAddressWindow.ToGuest(GetNativeFaultAddress(siginfo, registers));
+
+    private static bool IsUntranslatedWindowAccess(int signal, nint siginfo, nint ucontext)
+    {
+        if (!GuestAddressWindow.Enabled || (signal != PosixSigSegv && signal != PosixSignalLayout.SigBus))
+        {
+            return false;
+        }
+
+        var registers = PosixSignalLayout.GetRegisterBase(ucontext);
+        return registers != null && GuestAddressWindow.Contains(GetNativeFaultAddress(siginfo, registers));
+    }
+
+    private static ulong GetNativeFaultAddress(nint siginfo, byte* registers)
     {
         ulong address = siginfo != 0 ? *(ulong*)((byte*)siginfo + PosixSignalLayout.SigInfoAddressOffset) : 0;
         if (address == 0)

@@ -63,6 +63,46 @@ public sealed class GpuCommandInterpreterPacketBlockTests
         Assert.Empty(runner.Host.GuestReads);
     }
 
+    // The counters behind a block's token are moved by other threads as well (the GPU worker's images). An indexed indirect
+    // draw asks for its words twice, for the packet and for a run behind it, so the block can be filled again in between:
+    // the draw still runs with its own payload.
+    [Fact]
+    public void ABlockThatGoesStaleAtAnyCheck_LeavesTheDrawsAsTheyAre()
+    {
+        const ulong indices = StreamRunner.DataAddress + 0x800;
+        (StreamRunner Runner, int Checks) Run(int staleAt)
+        {
+            var runner = Create();
+            runner.Host.ResolvesIndirectDrawOnGpu = true;
+            var checks = 0;
+            runner.Host.OnBlockCheck = () =>
+            {
+                if (checks++ == staleAt) runner.Host.BlockVersion++;
+            };
+            var progress = runner.Run(
+                StreamRunner.Packet(PacketOpcode.SetBase, 1, StreamRunner.Low(Nested), StreamRunner.High(Nested)),
+                StreamRunner.Packet(PacketOpcode.IndexBase, StreamRunner.Low(indices), StreamRunner.High(indices)),
+                StreamRunner.Packet(PacketOpcode.IndexType, 0),
+                StreamRunner.Packet(PacketOpcode.IndexBufferSize, 40),
+                StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 16, 0, 0, 0x22),
+                Instances(0x101), Instances(0x102), Instances(0x103),
+                StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 48, 0, 0, 0),
+                Instances(0x104), Instances(0x105), Instances(0x106), Instances(0x107));
+            Assert.Equal(SubmissionProgress.Complete, progress);
+            return (runner, checks);
+        }
+
+        var checks = Run(-1).Checks;
+        Assert.True(checks >= 13);
+        for (var staleAt = 0; staleAt < checks; staleAt++)
+        {
+            var runner = Run(staleAt).Runner;
+            Assert.Equal([Nested + 16, Nested + 48], runner.Host.IndexedDraws.Select(draw => draw.IndirectArgumentsAddress));
+            Assert.All(runner.Host.IndexedDraws, draw => Assert.Equal((40u, indices), (draw.IndexCount, draw.IndexAddress)));
+            Assert.Equal(0x107u, runner.Interpreter.InstanceCount);
+        }
+    }
+
     [Fact]
     public void ACommandProcessorWriteIntoALaterPacketOfTheSameBlock_IsSeenByThatPacket()
     {

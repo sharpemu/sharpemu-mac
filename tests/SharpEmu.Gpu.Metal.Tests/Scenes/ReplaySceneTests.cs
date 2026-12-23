@@ -631,6 +631,51 @@ public sealed class ReplaySceneTests(ITestOutputHelper output) : SceneTestBase(o
         Assert.Equal(without, with);
     }
 
+    // A buffer committed between two dispatches (the GPU had run dry) that the guest orders with a wait: the last one's
+    // words land, whichever dispatch the commit fell before. (Without the wait nothing orders them, commit or not: once a
+    // host has seen such a dispatch it runs them beside each other, DispatchChain.OverlapWritesApart.)
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OrderedDispatchesSplitByADryCommitLandInOrder(bool replay)
+    {
+        if (CreateReplayRig() is not { } rig) return;
+        using (rig)
+        {
+            rig.Host.DispatchReplayEnabled = replay;
+            rig.Host.CommitWhenGpuDry = true;
+            rig.Host.AssumeGpuBusy = false;
+            rig.Host.GpuDryMinCommands = 1;
+            rig.Host.GpuDryMinTicks = 0;
+            rig.Host.GpuDrySplitPercent = 0;
+            _ = rig.Host.TakeGpuDryCommits();
+            var output = rig.Memory.Allocate(64 * 4, 0x10000);
+            var wrong = new List<string>();
+            for (var round = 0u; round < 400; round++)
+            {
+                var pm4 = new ScenePm4();
+                var count = 2 + round % 6;
+                for (var word = 1u; word <= count; word++)
+                {
+                    pm4.Event(ScenePm4.EventCsPartialFlush);
+                    rig.Dispatch(pm4, StoreUserWord, [.. Descriptors.Buffer(output, 4, 64), round * 16 + word], 1);
+                }
+
+                rig.Submit(pm4);
+                var words = rig.Read<uint>(output, 64);
+                if (words.Any(word => word != round * 16 + count))
+                {
+                    wrong.Add($"round {round} count {count}: {string.Join(',', words.Select(word => (long)word - round * 16).Distinct())}");
+                }
+            }
+
+            var commits = rig.Host.TakeGpuDryCommits().Commits;
+            Assert.True(wrong.Count == 0, $"commits={commits} wrong={wrong.Count}: {string.Join(" | ", wrong.Take(12))}");
+            Assert.True(commits >= 400, $"commits={commits}");
+            Assert.Empty(rig.Fatals);
+        }
+    }
+
     // An image-cache binding epoch that moves between two dispatches refuses the replay (images); the dispatch binds
     // in full and writes what it would have.
     [Fact]

@@ -20,7 +20,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// <item>Images: the flush finds nothing when no image owns a page of the range (checked live), or when the images
 /// overlapping it are the ones the entry was stored with - none added or dropped over the range since (the image-set
 /// change ring, up to MetalImageCache.ImageSetWalkCap changes back) - and none of them is GPU-modified now (up to two
-/// held by the entry, checked live). An image's guest range never changes in place.</item>
+/// held by the entry, checked live). An image's guest range never changes in place. A range over a depth image's stencil
+/// plane is not kept: the plane is in neither the page index nor the image set.</item>
 /// <item>Single-copy holes and stale windows: an entry stands at the trap version it was checked at; when that moved,
 /// MetalGuestMemory.RevalidateInPlace asks under the window lock whether one is under this range and window.</item>
 /// <item>The mapping (the backing alias, compared on every hit) and what MetalGuestMemory.InPlaceAnswerStands
@@ -106,6 +107,14 @@ internal sealed partial class MetalRenderHost
         }
         else
         {
+            // The tiers below know the images of the page index. A depth image's stencil plane is not in it, and a pass can
+            // make the image owe the plane to guest memory without any image being added.
+            if (_imageCache.MayHaveStencilPlaneUnder(address, size))
+            {
+                memo.Release(index);
+                return MissReadBinding(ref memo.MissStencilPlane);
+            }
+
             if (entry.ImageSet != _imageCache.ImageSetVersion)
             {
                 if (!_imageCache.ImageSetUnchangedOver(entry.ImageSet, address, size, out var now))
@@ -215,6 +224,12 @@ internal sealed partial class MetalRenderHost
         var imageSet = 0L;
         if (_imageCache.MayOwn(address, size))
         {
+            if (_imageCache.MayHaveStencilPlaneUnder(address, size))
+            {
+                memo.StoreSkipStencilPlane++;
+                return;
+            }
+
             _imageCache.ListOverlapping(address, size, out first, out second, out count, out imageSet);
             if (count > 2)
             {

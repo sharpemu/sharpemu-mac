@@ -3,6 +3,7 @@
 
 using System.Runtime.InteropServices;
 using SharpEmu.HLE;
+using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.Host;
 
 namespace SharpEmu.Host.MacOS;
@@ -50,8 +51,27 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
         lock (HostViewRegions.Gate)
             if (MacMappedCopyState.Ledger?.IsInternalAliasAddress(address) == true)
             { info = default; return 0; }
-        if (HostViewRegions.TryQuery(address, out info)) return (nuint)sizeof(HostMemory.BasicInfo);
+        if (HostViewRegions.TryQuery(address, out info) || TryQueryTwin(address, out info)) return (nuint)sizeof(HostMemory.BasicInfo);
         return Darwin.Query((void*)address, out info);
+    }
+
+    // The view table names memory by the guest's address. Code on a stack in the blocked window runs with RSP at the
+    // twin, so whoever asks by an address taken from a register asks by the twin and gets its answer in twins.
+    private static bool TryQueryTwin(ulong address, out HostMemory.BasicInfo info)
+    {
+        var guest = GuestAddressWindow.ToGuest(address);
+        if (guest == address || !HostViewRegions.TryQuery(guest, out info))
+        {
+            info = default;
+            return false;
+        }
+
+        // What a mapping has beyond the window's edges is not beside the twins.
+        var end = Math.Min(info.BaseAddress + info.RegionSize, GuestAddressWindow.End);
+        info.RegionSize = end - info.BaseAddress;
+        info.BaseAddress += GuestAddressWindow.TwinOffset;
+        info.AllocationBase = Math.Max(info.AllocationBase, GuestAddressWindow.Start) + GuestAddressWindow.TwinOffset;
+        return true;
     }
 
     public ulong Allocate(ulong desiredAddress, ulong size, HostPageProtection protection)
@@ -111,6 +131,8 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
             rawProtection,
             out rawOldProtection);
     }
+
+    public bool WriteCode(ulong address, ReadOnlySpan<byte> code) => Darwin.WriteCode(address, code);
 
     public string? DescribeNativeRegion(ulong address, ulong size) =>
         MacHostViews.DescribeNativeRegion(address, size);
@@ -187,6 +209,9 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
 
         private const int KERN_SUCCESS = 0;
 
+        // Eight threads that do nothing but run the page's code had a write refused 40 times in a row at most.
+        private const int MaximumCodeWriteRefusals = 10_000;
+
         // On Darwin fixed placement is represented by the absence of
         // VM_FLAGS_ANYWHERE. Do not add VM_FLAGS_OVERWRITE: overlap must fail.
         private const int VM_FLAGS_FIXED = 0;
@@ -202,7 +227,7 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
             public ulong Base;
             public ulong Size;
             public uint DefaultProtect;
-            public Dictionary<ulong, uint>? PageProtects;
+            public PageProtectionRuns? PageProtects;
             public bool UsesMachAllocation;
             public OwnedAnonymousAllocation? ExclusiveOwner;
 
@@ -210,12 +235,7 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
 
             public uint ProtectAt(ulong pageAddress)
             {
-                if (PageProtects is not null && PageProtects.TryGetValue(pageAddress, out var overriden))
-                {
-                    return overriden;
-                }
-
-                return DefaultProtect;
+                return PageProtects is not null && PageProtects.TryFind(pageAddress, out _, out var overriden) ? overriden : DefaultProtect;
             }
         }
 
@@ -429,6 +449,86 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
             }
         }
 
+        /// <summary>
+        /// Every protection change this process asks for takes the gates held here. Rosetta makes its own: it closes a page
+        /// to writes when a thread runs code of it that is not translated yet, between the opening of the page and the
+        /// write as well. It opens the page again when a store faults, but passes some of those faults on, and one in
+        /// managed code on a guest thread ends the process. So the kernel does the write: it refuses a closed page
+        /// instead of faulting, and the page is opened again. What is written to an open page is seen by every thread
+        /// that runs it afterwards, since no page is open while a translation of it is in use.
+        /// </summary>
+        public static bool WriteCode(ulong address, ReadOnlySpan<byte> code)
+        {
+            if (code.IsEmpty || (ulong)code.Length > PageSize || address > ulong.MaxValue - 2 * PageSize)
+            {
+                return false;
+            }
+
+            var start = AlignDown(address, PageSize);
+            var pages = (int)((AlignUp(address + (ulong)code.Length, PageSize) - start) / PageSize);
+            Span<uint> before = stackalloc uint[pages];
+            lock (Gate)
+            lock (HostViewRegions.Gate)
+            {
+                if (OverlapsOwnedEffectLocked(start, (ulong)pages * PageSize))
+                {
+                    return false;
+                }
+
+                var open = 0;
+                try
+                {
+                    for (; open < pages; open++)
+                    {
+                        var page = start + (ulong)open * PageSize;
+                        if (!TryFindRegionLocked(page, out var region))
+                        {
+                            return false;
+                        }
+
+                        before[open] = region.ProtectAt(page);
+                        if (before[open] is not (PAGE_READWRITE or PAGE_EXECUTE_READWRITE) &&
+                            !Protect((void*)page, (nuint)PageSize, PAGE_EXECUTE_READWRITE, out _))
+                        {
+                            return false;
+                        }
+                    }
+
+                    fixed (byte* source = code)
+                    {
+                        for (var refusals = 0; mach_vm_write(mach_task_self(), address, (nuint)source, (uint)code.Length) != KERN_SUCCESS; refusals++)
+                        {
+                            if (refusals == MaximumCodeWriteRefusals)
+                            {
+                                return false;
+                            }
+
+                            for (var index = 0; index < pages; index++)
+                            {
+                                var protection = before[index] == PAGE_READWRITE ? PAGE_READWRITE : PAGE_EXECUTE_READWRITE;
+                                if (!Protect((void*)(start + (ulong)index * PageSize), (nuint)PageSize, protection, out _))
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+
+                    return true;
+                }
+                finally
+                {
+                    while (--open >= 0)
+                    {
+                        if (before[open] is not (PAGE_READWRITE or PAGE_EXECUTE_READWRITE))
+                        {
+                            Protect((void*)(start + (ulong)open * PageSize), (nuint)PageSize, before[open], out _);
+                        }
+                    }
+                }
+            }
+        }
+
         public static nuint Query(void* address, out HostMemory.BasicInfo info)
         {
             info = default;
@@ -442,8 +542,6 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
                 {
                     // Win32 VirtualQuery reports a run of pages sharing the
                     // same protection, so stop the run where it changes.
-                    // Preserve the legacy sparse run query: huge guest apertures
-                    // must not scan every logical page when overrides are sparse.
                     if (region.ExclusiveOwner is { } uncertain && uncertain.IsUnknownAt(pageAddress)) return 0;
                     if (region.ExclusiveOwner is { } owner && !owner.IsMappedAt(pageAddress))
                     {
@@ -454,36 +552,31 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
                         info.Protect = PAGE_NOACCESS;
                         return (nuint)sizeof(HostMemory.BasicInfo);
                     }
-                    var pageProtects = region.PageProtects;
                     uint protect;
                     ulong runEnd;
-                    if (pageProtects is null || pageProtects.Count == 0)
+                    if (region.PageProtects is not { } pageProtects)
                     {
                         protect = region.DefaultProtect;
                         runEnd = region.End;
                     }
-                    else if (pageProtects.TryGetValue(pageAddress, out protect))
+                    else if (pageProtects.TryFind(pageAddress, out runEnd, out protect))
                     {
-                        runEnd = pageAddress + PageSize;
-                        while (runEnd < region.End &&
-                            pageProtects.TryGetValue(runEnd, out var nextProtect) &&
-                            nextProtect == protect &&
-                            (region.ExclusiveOwner is null || region.ExclusiveOwner.IsMappedAt(runEnd) && !region.ExclusiveOwner.IsUnknownAt(runEnd)))
+                        // The few pages of an owned allocation can go away one by one.
+                        if (region.ExclusiveOwner is { } holder)
                         {
-                            runEnd += PageSize;
+                            var next = pageAddress + PageSize;
+                            while (next < runEnd && holder.IsMappedAt(next) && !holder.IsUnknownAt(next))
+                            {
+                                next += PageSize;
+                            }
+
+                            runEnd = next;
                         }
                     }
                     else
                     {
                         protect = region.DefaultProtect;
-                        runEnd = region.End;
-                        foreach (var overrideAddress in pageProtects.Keys)
-                        {
-                            if (overrideAddress > pageAddress && overrideAddress < runEnd)
-                            {
-                                runEnd = overrideAddress;
-                            }
-                        }
+                        runEnd = Math.Min(pageProtects.NextStart(pageAddress), region.End);
                     }
 
                     info.BaseAddress = pageAddress;
@@ -499,15 +592,8 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
                 // Untracked host memory (runtime heaps, stacks, libraries) is
                 // reported as a free block reaching to the next tracked region
                 // so scanning callers keep advancing.
-                var nextBase = ulong.MaxValue;
-                foreach (var regionBase in Regions.Keys)
-                {
-                    if (regionBase > pageAddress)
-                    {
-                        nextBase = regionBase;
-                        break;
-                    }
-                }
+                var above = FirstRegionAboveLocked(pageAddress);
+                var nextBase = above < Regions.Count ? Regions.Keys[above] : ulong.MaxValue;
 
                 info.BaseAddress = pageAddress;
                 info.AllocationBase = 0;
@@ -522,47 +608,30 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
 
         private static bool OverlapsTrackedRegionLocked(ulong start, ulong size)
         {
-            var end = start + size;
-            foreach (var region in Regions.Values)
-            {
-                if (region.Base < end && start < region.End)
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            var next = FirstRegionAboveLocked(start);
+            return (next > 0 && start < Regions.Values[next - 1].End) || (next < Regions.Count && Regions.Keys[next] < start + size);
         }
 
         private static bool TryFindRegionLocked(ulong address, out Region region)
         {
-            region = null!;
-            var keys = Regions.Keys;
-            var low = 0;
-            var high = keys.Count - 1;
-            Region? candidate = null;
-            while (low <= high)
+            var next = FirstRegionAboveLocked(address);
+            region = next > 0 ? Regions.Values[next - 1] : null!;
+            return next > 0 && address < region.End;
+        }
+
+        // Regions do not overlap, so an address is in the one before this index or in none. There can be tens of
+        // thousands: the code of a title that uses the blocked window has that many small blocks beside it.
+        private static int FirstRegionAboveLocked(ulong address)
+        {
+            var bases = Regions.Keys;
+            var (low, high) = (0, bases.Count);
+            while (low < high)
             {
                 var middle = low + ((high - low) >> 1);
-                var entry = Regions.Values[middle];
-                if (entry.Base <= address)
-                {
-                    candidate = entry;
-                    low = middle + 1;
-                }
-                else
-                {
-                    high = middle - 1;
-                }
+                (low, high) = bases[middle] > address ? (low, middle) : (middle + 1, high);
             }
 
-            if (candidate is null || address >= candidate.End)
-            {
-                return false;
-            }
-
-            region = candidate;
-            return true;
+            return low;
         }
 
         private static void SetProtectRangeLocked(Region region, ulong start, ulong size, uint protect)
@@ -575,19 +644,8 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
                 return;
             }
 
-            region.PageProtects ??= new Dictionary<ulong, uint>();
-            var end = start + size;
-            for (var pageAddress = start; pageAddress < end; pageAddress += PageSize)
-            {
-                if (protect == region.DefaultProtect)
-                {
-                    region.PageProtects.Remove(pageAddress);
-                }
-                else
-                {
-                    region.PageProtects[pageAddress] = protect;
-                }
-            }
+            region.PageProtects ??= new PageProtectionRuns();
+            region.PageProtects.Set(start, start + size, protect == region.DefaultProtect ? null : protect);
         }
 
         private static int ToPosixProtect(uint win32Protect)
@@ -667,5 +725,8 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
 
         [DllImport("libSystem.B.dylib")]
         private static extern int mach_vm_deallocate(uint target, ulong address, ulong size);
+
+        [DllImport("libSystem.B.dylib")]
+        private static extern int mach_vm_write(uint target, ulong address, nuint data, uint dataCount);
     }
 }

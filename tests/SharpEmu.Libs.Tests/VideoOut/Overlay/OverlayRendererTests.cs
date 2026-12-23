@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.VideoOut.Overlay;
 using Xunit;
 using Xunit.Abstractions;
@@ -132,6 +133,56 @@ public sealed class OverlayRendererTests(ITestOutputHelper output)
         Assert.NotNull(host.RenderOnce(1280, 720, 1.0));
         host.HandleKey(OverlayKey.TogglePause);
         Assert.NotNull(host.RenderOnce(1280, 720, 1.0));
+    }
+
+    [Theory]
+    [InlineData(null, 10)]
+    [InlineData(" ", 10)]
+    [InlineData("1", 1)]
+    [InlineData(" 60 ", 60)]
+    public void TheOverlayRedrawRateIsTenUnlessSet(string? value, int expected) =>
+        Assert.Equal(expected, LiveSwitches.ParseOverlayHzEnvironment(value));
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("61")]
+    [InlineData("fast")]
+    public void TheOverlayRedrawRateRefusesWhatItCannotRun(string value) =>
+        Assert.Contains($"SHARPEMU_OVERLAY_HZ={value} is not 1 to 60",
+            Assert.Throws<InvalidOperationException>(() => LiveSwitches.ParseOverlayHzEnvironment(value)).Message);
+
+    [Fact]
+    public void LiveValuesAreRedrawnAtTheSetRateAndAnInteractionAtOnce()
+    {
+        var source = new CountingSource(FixedSnapshot());
+        using var host = new OverlayHost(source, null, () => true, null, OverlayLayoutModel.MinimalPreset);
+        var clock = Stopwatch.StartNew();
+        _ = host.AcquireFrame(320, 180, 1.0);
+        Assert.True(SpinWait.SpinUntil(() => source.Captures >= 8, TimeSpan.FromSeconds(30)));
+        // A redraw may come up to an eighth of an interval early, and the first few of a new overlay at once.
+        Assert.True(clock.Elapsed.TotalSeconds >= (8 - 3) * 0.875 / OverlayHost.TargetHz, $"8 redraws in {clock.Elapsed.TotalMilliseconds:F0} ms");
+
+        // The first redraw may count as one: a new overlay is dirty.
+        var before = host.InteractionSerial;
+        Assert.True(host.HandleKey(OverlayKey.TogglePause));
+        Assert.True(SpinWait.SpinUntil(() => host.InteractionSerial > before, TimeSpan.FromSeconds(30)));
+    }
+
+    private sealed class CountingSource(OverlaySnapshot snapshot) : IOverlayDataSource
+    {
+        private int _captures;
+
+        public int Captures => Volatile.Read(ref _captures);
+
+        public OverlaySnapshot Capture()
+        {
+            Interlocked.Increment(ref _captures);
+            return snapshot;
+        }
+
+        public void SetCaptureDemand(OverlayCaptureDemand demand)
+        {
+        }
     }
 
     [Fact]

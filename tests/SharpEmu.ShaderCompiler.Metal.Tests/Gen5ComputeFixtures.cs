@@ -962,9 +962,9 @@ internal static class Gen5ComputeFixtures
 
     public static ShaderCompileRequest CreateComputeRequest(Gen5ComputeFixture fixture, uint waveLaneCount = 32, uint localSizeX = 32,
         uint localDataShareDwords = 0, uint pushDataStartDword = 0, uint floatMode = ShaderCompileRequest.DefaultFloatMode,
-        uint localSizeY = 1, uint threadCountX = ShaderCompileRequest.UnboundedThreadCount)
+        uint localSizeY = 1, uint threadCountX = ShaderCompileRequest.UnboundedThreadCount, Gen5ShaderProgram? program = null)
     {
-        var program = DecodeOrThrow(fixture);
+        program ??= DecodeOrThrow(fixture);
         var hasBufferDescriptor = program.Instructions.Any(instruction => instruction.Control is Gen5BufferMemoryControl);
         var userData = new uint[UserDataCount];
         if (hasBufferDescriptor && fixture.StoreBackingBytes != 0)

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
 
@@ -65,10 +66,17 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     // either intercepted, which does the bookkeeping a storage store into its destination would and logs that write
     // (TryInterceptKernelFill, TryInterceptKernelCopy: NoteGuestMemoryWrite -> MetalGpuWriteRanges.Note -> LogWrite),
     // or found identical, which writes nothing (TakeIdenticalKernel). So IsConcurrentResolveStillCurrent sees it as it
-    // sees a dispatch's store. A DCC or constant fill and an image clear are not logged this way and stay blunt.
+    // sees a dispatch's store.
     bool IConcurrentResolveHost.KernelFillWritesLogged => true;
 
+    // TryClearImageFromBuffer, TryAbsorbDccFill, TryFillDccMetadata and NoteConsumedWrites log their destination range when they
+    // take a clear (MetalGpuWriteRanges.LogHostWrite), so a resolution ahead of one is checked against it at the take; with
+    // LogHostClears off they log nothing and the prefetch refuses such a job as before.
+    bool IConcurrentResolveHost.ImageClearWritesLogged => LogHostClears;
+
     bool IConcurrentResolveHost.IsStillCurrentAcrossDispatches(object assumptions) => IsConcurrentResolveStillCurrentAcrossDispatches(assumptions);
+
+    bool IConcurrentResolveHost.StillHoldsUncounted(object assumptions) => IsConcurrentResolveStillCurrent(assumptions, count: false);
 
     private long _writeLogRefusals;
     // Clean word reads under a pending recorded GPU write: on the worker answered with the landed value (through the copy
@@ -365,6 +373,11 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         // A new scope: the next test that needs the serial reads it.
         public void ForgetSerial() => _serialKnown = false;
 
+        // The completed serial this scope's tests used, while Scoped and read (TakeOwnedShortcut).
+        public bool SerialKnown => _serialKnown;
+
+        public ulong KnownSerial => _serial;
+
         private ulong ReadSerial()
         {
             if (Scoped && _serialKnown)
@@ -472,6 +485,15 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         // cleared by Forget: a stale flag only costs the re-test.
         public bool ReliesOnOwned;
 
+        // An owned answer was recorded whose owner can lapse without a version or the completed serial moving, or whose
+        // owner was not decided (TakeOwnedShortcut): anything but a pending GPU write found from records read whole
+        // (a queued command write, a GPU-modified image, an overlay entry, a records snapshot that kept changing), or
+        // any owned answer of a resolution whose ownership tests did not share one scoped serial.
+        public bool OwnedLapsesUnseen;
+
+        // The take was decided by TakeOwnedShortcut (its verify: the prefetch resolves it again).
+        public bool TakenByShortcut;
+
         // A verify on the resolving thread found a GPU write logged since the resolution began over what it read and
         // excused a difference for it (ConcurrentReadsSuperseded): the take refuses the resolution whatever it finds.
         public bool Superseded;
@@ -482,6 +504,8 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
             Answers.Clear();
             CopiedThrough.Clear();
             ReliesOnOwned = false;
+            OwnedLapsesUnseen = false;
+            TakenByShortcut = false;
             Superseded = false;
             Versions = versions;
             Array.Fill(_cleanPages, ulong.MaxValue);
@@ -590,6 +614,11 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
             }
 
             ReliesOnOwned |= owned;
+            if (owned && !(Scoped && SerialKnown))
+            {
+                OwnedLapsesUnseen = true;
+            }
+
             Answers.Add((query, address, size, owned));
         }
     }
@@ -653,6 +682,8 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
             }
         }
     }
+
+    internal (long Overlay, long Labels, ulong GpuWrites, long Images, long GpuModified) OwnershipVersionsForTests => OwnershipVersions();
 
     private (long Overlay, long Labels, ulong GpuWrites, long Images, long GpuModified) OwnershipVersions() =>
         (_cpOverlay.Version, _labelOverlay.Version, _gpuWrites.Version, _imageCache.ImageSetVersion, _imageCache.Epochs.GpuModified);
@@ -728,13 +759,13 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     // is open belongs to an item ahead of the draw (the worker takes the draw only after them), so the draw sees it;
     // once that write has completed its record is gone and a clean answer read before it is clean again (the bytes it
     // read are not), which only the log still shows (ACleanReadIsNotCurrentOnceAWriteRecordedAfterItCompletes).
-    internal bool IsConcurrentResolveStillCurrent(object assumptionsObject)
+    internal bool IsConcurrentResolveStillCurrent(object assumptionsObject, bool count = true)
     {
         var assumptions = (ConcurrentAssumptions)assumptionsObject;
         if (assumptions.Superseded ||
             (assumptions.WriteLogVersion != _gpuWrites.WriteLogVersion && LoggedWriteCoversRead(assumptions)))
         {
-            Interlocked.Increment(ref _writeLogRefusals);
+            CountTake(ref _writeLogRefusals, count);
             return false;
         }
 
@@ -743,7 +774,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
             var now = OwnershipVersions();
             if (assumptions.Versions == now)
             {
-                Interlocked.Increment(ref _takeRecheckEqual);
+                CountTake(ref _takeRecheckEqual, count);
                 return true;
             }
 
@@ -756,7 +787,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
                 // refused), and with no owned answer nothing retiring can turn an answer: every answer stands as the
                 // re-test below would give it for the bytes read. The re-test can still differ where an owner test is
                 // coarser than the read (a pending write elsewhere in a tested line); the bytes read cannot.
-                Interlocked.Increment(ref _takeRecheckWriteLogOnly);
+                CountTake(ref _takeRecheckWriteLogOnly, count);
                 if (!TakeWriteLogRecheckVerify)
                 {
                     return true;
@@ -764,21 +795,82 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
 
                 if (!RecheckAnswers(assumptions))
                 {
-                    Interlocked.Increment(ref _takeRecheckVerifyDiffered);
+                    CountTake(ref _takeRecheckVerifyDiffered, count);
                 }
 
                 return true;
             }
 
-            Interlocked.Increment(ref _takeRecheckMoved[moved]);
+            CountTake(ref _takeRecheckMoved[moved], count);
+        }
+        else if (TakeOwnedShortcut != OwnedShortcutMode.Off && !assumptions.OwnedLapsesUnseen && assumptions.SerialKnown &&
+                 assumptions.Versions == OwnershipVersions() && SignaledSerial() == assumptions.KnownSerial)
+        {
+            // Every owned answer is a pending GPU write's, read from the records whole under the resolution's one serial.
+            // Such an answer lapses only when its record leaves: a clear (moves the GPU-writes version) or a retire,
+            // which drops only records the completed serial reaches, and a serial that reaches none of them now is the
+            // one they were answered under. Every clean answer stands while no version moved (nothing made bytes newly
+            // owned). So the re-test below would give every answer again.
+            CountTake(ref _takeRecheckOwnedEqual, count);
+            assumptions.TakenByShortcut = true;
+            if (TakeOwnedShortcut == OwnedShortcutMode.Verify && !RecheckAnswers(assumptions))
+            {
+                // The serial or a version moved after the shortcut's test: both answers right for their moment; refused.
+                if (SignaledSerial() != assumptions.KnownSerial || assumptions.Versions != OwnershipVersions())
+                {
+                    assumptions.TakenByShortcut = false;
+                    return false;
+                }
+
+                CountTake(ref _takeOwnedShortcutVerifyFailed, count);
+                throw GpuFatal.Fatal(
+                    "[METAL-V2][TAKE_OWNED] verify mismatch: the owned-answer shortcut took a resolution whose answers " +
+                    $"re-test otherwise: field=answers first={FirstDifferingAnswer(assumptions)} serial={assumptions.KnownSerial} answers={assumptions.Answers.Count}.");
+            }
+
+            return true;
         }
         else
         {
-            Interlocked.Increment(ref _takeRecheckOwned);
+            CountTake(ref _takeRecheckOwned, count);
         }
 
         return RecheckAnswers(assumptions);
     }
+
+    // SHARPEMU_TAKE_OWNED_SHORTCUT=0 re-tests every answer of a take that relied on an owned answer, as before; =verify
+    // takes the shortcut and re-tests anyway, failing (fatal) where the re-test would refuse, and the prefetch resolves
+    // every take the shortcut decided again and compares (IConcurrentResolveHost.TakeVerifies).
+    internal enum OwnedShortcutMode : byte
+    {
+        Off,
+        On,
+        Verify,
+    }
+
+    internal static OwnedShortcutMode TakeOwnedShortcut => (OwnedShortcutMode)LiveSwitches.TakeOwnedShortcut.Value;
+
+    private long _takeRecheckOwnedEqual;
+    private long _takeOwnedShortcutVerifyFailed;
+
+    // The first answer the re-test gives otherwise, for the verify's message.
+    private string FirstDifferingAnswer(ConcurrentAssumptions assumptions)
+    {
+        foreach (var (query, address, size, owned) in assumptions.Answers)
+        {
+            var now = ConcurrentOwner(address, size, scope: null);
+            if ((now != AbandonCause.None) != owned)
+            {
+                return FormattableString.Invariant($"{query}@0x{address:X}+{size} owned={owned} now={now}");
+            }
+        }
+
+        return "none(raced)";
+    }
+
+    // Prefetch verify (IConcurrentResolveHost.TakeVerifies): a take the shortcut above decided, under its =verify.
+    bool IConcurrentResolveHost.TakeVerifies(object assumptions) =>
+        TakeOwnedShortcut == OwnedShortcutMode.Verify && assumptions is ConcurrentAssumptions { TakenByShortcut: true };
 
     // SHARPEMU_TAKE_WRITE_LOG_RECHECK=0 re-tests every answer of a take whenever any ownership version moved; =verify
     // re-tests the takes the write log accepts too and counts those the re-test would refuse (take_recheck verify_differed).
@@ -820,7 +912,9 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         return System.FormattableString.Invariant(
             $"take_recheck=(equal={Interlocked.Exchange(ref _takeRecheckEqual, 0)},write_log_only={Interlocked.Exchange(ref _takeRecheckWriteLogOnly, 0)},") +
             System.FormattableString.Invariant(
-            $"owned={Interlocked.Exchange(ref _takeRecheckOwned, 0)},verify_differed={Interlocked.Exchange(ref _takeRecheckVerifyDiffered, 0)},moved=[{moved}])");
+            $"owned={Interlocked.Exchange(ref _takeRecheckOwned, 0)},owned_equal={Interlocked.Exchange(ref _takeRecheckOwnedEqual, 0)},verify_differed={Interlocked.Exchange(ref _takeRecheckVerifyDiffered, 0)},moved=[{moved}],") +
+            System.FormattableString.Invariant(
+            $"owned_verify_failed={Interlocked.Read(ref _takeOwnedShortcutVerifyFailed)})");
     }
 
     // Re-tests every answer of a resolution against ownership now.
@@ -877,6 +971,16 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     // The write log is tested by IsConcurrentResolveStillCurrent for every take.
     internal bool IsConcurrentResolveStillCurrentAcrossDispatches(object assumptionsObject) =>
         IsConcurrentResolveStillCurrent(assumptionsObject);
+
+    // A take check's counters count takes: a verify path that asks again after a difference (whether the answers still
+    // hold, to tell a race from a hole) does not count the same take twice.
+    private static void CountTake(ref long counter, bool count)
+    {
+        if (count)
+        {
+            Interlocked.Increment(ref counter);
+        }
+    }
 
     // On a resolving thread ahead of the worker, for a verify that found two readers of one resolution disagreeing: a
     // GPU write logged since the resolution began covers what it read, so its reads straddle that write (an answer
@@ -949,7 +1053,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     // through a copy.
     private bool LoggedWriteCoversRead(ConcurrentAssumptions assumptions)
     {
-        foreach (var (_, address, size, _) in assumptions.Answers)
+        foreach (var (_, address, size, owned) in assumptions.Answers)
         {
             if (_gpuWrites.LoggedWriteSince(assumptions.WriteLogVersion, address, size))
             {
@@ -1065,7 +1169,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     }
 
     // Diagnostics (DescribeGuestRangeForDiagnostics): the first owner the resolving thread's test names, any thread.
-    private string ConcurrentOwnerForDiagnostics(ulong address, ulong size) =>
+    internal string ConcurrentOwnerForDiagnostics(ulong address, ulong size) =>
         ConcurrentOwner(address, size, scope: null) is var cause && cause == AbandonCause.None ? "none" : AbandonCauseNames[(int)cause];
 
     private bool PendingCommandWriteHoldsForDiagnostics(ulong address, ulong size) => PendingCommandWriteHolds(address, size);
@@ -1171,8 +1275,14 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         }
 
         assumptions.Count(OwnerTestCounter.Word);
+        t_ownerUndecided = false;
         _lastConcurrentOwner = ConcurrentOwner(address, size, assumptions);
         var owned = _lastConcurrentOwner != AbandonCause.None;
+        if (owned && (_lastConcurrentOwner != AbandonCause.GpuWrite || t_ownerUndecided))
+        {
+            assumptions.OwnedLapsesUnseen = true;
+        }
+
         assumptions.Record(query, address, size, owned);
         return owned;
     }
@@ -1380,8 +1490,14 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
             Thread.SpinWait(8);
         }
 
+        // Pending because the records kept changing, not because one covers the range (TakeOwnedShortcut).
+        t_ownerUndecided = true;
         return true;
     }
+
+    // Set by IsGpuWritePendingConcurrent when it answered pending without reading the records whole.
+    [ThreadStatic]
+    private static bool t_ownerUndecided;
 
     private bool TryReadGuestWordConcurrent(ulong address, out uint word, ConcurrentAssumptions assumptions)
     {

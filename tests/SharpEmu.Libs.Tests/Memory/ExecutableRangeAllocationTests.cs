@@ -19,6 +19,23 @@ public sealed class ExecutableRangeAllocationTests
     }
 
     [Fact]
+    public void TheEmulatorsCodeIsKnownUntilItsMemoryIsFreed()
+    {
+        const ulong Block = 0x7_4000_0000_0000; // no other test's fake addresses
+        var host = new RangeMemory(Block, Block + 0x100000);
+        using (var memory = new PhysicalVirtualMemory(host))
+        {
+            Assert.False(EmulatorCodeBlocks.Contains(Block));
+            Assert.True(memory.TryAllocateWithinRange(Block, Block + 0x100000, 0x1800, out var address));
+            Assert.Equal(Block, address);
+            Assert.True(EmulatorCodeBlocks.Contains(Block) && EmulatorCodeBlocks.Contains(Block + 0x1FFF));
+            Assert.False(EmulatorCodeBlocks.Contains(Block - 1) || EmulatorCodeBlocks.Contains(Block + 0x4000));
+        }
+
+        Assert.False(EmulatorCodeBlocks.Contains(Block));
+    }
+
+    [Fact]
     public void SearchContinuesWhenAnotherAllocationTakesTheFirstCandidate()
     {
         var host = new RangeMemory(0x10000, 0x40000) { RejectFirst = true };

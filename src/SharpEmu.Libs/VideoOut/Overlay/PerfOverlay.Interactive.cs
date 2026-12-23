@@ -98,6 +98,9 @@ public static partial class PerfOverlay
 
     public static void ReleaseFrame(OverlayFrame frame) => _host?.ReleaseFrame(frame);
 
+    /// <summary>Moves with every frame drawn for an interaction; read it before <see cref="AcquireFrame"/>.</summary>
+    public static long InteractionSerial => _host?.InteractionSerial ?? 0;
+
     /// <summary>Forwards a pointer event (surface points); true when the overlay consumed it.</summary>
     public static bool HandlePointer(OverlayPointerEvent e) => DisplayState.DrawOnScreen && Host.HandlePointer(e);
 

@@ -225,6 +225,15 @@ public static class LiveSwitches
     // The command thread submits no resolution for a draw it expects to repeat (AgcExports.DeferWholeDraw).
     public static readonly LiveSwitch DrawRepeatWithoutJobs = Add(Flag("SHARPEMU_DRAW_REPEAT_WITHOUT_JOBS"));
 
+    // Whether a program resolution made ahead of its draw or dispatch still stands at its take. Both are read on the
+    // worker alone, at the take or while a dispatch is consumed: what the resolving thread records does not depend on them.
+    public static readonly LiveSwitch TakeOwnedShortcut = Add(Verified("SHARPEMU_TAKE_OWNED_SHORTCUT"));
+
+    public static readonly LiveSwitch PrefetchExactClears = Add(Verified("SHARPEMU_PREFETCH_EXACT_CLEARS"));
+
+    // The open command buffer is committed once the GPU has run dry (MetalRenderHost.CommitIfGpuDry).
+    public static readonly LiveSwitch CommitWhenGpuDry = Add(Flag("SHARPEMU_METAL_V2_COMMIT_WHEN_GPU_DRY"));
+
     // The idle nap of guest job workers (IdleNapExports): its length, and how long a worker that has started to nap goes
     // on spinning first. 0 = what the title patch asked for.
     public static readonly LiveSwitch IdleNapLength = Add(Microseconds("SHARPEMU_IDLE_NAP_LENGTH_US"));
@@ -243,6 +252,14 @@ public static class LiveSwitches
             _ => null,
         },
         static value => value switch { 1 => "realtime", 2 => "timeshare", _ => "qos" }));
+
+    // The background shader precompile's planned units wait while the frame has no room for them (MetalStaticPrecompile).
+    public static readonly LiveSwitch PrecompileYield = Add(Flag("SHARPEMU_SHADER_PRECOMPILE_YIELD"));
+
+    // How often the performance overlay redraws its live values (OverlayHost.TargetHz).
+    public static readonly LiveSwitch OverlayHz = Add(new LiveSwitch("SHARPEMU_OVERLAY_HZ", LiveOwner.Immediate, "1..60",
+        ParseOverlayHzEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_OVERLAY_HZ")),
+        ParseOverlayHz, static value => value.ToString(CultureInfo.InvariantCulture)));
 
     /// <summary>The delay probe's sites (<see cref="DiagDelay"/>), named delay.&lt;site&gt;; values in microseconds.</summary>
     public static readonly LiveSwitch[] Delays = CreateDelays();
@@ -303,6 +320,14 @@ public static class LiveSwitches
     private static int? ParseMicroseconds(string text) =>
         int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value <= 100_000 ? value : null;
 
+    /// <summary>The start value of the overlay's redraw rate: 10 when unset, refused when not 1 to 60.</summary>
+    internal static int ParseOverlayHzEnvironment(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? 10
+        : ParseOverlayHz(value.Trim()) ?? throw new InvalidOperationException($"SHARPEMU_OVERLAY_HZ={value} is not 1 to 60.");
+
+    private static int? ParseOverlayHz(string text) =>
+        int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value is >= 1 and <= 60 ? value : null;
+
     private static LiveSwitch Microseconds(string name) => new(name, LiveOwner.Immediate, "0..100000",
         ParseMicrosecondsEnvironment(name, Environment.GetEnvironmentVariable(name)),
         ParseMicroseconds, static value => value.ToString(CultureInfo.InvariantCulture));
@@ -323,6 +348,21 @@ public static class LiveSwitches
         ParseFlagEnvironment(name, Environment.GetEnvironmentVariable(name)),
         ParseFlag,
         static value => value != 0 ? "1" : "0");
+
+    /// <summary>
+    /// The start value of a switch that is on, off or checks itself: on when unset, or verify under SHARPEMU_PERF_VERIFY=1;
+    /// refused when none of them.
+    /// </summary>
+    internal static int ParseVerifiedEnvironment(string name, string? value, bool verifiesByDefault) =>
+        string.IsNullOrWhiteSpace(value) ? (verifiesByDefault ? 2 : 1)
+        : ParseVerified(value.Trim()) ?? throw new InvalidOperationException($"{name}={value} is not 0, 1 or verify.");
+
+    private static int? ParseVerified(string text) => text.ToLowerInvariant() is "verify" ? 2 : ParseFlag(text);
+
+    private static LiveSwitch Verified(string name) => new(name, LiveOwner.Worker, "0|1|verify",
+        ParseVerifiedEnvironment(name, Environment.GetEnvironmentVariable(name), Environment.GetEnvironmentVariable("SHARPEMU_PERF_VERIFY") == "1"),
+        ParseVerified,
+        static value => value switch { 0 => "0", 2 => "verify", _ => "1" });
 
     private static LiveSwitch Add(LiveSwitch entry)
     {

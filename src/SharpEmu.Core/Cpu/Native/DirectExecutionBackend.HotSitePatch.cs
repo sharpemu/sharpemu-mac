@@ -4,6 +4,7 @@
 using System.Collections.Concurrent;
 using System.Threading;
 using Iced.Intel;
+using SharpEmu.HLE;
 
 namespace SharpEmu.Core.Cpu.Native;
 
@@ -89,8 +90,8 @@ public sealed partial class DirectExecutionBackend
     private const int HotSiteStubPageBytes = 0x4000;
     private readonly List<(nint Base, int Used)> _hotSiteStubPages = [];
 
-    /// <summary>Room for one stub within rel32 reach of <paramref name="site"/>, writable;
-    /// 0 when none can be placed. Called under ImportStubPatchGate.</summary>
+    /// <summary>Room for one stub within rel32 reach of <paramref name="site"/>, for HostMemory.WriteCode: other
+    /// stubs of its page may be running. 0 when none can be placed. Called under ImportStubPatchGate.</summary>
     private unsafe nint AllocateHotSiteStub(ulong site)
     {
         nint stub = 0;
@@ -113,12 +114,12 @@ public sealed partial class DirectExecutionBackend
                 return 0;
             }
 
+            uint previousProtection = 0;
+            VirtualProtect((void*)stub, HotSiteStubPageBytes, PAGE_EXECUTE_READ, &previousProtection);
             _hotSiteStubPages.Add((stub, HotSiteStubBytes));
         }
 
-        // An earlier stub sealed the page execute-read.
-        uint previousProtection = 0;
-        return VirtualProtect((void*)stub, HotSiteStubBytes, 64u, &previousProtection) ? stub : 0;
+        return stub;
     }
 
     private unsafe bool TryPatchHotSite(ulong rip, in Instruction instruction)
@@ -161,26 +162,24 @@ public sealed partial class DirectExecutionBackend
                 return false;
             }
 
-            var code = new Span<byte>((void*)stub, HotSiteStubBytes);
-            code.Fill(0xCC);
-            for (var index = 0; index < writer.Bytes.Count; index++)
+            var code = new byte[HotSiteStubBytes];
+            code.AsSpan().Fill(0xCC);
+            writer.Bytes.CopyTo(code, 0);
+            if (!HostMemory.WriteCode((void*)stub, code))
             {
-                code[index] = writer.Bytes[index];
+                return false;
             }
-
-            uint previousProtection = 0;
-            VirtualProtect((void*)stub, HotSiteStubBytes, 32u, &previousProtection);
-            FlushInstructionCache(GetCurrentProcess(), (void*)stub, HotSiteStubBytes);
 
             // From here a fault at the site resumes in the stub.
             _patchedHotSites[rip] = stub;
 
-            Span<byte> tail = stackalloc byte[length - 1];
-            tail.Fill(0x90);
-            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tail, (int)displacement);
-            if (!WriteTlsInstructionLocked((nint)rip, [InvalidOpcodeByte]) ||
-                !WriteTlsInstructionLocked((nint)(rip + 1), tail) ||
-                !WriteTlsInstructionLocked((nint)rip, [0xE9]))
+            var jump = new byte[length];
+            jump.AsSpan().Fill(0x90);
+            jump[0] = 0xE9;
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(jump.AsSpan(1), (int)displacement);
+            var written = false;
+            ChangeGuestCode(rip, () => written = TryWriteSite(rip, jump));
+            if (!written)
             {
                 // The map keeps redirecting whatever state the bytes were left in.
                 return true;
@@ -201,6 +200,13 @@ public sealed partial class DirectExecutionBackend
 
         return true;
     }
+
+    /// <summary>Puts a jump over an instruction other threads may be running, in the order the top
+    /// of this file describes. Called under ImportStubPatchGate.</summary>
+    private static bool TryWriteSite(ulong address, byte[] bytes) =>
+        WriteTlsInstructionLocked((nint)address, [InvalidOpcodeByte]) &&
+        (bytes.Length == 1 || WriteTlsInstructionLocked((nint)(address + 1), bytes.AsSpan(1))) &&
+        WriteTlsInstructionLocked((nint)address, bytes.AsSpan(0, 1));
 
     /// <summary>The stub body for ADCX/ADOX dst, src (register or memory), without the jump
     /// back. Fails on a form it does not model: a segment override, or RSP as an operand.</summary>

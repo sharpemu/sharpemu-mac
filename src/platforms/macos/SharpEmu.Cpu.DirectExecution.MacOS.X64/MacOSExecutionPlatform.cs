@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Core.Cpu.Native.Platform;
+using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.Host;
 
 namespace SharpEmu.Cpu.DirectExecution.MacOS.X64;
@@ -152,7 +153,7 @@ public sealed unsafe class MacOSExecutionPlatform : IDirectExecutionPlatform
     public void RouteGuestFaultsOnCurrentThread() => MacOSGuestFaultRouting.RouteGuestAccessFaultsToSignals();
 
     public bool TryReadHostMemory(ulong address, byte* destination, int byteCount) =>
-        MacOSHostMemoryProbe.TryRead(address, destination, byteCount);
+        MacOSHostMemoryProbe.TryRead(GuestAddressWindow.ToHost(address), destination, byteCount);
 
     /// <remarks>
     /// Mach reads ignore page protection, so execute-only guest code needs no

@@ -3,6 +3,7 @@
 
 using Iced.Intel;
 using SharpEmu.Core.Memory;
+using SharpEmu.HLE.GuestMemory;
 using SharpEmu.Libs.Kernel;
 
 namespace SharpEmu.Core.Loader;
@@ -29,6 +30,12 @@ namespace SharpEmu.Core.Loader;
 // these constants stay as they are: the user area base also feeds range checks ("below the user
 // area"), which an arena moved higher still passes, and the others are packed 32-bit pairs in
 // struct initialisers, which must not change.
+//
+// Addresses inside the window work as they are since guest accesses there are translated
+// (GuestAddressWindow), at a cost per access. So the patch is kept where it moves everything: RAGE
+// derives its whole arena from the one global, and runs at full speed above the window. A title of the
+// other pattern keeps absolute window addresses in many more places than the patch can know (Ghost of
+// Tsushima: some 180), so it is left alone and translated, unless translation is off.
 internal static class GuestVaHolePatcher
 {
     // A signature byte that matches anything.
@@ -248,6 +255,26 @@ internal static class GuestVaHolePatcher
         return at + 11 <= code.Length && code.Slice(at, 3).SequenceEqual(setup) && code.Slice(at + 4, 7).SequenceEqual(oneEntry);
     }
 
+    // Whether this code's arena bases move: always without translation; with it only where one stored base
+    // carries the whole arena.
+    internal static bool MovesArenaBases(ReadOnlySpan<byte> code, IReadOnlyList<ArenaBaseSite> sites, bool translates)
+    {
+        if (!translates)
+        {
+            return true;
+        }
+
+        foreach (var site in sites)
+        {
+            if (Matches(code, site.Offset, RageArenaBaseSignature))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public static int Patch(IVirtualMemory memory, IReadOnlyList<ProgramHeader> programHeaders, ulong imageBase)
     {
         if (!OperatingSystem.IsMacOSVersionAtLeast(27) ||
@@ -276,7 +303,15 @@ internal static class GuestVaHolePatcher
             }
 
             Span<byte> immediate = stackalloc byte[8];
-            foreach (var found in FindArenaBaseSites(bytes))
+            var sites = FindArenaBaseSites(bytes);
+            if (sites.Count != 0 && !MovesArenaBases(bytes, sites, GuestVaHole.Translates))
+            {
+                Console.Error.WriteLine(
+                    $"[LOADER][INFO] VA hole patch: {sites.Count} arena base(s) inside the host's blocked window left as they are; guest accesses there are translated.");
+                continue;
+            }
+
+            foreach (var found in sites)
             {
                 var site = segmentStart + (ulong)found.Offset;
                 var moved = unchecked(found.Base + GuestVaHole.Shift);
@@ -287,6 +322,7 @@ internal static class GuestVaHolePatcher
                 if (ok)
                 {
                     patched++;
+                    GuestVaHole.NoteArenaBaseMoved();
                 }
             }
 

@@ -132,7 +132,7 @@ public static class DrawRepeat
 
     internal static void NoteRepeated() => _repeated.Increment();
 
-    /// <summary>The name prefix of the entries that say where the state is encoded, not what it is (command buffer, encoder, pass).</summary>
+    /// <summary>The name prefix of the entries that say where the state is encoded, not what it is (command buffer, encoder, pass, the pipeline's form for that pass).</summary>
     public const string PlacePrefix = "place.";
 
     /// <summary>The place entry that names the open submission.</summary>

@@ -479,6 +479,11 @@ public static partial class Gen5MslTranslator
             (_stage == Gen5MslStage.Compute && _waveLaneCount == 64 && _request.Tessellation is null &&
                 ComputeThreads == 64 && ComputeGroupCanBePartial);
 
+        /// <summary>A 64-thread group a dispatch by thread count can end inside, whose lanes outside
+        /// the dispatch leave at entry (<see cref="EntryExecIsLaunchMask"/>'s second case): an exchange
+        /// of lane bools gives them no bit.</summary>
+        private bool LanesLeaveAtEntry => EntryExecIsLaunchMask && !LaunchesWithExecMask;
+
         /// <summary>A wave64 compute workgroup of several whole waves, each bridged across its
         /// two simdgroups. Run as 32-wide simdgroup waves, a program that needs its whole wave
         /// computes something else: GTA V's BVH-build radix sort scans its 256-thread digit
@@ -823,11 +828,24 @@ public static partial class Gen5MslTranslator
                     return false;
                 }
 
-                if (!HalfLocalBranchesHoldNoExchange())
+                if (!HalfLocalBranchesHoldNoExchange(blocks))
                 {
                     error = "a branch each half of a wave takes on its own skips an exchange between them";
                     return false;
                 }
+
+                if (ExactLanesRefusal is { } refusal)
+                {
+                    error = $"the exact unobserved-write analysis does not describe the text of {refusal}";
+                    return false;
+                }
+
+                if (ExecRunRefused)
+                {
+                    error = "an EXEC run holds a construct that is not lane-local";
+                    return false;
+                }
+
                 NoteWaveScratchUse();
 
                 var source = new StringBuilder();
@@ -981,7 +999,7 @@ public static partial class Gen5MslTranslator
             // no OpArrayLength equivalent, so buffer extents travel with the
             // dispatch instead of being queried in-shader.
             var preludes = ModulePreludes();
-            AppendLeadingPreludes(source, preludes, _outOfLineDeviceAddresses, _usesDeviceFallbackCalls);
+            AppendLeadingPreludes(source, preludes, _outOfLineDeviceAddresses, _usesDeviceFallbackCalls, UsesAddressRegions);
 
             // A request binds one argument buffer per stage; its lengths replace the uniforms.
             EmitResourceStruct(source);
@@ -1594,7 +1612,7 @@ public static partial class Gen5MslTranslator
         // The helpers ahead of the resource struct: the unified-format decoder and the
         // device-address page table.
         internal static void AppendLeadingPreludes(StringBuilder source, Gen5MslPreludes preludes, bool outOfLineDeviceAddresses = false,
-            bool deviceFallbackCalls = false)
+            bool deviceFallbackCalls = false, bool addressRegions = false)
         {
             // The decoder (format_load_prelude.msl) reads the format tables.
             if ((preludes & (Gen5MslPreludes.FormatLoads | Gen5MslPreludes.DecodedFormatLoads | Gen5MslPreludes.FormatFetch)) != 0)
@@ -1607,6 +1625,10 @@ public static partial class Gen5MslTranslator
             }
 
             EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & Gen5MslPreludes.Bvh) != 0, deviceFallbackCalls);
+            if (addressRegions)
+            {
+                source.Append(AddressRegionPrelude());
+            }
         }
 
         // The helpers after the resource struct. A pair lock reads through the coherent
@@ -1890,6 +1912,8 @@ public static partial class Gen5MslTranslator
                 source.AppendLine($"    s[{ExecHiRegister}] = 0u;");
                 InitializeGuestExec(source);
             }
+
+            EmitInitialAddressRegions(source);
         }
 
         // The merged local/hull wave as the hardware's hull stage starts it (Gen5TessellationLaunch):
@@ -2280,6 +2304,7 @@ public static partial class Gen5MslTranslator
                     OpenExecRun();
                 }
 
+                var emittedFrom = _body.Length;
                 if (!isTerminator && CanFuseWave64ReadLanes(instruction, instructions[index + 1]))
                 {
                     // One exchange for both reads (see EmitFusedWave64ReadLanes).
@@ -2309,6 +2334,8 @@ public static partial class Gen5MslTranslator
                     }
                 }
 
+                CheckExactRegisters(instruction, emittedFrom);
+                RefreshAddressRegions(emittedFrom, index);
                 if (isTerminator)
                 {
                     // Fall through to the next block (or exit at program end).

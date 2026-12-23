@@ -80,7 +80,7 @@ internal sealed unsafe partial class MacHostMemory
                 _mapped = new bool[pages]; _unknown = new bool[pages]; _protection = new uint[pages]; Array.Fill(_protection, protection);
                 _region = new Region { Size = ByteSize, DefaultProtect = protection,
                     // Reserve all logical entries before native work. Subsequent updates allocate nothing.
-                    PageProtects = new Dictionary<ulong, uint>(checked((int)(ByteSize / PageSize))) };
+                    PageProtects = new PageProtectionRuns(checked((int)(ByteSize / PageSize))) };
                 if (_nextOwnedIdentity == long.MaxValue) throw new InvalidOperationException("Owned allocation identity exhausted.");
                 Identity = ++_nextOwnedIdentity; // caller holds Gate
             }
@@ -268,8 +268,8 @@ internal sealed unsafe partial class MacHostMemory
                                 _allocation._protection[page] = _kind == OperationKind.RestrictMaximum
                                     ? old == PAGE_NOACCESS ? PAGE_NOACCESS : PAGE_READONLY : _protection;
                             }
-                            for (var logical = address; logical < address + _allocation.NativePageSize; logical += PageSize)
-                                _allocation._region.PageProtects![logical] = _kind == OperationKind.Release ? PAGE_NOACCESS : _allocation._protection[page];
+                            _allocation._region.PageProtects!.Set(address, address + _allocation.NativePageSize,
+                                _kind == OperationKind.Release ? PAGE_NOACCESS : _allocation._protection[page]);
                             HostMemory.OnMappingChanged();
                             if (i == _bookkeepingFailurePageForControl && _bookkeepingFailureForControl is { } controlledFailure)
                                 throw controlledFailure;
@@ -391,8 +391,7 @@ internal sealed unsafe partial class MacHostMemory
                     if (!NativeEffectEnvelope((ulong)address, bytes, pageSize, out var nativeStart, out var nativeEnd) ||
                         nativeStart != (ulong)address || nativeEnd - nativeStart != bytes)
                         throw new InvalidOperationException("Owned mmap returned an unqualified native extent.");
-                    for (var logical = (ulong)address; logical < (ulong)address + bytes; logical += PageSize)
-                        owner._region.PageProtects![logical] = protection;
+                    owner._region.PageProtects!.Set((ulong)address, (ulong)address + bytes, protection);
                     owner._domain = new HostRecoveryOwner(owner, (ulong)address, bytes, pageSize, 1);
                     owner._region.ExclusiveOwner = owner;
                     Regions.Add((ulong)address, owner._region); owner._registered = true;

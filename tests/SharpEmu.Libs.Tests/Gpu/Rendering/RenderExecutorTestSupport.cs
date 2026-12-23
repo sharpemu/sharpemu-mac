@@ -641,6 +641,8 @@ internal sealed class RecordingRenderHost : IRenderHost
         return MetadataHost?.ClearMetadata(address) ?? ClearableMetadata.Contains(address);
     }
 
+    public void NoteConsumedWrites(ulong address, ulong size) => Calls.Add($"consumed_writes {address:X} {size:X}");
+
     public bool NoteHtileWritten(ulong address)
     {
         Calls.Add($"htile_written {address:X}");

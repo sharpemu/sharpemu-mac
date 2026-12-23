@@ -94,6 +94,26 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
             pm4.IndexType(0);
         }
 
+        // The runs over a depth target too: the colour draws of Registers, and depth-only draws with the same mesh.
+        public void Depth(ulong address, CompareFunc function, bool write)
+        {
+            _state.DepthTarget(address, Width, Width, zFormat: 3).DepthControl(test: true, write, function);
+        }
+
+        public void DepthOnlyRegisters(ScenePm4 pm4, ulong address)
+        {
+            var state = new SceneState(Width, Width).DepthTarget(address, Width, Width, zFormat: 3)
+                .DepthControl(test: true, write: true, CompareFunc.Always);
+            state.Context[Cx.CbTargetMask] = 0;
+            state.Context[Cx.CbShaderMask] = 0;
+            state.Context[Cx.SpiShaderColFormat] = 0;
+            state.VertexShader(_vertex, _mesh);
+            state.PixelShader(0);
+            state.Emit(pm4);
+            pm4.NumInstances(1);
+            pm4.IndexType(0);
+        }
+
         // Green stripes whose fragments also store a word to guest memory.
         public void StoringRegisters(ScenePm4 pm4, ulong output)
         {
@@ -226,6 +246,29 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
         Assert.Equal(before + 8, rig.Host.LiveCounters().Draws);
         Assert.True(rig.Host.ReadAndResetPerfCounters().Draws >= 8);
         Assert.Equal(before + 8, rig.Host.LiveCounters().Draws);
+    }
+
+    // What the background shader precompile's pause rule reads (PrecompileHeadroom): the wait for a submission and the idle
+    // time leave the worker's core free, the GPU's time grows, and the periodic line's reset takes none of it back.
+    [Fact]
+    public void TheHeadroomCountsAWaitForTheGpuAsFreeTime()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var pm4 = new ScenePm4();
+        EmitRuns(new StripeMesh(rig), pm4);
+        var before = rig.Host.HeadroomCounters();
+        rig.Submit(pm4);
+        rig.Host.FlushAndWaitForGpu();
+        var waited = rig.Host.HeadroomCounters();
+        Assert.True(waited.FreeTicks > before.FreeTicks, $"free {before.FreeTicks} -> {waited.FreeTicks}");
+        rig.Host.NoteIdle(1000);
+        var idled = rig.Host.HeadroomCounters();
+        Assert.Equal(waited.FreeTicks + 1000, idled.FreeTicks);
+
+        typeof(MetalRenderHost).GetField("_statsTimestamp", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(rig.Host, 1L);
+        rig.Host.ReportCounters();
+        Assert.Equal(idled, rig.Host.HeadroomCounters());
     }
 
     // A buffer no window covers is staged again by every full path: verify compares the copies' bytes, not where they lie.

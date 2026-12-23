@@ -605,6 +605,57 @@ public sealed class RenderExecutorComputeTests : IDisposable
     }
 
     [Fact]
+    public void MetadataClear_ReportsEveryRangeTheConsumedKernelWouldHaveWritten()
+    {
+        // The dispatch never runs, so these ranges are all the write log hears of it: a range left
+        // out would let a prepared answer that read it stand.
+        const ulong other = MetadataAddress + 0x10000;
+        _host.MetadataAddresses.Add(MetadataAddress);
+        _host.MetadataAddresses.Add(other);
+        _host.ClearableMetadata.Add(other);
+        var written = new BufferResourceInfo(false, true, false, false, false, 4);
+        _pipelines.Compute = ComputeProgram(Stage(
+            Program(ShaderStageKind.Compute, buffers: [written, written]),
+            buffers: [BufferDescriptor(MetadataAddress, 4, 16), BufferDescriptor(other, 4, 32)]));
+        _executor.Dispatch(1, Banks(), 4, 1, 1, 0x41);
+
+        AssertNotDispatched();
+        Assert.Contains($"consumed_writes {MetadataAddress:X} 40", _host.Calls);
+        Assert.Contains($"consumed_writes {other:X} 80", _host.Calls);
+    }
+
+    [Fact]
+    public void MetadataClear_ClearsEverySurfaceTheConsumedKernelClears()
+    {
+        const ulong other = MetadataAddress + 0x10000;
+        _host.MetadataAddresses.Add(MetadataAddress);
+        _host.MetadataAddresses.Add(other);
+        _host.ClearableMetadata.Add(MetadataAddress);
+        _host.ClearableMetadata.Add(other);
+        var written = new BufferResourceInfo(false, true, false, false, false, 4);
+        _pipelines.Compute = ComputeProgram(Stage(
+            Program(ShaderStageKind.Compute, buffers: [written, written]),
+            buffers: [BufferDescriptor(MetadataAddress, 4, 16), BufferDescriptor(other, 4, 16)]));
+        _executor.Dispatch(1, Banks(), 4, 1, 1, 0x41);
+
+        AssertNotDispatched();
+        Assert.Contains($"clear_metadata {MetadataAddress:X}", _host.Calls);
+        Assert.Contains($"clear_metadata {other:X}", _host.Calls);
+    }
+
+    [Fact]
+    public void MetadataClear_ThatIsRefusedReportsNoConsumedWrites()
+    {
+        _host.MetadataAddresses.Add(MetadataAddress);
+        var written = new BufferResourceInfo(false, true, false, false, false, 4);
+        _pipelines.Compute = ComputeProgram(Stage(Program(ShaderStageKind.Compute, buffers: [written]), buffers: [BufferDescriptor(MetadataAddress, 4, 16)]));
+        _executor.Dispatch(1, Banks(), 4, 1, 1, 0x41);
+
+        Assert.DoesNotContain(_host.Calls, c => c.StartsWith("consumed_writes", StringComparison.Ordinal));
+        AssertDispatched(4, 1, 1);
+    }
+
+    [Fact]
     public void MetadataClear_RefusesAReadModifyWriteKernelOverMetadata()
     {
         _host.MetadataAddresses.Add(MetadataAddress);

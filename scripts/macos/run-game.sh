@@ -237,7 +237,13 @@ trap cleanup EXIT INT TERM
 # hold gigabytes of swapped/compressed memory (161 idle MSBuild nodes once held ~8 GB) and skew
 # every memory reading. They restart on demand, so a measurement run stops them first
 # (SHARPEMU_KEEP_BUILD_SERVERS=1 skips this) and records the machine's memory state at launch.
-if [[ "${SHARPEMU_KEEP_BUILD_SERVERS:-0}" != 1 ]]; then
+# Not while a build or test runs: the processes are then in use, and that build fails at once
+# with MSB4166 "Child node exited prematurely".
+build_running() { pgrep -f '(^|/)dotnet (build|test|publish|pack|restore|msbuild)( |$)' > /dev/null; }
+if build_running; then
+  echo "build_running_at_start=1" >> "$OUT/run.env"
+  echo "a build is running beside this run: its times are not a measurement" >&2
+elif [[ "${SHARPEMU_KEEP_BUILD_SERVERS:-0}" != 1 ]]; then
   dotnet build-server shutdown > /dev/null 2>&1 || true
   pkill -f 'MSBuild.dll.*nodemode' 2> /dev/null || true
   pkill -f 'VBCSCompiler' 2> /dev/null || true

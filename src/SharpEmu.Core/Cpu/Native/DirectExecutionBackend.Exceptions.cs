@@ -11,6 +11,7 @@ using System.Threading;
 using SharpEmu.Core.Cpu.Disasm;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.GuestMemory;
 
 using SharpEmu.Core.Cpu.Native.Platform;
 
@@ -87,6 +88,26 @@ public sealed partial class DirectExecutionBackend
 			{
 				return -1;
 			}
+			// Before anything that may claim the fault or hand it to the guest: a site being rewritten is no
+			// fault of the guest's, and an access the host's blocked window refused is mapped memory to every
+			// handler below, which would resume into it.
+			if (exceptionCode == StatusIllegalInstruction && TryRedirectPatchedHotSite(contextRecord, rip))
+			{
+				return -1;
+			}
+			var blockedWindow = exceptionCode == 3221225477u
+				? HandleWindowAccessFault(exceptionRecord, contextRecord, rip)
+				: WindowFault.NotOurs;
+			if (blockedWindow == WindowFault.Resumed)
+			{
+				return -1;
+			}
+			if (blockedWindow == WindowFault.Refused)
+			{
+				LogAccessViolationTrace(exceptionAddress, exceptionRecord);
+				Console.Error.Flush();
+				return 0;
+			}
 			if (MayBeGuestInt41(exceptionRecord) && TryRecoverGuestInt41(exceptionCode, contextRecord, rip))
 			{
 				return -1;
@@ -121,11 +142,6 @@ public sealed partial class DirectExecutionBackend
 				return -1;
 			}
 			if (TryDeliverGuestSignal(exceptionRecord, contextRecord, rip, rsp))
-			{
-				return -1;
-			}
-			if (exceptionCode == StatusIllegalInstruction &&
-				TryRedirectPatchedHotSite(contextRecord, rip))
 			{
 				return -1;
 			}
@@ -266,6 +282,10 @@ public sealed partial class DirectExecutionBackend
 				};
 				Console.Error.WriteLine("[LOADER][INFO]   AV access: " + accessText);
 				Console.Error.WriteLine($"[LOADER][INFO]   AV target: 0x{target:X16}");
+				if (TryFindWindowTrampoline(rip, out var windowSite))
+				{
+					Console.Error.WriteLine($"[LOADER][INFO]   the access is the one at 0x{windowSite:X16}, performed in its blocked-window trampoline");
+				}
 				if (SharpEmu.Libs.Kernel.GuestVaHole.Relocates && SharpEmu.Libs.Kernel.GuestVaHole.Translate(target) != target)
 				{
 					Console.Error.WriteLine(
@@ -1524,7 +1544,7 @@ public sealed partial class DirectExecutionBackend
 
 		try
 		{
-			value = (ulong)Marshal.ReadInt64((nint)address);
+			value = (ulong)Marshal.ReadInt64((nint)GuestAddressWindow.ToHost(address));
 			return true;
 		}
 		catch
@@ -1971,7 +1991,7 @@ public sealed partial class DirectExecutionBackend
 	}
 
 	// Re-scans a just-committed window for FS:[0] TLS loads; skips non-executable commits.
-	private unsafe void RescanTlsPatternsIfExecutable(ulong committedBase, ulong committedSize, uint commitProtect)
+	internal unsafe void RescanTlsPatternsIfExecutable(ulong committedBase, ulong committedSize, uint commitProtect)
 	{
 		const uint executableProtectionMask = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
 		if ((commitProtect & executableProtectionMask) == 0 || committedSize == 0)
