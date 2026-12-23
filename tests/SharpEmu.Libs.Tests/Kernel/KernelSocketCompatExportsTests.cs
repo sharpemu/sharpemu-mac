@@ -152,7 +152,7 @@ public sealed class KernelSocketCompatExportsTests
             context[CpuRegister.Rsi] = memoryBase;
             context[CpuRegister.Rdx] = 0;
 
-            Assert.Equal(0, KernelSocketCompatExports.Connect(context));
+            Assert.Equal(-1, KernelSocketCompatExports.Connect(context));
             Assert.Equal(ulong.MaxValue, context[CpuRegister.Rax]);
 
             context[CpuRegister.Rdi] = unchecked((ulong)guestFd);

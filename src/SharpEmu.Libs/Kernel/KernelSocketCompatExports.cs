@@ -807,15 +807,13 @@ internal static class KernelSocketCompatExports
 
         if (!TryGetEmulatedSocketState(fd, out _))
         {
-            ctx[CpuRegister.Rax] = unchecked((ulong)0xFFFFFFFFFFFFFFFF);
-            return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+            return SocketDescriptorFailure(ctx, fd);
         }
 
         if (!TryParseGuestSockaddrIn(sockaddrAddress, addrlen, ctx, out var ipAddress, out var port))
         {
             LogNet($"connect sockaddr parse failed: fd={fd} addr=0x{sockaddrAddress:X} len={addrlen}");
-            ctx[CpuRegister.Rax] = unchecked((ulong)0xFFFFFFFFFFFFFFFF);
-            return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+            return PosixSocketFailure(ctx, addrlen < 8 ? 22 : 47);
         }
 
         var redirectApplied = TryApplyNetRedirect(ref ipAddress);
@@ -827,15 +825,13 @@ internal static class KernelSocketCompatExports
         if (!IsGuestTcpOutboundAllowed(ipAddress, redirectApplied))
         {
             LogNet($"connect denied by outbound policy: fd={fd} ip={ipAddress} port={port}");
-            ctx[CpuRegister.Rax] = unchecked((ulong)0xFFFFFFFFFFFFFFFF);
-            return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+            return PosixSocketFailure(ctx, 51);
         }
 
-        if (!TryEstablishHostTcpConnection(ipAddress, port, out var client, out var stream))
+        if (!TryEstablishHostTcpConnection(ipAddress, port, out var client, out var stream, out var error))
         {
-            LogNet($"connect failed: fd={fd} ip={ipAddress} port={port}");
-            ctx[CpuRegister.Rax] = unchecked((ulong)0xFFFFFFFFFFFFFFFF);
-            return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+            LogNet($"connect failed: fd={fd} ip={ipAddress} port={port} socket_error={error}");
+            return PosixSocketFailure(ctx, MapSocketErrorToPosixErrno(error));
         }
 
         LogNet($"connect ok: fd={fd} ip={ipAddress} port={port}");
@@ -846,8 +842,7 @@ internal static class KernelSocketCompatExports
             {
                 try { stream.Dispose(); } catch (IOException) { }
                 try { client.Dispose(); } catch (IOException) { }
-                ctx[CpuRegister.Rax] = unchecked((ulong)0xFFFFFFFFFFFFFFFF);
-                return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+                return PosixSocketFailure(ctx, 9);
             }
 
             DisposeEmulatedSocket(state);
@@ -1351,11 +1346,11 @@ internal static class KernelSocketCompatExports
         IPAddress ipAddress,
         int port,
         out TcpClient client,
-        out NetworkStream stream)
+        out NetworkStream stream,
+        out SocketError error)
     {
-        client = null!;
         stream = null!;
-        if (!TryConnectTcpClient(ipAddress, port, out client))
+        if (!TryConnectTcpClient(ipAddress, port, out client, out error))
         {
             return false;
         }
@@ -1364,8 +1359,9 @@ internal static class KernelSocketCompatExports
         return true;
     }
 
-    private static bool TryConnectTcpClient(IPAddress ipAddress, int port, out TcpClient client)
+    private static bool TryConnectTcpClient(IPAddress ipAddress, int port, out TcpClient client, out SocketError error)
     {
+        error = SocketError.Success;
         client = new TcpClient();
         try
         {
@@ -1374,14 +1370,9 @@ internal static class KernelSocketCompatExports
 
             return true;
         }
-        catch (SocketException)
+        catch (SocketException exception)
         {
-            client.Dispose();
-            client = null!;
-            return false;
-        }
-        catch (IOException)
-        {
+            error = exception.SocketErrorCode;
             client.Dispose();
             client = null!;
             return false;
