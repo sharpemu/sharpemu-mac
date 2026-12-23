@@ -131,6 +131,7 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_METAL_PIXEL_SUBGROUP_ARITHMETIC` | on | `0` turns off the wave32 row reductions in translated pixel shaders. By default, on a GPU with SIMD-group reductions (Apple7 and later, every Apple silicon Mac), a pixel shader's DPP row scan read at lane 15 or 31 is computed as a SIMD-group reduction over its row, so a row of the guest wave the fragment simdgroup holds no fragment of reads the identity as on the PS5. `0` keeps the scan's own lane reads. |
 | `SHARPEMU_GRAPHICS_PARTIAL_LANES` | off | `1` makes pixel-shader lane reads (DPP, DPP8, PERMLANE16, V_READLANE) of a lane the fragment simdgroup never launched read the reading lane's own value, and treats such a lane as active when the guest EXEC mask has its bit. Off by default, as upstream: it changes every pixel shader with cross-lane operations. |
 | `SHARPEMU_METAL_MESHLETS` | on | `0` disables the meshlet cache. |
+| `SHARPEMU_METAL_V2_INDIRECT_MESHLETS` | on | A primitive-shader draw whose counts the GPU writes runs cached meshlets when its record names the index range it named last. `0` launches it as whole triangles, three vertices each. The performance line counts them as `indirect_meshlets`. |
 | `SHARPEMU_METAL_V2_BINARY_ARCHIVE` | on | `0` disables the on-disk library and pipeline archives. |
 | `SHARPEMU_METAL_V2_BINARY_ARCHIVE_BUDGET_MB` | `8192` | Size bound of the archives on disk. |
 | `SHARPEMU_TRANSLATION_CACHE` | on | `0` stops keeping translated shaders on disk. By default each translation (MSL and its reflection) is kept in `pipeline_cache/<title ID>/metal-v2/translations`, up to 8 GiB per game, and a later session of the same build takes it from there instead of translating the program again. A new build, translator switch, device or OS uses a new folder. |
@@ -377,6 +378,7 @@ its subscribers reset what depends on it there:
 | `SHARPEMU_TAKE_OWNED_SHORTCUT`, `SHARPEMU_PREFETCH_EXACT_CLEARS` | `0`, `1`, `verify` | None needed: read by the GPU worker when it takes a prepared program or consumes a clear; what the resolver records does not depend on them. |
 | `SHARPEMU_METAL_V2_COMMIT_WHEN_GPU_DRY` | `0`, `1` | None needed: decided at each draw or dispatch. |
 | `SHARPEMU_METAL_V2_IMAGE_FILLS` | `0`, `1` | None needed: decided at each dispatch. |
+| `SHARPEMU_METAL_V2_INDIRECT_MESHLETS` | `0`, `1` | None needed: decided when a launch is written, and a launch lasts for its render pass. |
 | `SHARPEMU_IDLE_NAP_LENGTH_US` | microseconds | None needed: read at each nap of a guest job worker (`IdleNapExports`). `0` (default) keeps the length the title's patch asks for. |
 | `SHARPEMU_IDLE_NAP_SPIN_US` | microseconds | None needed: how long a worker whose patch asks for a nap goes on spinning first, read at each nap. `0` (default) naps at once. |
 | `SHARPEMU_FRAME_THREAD_POLICY` | `realtime` (the default), `timeshare` (`qos` at start only) | Set on the GPU worker and the program resolver at once (`HostFrameThreads`). A thread that has left its QoS class cannot return to it, so a schedule compares `realtime` with `timeshare` at the same priority. |

@@ -3787,6 +3787,7 @@ internal sealed partial class MetalRenderHost :
             _singleCopy?.Dispose();
             _imageCache.Dispose();
             _stagedRanges?.Dispose();
+            DisposeIndirectMeshlets();
             _guestMemory.Dispose();
         }
 
