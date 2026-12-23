@@ -367,6 +367,10 @@ public static partial class ImageRequestBuilders
         return resolution;
     }
 
+    // IMG_FORMAT values RDNA2 leaves undefined, and INVALID, which reads as zero. Words that hold other data (a float in
+    // the format's place) usually land here. A format the hardware has but the host does not is not one of them.
+    private static bool HasNoHardwareFormat(GuestPixelFormat format) => (uint)format is 0 or (>= 78 and <= 127) or >= 286;
+
     private static TextureRequestResolution BuildTexture(ReadOnlySpan<uint> words, in ShaderImageShape shape,
         ulong shaderHash, int imageIndex)
     {
@@ -454,6 +458,11 @@ public static partial class ImageRequestBuilders
                 SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.NullFmaskOneFragment);
             return NullTextureResolution(shape);
         }
+        if (HasNoHardwareFormat(format))
+        {
+            throw InvalidDescriptor($"The texture format does not exist: address=0x{address:X16} format={(uint)format}.");
+        }
+
         var surfaceFormat = GuestSurfaceFormats.SurfaceFormat(format);
         var shaderConversion = surfaceFormat.ConversionFormat != GuestPixelFormat.Invalid;
         var volume = type == GuestImageType.Color3D;
