@@ -300,12 +300,13 @@ public sealed unsafe partial class DirectExecutionBackend
 			return false;
 		}
 
-		var code = kind is GuestFastPathStub.ClockGettime or GuestFastPathStub.GetTimeOfDay or GuestFastPathStub.ProcessTimeMicroseconds
+		var code = AsInstalled(kind is GuestFastPathStub.ClockGettime or GuestFastPathStub.GetTimeOfDay or GuestFastPathStub.ProcessTimeMicroseconds
 			? EmitGuestClockStub(kind, _clockStubTargets!.Value, fallbackTrampoline)
-			: EmitGuestFastPathStub(kind, _fastPathBlockTlsIndex, fallbackTrampoline);
+			: EmitGuestFastPathStub(kind, _fastPathBlockTlsIndex, fallbackTrampoline));
 		var stubAllocationSize = 256u;
 		if (code.Count > stubAllocationSize)
 		{
+			ReportOversizedStub(nid, code.Count, stubAllocationSize);
 			return false;
 		}
 

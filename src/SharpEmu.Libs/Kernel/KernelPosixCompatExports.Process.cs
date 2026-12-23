@@ -134,7 +134,9 @@ public static partial class KernelPosixCompatExports
     {
         if (!OperatingSystem.IsWindows())
         {
-            return HostMlock((nint)start, (nuint)size) == 0 ? 0 : HostErrnoToGuest(Marshal.GetLastPInvokeError());
+            foreach (var piece in SharpEmu.HLE.GuestMemory.GuestAddressWindow.Split(start, size))
+                if (HostMlock((nint)piece.Host, (nuint)piece.Size) != 0) return HostErrnoToGuest(Marshal.GetLastPInvokeError());
+            return 0;
         }
 
         lock (_workingSetGate)
@@ -158,7 +160,9 @@ public static partial class KernelPosixCompatExports
     {
         if (!OperatingSystem.IsWindows())
         {
-            return HostMunlock((nint)start, (nuint)size) == 0 ? 0 : HostErrnoToGuest(Marshal.GetLastPInvokeError());
+            foreach (var piece in SharpEmu.HLE.GuestMemory.GuestAddressWindow.Split(start, size))
+                if (HostMunlock((nint)piece.Host, (nuint)piece.Size) != 0) return HostErrnoToGuest(Marshal.GetLastPInvokeError());
+            return 0;
         }
 
         return VirtualUnlock((void*)start, (nuint)size) || (uint)Marshal.GetLastPInvokeError() == ErrorNotLocked ? 0 : Enomem;
