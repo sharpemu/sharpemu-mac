@@ -114,6 +114,10 @@ public sealed class KernelSocketCompatExportsTests
                 sender.SendTo(payload, new IPEndPoint(IPAddress.Loopback, guestPort)));
             var senderPort = ((IPEndPoint)sender.LocalEndPoint!).Port;
 
+            // The loopback may deliver after the send returned, and MSG_DONTWAIT does not wait for it.
+            Assert.True(KernelSocketCompatExports.TryGetHostSocket(guestFd, out var receiver));
+            Assert.True(receiver!.Poll(TimeSpan.FromSeconds(5), SelectMode.SelectRead));
+
             WriteUInt32(memory, sourceLengthAddress, 16);
             context[CpuRegister.Rdi] = unchecked((uint)guestFd);
             context[CpuRegister.Rsi] = payloadAddress;
