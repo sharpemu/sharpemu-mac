@@ -49,14 +49,33 @@ public sealed class MetalPassLoadsTests
     {
         Span<bool> blends = [true, false];
         Span<nint> masks = [AllChannels, AllChannels];
-        Assert.Equal(0b10u, MetalPassLoads.OverwriteMask(true, 0b11, 1, blends, masks));
+        Span<nint> channels = [AllChannels, AllChannels];
+        Assert.Equal(0b10u, MetalPassLoads.OverwriteMask(true, 0b11, 1, blends, masks, channels));
 
         masks[1] = 0x7;
-        Assert.Equal(0u, MetalPassLoads.OverwriteMask(true, 0b11, 1, blends, masks));
+        Assert.Equal(0u, MetalPassLoads.OverwriteMask(true, 0b11, 1, blends, masks, channels));
 
         var draw = FullScreen() with { OverwriteMask = 0b10 };
         Assert.False(MetalPassLoads.OverwritesAttachment(draw, 0, Width, Height));
         Assert.True(MetalPassLoads.OverwritesAttachment(draw, 1, Width, Height));
+    }
+
+    // A write mask only has to have the channels the format stores: a game masks a one-channel target to red.
+    [Theory]
+    [InlineData((ulong)MtlFormat.R16Unorm, 0x1u, true)]
+    [InlineData((ulong)MtlFormat.Rg16Float, 0x3u, true)]
+    [InlineData((ulong)MtlFormat.Rg16Float, 0x1u, false)]
+    [InlineData((ulong)MtlFormat.Rg11B10Float, 0x7u, true)]
+    [InlineData((ulong)MtlFormat.Rg11B10Float, 0x6u, false)]
+    [InlineData((ulong)MtlFormat.Rgba8Unorm, 0x7u, false)]
+    [InlineData((ulong)MtlFormat.Rgb10A2Unorm, 0x7u, false)]
+    [InlineData((ulong)MtlFormat.R16Unorm, 0x8u, false)]
+    public void AMaskOfEveryChannelTheFormatStoresOverwrites(ulong format, uint guestMask, bool overwrites)
+    {
+        Assert.Equal(
+            overwrites ? 1u : 0u,
+            MetalPassLoads.OverwriteMask(
+                true, 1, 1, [false], [MetalV2Formats.ColorWriteMask(guestMask)], [MetalV2Formats.ColorChannels(format)]));
     }
 
     [Fact]
@@ -64,11 +83,12 @@ public sealed class MetalPassLoadsTests
     {
         Span<bool> blends = [false];
         Span<nint> masks = [AllChannels];
-        Assert.Equal(1u, MetalPassLoads.OverwriteMask(true, 1, 1, blends, masks));
-        Assert.Equal(0u, MetalPassLoads.OverwriteMask(false, 1, 1, blends, masks));
+        Span<nint> channels = [AllChannels];
+        Assert.Equal(1u, MetalPassLoads.OverwriteMask(true, 1, 1, blends, masks, channels));
+        Assert.Equal(0u, MetalPassLoads.OverwriteMask(false, 1, 1, blends, masks, channels));
         // The program returns nothing for the attachment.
-        Assert.Equal(0u, MetalPassLoads.OverwriteMask(true, 0, 1, blends, masks));
-        Assert.Equal(0u, MetalPassLoads.OverwriteMask(true, 1, 4, blends, masks));
+        Assert.Equal(0u, MetalPassLoads.OverwriteMask(true, 0, 1, blends, masks, channels));
+        Assert.Equal(0u, MetalPassLoads.OverwriteMask(true, 1, 4, blends, masks, channels));
 
         Assert.False(MetalPassLoads.OverwritesAttachment(FullScreen() with { OverwriteMask = 0 }, 0, Width, Height));
     }

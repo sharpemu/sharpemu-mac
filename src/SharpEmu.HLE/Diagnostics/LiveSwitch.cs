@@ -234,6 +234,9 @@ public static class LiveSwitches
     // The open command buffer is committed once the GPU has run dry (MetalRenderHost.CommitIfGpuDry).
     public static readonly LiveSwitch CommitWhenGpuDry = Add(Flag("SHARPEMU_METAL_V2_COMMIT_WHEN_GPU_DRY"));
 
+    // A GPU-written image publishes only what the loss of part of it needs (MetalImageCache.ReplacedRuns.cs).
+    public static readonly LiveSwitch ReplacedRuns = Add(Flag("SHARPEMU_METAL_V2_REPLACED_RUNS"));
+
     // The idle nap of guest job workers (IdleNapExports): its length, and how long a worker that has started to nap goes
     // on spinning first. 0 = what the title patch asked for.
     public static readonly LiveSwitch IdleNapLength = Add(Microseconds("SHARPEMU_IDLE_NAP_LENGTH_US"));

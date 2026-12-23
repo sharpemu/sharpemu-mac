@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.Diagnostics;
+
 namespace SharpEmu.Gpu.Metal.V2;
 
 // What a GPU-written image owes guest memory when only part of it changes hands.
@@ -18,10 +20,14 @@ namespace SharpEmu.Gpu.Metal.V2;
 // SHARPEMU_METAL_V2_REPLACED_RUNS=0 writes whole images, and reloads before a writeback, as before.
 internal sealed partial class MetalImageCache
 {
-    private static readonly bool ReplacedRunsDefault =
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_REPLACED_RUNS") != "0";
+    private bool? _replacedRunsOverride;
 
-    internal bool ReplacedRunsEnabled { get; set; } = ReplacedRunsDefault;
+    /// <summary>The live switch, or what a test set for this cache. Decided per writer: a change needs no reset.</summary>
+    internal bool ReplacedRunsEnabled
+    {
+        get => _replacedRunsOverride ?? LiveSwitches.ReplacedRuns.Value != 0;
+        set => _replacedRunsOverride = value;
+    }
 
     private long _replacedRuns, _replacedRunBytes, _replacedPlanes;
     private long _aroundStale, _aroundStaleBytes;

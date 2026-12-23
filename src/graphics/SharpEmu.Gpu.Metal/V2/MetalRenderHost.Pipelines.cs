@@ -1170,12 +1170,14 @@ internal sealed partial class MetalRenderHost
         var count = (int)Math.Min(description.Rendering.ColorCount, 32u);
         Span<bool> blends = stackalloc bool[count];
         Span<nint> writeMasks = stackalloc nint[count];
+        Span<nint> channels = stackalloc nint[count];
         for (var index = 0; index < count; index++)
         {
             var format = MetalV2Formats.PixelFormat(description.Rendering.ColorFormats[index]);
             // The same test the pipeline state below uses to turn blending on.
             blends[index] = parameters.GetBlendEnable(index) && !parameters.GetBlendBypass(index) && !IsIntegerFormat(format);
             writeMasks[index] = MetalV2Formats.ColorWriteMask(parameters.GetColorMask(index));
+            channels[index] = MetalV2Formats.ColorChannels(format);
         }
 
         return MetalPassLoads.OverwriteMask(
@@ -1183,7 +1185,8 @@ internal sealed partial class MetalRenderHost
             pixelModule?.Shader.ColorOutputMask ?? 0,
             parameters.Samples,
             blends,
-            writeMasks);
+            writeMasks,
+            channels);
     }
 
     private nint CreateRenderPipelineState(
