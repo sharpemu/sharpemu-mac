@@ -4,10 +4,10 @@
 namespace SharpEmu.ShaderCompiler.Resources;
 
 /// <summary>
-/// The S# LOD_BIAS as shader data. A program only knows that a sampler is biased (<see cref="SamplerResource.LodBiased"/>)
-/// and reads by how much from <see cref="BindingLayout.SamplerBiasesDword"/>, one float per sampler of the program, which
-/// the host writes from the S#s bound for each draw. Titles that scale their render size bias their material samplers by it,
-/// so a bias in the program text built every material shader again at each new size.
+/// The S# LOD_BIAS as shader data. A program only knows that a sampler is biased (<see cref="SamplerResource.LodBias"/>)
+/// and reads by how much from <see cref="BindingLayout.SamplerBiasesDword"/>, which the host writes from the S#s bound for
+/// each draw. Titles that scale their render size bias their material samplers by it, so a bias in the program text built
+/// every material shader again at each new size.
 /// </summary>
 public static class RuntimeSamplerBias
 {
@@ -15,13 +15,16 @@ public static class RuntimeSamplerBias
     public static int FixedPoint(ReadOnlySpan<uint> samplerWords) =>
         samplerWords.Length < 4 ? 0 : (int)(samplerWords[2] << 18) >> 18;
 
+    internal static uint DwordCount(uint slots) => (slots + 1) / 2;
+
+    // One slot per sampler up to the last biased one: the shader data can be push data, which is short.
     internal static uint SlotCount(List<SamplerResource> samplers)
     {
-        foreach (var sampler in samplers)
+        for (var index = samplers.Count; index > 0; index--)
         {
-            if (sampler.LodBiased)
+            if (samplers[index - 1].LodBias != 0)
             {
-                return (uint)samplers.Count;
+                return (uint)index;
             }
         }
 
@@ -29,8 +32,8 @@ public static class RuntimeSamplerBias
     }
 
     /// <summary>
-    /// Writes the bias of every sampler; false, writing nothing, when the layout names more samplers than are bound, which
-    /// is a program built from another plan.
+    /// Writes the bias of each sampler with a slot, over whatever the words held; false, writing nothing, when the layout
+    /// names more samplers than are bound, which is a program built from another plan.
     /// </summary>
     public static bool TryWrite(uint[] data, BindingLayout layout, IReadOnlyList<uint[]> samplerWords)
     {
@@ -39,9 +42,11 @@ public static class RuntimeSamplerBias
             return false;
         }
 
+        var first = layout.SamplerBiasesDword();
         for (var index = 0; index < layout.SamplerBiasCount; index++)
         {
-            data[layout.SamplerBiasesDword + index] = BitConverter.SingleToUInt32Bits(FixedPoint(samplerWords[index]) / 256.0f);
+            var bias = (uint)(ushort)FixedPoint(samplerWords[index]);
+            data[first + index / 2] = index % 2 == 0 ? bias : data[first + index / 2] | bias << 16;
         }
 
         return true;

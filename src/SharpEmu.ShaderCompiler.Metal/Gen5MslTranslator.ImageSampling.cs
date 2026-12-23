@@ -252,7 +252,7 @@ public static partial class Gen5MslTranslator
         {
             bias = null;
             error = string.Empty;
-            if (sampler is not { LodBiased: true })
+            if (sampler is null or { LodBias: 0 })
             {
                 return true;
             }
@@ -265,7 +265,9 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
-            bias = Temp("float", $"as_type<float>({ShaderDataDword(layout.SamplerBiasesDword + (uint)index)})");
+            // Two to a dword, each the signed 6.8 field in 16 bits: shifted to the top, then down with its sign.
+            var word = ShaderDataDword(layout.SamplerBiasesDword() + (uint)index / 2);
+            bias = Temp("float", $"(float)(as_type<int>({(index % 2 == 0 ? $"({word}) << 16u" : word)}) >> 16) / 256.0f");
             return true;
         }
 

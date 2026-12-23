@@ -632,6 +632,47 @@ public sealed class ResourceMaterializerTests
         Assert.Equal(ImageNumericClass.Uint, image.NumericClass);
     }
 
+    // The bias slots follow the program's samplers, the point-filtered copy among them: each reads the bias of the S# bound at
+    // its own index. Another bias is the same specialization, and no bias another one.
+    [Fact]
+    public void ABiasedSamplerAndItsPointCopyEachHaveASlotAndEveryBiasIsOneSpecialization()
+    {
+        (ResourceSpecialization Specialization, ResourceSnapshot Snapshot, SpecializedResourceInfo Applied) Build(uint bias)
+        {
+            var instructions = new List<Gen5ShaderInstruction>();
+            uint pc = 0;
+            instructions.AddRange(ImageWords(ref pc, 16, 0x1000, Format32Float));
+            instructions.AddRange(ImageWords(ref pc, 24, 0x3000, Format32Sint));
+            instructions.AddRange(SamplerWords(ref pc, 32, 0));
+            instructions.AddRange(SamplerWords(ref pc, 40, 1, bias));
+            instructions.Add(Image(pc, "ImageSample", 16, 32));
+            instructions.Add(Image(pc + 8, "ImageSample", 16, 40));
+            instructions.Add(Image(pc + 16, "ImageSample", 24, 40));
+            instructions.Add(EndProgram(pc + 24));
+            var plan = Extract(Program([.. instructions]));
+            var snapshot = new ResourceSnapshot();
+            var specialization = new ResourceSpecialization();
+            Assert.True(ResourceMaterializer.Materialize(plan, Inputs([]), ref snapshot, ref specialization));
+            return (specialization, snapshot, ResourceMaterializer.ApplyTo(plan, specialization));
+        }
+
+        var first = Build(0x3F45); // -187/256
+        var second = Build(0x3F2D); // -211/256
+        Assert.Equal(first.Specialization, second.Specialization);
+        Assert.NotEqual(first.Specialization, Build(0).Specialization);
+        foreach (var (build, bias) in new[] { (first, -187), (second, -211) })
+        {
+            var samplers = build.Applied.Info.Samplers;
+            Assert.Equal([0, 1, 1], samplers.Select(static sampler => sampler.LodBias));
+            Assert.Equal([false, false, true], samplers.Select(static sampler => sampler.ForcePointFiltering));
+            var layout = new BindingLayout { SamplerBiasCount = RuntimeSamplerBias.SlotCount(samplers) };
+            Assert.Equal(3u, layout.SamplerBiasCount);
+            var data = new uint[layout.ShaderDataDwordCount];
+            Assert.True(RuntimeSamplerBias.TryWrite(data, layout, build.Snapshot.Samplers));
+            Assert.Equal([(uint)(ushort)bias << 16, (ushort)bias], data);
+        }
+    }
+
     // Three images share one sampler; the packed and signed ones need point filtering,
     // so the sampler splits and their accesses sample through the duplicate.
     [Fact]

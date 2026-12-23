@@ -299,9 +299,12 @@ public sealed class GpuWordNoWaitSceneTests(ITestOutputHelper output) : SceneTes
     }
 
     // Both submissions run in one worker pass, so the coalescer keeps one command buffer open
-    // across them and commits it when the stream runs dry.
+    // across them and commits it when the stream runs dry. The two commits that go by the clock are
+    // off: on a busy Mac the second submission starts past the age limit and gets a buffer of its own.
     private static void RunBoth(SceneRig rig, uint[] first, uint[] second)
     {
+        rig.Host.CoalesceMaxTicks = long.MaxValue / 4;
+        rig.Host.CommitWhenGpuDry = false;
         rig.Enqueue(first);
         rig.Enqueue(second);
         rig.RecordPending();

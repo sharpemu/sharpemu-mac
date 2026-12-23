@@ -51,7 +51,8 @@ public sealed class MetalRuntimeDepthCompareHostTests
             MemoryOffsetDword = 8,
             CompareSamplerCount = (uint)info.Samplers.Count,
             CompareImageCount = (uint)info.Images.Count,
-            SamplerBiasCount = info.Samplers.Any(static sampler => sampler.LodBiased) ? (uint)info.Samplers.Count : 0,
+            // Up to the last biased one, as BindingLayout.Allocate counts them.
+            SamplerBiasCount = (uint)(info.Samplers.FindLastIndex(static sampler => sampler.LodBias != 0) + 1),
         };
         var program = new ShaderProgramInfo
         {
@@ -168,22 +169,28 @@ public sealed class MetalRuntimeDepthCompareHostTests
     [Fact]
     public void TheShaderDataCarriesEachSamplersLodBias()
     {
-        var info = PairInfo(3);
-        info.Samplers[1].LodBiased = true;
+        var info = PairInfo(4);
+        info.Samplers[2].LodBias = 1;
         var (program, resources, layout) = Program(info);
         Assert.Equal(3u, layout.SamplerBiasCount);
-        Assert.Equal(layout.SamplerBiasesDword + 3, layout.ShaderDataDwordCount);
+        Assert.Equal(layout.SamplerBiasesDword() + 2, layout.ShaderDataDwordCount);
         ResourceSnapshot Snapshot(params float[] biases) => new()
         {
             Images = [Texture(0x10_0000, Float32), Texture(0x20_0000, Float16), Texture(0x10_0000, Float32)],
             Samplers = [.. biases.Select(bias => Descriptors.Sampler(depthCompare: CompareFunc.Less, lodBias: bias))],
             UserData = [7],
         };
-        foreach (var biases in new[] { new[] { 0f, -187f / 256, 31.5f }, [0f, -211f / 256, -32f] })
+        // Both halves of a dword, both signs, both ends of the field; the fourth sampler has no slot.
+        foreach (var biases in new[] { new[] { 0f, -187f / 256, 8191f / 256, 3f }, [-32f, 1f / 256, -211f / 256, 3f] })
         {
             var shaderData = new uint[layout.ShaderDataDwordCount];
             Assert.True(MetalRenderHost.WriteStageShaderData(shaderData, program, layout, info, Snapshot(biases), 0));
-            Assert.Equal(biases, shaderData.Skip((int)layout.SamplerBiasesDword).Select(BitConverter.UInt32BitsToSingle));
+            var first = (int)layout.SamplerBiasesDword();
+            Assert.Equal(biases[..3], new[]
+            {
+                (short)shaderData[first] / 256f, (short)(shaderData[first] >> 16) / 256f, (short)shaderData[first + 1] / 256f,
+            });
+            Assert.Equal(0u, shaderData[first + 1] >> 16);
             var packet = MetalRenderHost.BuildBindingPacket(program, resources, layout, Snapshot(biases), 0)!;
             Assert.True(packet.HasShaderData);
             Assert.Equal(shaderData, packet.ShaderData[..packet.ShaderDataCount]);

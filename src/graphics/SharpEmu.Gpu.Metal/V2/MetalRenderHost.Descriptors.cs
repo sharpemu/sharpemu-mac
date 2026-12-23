@@ -3104,10 +3104,11 @@ internal sealed partial class MetalRenderHost
         if (GraphicsBindingReuseEnabled) _graphicsBindings.Record(stage, selector, slot, buffer, offset);
     }
 
-    // One MTLSamplerState per distinct guest descriptor and view numeric class.
+    // One MTLSamplerState per distinct guest descriptor and view numeric class. The LOD bias (word 2 bits 19:0, both fields)
+    // is no part of it: the program adds it (RuntimeSamplerBias), and a title that scales its render size sets many.
     private nint GetSampler(in SamplerDescriptorWords words, bool integerView, out ulong resourceId)
     {
-        var key = (words[0], words[1], words[2], words[3], integerView);
+        var key = (words[0], words[1], words[2] & ~0xF_FFFFu, words[3], integerView);
         if (_samplers.TryGetValue(key, out var existing))
         {
             resourceId = existing.ResourceId;

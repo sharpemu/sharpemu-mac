@@ -422,8 +422,9 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     // The component width code of every other written integer storage image (ImageStoreWidth), 16 to a dword.
     public uint StorageImageWidthCount { get; init; }
 
-    // The LOD bias of every sampler of the program (RuntimeSamplerBias), one float to a dword, when any is biased.
-    public uint SamplerBiasCount { get; init; }
+    // The LOD bias of each sampler of the program up to the last biased one (RuntimeSamplerBias), two to a dword (16 bits
+    // each), from SamplerBiasesDword(). A field and a method, as BufferWordCount is and why.
+    public uint SamplerBiasCount;
 
     // The program reads bindless heap records through descriptor set 1 (see BindlessHeap).
     public bool UsesBindlessHeap { get; init; }
@@ -474,9 +475,9 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
 
     public uint StorageImageWidthsDword => HeapViewsDword + HeapViewCount * HeapView.DwordCount;
 
-    public uint SamplerBiasesDword => StorageImageWidthsDword + ImageStoreWidth.DwordCount(StorageImageWidthCount);
+    public uint SamplerBiasesDword() => StorageImageWidthsDword + ImageStoreWidth.DwordCount(StorageImageWidthCount);
 
-    public uint ShaderDataDwordCount => SamplerBiasesDword + SamplerBiasCount;
+    public uint ShaderDataDwordCount => SamplerBiasesDword() + RuntimeSamplerBias.DwordCount(SamplerBiasCount);
 
     public void WriteBufferFormats(uint[] data, IReadOnlyList<BufferResource> buffers, IReadOnlyList<uint[]> descriptors)
     {
@@ -779,7 +780,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             (usesTessellationData ? Gen5TessellationData.DwordCount : 0u) + callArgumentCount * 2 + callTargetCount * 2 +
             (bufferStrideCount + 1) / 2 + (storageImageSwizzleCount + 1) / 2 +
             (compareSamplerCount + 7) / 8 + (compareImageCount + 31) / 32 + bufferFormatCount + info.HeapViewCount * HeapView.DwordCount +
-            ImageStoreWidth.DwordCount(storageImageWidthCount) + samplerBiasCount;
+            ImageStoreWidth.DwordCount(storageImageWidthCount) + RuntimeSamplerBias.DwordCount(samplerBiasCount);
         var pushStart = usesTessellationData ? PushData.NoStart
             : pushDataAtTop ? PushData.TopFor(pushDataStartDword, shaderDataDwords)
             : PushData.StartFor(pushDataStartDword, shaderDataDwords);

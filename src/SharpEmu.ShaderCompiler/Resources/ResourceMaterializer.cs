@@ -3437,7 +3437,7 @@ public static partial class ResourceMaterializer
             var linear = ((words[2] >> 20) & 0x1) != 0 || ((words[2] >> 22) & 0x1) != 0;
             reduction = reduction is 1 or 2 && linear ? reduction : 0;
             specialized[index] = new SamplerSpecialization(
-                RuntimeSamplerBias.FixedPoint(words) != 0, axes, axes != 0 ? words[3] >> 30 : 0, (words[0] & (1u << 20)) != 0,
+                RuntimeSamplerBias.FixedPoint(words), axes, axes != 0 ? words[3] >> 30 : 0, (words[0] & (1u << 20)) != 0,
                 reduction, reduction != 0 && ((words[2] >> 26) & 0x3) == 2);
             any |= specialized[index] != default;
         }
@@ -4699,7 +4699,7 @@ public static partial class ResourceMaterializer
 
             for (var index = 0; index < source.Samplers.Count; index++)
             {
-                info.Samplers[index].LodBiased = specialization.Samplers[index].LodBiased;
+                info.Samplers[index].LodBias = specialization.Samplers[index].LodBias;
                 info.Samplers[index].MirrorOnceBorderAxes = specialization.Samplers[index].MirrorOnceBorderAxes;
                 info.Samplers[index].BorderColorType = specialization.Samplers[index].BorderColorType;
                 info.Samplers[index].ForceDegamma = specialization.Samplers[index].ForceDegamma;

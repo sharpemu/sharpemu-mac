@@ -603,7 +603,7 @@ public sealed class ShaderPrewarmListTests : IDisposable
             list.RecordCompute(code, Variant(images));
             var samplers = original.Specialization.Clone();
             samplers.SamplerDescriptorGroups.AddRange([0u, 0u]);
-            samplers.Samplers.Add(new SamplerSpecialization(LodBiased: true, MirrorOnceBorderAxes: 5, BorderColorType: 2));
+            samplers.Samplers.Add(new SamplerSpecialization(-3, MirrorOnceBorderAxes: 5, BorderColorType: 2));
             list.RecordCompute(code, Variant(samplers));
         }
 
@@ -614,23 +614,23 @@ public sealed class ShaderPrewarmListTests : IDisposable
         Assert.Equal([0u, 1u, 1u], aliased.Specialization.ImageDescriptorGroups);
         var sampled = Assert.Single(records, record => record.Specialization.SamplerDescriptorGroups.Count != 0);
         Assert.Equal([0u, 0u], sampled.Specialization.SamplerDescriptorGroups);
-        Assert.Equal(new SamplerSpecialization(true, 5, 2), Assert.Single(sampled.Specialization.Samplers));
+        Assert.Equal(new SamplerSpecialization(-3, 5, 2), Assert.Single(sampled.Specialization.Samplers));
         Assert.Equal(3, records.Select(ShaderPrewarmList.Identity).Distinct().Count());
         Assert.Equal(ShaderPrewarmList.Identity(original),
             ShaderPrewarmList.Identity(Assert.Single(records, record => record.Specialization.Equals(original.Specialization))));
     }
 
-    // The bias of a sampler was its value before it became shader data (RuntimeSamplerBias). Such a list keeps loading: any
-    // value but zero says biased, so the records of every bias a title used stand for its one program.
+    // A sampler's bias was its value before it became shader data (RuntimeSamplerBias). The lists that hold such values keep
+    // loading: any value but zero says biased, so the records of every bias a title used stand for its one program.
     [Theory]
-    [InlineData(0, false)]
-    [InlineData(1, true)]
-    [InlineData(-187, true)]
-    [InlineData(-211, true)]
-    public void ASamplerRecordedWithABiasValueReadsAsBiased(int recorded, bool biased)
+    [InlineData(0, 0)]
+    [InlineData(1, 1)]
+    [InlineData(-187, 1)]
+    [InlineData(-211, 1)]
+    public void ASamplerRecordedWithABiasValueReadsAsBiased(int recorded, int biased)
     {
         var specialization = new ResourceSpecialization();
-        specialization.Samplers.Add(new SamplerSpecialization(LodBiased: false, MirrorOnceBorderAxes: 5, BorderColorType: 2));
+        specialization.Samplers.Add(new SamplerSpecialization(0, MirrorOnceBorderAxes: 5, BorderColorType: 2));
         using var stream = new MemoryStream();
         using var writer = new BinaryWriter(stream);
         ShaderPrewarmList.WriteSpecialization(writer, specialization);
@@ -639,10 +639,24 @@ public sealed class ShaderPrewarmListTests : IDisposable
         writer.Write(recorded);
         stream.Position = 0;
         using var reader = new BinaryReader(stream);
-        var read = ShaderPrewarmList.ReadSpecialization(reader, 16);
+        var read = Assert.Single(ShaderPrewarmList.ReadSpecialization(reader, 16).Samplers);
         Assert.Equal(stream.Length, stream.Position);
-        Assert.Equal(new SamplerSpecialization(biased, 5, 2), Assert.Single(read.Samplers));
+        Assert.Equal(biased, read.LodBias);
+        Assert.Equal(new SamplerSpecialization(biased, 5, 2), read);
+
+        // The graphics list and the shader corpus keep their records as JSON.
+        var json = System.Text.Json.JsonSerializer.Deserialize<SamplerSpecialization>(
+            $"{{\"LodBias\":{recorded},\"MirrorOnceBorderAxes\":5,\"BorderColorType\":2}}");
+        Assert.Equal(read, json);
+        Assert.Equal(read, new SamplerSpecialization { LodBias = recorded, MirrorOnceBorderAxes = 5, BorderColorType = 2 });
+        Assert.Contains($"\"LodBias\":{biased}}}", System.Text.Json.JsonSerializer.Serialize(json));
     }
+
+    // The Metal backend's graphics list is named after a fingerprint of every public property its records reach, a stage's
+    // binding layout among them. A new name leaves every list behind: a cold start for each title. It may only change with a
+    // deliberate format change; what a record does not keep is a field or a method (BindingLayout.BufferWordCount).
+    [Fact]
+    public void TheGraphicsListKeepsTheNameOfTheRecordedLists() => Assert.Equal("graphics-prewarm-ff183bfa", GraphicsPrewarmList.Stem);
 
     [Theory]
     [InlineData(0)]
