@@ -1401,7 +1401,45 @@ internal sealed partial class MetalImageCache
     // Trail's menu art flicker black. A clear the image has been written past since it was
     // deferred is dropped instead. Keyed per slice, not per image, so drawing one layer of
     // an array does not cost the next layer its clear.
-    private readonly Dictionary<(ResourceSlotIdentifier Image, ulong Address), long> _deferredDccSlices = new();
+    private readonly Dictionary<(ResourceSlotIdentifier Image, ulong Address), DccDeferral> _deferredDccSlices = new();
+
+    // Drawn: a lookup that writes the surface through these keys was among the deferred ones, so a write since may be its.
+    private readonly record struct DccDeferral(long WriteSequence, bool Drawn);
+
+    // The first deferral's write sequence stands. Caller holds the lock.
+    private void DeferDccSliceLocked(ResourceSlotIdentifier image, ulong address, ulong size, long writeSequence, ImageRole role)
+    {
+        var drawn = role is ImageRole.ColorTarget or ImageRole.StorageImage;
+        ref var deferral = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(
+            _deferredDccSlices, (image, address), out var known);
+        if (known)
+        {
+            deferral = deferral with { Drawn = deferral.Drawn || drawn };
+            return;
+        }
+
+        deferral = new DccDeferral(writeSequence, drawn);
+        ForgetDccRunMarkersLocked(image, address, size);
+        Epochs.NoteDccChanged();
+    }
+
+    // An expansion of key 0x10 that could not be made gives its claims back: the keys still say what they said, and the
+    // next lookup makes it, unless the surface is drawn with them before.
+    private void DeferFailedExpansion(ResourceSlotIdentifier image, in DccClearRun run, long writeSequence, ImageRole role)
+    {
+        using var held = _lock.Hold();
+        for (var slice = 0u; slice < run.Count; slice++)
+        {
+            var address = run.Keys + (run.KeyBytes * slice);
+            if (_materializedDccSlices.Remove((image, address, NativeColorClear.DccBlockFirstElementCode)))
+            {
+                UnindexDccClaim(address);
+                UnstandDccClaimLocked(image, address);
+                DeferDccSliceLocked(image, address, run.KeyBytes, writeSequence, role);
+            }
+        }
+    }
+
     private long _dccClearsDropped;
 
     // Runs of slices a settled scan found claimed whole, by image and first slice address, with
@@ -1744,7 +1782,7 @@ internal sealed partial class MetalImageCache
     /// </summary>
     private DccClearDecision DecideDccClear(
         ResourceSlotIdentifier image, ulong address, ulong size, byte code, long imageWriteSequence, long layerWriteSequence,
-        ImageRole role)
+        ImageRole role, bool expands)
     {
         using var held = _lock.Hold();
         var deferred = _deferredDccSlices.Remove((image, address), out var deferredAt);
@@ -1763,7 +1801,8 @@ internal sealed partial class MetalImageCache
         // would erase them (a G-buffer written by a prepass after its keys were filled). The keys are consumed (the claim
         // stands) without the clear (upstream 3b5896ee4, GuestImageCache.Metadata MaterializeDccClear).
         var keys = _dccKeyFills.Count == 0 ? -1 : _dccKeyFills.Newest(address, size);
-        var late = keys >= 0 && layerWriteSequence > keys;
+        // Not key 0x10: its colour is what those writes stored, whichever came first (upstream has no such rule for it).
+        var late = keys >= 0 && layerWriteSequence > keys && !expands;
         // The claim consumes the keys and their record; a display surface keeps the record for its next lookup.
         if (keys >= 0 && role != ImageRole.DisplaySurface)
         {
@@ -1775,7 +1814,10 @@ internal sealed partial class MetalImageCache
             return DccClearDecision.Late;
         }
 
-        return deferred && imageWriteSequence > deferredAt ? DccClearDecision.Drop : DccClearDecision.Apply;
+        // The same for a deferral, unless the surface was drawn with these keys since: that draw changed them on the console.
+        return deferred && imageWriteSequence > deferredAt.WriteSequence && (!expands || deferredAt.Drawn)
+            ? DccClearDecision.Drop
+            : DccClearDecision.Apply;
     }
 
     // The clear keys host fills wrote (RecordDccFill, TryAbsorbDccFill) that no lookup has consumed, with the GPU write
@@ -2080,8 +2122,19 @@ internal sealed partial class MetalImageCache
     public bool ClearRewrittenHtile(ulong address, ulong size)
     {
         using var held = _lock.Hold();
-        if (!_surfaceMetadata.TryGetValue(address, out var found) || found.Kind != SurfaceMetadataKind.HTile ||
-            found.Invalidated || found.HasStencil || found.Size == 0 || size < found.Size)
+        if (!_surfaceMetadata.TryGetValue(address, out var found) || found.Kind != SurfaceMetadataKind.HTile)
+        {
+            // No depth target named it yet, and the dispatch's own store was just noted as data: the surface that registers
+            // starts cleared if these are all of its words (RegisteredHtileClearMaskLocked).
+            if (_unregisteredHtileStores.TryGetValue(address, out var store))
+            {
+                _unregisteredHtileStores[address] = store with { ClearedBytes = size };
+            }
+
+            return false;
+        }
+
+        if (found.Invalidated || found.HasStencil || found.Size == 0 || size < found.Size)
         {
             return false;
         }
@@ -2153,7 +2206,11 @@ internal sealed partial class MetalImageCache
     // depth's HTILE before the material pass registers it: registered as cleared, the frame lost
     // every Nanite material (Black Myth: Wukong's trunks, rocks and ground blinking out). Only
     // the last stores count, so one long before cannot vouch for a surface placed there since.
-    private readonly Dictionary<ulong, long> _unregisteredHtileStores = new();
+    private readonly Dictionary<ulong, UnregisteredHtileStore> _unregisteredHtileStores = new();
+
+    // ClearedBytes: the last of them zeroed every tile's ZMask in place over this many bytes (ClearRewrittenHtile), or 0.
+    private readonly record struct UnregisteredHtileStore(long Stamp, ulong ClearedBytes);
+
     private readonly HashSet<ulong> _loggedWrittenHtileRegistrations = new();
     private long _unregisteredHtileStoreCount;
     private const long UnregisteredHtileStoreWindow = 8192;
@@ -2167,8 +2224,9 @@ internal sealed partial class MetalImageCache
             _everHtileAddresses.Add(address);
         }
 
-        if (!_unregisteredHtileStores.Remove(address, out var stamp) ||
-            _unregisteredHtileStoreCount - stamp >= UnregisteredHtileStoreWindow)
+        if (!_unregisteredHtileStores.Remove(address, out var store) ||
+            _unregisteredHtileStoreCount - store.Stamp >= UnregisteredHtileStoreWindow ||
+            (!description.HasStencil && description.Metadata.Range.Size != 0 && store.ClearedBytes >= description.Metadata.Range.Size))
         {
             if (SharpEmu.Libs.Gpu.Rendering.RenderExecutor.TraceHtile)
             {
@@ -2191,7 +2249,7 @@ internal sealed partial class MetalImageCache
     private void NoteUnregisteredHtileStoreLocked(ulong address)
     {
         var stamp = ++_unregisteredHtileStoreCount;
-        _unregisteredHtileStores[address] = stamp;
+        _unregisteredHtileStores[address] = new UnregisteredHtileStore(stamp, 0);
         if (_unregisteredHtileStores.Count <= 2 * UnregisteredHtileStoreWindow)
         {
             return;
@@ -2200,7 +2258,7 @@ internal sealed partial class MetalImageCache
         var stale = new List<ulong>();
         foreach (var (candidate, at) in _unregisteredHtileStores)
         {
-            if (stamp - at >= UnregisteredHtileStoreWindow)
+            if (stamp - at.Stamp >= UnregisteredHtileStoreWindow)
             {
                 stale.Add(candidate);
             }
@@ -2519,12 +2577,7 @@ internal sealed partial class MetalImageCache
                     }
                     else
                     {
-                        if (_deferredDccSlices.TryAdd((imageIdentifier, address), imageWriteSequence))
-                        {
-                            ForgetDccRunMarkersLocked(imageIdentifier, address, sliceSize);
-                            Epochs.NoteDccChanged();
-                        }
-
+                        DeferDccSliceLocked(imageIdentifier, address, sliceSize, imageWriteSequence, request.Role);
                         TraceDcc(imageIdentifier, in request, address, sliceSize, "pending-deferred");
                         continue;
                     }
@@ -2620,7 +2673,7 @@ internal sealed partial class MetalImageCache
                 // what has been done; a rewrite of the metadata re-arms it, so a surface
                 // the game clears every frame keeps working.
                 var decision = DecideDccClear(imageIdentifier, address, sliceSize, code, imageWriteSequence,
-                    slice < layerWrites.Length ? layerWrites[(int)slice] : imageWriteSequence, request.Role);
+                    slice < layerWrites.Length ? layerWrites[(int)slice] : imageWriteSequence, request.Role, expands);
                 if (DccTraceActive)
                 {
                     TraceDcc(imageIdentifier, in request, address, sliceSize, $"decision={decision} code=0x{code:X2} recorded={recorded}");
@@ -2646,13 +2699,13 @@ internal sealed partial class MetalImageCache
 
                 if (run.Count != 0 && !run.Extends(imageFirst + slice, in clear, expands))
                 {
-                    ClearDccRun(imageIdentifier, in view, request.ColorMetadataFormat, in run);
+                    TakeDccRun(imageIdentifier, in view, in request, in run, imageWriteSequence);
                     run = default;
                 }
 
                 if (run.Count == 0)
                 {
-                    run = new DccClearRun(imageFirst + slice, 0, clear, expands);
+                    run = new DccClearRun(imageFirst + slice, 0, clear, expands) { Keys = address, KeyBytes = sliceSize };
                 }
 
                 run.Count++;
@@ -2660,7 +2713,7 @@ internal sealed partial class MetalImageCache
 
             if (run.Count != 0)
             {
-                ClearDccRun(imageIdentifier, in view, request.ColorMetadataFormat, in run);
+                TakeDccRun(imageIdentifier, in view, in request, in run, imageWriteSequence);
             }
 
             if (markable && claimedSettled == count)
@@ -2700,6 +2753,10 @@ internal sealed partial class MetalImageCache
         public readonly GpuClearColor Clear = clear;
         public readonly bool Expands = expands;
 
+        // The metadata of the first slice, and the bytes of each.
+        public ulong Keys;
+        public ulong KeyBytes;
+
         // The colour is compared by its bits: the decoded value is what the pass loads.
         public readonly bool Extends(uint slice, in GpuClearColor clear, bool expands = false) =>
             slice == First + Count && expands == Expands &&
@@ -2707,15 +2764,24 @@ internal sealed partial class MetalImageCache
             clear.Uint32_2 == Clear.Uint32_2 && clear.Uint32_3 == Clear.Uint32_3;
     }
 
-    private void ClearDccRun(ResourceSlotIdentifier imageIdentifier, in ImageViewDescription view, GpuFormat clearFormat, in DccClearRun run)
+    private void TakeDccRun(
+        ResourceSlotIdentifier imageIdentifier, in ImageViewDescription view, in ImageRequest request, in DccClearRun run, long imageWriteSequence)
     {
-        if (run.Expands)
+        if (!run.Expands)
         {
-            Interlocked.Add(ref _dccSlicesCoalesced, run.Count - 1);
-            ExpandFirstElements(imageIdentifier, run.First, run.Count);
+            ClearDccRun(imageIdentifier, in view, request.ColorMetadataFormat, in run);
             return;
         }
 
+        Interlocked.Add(ref _dccSlicesCoalesced, run.Count - 1);
+        if (!ExpandFirstElements(imageIdentifier, run.First, run.Count))
+        {
+            DeferFailedExpansion(imageIdentifier, in run, imageWriteSequence, request.Role);
+        }
+    }
+
+    private void ClearDccRun(ResourceSlotIdentifier imageIdentifier, in ImageViewDescription view, GpuFormat clearFormat, in DccClearRun run)
+    {
         using var held = _lock.Hold();
         if (_slots.TryGet(imageIdentifier) is null)
         {

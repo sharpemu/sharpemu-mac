@@ -18,9 +18,9 @@ internal sealed partial class MetalRenderHost
 
     public uint LocalDataShareSpillCapacity => LocalDataShareSpill.MaxSlots;
 
-    // Metal states no limit on the threadgroups of a grid; the counts are held to what the Vulkan devices take, so a program's
-    // record of nonsense runs nothing here either.
-    public (uint X, uint Y, uint Z) MaxComputeWorkGroupCount => (65535, 65535, 65535);
+    // Metal states no limit on the threadgroups of a grid (1,000,000 on one axis run whole), so a dispatch whose counts the
+    // guest's own packet holds runs all of them. Counts read from a record are capped: MaxIndirectWorkGroups.
+    public (uint X, uint Y, uint Z) MaxComputeWorkGroupCount => (uint.MaxValue, uint.MaxValue, uint.MaxValue);
 
     // The buffer always has every slot (32 MB, made for the first such program), so a reservation never replaces one that
     // recorded or prepared bindings already name; asking again for a dispatch that waited changes nothing.

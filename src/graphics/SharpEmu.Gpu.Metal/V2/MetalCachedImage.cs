@@ -483,6 +483,10 @@ internal sealed partial class MetalCachedImage : IDisposable
 
     public long GpuWriteSequence { get; private set; }
 
+    /// <summary>The GPU write order's position at the last CPU write into this image that was seen: an image whose own
+    /// <see cref="GpuWriteSequence"/> is no higher was drawn before it.</summary>
+    public long CpuWriteSequence { get; private set; }
+
     public bool IsCpuDirty => _cpuDirty;
 
     /// <summary>
@@ -1025,6 +1029,11 @@ internal sealed partial class MetalCachedImage : IDisposable
         // released chunks stay restorable from it (the upload's read restores what it covers).
         BumpContentVersion();
         StaleCauses = (byte)((_cpuDirty ? StaleCauses : 0) | (1 << (int)cause));
+        if (cause == MetalImageDirtyCause.CpuWrite)
+        {
+            CpuWriteSequence = CurrentGpuWriteSequence;
+        }
+
         if (!_cpuDirty)
         {
             DirtyCause = cause;

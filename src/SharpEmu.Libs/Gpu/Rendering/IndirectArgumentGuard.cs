@@ -43,10 +43,11 @@ public static class IndirectArgumentGuard
         slot[3] = firstInstanceAllowed ? words[3] : 0u;
     }
 
-    public static void GuardDispatchRecord(ReadOnlySpan<uint> words, Span<uint> physical, ReadOnlySpan<int> physicalAxisOfLogical,
-        ReadOnlySpan<uint> physicalLimits)
+    // maxGroups: IRenderHost.MaxIndirectWorkGroups, over all three axes. False when the record is past a limit and runs nothing.
+    public static bool GuardDispatchRecord(ReadOnlySpan<uint> words, Span<uint> physical, ReadOnlySpan<int> physicalAxisOfLogical,
+        ReadOnlySpan<uint> physicalLimits, ulong maxGroups = ulong.MaxValue)
     {
-        var over = false;
+        var over = ShaderCompiler.LocalDataShareSpill.GroupCount(words[0], words[1], words[2]) > maxGroups;
         for (var axis = 0; axis < 3; axis++)
         {
             over |= words[axis] > physicalLimits[physicalAxisOfLogical[axis]];
@@ -56,5 +57,7 @@ public static class IndirectArgumentGuard
         {
             physical[physicalAxisOfLogical[axis]] = over ? 0u : words[axis];
         }
+
+        return !over;
     }
 }

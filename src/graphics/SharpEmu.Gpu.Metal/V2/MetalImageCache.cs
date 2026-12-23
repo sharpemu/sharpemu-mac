@@ -2708,6 +2708,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             Epochs.NoteDccChanged();
         }
 
+        NoteGuestStoreOrder(address, size);
         if (_lossyTextures)
         {
             // Recorded with no image over the bytes too: a sampled image made over them

@@ -373,7 +373,7 @@ internal sealed partial class MetalImageCache
     private bool DeferCmaskClear(ResourceSlotIdentifier imageIdentifier, ulong address, long layerWrites)
     {
         using var held = _lock.Hold();
-        if (!_deferredDccSlices.TryAdd((imageIdentifier, address), layerWrites))
+        if (!_deferredDccSlices.TryAdd((imageIdentifier, address), new DccDeferral(layerWrites, Drawn: true)))
         {
             return false;
         }
@@ -408,7 +408,7 @@ internal sealed partial class MetalImageCache
         using (var held = _lock.Hold())
         {
             var deferred = _deferredDccSlices.Remove((imageIdentifier, address), out var deferredAt);
-            due = !deferred || layerWrites <= deferredAt;
+            due = !deferred || layerWrites <= deferredAt.WriteSequence;
             _dccKeyFills.Forget(address, size);
             ReArmMaterializedDccLocked(address, size);
             // What a fill left in the layers around this one stays known.
