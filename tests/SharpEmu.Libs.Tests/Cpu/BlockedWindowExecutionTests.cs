@@ -2125,6 +2125,7 @@ public sealed partial class BlockedWindowExecutionTests
             modules.RegisterExports([
                 new ExportedFunction("blocked-window", ImportNid, "takes twelve arguments", Generation.Gen5, TakeImportArguments),
                 new ExportedFunction("blocked-window", OversizedImportNid, "has a stub of its own", Generation.Gen5, TakeImportArguments),
+                new ExportedFunction("blocked-window", ManagedImportNid, "runs what the test gives it", Generation.Gen5, context => ManagedImport!(context)),
                 new ExportedFunction("libc", DirectExecutionBackend.MemcpyStubNid, "memcpy", Generation.Gen5, KernelMemoryCompatExports.Memcpy),
                 new ExportedFunction("libc", DirectExecutionBackend.MemsetStubNid, "memset", Generation.Gen5, KernelMemoryCompatExports.Memset),
             ]);
@@ -2164,6 +2165,10 @@ public sealed partial class BlockedWindowExecutionTests
         private const string ImportNid = "blockedWin#";
         public const string OversizedImportNid = "blockedWin+";
         public const int OversizedStubBytes = 1025;
+        public const string ManagedImportNid = "blockedWin/";
+
+        /// <summary>The managed code behind <see cref="ManagedImportNid"/>.</summary>
+        public Func<CpuContext, int>? ManagedImport { get; set; }
         public const ulong ImportResult = 0x1337;
 
         /// <summary>The stack arguments the last call of the import got.</summary>
