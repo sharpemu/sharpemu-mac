@@ -750,6 +750,7 @@ internal sealed partial class MetalRenderHost
             try
             {
                 EndEncoders(PassEndCause.Other);
+                MaterializePendingClears();
                 var blit = PassProfileEnabled
                     ? PassProfileOpenEncoder(EnsureCommandBuffer(), MetalProfiledEncoder.Blit, "target-dump")
                     : MetalNative.Send(EnsureCommandBuffer(), SelBlitEncoder);

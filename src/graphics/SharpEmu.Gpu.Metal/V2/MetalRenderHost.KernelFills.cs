@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.ShaderCompiler;
 
 namespace SharpEmu.Gpu.Metal.V2;
 
@@ -178,11 +179,12 @@ internal sealed partial class MetalRenderHost
         // The request the dispatch would bind the image by. A descriptor that describes no texture is left to the
         // dispatch, which binds it as null and says so.
         ImageRequest request;
+        var words = BoundImageWords(images[0], bound[0]);
         try
         {
             using (ImageRequestBuilders.RejectInvalidDescriptors())
             {
-                request = ImageRequestBuilders.Texture(BoundImageWords(images[0], bound[0]), ShapeOf(images[0])).Request;
+                request = ImageRequestBuilders.Texture(words, ShapeOf(images[0])).Request;
                 request.Description.Validate();
             }
         }
@@ -201,8 +203,17 @@ internal sealed partial class MetalRenderHost
             host.LandOwedStoresBeforePreparation([], [(address, size)]);
         }
 
+        // The store puts in the image's first channel the component whose select names it, and zero when none does.
+        var texel = Gen5ShaderTranslator.GetImageStoreSourceIndex(Gen5ShaderTranslator.GetImageDescriptorDstSelect(words), 0xF, 0) switch
+        {
+            0 => fill.Component0,
+            1 => fill.Component1,
+            2 => fill.Component2,
+            3 => fill.Component3,
+            _ => 0u,
+        };
         _ = EnsureCommandBuffer();
-        if (!_imageCache.TryClearDepthFromImageFill(in request, in fill, out var fallback))
+        if (!_imageCache.TryClearDepthFromImageFill(in request, in fill, texel, out var fallback))
         {
             NoteKernelFallback(KernelKind.Image, fallback ?? "other");
             return false;

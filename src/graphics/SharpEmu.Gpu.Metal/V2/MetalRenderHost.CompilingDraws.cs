@@ -135,6 +135,21 @@ internal sealed partial class MetalRenderHost
         return string.Join(" ", parts);
     }
 
+    // A waiting clear the draw's pass may be there to perform. One of a depth texture the draw is not attached to waits for
+    // another pass, whether or not this draw is made.
+    private bool ClearWaitsForTargets()
+    {
+        foreach (var pending in _pendingClears)
+        {
+            if (!pending.IsDepth || pending.Texture == _depthAttachmentTexture)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public bool MayLeaveOutWhileCompiling(in RenderingState rendering)
     {
         if (!AsynchronousGraphics)
@@ -144,7 +159,7 @@ internal sealed partial class MetalRenderHost
 
         _lastLeaveOutRefusal = "host";
 
-        if (_pendingClears.Count != 0)
+        if (ClearWaitsForTargets())
         {
             Interlocked.Increment(ref _leaveOutRefusedClears);
             _lastLeaveOutRefusal = "pending-clear";

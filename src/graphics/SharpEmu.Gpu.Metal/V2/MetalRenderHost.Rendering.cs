@@ -986,8 +986,9 @@ internal sealed partial class MetalRenderHost
         _requestedLaunch = null;
         // An attachment still waiting for its upload was not the open pass's target when
         // that pass began, so the pass cannot be continued: it is resolved below instead.
-        var continues = !foldedClear && _pendingClears.Count == 0 && !_imageCache.HasDeferredRefreshes &&
-            scratchMask == _passScratchMask && CanContinuePass(in state);
+        var keepsPass = !foldedClear && _pendingClears.Count == 0 && !_imageCache.HasDeferredRefreshes &&
+            !SamplesFoldedDepthClear(in state);
+        var continues = keepsPass && scratchMask == _passScratchMask && CanContinuePass(in state);
         if (continues && _openUnion is not null)
         {
             // A draw into the union pass's whole set: the extra attachments were wanted.
@@ -1003,15 +1004,14 @@ internal sealed partial class MetalRenderHost
         // continues it as it would have continued that set's own pass (MetalRenderHost.UnionPass.cs).
         // A pass drawn through mixed-sample colour temporaries (MetalRenderHost.MixedSampleColor.cs) is never joined.
         var mixedColor = state.SubstitutedColorSamples != 0 || (_renderingActive && _renderingState.SubstitutedColorSamples != 0);
-        if (!continues && launch is null && !foldedClear && _pendingClears.Count == 0 && scratchMask == 0 && !mixedColor &&
-            _passScratchMask == 0 && !_imageCache.HasDeferredRefreshes && ContinueUnionPass(in state, upcoming))
+        if (!continues && keepsPass && launch is null && scratchMask == 0 && !mixedColor &&
+            _passScratchMask == 0 && ContinueUnionPass(in state, upcoming))
         {
             return;
         }
 
-        if (!continues && launch is null && !foldedClear && _pendingClears.Count == 0 && !mixedColor &&
-            scratchMask == 0 && _passScratchMask == 0 &&
-            !_imageCache.HasDeferredRefreshes && (TryJoinDepthOnly(in state, upcoming) || TryJoinColorSubset(in state, upcoming)))
+        if (!continues && keepsPass && launch is null && !mixedColor && scratchMask == 0 && _passScratchMask == 0 &&
+            (TryJoinDepthOnly(in state, upcoming) || TryJoinColorSubset(in state, upcoming)))
         {
             return;
         }
@@ -1019,7 +1019,8 @@ internal sealed partial class MetalRenderHost
         if (!continues && CountJoinRefusals && _renderingActive && state.ColorAttachmentCount != 0)
         {
             _ = RefuseSubsetJoin(launch is not null ? "launch" : foldedClear ? "folded-clear" :
-                _pendingClears.Count != 0 ? "pending-clear" : _imageCache.HasDeferredRefreshes ? "deferred-refresh" : "tried");
+                _pendingClears.Count != 0 ? "pending-clear" : _imageCache.HasDeferredRefreshes ? "deferred-refresh" :
+                !keepsPass ? "samples-folded-clear" : "tried");
         }
 
         if (continues)
@@ -1054,6 +1055,7 @@ internal sealed partial class MetalRenderHost
         }
 
         EndRenderingBefore(in state);
+        _passFoldedDepthClear = foldedDepth is not null;
         EndComputeEncoder();
         NativeOcclusionMakeRoom();
         EncodeStagedStores();
@@ -3519,7 +3521,7 @@ internal sealed partial class MetalRenderHost
             var pending = _pendingClears[index];
             if (pending.IsDepth)
             {
-                if (!IsDepthAttachmentClear(in state, in pending))
+                if (!IsDepthAttachmentClear(in state, in pending) || NewerClearWaits(index))
                 {
                     continue;
                 }
@@ -3540,7 +3542,7 @@ internal sealed partial class MetalRenderHost
             }
 
             var attachment = MatchingAttachment(in state, in pending);
-            if (attachment < 0)
+            if (attachment < 0 || NewerClearWaits(index))
             {
                 continue;
             }
@@ -3570,6 +3572,40 @@ internal sealed partial class MetalRenderHost
 
         return folded;
     }
+
+    // Whether a newer clear of any of the same pixels stays in the queue: the walk above runs newest first and takes out
+    // what the pass performs, so what is left past this clear is encoded before the pass. As the pass's load action this
+    // one would then land over it.
+    private bool NewerClearWaits(int index)
+    {
+        ref readonly var older = ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_pendingClears)[index];
+        for (var newer = index + 1; newer < _pendingClears.Count; newer++)
+        {
+            ref readonly var other = ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_pendingClears)[newer];
+            if (other.Root == older.Root &&
+                other.Range.BaseLevel < older.Range.BaseLevel + older.Range.LevelCount &&
+                older.Range.BaseLevel < other.Range.BaseLevel + other.Range.LevelCount &&
+                other.Range.BaseLayer < older.Range.BaseLayer + older.Range.LayerCount &&
+                older.Range.BaseLayer < other.Range.BaseLayer + other.Range.LayerCount)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // The open pass clears its depth for a clear that waited, which was made before every draw of the pass.
+    private bool _passFoldedDepthClear;
+
+    /// <summary>
+    /// Whether a draw that could be drawn in the open pass samples the depth texture whose waiting clear is that pass's
+    /// load action. The memory it samples holds the clear once the pass has ended, so it begins a pass of its own.
+    /// </summary>
+    private bool SamplesFoldedDepthClear(in RenderingState state) =>
+        _passFoldedDepthClear && _renderingActive && state.DepthStencilAttachment.View.Handle != 0 &&
+        state.DepthStencilAttachment.View.Handle == _renderingState.DepthStencilAttachment.View.Handle &&
+        StagesSampleTexture((nint)state.DepthStencilAttachment.View.Handle, _depthAttachmentTexture);
 
     /// <summary>
     /// Whether a waiting clear of a depth plane covers exactly the depth attachment of the

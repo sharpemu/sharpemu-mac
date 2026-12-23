@@ -46,9 +46,10 @@ internal sealed partial class MetalImageCache
 
     /// <summary>
     /// Clears the depth image that holds the bytes of this storage image to the value the shader stores in each of its
-    /// texels. False, with the reason, changes nothing and leaves the shader to run.
+    /// texels, given as the float bits the store puts in the image's one channel. False, with the reason, leaves the
+    /// shader to run.
     /// </summary>
-    public bool TryClearDepthFromImageFill(in ImageRequest request, in ImageFillCandidate fill, out string? fallback)
+    public bool TryClearDepthFromImageFill(in ImageRequest request, in ImageFillCandidate fill, uint texel, out string? fallback)
     {
         ref readonly var stored = ref request.Description;
         if (!DepthTwins || FillDepthFormat(in request) is not { } depthFormat)
@@ -71,7 +72,7 @@ internal sealed partial class MetalImageCache
             return false;
         }
 
-        if (!TryExactDepth(depthFormat, fill.Component0, out var depth))
+        if (!TryExactDepth(depthFormat, texel, out var depth))
         {
             fallback = "value";
             return false;
@@ -112,6 +113,14 @@ internal sealed partial class MetalImageCache
         }
 
         var image = _slots[selected];
+        if (SampleClearsDepthLocked(image) is not null)
+        {
+            // The next sample of the depth texture makes the HTILE clear that waits (MetalImageCache.SampledDepthClear.cs),
+            // over this newer one. The shader leaves its value in a colour texture, which has no such clear.
+            fallback = "htile-pending";
+            return false;
+        }
+
         DrainOverlappingDeferredRefreshesLocked(image);
         for (var index = 0; index < twins.Count && image.FillTwinReleases < MaxFillTwinReleases; index++)
         {

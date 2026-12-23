@@ -31,27 +31,30 @@ public sealed class ImageFillSceneTests(ITestOutputHelper output) : SceneTestBas
         0xBF810000,                // s_endpgm
     ];
 
-    private sealed class Scene(SceneRig rig, bool d16, uint layers = 1)
+    private sealed class Scene(SceneRig rig, bool d16, uint layers = 1, ulong map = 0)
     {
         // A layer of either format is one 64 KiB block.
         public const uint LayerBytes = 0x10000;
 
         public SceneRig Rig { get; } = rig;
-        public ulong Map { get; } = rig.Memory.Allocate(layers * LayerBytes, 0x10000);
+        public ulong Map { get; } = map != 0 ? map : rig.Memory.Allocate(layers * LayerBytes, 0x10000);
         public ScenePm4 Pm4 { get; } = new();
 
         private uint MapFormat => d16 ? 7u : 22u;
 
-        public Scene Clear(float value, uint groupsX = Groups, uint? clearedLayers = null)
+        public Scene Clear(float value, uint groupsX = Groups, uint? clearedLayers = null, uint dstSelect = Descriptors.IdentitySelect)
         {
             var constants = Rig.Memory.Upload<float>([value, 0.125f, 0.25f, 1f]);
             uint[] userData =
             [
-                .. Descriptors.Texture(Map, MapFormat, N, N, type: 13, tileMode: 24, depthOrLastLayer: layers - 1),
+                .. Descriptors.Texture(Map, MapFormat, N, N, type: 13, tileMode: 24, depthOrLastLayer: layers - 1,
+                    dstSelect: dstSelect),
                 .. Descriptors.Buffer(constants, 16, 1),
             ];
             Rig.Dispatch(Pm4, ClearProgram, userData, groupsX, Groups, clearedLayers ?? layers, threadsX: 8, threadsY: 8, groupIdY: true, groupIdZ: true,
                 threadIdComponents: 1);
+            // Two clears with no flush between them may run side by side, on the console as here.
+            Pm4.Event(ScenePm4.EventCsPartialFlush);
             return this;
         }
 
@@ -82,14 +85,36 @@ public sealed class ImageFillSceneTests(ITestOutputHelper output) : SceneTestBas
                 state.DepthTarget(Map, N, N, zFormat: d16 ? 1u : 3u).DepthControl(test: true, write: false, CompareFunc.Always);
             }
 
-            uint[] userData = [.. Descriptors.Texture(Map, MapFormat, N, N, tileMode: 24), .. Descriptors.Sampler()];
-            Rig.DrawMesh(Pm4, state, SceneDraws.TexturedQuad(), ScenePrograms.SampledTexture, userData);
+            SampleInto(state);
             return target;
         }
 
+        // The same with the map attached, after a draw into the targets that does not sample it: into both of two colour
+        // targets when the sampling draw writes only the first, or into just the one.
+        public ulong SampleAfterAnotherDraw(bool second)
+        {
+            var target = Rig.ColorTarget(N, N);
+            var other = second ? Rig.ColorTarget(N, N) : 0;
+            SceneState Attached(bool both)
+            {
+                var state = new SceneState(N, N).ColorTarget(0, target, N, N, format: 4, numberType: 7)
+                    .DepthTarget(Map, N, N, zFormat: d16 ? 1u : 3u).DepthControl(test: true, write: false, CompareFunc.Always);
+                return both ? state.ColorTarget(1, other, N, N) : state;
+            }
+
+            Rig.DrawMesh(Pm4, Attached(second), SceneDraws.Quad(0.5f, 1, 1, 1));
+            SampleInto(Attached(false));
+            return target;
+        }
+
+        private void SampleInto(SceneState state)
+        {
+            uint[] userData = [.. Descriptors.Texture(Map, MapFormat, N, N, tileMode: 24), .. Descriptors.Sampler()];
+            Rig.DrawMesh(Pm4, state, SceneDraws.TexturedQuad(), ScenePrograms.SampledTexture, userData);
+        }
     }
 
-    private sealed record Outcome(float[][] Images, long Fills, long Twins, long FoldedDepth, string Counters);
+    private sealed record Outcome(float[][] Images, long Fills, long Twins, long FoldedDepth, long TargetChanges, string Counters);
 
     private static long Counter(string counters, string name)
     {
@@ -106,6 +131,7 @@ public sealed class ImageFillSceneTests(ITestOutputHelper output) : SceneTestBas
         rig.Host.ImageCache.ImageFillsEnabled = fills;
         _ = rig.Host.TakeKernelFillCounters();
         _ = rig.Host.TakeFoldedDepthClears();
+        _ = rig.Host.TakePassBreakdown();
         var scene = new Scene(rig, d16);
         var targets = record(scene);
         rig.Submit(scene.Pm4);
@@ -114,7 +140,7 @@ public sealed class ImageFillSceneTests(ITestOutputHelper output) : SceneTestBas
         var counters = rig.Host.TakeKernelFillCounters();
         Output.WriteLine($"fills={fills} d16={d16}:{counters}");
         return new Outcome(images, Counter(counters, "image_fills"), Counter(counters, "image_fill_twins"),
-            rig.Host.TakeFoldedDepthClears(), counters);
+            rig.Host.TakeFoldedDepthClears(), rig.Host.TakePassBreakdown().Target, counters);
     }
 
     // Both ways, checked against the value each texel has to hold.
@@ -206,6 +232,94 @@ public sealed class ImageFillSceneTests(ITestOutputHelper output) : SceneTestBas
         if (outcome is not { } both) return;
         Assert.Equal(1, both.Cleared.Fills);
         Assert.Equal(0, both.Cleared.FoldedDepth);
+    }
+
+    // The clear is the load action of the pass the first draw opens. The second could be drawn in it, but samples the map,
+    // whose memory the pass has not written yet: Metal leaves what it would read undefined (an M4 returns the clear), so
+    // it begins a pass of its own.
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void ALaterDrawOfThePassThatSamplesTheMapReadsTheClear(bool d16, bool second)
+    {
+        var outcome = RunBoth(d16,
+            scene =>
+            {
+                scene.Clear(1f).Cast(0.5f);
+                // Read, so that the pass before the clear leaves its depth in the map's memory.
+                var before = scene.Sample();
+                scene.Clear(0f);
+                return [before, scene.SampleAfterAnotherDraw(second)];
+            },
+            Halves(Stored(0.5f, d16), 1f), static (_, _) => 0f);
+        if (outcome is not { } both) return;
+        Assert.Equal(1, both.Cleared.Fills);
+        Assert.Equal(1, both.Cleared.FoldedDepth);
+        Assert.Equal(1, both.Cleared.TargetChanges);
+    }
+
+    // The descriptor says which of the four components the map's one channel takes (the first select that names X), and
+    // that it holds zero when none does.
+    [Theory]
+    [InlineData(true, 0x800u, 1f)]
+    [InlineData(false, 0x800u, 1f)]
+    [InlineData(true, 0x000u, 0f)]
+    [InlineData(false, 0x000u, 0f)]
+    [InlineData(false, 0x820u, 0.125f)]
+    public void TheClearIsTheComponentTheDescriptorPutsInTheMap(bool d16, uint dstSelect, float expected)
+    {
+        var outcome = RunBoth(d16,
+            scene =>
+            {
+                scene.Clear(1f).Cast(0.5f).Clear(0.75f, dstSelect: dstSelect);
+                return [scene.Sample()];
+            },
+            (_, _) => expected);
+        if (outcome is not { } both) return;
+        Assert.Equal(1, both.Cleared.Fills);
+    }
+
+    // The map's HTILE was cleared and no depth pass has loaded that clear yet. A sample of the depth texture would make it,
+    // over what the shader stores later, so the shader keeps the map's colour texture.
+    [Fact]
+    public void AClearOfAMapWhoseHtileClearStillWaitsRunsAsWritten()
+    {
+        float[]? Read(bool fills)
+        {
+            using var rig = CreateRig();
+            if (rig is null) return null;
+            rig.Host.ImageCache.ImageFillsEnabled = fills;
+            var size = SharpEmu.Libs.Gpu.Images.HtileAddressing.SliceSize(N, N);
+            var htile = rig.Memory.Allocate(size, 0x8000);
+            var drawn = new Scene(rig, d16: false);
+            var state = drawn.CastState();
+            state.Context[Cx.DbZInfo] |= 1u << 29;
+            state.Context[Cx.DbHtileDataBase] = (uint)(htile >> 8);
+            state.Context[0x01E] = (uint)(htile >> 40);
+            state.Context[Cx.DbDepthClear] = SceneState.F(0.875f);
+            drawn.Clear(1f).Cast(state, 0.5f);
+            rig.Submit(drawn.Pm4);
+            rig.Host.NoteMaskedHtileDepthClear(htile, size, 0.875f);
+            _ = rig.Host.TakeKernelFillCounters();
+            var after = new Scene(rig, d16: false, map: drawn.Map);
+            var target = after.Clear(0f).Sample();
+            rig.Submit(after.Pm4);
+            Assert.Empty(rig.Fatals);
+            var counters = rig.Host.TakeKernelFillCounters();
+            Assert.Equal(0, Counter(counters, "image_fills"));
+            if (fills)
+            {
+                Assert.Contains("image:htile-pending=1", counters, StringComparison.Ordinal);
+            }
+
+            return rig.ReadImage<float>(target, N, N);
+        }
+
+        if (Read(fills: false) is not { } stored || Read(fills: true) is not { } cleared) return;
+        Assert.All(stored, static value => Assert.Equal(0f, value));
+        Assert.Equal(stored, cleared);
     }
 
     // The second draw has the targets of the first and could be drawn in its pass, where the clear would never land.
