@@ -3,6 +3,7 @@
 
 using System.Diagnostics;
 using SharpEmu.Fonts.Abstractions;
+using SharpEmu.HLE.Diagnostics;
 
 namespace SharpEmu.Libs.VideoOut.Overlay;
 
@@ -11,7 +12,7 @@ namespace SharpEmu.Libs.VideoOut.Overlay;
 /// calls <see cref="AcquireFrame"/> on its present thread and <see cref="ReleaseFrame"/> after the
 /// upload; the window forwards pointer and key events to <see cref="HandlePointer"/> /
 /// <see cref="HandleKey"/>. Everything else (snapshot capture, layout, rasterization) happens on
-/// the low-priority thread, at most <see cref="TargetHz"/> times a second and immediately after an
+/// the low-priority thread, <see cref="TargetHz"/> times a second and immediately after an
 /// interaction.
 /// </summary>
 public sealed class OverlayHost : IDisposable
@@ -107,8 +108,19 @@ public sealed class OverlayHost : IDisposable
     public OverlayLayoutModel Model { get; }
     public OverlayController Controller { get; }
 
-    /// <summary>Redraw rate cap in Hz (default 30).</summary>
-    public int TargetHz { get; set; } = 30;
+    /// <summary>
+    /// How often the live values are redrawn, in Hz (SHARPEMU_OVERLAY_HZ). A redraw lays out and rasterizes
+    /// every widget, on a core the guest and the renderer would otherwise use. An interaction does not wait for it.
+    /// </summary>
+    public static int TargetHz => LiveSwitches.OverlayHz.Value;
+
+    /// <summary>
+    /// Counts the frames drawn for an interaction (a drag, a hover, a key) and not by the clock: a presenter
+    /// that saw it move shows the newest frame without waiting for its own refresh.
+    /// </summary>
+    public long InteractionSerial => Interlocked.Read(ref _interactionSerial);
+
+    private long _interactionSerial;
 
     /// <summary>True when the pointer is over a widget or the overlay is in edit mode (show a cursor, do not forward clicks).</summary>
     public bool WantsPointer => _wantsPointer;
@@ -312,7 +324,12 @@ public sealed class OverlayHost : IDisposable
                     continue;
                 }
 
-                RenderOnce(w, h, scale);
+                var drawn = RenderOnce(w, h, scale);
+                if (dirty && drawn is not null)
+                {
+                    Interlocked.Increment(ref _interactionSerial);
+                }
+
                 lastRender = Stopwatch.GetTimestamp();
                 SaveIfChanged();
                 ReloadIfChangedOnDisk(lastRender);

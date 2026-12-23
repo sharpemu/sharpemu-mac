@@ -256,6 +256,11 @@ public static class LiveSwitches
     // The background shader precompile's planned units wait while the frame has no room for them (MetalStaticPrecompile).
     public static readonly LiveSwitch PrecompileYield = Add(Flag("SHARPEMU_SHADER_PRECOMPILE_YIELD"));
 
+    // How often the performance overlay redraws its live values (OverlayHost.TargetHz).
+    public static readonly LiveSwitch OverlayHz = Add(new LiveSwitch("SHARPEMU_OVERLAY_HZ", LiveOwner.Immediate, "1..60",
+        ParseOverlayHzEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_OVERLAY_HZ")),
+        ParseOverlayHz, static value => value.ToString(CultureInfo.InvariantCulture)));
+
     /// <summary>The delay probe's sites (<see cref="DiagDelay"/>), named delay.&lt;site&gt;; values in microseconds.</summary>
     public static readonly LiveSwitch[] Delays = CreateDelays();
 
@@ -314,6 +319,14 @@ public static class LiveSwitches
 
     private static int? ParseMicroseconds(string text) =>
         int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value <= 100_000 ? value : null;
+
+    /// <summary>The start value of the overlay's redraw rate: 10 when unset, refused when not 1 to 60.</summary>
+    internal static int ParseOverlayHzEnvironment(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? 10
+        : ParseOverlayHz(value.Trim()) ?? throw new InvalidOperationException($"SHARPEMU_OVERLAY_HZ={value} is not 1 to 60.");
+
+    private static int? ParseOverlayHz(string text) =>
+        int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value is >= 1 and <= 60 ? value : null;
 
     private static LiveSwitch Microseconds(string name) => new(name, LiveOwner.Immediate, "0..100000",
         ParseMicrosecondsEnvironment(name, Environment.GetEnvironmentVariable(name)),
