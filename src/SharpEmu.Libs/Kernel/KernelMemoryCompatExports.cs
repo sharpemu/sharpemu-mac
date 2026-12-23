@@ -4399,8 +4399,8 @@ public static partial class KernelMemoryCompatExports
     }
 
     /// <summary>
-    /// POSIX alias of <see cref="KernelMprotect"/>; identical (addr, len, prot)
-    /// argument order. Imported by libcohtml, whose embedded V8 changes page
+    /// POSIX form of <see cref="KernelMprotect"/>: the same (addr, len, prot)
+    /// arguments, but -1 and errno on failure. Imported by libcohtml, whose embedded V8 changes page
     /// permissions through this name when moving JIT pages between writable and
     /// executable.
     /// </summary>
@@ -4409,18 +4409,26 @@ public static partial class KernelMemoryCompatExports
         ExportName = "mprotect",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
-    public static int PosixMprotect(CpuContext ctx) => KernelMprotect(ctx);
+    public static int PosixMprotect(CpuContext ctx)
+    {
+        var result = KernelMprotect(ctx);
+        return result == 0 ? 0 : PosixFailure(ctx, result);
+    }
 
     /// <summary>
-    /// POSIX alias of <see cref="KernelMunmap"/>; identical (addr, len) argument
-    /// order.
+    /// POSIX form of <see cref="KernelMunmap"/>: the same (addr, len) arguments,
+    /// but -1 and errno on failure.
     /// </summary>
     [SysAbiExport(
         Nid = "UqDGjXA5yUM",
         ExportName = "munmap",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
-    public static int PosixMunmap(CpuContext ctx) => KernelMunmap(ctx);
+    public static int PosixMunmap(CpuContext ctx)
+    {
+        var result = KernelMunmap(ctx);
+        return result == 0 ? 0 : PosixFailure(ctx, result);
+    }
 
     /// <summary>
     /// Reports the 16 KiB page granularity this backend maps and aligns against

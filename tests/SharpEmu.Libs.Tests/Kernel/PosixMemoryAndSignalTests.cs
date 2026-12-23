@@ -54,6 +54,20 @@ public sealed class PosixMemoryAndSignalTests : IDisposable
     }
 
     [Fact]
+    public void FailedMunmapAndMprotectReturnMinusOneNotAKernelError()
+    {
+        using var test = new BackedKernelMemory();
+        test.Context[CpuRegister.Rdi] = 0x4000;
+        test.Context[CpuRegister.Rsi] = 0;
+        test.Context[CpuRegister.Rdx] = 3;
+        Assert.Equal(-1, KernelMemoryCompatExports.PosixMunmap(test.Context));
+        Assert.Equal(ulong.MaxValue, test.Context[CpuRegister.Rax]);
+        test.Context[CpuRegister.Rax] = 0;
+        Assert.Equal(-1, KernelMemoryCompatExports.PosixMprotect(test.Context));
+        Assert.Equal(ulong.MaxValue, test.Context[CpuRegister.Rax]);
+    }
+
+    [Fact]
     public void FixedMmapReusesTheRequestedReservedRange()
     {
         using var test = new BackedKernelMemory();
