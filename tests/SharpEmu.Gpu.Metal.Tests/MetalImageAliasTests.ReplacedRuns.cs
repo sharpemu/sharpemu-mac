@@ -134,6 +134,26 @@ public sealed unsafe partial class MetalImageAliasTests
         Assert.Equal(expected, FlushAndRead(rig, 0, LargeSize));
     }
 
+    // A tiled target rarely fills its last block row (1080 rows of the 1152 its blocks hold): the pass that overwrites it
+    // stores its texels, not that padding, which stays the larger image's.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void APassThatOverwritesATargetLeavesTheLargerImageWhatItsPaddingHolds(bool replacedRuns)
+    {
+        if (!RequireDevice()) return;
+        long replaced = 0, around = 0, cleared = 0;
+        Assert.Null(RunSteps(
+            [
+                Draw(LargeTiled, 0, 3, 11), Draw(PaddedTiled, 0, 2, 12), new(Action.Sample, LargeTiled, 0, 0, 0, 0, 0),
+            ],
+            replacedRuns, ref replaced, ref around, ref cleared));
+        Assert.Equal(replacedRuns ? 1 : 0, replaced);
+    }
+
+    private static readonly Surface LargeTiled = new(TiledOffset, 256, 384, Tiled: true);
+    private static readonly Surface PaddedTiled = new(TiledOffset, 256, 256, Tiled: true, Unused: 56);
+
     // The switch may move between two writers of one image: each is decided on its own, and what the image is stale over
     // or has published means the same to both.
     [Fact]
@@ -231,7 +251,8 @@ public sealed unsafe partial class MetalImageAliasTests
         Assert.Equal(expected, FlushAndRead(rig, 0, LargeSize));
     }
 
-    private readonly record struct Surface(ulong Offset, uint Width, uint Height, bool Tiled = false)
+    // The last Unused rows of a tiled one are padding: its image is that much lower, in the same block rows.
+    private readonly record struct Surface(ulong Offset, uint Width, uint Height, bool Tiled = false, uint Unused = 0)
     {
         // The fewest bytes a draw of part of it covers in both layouts: a row, or a row of 64 KiB tiles.
         public ulong Row => Tiled ? Width / 128 * 0x10000UL : Width * 4UL;
@@ -247,7 +268,7 @@ public sealed unsafe partial class MetalImageAliasTests
 
             var description = Rig.TiledRequest(ImageAddress + Offset, Width).Description;
             description.Data = new GuestSpan(description.Data.Address, Size);
-            description.Extent = new GpuExtent3D(Width, Height, 1);
+            description.Extent = new GpuExtent3D(Width, Height - Unused, 1);
             description.MipLayout[0] = new MipLevelLayout { Offset = 0, Size = Size, Pitch = description.Pitch, Height = Height };
             return new ImageRequest(description, Rig.Request(ImageAddress, Width, role).View, role);
         }
@@ -268,9 +289,32 @@ public sealed unsafe partial class MetalImageAliasTests
     [
         new(TiledOffset, 256, 256, Tiled: true), new(TiledOffset, 256, 128, Tiled: true),
         new(TiledOffset + 0x20000, 256, 128, Tiled: true), new(TiledOffset + 0x20000, 256, 256, Tiled: true),
+        new(TiledOffset, 256, 256, Tiled: true, Unused: 56), new(TiledOffset + 0x20000, 256, 128, Tiled: true, Unused: 32),
     ];
 
-    private enum Action { Draw, Sample, Fill, Write, BufferRead, CpuRead }
+    // 0xFF where a byte of the surface belongs to a texel, 0 where it is padding, which no draw stores and no sample
+    // reads. Null when there is none.
+    private static byte[]? TexelBytes(Rig rig, Surface surface)
+    {
+        if (surface.Unused == 0)
+        {
+            return null;
+        }
+
+        return TexelMasks.GetOrAdd(surface, _ =>
+        {
+            var image = rig.Cache.GetImage(rig.Acquire(surface.Request(ImageRole.ColorTarget)));
+            var ones = new byte[surface.Size];
+            Array.Fill(ones, (byte)0xFF);
+            Assert.True(rig.Harness.Transfer.EncodeGuestToTexture(rig.Harness, image.Description, SubresourceRange.First,
+                new MetalGuestRange(rig.Harness.Buffer(ones), 0, surface.Size, 0), default, image.Texture, 0, surface.Size));
+            return ReadTexture(rig, image);
+        });
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Surface, byte[]> TexelMasks = new();
+
+    private enum Action { Draw, Sample, Fill, Clear, Write, BufferRead, CpuRead }
 
     // One step over a surface (its rows [First, First + Count)) or over bytes of the space.
     private readonly record struct Step(Action Action, Surface Surface, ulong First, ulong Count, ulong Offset, ulong Size, byte Seed)
@@ -280,8 +324,8 @@ public sealed unsafe partial class MetalImageAliasTests
 
         public override string ToString() => Action switch
         {
-            Action.Draw => $"draw 0x{Surface.Offset:X} {Surface.Width}x{Surface.Height} rows {First}+{Count}{(Overwrites ? " overwriting" : "")} seed {Seed}",
-            Action.Sample => $"sample 0x{Surface.Offset:X} {Surface.Width}x{Surface.Height}",
+            Action.Draw => $"draw 0x{Surface.Offset:X} {Surface.Width}x{Surface.Height - Surface.Unused} rows {First}+{Count}{(Overwrites ? " overwriting" : "")} seed {Seed}",
+            Action.Sample => $"sample 0x{Surface.Offset:X} {Surface.Width}x{Surface.Height - Surface.Unused}",
             _ => $"{Action} 0x{Offset:X}+0x{Size:X} seed {Seed}",
         };
     }
@@ -304,15 +348,24 @@ public sealed unsafe partial class MetalImageAliasTests
             var unit = random.Next(3) switch { 0 => 4UL, 1 => 0x100UL, _ => tiled ? 0x10000UL : 0x400UL };
             var offset = low + ((ulong)random.NextInt64((long)((high - low) / unit)) * unit);
             var size = Math.Min(high - offset, ((ulong)random.NextInt64((long)Math.Max(1, (high - low) / unit / 3)) + 1) * unit);
-            var action = random.Next(10) switch
+            var action = random.Next(11) switch
             {
                 < 3 => Action.Draw,
                 < 5 => Action.Sample,
                 < 7 => Action.Fill,
                 7 => Action.Write,
                 8 => Action.BufferRead,
-                _ => Action.CpuRead,
+                9 => Action.CpuRead,
+                _ => Action.Clear,
             };
+            if (action == Action.Clear)
+            {
+                // Of a surface with no other image over exactly its bytes that has padding: a clear taken through that
+                // one would leave the padding as it was.
+                surface = tiled ? surfaces[random.Next(2) == 0 ? 1 : 3] : surface;
+                (offset, size) = (surface.Offset, surface.Size);
+            }
+
             steps.Add(new Step(action, surface, first, drawn, offset, size, (byte)(index + 1)));
         }
 
@@ -322,8 +375,18 @@ public sealed unsafe partial class MetalImageAliasTests
     // Draws, fills, written and read buffer bindings and CPU reads over surfaces that share bytes. `memory` is what one
     // memory holds when each of them stores into it in order; every read of the cache has to agree with it. Null when
     // they all did, else the first that did not.
-    private static string? RunSteps(IReadOnlyList<Step> steps, bool replacedRuns, ref long replaced, ref long around)
+    private static string? RunSteps(IReadOnlyList<Step> steps, bool replacedRuns, ref long replaced, ref long around, ref long cleared)
     {
+        foreach (var step in steps)
+        {
+            // Measured in a cache of its own.
+            if (step.Surface.Unused != 0 && !TexelMasks.ContainsKey(step.Surface))
+            {
+                using var other = new Rig(Device.Value);
+                TexelBytes(other, step.Surface);
+            }
+        }
+
         using var rig = new Rig(Device.Value);
         rig.Cache.ReplacedRunsEnabled = replacedRuns;
         var memory = MetalTileOracle.Pattern((int)SpaceSize, 0x35);
@@ -347,20 +410,55 @@ public sealed unsafe partial class MetalImageAliasTests
                         step.First * surface.Row, (ulong)bytes.Length));
                     rig.Harness.Submit();
                     rig.Harness.Begin();
-                    bytes.CopyTo(memory, (int)(surface.Offset + (step.First * surface.Row)));
+                    Store(bytes, memory.AsSpan((int)(surface.Offset + (step.First * surface.Row)), bytes.Length),
+                        TexelBytes(rig, surface).AsSpan((int)(surface.Unused == 0 ? 0 : step.First * surface.Row)));
                     break;
                 }
                 case Action.Sample:
                 {
                     var surface = step.Surface;
                     var image = rig.Cache.GetImage(rig.Acquire(surface.Request(ImageRole.Texture)));
-                    wrong = Difference(memory.AsSpan((int)surface.Offset, (int)surface.Size), ReadTexture(rig, image));
+                    var expected = memory.AsSpan((int)surface.Offset, (int)surface.Size).ToArray();
+                    if (TexelBytes(rig, surface) is { } mask)
+                    {
+                        for (var index = 0; index < expected.Length; index++) expected[index] &= mask[index];
+                    }
+
+                    wrong = Difference(expected, ReadTexture(rig, image));
                     break;
                 }
                 case Action.Fill:
                 {
                     Fill(rig, offset, size, (byte)(0x80 | step.Seed));
                     Array.Fill(memory, (byte)(0x80 | step.Seed), (int)offset, (int)size);
+                    break;
+                }
+                case Action.Clear:
+                {
+                    // A compute fill of exactly the surface, which its image takes as a clear once there is one.
+                    var value = (byte)(0x80 | step.Seed);
+                    var request = step.Surface.Request(ImageRole.ColorTarget);
+                    if (rig.Cache.TryClearImageFromKernelFill(ImageAddress + offset, size, [value, value, value, value], out _))
+                    {
+                        cleared++;
+                        // The rig notes the texture it was asked to clear; the clear is encoded here.
+                        var texture = rig.Owner.ColorClears[^1];
+                        var image = rig.Cache.GetImage(rig.Cache.FindImage(ref request));
+                        Assert.Equal(texture, image.Texture);
+                        var bytes = new byte[size];
+                        Array.Fill(bytes, value);
+                        Assert.True(rig.Harness.Transfer.EncodeGuestToTexture(
+                            rig.Harness, image.Description, SubresourceRange.First,
+                            new MetalGuestRange(rig.Harness.Buffer(bytes), 0, size, 0), default, image.Texture, 0, size));
+                        rig.Harness.Submit();
+                        rig.Harness.Begin();
+                    }
+                    else
+                    {
+                        Fill(rig, offset, size, value);
+                    }
+
+                    Array.Fill(memory, value, (int)offset, (int)size);
                     break;
                 }
                 case Action.Write:
@@ -397,6 +495,14 @@ public sealed unsafe partial class MetalImageAliasTests
         replaced += rig.Cache.ReplacedRuns.Runs;
         around += rig.Cache.WritebacksAroundStale;
         return Difference(memory, FlushAndRead(rig, 0, SpaceSize)) is { } last ? $"at the end: {last}" : null;
+    }
+
+    private static void Store(ReadOnlySpan<byte> bytes, Span<byte> memory, ReadOnlySpan<byte> mask)
+    {
+        for (var index = 0; index < bytes.Length; index++)
+        {
+            if (mask.IsEmpty || mask[index] != 0) memory[index] = bytes[index];
+        }
     }
 
     private static string? Difference(ReadOnlySpan<byte> expected, ReadOnlySpan<byte> actual)
@@ -445,8 +551,8 @@ public sealed unsafe partial class MetalImageAliasTests
     public void AnImageThatLostItsRowsToAWriteAndToAnAliasReloadsThem(int sequence, bool replacedRuns)
     {
         if (!RequireDevice()) return;
-        long replaced = 0, around = 0;
-        Assert.Null(RunSteps(LostRowSequences[sequence], replacedRuns, ref replaced, ref around));
+        long replaced = 0, around = 0, cleared = 0;
+        Assert.Null(RunSteps(LostRowSequences[sequence], replacedRuns, ref replaced, ref around, ref cleared));
     }
 
     [Theory]
@@ -458,11 +564,11 @@ public sealed unsafe partial class MetalImageAliasTests
     {
         if (!RequireDevice()) return;
         var seeds = int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_TEST_ALIAS_SEEDS"), out var asked) ? asked : 40;
-        long replaced = 0, around = 0;
+        long replaced = 0, around = 0, cleared = 0;
         for (var seed = 0; seed < seeds; seed++)
         {
             var steps = RandomSteps(seed, 40, tiled);
-            if (RunSteps(steps, replacedRuns, ref replaced, ref around) is not { } wrong)
+            if (RunSteps(steps, replacedRuns, ref replaced, ref around, ref cleared) is not { } wrong)
             {
                 continue;
             }
@@ -472,7 +578,7 @@ public sealed unsafe partial class MetalImageAliasTests
             {
                 var step = steps[index];
                 steps.RemoveAt(index);
-                if (RunSteps(steps, replacedRuns, ref replaced, ref around) is { } still)
+                if (RunSteps(steps, replacedRuns, ref replaced, ref around, ref cleared) is { } still)
                 {
                     wrong = still;
                 }
@@ -485,8 +591,9 @@ public sealed unsafe partial class MetalImageAliasTests
             Assert.Fail($"seed {seed}: {wrong}\nafter\n  {string.Join("\n  ", steps)}");
         }
 
-        output.WriteLine($"replaced={replaced} around={around}");
+        output.WriteLine($"replaced={replaced} around={around} cleared={cleared}");
         Assert.Equal(replacedRuns, replaced > 0);
         Assert.Equal(replacedRuns, around > 0);
+        Assert.True(cleared > 0);
     }
 }

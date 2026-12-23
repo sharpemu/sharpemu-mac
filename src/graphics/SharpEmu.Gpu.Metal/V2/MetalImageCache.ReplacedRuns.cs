@@ -8,7 +8,7 @@ namespace SharpEmu.Gpu.Metal.V2;
 // What a GPU-written image owes guest memory when only part of it changes hands.
 //
 // A writer that stores every byte of its range (a guest fill, a copy's destination, a pass proven to overwrite its whole
-// target) leaves nothing of the range worth publishing. The image stays the owner of the rest and goes stale over the
+// target, up to the block row that holds padding) leaves nothing of the range worth publishing. The image stays the owner of the rest and goes stale over the
 // range; all it has to publish first is what its narrow reload of those bytes (TryRefreshDirtyRun, whole block rows)
 // will read around them. Unreal places its transient buffers and targets in one heap: a 24 KiB fill inside a 5 MiB
 // target that nothing reads again wrote all of the target back.
@@ -44,27 +44,42 @@ internal sealed partial class MetalImageCache
         $"around_stale:{Interlocked.Exchange(ref _aroundStale, 0)},spared_mib:{Interlocked.Exchange(ref _aroundStaleBytes, 0) / 1048576.0:F1}," +
         $"hand_overs_not_narrow:{Interlocked.Exchange(ref _handOversNotNarrow, 0)}]";
 
-    // Every byte of [start, end) of this GPU-written image is about to be replaced. True when the image can stay the
-    // owner of the rest, stale over the run: guest memory then holds every other byte the run's reload will read. The
-    // caller marks the run stale. False changes nothing but bytes guest memory may be given anyway; the caller then
-    // publishes as it would have. Caller holds the lock.
-    private bool TryGiveUpReplacedRun(MetalCachedImage image, ulong start, ulong end, MetalWritebackCause cause)
+    // [start, end) of this GPU-written image is about to be written, and every byte of [replacedStart, replacedEnd) in
+    // it stored. True when the image can stay the owner of the rest, stale over the run: guest memory then holds every
+    // other byte the run's reload will read. The caller marks the run stale. False changes nothing but bytes guest
+    // memory may be given anyway; the caller then publishes as it would have. Caller holds the lock.
+    private bool TryGiveUpReplacedRun(
+        MetalCachedImage image, ulong start, ulong end, ulong replacedStart, ulong replacedEnd, MetalWritebackCause cause)
     {
-        if (!ReplacedRunsEnabled || !TryMakeRoomForWrittenRun(image, start, end, replaced: true, cause))
+        if (!ReplacedRunsEnabled || replacedEnd <= replacedStart ||
+            !TryMakeRoomForWrittenRun(image, start, end, replacedStart, replacedEnd, cause))
         {
             return false;
         }
 
         _replacedRuns++;
-        _replacedRunBytes += (long)(end - start);
+        _replacedRunBytes += (long)(replacedEnd - replacedStart);
         return true;
     }
 
+    // The same for the bytes the image shares with one whose every texel a pass or a kernel writes.
+    private bool TryGiveUpReplacedRun(MetalCachedImage image, MetalCachedImage writer, ulong start, ulong end)
+    {
+        if (!ReplacedRunsEnabled)
+        {
+            return false;
+        }
+
+        var (replacedStart, replacedEnd) = image.OverlapWithin(
+            writer.Description.Data.Address, _transfer.BytesWithoutPadding(in writer.Description));
+        return TryGiveUpReplacedRun(image, start, end, replacedStart, replacedEnd, MetalWritebackCause.ImageOverlap);
+    }
+
     // Publishes what a write of [start, end) needs published for the image to stay GPU-modified and stale over the run
-    // alone (CanKeepGpuOwnership): the block rows its reload reads, less what is stale or published already, and less the
-    // run itself when the writer replaces all of it. Caller holds the lock.
+    // alone (CanKeepGpuOwnership): the block rows its reload reads, less what is stale or published already, and less
+    // what of the run the writer replaces. Caller holds the lock.
     private bool TryMakeRoomForWrittenRun(
-        MetalCachedImage image, ulong start, ulong end, bool replaced, MetalWritebackCause cause)
+        MetalCachedImage image, ulong start, ulong end, ulong replacedStart, ulong replacedEnd, MetalWritebackCause cause)
     {
         if (!SubRangeConsumers || !SubRangeTransfersEnabled || end <= start || !image.IsGpuModified || !IsRunShaped(image) ||
             (start == 0 && end >= image.Description.Data.Size))
@@ -86,7 +101,7 @@ internal sealed partial class MetalImageCache
         }
 
         return TryNarrowReloadRun(image, staleStart, staleEnd, out var runStart, out var runEnd) &&
-            TryPublishMissing(image, runStart, runEnd, replaced ? start : 0, replaced ? end : 0, cause, out _) &&
+            TryPublishMissing(image, runStart, runEnd, replacedStart, replacedEnd, cause, out _) &&
             CanKeepGpuOwnership(image, start, end);
     }
 

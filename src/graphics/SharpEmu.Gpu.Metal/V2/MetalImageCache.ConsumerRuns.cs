@@ -71,7 +71,7 @@ internal sealed partial class MetalImageCache
                 var bytes = _writebackBytes;
                 if (!ReplacedRunsEnabled ||
                     !(written
-                        ? TryMakeRoomForWrittenRun(image, start, end, replaced: false, cause)
+                        ? TryMakeRoomForWrittenRun(image, start, end, 0, 0, cause)
                         : TryPublishMissing(image, start, end, 0, 0, cause, out _)))
                 {
                     return false;

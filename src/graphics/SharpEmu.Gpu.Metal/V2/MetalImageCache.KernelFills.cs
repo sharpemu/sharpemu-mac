@@ -292,7 +292,7 @@ internal sealed partial class MetalImageCache
 
         TouchImage(image);
         WatchImage(imageIdentifier);
-        SynchronizeAliases(imageIdentifier, takesGpuOwnership: true);
+        SynchronizeAliases(imageIdentifier, takesGpuOwnership: true, replaces: true);
         return true;
     }
 

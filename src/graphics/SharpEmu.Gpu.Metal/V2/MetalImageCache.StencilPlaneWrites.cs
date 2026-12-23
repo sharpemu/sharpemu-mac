@@ -168,7 +168,7 @@ internal sealed partial class MetalImageCache
                 {
                     // The write stores every byte of its range: the block rows it cuts go out, not the image.
                     var (start, end) = image.OverlapWithin(address, size);
-                    if (TryGiveUpReplacedRun(image, start, end, MetalWritebackCause.GuestCopy))
+                    if (TryGiveUpReplacedRun(image, start, end, start, end, MetalWritebackCause.GuestCopy))
                     {
                         continue;
                     }

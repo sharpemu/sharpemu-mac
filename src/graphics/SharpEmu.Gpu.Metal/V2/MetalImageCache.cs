@@ -886,10 +886,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     continue;
                 }
 
-                if (replaces && TryGiveUpReplacedRun(other, otherStart, otherEnd, MetalWritebackCause.ImageOverlap))
+                if (replaces && TryGiveUpReplacedRun(other, image, otherStart, otherEnd))
                 {
                     // This image's pass writes all of it before anything reads it, so neither the pass nor the other
-                    // image has a use for what the shared bytes held (MetalImageCache.ReplacedRuns.cs).
+                    // image has a use for what its texels held; what its padding shares with the other image was just
+                    // published (MetalImageCache.ReplacedRuns.cs).
                     other.MarkCpuDirty(MetalImageDirtyCause.AliasWrite, otherStart, otherEnd);
                     _aliasDiscarded++;
                     _aliasDiscardedBytes += (long)sharedSize;
