@@ -616,6 +616,39 @@ public sealed class DispatchChainTests : IDisposable
         Assert.Equal(2, _host.Calls.Count(call => call == "access_barrier"));
     }
 
+    // ABarrierIsNotDroppedOverWhatTheEmulatorOrders for the mark: a buffer written beside images or indirect arguments and
+    // then read keeps the barrier the chain gives it, so the mark may not put the reader beside the writer. Two writes of
+    // the same bytes stay beside each other there too (OverlapWritesApart).
+    [Theory]
+    [InlineData("image", true)]
+    [InlineData("arguments", true)]
+    [InlineData("image", false)]
+    [InlineData("arguments", false)]
+    public void AMarkedDispatchBehindWhatTheEmulatorOrdersIsOrderedByItsBuffers(string earlier, bool reads)
+    {
+        LiveSwitches.OverlapBuffersApart.SetNow(1);
+        const uint marked = 0x41 | RenderExecutor.DispatchMayOverlapBit;
+        var a16 = BufferDescriptor(BufferA, 4, 16);
+        if (earlier == "image")
+        {
+            _pipelines.Compute = ComputeProgram(new(Program(ShaderStageKind.Compute, buffers: [Written], images: [new ImageResourceInfo(ImageResourceClass.Sampled, false)]),
+                new ResourceSnapshot { Buffers = [a16], Images = [[0x0012_3400, 0, 0, 0, 0, 0, 0, 0]] }));
+            _executor.Dispatch(1, Banks(), 1, 1, 1, marked);
+        }
+        else
+        {
+            _pipelines.Compute = ComputeProgram(Stage(Program(ShaderStageKind.Compute, buffers: [Written]), buffers: [a16]));
+            _executor.Dispatch(1, Banks(), 1, 1, 1, marked, indirectArgumentsAddress: BufferB + 0x1000);
+        }
+
+        DispatchMarked(2, [reads ? Read : Written, Written], [a16, BufferDescriptor(BufferB, 4, 16)]);
+        // An ordered dispatch starts a new group, which has used neither: its buffers are left unordered again.
+        DispatchMarked(3, [Read], [BufferDescriptor(BufferB, 4, 16)]);
+
+        Assert.Equal(2, HazardBarriers);
+        Assert.Equal([true, !reads, reads], _host.DispatchOverlaps);
+    }
+
     // A pointer whose offset nothing bounds has the planner's 16 MiB for a range and reads anywhere in its 4 GiB window. A
     // write past the range is ordered against it, counted apart, and can be left unordered while the game runs.
     [Theory]

@@ -75,6 +75,7 @@ internal sealed class DispatchChain
     private bool _groupConservative;
     private bool _groupReadImages;
     private bool _groupWroteImages;
+    private bool _groupIndirect;
     // The data each image the group's and this dispatch's shaders use covers (OverlapImageSpans), and whether one of them
     // has none the request builders resolve.
     private readonly List<GuestSpan> _groupImageRead = new();
@@ -120,7 +121,7 @@ internal sealed class DispatchChain
     /// only where their data does (<see cref="OverlapImageSpans"/>), and two writes of the same buffer or image bytes that
     /// neither reads are not ordered (<see cref="OverlapWritesApart"/>), nor atomics against atomics on buffers both sides access
     /// solely through atomics (<see cref="OverlapAtomicsApart"/>), nor, while <see cref="LiveSwitches.OverlapBuffersApart"/>
-    /// is on, any two accesses through buffer descriptors. A pointer reads the bytes its offset is proven to reach, the same
+    /// is on and the group used no images and no indirect arguments, any two accesses through buffer descriptors. A pointer reads the bytes its offset is proven to reach, the same
     /// the host binds, or its whole window without a proof (<see cref="LiveSwitches.OverlapPointerWindow"/>).
     /// SHARPEMU_DISPATCH_OVERLAP_HAZARDS=0 runs every marked dispatch beside the ones before it again.
     /// </summary>
@@ -144,12 +145,14 @@ internal sealed class DispatchChain
         {
             cause = OverlapCause.Indirect;
         }
-        else if (BuffersApart)
+        else if (BuffersApart && !_groupReadImages && !_groupWroteImages && !_groupIndirect)
         {
             // The rule of EndSegment: the guest put no wait or cache event between these dispatches, so it does not rely
             // on their order for what their shaders do to buffers. A guest wait clears the mark (DispatchOverlap.Keeps),
-            // and the dispatch behind it takes a barrier against everything before it. An access by address is still
-            // ordered: a reader ran beside the copy that writes what its pointer names, and read the bytes from before it.
+            // and the dispatch behind it takes a barrier against everything before it. As there, the rule is not for a
+            // group that used images or indirect arguments, whose buffers the rules below compare. An access by address is
+            // still ordered: a reader ran beside the copy that writes what its pointer names, and read the bytes from
+            // before it.
             cause = Overlaps(_recordAddressed, _groupWritten) || Overlaps(_groupRecordTouched, _groupAddressedWritten)
                     ? OverlapCause.BufferReadAfterWrite
                 : Overlaps(_groupRecordWritten, _groupAddressed) || Overlaps(_recordAddressedWritten, _groupTouched)
@@ -269,6 +272,7 @@ internal sealed class DispatchChain
         _groupConservative = false;
         _groupReadImages = false;
         _groupWroteImages = false;
+        _groupIndirect = false;
         _groupImageRead.Clear();
         _groupImageWritten.Clear();
         _groupImagesUnresolved = false;
@@ -287,6 +291,7 @@ internal sealed class DispatchChain
         _groupConservative |= _recordConservative;
         _groupReadImages |= _recordReadsImages;
         _groupWroteImages |= _recordWritesImages;
+        _groupIndirect |= _recordIndirect.Size != 0;
         _groupImageRead.AddRange(_recordImageRead);
         _groupImageWritten.AddRange(_recordImageWritten);
         _groupImagesUnresolved |= _recordImagesUnresolved;
