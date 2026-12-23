@@ -215,11 +215,15 @@ internal sealed partial class MetalRenderHost
             (DrawRepeat.PlacePrefix + "encoder", _renderEncoder),
             (DrawRepeat.PlacePrefix + "pass", _renderPassSerial),
             ("rendering", _renderingActive),
-            ("pending_pipeline", _pendingGraphicsPipeline?.Id),
-            ("bound_pipeline", _boundGraphicsPipeline?.Id),
+            ("pipeline", _requestedGraphicsPipeline?.Id),
+            ("pipeline_applied", ReferenceEquals(_boundGraphicsPipeline, _pendingGraphicsPipeline)),
+            // A draw joined to an open pass draws with its pipeline's variant for that pass; a commit in the full path leaves
+            // the draw a pass of its own, and its own pipeline.
+            (DrawRepeat.PlacePrefix + "bound_pipeline", _boundGraphicsPipeline?.Id),
             // Which of the pipeline's equal states is on the encoder is timing: the variant made for the draw's buffer words
             // replaces the generic one once its background compile is done (GraphicsStateOf).
-            ("render_state", _boundGraphicsPipeline?.BufferWordVariants is null ? _boundRenderState : "a state of the pipeline"),
+            (DrawRepeat.PlacePrefix + "render_state",
+                _boundGraphicsPipeline?.BufferWordVariants is null ? _boundRenderState : "a state of the pipeline"),
             ("depth_stencil", _boundDepthStencilState),
             ("dynamic", _dynamicState),
             ("viewport", _boundViewport),

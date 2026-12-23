@@ -452,6 +452,9 @@ internal sealed partial class MetalRenderHost
     }
     private MetalPipelineEntry? _pendingGraphicsPipeline;
 
+    // The pipeline the draw was bound with; the pending one is its variant for the open pass when the draw joined that pass.
+    private MetalPipelineEntry? _requestedGraphicsPipeline;
+
     private readonly nint[] _vertexBuffers = new nint[MaxVertexBufferSlots];
     private readonly ulong[] _vertexOffsets = new ulong[MaxVertexBufferSlots];
     private int _vertexBufferCount;
@@ -1661,6 +1664,7 @@ internal sealed partial class MetalRenderHost
         {
             // A depth-only draw BeginRendering joined to the open pass draws with the
             // variant made for that pass's colour attachments.
+            _requestedGraphicsPipeline = entry;
             _pendingGraphicsPipeline = ReferenceEquals(entry, _joinedPipeline) ? _joinedVariant : entry;
             _joinedPipeline = null;
             _joinedVariant = null;

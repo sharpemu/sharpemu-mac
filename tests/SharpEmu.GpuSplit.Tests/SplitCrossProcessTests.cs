@@ -24,6 +24,8 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
 {
     private const GuestPageProtection ReadWrite = GuestPageProtection.Read | GuestPageProtection.Write;
     private const uint ProbeQueue = 0xEE;
+    // SplitProbeBackend.StallReleaseOffset: the probe's compile lasts until this word is set.
+    private const ulong ProbeStallRelease = 0x8000;
     private const ulong Marker = 0x5052_4F42_4553_504C;
 
     [MacOSFact]
@@ -83,6 +85,7 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
             // watchdog here; once it is over, the date of its end stands.
             Wait.Until(() => session.SharedState.ReadGpuProgress().Compiles > 0, "the probe's compile as GPU progress");
             Assert.InRange(session.SharedState.ReadGpuProgress().CompilingSince, probed, Stopwatch.GetTimestamp());
+            *guest.Pointer(ProbeStallRelease) = 1;
             Wait.Until(() => side.Notices.Contains((GpuSplitNotice.DisplayRefreshRate, "120")), "the refresh-rate notice");
             Wait.Until(() => session.SharedState.Read() is { Active: 0, LastEnd: not 0 }, "the end of the probe's compile wait");
             Wait.Until(() => session.SharedState.ReadGpuProgress() is { Compiles: 0 } done && done.LastWork > probed, "the end of it as GPU progress");

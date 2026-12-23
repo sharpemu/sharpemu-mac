@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Diagnostics;
 using System.Globalization;
 using SharpEmu.GpuSplit;
 using SharpEmu.HLE;
@@ -27,8 +28,9 @@ namespace SharpEmu.GpuHost;
 /// guest's video-out state every question the Metal host asks, presents the flip it reserved,
 /// raises an interrupt numbered by the stream's dword count, presses a key in the window input,
 /// reads the stream's first word through guest memory, and reports what it learned as the GPU
-/// name. The counters come back through the backend's performance counters: draws = command
-/// streams, pipelines = flips, shader compilations = host frames, draw milliseconds = control calls.
+/// name. Its compile wait lasts until the guest writes the word at <see cref="StallReleaseOffset"/>.
+/// The counters come back through the backend's performance counters: draws = command streams,
+/// pipelines = flips, shader compilations = host frames, draw milliseconds = control calls.
 /// A flip whose request id is odd is refused.
 /// </remarks>
 internal sealed class SplitProbeBackend : IGuestGpuBackend
@@ -36,7 +38,14 @@ internal sealed class SplitProbeBackend : IGuestGpuBackend
     public const uint ProbeQueue = 0xEE;
     public const int ProbeKey = 42;
     public const int ProbeRefreshRate = 120;
-    public const int StallAfterReportMilliseconds = 300;
+
+    /// <summary>
+    /// Where the guest process answers the report, from the stream's address: the compile lasts until this word is not zero.
+    /// </summary>
+    public const ulong StallReleaseOffset = 0x8000;
+
+    // A guest process that never answers has given up on the probe; the thread ends all the same.
+    private const int StallReleaseTimeoutMilliseconds = 60_000;
 
     private long _submissions;
     private long _controls;
@@ -111,7 +120,8 @@ internal sealed class SplitProbeBackend : IGuestGpuBackend
 
     private static void RunProbe(ICpuMemory memory, ulong address, uint dwordCount, ulong submissionId)
     {
-        // A compile wait for the whole probe and a while after its report (the guest process reads it from the shared block).
+        // A compile wait for the whole probe and until the guest process has seen it in the shared block. It is published there
+        // every 250 ms, so a wait of a fixed length was over before a busy machine looked.
         using var stall = HostCompileStall.Shared.Begin();
         try
         {
@@ -157,7 +167,12 @@ internal sealed class SplitProbeBackend : IGuestGpuBackend
                 $"allocated={allocated} held_done={heldDone} posted={posted} posted_request={postedRequest} released_done={releasedDone} " +
                 $"agc_safe_before={agcSafeBefore} agc_found={agcFound} agc_released={agcReleased}:{agcFlip.Handle}/{agcFlip.Index}/" +
                 $"{agcFlip.Mode}/{agcFlip.Arg} agc_order={agcOrder} agc_held={agcHeld} agc_older_safe={agcOlderSafe}"));
-            Thread.Sleep(StallAfterReportMilliseconds);
+            var held = Stopwatch.StartNew();
+            while ((!memory.TryRead(address + StallReleaseOffset, word) || BitConverter.ToUInt64(word) == 0) &&
+                held.ElapsedMilliseconds < StallReleaseTimeoutMilliseconds)
+            {
+                Thread.Sleep(2);
+            }
         }
         catch (Exception exception)
         {

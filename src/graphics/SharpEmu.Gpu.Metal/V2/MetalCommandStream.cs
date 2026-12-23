@@ -817,7 +817,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     }
 
     /// <summary>Whether the worker commits the open buffer for a GPU that has run dry.</summary>
-    internal bool CommitWhenGpuDry { get; set; } = MetalV2Diagnostics.CommitWhenGpuDry;
+    internal bool CommitWhenGpuDry { get; set; } = SharpEmu.HLE.Diagnostics.LiveSwitches.CommitWhenGpuDry.Value != 0;
 
     internal long GpuDryMinCommands { get; set; } = MetalV2Diagnostics.GpuDryMinCommands;
 
@@ -4512,9 +4512,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
         // Before and after, so an upload that replaces a composited frame with the bytes
         // that were in guest memory before it shows up as the two differing.
-        if (_dumpThisFlip) { DumpTexture(image.Texture, "flip-before-refresh"); }
+        if (_dumpThisFlip && !DumpFlipsOnly) { DumpTexture(image.Texture, "flip-before-refresh"); }
         _imageCache.RefreshImage(imageIdentifier, readRole: "present");
-        if (_dumpThisFlip) { DumpTexture(image.Texture, "flip-after-refresh"); }
+        if (_dumpThisFlip && !DumpFlipsOnly) { DumpTexture(image.Texture, "flip-after-refresh"); }
         SampleFlipLuma(image.Texture);
         var texture = PresentationViewOf(imageIdentifier, image, in request);
         // The presenter gets a copy taken here, in the stream, instead of the display image the

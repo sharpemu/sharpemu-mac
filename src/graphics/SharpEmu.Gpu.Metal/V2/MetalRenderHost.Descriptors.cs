@@ -278,6 +278,7 @@ internal sealed partial class MetalRenderHost
         _imageCache.DrainDeferredRefreshes();
         DisarmPendingCopy();
         _pendingGraphicsPipeline = null;
+        _requestedGraphicsPipeline = null;
         _pendingComputePipeline = null;
         _pendingComputeState = 0;
         NoteBufferWordStages(null, null);

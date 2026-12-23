@@ -527,7 +527,7 @@ internal sealed partial class MetalRenderHost
     private void NotePendingInputDump(
         nint texture, SharpEmu.Libs.Gpu.Buffers.ResourceSlotIdentifier identifier, int index, ImageRole role, bool compute = false)
     {
-        if (!DumpTargetsEnabled || !_dumpThisFlip || !_dumpInputs || texture == 0)
+        if (!DumpTargetsEnabled || !_dumpThisFlip || !_dumpInputs || DumpFlipsOnly || texture == 0)
         {
             return;
         }
