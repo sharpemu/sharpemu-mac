@@ -977,15 +977,15 @@ public static class SaveDataExports
         var metadata = SaveDataStorage.ReadMetadata(slotDir);
         metadata = type switch
         {
-            ParamTypeTitle => metadata with { Title = ReadAsciiField(raw) },
-            ParamTypeSubTitle => metadata with { SubTitle = ReadAsciiField(raw) },
-            ParamTypeDetail => metadata with { Detail = ReadAsciiField(raw) },
+            ParamTypeTitle => metadata with { Title = ReadTextField(raw) },
+            ParamTypeSubTitle => metadata with { SubTitle = ReadTextField(raw) },
+            ParamTypeDetail => metadata with { Detail = ReadTextField(raw) },
             ParamTypeUserParam => metadata with { UserParam = BinaryPrimitives.ReadUInt32LittleEndian(raw) },
             _ => metadata with
             {
-                Title = ReadAsciiField(raw.Slice(0x00, 128)),
-                SubTitle = ReadAsciiField(raw.Slice(0x80, 128)),
-                Detail = ReadAsciiField(raw.Slice(0x100, 1024)),
+                Title = ReadTextField(raw.Slice(0x00, 128)),
+                SubTitle = ReadTextField(raw.Slice(0x80, 128)),
+                Detail = ReadTextField(raw.Slice(0x100, 1024)),
                 UserParam = BinaryPrimitives.ReadUInt32LittleEndian(raw[0x500..]),
             },
         };
@@ -993,7 +993,7 @@ public static class SaveDataExports
         return metadata;
     }
 
-    private static string ReadAsciiField(ReadOnlySpan<byte> field)
+    private static string ReadTextField(ReadOnlySpan<byte> field)
     {
         var length = field.IndexOf((byte)0);
         if (length < 0)
@@ -1001,7 +1001,14 @@ public static class SaveDataExports
             length = field.Length;
         }
 
-        return Encoding.ASCII.GetString(field[..length]);
+        return Encoding.UTF8.GetString(field[..length]);
+    }
+
+    // The texts a player sees are UTF-8. A text too long for its field ends before the
+    // character that does not fit, and the terminator always does.
+    private static void WriteTextField(Span<byte> field, string value)
+    {
+        Encoding.UTF8.GetEncoder().Convert(value, field[..^1], flush: true, out _, out _, out _);
     }
 
     private static long SafeDirectorySize(string root)
@@ -1661,9 +1668,9 @@ public static class SaveDataExports
     private static byte[] BuildParam(SaveDataMetadata metadata, DateTime lastWriteUtc)
     {
         var param = new byte[SaveDataParamSize];
-        WriteAscii(param.AsSpan(0x00, 128), metadata.Title);
-        WriteAscii(param.AsSpan(0x80, 128), metadata.SubTitle);
-        WriteAscii(param.AsSpan(0x100, 1024), metadata.Detail);
+        WriteTextField(param.AsSpan(0x00, 128), metadata.Title);
+        WriteTextField(param.AsSpan(0x80, 128), metadata.SubTitle);
+        WriteTextField(param.AsSpan(0x100, 1024), metadata.Detail);
         BinaryPrimitives.WriteUInt32LittleEndian(param.AsSpan(0x500), metadata.UserParam);
         BinaryPrimitives.WriteInt64LittleEndian(
             param.AsSpan(0x508, sizeof(long)),
