@@ -33,7 +33,7 @@ public sealed class GuestFramePacer : IDisposable
     private readonly Func<bool>? _gpuProducing;
     private readonly long _budget;
     private readonly object _gate = new();
-    private readonly Thread _thread;
+    private readonly SharpEmu.HLE.Host.HostHelperThread _thread;
     private long _lastFlip;
     private long _lastPoll;
     private bool _held;
@@ -47,8 +47,7 @@ public sealed class GuestFramePacer : IDisposable
         _budget = (long)(Stopwatch.Frequency / minGuestFps);
         _lastFlip = Stopwatch.GetTimestamp();
         _lastPoll = _lastFlip;
-        _thread = new Thread(SharpEmu.HLE.Host.HostThreadLifetime.Tracked(ThreadName, Run).Invoke) { IsBackground = true, Name = ThreadName };
-        _thread.Start();
+        _thread = SharpEmu.HLE.Host.HostHelperThread.Start(ThreadName, 1024 * 1024, Run);
     }
 
     public bool Holding
@@ -138,7 +137,7 @@ public sealed class GuestFramePacer : IDisposable
     public bool Stop()
     {
         _stopping = true;
-        var ended = SharpEmu.HLE.Host.HostThreadLifetime.JoinOrReport(_thread, TimeSpan.FromSeconds(1));
+        var ended = _thread.JoinOrReport(TimeSpan.FromSeconds(1));
         lock (_gate) Release();
         return ended;
     }

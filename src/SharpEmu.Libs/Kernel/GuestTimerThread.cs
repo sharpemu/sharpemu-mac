@@ -18,7 +18,7 @@ internal sealed class GuestTimerThread
     private readonly object _gate = new();
     private readonly PriorityQueue<(GuestTimer Timer, long Generation, bool Precise), (long Deadline, long Sequence)> _due = new();
     private readonly AutoResetEvent _wake = new(false);
-    private readonly Thread _thread;
+    private readonly SharpEmu.HLE.Host.HostHelperThread _thread;
     private long _sequence;
     private int _stale;
     private volatile GuestTimer? _running;
@@ -27,13 +27,7 @@ internal sealed class GuestTimerThread
 
     public GuestTimerThread(string name)
     {
-        _thread = new Thread(Run)
-        {
-            IsBackground = true,
-            Name = name,
-            Priority = ThreadPriority.AboveNormal,
-        };
-        _thread.Start();
+        _thread = SharpEmu.HLE.Host.HostHelperThread.Start(name, 1024 * 1024, Run, managedPriority: ThreadPriority.AboveNormal);
     }
 
     /// <summary>Creates a timer that is not armed yet; arm it with <see cref="GuestTimer.Change"/>.</summary>
@@ -54,7 +48,7 @@ internal sealed class GuestTimerThread
     // ones sleep until their deadline, with the OS timer's precision.
     private const long PreciseNanoseconds = 1_200_000;
 
-    private bool IsTimerThread => ReferenceEquals(Thread.CurrentThread, _thread);
+    private bool IsTimerThread => _thread.IsCurrentThread;
 
     // nanoseconds * Frequency overflows a long past ~15 minutes at a 10 MHz counter (a pthread timeout can be 71
     // minutes), so the product is taken in 128 bits and the deadline saturates instead of wrapping into the past.

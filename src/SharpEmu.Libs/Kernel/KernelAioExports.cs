@@ -73,7 +73,7 @@ public static partial class KernelMemoryCompatExports
     private sealed class AioWorker
     {
         public readonly Queue<AioRequest[]> Jobs = new();
-        public Thread? Thread;
+        public SharpEmu.HLE.Host.HostHelperThread? Thread;
     }
 
     private static readonly object _aioGate = new();
@@ -247,12 +247,8 @@ public static partial class KernelMemoryCompatExports
             worker.Jobs.Enqueue(job);
             if (worker.Thread is null)
             {
-                worker.Thread = new Thread(() => RunAioWorker(worker))
-                {
-                    IsBackground = true,
-                    Name = $"SharpEmu aio p{priority}",
-                };
-                worker.Thread.Start();
+                worker.Thread = SharpEmu.HLE.Host.HostHelperThread.Start($"SharpEmu aio p{priority}", 1024 * 1024,
+                    () => RunAioWorker(worker), SharpEmu.HLE.Host.HostThreadQos.UserInitiated);
             }
 
             Monitor.Pulse(worker);

@@ -12,13 +12,16 @@ namespace SharpEmu.Libs.Tests.Kernel;
 public sealed class SleepAndPriorityQosTests
 {
     [Fact]
-    public void GuestPriorityPicksAHigherQosOnlyForHighPriorityThreads()
+    public void GuestPriorityPicksTheQosClassAndOnlyBelowTheUsualDefaultKeepsTheRuntimes()
     {
         Assert.True(GuestThreadQosPolicy.TryGetClassForGuestPriority(256, out var qos));
         Assert.Equal(HostThreadQos.UserInteractive, qos);
         Assert.True(GuestThreadQosPolicy.TryGetClassForGuestPriority(450, out qos));
         Assert.Equal(HostThreadQos.UserInitiated, qos);
-        Assert.False(GuestThreadQosPolicy.TryGetClassForGuestPriority(700, out _));
+        // What a title's threads get unless it asks for something else: ahead of the Mac's background work.
+        Assert.True(GuestThreadQosPolicy.TryGetClassForGuestPriority(700, out qos));
+        Assert.Equal(HostThreadQos.UserInitiated, qos);
+        Assert.False(GuestThreadQosPolicy.TryGetClassForGuestPriority(701, out _));
         Assert.False(GuestThreadQosPolicy.TryGetClassForGuestPriority(767, out _));
     }
 

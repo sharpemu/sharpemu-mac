@@ -72,12 +72,8 @@ public static partial class AjmExports
     private static readonly ConcurrentDictionary<ulong, List<StagedJob>> BuildingBatches = new();
     private static readonly ConcurrentDictionary<uint, RunningBatch> RunningBatches = new();
     private static readonly BlockingCollection<RunningBatch> BatchQueue = new(new ConcurrentQueue<RunningBatch>());
-    private static readonly Lazy<Thread> BatchThread = new(() =>
-    {
-        var thread = new Thread(RunBatches) { IsBackground = true, Name = "SharpEmu AJM", Priority = ThreadPriority.AboveNormal };
-        thread.Start();
-        return thread;
-    });
+    private static readonly Lazy<SharpEmu.HLE.Host.HostHelperThread> BatchThread = new(static () => SharpEmu.HLE.Host.HostHelperThread.Start(
+        "SharpEmu AJM", 4 * 1024 * 1024, RunBatches, managedPriority: ThreadPriority.AboveNormal));
     private static int _asyncJobFaults;
 
     // Runs a job's work now, or adds it to the batch being built when that batch runs on the AJM thread.

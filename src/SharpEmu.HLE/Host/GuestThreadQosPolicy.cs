@@ -144,14 +144,19 @@ public static class GuestThreadQosPolicy
             $"[SCHED][QOS] thread={name} class={qos} ok={ok}{(ok ? string.Empty : $" errno={errno}")}{suffix}");
     }
 
+    // What a thread created without a priority of its own gets.
+    private const int DefaultGuestPriority = 700;
+
     private static readonly bool s_priorityQos =
         Environment.GetEnvironmentVariable("SHARPEMU_GUEST_PRIORITY_QOS") != "0";
 
     /// <summary>
     /// The class a new guest thread executor gets from its guest priority when no name rule
     /// matches (Orbis: 256 highest .. 767 lowest, 700 is the usual default). High-priority
-    /// threads (audio, render, input; priority 256-300) start USER_INTERACTIVE, priorities
-    /// 301-599 USER_INITIATED; everything else keeps the runtime's class. Only ever raises,
+    /// threads (audio, render, input; priority 256-300) start USER_INTERACTIVE, everything down to
+    /// the usual default USER_INITIATED: at the runtime's class they share the processor evenly
+    /// with every build or indexer the Mac runs beside the title. Threads the title itself puts
+    /// below the default keep the runtime's class. Only ever raises,
     /// never demotes a thread below the runtime's default. The class is fixed
     /// at thread creation (a CoreCLR-created thread cannot change class later), so a later
     /// scePthreadSetprio does not move it. SHARPEMU_GUEST_PRIORITY_QOS=0 disables.
@@ -170,7 +175,7 @@ public static class GuestThreadQosPolicy
             return true;
         }
 
-        if (priority < 600)
+        if (priority <= DefaultGuestPriority)
         {
             qos = HostThreadQos.UserInitiated;
             return true;
