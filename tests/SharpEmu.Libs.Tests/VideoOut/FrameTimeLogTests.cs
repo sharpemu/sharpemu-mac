@@ -31,8 +31,60 @@ public sealed class FrameTimeLogTests
         using var log = new FrameTimeLog(writer, originTimestamp: 0, unixOriginMicroseconds: 0, frequency: 24_000_000, TimeSpan.Zero);
 
         log.Record(24_000_000);
+        log.Flush();
 
         Assert.EndsWith("1 1000000\n", writer.ToString().Replace("\r\n", "\n"));
+    }
+
+    // A flush on a slow disk, or on a thread the scheduler left waiting, held up the flip that came meanwhile.
+    [Fact]
+    public void AFlipDoesNotWaitForTheFileToBeWritten()
+    {
+        using var writer = new BlockedWriter();
+        using var log = new FrameTimeLog(writer, 0, 0, 1_000_000, TimeSpan.Zero);
+        log.Record(1);
+        writer.Block();
+        var flusher = new Thread(log.Flush);
+        flusher.Start();
+        Assert.True(writer.Entered.Wait(TimeSpan.FromSeconds(10)));
+
+        var flip = new Thread(() =>
+        {
+            log.Record(2);
+            log.Mark("begin");
+            log.Record(3);
+        });
+        flip.Start();
+        var waited = !flip.Join(TimeSpan.FromSeconds(10));
+        writer.Release.Set();
+        Assert.False(waited, "a flip waited for the flush");
+        flusher.Join();
+        log.Flush();
+
+        var lines = writer.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(["1 1", "2 2"], lines[1..3]);
+        Assert.EndsWith(" begin", lines[3]);
+        Assert.Equal("3 3", lines[4]);
+    }
+
+    private sealed class BlockedWriter : StringWriter
+    {
+        private volatile bool _blocked;
+
+        public ManualResetEventSlim Entered { get; } = new();
+
+        public ManualResetEventSlim Release { get; } = new();
+
+        public void Block() => _blocked = true;
+
+        public override void Flush()
+        {
+            if (_blocked)
+            {
+                Entered.Set();
+                Release.Wait();
+            }
+        }
     }
 
     [Fact]
