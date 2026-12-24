@@ -1112,7 +1112,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 // shared run. Otherwise the whole image is marked as before: an image
                 // still GPU-modified here has bytes only its texture holds, and one with
                 // no watch may have missed CPU stores a whole refresh would pick up.
-                var narrow = !other.IsGpuModified && other.IsWatched;
+                var narrow = !other.IsGpuModified && other.IsWatchedWhole;
                 other.ClearGpuModified();
                 var (staleStart, staleEnd) = other.OverlapWithin(address, size);
                 if (dropsTexels && !other.Description.HasStencil)
@@ -3646,7 +3646,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return;
         }
 
-        if (TryRefreshHeldLevels(image) || TryRefreshDirtyRun(image, reads))
+        if (TryRefreshLayers(image, reads) || TryRefreshHeldLevels(image) || TryRefreshDirtyRun(image, reads))
         {
             return;
         }
@@ -3823,29 +3823,9 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         // A whole-stale run is the resident range already: nothing to widen, and no byte around it to protect.
         for (var index = 0; index < count && !wholeStale; index++)
         {
-            if (!TryCoveringRun(in description, runs[index].Start, runs[index].End, out var start, out var end))
+            if (!TryWidenRun(image, ref runs[index]))
             {
-                _runRefusal = MetalRunRefusal.NoCoveringRun;
                 return false;
-            }
-
-            // The run's ends widen outward to cuts of the whole chain; the resident run's own
-            // ends are where its levels' transfers start and stop, so cutting there loses none.
-            var staleRun = runs[index];
-            runs[index] = (Math.Max(start, residentStart), Math.Min(end, residentEnd));
-            // A GPU-written image owns the bytes around its stale run. Where the widened run reaches bytes guest
-            // memory was never given (not published, not stale), the reload puts older bytes over them: counted
-            // and warned about, since nothing here can reload less than a whole block row.
-            if (image.IsGpuModified && runs[index] != staleRun &&
-                !GuestHoldsImageBytes(image, runs[index].Start, runs[index].End, staleRun.Start, staleRun.End))
-            {
-                Interlocked.Increment(ref _aliasRunWidened);
-                MetalV2Diagnostics.WarnOnce(
-                    $"alias-run-widened:{description.PixelFormat}:{description.Extent.Width}x{description.Extent.Height}",
-                    "A GPU-written image reloads a stale run widened over bytes only its texture holds: " +
-                    $"{description.PixelFormat} {description.Extent.Width}x{description.Extent.Height} " +
-                    $"0x{description.Data.Address:X16}+0x{description.Data.Size:X} " +
-                    $"stale=0x{staleRun.Start:X}..0x{staleRun.End:X} reload=0x{runs[index].Start:X}..0x{runs[index].End:X}.");
             }
         }
 
@@ -3853,72 +3833,12 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         var anyHoisted = false;
         foreach (var (start, end) in runs[..count])
         {
-            // Each run goes ahead of the open buffer on its own conditions; one that stays in it names the
-            // texture there, so no later run of this image moves ahead of it.
-            MetalPreludeBlock? prelude = null;
-            var hoisted = false;
-            var moved = false;
-            if (_owner.UploadWouldEndRenderPass)
+            if (!TryReloadRun(image, start, end, cause, wholeStale, ref anyHoisted))
             {
-                // Whole: a device copy into the texture since its last refresh orders before the reload.
-                var blocks = PreludeBlocks(image, start, end, whole: wholeStale);
-                hoisted = TryUploadInPrelude(image, start, end, ref blocks, out moved);
-                anyHoisted |= hoisted;
-                prelude = blocks;
-            }
-
-            var gathersBefore = _uploadGathers;
-            IMetalSubmissionContext? context = null;
-            if (!hoisted)
-            {
-                var source = ResolveUploadSource(description.Data.Address + start, end - start);
-                if (!source.IsValid || source.Size < end - start)
-                {
-                    _runRefusal = MetalRunRefusal.SourceInvalid;
-                    NoteHoistedUse(image, anyHoisted);
-                    return false;
-                }
-
-                PrepareSparseUpload(image, start, end);
-                NoteUploadFromGuest(description.Data.Address + start, end - start);
-                _owner.LandHeldCopies(description.Data.Address + start, end - start);
-                context = _owner.BeginTransfer(MetalTransferCause.Upload, image.Texture);
-                moved = EncodeUpload(
-                    context, in description, ResidentRange(image), source, default, image.Texture, start, end - start,
-                    image.FirstLevel);
-            }
-
-            if (!moved)
-            {
-                // Nothing of this run reached the texture; the whole refresh decides what becomes of the image.
-                _runRefusal = MetalRunRefusal.NotMoved;
-                NoteHoistedUse(image, anyHoisted);
                 return false;
             }
 
-            _uploadCauses[(int)cause]++;
-            if (!hoisted)
-            {
-                NotePassEndingUpload(cause, prelude, gathersBefore);
-            }
-
-            NoteUploadForTrace(image, cause, end - start, run: true);
-            TraceTransfer("upload-run", image, start, end, $"cause={cause} hoisted={hoisted}");
-            _partialUploads++;
             _partialUploadBytesSaved += (long)(residentEnd - residentStart - (end - start));
-            if (context is { WantsEncodedLabels: true })
-            {
-                context.ProfileEncoded(ProfileLabel("upload-run", in description));
-            }
-
-            if (image.FirstLevel == 0)
-            {
-                image.RefreshComplete(start, end);
-            }
-
-            NoteRefusedReloadedRun(image, start, end);
-
-            Interlocked.Increment(ref _uploads);
         }
 
         NoteHoistedUse(image, anyHoisted);
@@ -3938,6 +3858,111 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             NoteWholeStaleReloaded(image);
         }
 
+        return true;
+    }
+
+    // A run's ends moved out to where the transfer plan can cut (TryCoveringRun), inside the levels the texture holds.
+    private bool TryWidenRun(MetalCachedImage image, ref (ulong Start, ulong End) run)
+    {
+        ref readonly var description = ref image.Description;
+        if (!TryCoveringRun(in description, run.Start, run.End, out var start, out var end))
+        {
+            _runRefusal = MetalRunRefusal.NoCoveringRun;
+            return false;
+        }
+
+        // The run's ends widen outward to cuts of the whole chain; the resident run's own
+        // ends are where its levels' transfers start and stop, so cutting there loses none.
+        var staleRun = run;
+        run = (Math.Max(start, image.ResidentStart), Math.Min(end, image.ResidentEnd));
+        // A GPU-written image owns the bytes around its stale run. Where the widened run reaches bytes guest
+        // memory was never given (not published, not stale), the reload puts older bytes over them: counted
+        // and warned about, since nothing here can reload less than a whole block row.
+        if (image.IsGpuModified && run != staleRun &&
+            !GuestHoldsImageBytes(image, run.Start, run.End, staleRun.Start, staleRun.End))
+        {
+            Interlocked.Increment(ref _aliasRunWidened);
+            MetalV2Diagnostics.WarnOnce(
+                $"alias-run-widened:{description.PixelFormat}:{description.Extent.Width}x{description.Extent.Height}",
+                "A GPU-written image reloads a stale run widened over bytes only its texture holds: " +
+                $"{description.PixelFormat} {description.Extent.Width}x{description.Extent.Height} " +
+                $"0x{description.Data.Address:X16}+0x{description.Data.Size:X} " +
+                $"stale=0x{staleRun.Start:X}..0x{staleRun.End:X} reload=0x{run.Start:X}..0x{run.End:X}.");
+        }
+
+        return true;
+    }
+
+    // Uploads the guest bytes [start, end) of the image, which the transfer plan can cut there. False when nothing of
+    // them reached the texture; the caller decides what becomes of the image.
+    private bool TryReloadRun(
+        MetalCachedImage image, ulong start, ulong end, MetalImageDirtyCause cause, bool wholeStale, ref bool anyHoisted)
+    {
+        ref readonly var description = ref image.Description;
+        // Each run goes ahead of the open buffer on its own conditions; one that stays in it names the
+        // texture there, so no later run of this image moves ahead of it.
+        MetalPreludeBlock? prelude = null;
+        var hoisted = false;
+        var moved = false;
+        if (_owner.UploadWouldEndRenderPass)
+        {
+            // Whole: a device copy into the texture since its last refresh orders before the reload.
+            var blocks = PreludeBlocks(image, start, end, whole: wholeStale);
+            hoisted = TryUploadInPrelude(image, start, end, ref blocks, out moved);
+            anyHoisted |= hoisted;
+            prelude = blocks;
+        }
+
+        var gathersBefore = _uploadGathers;
+        IMetalSubmissionContext? context = null;
+        if (!hoisted)
+        {
+            var source = ResolveUploadSource(description.Data.Address + start, end - start);
+            if (!source.IsValid || source.Size < end - start)
+            {
+                _runRefusal = MetalRunRefusal.SourceInvalid;
+                NoteHoistedUse(image, anyHoisted);
+                return false;
+            }
+
+            PrepareSparseUpload(image, start, end);
+            NoteUploadFromGuest(description.Data.Address + start, end - start);
+            _owner.LandHeldCopies(description.Data.Address + start, end - start);
+            context = _owner.BeginTransfer(MetalTransferCause.Upload, image.Texture);
+            moved = EncodeUpload(
+                context, in description, ResidentRange(image), source, default, image.Texture, start, end - start,
+                image.FirstLevel);
+        }
+
+        if (!moved)
+        {
+            // Nothing of this run reached the texture; the whole refresh decides what becomes of the image.
+            _runRefusal = MetalRunRefusal.NotMoved;
+            NoteHoistedUse(image, anyHoisted);
+            return false;
+        }
+
+        _uploadCauses[(int)cause]++;
+        if (!hoisted)
+        {
+            NotePassEndingUpload(cause, prelude, gathersBefore);
+        }
+
+        NoteUploadForTrace(image, cause, end - start, run: true);
+        TraceTransfer("upload-run", image, start, end, $"cause={cause} hoisted={hoisted}");
+        _partialUploads++;
+        if (context is { WantsEncodedLabels: true })
+        {
+            context.ProfileEncoded(ProfileLabel("upload-run", in description));
+        }
+
+        if (image.FirstLevel == 0)
+        {
+            image.RefreshComplete(start, end);
+        }
+
+        NoteRefusedReloadedRun(image, start, end);
+        Interlocked.Increment(ref _uploads);
         return true;
     }
 

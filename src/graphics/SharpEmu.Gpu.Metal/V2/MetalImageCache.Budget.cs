@@ -164,7 +164,7 @@ internal sealed partial class MetalImageCache
     /// has been idle long enough to go (see <see cref="MetalImageRetirementSettings.StaleSeconds"/>).
     /// Caller holds the lock.</summary>
     internal bool IsStaleLocked(MetalCachedImage image, long now) =>
-        _retirement.StaleSeconds > 0 && !image.IsGpuModified && image.IsCpuDirty && !image.IsWatched &&
+        _retirement.StaleSeconds > 0 && !image.IsGpuModified && image.IsCpuDirty && !image.IsWatchedWhole &&
         IsOutsideWorkingSet(image) && image.LastAccessTick < TickIdleFor(now, _retirement.StaleSeconds);
 
     /// <summary>Whether budget eviction may take this image now. Caller holds the lock.</summary>

@@ -528,4 +528,98 @@ public sealed class MetalCachedImageRunSetTests
         Assert.False(image.IsCpuDirty);
         Assert.Equal(0, image.PublishedRuns.Length);
     }
+
+    // ---- layers of a big array (MetalCachedImage.Layers.cs) ----
+
+    private const uint ArrayLayers = 32;
+    private const ulong ArrayLayerBytes = 0x80000;
+
+    private static MetalCachedImage CleanArray(int capacity)
+    {
+        var description = ImageDescription.Create();
+        description.PixelFormat = GpuFormat.R8G8B8A8Unorm;
+        description.BytesPerBlock = 4;
+        description.Pitch = 1;
+        description.TileMode = GuestTileMode.RenderTarget;
+        description.Resources = new SubresourceCount(1, ArrayLayers);
+        description.Data = new GuestSpan(0x2_0000_0000, ArrayLayers * ArrayLayerBytes);
+        var shape = new MetalTextureShape(
+            MtlFormat.Rgba8Unorm, Mtl.TextureType2D, 1, 1, 1, 1, ArrayLayers, 1, Mtl.TextureUsageShaderRead);
+        var image = new MetalCachedImage(in description, in shape, 0) { RunCapacity = capacity, RunStats = new MetalRunSetStats() };
+        Assert.True(image.TracksLayers);
+        Assert.All(Enumerable.Range(0, (int)ArrayLayers), layer => Assert.True(image.DirtyLayers!.Contains((uint)layer)));
+        image.RefreshComplete();
+        Assert.False(image.DirtyLayers!.Any);
+        return image;
+    }
+
+    // Whatever is marked, reloaded and written in whatever order, a byte guest memory has a newer version of lies in a
+    // stale run and in a dirty layer, and the image is stale exactly while some layer is.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(MetalCachedImage.MaxRuns)]
+    public void EveryStaleByteLiesInADirtyLayer(int capacity)
+    {
+        const ulong unit = ArrayLayerBytes / 4;
+        const int units = (int)(ArrayLayers * 4);
+        for (var seed = 0; seed < 200; seed++)
+        {
+            var random = new Random(seed);
+            var image = CleanArray(capacity);
+            var stale = new bool[units];
+            for (var step = 0; step < 60; step++)
+            {
+                var first = random.Next(units);
+                var end = Math.Min(units, first + 1 + random.Next(random.Next(4) == 0 ? units : 6));
+                var action = random.Next(10);
+                if (action < 5)
+                {
+                    Dirty(image, (ulong)first * unit, (ulong)end * unit);
+                    stale.AsSpan(first, end - first).Fill(true);
+                }
+                else if (action < 9)
+                {
+                    // What a refresh does: reloads the stale part of the dirty layers it takes.
+                    image.RefreshComplete((ulong)first * unit, (ulong)end * unit);
+                    stale.AsSpan(first, end - first).Clear();
+                }
+                else
+                {
+                    image.MarkGpuModified();
+                    image.ClearGpuModified();
+                    stale.AsSpan().Clear();
+                }
+
+                Assert.Equal(image.IsCpuDirty, image.DirtyLayers!.Any);
+                for (var index = 0; index < units; index++)
+                {
+                    if (stale[index])
+                    {
+                        Assert.True(image.StaleOverlaps((ulong)index * unit, (ulong)(index + 1) * unit), $"seed={seed} step={step} unit={index}");
+                        Assert.True(image.DirtyLayers.Contains((uint)(index / 4)), $"seed={seed} step={step} unit={index}");
+                    }
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void LayersReloadedOneByOneLeaveTheImageCurrentWhateverTheRunSetHolds()
+    {
+        var image = CleanArray(MetalCachedImage.MaxRuns);
+        uint[] layers = [1, 5, 9, 13, 17, 21, 30];
+        foreach (var layer in layers)
+        {
+            Dirty(image, layer * ArrayLayerBytes, (layer + 1) * ArrayLayerBytes);
+        }
+
+        foreach (var layer in layers)
+        {
+            Assert.True(image.IsCpuDirty);
+            image.RefreshComplete(layer * ArrayLayerBytes, (layer + 1) * ArrayLayerBytes);
+        }
+
+        Assert.False(image.IsCpuDirty);
+        Assert.Empty(image.StaleRuns.ToArray());
+    }
 }

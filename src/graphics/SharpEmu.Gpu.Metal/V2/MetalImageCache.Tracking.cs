@@ -255,6 +255,11 @@ internal sealed partial class MetalImageCache
         // pages costs this image nothing.
         var begin = image.Description.Data.Address + image.ResidentStart;
         var end = image.Description.Data.Address + image.ResidentEnd;
+        if (image.UnwatchedLayers is { Any: true } unwatched)
+        {
+            WatchLayersLocked(image, unwatched);
+        }
+
         if (begin == image.WatchBegin && end == image.WatchEnd)
         {
             return;
@@ -291,7 +296,11 @@ internal sealed partial class MetalImageCache
         var size = image.WatchEnd - image.WatchBegin;
         image.WatchBegin = 0;
         image.WatchEnd = 0;
-        if (size != 0)
+        if (image.UnwatchedLayers is { Any: true } unwatched)
+        {
+            UnwatchRemainingLayersLocked(image, unwatched);
+        }
+        else if (size != 0)
         {
             _pages.RemoveWatch(address, size, blockReads: false);
         }
@@ -626,6 +635,11 @@ internal sealed partial class MetalImageCache
             }
 
             covered = true;
+            if (TryInvalidateLayersLocked(image, address, size))
+            {
+                continue;
+            }
+
             image.InvalidateCpuWrite(address, size);
             UnwatchImage(imageIdentifier);
         }
@@ -669,6 +683,11 @@ internal sealed partial class MetalImageCache
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
         {
             if (_slots.TryGet(imageIdentifier) is not { } image)
+            {
+                continue;
+            }
+
+            if (TryKeepOtherLayersLocked(image, address, size))
             {
                 continue;
             }

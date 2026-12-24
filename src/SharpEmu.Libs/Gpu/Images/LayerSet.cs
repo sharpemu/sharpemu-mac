@@ -3,7 +3,8 @@
 
 namespace SharpEmu.Libs.Gpu.Images;
 
-internal sealed class LayerSet(uint count)
+// Public for the Metal image cache, which tracks its arrays per layer too (no InternalsVisibleTo reaches it).
+public sealed class LayerSet(uint count)
 {
     private readonly ulong[] _bits = new ulong[(count + 63) / 64];
 
@@ -21,6 +22,12 @@ internal sealed class LayerSet(uint count)
         }
 
         Any = true;
+    }
+
+    public void Remove(uint layer)
+    {
+        _bits[layer / 64] &= ~(1UL << (int)(layer % 64));
+        Any = _bits.AsSpan().ContainsAnyExcept(0UL);
     }
 
     public void Clear()

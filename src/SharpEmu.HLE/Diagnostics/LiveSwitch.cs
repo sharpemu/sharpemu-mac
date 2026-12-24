@@ -237,6 +237,10 @@ public static class LiveSwitches
     // A GPU-written image publishes only what the loss of part of it needs (MetalImageCache.ReplacedRuns.cs).
     public static readonly LiveSwitch ReplacedRuns = Add(Flag("SHARPEMU_METAL_V2_REPLACED_RUNS"));
 
+    // A guest store into a big array image, or an unmap of some of its layers, costs those layers and not the array
+    // (MetalImageCache.Layers.cs).
+    public static readonly LiveSwitch LayerTracking = Add(Flag("SHARPEMU_METAL_V2_LAYER_TRACKING"));
+
     // A write over part of an image laid out differently does not take that image's bytes
     // (MetalImageCache.AliasNoise.cs).
     public static readonly LiveSwitch AliasNoiseRuns = Add(Flag("SHARPEMU_METAL_V2_ALIAS_NOISE_RUNS"));

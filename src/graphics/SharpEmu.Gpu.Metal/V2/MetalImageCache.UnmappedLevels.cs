@@ -18,7 +18,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// mapped ones (MetalImageCache.BaseLevel.cs) would give a shader another level than it names. A hole the guest did not
 /// make by unmapping, or one that is not the largest levels of every layer, stays the upload error it was
 /// (MetalGuestMemory.ReadImageBacking). Unmapping any byte of an image releases it (Unregister), so a held image only ever
-/// gains levels.
+/// gains levels; the one exception, an array that outlives the unmapping of some layers (MetalImageCache.Layers.cs), forgets
+/// which levels were cleared.
 /// </summary>
 internal sealed partial class MetalImageCache
 {

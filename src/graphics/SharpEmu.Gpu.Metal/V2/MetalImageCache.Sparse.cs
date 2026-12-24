@@ -321,6 +321,29 @@ internal sealed unsafe partial class MetalImageCache
         UpdateSparseMapping(image, sparse);
     }
 
+    // Takes the tiles of layers first..last, whose guest bytes are zero, back: they read as zero without. False for an
+    // ordinary texture. Caller holds the lock.
+    private bool TryUnmapSparseLayers(MetalCachedImage image, uint first, uint last)
+    {
+        if (SparseOf(image) is not { } sparse)
+        {
+            return false;
+        }
+
+        _sparseMaps.Clear();
+        _sparseUnmaps.Clear();
+        for (var layer = first; layer <= last; layer++)
+        {
+            if (sparse.Mapped[layer])
+            {
+                _sparseUnmaps.Add(layer);
+            }
+        }
+
+        UpdateSparseMapping(image, sparse);
+        return true;
+    }
+
     /// <summary>Gives tiles to layers [first, first + count) before something writes them. Caller holds the lock.</summary>
     private void MapSparseLayers(MetalCachedImage image, uint first, uint count)
     {

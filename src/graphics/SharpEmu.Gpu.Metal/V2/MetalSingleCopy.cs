@@ -601,7 +601,7 @@ internal sealed unsafe class MetalSingleCopy : IGuestSingleCopyHandler, IDisposa
         ref readonly var description = ref image.Description;
         return image.Registered && image.Uses.Texture && !image.Uses.Storage && !image.Uses.RenderTarget &&
             !image.Uses.DepthTarget && !image.Uses.VideoOut && !image.IsCpuDirty && !image.IsGpuModified &&
-            image.IsWatched && !image.IsWindowLinearView && image.Sparse is null && !image.Shape.Lossy &&
+            image.IsWatchedWhole && !image.IsWindowLinearView && image.Sparse is null && !image.Shape.Lossy &&
             image.Texture != 0 && !description.IsDepth && !description.HasStencil && description.Samples == 1 &&
             !description.HasMetadata;
     }

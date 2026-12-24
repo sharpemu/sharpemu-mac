@@ -173,6 +173,13 @@ internal sealed partial class MetalCachedImage : IDisposable
             StaleCauses = 1 << (int)MetalImageDirtyCause.Created;
         }
 
+        if (HoldsSeparateLayers(in description))
+        {
+            DirtyLayers = new LayerSet(description.Resources.Layers);
+            UnwatchedLayers = new LayerSet(description.Resources.Layers);
+            DirtyLayers.Add(0, description.Resources.Layers - 1);
+        }
+
         NoteContentChanged();
     }
 
@@ -503,6 +510,7 @@ internal sealed partial class MetalCachedImage : IDisposable
         _windowLinearView = true;
         _cpuDirty = false;
         _staleCount = 0;
+        DirtyLayers?.Clear();
         _noiseCount = 0;
         NoteContentChanged();
     }
@@ -632,6 +640,9 @@ internal sealed partial class MetalCachedImage : IDisposable
     public bool IsGpuModified => _gpuModified;
 
     public bool IsWatched => WatchBegin != 0 && WatchEnd != 0;
+
+    /// <summary>Watched, and no layer of it left unwatched since a guest store (<see cref="UnwatchedLayers"/>).</summary>
+    public bool IsWatchedWhole => IsWatched && UnwatchedLayers is not { Any: true };
 
     // The guest bytes the image covers; a view-only image has none. Telemetry only: the
     // budget counts AllocatedBytes, which is what the device really holds.
@@ -1034,6 +1045,7 @@ internal sealed partial class MetalCachedImage : IDisposable
             CpuWriteSequence = CurrentGpuWriteSequence;
         }
 
+        AddDirtyLayers(start, end);
         if (!_cpuDirty)
         {
             DirtyCause = cause;
@@ -1117,6 +1129,7 @@ internal sealed partial class MetalCachedImage : IDisposable
         _cpuDirty = false;
         _staleCount = 0;
         _noiseCount = 0;
+        DirtyLayers?.Clear();
         DeviceCopiedSinceRefresh = false;
         if (wasDirty)
         {
@@ -1141,6 +1154,12 @@ internal sealed partial class MetalCachedImage : IDisposable
     /// <c>[start, end)</c> is not to be uploaded: the texture holds it, or is about to be given it on the device.
     /// </summary>
     public void CutStale(ulong start, ulong end)
+    {
+        CutStaleRuns(start, end);
+        DropCurrentLayers(start, end);
+    }
+
+    private void CutStaleRuns(ulong start, ulong end)
     {
         HasTexels = true;
         if (!_cpuDirty)
@@ -1312,6 +1331,7 @@ internal sealed partial class MetalCachedImage : IDisposable
             _cpuDirty = false;
             _staleCount = 0;
             _noiseCount = 0;
+            DirtyLayers?.Clear();
         }
 
         _publishedCount = 0;
