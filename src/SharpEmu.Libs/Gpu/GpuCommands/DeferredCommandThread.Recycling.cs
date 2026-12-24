@@ -75,6 +75,7 @@ public sealed partial class DeferredCommandThread
         item.IsDispatch = false;
         item.OwnsLastJob = false;
         item.Ungated = false;
+        item.LookedAhead = false;
         item.IsFill = false;
         item.IsLabel = false;
         item.GateKind = SharpEmu.Libs.Gpu.Rendering.ParallelProgramPrefetch.GateItemKind.None;

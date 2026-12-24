@@ -3371,6 +3371,10 @@ internal sealed partial class MetalRenderHost :
             $"geometry_primitive_id_pipelines={GeometryPrimitiveIdPipelines} " +
             $"buffer_words_compute=[{FormatBufferWordComputeCounters()}] " +
             $"pipeline_waits_blocking={Interlocked.Exchange(ref _pipelineWaitsBlocking, 0)} " +
+            // How long the worker waited for pipelines, graphics and compute (library_wait_ms is the same for libraries),
+            // and the pipelines of queued draws it started meanwhile (MetalRenderHost.PipelinesAhead).
+            $"pipeline_wait_ms={TakePipelineWaitMilliseconds().ToString("F1", culture)} " +
+            $"pipelines_ahead=[{FormatPipelinesAheadCounters()}] " +
             $"async_compiles_inflight={PipelinesCompiling} " +
             // Read-aheads of the dispatches after one waiting on its pipeline, the dispatches
             // whose pipelines they asked for, and their time on the worker.

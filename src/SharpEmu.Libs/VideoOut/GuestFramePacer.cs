@@ -3,6 +3,7 @@
 
 using System.Diagnostics;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Gpu.GpuCommands;
 
 namespace SharpEmu.Libs.VideoOut;
 
@@ -16,7 +17,8 @@ namespace SharpEmu.Libs.VideoOut;
 // work cannot stall the frame it would complete. A stream blocked on a label while the GPU still runs work it submitted
 // (gpuProducing) is producing as well: that frame waits on the emulated GPU, not on the guest, and the GPU finishes its work
 // whatever the guest clock does. Without that, GPU-bound frames ran the clock for every second the stream waited on the
-// GPU's labels: under one frame per guest second.
+// GPU's labels: under one frame per guest second. So is a stream that is through with its frame while the worker still runs
+// what it queued (ForStream).
 public sealed class GuestFramePacer : IDisposable
 {
     public static double MinGuestFps { get; } =
@@ -49,6 +51,15 @@ public sealed class GuestFramePacer : IDisposable
         _lastPoll = _lastFlip;
         _thread = SharpEmu.HLE.Host.HostHelperThread.Start(ThreadName, 1024 * 1024, Run);
     }
+
+    /// <summary>
+    /// The pacer of a stream whose items a worker runs. The frame is being made while the stream produces it, while guest
+    /// work it queued has not run (a worker that waits for a pipeline lets the stream queue the whole frame and go idle), and
+    /// while a blocked stream waits for work the GPU has (<paramref name="gpuWorkOutstanding"/>). None of these waits for the
+    /// guest clock.
+    /// </summary>
+    public static GuestFramePacer ForStream(DeferredCommandThread stream, double minGuestFps, Func<bool> gpuWorkOutstanding) =>
+        new(() => stream.Producing || stream.GuestWorkQueued, minGuestFps, () => stream.Blocked && gpuWorkOutstanding());
 
     public bool Holding
     {

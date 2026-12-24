@@ -4,8 +4,10 @@
 using System.Reflection;
 using SharpEmu.Gpu.Vulkan.Scheduling;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.Tests.Gpu.GpuCommands;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.VideoOut;
 using SharpEmu.Libs.VideoOut;
@@ -162,6 +164,122 @@ public sealed class GuestFramePacerTests
         }
 
         Assert.True(pacer.Holding);
+    }
+
+    private sealed record Draw(Action Run) : AgcExports.DeferredWork;
+
+    // A worker that waits for a pipeline inside a draw lets the stream queue the whole frame (BeginDeepQueue). The stream is
+    // through with it and idle, and the frame has not been drawn: the clock went on for as long as the wait and the rest of
+    // the frame took, where a stream stopped at its usual queue depth had held it.
+    [Fact]
+    public void AFrameTheWorkerHasNotRunHoldsTheClockAlthoughTheStreamIsIdle()
+    {
+        const int draws = 200; // more than the usual depth: only the deep queue takes them all
+        var host = new RecordingCommandStreamHost();
+        using var pipeline = new ManualResetEventSlim();
+        using var waiting = new ManualResetEventSlim();
+        using var lastDraw = new ManualResetEventSlim();
+        DeferredCommandThread stream = null!;
+        stream = new DeferredCommandThread(new CommandStreamQueue(host), host.Memory, work => ((Draw)work).Run(), null, () => { });
+        var ran = 0;
+        stream.EnqueueDeferred(new Draw(() =>
+        {
+            stream.BeginDeepQueue();
+            waiting.Set();
+            pipeline.Wait();
+            stream.EndDeepQueue();
+        }), isDraw: true);
+        var worker = new Thread(() =>
+        {
+            while (Volatile.Read(ref ran) <= draws)
+            {
+                if (stream.RunBatch(long.MaxValue, 64, () => { }) is var batch and not 0)
+                {
+                    Volatile.Write(ref ran, ran + batch);
+                }
+                else
+                {
+                    Thread.Sleep(1);
+                }
+            }
+        }) { IsBackground = true };
+        worker.Start();
+        using var pacer = GuestFramePacer.ForStream(stream, minGuestFps: 50, () => false);
+        try
+        {
+            Assert.True(waiting.Wait(TimeSpan.FromSeconds(20)));
+            for (var draw = 1; draw < draws; draw++)
+            {
+                stream.EnqueueDeferred(new Draw(() => { }), isDraw: true);
+            }
+
+            stream.EnqueueDeferred(new Draw(() => lastDraw.Wait()), isDraw: true);
+            Assert.Equal(DeferredCommandThread.ProducerIdleState, stream.ProducerState);
+            Assert.False(stream.Producing);
+
+            // The worker waits for the pipeline.
+            WaitFor(() => pacer.Holding);
+            Assert.True(pacer.Holding);
+            Assert.True(GuestClockHold.Paused);
+
+            // The wait is over, and the rest of the frame still runs.
+            pipeline.Set();
+            WaitFor(() => Volatile.Read(ref ran) >= draws);
+            Thread.Sleep(30);
+            Assert.True(pacer.Holding);
+
+            // Everything has run: the guest is free to run on its clock, whatever it waits for before it submits more.
+            lastDraw.Set();
+            WaitFor(() => !pacer.Holding);
+            Assert.False(pacer.Holding);
+            Assert.False(GuestClockHold.Paused);
+        }
+        finally
+        {
+            pipeline.Set();
+            lastDraw.Set();
+            Assert.True(worker.Join(TimeSpan.FromSeconds(20)));
+        }
+    }
+
+    // A stream blocked on a label the guest writes after a wait on its clock posts host calls for as long as it is blocked:
+    // they are no frame, and the clock must run or the label never comes.
+    [Fact]
+    public void QueuedHostCallsHoldNothing()
+    {
+        var host = new RecordingCommandStreamHost();
+        var stream = new DeferredCommandThread(new CommandStreamQueue(host), host.Memory, _ => { }, null, () => { });
+        using var pacer = GuestFramePacer.ForStream(stream, minGuestFps: 50, () => false);
+        stream.Post(() => { });
+        Assert.True(stream.HasWork);
+        Assert.False(stream.GuestWorkQueued);
+        Thread.Sleep(60);
+        pacer.Poll();
+        Assert.False(pacer.Holding);
+
+        // A label write behind it is guest work, until it ran.
+        stream.PostLabel(() => { }, 0x1000, 8);
+        Assert.True(stream.GuestWorkQueued);
+        pacer.Poll();
+        Assert.True(pacer.Holding);
+        Assert.Equal(2, stream.RunBatch(long.MaxValue, 64, () => { }));
+        Assert.False(stream.GuestWorkQueued);
+        pacer.Poll();
+        Assert.False(pacer.Holding);
+    }
+
+    // A worker that failed runs nothing more: what stays queued ends with the run and holds no clock until then.
+    [Fact]
+    public void AFailedWorkersQueueHoldsNothing()
+    {
+        var host = new RecordingCommandStreamHost();
+        var stream = new DeferredCommandThread(new CommandStreamQueue(host), host.Memory, _ => { }, null, () => { });
+        stream.PostRange(() => throw new InvalidOperationException("the fill failed"), 0x1000, 8);
+        stream.PostRange(() => { }, 0x2000, 8);
+        Assert.True(stream.GuestWorkQueued);
+        Assert.Throws<InvalidOperationException>(() => stream.RunBatch(long.MaxValue, 64, () => { }));
+        Assert.True(stream.HasWork);
+        Assert.False(stream.GuestWorkQueued);
     }
 
     private static readonly Func<TickTimeline, bool> GpuWorkOutstanding = PresenterUnderTest.PresenterType

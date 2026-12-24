@@ -293,8 +293,9 @@ internal sealed partial class MetalRenderHost
     }
 
     // SHARPEMU_MIN_GUEST_FPS (upstream's GuestFramePacer, default 4): the guest clock holds while a frame overruns its budget
-    // and the stream (or the GPU work the blocked stream waits on) is still producing it. Under the GPU process the hold
-    // reaches the guest process's clock through GuestClockHold.Forward (split protocol 19).
+    // and it is still being made: by the stream, by the worker that runs what the stream queued, or by the GPU work the blocked
+    // stream waits on. Under the GPU process the hold reaches the guest process's clock through GuestClockHold.Forward (split
+    // protocol 19).
     private SharpEmu.Libs.VideoOut.GuestFramePacer? _framePacer;
 
     /// <summary>Whether the frame pacer runs (tests).</summary>
@@ -307,9 +308,8 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        _framePacer = new SharpEmu.Libs.VideoOut.GuestFramePacer(() => producer.Producing,
-            SharpEmu.Libs.VideoOut.GuestFramePacer.MinGuestFps,
-            () => producer.Blocked && GpuWorkOutstanding());
+        _framePacer = SharpEmu.Libs.VideoOut.GuestFramePacer.ForStream(producer,
+            SharpEmu.Libs.VideoOut.GuestFramePacer.MinGuestFps, GpuWorkOutstanding);
         Console.Error.WriteLine(FormattableString.Invariant(
             $"[LOADER][INFO] Guest frame pacer: the guest clock holds once a frame takes longer than {1000 / SharpEmu.Libs.VideoOut.GuestFramePacer.MinGuestFps:F0} ms (SHARPEMU_MIN_GUEST_FPS={SharpEmu.Libs.VideoOut.GuestFramePacer.MinGuestFps})"));
     }

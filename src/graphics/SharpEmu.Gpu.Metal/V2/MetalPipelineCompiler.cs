@@ -23,7 +23,7 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// compare equal. The threads are the compiler's own rather than the .NET pool's: a burst
 /// queues hundreds of compiles, and a pool thread parked on each would starve the pool.
 /// </summary>
-internal sealed class MetalPipelineCompiler : IDisposable
+internal sealed partial class MetalPipelineCompiler : IDisposable
 {
     /// <summary>The states one compile made: the pipeline, a rectangle list's per index type,
     /// and the vertex layout report.</summary>
@@ -83,13 +83,22 @@ internal sealed class MetalPipelineCompiler : IDisposable
         // behind the queue (TryWait).
         public int Claimed;
 
+        // Started for a draw still in the queue (StartAhead); behind every compile a draw or dispatch asked for itself.
+        public bool Ahead;
+
+        // Set once its draw asked for it after all (Promote).
+        public int Asked;
+
+        // The last queue item expecting an ahead compile: its result is kept until that one ran. The worker's alone.
+        public long ExpectedAt;
+
         public Task<Result> Work => Done.Task;
     }
 
     private static readonly nint SelRelease = MetalNative.Selector("release");
 
     private readonly ConcurrentDictionary<object, Pending> _pending = new();
-    private readonly BlockingCollection<Pending> _queue = new();
+    private readonly BlockingCollection<Pending> _queue = new(new CompileQueue());
     private readonly MetalCompileThread[] _threads;
     private readonly Action _onCompleted;
     private int _running;
@@ -169,14 +178,20 @@ internal sealed class MetalPipelineCompiler : IDisposable
             if (!pending.Work.IsCompleted)
             {
                 Interlocked.Increment(ref _deduped);
+                Promote(pending);
                 return false;
             }
 
-            // Dropped as abandoned between the look-up and here: it is started again.
-            if (TryTakeFinished(key, pending, out result))
+            // Dropped as abandoned between the look-up and here, or failed ahead of its draw: it is started again.
+            if (!DropFailedAhead(key, pending) && TryTakeFinished(key, pending, out result))
             {
                 return true;
             }
+        }
+
+        if (!_unwanted.IsEmpty)
+        {
+            _unwanted.TryRemove(key, out _);
         }
 
         var started = new Pending(build) { StartedTicks = Stopwatch.GetTimestamp(), Label = label };
@@ -249,7 +264,8 @@ internal sealed class MetalPipelineCompiler : IDisposable
             ((IAsyncResult)pending.Work).AsyncWaitHandle.WaitOne();
         }
 
-        return TryTakeFinished(key, pending, out result);
+        // One that failed ahead of its draw: the draw's own build reports why.
+        return !DropFailedAhead(key, pending) && TryTakeFinished(key, pending, out result);
     }
 
     /// <summary>
@@ -296,6 +312,11 @@ internal sealed class MetalPipelineCompiler : IDisposable
 
         Interlocked.Increment(ref _finished);
         Interlocked.Add(ref _compileTicks, pending.CompileTicks);
+        if (pending.Ahead)
+        {
+            _aheadTaken++;
+        }
+
         // A failed compile is reported by the caller, which knows the shader.
         result = pending.Work.GetAwaiter().GetResult();
         return true;
@@ -305,13 +326,16 @@ internal sealed class MetalPipelineCompiler : IDisposable
     /// Drops the results finished before <paramref name="finishedBefore"/> that nobody took:
     /// a draw left out while it compiled and never drawn again (its key changed) would keep
     /// them for ever. A later request for the key compiles again, a cache hit in the driver.
+    /// A compile started ahead of its draw is kept until the last queue item expecting it has run:
+    /// <paramref name="item"/> is the one running now.
     /// </summary>
-    public int DropAbandoned(long finishedBefore)
+    public int DropAbandoned(long finishedBefore, long item = long.MaxValue)
     {
         var dropped = 0;
         foreach (var (key, pending) in _pending)
         {
             if (!pending.Work.IsCompleted || Volatile.Read(ref pending.FinishedTicks) > finishedBefore ||
+                (pending.Ahead && pending.ExpectedAt >= item) ||
                 !_pending.TryRemove(new KeyValuePair<object, Pending>(key, pending)))
             {
                 continue;
@@ -320,6 +344,16 @@ internal sealed class MetalPipelineCompiler : IDisposable
             if (pending.Work.IsCompletedSuccessfully)
             {
                 pending.Work.Result.Release();
+            }
+            else
+            {
+                // Nobody asked for it: its failure is nobody's.
+                _ = pending.Work.Exception;
+            }
+
+            if (pending.Ahead)
+            {
+                NoteUnused(key);
             }
 
             dropped++;
@@ -408,6 +442,7 @@ internal sealed class MetalPipelineCompiler : IDisposable
 
         _disposed = true;
         _queue.CompleteAdding();
+        _needed.CompleteAdding();
         Gate?.Set();
         // Bounded: a compile the driver never returns is reported and left, with what it may still touch.
         var ended = true;
@@ -416,6 +451,7 @@ internal sealed class MetalPipelineCompiler : IDisposable
             ended &= thread.JoinOrReport(TimeSpan.FromSeconds(30));
         }
 
+        ended &= _neededThread?.JoinOrReport(TimeSpan.FromSeconds(30)) ?? true;
         _ended = ended;
         if (!ended)
         {
@@ -432,6 +468,7 @@ internal sealed class MetalPipelineCompiler : IDisposable
 
         _pending.Clear();
         _queue.Dispose();
+        _needed.Dispose();
         return true;
     }
 }

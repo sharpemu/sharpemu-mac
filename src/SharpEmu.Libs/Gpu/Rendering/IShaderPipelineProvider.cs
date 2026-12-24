@@ -272,6 +272,29 @@ public interface IShaderPipelineProvider
         ShaderProgram vertexProgram,
         ShaderProgram pixelProgram);
 
+    // Starts the compile of the pipeline CreateGraphicsPipeline would make from these, for a draw still queued, and takes
+    // nothing: the draw asks for its own pipeline when it runs and finds the compile by its key. distance: how many queue
+    // items after the one running now the draw runs. Never waits. A provider that starts nothing refuses.
+    PipelineAheadResult StartGraphicsPipelineAhead(
+        ReadOnlySpan<ColorTargetState> colors,
+        in DepthAttachmentState depth,
+        VertexInputInfo vertexInput,
+        PixelInputInfo? pixelInput,
+        ContextRegisters context,
+        in RenderingState rendering,
+        GpuPrimitiveTopology topology,
+        bool primitiveRestartEnabled,
+        bool disableBlending,
+        ShaderProgram vertexProgram,
+        ShaderProgram pixelProgram,
+        int distance) => PipelineAheadResult.Refused;
+
+    // The same for a queued dispatch: what is known of its pipeline (built, compiling, compiled ahead before for nobody),
+    // or null when its compile may be started; and the start.
+    PipelineAheadResult? KnownComputePipeline(ShaderProgram program, int distance) => PipelineAheadResult.Refused;
+
+    PipelineAheadResult StartComputePipelineAhead(ComputeInputInfo input, ShaderProgram program, int distance) => PipelineAheadResult.Refused;
+
     // False means the host is still compiling this pipeline and the draw may be left out;
     // asking again returns it once the compile finishes, without starting a second one.
     bool TryCreateGraphicsPipeline(

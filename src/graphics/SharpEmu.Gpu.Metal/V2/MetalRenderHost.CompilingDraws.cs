@@ -205,7 +205,8 @@ internal sealed partial class MetalRenderHost
     internal void NoteFlipForCompilingDraws()
     {
         Interlocked.Increment(ref _flips);
-        _compiler?.DropAbandoned(System.Diagnostics.Stopwatch.GetTimestamp() - 10 * System.Diagnostics.Stopwatch.Frequency);
+        _compiler?.DropAbandoned(System.Diagnostics.Stopwatch.GetTimestamp() - 10 * System.Diagnostics.Stopwatch.Frequency,
+            _replayItemSequence);
     }
 
     // A pass began by clearing this colour attachment or overwriting it whole.

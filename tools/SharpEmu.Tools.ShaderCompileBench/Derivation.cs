@@ -22,6 +22,7 @@ internal static class Derivation
         var compiler = GuestGpu.Current;
         MetalRenderHost.ApplyTranslationSwitches();
         var device = MetalNative.MTLCreateSystemDefaultDevice();
+        var limits = MetalStableImageLimits.Of(device);
         var limit = int.Parse(arg("limit", "300"));
         var threads = int.Parse(arg("threads", "2"));
         var (startFootprint, _) = MetalHostMemory.Footprint();
@@ -68,7 +69,7 @@ internal static class Derivation
                 }
 
                 var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                var shaders = MetalStaticPrecompile.Translate(build, compiler);
+                var shaders = MetalStaticPrecompile.Translate(build, compiler, limits);
                 Interlocked.Add(ref translateTicks, System.Diagnostics.Stopwatch.GetTimestamp() - t0);
                 Count($"{job.Kind} built: pixel={(build.Pixel is null ? 0 : 1)} vertex={(build.Vertex is null ? 0 : 1)} translated={shaders.Count}");
                 foreach (var shader in shaders)
@@ -145,6 +146,7 @@ internal static class Derivation
         MetalGpuBackend.Register();
         var compiler = GuestGpu.Current;
         MetalRenderHost.ApplyTranslationSwitches();
+        var limits = MetalStableImageLimits.Of(MetalNative.MTLCreateSystemDefaultDevice());
         using var list = ShaderPrewarmList.Open(dir) ?? throw new InvalidOperationException("no compute list");
         var records = list.LoadedComputes();
         var inventoryRecords = new List<ShaderCorpusRecord>();
@@ -156,7 +158,7 @@ internal static class Derivation
         {
             if (planner.TryBuild(job, out var build, out _) && build.Compute is { } compute &&
                 recordedCodes.Contains((compute.Hash, compute.CodeSize)) &&
-                MetalStaticPrecompile.Translate(build, compiler) is [var shader])
+                MetalStaticPrecompile.Translate(build, compiler, limits) is [var shader])
             {
                 var key = (compute.Hash, compute.CodeSize);
                 (derived.TryGetValue(key, out var sources) ? sources : derived[key] = []).Add(shader.Source);
@@ -174,7 +176,7 @@ internal static class Derivation
                 continue;
             }
 
-            var recorded = MetalStaticPrecompile.Translate(new StaticShaderBuild(record, code, null, null), compiler);
+            var recorded = MetalStaticPrecompile.Translate(new StaticShaderBuild(record, code, null, null), compiler, limits);
             if (recorded is not [var shader])
             {
                 Count("recorded does not translate");
