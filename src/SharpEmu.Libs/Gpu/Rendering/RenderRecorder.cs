@@ -55,6 +55,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         FormattableString.Invariant($"pipe_missed={_pipelineMissed.Take()} pipe_same={_pipelineSame.Take()} ") +
         FormattableString.Invariant($"draw_replays={_drawReplays.Take()} draw_replays_table={_drawTableReplays.Take()} draw_replay_misses={_drawReplayMisses.Take()} ") +
         "replay_seal_refused=" + TakeSealRefusals() + " replay_miss=" + TakeReplayMisses() + " unreplayable_programs=" + DescribeUnreplayablePrograms() +
+        " draw_recipes=[" + DrawRecipes.TakeReport() + "]" +
         " " + TakeDispatchReplayReport() + FormattableString.Invariant($" store_read_releases={TakeImageReadReleases()} own_pixel_reads={TakeOwnPixelReads()}") +
         (DrawReplayClassifier.Enabled ? " " + DrawReplayClassifier.TakeReport() : "");
 
@@ -574,6 +575,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         _strictDrawResources = strictDrawResources;
         _pendingWrites = pendingWrites;
         _pool = pool ?? new RecordPool();
+        WatchRecipeSwitch();
     }
 
     public long NextSequence() => ++_sequence;
@@ -879,6 +881,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private void RecordDrawCommands(ResolvedDraw record, ref DrawState state, bool inPlace, out bool issuedRun)
     {
         issuedRun = false;
+        _recipeToLearn = null;
+        _recipeExpected = false;
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawResourcePreparation);
         var submitId = record.SubmitId;
         var draw = record.Draw;
@@ -928,6 +932,15 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         var pixelTable = false;
         var replayCandidate = meshInput is null && IsReplayCandidate(record, in state, inPlace, vertexInput, pixelInput, in emission,
             out vertexTable, out pixelTable);
+        // One that repeats an earlier draw instead of the last (DrawRecipes) is drawn the same way, for the same reasons.
+        var recipe = replayCandidate || meshInput is not null ? null : FindRecipe(record, in state, inPlace, vertexInput, pixelInput);
+        var expectedRecipe = DrawRecipes.Mode == DrawRecipes.RecipeMode.Verify ? recipe : null;
+        if (expectedRecipe is not null)
+        {
+            recipe = null;
+        }
+
+        replayCandidate |= recipe is not null;
         var preludeScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawReplayPrelude);
         if (!replayCandidate &&
             !MayLeaveOutBeforeAcquiring(record, ref state, vertexInput.Stage, state.PixelActive ? pixelInput.Stage : null,
@@ -995,10 +1008,15 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             : null,
             static program => UnreplayableReason(program, ignoreFlattenedTable: true));
 
-        if (replayCandidate && TryReplayDraw(record, ref state, vertexInput, pixelInput, in indexSource, in emission, in draw, vertexTable, pixelTable))
+        if (replayCandidate && TryReplayDraw(record, ref state, vertexInput, pixelInput, in indexSource, in emission, in draw, vertexTable, pixelTable, recipe))
         {
             issuedRun = record.IndirectOffsets is not null;
             return;
+        }
+
+        if (expectedRecipe is not null)
+        {
+            ExpectRecipe(expectedRecipe, in state, vertexInput, pixelInput);
         }
 
         _replayValid = false;
@@ -1295,6 +1313,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         Span<IPreparedBindings> stages = pixelBindings is null ? [vertexBindings] : [vertexBindings, pixelBindings];
         _host.CommitBindings(GpuBindPoint.Graphics, in pipeline, stages);
+        VerifyRecipe(in state);
         if (indexBuffer.Size != 0)
         {
             _host.BindIndexBuffer(indexBuffer.Binding, indexBuffer.Type);
@@ -1664,6 +1683,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         _replayCanShareRun = canShareRun;
         _replayValid = true;
         _host.SealDrawReplay();
+        LearnRecipe();
     }
 
     // The replay's comparisons of the draw with the sealed one: what the record and the resolved programs say, nothing
@@ -1734,12 +1754,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
     // The rest of the replay, inside the open preparation, for a draw IsReplayCandidate passed.
     private bool TryReplayDraw(ResolvedDraw record, ref DrawState state, VertexInputInfo vertexInput, PixelInputInfo pixelInput,
-        in IndexSource indexSource, in DrawEmission emission, in DrawCall draw, bool vertexTable, bool pixelTable)
+        in IndexSource indexSource, in DrawEmission emission, in DrawCall draw, bool vertexTable, bool pixelTable, DrawRecipe? recipe)
     {
         using var phaseScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawReplay);
         var offsets = record.IndirectOffsets;
         var sequence = _host.CurrentItemSequence;
-        if (sequence != _replaySequence + 1)
+        if (recipe is null && sequence != _replaySequence + 1)
         {
             return ReplayMiss(0);
         }
@@ -1747,7 +1767,23 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         RenderExecutor.DropUnwrittenColorTargets(record.Context, ref state, state.PixelActive ? pixelInput.Stage.Program : null);
         if (!TryRestoreAttachments(ref state))
         {
-            return ReplayMiss(21);
+            return recipe is null ? ReplayMiss(21) : RefuseRecipe(recipe, DrawRecipes.Refusal.Targets);
+        }
+
+        // In the full path's order: the images, then the vertex, index and argument buffers. What those move, the replay finds.
+        ReadOnlySpan<BufferBinding> vertexBuffers = default;
+        if (recipe is not null)
+        {
+            _replayValid = false;
+            var refusal = _host.LoadDrawRecipe(recipe.Kept!);
+            if (refusal != DrawRecipes.Refusal.Count)
+            {
+                return RefuseRecipe(recipe, refusal);
+            }
+
+            vertexTable = true;
+            pixelTable = state.PixelActive;
+            vertexBuffers = AcquireVertexBuffers(vertexInput);
         }
 
         var indexBuffer = AcquireIndexBuffer(in indexSource);
@@ -1774,7 +1810,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
         else if (guarded && !_host.TryGuardIndirectDrawInScope(indirectArguments, emission.Indexed, draw.Count, offsets, out indirectArguments))
         {
-            return ReplayMiss(24);
+            return recipe is null ? ReplayMiss(24) : RefuseRecipe(recipe, DrawRecipes.Refusal.Guard);
         }
 
         var replayed = vertexTable || pixelTable
@@ -1784,7 +1820,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 state.PixelActive ? pixelInput.Stage.Resources.UserData : ReadOnlySpan<uint>.Empty);
         if (!replayed)
         {
-            return ReplayMiss(22);
+            return recipe is null ? ReplayMiss(22) : RefuseRecipe(recipe, DrawRecipes.Refusal.Rebind);
+        }
+
+        if (recipe is not null)
+        {
+            _host.BindVertexBuffers(vertexBuffers, vertexInput);
         }
 
         NoteSampledTextures(vertexInput.Stage);
@@ -1854,7 +1895,13 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             SetDrawDebugPhase(submitId, in draw, 0x700);
         }
 
-        if ((vertexTable || pixelTable) && _host.KeepsReboundDraw)
+        if (recipe is not null)
+        {
+            recipe.Failures = 0;
+            DrawRecipes.NotePlay();
+            SealRecipe(in state, vertexInput, pixelInput);
+        }
+        else if ((vertexTable || pixelTable) && _host.KeepsReboundDraw)
         {
             _replayVertex = vertexInput.Stage;
             _replayPixel = state.PixelActive ? pixelInput.Stage : default;
@@ -1862,8 +1909,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         _replaySequence = sequence;
         _host.SealDrawReplay();
-        _drawReplays.Increment();
-        if (ReadsFlattenedTable(vertexInput.Stage.Program) || (state.PixelActive && ReadsFlattenedTable(pixelInput.Stage.Program)))
+        if (recipe is null)
+        {
+            _drawReplays.Increment();
+        }
+
+        if (recipe is null && (ReadsFlattenedTable(vertexInput.Stage.Program) || (state.PixelActive && ReadsFlattenedTable(pixelInput.Stage.Program))))
         {
             _drawTableReplays.Increment();
         }

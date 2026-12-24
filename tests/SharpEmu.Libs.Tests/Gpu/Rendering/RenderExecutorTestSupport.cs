@@ -711,6 +711,28 @@ internal sealed class RecordingRenderHost : IRenderHost
         return AcceptDrawReplay;
     }
 
+    // Draw recipes: off unless a test asks for them. What LoadDrawRecipe answers; Count loads it.
+    public bool KeepsDrawRecipes { get; set; }
+
+    public DrawRecipes.Refusal RecipeRefusal { get; set; } = DrawRecipes.Refusal.Count;
+
+    public DrawRecipes.CaptureRefusal? RecipeCaptureRefusal { get; set; }
+
+    bool IRenderHost.KeepsDrawRecipes => KeepsDrawRecipes;
+
+    object? IRenderHost.KeepDrawRecipe(out DrawRecipes.CaptureRefusal refusal)
+    {
+        refusal = RecipeCaptureRefusal ?? DrawRecipes.CaptureRefusal.Count;
+        Calls.Add($"keep_recipe {refusal}");
+        return RecipeCaptureRefusal is null ? new object() : null;
+    }
+
+    DrawRecipes.Refusal IRenderHost.LoadDrawRecipe(object recipe)
+    {
+        Calls.Add($"load_recipe {RecipeRefusal}");
+        return RecipeRefusal;
+    }
+
     void IRenderHost.SealDispatchReplay() => Calls.Add("seal_dispatch");
 
     bool IRenderHost.TryReplayDispatch(in PipelineHandle pipeline, in ShaderStageResources stage, bool replaceTable)

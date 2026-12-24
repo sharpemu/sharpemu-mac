@@ -288,6 +288,10 @@ public static class LiveSwitches
     // A draw with other buffers or another table than the sealed one replays with them bound again (MetalRenderHost.Replay.cs).
     public static readonly LiveSwitch DrawBufferReplay = Add(Flag("SHARPEMU_METAL_V2_DRAW_BUFFER_REPLAY"));
 
+    // A draw that repeats an earlier one's programs, images and samplers binds what was prepared for that one
+    // (DrawRecipes.RecipeMode order). Upstream's switch for its direct draws, which read it at start only.
+    public static readonly LiveSwitch DirectDraws = Add(Verified("SHARPEMU_DIRECT_DRAWS"));
+
     // Whether a mesh draw whose counts the GPU writes may run cached meshlets (MetalRenderHost.IndirectMeshlets.cs).
     public static readonly LiveSwitch IndirectMeshlets = Add(Flag("SHARPEMU_METAL_V2_INDIRECT_MESHLETS"));
 
