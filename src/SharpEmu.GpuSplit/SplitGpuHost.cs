@@ -146,7 +146,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     private ulong _protectSequence;
     private long _nextBracket;
     private int _reports;
-    private Thread? _inputThread;
+    private SharpEmu.HLE.Host.HostHelperThread? _inputThread;
     private Thread? _progressThread;
     private readonly ManualResetEventSlim _progressStop = new();
     private byte[]? _frame;
@@ -1194,8 +1194,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             return;
         }
 
-        _inputThread = new Thread(PollInput) { IsBackground = true, Name = "SharpEmu GPU split input" };
-        _inputThread.Start();
+        _inputThread = SharpEmu.HLE.Host.HostHelperThread.Start("SharpEmu GPU split input", 1024 * 1024, PollInput);
     }
 
     /// <summary>
@@ -1312,7 +1311,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             Monitor.PulseAll(_barrierGate);
         }
 
-        if (_inputThread is { } input && input != Thread.CurrentThread)
+        if (_inputThread is { IsCurrentThread: false } input)
         {
             _ = input.Join(TimeSpan.FromSeconds(2));
         }

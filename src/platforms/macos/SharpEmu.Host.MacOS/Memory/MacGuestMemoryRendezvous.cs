@@ -234,7 +234,7 @@ internal static unsafe partial class MacGuestMemoryRendezvous
         private readonly uint _port;
         private readonly GuestBackingExport _backing;
         private readonly HostSharedRegion _viewTable;
-        private readonly Thread _thread;
+        private readonly SharpEmu.HLE.Host.HostHelperThread _thread;
         private int _stopping;
         private int _served;
 
@@ -244,8 +244,7 @@ internal static unsafe partial class MacGuestMemoryRendezvous
             _port = port;
             _backing = backing;
             _viewTable = viewTable;
-            _thread = new Thread(Run) { IsBackground = true, Name = "SharpEmu guest memory rendezvous" };
-            _thread.Start();
+            _thread = SharpEmu.HLE.Host.HostHelperThread.Start("SharpEmu guest memory rendezvous", 1024 * 1024, Run);
         }
 
         public string ServiceName { get; }
@@ -256,7 +255,7 @@ internal static unsafe partial class MacGuestMemoryRendezvous
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _stopping, 1) != 0) return;
-            _thread.Join();
+            _thread.Join(Timeout.InfiniteTimeSpan);
             // Gone with the receive right: later lookups of the name fail.
             mach_port_mod_refs(mach_task_self(), _port, MACH_PORT_RIGHT_RECEIVE, -1);
         }

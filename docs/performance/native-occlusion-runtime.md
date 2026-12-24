@@ -71,8 +71,6 @@ The following performance switches remain opt-in:
 - `SHARPEMU_METAL_V2_QUEUE_CP_WRITES=1`: asynchronously enqueue byte and eligible qword CP writes when the
   existing command thread is active; pending-range reads and prefetch gates keep
   consumers behind those writes.
-- `SHARPEMU_METAL_V2_COMMAND_THREAD_QOS=1`: create the command producer using the
-  existing native helper-thread QoS policy, with managed fallback.
 - `SHARPEMU_METAL_V2_REUSE_PRESENTED_FRAME=1`: suppress repeated presentation of an
   unchanged frame while preserving movie/CPU-frame updates, output changes,
   restore handling and animated overlays. Gameplay acceptance remains incomplete.

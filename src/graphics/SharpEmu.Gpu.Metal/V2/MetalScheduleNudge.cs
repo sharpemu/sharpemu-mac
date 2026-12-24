@@ -26,18 +26,13 @@ internal sealed class MetalScheduleNudge : IDisposable
     private static readonly nint SelRelease = MetalNative.Selector("release");
 
     private readonly BlockingCollection<nint> _buffers = new(new ConcurrentQueue<nint>());
-    private readonly Thread _thread;
+    private readonly SharpEmu.HLE.Host.HostHelperThread _thread;
 
     internal const string ThreadName = "SharpEmu Metal v2 schedule nudge";
 
     public MetalScheduleNudge()
     {
-        _thread = new Thread(SharpEmu.HLE.Host.HostThreadLifetime.Tracked(ThreadName, Run).Invoke)
-        {
-            IsBackground = true,
-            Name = ThreadName,
-        };
-        _thread.Start();
+        _thread = SharpEmu.HLE.Host.HostHelperThread.Start(ThreadName, 1024 * 1024, Run);
     }
 
     /// <summary>Asks the driver to schedule a committed command buffer, without waiting.</summary>
@@ -61,8 +56,6 @@ internal sealed class MetalScheduleNudge : IDisposable
 
     private void Run()
     {
-        _ = SharpEmu.HLE.Host.HostThreadQualityOfService.TryApplyToCurrentThread(
-            SharpEmu.HLE.Host.HostThreadQos.UserInteractive);
         foreach (var buffer in _buffers.GetConsumingEnumerable())
         {
             // The wait autoreleases driver temporaries on a thread that has no pool.
@@ -81,6 +74,6 @@ internal sealed class MetalScheduleNudge : IDisposable
     public bool Stop()
     {
         _buffers.CompleteAdding();
-        return SharpEmu.HLE.Host.HostThreadLifetime.JoinOrReport(_thread, TimeSpan.FromSeconds(1));
+        return _thread.JoinOrReport(TimeSpan.FromSeconds(1));
     }
 }

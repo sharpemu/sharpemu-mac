@@ -29,8 +29,9 @@ internal sealed partial class MetalRenderHost
     internal static readonly bool CommandThreadEnabled =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_COMMAND_THREAD") != "0";
 
+    // The GPU worker waits for what this thread interprets. At the default class it queued behind the game's threads.
     private static readonly bool CommandThreadQosEnabled =
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_COMMAND_THREAD_QOS") == "1";
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_COMMAND_THREAD_QOS") != "0";
 
     // Items run in batches; completions and relay commands are taken between them.
     private const int CommandItemBatch = 256;
