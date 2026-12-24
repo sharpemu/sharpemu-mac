@@ -58,22 +58,70 @@ public static class ResidentImageBacking
             return false;
         }
 
-        destination.Clear();
+        // The kernel's own split of the work (#1264): only the gaps are cleared, and a large read is copied in parallel.
+        var pieces = new List<KernelMemoryCompatExports.SparseReadPiece>();
+        var filled = 0;
         var end = address + size;
         for (var chunk = address; chunk < end;)
         {
-            var next = Math.Min(end, (chunk & ~(PrtProbeBytes - 1)) + PrtProbeBytes);
-            if (backing.IsBackedRange(chunk, next - chunk) &&
-                !backing.TryReadBacking(chunk, destination.Slice((int)(chunk - address), (int)(next - chunk))))
+            var begin = chunk;
+            while (chunk < end && NextProbe(chunk, end) is var next && backing.IsBackedRange(chunk, next - chunk))
             {
-                return false;
+                chunk = next;
             }
 
-            chunk = next;
+            if (chunk > begin)
+            {
+                KernelMemoryCompatExports.AddSparsePieces(pieces, (int)(begin - address), (int)(chunk - begin), ref filled);
+            }
+
+            if (chunk < end)
+            {
+                chunk = NextProbe(chunk, end);
+            }
+        }
+
+        KernelMemoryCompatExports.AddSparsePieces(pieces, destination.Length, 0, ref filled);
+        if (!KernelMemoryCompatExports.TryRunSparsePieces(backing, address, destination, pieces))
+        {
+            return false;
         }
 
         Interlocked.Increment(ref _mirroredPrtReads);
         return true;
+    }
+
+    private static ulong NextProbe(ulong address, ulong end) =>
+        Math.Min(end, (address & ~(PrtProbeBytes - 1)) + PrtProbeBytes);
+
+    /// <summary>
+    /// Whether the range lies in a PRT aperture or the AMM area, in the process that has the kernel or in the split's GPU
+    /// process: what is not mapped there reads as zero (<see cref="TryRead(IGuestBackedSpace, ulong, Span{byte})"/>).
+    /// </summary>
+    public static bool IsPartlyResident(IGuestBackedSpace backing, ulong address, ulong size)
+    {
+        address = GuestVaHole.TranslateRange(address, size);
+        return KernelMemoryCompatExports.IsPrtBacking(backing, address, size) || PartiallyResidentRanges.MirrorContains(address, size);
+    }
+
+    /// <summary>Whether every byte of the range is mapped, at the address the kernel mapped it.</summary>
+    public static bool IsMapped(IGuestBackedSpace backing, ulong address, ulong size) =>
+        backing.IsBackedRange(GuestVaHole.TranslateRange(address, size), size);
+
+    /// <summary>Whether any page of a partly resident range is mapped.</summary>
+    public static bool HoldsMappedPage(IGuestBackedSpace backing, ulong address, ulong size)
+    {
+        address = GuestVaHole.TranslateRange(address, size);
+        var end = address + size;
+        for (var chunk = address; chunk < end; chunk = NextProbe(chunk, end))
+        {
+            if (backing.IsBackedRange(chunk, NextProbe(chunk, end) - chunk))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // The kernel's probe size for a partly backed mapping (KernelMemoryCompatExports.PrtResidencyProbeBytes).

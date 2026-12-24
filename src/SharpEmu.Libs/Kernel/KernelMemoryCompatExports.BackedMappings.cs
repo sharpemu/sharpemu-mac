@@ -147,9 +147,9 @@ public static partial class KernelMemoryCompatExports
         MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 4, 1, 4),
     };
 
-    private readonly record struct SparseReadPiece(int Offset, int Length, bool Backed);
+    internal readonly record struct SparseReadPiece(int Offset, int Length, bool Backed);
 
-    private static void AddSparsePieces(List<SparseReadPiece> pieces, int begin, int length, ref int filled)
+    internal static void AddSparsePieces(List<SparseReadPiece> pieces, int begin, int length, ref int filled)
     {
         Split(pieces, filled, begin, backed: false);
         Split(pieces, begin, begin + length, backed: true);
@@ -162,7 +162,7 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
-    private static unsafe bool TryRunSparsePieces(IGuestBackedSpace backing, ulong address, Span<byte> destination, List<SparseReadPiece> pieces)
+    internal static unsafe bool TryRunSparsePieces(IGuestBackedSpace backing, ulong address, Span<byte> destination, List<SparseReadPiece> pieces)
     {
         fixed (byte* pointer = destination)
         {
