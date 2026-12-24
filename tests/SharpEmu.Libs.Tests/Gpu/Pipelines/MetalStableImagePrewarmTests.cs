@@ -263,7 +263,7 @@ public sealed class MetalStableImagePrewarmTests : IDisposable
         Assert.NotNull(reloaded);
         var (record, code) = Assert.Single(reloaded.LoadedComputes());
         var compiler = new FakeShaderCompiler(Msl);
-        Assert.True(SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.TryCompileCompute(record, code, compiler, MetalLimits, out _, out var error), error);
+        Assert.True(SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.TryCompileCompute(record, code, compiler, MetalLimits, null, out _, out var error), error);
         var request = Assert.Single(compiler.Requests);
         Assert.Equal(SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.MaxComputeSharedMemoryBytes, request.MaxComputeSharedMemoryBytes);
         Assert.Equal(32768u, request.MaxComputeSharedMemoryBytes);
@@ -299,7 +299,7 @@ public sealed class MetalStableImagePrewarmTests : IDisposable
         var (record, code) = Assert.Single(reloaded.LoadedComputes());
         var other = new FakeShaderCompiler(Msl);
         Assert.False(SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.TryCompileCompute(record, code, other, stable ? default : MetalLimits,
-            out _, out var error));
+            null, out _, out var error));
         Assert.Empty(other.Requests);
         var stale = SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.ComputeStale;
         var failed = SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.ComputeFailed;
@@ -349,7 +349,7 @@ public sealed class MetalStableImagePrewarmTests : IDisposable
         Assert.NotNull(reloaded);
         var (record, code) = Assert.Single(reloaded.LoadedComputes());
         var compiler = new FakeShaderCompiler(Msl);
-        Assert.False(SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.TryCompileCompute(record, code, compiler, MetalLimits, out _, out var error));
+        Assert.False(SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.TryCompileCompute(record, code, compiler, MetalLimits, null, out _, out var error));
         Assert.StartsWith(ResourceMaterializer.FixedStorageTableMissing, error, StringComparison.Ordinal);
         Assert.Empty(compiler.Requests);
         var stale = SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.ComputeStale;

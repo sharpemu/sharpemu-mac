@@ -586,7 +586,8 @@ internal static class MetalStaticPrecompile
         {
             if (build.Compute is { } compute)
             {
-                if (MetalShaderPrewarm.TryCompileCompute(compute, build.ComputeCode!, compiler, stableImageLimits,
+                // No plan is kept: most programs found in the title's files are never dispatched by a session.
+                if (MetalShaderPrewarm.TryCompileCompute(compute, build.ComputeCode!, compiler, stableImageLimits, prepared: null,
                         out var compiled, out _) &&
                     compiled is MetalCompiledGuestShader metal)
                 {

@@ -18,12 +18,14 @@ public static class ShaderPrewarmCompiler
         // As the live request carries them (IShaderPipelineHost): every request field is part of the translation cache key,
         // so a prewarmed program built under other values misses the live one's translation.
         uint maxComputeSharedMemoryBytes = ShaderCompileRequest.OfflineComputeSharedMemoryBytes, bool subgroupVotesAsBallots = false,
-        bool roundingModeRteFloat32 = false) =>
+        bool roundingModeRteFloat32 = false,
+        // Where the session takes the decoded program and its plan from at first use (ShaderPrewarmList.Prepared).
+        PreparedComputePrograms? prepared = null) =>
         ShaderProgramCache.TryCompilePrewarm(record, code, compiler, sharedInt64Atomics, execGuardElision, signedZeroInfNanPreserve, out compiled, out layout, out error,
             hostWave64Supported, hostComputeSubgroup32, imageInt64Atomics, bindlessHeap: bindlessHeap, stableImageLimits: stableImageLimits,
             tableBlocks: tableBlocks, frontendOf: frontendOf, runtimeImageSwizzles: runtimeImageSwizzles,
             nonUniformSampledImageIndexing: nonUniformSampledImageIndexing, maxComputeSharedMemoryBytes: maxComputeSharedMemoryBytes,
-            subgroupVotesAsBallots: subgroupVotesAsBallots, roundingModeRteFloat32: roundingModeRteFloat32);
+            subgroupVotesAsBallots: subgroupVotesAsBallots, roundingModeRteFloat32: roundingModeRteFloat32, prepared: prepared);
 
     /// <summary>
     /// Translates a recorded graphics program through the shared plan, layout and request builders

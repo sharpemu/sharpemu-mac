@@ -129,10 +129,46 @@ public sealed class ComputePrewarmTranslationCacheTests : IDisposable
         Assert.Equal(2, CacheEntries().Length);
     }
 
-    private static void Session(ShaderPrewarmList list, uint threadsX = 64)
+    // The Metal prewarm (MetalShaderPrewarm.TryCompileCompute, as its workers call it) keeps the program and its plan for a
+    // session whose host answers what MetalRenderHost answers, and the session's own request has the key the prewarm stored
+    // the translation under: the first session takes the program and translates nothing, and one that plans for itself
+    // finds the same entry.
+    [Fact]
+    public void ASessionOnMetalTakesTheProgramTheMetalPrewarmPrepared()
+    {
+        var limits = MetalStableImagePrewarmTests.MetalLimits;
+        void AnswerAsMetal(FakePipelineHost host)
+        {
+            host.ComputeImageDescriptorLimits = limits;
+            host.GraphicsImageDescriptorLimits = limits;
+            host.MaxComputeSharedMemoryBytes = SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.MaxComputeSharedMemoryBytes;
+            host.SupportsBindlessHeap = SharpEmu.Gpu.Metal.V2.MetalRenderHost.BindlessHeapEnabled;
+            host.ShaderSignedZeroInfNanPreserveFloat32Supported = SharpEmu.Gpu.Metal.V2.MetalRenderHost.PrewarmSignedZeroInfNanPreserve;
+            host.RuntimeImageSwizzlesSupported = SharpEmu.Gpu.Metal.V2.MetalRenderHost.PrewarmRuntimeImageSwizzles;
+            host.NonUniformSampledImageIndexingEnabled = SharpEmu.Gpu.Metal.V2.MetalRenderHost.PrewarmNonUniformSampledImageIndexing;
+        }
+
+        var (record, code) = RecordedComputeProgram(AnswerAsMetal);
+        TranslationDiskCache.UseGameFolder(Path.Combine(_directory, "translations"), "test-stamp");
+        using var list = ShaderPrewarmList.Open(_directory) ?? throw new InvalidOperationException("The list did not reopen.");
+        Assert.True(SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.TryCompileCompute(record, code, new FakeShaderCompiler(Translate), limits,
+            list.Prepared, out _, out var error), error);
+        Assert.Equal(1, list.Prepared.Count);
+        Assert.Single(CacheEntries());
+
+        Session(list, answer: AnswerAsMetal);
+        Assert.Equal(0, list.Prepared.Count);
+        Assert.Single(CacheEntries());
+
+        Session(list, answer: AnswerAsMetal);
+        Assert.Single(CacheEntries());
+    }
+
+    private static void Session(ShaderPrewarmList list, uint threadsX = 64, Action<FakePipelineHost>? answer = null)
     {
         var guest = new PipelineTestGuest(Translate);
         guest.Host.ShaderPrewarm = list;
+        answer?.Invoke(guest.Host);
         guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.FormatLoadProgram);
         var cursor = 0u;
         guest.Programs.GetOrCompile(
@@ -182,12 +218,13 @@ public sealed class ComputePrewarmTranslationCacheTests : IDisposable
         return shader.Spirv;
     }
 
-    private (ComputePrewarmRecord Record, ShaderCodeCapture Code) RecordedComputeProgram()
+    private (ComputePrewarmRecord Record, ShaderCodeCapture Code) RecordedComputeProgram(Action<FakePipelineHost>? answer = null)
     {
         using (var list = ShaderPrewarmList.Open(_directory) ?? throw new InvalidOperationException("The list did not open."))
         {
             var guest = new PipelineTestGuest(Translate);
             guest.Host.ShaderPrewarm = list;
+            answer?.Invoke(guest.Host);
             guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.FormatLoadProgram);
             var cursor = 0u;
             guest.Programs.GetOrCompile(
