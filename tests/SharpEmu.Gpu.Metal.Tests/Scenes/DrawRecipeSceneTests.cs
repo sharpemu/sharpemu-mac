@@ -159,7 +159,7 @@ public sealed class DrawRecipeSceneTests(ITestOutputHelper output) : SceneTestBa
             Rig.WriteGuest(address, MemoryMarshal.AsBytes(texels.AsSpan()));
         }
 
-        private void Emit(ScenePm4 pm4, uint[] program, uint[] userData, uint vertices)
+        public void Emit(ScenePm4 pm4, uint[] program, uint[] userData, uint vertices)
         {
             State.VertexShader(Rig.Program(ScenePrograms.FetchVertex), Mesh);
             State.PixelShader(Rig.Program(program), userData);
@@ -541,42 +541,139 @@ public sealed class DrawRecipeSceneTests(ITestOutputHelper output) : SceneTestBa
         return rig.ReadImage(target, Size, Size);
     }
 
-    // SHARPEMU_DRAW_RECIPE_BENCH=1: the GPU worker's time to record a draw, in frames of 600 draws of which none has the
-    // programs of the one before it, off and on by turns. The command thread and the resolver get each frame 30 ms ahead, so
-    // no wait for a resolution is in it; the GPU's work is waited for outside the measurement.
+    // SHARPEMU_DRAW_RECIPE_BENCH=1: the instructions and cycles the GPU worker takes to record a draw, in frames of 600 draws
+    // of which none has the programs of the one before it. Counted for the worker's passes only, so neither the wait for the
+    // command thread nor other work on the machine is in it, which a clock shows as +-20%. The switch is flipped every few
+    // frames (off, on, on, off) and the medians of the frames are compared. Two kinds of frame: the plan's, whose draws
+    // sample one texture at most, and materials of eight textures behind a table. The command thread and the resolver get
+    // each frame 30 ms ahead, so no resolution is waited for; the GPU's work is waited for outside the measurement.
     [Fact]
     public void Bench()
     {
         if (Environment.GetEnvironmentVariable("SHARPEMU_DRAW_RECIPE_BENCH") != "1" || EngineReplayOff) return;
-        const int rounds = 150;
-        const int frames = 20;
-        double Arm(DrawRecipes.RecipeMode mode)
+        using var rig = CreateRig()!;
+        var world = new World(rig);
+        world.Texture = world.Tiled(0);
+        var submission = 1_000_000UL;
+        Compare("plan", world.Kinds.Length * 150, world.Frame(150));
+        var materials = new MaterialFrames(world);
+        Compare("materials", 600, materials.Frame(600));
+
+        void Compare(string name, int draws, ScenePm4 frame)
         {
-            DrawRecipes.Mode = mode;
-            using var rig = CreateRig()!;
-            var world = new World(rig);
-            world.Texture = world.Tiled(0);
-            var recording = new System.Diagnostics.Stopwatch();
-            for (var frame = -5; frame < frames; frame++)
+            const int repeats = 6;
+            const int framesPerArm = 10;
+            uint[] words = [.. frame.ToArray()];
+            var commands = rig.Memory.Upload<uint>(words, 256);
+            var times = new Dictionary<DrawRecipes.RecipeMode, List<(double Instructions, double Cycles)>> { [DrawRecipes.RecipeMode.Off] = [], [DrawRecipes.RecipeMode.On] = [] };
+            _ = DrawRecipes.TakeReport();
+            // The first repeats are the runtime's own warm-up.
+            for (var repeat = -3; repeat < repeats; repeat++)
             {
-                rig.Enqueue(world.Frame(rounds).ToArray());
-                Thread.Sleep(30);
-                if (frame == 0) _ = DrawRecipes.TakeReport();
-                if (frame >= 0) recording.Start();
-                rig.RecordPending();
-                recording.Stop();
-                rig.Drain();
+                DrawRecipes.RecipeMode[] order = [DrawRecipes.RecipeMode.Off, DrawRecipes.RecipeMode.On, DrawRecipes.RecipeMode.On, DrawRecipes.RecipeMode.Off];
+                foreach (var mode in order)
+                {
+                    DrawRecipes.Mode = mode;
+                    for (var index = 0; index < framesPerArm; index++)
+                    {
+                        rig.Host.CommandStream.EnqueueGraphics(commands, (uint)words.Length, submission++, null);
+                        Thread.Sleep(30);
+                        ulong instructions = 0, cycles = 0;
+                        rig.RecordPending(pass =>
+                        {
+                            var before = ThreadCounts();
+                            pass();
+                            var after = ThreadCounts();
+                            instructions += after.Instructions - before.Instructions;
+                            cycles += after.Cycles - before.Cycles;
+                        });
+                        rig.Drain();
+                        // The first frames after a flip learn the recipes.
+                        if (repeat >= 0 && index >= 2) times[mode].Add(((double)instructions / draws, (double)cycles / draws));
+                    }
+                }
             }
 
             Assert.Empty(rig.Fatals);
-            var us = recording.Elapsed.TotalMicroseconds / (frames * rounds * world.Kinds.Length);
-            Output.WriteLine($"{mode}: {us:F2} us/draw {DrawRecipes.TakeReport()}");
-            return us;
+            foreach (var (mode, values) in times)
+            {
+                Output.WriteLine($"{name} {mode} per draw: instructions {Spread(values.Select(value => value.Instructions))} cycles {Spread(values.Select(value => value.Cycles))} of {values.Count} frames");
+            }
+
+            Output.WriteLine($"{name} recipes: {DrawRecipes.TakeReport()}");
+        }
+    }
+
+    private static string Spread(IEnumerable<double> values)
+    {
+        double[] sorted = [.. values.Order()];
+        return FormattableString.Invariant($"median={sorted[sorted.Length / 2]:F0} p25={sorted[sorted.Length / 4]:F0} p75={sorted[sorted.Length * 3 / 4]:F0}");
+    }
+
+    // What this thread has run so far (THSC_CPI).
+    private static unsafe (ulong Instructions, ulong Cycles) ThreadCounts()
+    {
+        var counts = stackalloc ulong[2];
+        Assert.Equal(0, ReadThreadCounts(1, counts, 2 * sizeof(ulong)));
+        return (counts[0], counts[1]);
+    }
+
+    [DllImport("libSystem.dylib", EntryPoint = "thread_selfcounts")]
+    private static extern unsafe int ReadThreadCounts(uint type, void* counts, nuint size);
+
+    // Draws of three materials taking turns. Each samples eight textures whose descriptors, with their sampler, stand in a
+    // table of its own.
+    private sealed class MaterialFrames
+    {
+        private const int TexturesPerMaterial = 8;
+        private readonly World _world;
+        private readonly uint[][] _programs = [Material(0x0B0A0908), Material(0x0B08090A), Material(0x0B09080A)];
+        private readonly ulong[] _tables;
+
+        public MaterialFrames(World world)
+        {
+            _world = world;
+            var textures = Enumerable.Range(0, TexturesPerMaterial * _programs.Length).Select(index =>
+            {
+                var address = world.Rig.Memory.Allocate(TextureBytes, 0x10000);
+                world.Fill(address, 0xFF000000 | (uint)index);
+                return address;
+            }).ToArray();
+            _tables = [.. _programs.Select((_, material) => world.Rig.Memory.Upload<uint>(
+                [.. textures.Skip(material * TexturesPerMaterial).Take(TexturesPerMaterial).SelectMany(World.Tiled), .. Descriptors.Sampler()], 256))];
         }
 
-        _ = Arm(DrawRecipes.RecipeMode.On);
-        DrawRecipes.RecipeMode[] order = [DrawRecipes.RecipeMode.Off, DrawRecipes.RecipeMode.On, DrawRecipes.RecipeMode.On, DrawRecipes.RecipeMode.Off];
-        var times = order.Concat(order).Select(mode => (Mode: mode, Us: Arm(mode))).ToLookup(arm => arm.Mode, arm => arm.Us);
-        Output.WriteLine(string.Join(' ', times.Select(arm => $"{arm.Key}: mean={arm.Average():F2} min={arm.Min():F2} max={arm.Max():F2} us/draw")));
+        // MRT0 = the sum of eight 2D textures at PARAM0.xy, their T# at s[4:5] + 32 * i and one S# after them.
+        private static uint[] Material(uint export)
+        {
+            List<uint> code = [0xBEFC0310];                                          // s_mov_b32 m0, s16
+            for (var index = 0u; index < TexturesPerMaterial; index++)
+                code.AddRange([0xF40C0002 | ((16 + (8 * index)) << 6), 0xFA000000 | (32 * index)]); // s_load_dwordx8 s[16+8i:], s[4:5], 32i
+            code.AddRange([0xF4080002 | (80 << 6), 0xFA000000 | (32 * TexturesPerMaterial)]);       // s_load_dwordx4 s[80:83], s[4:5], 256
+            code.Add(0xBF8CC07F);                                                    // s_waitcnt lgkmcnt(0)
+            code.AddRange([0xC8080000, 0xC8090001, 0xC80C0100, 0xC80D0101]);         // v2, v3 = PARAM0.xy
+            for (var index = 0u; index < TexturesPerMaterial; index++)
+                code.AddRange([0xF0800F08, (20u << 21) | ((4 + (2 * index)) << 16) | ((8 + (4 * index)) << 8) | 2]); // image_sample v[8+4i:], v[2:3], s[16+8i:], s[80:83]
+            code.Add(0xBF8C3F70);                                                    // s_waitcnt vmcnt(0)
+            for (var index = 1u; index < TexturesPerMaterial; index++)
+                for (var channel = 8u; channel < 12; channel++)
+                    code.Add(0x06000100 | (channel << 17) | (channel << 9) | (channel + (4 * index))); // v_add_f32 vc, v(c+4i), vc
+            code.AddRange([0xF800180F, export, 0xBF810000]);                         // exp mrt0 ... done vm ; s_endpgm
+            return [.. code];
+        }
+
+        public ScenePm4 Frame(int draws)
+        {
+            var pm4 = new ScenePm4();
+            for (var draw = 0; draw < draws; draw++)
+            {
+                var material = draw % _programs.Length;
+                _world.State.ColorTarget(0, _world.Targets[0], Size, Size).Viewport(0, 0, Size, Size)
+                    .ScreenScissor(draw % 16 * 2, 0, (draw % 16 * 2) + 2, (int)Size);
+                _world.Emit(pm4, _programs[material], [0, 0, 0, 0, Descriptors.Lo(_tables[material]), Descriptors.Hi(_tables[material])], (uint)Quad.Length);
+            }
+
+            return pm4;
+        }
     }
 }

@@ -289,8 +289,11 @@ internal sealed unsafe class SceneRig : IDisposable
     /// <summary>One pass of the worker loop (the command thread starts on the first).</summary>
     public void Step() => RunWorkerStep();
 
-    /// <summary>Records all queued packets without waiting for their GPU work to finish.</summary>
-    public void RecordPending()
+    /// <summary>
+    /// Records all queued packets without waiting for their GPU work to finish. around: runs each pass of the worker, for a
+    /// measurement without the wait for the command thread between them.
+    /// </summary>
+    public void RecordPending(Action<Action>? around = null)
     {
         var recorded = 0;
         if (!Host.CommandStream.TryEnqueueControlBarrier(
@@ -301,7 +304,15 @@ internal sealed unsafe class SceneRig : IDisposable
         {
             if (DateTime.UtcNow > deadline || Volatile.Read(ref recorded) < 0)
                 throw new TimeoutException("The scene's recording barrier did not finish.");
-            RunWorkerStep();
+            if (around is null)
+            {
+                RunWorkerStep();
+            }
+            else
+            {
+                around(RunWorkerStep);
+            }
+
             Thread.Yield();
         } while (Volatile.Read(ref recorded) != 1 || Host.CommandThreadHasWork || _relay.HasPendingCommands);
     }
