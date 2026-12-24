@@ -226,7 +226,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         restoreMask = uint.MaxValue;
         var kept = _inPlace;
         if (!kept.Valid || !token.IsActive || token != kept.Token || ImageClearTrace.Enabled ||
-            state.PixelActive != kept.PixelActive || state.ColorCount != kept.FoundCount || state.DepthResolved != kept.DepthResolved)
+            state.ColorCount != kept.FoundCount || state.DepthResolved != kept.DepthResolved)
         {
             return countMiss && NoteInPlaceMiss(
                 !kept.Valid ? InPlaceMiss.Dropped :
@@ -247,7 +247,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         {
             return (record.TargetVersion == kept.TargetVersion &&
                     (wideReuse ||
-                     (record.ContextStamp == kept.ContextStamp && record.DynamicStamp == kept.DynamicStamp &&
+                     (state.PixelActive == kept.PixelActive &&
+                      record.ContextStamp == kept.ContextStamp && record.DynamicStamp == kept.DynamicStamp &&
                       state.Programs?.Vertex.Id == kept.VertexProgram && state.Programs?.Pixel.Id == kept.PixelProgram))) ||
                 (countMiss && NoteInPlaceMiss(record.TargetVersion != kept.TargetVersion ? InPlaceMiss.TargetVersion : InPlaceMiss.Programs));
         }
@@ -461,8 +462,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private void KeepTargets(ResolvedDraw record, ref DrawState state)
     {
         var kept = _inPlace;
-        kept.Token = _host.DrawScope;
-        kept.Valid = kept.Token.IsActive;
+        // Images found for another scope stand in this one only while they are still the ones the cache holds: a lookup of
+        // the draw's own bindings can have replaced a target since (HoldsImage).
+        var token = _host.DrawScope;
+        kept.Valid = token.IsActive && (token == kept.Token || HoldsFoundTargets());
+        kept.Token = token;
         kept.DroppedBy = kept.Valid ? InPlaceDrop.None : InPlaceDrop.NoPass;
         kept.ContextStamp = record.ContextStamp;
         kept.DynamicStamp = record.DynamicStamp;
@@ -523,6 +527,17 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         return false;
+    }
+
+    private bool HoldsFoundTargets()
+    {
+        var kept = _inPlace;
+        for (var index = 0; index < kept.FoundCount; index++)
+        {
+            if (!_host.HoldsImage(kept.Found[index])) return false;
+        }
+
+        return !kept.DepthResolved || _host.HoldsImage(kept.FoundDepth);
     }
 
     private void BeginDrawRendering(ref DrawState state, bool reusedAttachments)

@@ -176,6 +176,8 @@ internal static class TranslationDiskCache
     // each is translated again and its entry replaced.
     internal static long RejectedEntries => Interlocked.Read(ref _rejectedEntries);
 
+    internal static bool AddressInKey => _addressInKey;
+
     // Translations taken from disk, and translations the cache took part in that were not on disk.
     internal static long Loads => Interlocked.Read(ref _loads);
 

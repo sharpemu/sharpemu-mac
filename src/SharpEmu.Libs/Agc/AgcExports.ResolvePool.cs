@@ -50,6 +50,7 @@ public static partial class AgcExports
         public ResolvedDraw? Record;
         public PendingMark[]? PredictedMarks;
         public HeldWriterTemplates.Template? PredictedFrom;
+        public Gpu.Direct.DirectCandidate? Candidate;
         // The sequence of the deferred draw right before this one when no register was written between them, or 0.
         public long RepeatOf;
         public string? SerialReason;
@@ -109,6 +110,7 @@ public static partial class AgcExports
             Record = null;
             PredictedMarks = null;
             PredictedFrom = null;
+            Candidate = null;
             RepeatOf = 0;
             SerialReason = null;
             Failure = null;
@@ -136,7 +138,7 @@ public static partial class AgcExports
     private static long _poolAllocated;
     private static readonly ConcurrentDictionary<string, long> _deferredSerialReasons = new();
 
-    private static readonly long[] _workerShadowSources = new long[3];
+    private static readonly long[] _workerShadowSources = new long[4];
 
     internal static void NoteWorkerShadowRead(int source)
     {
@@ -227,7 +229,7 @@ public static partial class AgcExports
         }
 
         private void DeferDraw(ResolvePool pool, ulong submitId, RegisterBanks banks, bool indexed, in DrawIndexedArguments indexedArguments, in DrawAutoArguments autoArguments,
-            uint[]? offsets = null, PendingMark[]? predicted = null, HeldWriterTemplates.Template? template = null)
+            uint[]? offsets = null, PendingMark[]? predicted = null, HeldWriterTemplates.Template? template = null, Gpu.Direct.DirectCandidate? candidate = null)
         {
             var work = _spareDeferred.TryDequeue(out var spare) ? spare : new DeferredDraw();
             work.CaptureBanks(banks, ref _ownedSnapshotSlots);
@@ -236,6 +238,7 @@ public static partial class AgcExports
             work.IndexedArguments = indexedArguments;
             work.AutoArguments = autoArguments;
             work.IndirectOffsets = offsets;
+            work.Candidate = candidate;
             work.Sequence = Sink!.EnqueueDeferred(work, isDraw: true);
             if (predicted is not null)
             {
@@ -329,7 +332,7 @@ public static partial class AgcExports
                     ShaderProgramCache.SpeculativeResolve = true;
                     try
                     {
-                        draw.Record = CaptureDraw(_executor, _sink, draw);
+                        draw.Record = owner.CaptureDraw(_executor, _sink, draw);
                         if (draw.Record is null) draw.SerialReason = "slice resolve produced no draw";
                     }
                     finally
@@ -357,7 +360,7 @@ public static partial class AgcExports
             }
         }
 
-        private static ResolvedDraw? CaptureDraw(RenderExecutor executor, CapturingSink sink, DeferredDraw work)
+        private ResolvedDraw? CaptureDraw(RenderExecutor executor, CapturingSink sink, DeferredDraw work)
         {
             sink.Sequence = work.Sequence;
             sink.Draw = null;
@@ -372,6 +375,8 @@ public static partial class AgcExports
             {
                 executor.DrawAuto(work.SubmitId, work.Banks, in work.AutoArguments);
             }
+
+            CompleteDirect(ref work.Candidate, sink.Draw, executor);
             return sink.Draw;
         }
 
@@ -442,7 +447,7 @@ public static partial class AgcExports
         };
 
         private bool ValidateDeferredReads(DeferredDraw deferred) =>
-            deferred.FrontendImageVersion == _pipelines!.FrontendImageVersion && _host.ValidateWorkerReads(deferred.Reads);
+            deferred.FrontendImageVersion == _pipelines!.FrontendImageVersion && _host.ValidateWorkerReads(deferred.Reads, deferred.Sequence);
 
         private void ReturnDraw(DeferredDraw deferred)
         {
@@ -529,6 +534,7 @@ public static partial class AgcExports
             }
 
             if (RenderPhaseProfile.Enabled) Interlocked.Add(ref _deferredSerialTicks, Stopwatch.GetTimestamp() - started);
+            CompleteDirect(ref deferred.Candidate, sink.Draw, executor);
             return sink.Draw ?? throw _host.Fatal("The serial resolve of a deferred draw produced no draw.");
         }
 
@@ -684,6 +690,7 @@ public static partial class AgcExports
                     if (worker.Executor.TryRepeatIndexed(worker.Template, work.SubmitId, work.Banks, in work.IndexedArguments))
                     {
                         work.Record = worker.Sink.Draw;
+                        _owner.CompleteDirect(ref work.Candidate, work.Record, worker.Executor);
                         work.FrontendImageVersion = worker.TemplateFrontendVersion;
                         if (RenderPhaseProfile.Enabled)
                             Diagnostics.ItemCostTally.Note(work.CostKind, Diagnostics.ItemCostTally.Resolve, Stopwatch.GetTimestamp() - started);
@@ -714,7 +721,7 @@ public static partial class AgcExports
                 host.BeginWorkerResolve(work.Sequence, work.Reads);
                 try
                 {
-                    work.Record = CaptureDraw(worker.Executor, worker.Sink, work);
+                    work.Record = _owner.CaptureDraw(worker.Executor, worker.Sink, work);
                 }
                 catch (SerialResolveRequiredException serial)
                 {

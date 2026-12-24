@@ -454,6 +454,11 @@ public static partial class ImageRequestBuilders
                 SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.NullFmaskOneFragment);
             return NullTextureResolution(shape);
         }
+        if (GuestPixelFormats.HostFormat(GuestPixelFormats.RemapTextureFormat(format)) == GpuFormat.Undefined)
+        {
+            throw InvalidDescriptor($"The guest texture format has no host format: format={(uint)format}.");
+        }
+
         var surfaceFormat = GuestSurfaceFormats.SurfaceFormat(format);
         var shaderConversion = surfaceFormat.ConversionFormat != GuestPixelFormat.Invalid;
         var volume = type == GuestImageType.Color3D;

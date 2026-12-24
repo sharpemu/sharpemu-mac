@@ -229,6 +229,8 @@ public static partial class PerfOverlay
         Overlay.OverlayTelemetry.RecordDraw();
     }
 
+    internal static void RecordDraws(int count) => _drawsInWindow.Add(count);
+
     public static void SetGuestCacheStatistics(ulong bufferBytes, ulong imageBytes, int liveDeviceAllocations, int peakDeviceAllocations)
     {
         Interlocked.Exchange(ref _guestBufferCacheBytes, checked((long)bufferBytes));

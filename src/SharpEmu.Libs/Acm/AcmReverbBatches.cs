@@ -453,6 +453,7 @@ internal sealed class AcmReverbBatches
 
     private void RunWorker()
     {
+        SharpEmu.HLE.Host.HostLaneReservation.ApplyToGuestThread();
         foreach (var batch in _queue!.GetConsumingEnumerable())
         {
             if (Volatile.Read(ref batch.Claimed) == 0 && Complete(batch))

@@ -111,15 +111,20 @@ public sealed class AgcGeometrySnapshotValidationTests
         Assert.Empty(alias);
     }
 
+    // The prepass does not evaluate the predicate: a register write that execution skips is captured, so the draw's snapshot
+    // no longer matches the executed registers. A key outside the export programs' windows, the overflow key among them, is
+    // no part of a snapshot and is not kept.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void CaptureRetainsOverflowShaderKeysEvenWhenExecutionSkipsTheWrite(bool indirect)
+    [InlineData(false, UserDataRegister, true)]
+    [InlineData(true, UserDataRegister, true)]
+    [InlineData(false, uint.MaxValue, false)]
+    [InlineData(true, uint.MaxValue, false)]
+    public void CaptureKeepsAWriteThatExecutionSkips(bool indirect, uint register, bool captures)
     {
         const ulong table = PredicateAddress + 0x100;
         uint[] write = indirect
             ? [Pm4Header(5, PacketOpcode.SetShaderRegisterIndirect), unchecked((uint)table), (uint)(table >> 32), 0, 1]
-            : SetShaderRegister(uint.MaxValue, 0);
+            : SetShaderRegister(register, 0);
         var (memory, dwords, _) = WriteStream(
             ConditionalExecute(PredicateAddress, (uint)write.Length), write,
             IndexType(0), DrawIndex2(IndexAddress));
@@ -127,13 +132,13 @@ public sealed class AgcGeometrySnapshotValidationTests
         zero.Clear();
         Assert.True(memory.TryWrite(PredicateAddress, zero));
         Span<byte> entry = stackalloc byte[8];
-        BinaryPrimitives.WriteUInt32LittleEndian(entry, uint.MaxValue);
+        BinaryPrimitives.WriteUInt32LittleEndian(entry, register);
         BinaryPrimitives.WriteUInt32LittleEndian(entry[4..], 0);
         Assert.True(memory.TryWrite(table, entry));
         SubmitDriver(memory, dwords);
         var captured = AgcExports.GetGeometryCaptureRegistersForTests(memory);
-        var key = indirect ? uint.MaxValue & ~0x7000_0000u : uint.MaxValue;
-        Assert.True(captured.TryGetValue(key, out var value));
+        var key = indirect ? register & ~0x7000_0000u : register;
+        Assert.Equal(captures, captured.TryGetValue(key, out var value));
         Assert.Equal(0u, value);
         var executed = AgcExports.GetExecutedShaderRegistersForTests(memory);
         Assert.False(executed.ContainsKey(key));

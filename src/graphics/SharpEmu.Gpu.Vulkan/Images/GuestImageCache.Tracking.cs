@@ -311,6 +311,11 @@ public sealed partial class GuestImageCache
             return;
         }
 
+        if (image.UnwatchedLayers is { Any: true } unwatched)
+        {
+            WatchLayers(image, unwatched);
+        }
+
         var imageBegin = image.WatchedRange.Address;
         var imageEnd = image.WatchedRange.End;
         if (imageBegin == image.WatchBegin && imageEnd == image.WatchEnd)
@@ -399,7 +404,11 @@ public sealed partial class GuestImageCache
         var size = image.WatchEnd - image.WatchBegin;
         image.WatchBegin = 0;
         image.WatchEnd = 0;
-        if (size != 0)
+        if (image.UnwatchedLayers is { Any: true } unwatched)
+        {
+            UnwatchRemainingLayers(image, unwatched);
+        }
+        else if (size != 0)
         {
             _pages.RemoveWatch(address, size, blockReads: false);
         }
@@ -622,6 +631,11 @@ public sealed partial class GuestImageCache
             covered = true;
             if (owner.WatchedOverlaps(address, size))
             {
+                if (TryInvalidateLayers(owner, address, size))
+                {
+                    continue;
+                }
+
                 owner.InvalidateCpuWrite(address, size);
                 UnwatchImage(imageIdentifier);
                 continue;
@@ -1064,7 +1078,8 @@ public sealed partial class GuestImageCache
             FindImagesInRange(address, size, pageOverlap: false, includeParked: true).Count == 0;
     }
 
-    // The guest unmapped the range: drop its metadata and every image in it without a readback.
+    // The guest unmapped the range: drop its metadata and every image in it without a readback. A sparse array that still has
+    // other layers mapped stays, and only the layers in the range are read again.
     void IGuestImageStore.Unregister(ulong address, ulong size)
     {
         if (!IsValidRange(address, size))
@@ -1103,7 +1118,7 @@ public sealed partial class GuestImageCache
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false, includeParked: true))
         {
             var owner = _slots.TryGet(imageIdentifier);
-            if (owner == null)
+            if (owner == null || TryKeepOtherLayers(owner, address, size))
             {
                 continue;
             }

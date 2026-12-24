@@ -258,6 +258,8 @@ public interface IRenderHost
 
     void BindRenderTarget(ResourceSlotIdentifier image);
 
+    bool HoldsImage(ResourceSlotIdentifier image) => true;
+
     void ResetBindings();
 
     // Finds the image again when it changed, makes the view and resolves a metadata clear.
@@ -615,6 +617,9 @@ public interface IRenderHost
     BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
         ReadOnlySpan<int> physicalAxisOfLogical) => default;
 
+    internal BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
+        ReadOnlySpan<int> physicalAxisOfLogical, DispatchChain chain) => GuardIndirectDispatch(arguments, argumentsAddress, physicalAxisOfLogical);
+
     // Executes vkCmdDispatchIndirect from pre-guarded scratch arguments.
     void DispatchIndirect(BufferBinding arguments) =>
         throw new NotSupportedException("The render host does not dispatch from indirect arguments.");
@@ -807,6 +812,8 @@ public interface IRenderHost
     bool TryPostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) => false;
 
     void NoteGpuWordCopy(ulong destination, ulong size) { }
+    bool MirrorsDeviceCopy(ulong destination, ulong source, ulong size) => false;
+    void MirrorDeviceCopy(ulong destination, ulong source, ulong size) { }
     void PrepareMaskedHtileDepthClear(ulong address, ulong size) { }
     void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth) { }
 
