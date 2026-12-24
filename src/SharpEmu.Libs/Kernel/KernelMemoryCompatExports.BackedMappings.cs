@@ -145,6 +145,7 @@ public static partial class KernelMemoryCompatExports
     private static readonly ParallelOptions SparseReadOptions = new()
     {
         MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 4, 1, 4),
+        TaskScheduler = SharpEmu.HLE.Host.HostWorkScheduler.Shared,
     };
 
     internal readonly record struct SparseReadPiece(int Offset, int Length, bool Backed);
