@@ -1863,6 +1863,67 @@ public sealed partial class BlockedWindowExecutionTests
         });
 
     /// <summary>
+    /// A title maps memory at a hint inside the window, writes code there, makes it executable and calls it, as a JIT
+    /// does. The code uses its own constants, calls and memory in the window, and a second address of itself.
+    /// </summary>
+    [Fact]
+    public Task CodeTheTitleMadeExecutableInTheWindowRuns() =>
+        InWorker(nameof(CodeTheTitleMadeExecutableInTheWindowRuns), guest =>
+        {
+            const ulong size = 0x10000;
+            var code = guest.MapAtHint(0x15_0000_0000, size);
+            Assert.Equal(0x15_0000_0000UL, code);
+            var data = guest.MapFixed(0x16_0000_0000, size);
+            var bytes = Guest.Assemble(c =>
+            {
+                var constant = c.CreateLabel();
+                var callee = c.CreateLabel();
+                c.push(rbx);
+                c.mov(rbx, rdi);
+                c.mov(rax, __qword_ptr[constant]);
+                c.mov(__qword_ptr[rbx], rax);
+                c.call(callee);
+                c.mov(rcx, code + 0x800); // by the address the title knows
+                c.call(rcx);
+                c.pop(rbx);
+                c.ret();
+                c.Label(ref callee);
+                c.add(rax, __qword_ptr[rbx]);
+                c.ret();
+                c.Label(ref constant);
+                c.dq(0x1111);
+            }, code);
+            Assert.True(guest.Memory.TryWrite(code, bytes));
+            Assert.True(guest.Memory.TryWrite(code + 0x800, Guest.Assemble(c => { c.add(rax, rsi); c.ret(); }, code + 0x800)));
+            guest.Protect(code, size, 0x35);
+            var caller = guest.Emit(c =>
+            {
+                c.push(rbx);
+                c.mov(rax, rdx);
+                c.call(rax);
+                c.pop(rbx);
+                c.ret();
+            });
+            for (var call = 1UL; call <= 3; call++)
+            {
+                Assert.Equal(0x2222UL + call, guest.Call(caller, data, call, code));
+            }
+
+            Assert.Equal(0x1111UL, guest.Read(data));
+            Assert.Equal(6, guest.Backend.WindowCodeEntries);
+        });
+
+    /// <summary>What the title did not make executable does not run at the twin either.</summary>
+    [Fact]
+    public Task MemoryInTheWindowThatIsNotExecutableDoesNotRun() =>
+        DiesInWorker(nameof(MemoryInTheWindowThatIsNotExecutableDoesNotRun), guest =>
+        {
+            var window = guest.MapFixed(0x15_0000_0000, 0x10000);
+            Assert.True(guest.Memory.TryWrite(window, new byte[] { 0x31, 0xC0, 0xC3 })); // xor eax, eax; ret
+            guest.Call(guest.Emit(c => c.jmp(rdi)), window);
+        });
+
+    /// <summary>
     /// An import's arguments past the sixth are on the stack, and where they start a new page the emulator asks whether
     /// it can read them. Code on a stack in the window has RSP at the twin, so that is the address it asks by.
     /// </summary>
@@ -2315,7 +2376,7 @@ public sealed partial class BlockedWindowExecutionTests
             static void Set(Assembler c, Register register, ulong value) => c.AddInstruction(Instruction.Create(Code.Mov_r64_imm64, register, value));
         }
 
-        private static byte[] Assemble(Action<Assembler> emit, ulong address)
+        internal static byte[] Assemble(Action<Assembler> emit, ulong address)
         {
             var assembler = new Assembler(64);
             emit(assembler);
@@ -2355,6 +2416,15 @@ public sealed partial class BlockedWindowExecutionTests
             return _kernel.Map(offset, size, address);
         }
 
+        /// <summary>A map call without the fixed flag; returns where the memory is.</summary>
+        public ulong MapAtHint(ulong hint, ulong size)
+        {
+            var offset = _direct;
+            _direct += size;
+            _kernel.Allocate(offset, size);
+            return KernelBlockedWindowTests.MapAtHint(_kernel, hint, size, offset, alignment: 0);
+        }
+
         public void BatchMapFixed(ulong address, ulong size)
         {
             var offset = _direct;
@@ -2363,7 +2433,7 @@ public sealed partial class BlockedWindowExecutionTests
             KernelBlockedWindowTests.BatchMapOne(_kernel, address, offset, size);
         }
 
-        public void Protect(ulong address, ulong size) => KernelBlockedWindowTests.Protect(_kernel, address, size, 0x33);
+        public void Protect(ulong address, ulong size, int protection = 0x33) => KernelBlockedWindowTests.Protect(_kernel, address, size, protection);
 
         public ulong Read(ulong address)
         {

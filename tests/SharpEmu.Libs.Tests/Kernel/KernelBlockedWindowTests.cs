@@ -314,7 +314,8 @@ public sealed class KernelBlockedWindowTests : IDisposable
     }
 
     /// <summary>A map call that names a place without insisting on it: no fixed flag.</summary>
-    private static ulong MapAtHint(BackedKernelMemory test, ulong hint, ulong size, ulong offset, bool flexible = false)
+    internal static ulong MapAtHint(BackedKernelMemory test, ulong hint, ulong size, ulong offset, bool flexible = false,
+        ulong alignment = 0x20_0000)
     {
         Assert.True(test.Context.TryWriteUInt64(test.Output, hint));
         test.Context[CpuRegister.Rdi] = test.Output;
@@ -322,7 +323,7 @@ public sealed class KernelBlockedWindowTests : IDisposable
         test.Context[CpuRegister.Rdx] = 0x33;
         test.Context[CpuRegister.Rcx] = 0;
         test.Context[CpuRegister.R8] = offset;
-        test.Context[CpuRegister.R9] = flexible ? 0 : 0x20_0000UL;
+        test.Context[CpuRegister.R9] = flexible ? 0 : alignment;
         var result = flexible
             ? KernelMemoryCompatExports.KernelMapFlexibleMemory(test.Context)
             : KernelMemoryCompatExports.KernelMapDirectMemory(test.Context);
@@ -381,6 +382,23 @@ public sealed class KernelBlockedWindowTests : IDisposable
         // Half in the reservation, half past its end: not free as a whole.
         var moved = MapAtHint(test, reserved + 0xF0_0000, 0x20_0000, offset: 0x20_0000);
         Assert.True(moved >= GuestAddressWindow.End, $"0x{moved:X}");
+    }
+
+    // Its bytes would be in two places, half at the twins and half at their own address: code that runs across the edge
+    // with one pointer would read something else there.
+    [NativeX64Theory]
+    [InlineData(GuestAddressWindow.Start - 0x20_0000)]
+    [InlineData(GuestAddressWindow.End - 0x20_0000)]
+    public void AHintAcrossAnEdgeOfTheWindowIsPlacedAboveIt(ulong hint)
+    {
+        if (!Supported) return;
+        using var test = new BackedKernelMemory();
+        test.Allocate(0, 0x80_0000);
+        var moved = MapAtHint(test, hint, 0x40_0000, offset: 0);
+        Assert.True(moved >= GuestAddressWindow.End, $"0x{moved:X}");
+        // Up to the edge it is served.
+        var last = GuestAddressWindow.End - 0x20_0000;
+        Assert.Equal(last, MapAtHint(test, last, 0x20_0000, offset: 0x40_0000));
     }
 
     // A reservation holds no memory yet: what a title maps in it later names its own address, so it is still placed

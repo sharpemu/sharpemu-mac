@@ -165,7 +165,7 @@ public static partial class KernelMemoryCompatExports
             var space = ResolveBackingSpace(ctx);
             if (space is null ||
                 !TrySelectReplacingBackingAddress(space, IsAligned(hint, OrbisPageSize) ? hint : 0, jit.Length,
-                    OrbisPageSize, 0, out var address, out var replaced, windowHint: false)) // no code runs in the window
+                    OrbisPageSize, 0, out var address, out var replaced, windowHint: false)) // code in the window runs, but each way in faults
                 return MemoryNoSpace;
             if (!space.TryMapBacked(address, jit.Length, jit.Offset, mode, out _))
             {

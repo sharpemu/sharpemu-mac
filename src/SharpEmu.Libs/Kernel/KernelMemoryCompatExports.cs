@@ -4181,7 +4181,7 @@ public static partial class KernelMemoryCompatExports
             return MemoryNoSpace;
         var space = ResolveBackingSpace(ctx);
         if (space is null || !TrySelectReplacingBackingAddress(space, requested, length, alignment, flags, out var address, out var replaced,
-                searchBase: GuestPlacementBase(ctx), windowHint: (mode & GuestPageProtection.Execute) == 0)) // no code runs in the window
+                searchBase: GuestPlacementBase(ctx), windowHint: (mode & GuestPageProtection.Execute) == 0)) // code in the window runs, but each way in faults
             return MemoryNoSpace;
         // The replaced bytes stay owned (and untouched) while the new mapping is made, so a
         // failure can restore them intact; only a pool too full for both gives them up first.

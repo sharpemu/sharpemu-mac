@@ -205,7 +205,8 @@ internal static class GuestVaHole
         // Each step only moves forward over a finite span, so this ends.
         while (true)
         {
-            if (SkipsSearch && Overlaps(desired, length))
+            // The translated window starts a little below the host's guard, and a range across that edge is in two places.
+            if (SkipsSearch && (Overlaps(desired, length) || (desired < End && !GuestAddressWindow.IsContiguous(desired, length))))
                 desired = End;
             else if (avoidShadow && Relocates && OverlapsShadow(desired, length))
                 desired = unchecked(End + Shift);

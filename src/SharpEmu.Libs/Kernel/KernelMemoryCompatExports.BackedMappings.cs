@@ -672,13 +672,15 @@ public static partial class KernelMemoryCompatExports
     }
 
     // The search goes around the window (GuestVaHole), so a hint that names a free place in it is served here: held
-    // like a fixed request that replaces nothing but a reservation of the title's own. False leaves it to the search.
+    // like a fixed request that replaces nothing but a reservation of the title's own. False leaves it to the search,
+    // as for a hint across an edge of the window, whose bytes would be in two places.
     private static bool TryGrantWindowHint(IGuestBackedSpace space, ulong requested, ulong length, ulong alignment,
         bool reuseReservation, out MappedRegion[] replaced)
     {
         replaced = [];
         if (requested == 0 || !GuestVaHole.GrantsMappingHint || !GuestVaHole.Overlaps(requested, length) ||
-            requested % alignment != 0 || length > UserAddressLimit || requested > UserAddressLimit - length)
+            requested % alignment != 0 || length > UserAddressLimit || requested > UserAddressLimit - length ||
+            !GuestAddressWindow.IsContiguous(requested, length))
             return false;
         var regions = GetMappingSlices(requested, length);
         if (regions.Length != 0 && !(reuseReservation && regions.All(region => region.IsReserved) &&
