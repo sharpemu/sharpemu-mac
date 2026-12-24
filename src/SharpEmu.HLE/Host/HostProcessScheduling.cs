@@ -93,13 +93,18 @@ public static unsafe partial class HostProcessScheduling
         uint count = 1;
         var isDefault = 0;
         var result = task_policy_get(CurrentTask, TaskCategoryPolicy, &role, &count, &isDefault);
-        return result != 0 || role is not (TaskUnspecified or TaskNonUiApplication) ? result : SetRole(TaskDefaultApplication);
+        if (result != 0 || !IgnoresClasses(role))
+        {
+            return result;
+        }
+
+        role = TaskDefaultApplication;
+        return task_policy_set(CurrentTask, TaskCategoryPolicy, &role, 1);
     }
 
-    /// <summary>For tests: what AppKit does to a process without a window.</summary>
-    internal static int LoseApplicationRole() => SetRole(TaskNonUiApplication);
-
-    private static int SetRole(int role) => task_policy_set(CurrentTask, TaskCategoryPolicy, &role, 1);
+    /// <summary>Whether macOS runs every thread of a process in <paramref name="role"/> at the default priority, whatever
+    /// class it has. Only the system can give the second of the two.</summary>
+    internal static bool IgnoresClasses(int role) => role is TaskUnspecified or TaskNonUiApplication;
 
     /// <summary>The base priority a new thread of <paramref name="qos"/> runs at, -1 when it cannot be told.</summary>
     internal static int MeasureBasePriority(HostThreadQos qos)

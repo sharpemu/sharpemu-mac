@@ -60,24 +60,15 @@ public sealed class HostProcessSchedulingTests
         Assert.True(initiated > normal, $"initiated {initiated}, default {normal}");
     }
 
-    // A role was set, so the process counted as having one, and its threads were left where the build beside it runs.
-    [Fact]
-    public void ARoleWithoutAnInterfaceIsReplaced()
-    {
-        if (!OperatingSystem.IsMacOS())
-        {
-            return;
-        }
-
-        Assert.Equal(0, HostProcessScheduling.LoseApplicationRole());
-        Assert.Equal(HostProcessScheduling.MeasureBasePriority(HostThreadQos.Default),
-            HostProcessScheduling.MeasureBasePriority(HostThreadQos.UserInitiated));
-        var (initiated, normal) = WithRole(static () => (
-                HostProcessScheduling.MeasureBasePriority(HostThreadQos.UserInitiated),
-                HostProcessScheduling.MeasureBasePriority(HostThreadQos.Default)),
-            static measured => measured.Item1 > measured.Item2);
-        Assert.True(initiated > normal, $"initiated {initiated}, default {normal}");
-    }
+    // The roles of <mach/task_policy.h>. The one for no interface was taken for a role that is good enough.
+    [Theory]
+    [InlineData(0, true)] // unspecified
+    [InlineData(1, false)] // the application in front
+    [InlineData(2, false)] // another one with a window
+    [InlineData(6, true)] // without an interface: what AppKit makes of a process without a window
+    [InlineData(7, false)] // "default application", the one it takes
+    public void ARoleWithoutEffectIsReplaced(int role, bool replaced) =>
+        Assert.Equal(replaced, HostProcessScheduling.IgnoresClasses(role));
 
     [Theory]
     [InlineData(37, "[SCHED][INFO] game process: user-initiated threads run at priority 37.")]
