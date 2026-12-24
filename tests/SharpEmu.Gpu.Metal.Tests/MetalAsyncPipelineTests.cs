@@ -217,11 +217,13 @@ public sealed class MetalAsyncPipelineTests(ITestOutputHelper output) : SceneTes
 
     // With the pool busy, the compile is still queued when the draw needs it, and runs off the worker.
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public void AGuestStoreIsServedWhileADrawWaitsForItsLibraryCompile(bool poolBusy, bool deferred)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    public void AGuestStoreIsServedWhileADrawWaitsForItsLibraryCompile(bool poolBusy, bool deferred, bool looksAhead)
     {
         using var rig = CreateRig();
         if (rig is null) return;
@@ -229,7 +231,7 @@ public sealed class MetalAsyncPipelineTests(ITestOutputHelper output) : SceneTes
         using var poolFree = new ManualResetEventSlim(false);
         try
         {
-            StoreWhileADrawWaitsForItsLibraryCompile(rig, poolBusy, poolFree);
+            StoreWhileADrawWaitsForItsLibraryCompile(rig, poolBusy, looksAhead, poolFree);
         }
         finally
         {
@@ -237,11 +239,13 @@ public sealed class MetalAsyncPipelineTests(ITestOutputHelper output) : SceneTes
         }
     }
 
-    private static void StoreWhileADrawWaitsForItsLibraryCompile(SceneRig rig, bool poolBusy, ManualResetEventSlim poolFree)
+    private static void StoreWhileADrawWaitsForItsLibraryCompile(SceneRig rig, bool poolBusy, bool looksAhead, ManualResetEventSlim poolFree)
     {
         const uint size = 16;
-        // Every draw waits for its pipeline.
-        rig.Host.AsynchronousGraphics = false;
+        // Every draw waits for its pipeline. The worker looks ahead while it waits only where pipelines compile elsewhere; a
+        // draw may then find out that it waits only inside its preparation, where nothing is served, so a dispatch waits here.
+        rig.Host.AsynchronousGraphics = looksAhead;
+        rig.Host.PipelinesAhead = looksAhead;
         rig.Host.ImageCache.StorePublishTakeTimeoutMilliseconds = 2000;
         var written = rig.ColorTarget(size, size);
         rig.Submit(rig.DrawMesh(new ScenePm4(), new SceneState(size, size).ColorTarget(0, written, size, size),
@@ -255,6 +259,7 @@ public sealed class MetalAsyncPipelineTests(ITestOutputHelper output) : SceneTes
         using var held = new ManualResetEventSlim(false);
         var stored = false;
         var compileHeld = false;
+        var lookedAhead = false;
         byte[]? landedOver = null;
         Exception? failure = null;
         var store = new Thread(() =>
@@ -269,6 +274,7 @@ public sealed class MetalAsyncPipelineTests(ITestOutputHelper output) : SceneTes
                 stored = ((IGuestImageStore)rig.Host.ImageCache).MarkCpuWrite(written, 8);
                 landedOver = rig.Memory.ReadRaw(written, 4);
                 compileHeld = !gate.IsSet;
+                lookedAhead = MetalCompileScheduler.Shared.WorkerWaits;
             }
             catch (Exception exception)
             {
@@ -304,21 +310,33 @@ public sealed class MetalAsyncPipelineTests(ITestOutputHelper output) : SceneTes
         }
 
         var other = rig.ColorTarget(size, size);
-        rig.Submit(rig.DrawMesh(new ScenePm4(), new SceneState(size, size).ColorTarget(0, other, size, size),
-            SceneDraws.Quad(0.5f, 0, 1, 0), pixelProgram: PaddedInterpolatedColor));
+        var buffer = rig.Memory.Allocate(256 * 4, 256);
+        rig.Submit(looksAhead
+            ? rig.Dispatch(new ScenePm4(), ScenePrograms.StoreGlobalId, Descriptors.Buffer(buffer, 4, 256, format: 20), 4)
+            : rig.DrawMesh(new ScenePm4(), new SceneState(size, size).ColorTarget(0, other, size, size),
+                SceneDraws.Quad(0.5f, 0, 1, 0), pixelProgram: PaddedInterpolatedColor));
         store.Join();
         rig.Host.BeforeLibraryCompile = null;
 
         Assert.Null(failure);
-        Assert.True(held.IsSet, "The second draw compiled no library.");
+        Assert.True(held.IsSet, "The second draw or dispatch compiled no library.");
         Assert.True(stored);
         Assert.True(compileHeld, "The store returned only once the compile was let go.");
+        Assert.Equal(looksAhead, lookedAhead);
         // The writeback landed before the store returned, while the draw still waited.
         Assert.Equal(0xFF0000FFu, BitConverter.ToUInt32(landedOver!));
         var counts = rig.Host.ImageCache.StorePublishCounts;
         Assert.Equal((1L, 0L), (counts.Writebacks, counts.Fallbacks));
-        // And the draw that waited was drawn.
-        Assert.Equal(0xFF00FF00u, SceneDraws.Pixel(rig.ReadImage(other, size, size), size, size / 2, size / 2));
+        // And what waited ran.
+        if (looksAhead)
+        {
+            Assert.Equal(Enumerable.Range(0, 256).Select(index => (uint)index ^ 0x5A5Au), rig.Read<uint>(buffer, 256));
+        }
+        else
+        {
+            Assert.Equal(0xFF00FF00u, SceneDraws.Pixel(rig.ReadImage(other, size, size), size, size / 2, size / 2));
+        }
+
         Assert.Empty(rig.Fatals);
     }
 

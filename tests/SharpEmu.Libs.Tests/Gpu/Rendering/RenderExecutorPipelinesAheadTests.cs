@@ -5,6 +5,7 @@ using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
@@ -182,6 +183,9 @@ public sealed class RenderExecutorPipelinesAheadTests : IDisposable
     [InlineData("known", PipelineAheadResult.Compiling)]
     [InlineData("fill", PipelineAheadResult.Kind)]
     [InlineData("loaded fill", PipelineAheadResult.Kind)]
+    [InlineData("constant fill kernel", PipelineAheadResult.Kind)]
+    [InlineData("bounded fill kernel", PipelineAheadResult.Kind)]
+    [InlineData("bounded copy kernel", PipelineAheadResult.Kind)]
     [InlineData("consumed", PipelineAheadResult.Kind)]
     [InlineData("unavailable", PipelineAheadResult.NoPrograms)]
     public void AQueuedDispatchStartsItsPipelineWhenItWillAskForOne(string kind, PipelineAheadResult expected)
@@ -200,6 +204,9 @@ public sealed class RenderExecutorPipelinesAheadTests : IDisposable
                 program = ComputeProgram(Stage(Program(ShaderStageKind.Compute, buffers: [value, filled]),
                     buffers: [BufferDescriptor(RecordingRenderHost.MemoryBase, 0, 1), BufferDescriptor(ColorBase, 4, 64, format: BufferDescriptorWords.Format32UInt)]));
                 break;
+            case "constant fill kernel": program = Kernel(new ShaderProgramInfo { Stage = ShaderStageKind.Compute, ConstantFill = new ConstantFill(0, 0, 4) }); break;
+            case "bounded fill kernel": program = Kernel(new ShaderProgramInfo { Stage = ShaderStageKind.Compute, BoundedFill = new BoundedFill(0, default!, null, 0, null, [], false) }); break;
+            case "bounded copy kernel": program = Kernel(new ShaderProgramInfo { Stage = ShaderStageKind.Compute, BoundedCopy = new BoundedCopy(0, default!, default!, [], []) }); break;
             case "consumed": program = new ComputeProgram { Program = program.Program, Input = program.Input, Consumed = true }; break;
             case "unavailable": program = new ComputeProgram { Program = program.Program, Input = program.Input, Available = false }; break;
         }
@@ -209,5 +216,7 @@ public sealed class RenderExecutorPipelinesAheadTests : IDisposable
         Assert.Equal(expected == PipelineAheadResult.Started ? [(program.Program.Id, 3)] : [], _pipelines.AheadComputePipelines);
         Assert.Empty(_host.Calls);
         Assert.Equal(0, _host.GuestReads);
+
+        static ComputeProgram Kernel(ShaderProgramInfo info) => ComputeProgram(Stage(info));
     }
 }

@@ -172,6 +172,21 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
         Assert.False(compiler.StartAhead("late", Count, null, 1, null));
     }
 
+    // What the look-ahead asks the host before it derives anything: a pipeline compiling or once compiled for nobody is left.
+    [Fact]
+    public void TheHostTellsWhatIsCompilingAndWhatNobodyTook()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var program = new SharpEmu.Libs.Gpu.Rendering.ShaderProgram(0x7A11);
+        Assert.Null(rig.Host.KnownComputePipeline(program, 1));
+        Assert.True(rig.Host.PipelineCompiler.StartAhead(program.Id, () => Named("ahead"), null, 1, null));
+        Assert.Equal(PipelineAheadResult.Compiling, rig.Host.KnownComputePipeline(program, 1));
+        Assert.True(Soon(() => rig.Host.PipelineCompiler.InFlight == 0));
+        Assert.Equal(1, rig.Host.PipelineCompiler.DropAbandoned(long.MaxValue));
+        Assert.Equal(PipelineAheadResult.Unwanted, rig.Host.KnownComputePipeline(program, 1));
+    }
+
     private const uint Size = 32;
     private const int BlendFunctions = 5;
 
@@ -416,7 +431,7 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
 
     // A pipeline started ahead for other targets than the draw turns out to have (nothing makes one today: the attachment
     // formats follow from the registers, see the next test). The draw makes its own and draws the same picture; the other is
-    // dropped unused and not made again. With the compiler threads held, it is still unbuilt when the host goes away.
+    // dropped unused. With the compiler threads held, it is still unbuilt when the host goes away.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
