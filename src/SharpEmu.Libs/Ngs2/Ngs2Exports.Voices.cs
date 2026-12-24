@@ -269,7 +269,9 @@ public static partial class Ngs2Exports
             voice.ErrorCode = 0;
             voice.InUse = voice.Playing = voice.Paused = voice.Stopped = false;
         }
-        if ((events & 6) != 0) { voice.Playing = voice.Paused = false; voice.Stopped = true; }
+        // 2 lets the voice release and is over at the next render; 4 frees it at once.
+        if ((events & 2) != 0) { voice.Playing = voice.Paused = false; voice.Stopped = true; }
+        if ((events & 4) != 0) voice.InUse = voice.Playing = voice.Paused = voice.Stopped = false;
         if ((events & 1) != 0) { voice.Playing = voice.InUse = true; voice.Paused = voice.Stopped = false; }
         if ((events & 16) != 0) voice.Paused = true;
         if ((events & 32) != 0) voice.Paused = false;

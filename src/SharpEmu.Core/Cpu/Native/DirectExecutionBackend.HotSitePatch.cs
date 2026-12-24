@@ -141,31 +141,7 @@ public sealed partial class DirectExecutionBackend
                 return true;
             }
 
-            var stub = AllocateHotSiteStub(rip);
-            if (stub == 0)
-            {
-                return false;
-            }
-
-            stubInstructions.Add(Instruction.CreateBranch(Code.Jmp_rel32_64, rip + (ulong)length));
-            var writer = new StubCodeWriter();
-            var block = new InstructionBlock(writer, stubInstructions, (ulong)stub);
-            if (!BlockEncoder.TryEncode(64, block, out _, out _, BlockEncoderOptions.None) ||
-                writer.Bytes.Count > HotSiteStubBytes)
-            {
-                return false;
-            }
-
-            var displacement = (long)stub - ((long)rip + 5);
-            if (displacement is < int.MinValue or > int.MaxValue)
-            {
-                return false;
-            }
-
-            var code = new byte[HotSiteStubBytes];
-            code.AsSpan().Fill(0xCC);
-            writer.Bytes.CopyTo(code, 0);
-            if (!HostMemory.WriteCode((void*)stub, code))
+            if (!TryWriteHotSiteStub(rip, stubInstructions, rip + (ulong)length, out var stub))
             {
                 return false;
             }
@@ -173,6 +149,7 @@ public sealed partial class DirectExecutionBackend
             // From here a fault at the site resumes in the stub.
             _patchedHotSites[rip] = stub;
 
+            var displacement = (long)stub - ((long)rip + 5);
             var jump = new byte[length];
             jump.AsSpan().Fill(0x90);
             jump[0] = 0xE9;
@@ -199,6 +176,32 @@ public sealed partial class DirectExecutionBackend
         }
 
         return true;
+    }
+
+    /// <summary>Writes a stub for <paramref name="site"/> that ends in a jump to <paramref name="resume"/>; both
+    /// jumps are in rel32 reach. Called under ImportStubPatchGate.</summary>
+    private unsafe bool TryWriteHotSiteStub(ulong site, List<Instruction> body, ulong resume, out nint stub)
+    {
+        stub = AllocateHotSiteStub(site);
+        if (stub == 0)
+        {
+            return false;
+        }
+
+        body.Add(Instruction.CreateBranch(Code.Jmp_rel32_64, resume));
+        var writer = new StubCodeWriter();
+        var block = new InstructionBlock(writer, body, (ulong)stub);
+        if (!BlockEncoder.TryEncode(64, block, out _, out _, BlockEncoderOptions.None) ||
+            writer.Bytes.Count > HotSiteStubBytes ||
+            (long)stub - ((long)site + 5) is < int.MinValue or > int.MaxValue)
+        {
+            return false;
+        }
+
+        var code = new byte[HotSiteStubBytes];
+        code.AsSpan().Fill(0xCC);
+        writer.Bytes.CopyTo(code, 0);
+        return HostMemory.WriteCode((void*)stub, code);
     }
 
     /// <summary>Puts a jump over an instruction other threads may be running, in the order the top

@@ -61,8 +61,8 @@ public sealed class KernelMemoryCompatExportsTests
         memory.WriteCString(GuestMemoryBase + 0x100, "assets");
         Assert.True(memory.TryWrite(GuestMemoryBase + 0x200, Encoding.Unicode.GetBytes("armor\0")));
         memory.WriteCString(GuestMemoryBase + 0x300, "body");
-        const string format = "%s/%S_%s.bin";
-        string rendered;
+        var format = "%s/%S_%s.bin"u8.ToArray();
+        byte[] rendered;
         if (useVaList)
         {
             var arguments = GuestMemoryBase + 0x400;
@@ -73,16 +73,16 @@ public sealed class KernelMemoryCompatExportsTests
             Assert.True(context.TryWriteUInt64(savedRegisters, GuestMemoryBase + 0x100));
             Assert.True(context.TryWriteUInt64(savedRegisters + 8, GuestMemoryBase + 0x200));
             Assert.True(context.TryWriteUInt64(savedRegisters + 16, GuestMemoryBase + 0x300));
-            Assert.True(KernelMemoryCompatExports.TryFormatStringFromVaList(context, format, arguments, out rendered));
+            Assert.True(KernelMemoryCompatExports.TryFormatBytesFromVaList(context, format, arguments, out rendered));
         }
         else
         {
             context[CpuRegister.Rcx] = GuestMemoryBase + 0x100;
             context[CpuRegister.R8] = GuestMemoryBase + 0x200;
             context[CpuRegister.R9] = GuestMemoryBase + 0x300;
-            rendered = KernelMemoryCompatExports.FormatStringFromVarArgs(context, format, 3);
+            rendered = KernelMemoryCompatExports.FormatBytesFromVarArgs(context, format, 3);
         }
-        Assert.Equal("assets/armor_body.bin", rendered);
+        Assert.Equal("assets/armor_body.bin", Encoding.ASCII.GetString(rendered));
     }
 
     [Theory]
@@ -94,7 +94,8 @@ public sealed class KernelMemoryCompatExportsTests
         var context = new CpuContext(memory, Generation.Gen5);
         Assert.True(memory.TryWrite(GuestMemoryBase + 0x100, Encoding.Unicode.GetBytes("armor\0")));
         context[CpuRegister.Rcx] = GuestMemoryBase + 0x100;
-        Assert.Equal(expected, KernelMemoryCompatExports.FormatStringFromVarArgs(context, format, 3));
+        var rendered = KernelMemoryCompatExports.FormatBytesFromVarArgs(context, Encoding.ASCII.GetBytes(format), 3);
+        Assert.Equal(expected, Encoding.ASCII.GetString(rendered));
     }
 
     [Theory]
@@ -677,7 +678,7 @@ public sealed class KernelMemoryCompatExportsTests
     }
 
     [Fact]
-    public void Munmap_ZeroAddressReturnsAccessDenied()
+    public void Munmap_ZeroAddressReturnsInvalidArgument()
     {
         var memory = new FakeCpuMemory(0x1_0000_0000, 0x1000);
         var context = new CpuContext(memory, Generation.Gen5);
@@ -686,7 +687,7 @@ public sealed class KernelMemoryCompatExportsTests
 
         var result = KernelMemoryCompatExports.KernelMunmap(context);
 
-        Assert.Equal(unchecked((int)0x8002000D), result);
+        Assert.Equal(unchecked((int)0x80020016), result);
     }
 
     [Fact]
@@ -705,7 +706,7 @@ public sealed class KernelMemoryCompatExportsTests
     }
 
     [Fact]
-    public void Munmap_UnmappedRangeReturnsAccessDenied()
+    public void Munmap_UnmappedRangeSucceeds()
     {
         const ulong unmappedAddress = 0x2_0000_0000;
         var memory = new FakeCpuMemory(0x1_0000_0000, 0x1000);
@@ -715,7 +716,7 @@ public sealed class KernelMemoryCompatExportsTests
 
         var result = KernelMemoryCompatExports.KernelMunmap(context);
 
-        Assert.Equal(unchecked((int)0x8002000D), result);
+        Assert.Equal(0, result);
     }
 
     [Fact]

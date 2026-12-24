@@ -387,11 +387,11 @@ public static partial class KernelMemoryCompatExports
                 {
                     pipeEnd.NonBlocking = enabled != 0;
                 }
-                else if (socket is not null)
+                else if (hasSocket)
                 {
                     try
                     {
-                        socket.Blocking = enabled == 0;
+                        KernelSocketCompatExports.TrySetNonBlocking(descriptor, enabled != 0);
                     }
                     catch (System.Net.Sockets.SocketException exception)
                     {

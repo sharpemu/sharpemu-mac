@@ -924,19 +924,9 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
-        var format = Encoding.UTF8.GetString(formatBytes);
-        string rendered;
-        if (!TryCreateVaListCursor(ctx, vaListAddress, out var vaCursor))
-        {
-            rendered = format;
-        }
-        else
-        {
-            rendered = FormatString(ctx, format, ref vaCursor);
-        }
-
-        Console.Write(rendered);
-        ctx[CpuRegister.Rax] = unchecked((ulong)Encoding.UTF8.GetByteCount(rendered));
+        TryFormatBytesFromVaList(ctx, formatBytes, vaListAddress, out var rendered);
+        Console.Write(Encoding.UTF8.GetString(rendered));
+        ctx[CpuRegister.Rax] = unchecked((ulong)rendered.Length);
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
@@ -4191,7 +4181,7 @@ public static partial class KernelMemoryCompatExports
             return MemoryNoSpace;
         var space = ResolveBackingSpace(ctx);
         if (space is null || !TrySelectReplacingBackingAddress(space, requested, length, alignment, flags, out var address, out var replaced,
-                searchBase: GuestPlacementBase(ctx)))
+                searchBase: GuestPlacementBase(ctx), windowHint: (mode & GuestPageProtection.Execute) == 0)) // code in the window runs, but each way in faults
             return MemoryNoSpace;
         // The replaced bytes stay owned (and untouched) while the new mapping is made, so a
         // failure can restore them intact; only a pool too full for both gives them up first.
@@ -4270,33 +4260,40 @@ public static partial class KernelMemoryCompatExports
         LibraryName = "libKernel")]
     public static int KernelMunmap(CpuContext ctx)
     {
-        var length = ctx[CpuRegister.Rsi];
-        // The range the unmap applies to: a request inside the host's blocked hole is moved as UnmapMemoryCore moves it.
-        var address = GuestVaHole.TranslateRange(ctx[CpuRegister.Rdi], length);
+        if (!TryGetUnmapRange(ctx[CpuRegister.Rdi], ctx[CpuRegister.Rsi], out var address, out var length))
+            return MemoryInvalidArgument;
         // A range that no GPU-registered span or lazy aperture reaches holds nothing the GPU worker must drop first.
-        return TryRunNewMappings(() => IsUnmapOutsideGpuMemory(address, length), () => UnmapMemoryCore(ctx), out var direct)
+        return TryRunNewMappings(() => IsUnmapOutsideGpuMemory(address, length), () => UnmapMemoryCore(ctx, address, length), out var direct)
             ? direct
-            : RunMappingTransaction(() => UnmapMemoryCore(ctx), onlyUncachedUnmaps: memory => memory.IsRangeUncached(address, length));
+            : RunMappingTransaction(() => UnmapMemoryCore(ctx, address, length), onlyUncachedUnmaps: memory => memory.IsRangeUncached(address, length));
+    }
+
+    // munmap takes any address and length and works on the whole pages they touch: a caller of mmap passes the length
+    // it asked for, not the rounded one it got. The first page is below the lowest user address, which is an error.
+    // A range inside the host's blocked hole is where its mapping was moved to.
+    private static bool TryGetUnmapRange(ulong requested, ulong requestedLength, out ulong address, out ulong length)
+    {
+        address = 0;
+        return TryNormalizeProtectRange(requested, requestedLength, out var start, out length) && start != 0 &&
+            (address = GuestVaHole.TranslateRange(start, length)) <= ulong.MaxValue - length;
     }
 
     private static bool IsUnmapOutsideGpuMemory(ulong address, ulong length) =>
         length != 0 && address <= ulong.MaxValue - length && !GuestGpuMemoryHook.OverlapsRegistered(address, length) &&
         !GuestGpuMemoryHook.OverlapsLazyRange(address, length);
 
-    private static int UnmapMemoryCore(CpuContext ctx)
+    private static int UnmapMemoryCore(CpuContext ctx, ulong address, ulong length)
     {
         using var unmapProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelMemoryUnmap);
-        var length = ctx[CpuRegister.Rsi];
-        var address = GuestVaHole.TranslateRange(ctx[CpuRegister.Rdi], length);
-        if (length == 0 || address > ulong.MaxValue - length)
-            return MemoryInvalidArgument;
         lock (_memoryGate)
         {
             MappedRegion[] regions;
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelUnmapRangeLookup))
                 regions = GetMappingSlices(address, length);
+            // FreeBSD's munmap returns 0 for pages nothing maps. Releasing direct memory drops its mappings, so an unmap
+            // after it finds none.
             if (regions.Length == 0)
-                return MemoryAccessDenied;
+                return 0;
             var space = ResolveBackingSpace(ctx);
             if (space is null && regions.Any(region => region.IsBacked || region.IsReserved))
                 return MemoryAccessDenied;
@@ -4392,8 +4389,8 @@ public static partial class KernelMemoryCompatExports
     }
 
     /// <summary>
-    /// POSIX alias of <see cref="KernelMprotect"/>; identical (addr, len, prot)
-    /// argument order. Imported by libcohtml, whose embedded V8 changes page
+    /// POSIX form of <see cref="KernelMprotect"/>: the same (addr, len, prot)
+    /// arguments, but -1 and errno on failure. Imported by libcohtml, whose embedded V8 changes page
     /// permissions through this name when moving JIT pages between writable and
     /// executable.
     /// </summary>
@@ -4402,18 +4399,26 @@ public static partial class KernelMemoryCompatExports
         ExportName = "mprotect",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
-    public static int PosixMprotect(CpuContext ctx) => KernelMprotect(ctx);
+    public static int PosixMprotect(CpuContext ctx)
+    {
+        var result = KernelMprotect(ctx);
+        return result == 0 ? 0 : PosixFailure(ctx, result);
+    }
 
     /// <summary>
-    /// POSIX alias of <see cref="KernelMunmap"/>; identical (addr, len) argument
-    /// order.
+    /// POSIX form of <see cref="KernelMunmap"/>: the same (addr, len) arguments,
+    /// but -1 and errno on failure.
     /// </summary>
     [SysAbiExport(
         Nid = "UqDGjXA5yUM",
         ExportName = "munmap",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
-    public static int PosixMunmap(CpuContext ctx) => KernelMunmap(ctx);
+    public static int PosixMunmap(CpuContext ctx)
+    {
+        var result = KernelMunmap(ctx);
+        return result == 0 ? 0 : PosixFailure(ctx, result);
+    }
 
     /// <summary>
     /// Reports the 16 KiB page granularity this backend maps and aligns against
@@ -4500,10 +4505,7 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
-        var format = Encoding.UTF8.GetString(formatBytes);
-        var result = FormatString(ctx, format);
-
-        return WriteSnprintfOutput(ctx, destination, bufferSize, result);
+        return WriteSnprintfOutput(ctx, destination, bufferSize, FormatBytesFromVarArgs(ctx, formatBytes, firstGpArgIndex: 3));
     }
 
     private static int VsnprintfCore(CpuContext ctx)
@@ -4524,13 +4526,7 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
-        var format = Encoding.UTF8.GetString(formatBytes);
-        if (!TryCreateVaListCursor(ctx, vaListAddress, out var vaCursor))
-        {
-            return WriteSnprintfOutput(ctx, destination, bufferSize, formatBytes);
-        }
-
-        var rendered = FormatString(ctx, format, ref vaCursor);
+        TryFormatBytesFromVaList(ctx, formatBytes, vaListAddress, out var rendered);
         return WriteSnprintfOutput(ctx, destination, bufferSize, rendered);
     }
 
@@ -4546,7 +4542,8 @@ public static partial class KernelMemoryCompatExports
         }
 
         var format = DecodeWideUnits(formatUnits);
-        var rendered = FormatString(ctx, format);
+        var argumentSource = new RegisterPrintfArgumentSource(ctx, 3);
+        var rendered = FormatString(ctx, format, ref argumentSource, wideOutput: true);
         TraceWidePrintf(ctx, "swprintf", destination, bufferSize, format, rendered);
         return WriteSwprintfOutput(ctx, destination, bufferSize, rendered);
     }
@@ -4572,7 +4569,7 @@ public static partial class KernelMemoryCompatExports
         else
         {
             TraceWidePrintfVaList(ctx, "vswprintf", format, vaListAddress, vaCursor);
-            rendered = FormatString(ctx, format, ref vaCursor);
+            rendered = FormatString(ctx, format, ref vaCursor, wideOutput: true);
         }
 
         TraceWidePrintf(ctx, "vswprintf", destination, bufferSize, format, rendered);
@@ -4603,11 +4600,11 @@ public static partial class KernelMemoryCompatExports
         return true;
     }
 
-    internal static bool TryFormatStringFromVaList(
+    internal static bool TryFormatBytesFromVaList(
         CpuContext ctx,
-        string format,
+        byte[] format,
         ulong vaListAddress,
-        out string rendered)
+        out byte[] rendered)
     {
         if (!TryCreateVaListCursor(ctx, vaListAddress, out var vaCursor))
         {
@@ -4615,7 +4612,7 @@ public static partial class KernelMemoryCompatExports
             return false;
         }
 
-        rendered = FormatString(ctx, format, ref vaCursor);
+        rendered = FormatBytes(ctx, format, ref vaCursor);
         return true;
     }
 
@@ -4643,21 +4640,6 @@ public static partial class KernelMemoryCompatExports
 
         ctx[CpuRegister.Rax] = unchecked((ulong)outputBytes.Length);
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
-    }
-
-    private static int WriteSnprintfOutput(
-        CpuContext ctx,
-        ulong destination,
-        ulong bufferSize,
-        string output)
-    {
-        if (bufferSize == 0 || destination == 0)
-        {
-            ctx[CpuRegister.Rax] = unchecked((ulong)Encoding.UTF8.GetByteCount(output));
-            return (int)OrbisGen2Result.ORBIS_GEN2_OK;
-        }
-
-        return WriteSnprintfOutput(ctx, destination, bufferSize, Encoding.UTF8.GetBytes(output));
     }
 
     private static int WriteSwprintfOutput(
@@ -4955,15 +4937,33 @@ public static partial class KernelMemoryCompatExports
             $"[LOADER][TRACE] {operation}: ret=0x{returnRip:X16} size=0x{size:X16} count=0x{count:X16} align=0x{alignment:X16} in=0x{existingAddress:X16} result=0x{resultAddress:X16} errno={(errorCode.HasValue ? errorCode.Value : 0)}");
     }
 
-    internal static string FormatStringFromVarArgs(CpuContext ctx, string format, int firstGpArgIndex)
+    internal static byte[] FormatBytesFromVarArgs(CpuContext ctx, byte[] format, int firstGpArgIndex)
     {
         var argumentSource = new RegisterPrintfArgumentSource(ctx, Math.Max(0, firstGpArgIndex));
-        return FormatString(ctx, format, ref argumentSource);
+        return FormatBytes(ctx, format, ref argumentSource);
     }
 
-    private static string FormatString(CpuContext ctx, string format)
+    // Narrow output is formatted with one char per byte, so precisions, widths, %n and the result count bytes as they do
+    // on the console, and bytes that are not UTF-8 pass through unchanged.
+    private static byte[] FormatBytes<TArgumentSource>(CpuContext ctx, byte[] format, ref TArgumentSource argumentSource)
+        where TArgumentSource : struct, IPrintfArgumentSource =>
+        Encoding.Latin1.GetBytes(FormatString(ctx, Encoding.Latin1.GetString(format), ref argumentSource, wideOutput: false));
+
+    // Wide text as the UTF-8 bytes of narrow output, one char each. A precision limits the bytes and splits no character.
+    private static string EncodeForNarrowOutput(string text, int precision)
     {
-        return FormatStringFromVarArgs(ctx, format, firstGpArgIndex: 3);
+        var bytes = Encoding.UTF8.GetBytes(text);
+        var length = bytes.Length;
+        if (precision >= 0 && precision < length)
+        {
+            length = precision;
+            while (length > 0 && (bytes[length] & 0xC0) == 0x80)
+            {
+                length--;
+            }
+        }
+
+        return Encoding.Latin1.GetString(bytes, 0, length);
     }
 
     [ThreadStatic]
@@ -4983,7 +4983,8 @@ public static partial class KernelMemoryCompatExports
     private static string FormatString<TArgumentSource>(
         CpuContext ctx,
         string format,
-        ref TArgumentSource argumentSource)
+        ref TArgumentSource argumentSource,
+        bool wideOutput)
         where TArgumentSource : struct, IPrintfArgumentSource
     {
         // printf formatting is one of the hottest HLE paths during loading, so
@@ -5131,21 +5132,9 @@ public static partial class KernelMemoryCompatExports
                             _ => unchecked((int)argumentSource.NextGpArg())
                         };
 
-                        var formatted = value.ToString(CultureInfo.InvariantCulture);
-                        if (showSign && value >= 0)
-                            formatted = "+" + formatted;
-                        else if (spaceForSign && value >= 0)
-                            formatted = " " + formatted;
-
-                        if (padWithZero && !leftAlign && width > formatted.Length && formatted[0] is '-' or '+' or ' ')
-                        {
-                            // C99: zero padding goes between the sign and the digits.
-                            sb.Append(formatted[0]).Append('0', width - formatted.Length).Append(formatted, 1, formatted.Length - 1);
-                        }
-                        else
-                        {
-                            sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign));
-                        }
+                        var digits = value.ToString(CultureInfo.InvariantCulture);
+                        var sign = value < 0 ? "-" : showSign ? "+" : spaceForSign ? " " : "";
+                        AppendNumber(sb, sign, value < 0 ? digits.AsSpan(1) : digits, precision, width, leftAlign, padWithZero);
                     }
                     break;
 
@@ -5159,8 +5148,7 @@ public static partial class KernelMemoryCompatExports
                             _ => (uint)argumentSource.NextGpArg()
                         };
 
-                        var formatted = value.ToString(CultureInfo.InvariantCulture);
-                        sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign));
+                        AppendNumber(sb, "", value.ToString(CultureInfo.InvariantCulture), precision, width, leftAlign, padWithZero);
                     }
                     break;
 
@@ -5175,14 +5163,9 @@ public static partial class KernelMemoryCompatExports
                             _ => (uint)argumentSource.NextGpArg()
                         };
 
-                        var formatted = specifier == 'x'
-                            ? value.ToString("x", CultureInfo.InvariantCulture)
-                            : value.ToString("X", CultureInfo.InvariantCulture);
-
-                        if (alternateForm && value != 0)
-                            formatted = specifier == 'x' ? "0x" + formatted : "0X" + formatted;
-
-                        sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign));
+                        var prefix = !alternateForm || value == 0 ? "" : specifier == 'x' ? "0x" : "0X";
+                        var digits = value.ToString(specifier == 'x' ? "x" : "X", CultureInfo.InvariantCulture);
+                        AppendNumber(sb, prefix, digits, precision, width, leftAlign, padWithZero);
                     }
                     break;
 
@@ -5196,21 +5179,18 @@ public static partial class KernelMemoryCompatExports
                             _ => (uint)argumentSource.NextGpArg()
                         };
 
-                        var formatted = Convert.ToString((long)value, 8);
-                        if (alternateForm && value != 0)
-                            formatted = "0" + formatted;
-
-                        sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign));
+                        // '#' makes the first digit a zero, which a longer precision or the value 0 already does.
+                        var digits = Convert.ToString((long)value, 8);
+                        var needsZero = value == 0 ? precision == 0 : precision <= digits.Length;
+                        AppendNumber(sb, alternateForm && needsZero ? "0" : "", digits, precision, width, leftAlign, padWithZero);
                     }
                     break;
 
                 case 'p':
                     {
-                        var value = argumentSource.NextGpArg();
-                        var formatted = value == 0
-                            ? "(nil)"
-                            : $"0x{value:X}";
-                        sb.Append(formatted);
+                        // The console's libc prints bare lower-case hex, 0 for a null pointer.
+                        var digits = argumentSource.NextGpArg().ToString("x", CultureInfo.InvariantCulture);
+                        AppendNumber(sb, "", digits, precision, width, leftAlign, padWithZero);
                     }
                     break;
 
@@ -5221,18 +5201,23 @@ public static partial class KernelMemoryCompatExports
 
                 case 's':
                     {
+                        // A string with a precision needs no terminator: what follows it may not be mapped. A wide
+                        // output's narrow string is measured in characters, whose bytes are not known beforehand.
+                        var longest = precision < 0 || (wideOutput && lengthMod != PrintfLength.Long) ? 1_048_576UL : (ulong)precision;
                         var strAddr = argumentSource.NextGpArg();
                         TracePrintfStringArgument(ctx, lengthMod == PrintfLength.Long ? "l" : "", strAddr);
                         if (strAddr == 0)
                         {
-                            sb.Append("(null)");
+                            sb.Append(PadString("(null)", width, leftAlign, false));
                         }
                         else if (lengthMod == PrintfLength.Long)
                         {
-                            if (TryReadWideCString(ctx, strAddr, 1_048_576, out var wideUnits))
+                            if (TryReadWideCString(ctx, strAddr, longest, out var wideUnits))
                             {
                                 var str = DecodeWideUnits(wideUnits);
-                                if (precision >= 0 && str.Length > precision)
+                                if (!wideOutput)
+                                    str = EncodeForNarrowOutput(str, precision);
+                                else if (precision >= 0 && str.Length > precision)
                                     str = str.Substring(0, precision);
                                 sb.Append(PadString(str, width, leftAlign, false));
                             }
@@ -5241,9 +5226,9 @@ public static partial class KernelMemoryCompatExports
                                 sb.Append("(null)");
                             }
                         }
-                        else if (TryReadCString(ctx, strAddr, 1_048_576, out var strBytes))
+                        else if (TryReadCString(ctx, strAddr, longest, out var strBytes))
                         {
-                            var str = Encoding.UTF8.GetString(strBytes);
+                            var str = (wideOutput ? Encoding.UTF8 : Encoding.Latin1).GetString(strBytes);
                             if (precision >= 0 && str.Length > precision)
                                 str = str.Substring(0, precision);
                             sb.Append(PadString(str, width, leftAlign, false));
@@ -5262,7 +5247,7 @@ public static partial class KernelMemoryCompatExports
                         {
                             var scalar = unchecked((ushort)argumentSource.NextGpArg());
                             renderedChar = TryConvertWideScalarToString(scalar, out var wideCharText)
-                                ? wideCharText
+                                ? wideOutput ? wideCharText : EncodeForNarrowOutput(wideCharText, precision: -1)
                                 : "?";
                         }
                         else
@@ -5282,21 +5267,9 @@ public static partial class KernelMemoryCompatExports
                 case 'G':
                     {
                         var value = argumentSource.NextFloatArg();
-
-                        var formatStr = precision >= 0
-                            ? $"{{0:{specifier}{precision}}}"
-                            : $"{{0:{specifier}}}";
-                        var formatted = string.Format(
-                            CultureInfo.InvariantCulture,
-                            formatStr,
-                            value);
-
-                        if (showSign && value >= 0)
-                            formatted = "+" + formatted;
-                        else if (spaceForSign && value >= 0)
-                            formatted = " " + formatted;
-
-                        sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign));
+                        var sign = double.IsNegative(value) ? "-" : showSign ? "+" : spaceForSign ? " " : "";
+                        var text = FormatFloat(Math.Abs(value), specifier, precision, alternateForm);
+                        AppendNumber(sb, sign, text, precision: -1, width, leftAlign, padWithZero && double.IsFinite(value));
                     }
                     break;
 
@@ -5328,6 +5301,37 @@ public static partial class KernelMemoryCompatExports
             return 0;
         }
         return value;
+    }
+
+    // The precision is the least number of digits, and with one the '0' flag is ignored; zeros of either kind go between
+    // the sign or prefix and the digits. The value 0 with precision 0 has no digits.
+    private static void AppendNumber(
+        StringBuilder sb,
+        string prefix,
+        ReadOnlySpan<char> digits,
+        int precision,
+        int width,
+        bool leftAlign,
+        bool padWithZero)
+    {
+        if (precision == 0 && digits is "0")
+        {
+            digits = default;
+        }
+
+        var zeros = Math.Max(0, precision - digits.Length);
+        var padding = Math.Max(0, width - prefix.Length - zeros - digits.Length);
+        if (padWithZero && !leftAlign && precision < 0)
+        {
+            zeros = padding;
+            padding = 0;
+        }
+
+        sb.Append(' ', leftAlign ? 0 : padding)
+            .Append(prefix)
+            .Append('0', zeros)
+            .Append(digits)
+            .Append(' ', leftAlign ? padding : 0);
     }
 
     private static string PadString(string str, int width, bool leftAlign, bool padWithZero)
@@ -6806,19 +6810,16 @@ public static partial class KernelMemoryCompatExports
 
     public static bool TryReadNullTerminatedUtf8(CpuContext ctx, ulong address, int maxLength, out string value)
     {
-        value = string.Empty;
-        if (address == 0 || maxLength <= 0)
-        {
-            return false;
-        }
+        var read = TryReadNullTerminatedBytes(ctx, address, maxLength, out var bytes);
+        value = read ? Encoding.UTF8.GetString(bytes) : string.Empty;
+        return read;
+    }
 
-        if (!TryReadBytesUntilNull(ctx, address, (ulong)maxLength, maxLength, out var bytes))
-        {
-            return false;
-        }
-
-        value = Encoding.UTF8.GetString(bytes);
-        return true;
+    internal static bool TryReadNullTerminatedBytes(CpuContext ctx, ulong address, int maxLength, out byte[] bytes)
+    {
+        bytes = [];
+        return address != 0 && maxLength > 0 &&
+            TryReadBytesUntilNull(ctx, address, (ulong)maxLength, maxLength, out bytes);
     }
 
     private static bool TryResolveAprFilepath(CpuContext ctx, ulong pathListAddress, ulong index, out string guestPath)
@@ -7099,7 +7100,8 @@ public static partial class KernelMemoryCompatExports
                     IsNewMappingOutsideGpuMemory(ctx, entryAddress + OrbisKernelBatchMapEntryStartOffset, entry.Length, unchecked((uint)flags)),
                 OrbisKernelMapOpProtect or OrbisKernelMapOpTypeProtect => BatchMapDirectLikeStandalone,
                 OrbisKernelMapOpUnmap => BatchMapDirectLikeStandalone &&
-                    IsUnmapOutsideGpuMemory(GuestVaHole.TranslateRange(entry.Start, entry.Length), entry.Length),
+                    TryGetUnmapRange(entry.Start, entry.Length, out var unmapStart, out var unmapLength) &&
+                    IsUnmapOutsideGpuMemory(unmapStart, unmapLength),
                 _ => false,
             };
             if (!standaloneDirect)
@@ -9488,8 +9490,7 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
-        var format = Encoding.UTF8.GetString(formatBytes);
-        var rendered = FormatStringFromVarArgs(ctx, format, firstGpArgIndex: 2);
+        var rendered = FormatBytesFromVarArgs(ctx, formatBytes, firstGpArgIndex: 2);
         return WriteSnprintfOutput(ctx, destination, ulong.MaxValue, rendered);
     }
 
@@ -9509,13 +9510,7 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
-        var format = Encoding.UTF8.GetString(formatBytes);
-        if (!TryCreateVaListCursor(ctx, vaListAddress, out var vaCursor))
-        {
-            return WriteSnprintfOutput(ctx, destination, ulong.MaxValue, formatBytes);
-        }
-
-        var rendered = FormatString(ctx, format, ref vaCursor);
+        TryFormatBytesFromVaList(ctx, formatBytes, vaListAddress, out var rendered);
         return WriteSnprintfOutput(ctx, destination, ulong.MaxValue, rendered);
     }
 

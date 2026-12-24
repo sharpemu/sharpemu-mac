@@ -65,7 +65,7 @@ public static class GuestGpuMemoryHook
     {
         if (memory != null && _current != null)
         {
-            Environment.FailFast("Cannot attach a GPU memory manager while another manager is attached.");
+            SharpEmu.Logging.ConsoleFileMirror.FailFast("Cannot attach a GPU memory manager while another manager is attached.");
         }
 
         if (memory != null)

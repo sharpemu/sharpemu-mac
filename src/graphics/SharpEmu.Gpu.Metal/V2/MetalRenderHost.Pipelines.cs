@@ -1765,7 +1765,7 @@ internal sealed partial class MetalRenderHost
             var stride = vertexInput.Bindings[binding].Stride;
             // A zero stride means every vertex reads the same record; Metal expresses
             // that as a constant step function with a nonzero stride.
-            MetalV2Native.SendVoidValue(layout, MetalNative.Selector("setStride:"), Math.Max(stride, 4u));
+            MetalV2Native.SendVoidValue(layout, MetalNative.Selector("setStride:"), stride == 0 ? 4u : stride);
             MetalV2Native.SendVoidValue(
                 layout,
                 MetalNative.Selector("setStepFunction:"),

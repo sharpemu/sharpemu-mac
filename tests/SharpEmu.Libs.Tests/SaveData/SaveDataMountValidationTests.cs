@@ -86,11 +86,12 @@ public sealed class SaveDataMountValidationTests : IDisposable
         Assert.True(_memory.TryWrite(address, bytes));
     }
 
-    private CpuContext Reg(ulong rdi = 0, ulong rsi = 0, ulong rdx = 0)
+    private CpuContext Reg(ulong rdi = 0, ulong rsi = 0, ulong rdx = 0, ulong rcx = 0)
     {
         _ctx[CpuRegister.Rdi] = rdi;
         _ctx[CpuRegister.Rsi] = rsi;
         _ctx[CpuRegister.Rdx] = rdx;
+        _ctx[CpuRegister.Rcx] = rcx;
         return _ctx;
     }
 
@@ -212,8 +213,8 @@ public sealed class SaveDataMountValidationTests : IDisposable
 
         WriteAscii(MountPointStr, "/savedata0");
         Assert.True(_memory.TryWrite(ParamStruct, new byte[0x530]));
-        Assert.Equal(BadMounted, SaveDataExports.SaveDataSetParam(Reg(rdi: MountPointStr, rdx: ParamStruct)));
-        Assert.Equal(0, SaveDataExports.SaveDataGetParam(Reg(rdi: MountPointStr, rdx: ParamStruct)));
+        Assert.Equal(BadMounted, SaveDataExports.SaveDataSetParam(Reg(rdi: MountPointStr, rdx: ParamStruct, rcx: 0x530)));
+        Assert.Equal(0, SaveDataExports.SaveDataGetParam(Reg(rdi: MountPointStr, rdx: ParamStruct, rcx: 0x530)));
 
         Assert.Equal(0, Umount("/savedata0"));
         Assert.False(KernelMemoryCompatExports.IsReadOnlyGuestMutationPath("/savedata0/data.bin"));

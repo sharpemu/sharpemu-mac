@@ -887,6 +887,14 @@ public static partial class KernelMemoryCompatExports
                 ctx[CpuRegister.Rax] = 0;
                 return (int)OrbisGen2Result.ORBIS_GEN2_OK;
 
+            case F_GETFL when KernelSocketCompatExports.TryGetNonBlocking(fd, out var nonBlocking):
+                ctx[CpuRegister.Rax] = (ulong)(StatusReadWrite | (nonBlocking ? StatusNonBlocking : 0));
+                return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+
+            case F_SETFL when KernelSocketCompatExports.TrySetNonBlocking(fd, (argument & StatusNonBlocking) != 0):
+                ctx[CpuRegister.Rax] = 0;
+                return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+
             case F_GETFD:
             case F_GETFL:
                 // No close-on-exec / status flags are tracked; report cleared.

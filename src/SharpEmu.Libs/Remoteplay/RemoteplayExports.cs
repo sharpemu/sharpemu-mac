@@ -31,10 +31,8 @@ public static class RemoteplayExports
         var statusAddress = ctx[CpuRegister.Rsi];
         if (statusAddress != 0)
         {
-            Span<byte> status = stackalloc byte[0x10];
-            status.Clear();
-            status[0] = StatusDisconnected;
-            if (!ctx.Memory.TryWrite(statusAddress, status))
+            // int*: Unity passes the address of a C# enum local.
+            if (!ctx.TryWriteInt32(statusAddress, StatusDisconnected))
             {
                 return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
             }

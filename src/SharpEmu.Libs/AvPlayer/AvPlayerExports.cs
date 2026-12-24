@@ -422,7 +422,9 @@ public static class AvPlayerExports
         public bool AutoStart { get; init; }
         public ulong AllocatorObject { get; init; }
         public ulong AllocateTextureCallback { get; init; }
+        public ulong DeallocateTextureCallback { get; init; }
         public ulong AllocateCallback { get; init; }
+        public ulong DeallocateCallback { get; init; }
         public ulong FileObject { get; init; }
         public ulong FileOpenCallback { get; init; }
         public ulong FileCloseCallback { get; init; }
@@ -468,6 +470,8 @@ public static class AvPlayerExports
         public ulong[] GuestBuffers { get; init; } = new ulong[DefaultFrameBufferCount];
         public bool TextureAllocatorFailed { get; set; }
         public int GuestBufferStride { get; set; }
+        // The title's callback that takes the current buffers back, 0 if it gave none; null for HLE memory.
+        public ulong? GuestBufferDeallocator { get; set; }
         public int NextGuestBuffer { get; set; }
         public ulong LastGuestBuffer { get; set; }
         public ulong LastVideoTimestamp { get; set; }
@@ -582,7 +586,9 @@ public static class AvPlayerExports
                     extended: false)],
                 AllocatorObject = TryReadUInt64(ctx, initDataAddress, out var allocatorObject) ? allocatorObject : 0,
                 AllocateTextureCallback = TryReadUInt64(ctx, initDataAddress + 24, out var allocateTexture) ? allocateTexture : 0,
+                DeallocateTextureCallback = TryReadUInt64(ctx, initDataAddress + 32, out var deallocateTexture) ? deallocateTexture : 0,
                 AllocateCallback = TryReadUInt64(ctx, initDataAddress + 8, out var allocate) ? allocate : 0,
+                DeallocateCallback = TryReadUInt64(ctx, initDataAddress + 16, out var deallocate) ? deallocate : 0,
                 FileObject = TryReadUInt64(ctx, initDataAddress + 40, out var fileObject) ? fileObject : 0,
                 FileOpenCallback = TryReadUInt64(ctx, initDataAddress + 48, out var fileOpen) ? fileOpen : 0,
                 FileCloseCallback = TryReadUInt64(ctx, initDataAddress + 56, out var fileClose) ? fileClose : 0,
@@ -658,7 +664,9 @@ public static class AvPlayerExports
                     extended: true)],
                 AllocatorObject = TryReadUInt64(ctx, initDataAddress + 8, out var allocatorObject) ? allocatorObject : 0,
                 AllocateTextureCallback = TryReadUInt64(ctx, initDataAddress + 32, out var allocateTexture) ? allocateTexture : 0,
+                DeallocateTextureCallback = TryReadUInt64(ctx, initDataAddress + 40, out var deallocateTexture) ? deallocateTexture : 0,
                 AllocateCallback = TryReadUInt64(ctx, initDataAddress + 16, out var allocate) ? allocate : 0,
+                DeallocateCallback = TryReadUInt64(ctx, initDataAddress + 24, out var deallocate) ? deallocate : 0,
                 FileObject = TryReadUInt64(ctx, initDataAddress + 48, out var fileObject) ? fileObject : 0,
                 FileOpenCallback = TryReadUInt64(ctx, initDataAddress + 56, out var fileOpen) ? fileOpen : 0,
                 FileCloseCallback = TryReadUInt64(ctx, initDataAddress + 64, out var fileClose) ? fileClose : 0,
@@ -706,6 +714,8 @@ public static class AvPlayerExports
 
         TracePlaybackTransition(player, "close");
         player.Dispose();
+        ReleaseGuestVideoBuffers(ctx, player);
+        FreeHleData(ctx, player.AudioBufferBase);
         return SetReturn(ctx, 0);
     }
 
@@ -1724,11 +1734,21 @@ public static class AvPlayerExports
     {
         lock (player.FileReplacementGate)
         {
-            return TryMaterializeReplacementSourceCore(
-                ctx,
-                player,
-                guestPath,
-                out path);
+            try
+            {
+                return TryMaterializeReplacementSourceCore(
+                    ctx,
+                    player,
+                    guestPath,
+                    out path);
+            }
+            finally
+            {
+                if (FreeHleData(ctx, player.ReplacementFileReadBuffer))
+                {
+                    player.ReplacementFileReadBuffer = 0;
+                }
+            }
         }
     }
 
@@ -2271,8 +2291,11 @@ public static class AvPlayerExports
         var alignedHeight = AlignUp(player.Height, 16);
         var (pitch, bufferHeight) = GetFrameGeometry(player, extended);
         var bufferStride = CalculateNv12BufferSize(pitch, bufferHeight);
-        if (player.GuestBuffers[0] == 0)
+        // A player can be given another source, or be read through the other video call, after the
+        // buffers were made for smaller frames.
+        if (player.GuestBuffers[0] == 0 || player.GuestBufferStride < bufferStride)
         {
+            ReleaseGuestVideoBuffers(ctx, player);
             if (!AllocateGuestVideoBuffers(ctx, player, bufferStride))
             {
                 return false;
@@ -2582,10 +2605,10 @@ public static class AvPlayerExports
         var scheduler = GuestThreadExecution.Scheduler;
         if (!player.TextureAllocatorFailed && scheduler is not null)
         {
-            foreach (var (callback, kind) in new[]
+            foreach (var (callback, deallocate, kind) in new[]
                      {
-                         (player.AllocateTextureCallback, "texture"),
-                         (player.AllocateCallback, "generic"),
+                         (player.AllocateTextureCallback, player.DeallocateTextureCallback, "texture"),
+                         (player.AllocateCallback, player.DeallocateCallback, "generic"),
                      })
             {
                 if (callback == 0)
@@ -2594,6 +2617,7 @@ public static class AvPlayerExports
                 }
 
                 var allocated = true;
+                player.GuestBufferDeallocator = deallocate;
                 for (var index = 0; index < player.GuestBuffers.Length; index++)
                 {
                     if (!scheduler.TryCallGuestFunction(
@@ -2613,7 +2637,7 @@ public static class AvPlayerExports
                             $"callback=0x{callback:X16} size={bufferSize} " +
                             $"align=0x{TextureAllocationAlignment:X}: {error ?? "returned null"}");
                         allocated = false;
-                        Array.Clear(player.GuestBuffers);
+                        ReleaseGuestVideoBuffers(ctx, player);
                         break;
                     }
                     player.GuestBuffers[index] = buffer;
@@ -2637,6 +2661,7 @@ public static class AvPlayerExports
         {
             return false;
         }
+        player.GuestBufferDeallocator = null;
         for (var index = 0; index < player.GuestBuffers.Length; index++)
         {
             player.GuestBuffers[index] = bufferBase + checked((ulong)(index * bufferSize));
@@ -2644,6 +2669,55 @@ public static class AvPlayerExports
         }
         Console.Error.WriteLine("[AVPLAYER][WARN] Guest texture allocator unavailable; using generic HLE memory.");
         return true;
+    }
+
+    private static void ReleaseGuestVideoBuffers(CpuContext ctx, PlayerState player)
+    {
+        var deallocate = player.GuestBufferDeallocator;
+        if (deallocate is null)
+        {
+            FreeHleData(ctx, player.GuestBuffers[0]);
+        }
+
+        foreach (var buffer in player.GuestBuffers)
+        {
+            if (buffer == 0)
+            {
+                continue;
+            }
+
+            VideoBufferRanges.TryRemove(buffer, out _);
+            if (deallocate is > 0 &&
+                GuestThreadExecution.Scheduler?.TryCallGuestFunction(
+                    ctx,
+                    deallocate.Value,
+                    player.AllocatorObject,
+                    buffer,
+                    0,
+                    0,
+                    0,
+                    "avplayer_deallocate",
+                    out _,
+                    out _) != true)
+            {
+                Console.Error.WriteLine(
+                    $"[AVPLAYER][WARN] Guest deallocation failed callback=0x{deallocate:X16} data=0x{buffer:X16}");
+            }
+        }
+
+        Array.Clear(player.GuestBuffers);
+        player.GuestBufferDeallocator = null;
+        player.GuestBufferStride = 0;
+        player.NextGuestBuffer = 0;
+        player.LastGuestBuffer = 0;
+    }
+
+    // Returns arena memory of TryAllocateHleData; a mapping of its own is left alone (false).
+    private static bool FreeHleData(CpuContext ctx, ulong address)
+    {
+        var allocator = ctx.Memory as IGuestMemoryAllocator ??
+            (ctx.Memory as ICpuMemoryWrapper)?.Inner as IGuestMemoryAllocator;
+        return address != 0 && allocator is not null && allocator.TryFreeGuestMemory(address);
     }
 
     private static bool ProbeVideo(

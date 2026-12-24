@@ -368,6 +368,20 @@ public static partial class KernelMemoryCompatExports
         return current == address + size;
     }
 
+    // Mappings that follow each other without a gap, as one range each.
+    private static List<(ulong Address, ulong Length)> MappedRuns(MappedRegion[] regions)
+    {
+        var runs = new List<(ulong Address, ulong Length)>();
+        foreach (var region in regions)
+        {
+            if (runs.Count != 0 && runs[^1].Address + runs[^1].Length == region.Address)
+                runs[^1] = (runs[^1].Address, runs[^1].Length + region.Length);
+            else
+                runs.Add((region.Address, region.Length));
+        }
+        return runs;
+    }
+
     private static void RemoveMappingLocked(ulong address, ulong size)
     {
         using var removalProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelMappingRemoval);
@@ -383,7 +397,7 @@ public static partial class KernelMemoryCompatExports
             var region = regions[index];
             if (!TryDecodeMappedProtection(region.Protection, out var protection) ||
                 !space.TryMapBacked(region.Address, region.Length, region.BackingOffset, protection, out _))
-                Environment.FailFast("Cannot restore a guest backing view.");
+                SharpEmu.Logging.ConsoleFileMirror.FailFast("Cannot restore a guest backing view.");
         }
     }
 
@@ -572,9 +586,9 @@ public static partial class KernelMemoryCompatExports
     private static void ReclaimBackingOwnershipLocked(MappedRegion region)
     {
         if (region.IsFlexible && !_flexibleBacking.TryReclaim(region.Address, region.Length, region.BackingOffset))
-            Environment.FailFast("Cannot restore flexible backing ownership.");
+            SharpEmu.Logging.ConsoleFileMirror.FailFast("Cannot restore flexible backing ownership.");
         if (region.IsPooled && !region.IsReserved && !TryTakePoolPagesLocked(region.BackingOffset, region.Length))
-            Environment.FailFast("Cannot restore memory pool ownership.");
+            SharpEmu.Logging.ConsoleFileMirror.FailFast("Cannot restore memory pool ownership.");
     }
 
     // Free and reserved ranges are never registered with the GPU, and unregistering hands the GPU
@@ -610,7 +624,7 @@ public static partial class KernelMemoryCompatExports
     // The fixed path also reports the slices it replaced, for RestoreReplacedLocked.
     private static bool TrySelectReplacingBackingAddress(IGuestBackedSpace space, ulong requested, ulong length,
         ulong alignment, ulong flags, out ulong address, out MappedRegion[] replaced, bool reuseReservation = true,
-        ulong searchBase = 0)
+        ulong searchBase = 0, bool windowHint = true)
     {
         using var selectionProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.MappingAddressSelection);
         address = 0;
@@ -635,6 +649,11 @@ public static partial class KernelMemoryCompatExports
             address = requested;
             return true;
         }
+        if (windowHint && TryGrantWindowHint(space, requested, length, alignment, reuseReservation, out replaced))
+        {
+            address = requested;
+            return true;
+        }
         // Kernel-chosen placements stay out of the window's shadow, where a relocated fixed
         // request would land on them; only a search that found no other room goes in. A hint
         // that starts in the shadow (inside a reservation the title made there) is honoured.
@@ -650,6 +669,27 @@ public static partial class KernelMemoryCompatExports
         return _pastAreaReservation.Length != 0 && GuestVaHole.BlocksFixed &&
             TrySearchBackingAddress(space, requested, length, alignment, reuseReservation, avoidShadow, searchBase, out address,
                 pastConsoleArea: true);
+    }
+
+    // The search goes around the window (GuestVaHole), so a hint that names a free place in it is served here: held
+    // like a fixed request that replaces nothing but a reservation of the title's own. False leaves it to the search,
+    // as for a hint across an edge of the window, whose bytes would be in two places.
+    private static bool TryGrantWindowHint(IGuestBackedSpace space, ulong requested, ulong length, ulong alignment,
+        bool reuseReservation, out MappedRegion[] replaced)
+    {
+        replaced = [];
+        if (requested == 0 || !GuestVaHole.GrantsMappingHint || !GuestVaHole.Overlaps(requested, length) ||
+            requested % alignment != 0 || length > UserAddressLimit || requested > UserAddressLimit - length ||
+            !GuestAddressWindow.IsContiguous(requested, length))
+            return false;
+        var regions = GetMappingSlices(requested, length);
+        if (regions.Length != 0 && !(reuseReservation && regions.All(region => region.IsReserved) &&
+                MappingsCoverRange(regions, requested, length)))
+            return false;
+        if (!TryReplaceWithHole(space, requested, length, noOverwrite: true, out replaced))
+            return false;
+        GuestVaHole.NoteGrantedHint(requested, length);
+        return true;
     }
 
     private static bool TrySearchBackingAddress(IGuestBackedSpace space, ulong requested, ulong length,
@@ -868,7 +908,8 @@ public static partial class KernelMemoryCompatExports
             if (!selected && space is not null)
             {
                 selected = TrySelectReplacingBackingAddress(space, requested, length, alignment, flags,
-                    out address, out replaced, reuseReservation: false, searchBase: GuestPlacementBase(ctx));
+                    out address, out replaced, reuseReservation: false, searchBase: GuestPlacementBase(ctx),
+                    windowHint: false);
             }
 
             // A sparse reservation is only a guest mapping-table entry and
@@ -932,7 +973,7 @@ public static partial class KernelMemoryCompatExports
             return false;
         }
 
-        if (GuestVaHole.GrantsHint && GuestVaHole.Overlaps(requested, length) && TryGrantSparseHint(requested, length, alignment))
+        if (GuestVaHole.GrantsReservationHint && GuestVaHole.Overlaps(requested, length) && TryGrantSparseHint(requested, length, alignment))
         {
             address = requested;
             return true;
@@ -1087,11 +1128,20 @@ public static partial class KernelMemoryCompatExports
                     return MemoryInvalidArgument;
                 size = AlignUp(length + address - start, OrbisPageSize);
                 regions = GetMappingSlices(start, size);
-                if (!MappingsCoverRange(regions, start, size) || regions.Any(region => region.IsReserved) ||
-                    !KernelVirtualRangeAllocator.TryResolveAddressSpace(ctx.Memory, out var space) ||
-                    ((mode & GuestPageProtection.Execute) != 0 && !space.TryAllowExecute(start, size)) ||
-                    (!GuestGpuMemoryHook.NoteProtected(start, size, mode) && !space.TryProtect(start, size, mode)))
+                if (regions.Any(region => region.IsReserved) ||
+                    !KernelVirtualRangeAllocator.TryResolveAddressSpace(ctx.Memory, out var space))
                     return MemoryAccessDenied;
+                // Pages nobody mapped are skipped, as FreeBSD's vm_map_protect skips them.
+                var runs = MappedRuns(regions);
+                if ((mode & GuestPageProtection.Execute) != 0 && runs.Any(run => !space.TryAllowExecute(run.Address, run.Length)))
+                    return MemoryAccessDenied;
+                foreach (var run in runs)
+                {
+                    if (!GuestGpuMemoryHook.NoteProtected(run.Address, run.Length, mode) && !space.TryProtect(run.Address, run.Length, mode))
+                        return MemoryAccessDenied;
+                    _ = TryApplyMappedRegionProtectionLocked(run.Address, run.Length, protection, memoryType);
+                }
+                return 0;
             }
             else if (!GuestGpuMemoryHook.NoteProtected(start, size, mode) && !TryProtectHostRange(start, size, protection))
                 return unchecked((int)0x80020002);

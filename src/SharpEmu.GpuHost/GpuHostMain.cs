@@ -214,12 +214,7 @@ public static class GpuHostMain
 
         try
         {
-            var file = new StreamWriter(new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.ReadWrite), new System.Text.UTF8Encoding(false))
-            {
-                AutoFlush = true,
-            };
-            Console.SetError(TextWriter.Synchronized(new TeeWriter(Console.Error, file)));
-            Console.SetOut(TextWriter.Synchronized(new TeeWriter(Console.Out, file)));
+            SharpEmu.Logging.ConsoleFileMirror.Open(path, append: false).Install();
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -228,35 +223,6 @@ public static class GpuHostMain
     }
 
     public const string LogEnvironment = "SHARPEMU_GPU_HOST_LOG";
-
-    private sealed class TeeWriter(TextWriter primary, TextWriter mirror) : TextWriter
-    {
-        public override System.Text.Encoding Encoding => primary.Encoding;
-
-        public override void Write(char value)
-        {
-            primary.Write(value);
-            mirror.Write(value);
-        }
-
-        public override void Write(string? value)
-        {
-            primary.Write(value);
-            mirror.Write(value);
-        }
-
-        public override void WriteLine(string? value)
-        {
-            primary.WriteLine(value);
-            mirror.WriteLine(value);
-        }
-
-        public override void Flush()
-        {
-            primary.Flush();
-            mirror.Flush();
-        }
-    }
 
     private static int Usage(string problem)
     {

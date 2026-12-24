@@ -313,6 +313,117 @@ public sealed class KernelBlockedWindowTests : IDisposable
         }
     }
 
+    /// <summary>A map call that names a place without insisting on it: no fixed flag.</summary>
+    internal static ulong MapAtHint(BackedKernelMemory test, ulong hint, ulong size, ulong offset, bool flexible = false,
+        ulong alignment = 0x20_0000)
+    {
+        Assert.True(test.Context.TryWriteUInt64(test.Output, hint));
+        test.Context[CpuRegister.Rdi] = test.Output;
+        test.Context[CpuRegister.Rsi] = size;
+        test.Context[CpuRegister.Rdx] = 0x33;
+        test.Context[CpuRegister.Rcx] = 0;
+        test.Context[CpuRegister.R8] = offset;
+        test.Context[CpuRegister.R9] = flexible ? 0 : alignment;
+        var result = flexible
+            ? KernelMemoryCompatExports.KernelMapFlexibleMemory(test.Context)
+            : KernelMemoryCompatExports.KernelMapDirectMemory(test.Context);
+        Assert.True(result == 0, $"hint 0x{hint:X} size 0x{size:X}: 0x{result:X8}");
+        Assert.True(test.Context.TryReadUInt64(test.Output, out var address));
+        return address;
+    }
+
+    // A title that lays its arenas out itself names each address as a hint, never looks at the answer and writes to the
+    // address it asked for: the console's kernel gives a free hint exactly.
+    [NativeX64Fact]
+    public void AMappingGetsTheFreePlaceInTheWindowItNames()
+    {
+        if (!Supported) return;
+        using var test = new BackedKernelMemory(GuestMemoryLayout.BackingBytes); // flexible memory is at its end
+        test.Allocate(0, 0x100_0000);
+        const ulong arena = 0x10_0200_0000;
+        const ulong first = 0x80_0000;
+        const ulong second = 0x20_0000;
+        Assert.Equal(arena, MapAtHint(test, arena, first, offset: 0));
+        Assert.Equal(arena + first, MapAtHint(test, arena + first, second, offset: first));
+        const ulong flexible = 0x18_0000_0000;
+        Assert.Equal(flexible, MapAtHint(test, flexible, 0x1_0000, offset: 0, flexible: true));
+        foreach (var address in new[] { arena, arena + first + 0x10, flexible + 0x8 })
+        {
+            WriteHost(address, address);
+            Assert.True(test.Context.TryReadUInt64(address, out var value));
+            Assert.Equal(address, value);
+        }
+
+        Assert.Equal((arena + first, arena + first + second), test.Query(arena + first));
+
+        // The console looks for another place when the hint is taken, and so do we, where accesses need no translation.
+        var moved = MapAtHint(test, arena + first, second, offset: first + second);
+        Assert.True(moved >= GuestAddressWindow.End, $"0x{moved:X}");
+        Assert.True(test.Context.TryReadUInt64(arena + first + 0x10, out var kept));
+        Assert.Equal(arena + first + 0x10, kept);
+
+        // Unmapped, the place is free again.
+        Assert.Equal(0, test.Unmap(arena + first, second));
+        Assert.Equal(arena + first, MapAtHint(test, arena + first, second, offset: first));
+    }
+
+    [NativeX64Fact]
+    public void AMappingGetsThePlaceItNamesInsideAReservationInTheWindow()
+    {
+        if (!Supported) return;
+        using var test = new BackedKernelMemory();
+        test.Allocate(0, 0x40_0000);
+        const ulong reserved = 0x20_0000_0000;
+        Assert.Equal(reserved, test.Reserve(0x100_0000, reserved));
+        Assert.Equal(reserved + 0x40_0000, MapAtHint(test, reserved + 0x40_0000, 0x20_0000, offset: 0));
+        WriteHost(reserved + 0x40_0000, 5);
+        Assert.True(test.Context.TryReadUInt64(reserved + 0x40_0000, out var value));
+        Assert.Equal(5UL, value);
+        // Half in the reservation, half past its end: not free as a whole.
+        var moved = MapAtHint(test, reserved + 0xF0_0000, 0x20_0000, offset: 0x20_0000);
+        Assert.True(moved >= GuestAddressWindow.End, $"0x{moved:X}");
+    }
+
+    // Its bytes would be in two places, half at the twins and half at their own address: code that runs across the edge
+    // with one pointer would read something else there.
+    [NativeX64Theory]
+    [InlineData(GuestAddressWindow.Start - 0x20_0000)]
+    [InlineData(GuestAddressWindow.End - 0x20_0000)]
+    public void AHintAcrossAnEdgeOfTheWindowIsPlacedAboveIt(ulong hint)
+    {
+        if (!Supported) return;
+        using var test = new BackedKernelMemory();
+        test.Allocate(0, 0x80_0000);
+        var moved = MapAtHint(test, hint, 0x40_0000, offset: 0);
+        Assert.True(moved >= GuestAddressWindow.End, $"0x{moved:X}");
+        // Up to the edge it is served.
+        var last = GuestAddressWindow.End - 0x20_0000;
+        Assert.Equal(last, MapAtHint(test, last, 0x20_0000, offset: 0x40_0000));
+    }
+
+    // A reservation holds no memory yet: what a title maps in it later names its own address, so it is still placed
+    // where accesses need no translation. So is everything when the switch is off.
+    [NativeX64Fact]
+    public void AReservationAndASwitchedOffHintStayOutOfTheWindow()
+    {
+        if (!Supported) return;
+        using var test = new BackedKernelMemory();
+        test.Allocate(0, 0x40_0000);
+        const ulong hint = 0x10_0000_0000;
+        Assert.True(test.Context.TryWriteUInt64(test.Output, hint));
+        test.Context[CpuRegister.Rdi] = test.Output;
+        test.Context[CpuRegister.Rsi] = 0x100_0000;
+        test.Context[CpuRegister.Rdx] = 0;
+        test.Context[CpuRegister.Rcx] = 0x20_0000;
+        Assert.Equal(0, KernelRuntimeCompatExports.KernelReserveVirtualRange(test.Context));
+        Assert.True(test.Context.TryReadUInt64(test.Output, out var reserved));
+        Assert.True(reserved >= GuestAddressWindow.End, $"0x{reserved:X}");
+
+        GuestVaHole.GrantsHintOverride = false;
+        var moved = MapAtHint(test, hint, 0x20_0000, offset: 0);
+        Assert.True(moved >= GuestAddressWindow.End, $"0x{moved:X}");
+    }
+
     [Fact]
     public void ATitleGetsOneOfTheTwoSchemes()
     {

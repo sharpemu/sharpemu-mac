@@ -292,6 +292,13 @@ public static partial class Gen5ShaderTranslator
             program = resolved;
         }
 
+        if (decoded && EndsAtUnresolvedInternalJump(program, out var jumpPc))
+        {
+            ShaderCompilerWarnings.WarnOnce($"internal-jump:0x{address:X}",
+                $"shader 0x{address:X}: the jump at pc=0x{jumpPc:X} takes its target from S_GETPC_B64 in a form the decoder " +
+                "does not resolve; the code it leads to is left out");
+        }
+
         return decoded;
     }
 
@@ -431,9 +438,12 @@ public static partial class Gen5ShaderTranslator
                 return false;
             }
 
+            var control = instruction.Control is ShaderLinkedBranchControl jump
+                ? new ShaderLinkedBranchControl(checked(continuationPc + jump.TargetPc))
+                : instruction.Control;
             instructions.Add(adjacent
-                ? instruction with { Pc = (uint)rebasedPc }
-                : instruction with { Pc = (uint)rebasedPc, AddressOffset = unchecked(continuationDistance + instruction.ProgramOffset) });
+                ? instruction with { Pc = (uint)rebasedPc, Control = control }
+                : instruction with { Pc = (uint)rebasedPc, Control = control, AddressOffset = unchecked(continuationDistance + instruction.ProgramOffset) });
         }
 
         program = new Gen5ShaderProgram(entryAddress, instructions) { IsFusedProgram = true, FusedContinuationPc = continuationPc };
@@ -593,6 +603,20 @@ public static partial class Gen5ShaderTranslator
             }
             instructions.Add(instruction);
             instructionCount++;
+            if (TryResolveConstantJump(instructions, maximumBytes, out var constantTarget))
+            {
+                instruction = instruction with
+                {
+                    Encoding = Gen5ShaderEncoding.Sopp,
+                    Opcode = "SBranch",
+                    Words = [0xBF820000u],
+                    Sources = [],
+                    Destinations = [],
+                    Control = new ShaderLinkedBranchControl(constantTarget),
+                };
+                instructions[^1] = instruction;
+                name = instruction.Opcode;
+            }
 
             if (Gen5IrBranchResolver.Instance.TryGetBranchTarget(
                     instruction,

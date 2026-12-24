@@ -308,7 +308,7 @@ public sealed class SpanSet
     {
         if (size == 0 || address + size < address)
         {
-            Environment.FailFast($"The address range is invalid: 0x{address:X16}, 0x{size:X16}.");
+            SharpEmu.Logging.ConsoleFileMirror.FailFast($"The address range is invalid: 0x{address:X16}, 0x{size:X16}.");
         }
     }
 }

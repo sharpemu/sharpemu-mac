@@ -78,6 +78,54 @@ public sealed class KernelSocketConnectionTests
         ConnectToPort(((IPEndPoint)endpoint.LocalEndPoint!).Port, succeeds: false);
     }
 
+    // Unreal Engine takes a failed connect with errno 0, EWOULDBLOCK or EINPROGRESS for a connection under way, and Unity
+    // waits for one with EINPROGRESS, so an errno left over from an earlier call turns a refusal into a connection.
+    [Theory]
+    [InlineData("127.0.0.1", 16, 61)] // ECONNREFUSED
+    [InlineData("192.0.2.1", 16, 51)] // ENETUNREACH: only loopback is reachable
+    [InlineData("127.0.0.1", 4, 22)] // EINVAL: no room for an address
+    public void AFailedConnectReportsWhyItFailed(string address, int addressLength, int expected)
+    {
+        const ulong memoryBase = 0x10000;
+        const ulong errno = memoryBase + 0x840;
+        const ushort unusedPort = 1;
+        var context = new CpuContext(new FakeCpuMemory(memoryBase, 0x1000), Generation.Gen5) { FsBase = errno - 0x40 };
+        context[CpuRegister.Rdi] = 2;
+        context[CpuRegister.Rsi] = 1;
+        context[CpuRegister.Rdx] = 6;
+        Assert.Equal(0, KernelSocketCompatExports.Socket(context));
+        var descriptor = checked((int)context[CpuRegister.Rax]);
+        try
+        {
+            Span<byte> name = stackalloc byte[16];
+            name.Clear();
+            name[0] = 16;
+            name[1] = 2;
+            BinaryPrimitives.WriteUInt16BigEndian(name[2..], unusedPort);
+            IPAddress.Parse(address).GetAddressBytes().CopyTo(name[4..]);
+            Assert.True(context.Memory.TryWrite(memoryBase, name));
+            Assert.True(context.TryWriteUInt32(errno, 36)); // EINPROGRESS from an earlier call
+            context[CpuRegister.Rdi] = (ulong)descriptor;
+            context[CpuRegister.Rsi] = memoryBase;
+            context[CpuRegister.Rdx] = (ulong)addressLength;
+            KernelSocketCompatExports.Connect(context);
+            Assert.Equal(ulong.MaxValue, context[CpuRegister.Rax]);
+            Assert.True(context.TryReadUInt32(errno, out var error));
+            Assert.Equal((uint)expected, error);
+        }
+        finally
+        {
+            KernelSocketCompatExports.TryCloseSocketFd(descriptor);
+        }
+
+        Assert.True(context.TryWriteUInt32(errno, 36));
+        context[CpuRegister.Rdi] = (ulong)descriptor;
+        KernelSocketCompatExports.Connect(context);
+        Assert.Equal(ulong.MaxValue, context[CpuRegister.Rax]);
+        Assert.True(context.TryReadUInt32(errno, out var closed));
+        Assert.Equal(9u, closed); // EBADF
+    }
+
     [Fact]
     public void PosixRecvPeeksThenConsumesTheSameBytes()
     {
@@ -331,7 +379,7 @@ public sealed class KernelSocketConnectionTests
             context[CpuRegister.Rdi] = (ulong)descriptor;
             context[CpuRegister.Rsi] = memoryBase;
             context[CpuRegister.Rdx] = 16;
-            Assert.Equal(0, KernelSocketCompatExports.Connect(context));
+            Assert.Equal(succeeds ? 0 : -1, KernelSocketCompatExports.Connect(context));
             Assert.Equal(succeeds ? 0UL : ulong.MaxValue, context[CpuRegister.Rax]);
             Assert.True(KernelSocketCompatExports.IsEmulatedSocketFd(descriptor));
             connected?.Invoke(context, descriptor);

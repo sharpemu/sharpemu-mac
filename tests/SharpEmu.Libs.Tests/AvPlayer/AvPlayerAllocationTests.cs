@@ -114,13 +114,93 @@ public sealed class AvPlayerAllocationTests : IDisposable
         Assert.False(File.Exists(path));
     }
 
+    [Fact]
+    public void ALargerMovieGetsLargerBuffersAndTheOldOnesGoBack()
+    {
+        using var memory = new PhysicalVirtualMemory();
+        var context = new CpuContext(memory, Generation.Gen5);
+        Assert.True(memory.TryAllocateGuestMemory(0x20000, 0x100, out var blocks));
+        Assert.True(memory.TryAllocateGuestMemory(0x100, 0x100, out var info));
+        var scheduler = new RecordingAllocatorScheduler(blocks);
+        GuestThreadExecution.Scheduler = scheduler;
+        var player = CreatePlayer(context, info);
+
+        Assert.True(WriteFrame(context, player, 16, 16, info));
+        var first = scheduler.Allocated.ToArray();
+        Assert.NotEmpty(first);
+        Assert.True(WriteFrame(context, player, 64, 64, info));
+
+        Assert.True(context.TryReadUInt64(info, out var data));
+        var block = Assert.Single(scheduler.Allocated, entry => entry.Address == data);
+        Assert.True(block.Size >= 64 * 64 * 3 / 2, $"A 64x64 frame went to a block of {block.Size} bytes.");
+        Assert.Equal(first.Select(entry => entry.Address), scheduler.Freed);
+
+        // A smaller one fits in what the player has.
+        var count = scheduler.Allocated.Count;
+        Assert.True(WriteFrame(context, player, 16, 16, info));
+        Assert.Equal(count, scheduler.Allocated.Count);
+    }
+
+    [Fact]
+    public void CloseReturnsTheVideoBuffersToTheTitle()
+    {
+        using var memory = new PhysicalVirtualMemory();
+        var context = new CpuContext(memory, Generation.Gen5);
+        Assert.True(memory.TryAllocateGuestMemory(0x20000, 0x100, out var blocks));
+        Assert.True(memory.TryAllocateGuestMemory(0x100, 0x100, out var info));
+        var scheduler = new RecordingAllocatorScheduler(blocks);
+        GuestThreadExecution.Scheduler = scheduler;
+        var player = CreatePlayer(context, info);
+        Assert.True(WriteFrame(context, player, 16, 16, info));
+        Assert.Empty(scheduler.Freed);
+
+        context[CpuRegister.Rdi] = _created;
+        Assert.Equal(0, AvPlayerExports.AvPlayerClose(context));
+        Assert.Equal(scheduler.Allocated.Select(entry => entry.Address), scheduler.Freed);
+        Assert.False(AvPlayerExports.IsVideoBufferAddress(blocks));
+    }
+
+    private const ulong AllocatorObject = 0xCAFE;
+    private ulong _created;
+
+    // sceAvPlayerInitEx with the title's texture allocator, and nothing else.
+    private object CreatePlayer(CpuContext context, ulong scratch)
+    {
+        Assert.True(((IGuestMemoryAllocator)context.Memory).TryAllocateGuestMemory(0x230, 0x100, out var init));
+        Assert.True(context.Memory.TryWrite(init, new byte[0x230]));
+        Assert.True(context.TryWriteUInt64(init, 0x230));
+        Assert.True(context.TryWriteUInt64(init + 8, AllocatorObject));
+        Assert.True(context.TryWriteUInt64(init + 32, RecordingAllocatorScheduler.AllocateTexture));
+        Assert.True(context.TryWriteUInt64(init + 40, RecordingAllocatorScheduler.DeallocateTexture));
+        context[CpuRegister.Rdi] = init;
+        context[CpuRegister.Rsi] = scratch;
+        Assert.Equal(0, AvPlayerExports.AvPlayerInitEx(context));
+        Assert.True(context.TryReadUInt64(scratch, out _created));
+        var players = (System.Collections.IDictionary)typeof(AvPlayerExports).GetField(
+            "Players", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+        return players[_created]!;
+    }
+
+    // Delivers one decoded frame as sceAvPlayerGetVideoData does.
+    private static bool WriteFrame(CpuContext context, object player, int width, int height, ulong info)
+    {
+        var type = player.GetType();
+        type.GetProperty("Width")!.SetValue(player, width);
+        type.GetProperty("Height")!.SetValue(player, height);
+        type.GetProperty("RawFrame")!.SetValue(player, new byte[width * height * 3 / 2]);
+        return (bool)typeof(AvPlayerExports).GetMethod(
+            "WriteVideoFrame", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+            .Invoke(null, [context, player, info, 0UL, 0L, false])!;
+    }
+
     public void Dispose()
     {
+        AvPlayerExports.RemovePlayerForTest(_created);
         AvPlayerExports.RemovePlayerForTest(Handle);
         GuestThreadExecution.Scheduler = _previousScheduler;
     }
 
-    private sealed class FailingAllocatorScheduler : IGuestThreadScheduler
+    private class FailingAllocatorScheduler : IGuestThreadScheduler
     {
         public int CallCount { get; private set; }
 
@@ -178,7 +258,7 @@ public sealed class AvPlayerAllocationTests : IDisposable
             return false;
         }
 
-        public bool TryCallGuestFunction(
+        public virtual bool TryCallGuestFunction(
             CpuContext callerContext,
             ulong entryPoint,
             ulong arg0,
@@ -239,6 +319,45 @@ public sealed class AvPlayerAllocationTests : IDisposable
         {
             error = "not supported";
             return false;
+        }
+    }
+
+    // The title's allocator: hands out consecutive blocks and records what comes back.
+    private sealed class RecordingAllocatorScheduler(ulong firstBlock) : FailingAllocatorScheduler
+    {
+        public const ulong AllocateTexture = 0x1000;
+        public const ulong DeallocateTexture = 0x2000;
+        private ulong _next = firstBlock;
+
+        public List<(ulong Address, ulong Size)> Allocated { get; } = [];
+        public List<ulong> Freed { get; } = [];
+
+        public override bool TryCallGuestFunction(
+            CpuContext callerContext,
+            ulong entryPoint,
+            ulong arg0,
+            ulong arg1,
+            ulong arg2,
+            ulong stackAddress,
+            ulong stackSize,
+            string reason,
+            out ulong returnValue,
+            out string? error)
+        {
+            Assert.Equal(AllocatorObject, arg0);
+            error = null;
+            returnValue = 0;
+            if (entryPoint == DeallocateTexture)
+            {
+                Freed.Add(arg1);
+                return true;
+            }
+
+            Assert.Equal(AllocateTexture, entryPoint);
+            returnValue = _next;
+            Allocated.Add((_next, arg2));
+            _next += arg2;
+            return true;
         }
     }
 

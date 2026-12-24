@@ -137,8 +137,14 @@ internal static partial class HostDirectoryIndex
             return entry;
         }
 
-        return listing.Complete ? new Entry(Verdict.Absent, 0) : default;
+        return Missing(listing, name);
     }
+
+    // exFAT, FAT and HFS+ volumes list an accented, Japanese or Korean name decomposed, whichever form it was stored
+    // under, and macOS opens it by either form: a game's composed name is then not in the listing although the file is
+    // there. So only an ASCII name is absent because the listing lacks it; the file system answers for the others.
+    private static Entry Missing(DirectoryListing listing, ReadOnlySpan<char> name) =>
+        listing.Complete && Ascii.IsValid(name) ? new Entry(Verdict.Absent, 0) : default;
 
     /// <summary>
     /// <see cref="Describe"/> for a path whose parent is already listed, looked up
@@ -175,7 +181,7 @@ internal static partial class HostDirectoryIndex
             return true;
         }
 
-        entry = listing.Complete ? new Entry(Verdict.Absent, 0) : default;
+        entry = Missing(listing, name);
         return true;
     }
 

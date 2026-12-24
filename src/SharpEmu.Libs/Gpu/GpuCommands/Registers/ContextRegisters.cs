@@ -54,6 +54,8 @@ public struct ClipControlRegisters
     public byte UserClipPlaneMode;
     public bool DirectXClipSpace;
     public bool VertexKillAny;
+    /// <summary>DX_RASTERIZATION_KILL: every primitive is dropped before the rasterizer.</summary>
+    public bool RasterizationKill;
     public bool NearZClipDisable;
     public bool FarZClipDisable;
     public bool UserClipPlaneNegateY;
@@ -71,6 +73,7 @@ public struct ClipControlRegisters
         UserClipPlaneMode = (byte)RegisterField.Get(value, 14, 0x3),
         DirectXClipSpace = RegisterField.Bit(value, 19),
         VertexKillAny = RegisterField.Bit(value, 21),
+        RasterizationKill = RegisterField.Bit(value, 22),
         NearZClipDisable = RegisterField.Bit(value, 26),
         FarZClipDisable = RegisterField.Bit(value, 27),
         UserClipPlaneNegateY = RegisterField.Bit(value, 13),

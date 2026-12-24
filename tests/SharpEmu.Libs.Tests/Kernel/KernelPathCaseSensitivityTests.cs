@@ -3,6 +3,7 @@
 
 using SharpEmu.HLE;
 using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.Tests.FileSystem;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Kernel;
@@ -61,6 +62,43 @@ public sealed class KernelPathCaseSensitivityTests : IDisposable
         // The correctly-cased path exists; the cached miss above must not be
         // served for it.
         Assert.Equal(0, PosixStat($"/app0/{unique}/Data.bin"));
+    }
+
+    // An exFAT, FAT or HFS+ volume lists such a name decomposed; the decomposed file stands for that listing here.
+    [Theory]
+    [InlineData("caf\u00E9", "cafe\u0301")]
+    [InlineData("\u304C\u3093\u3070\u308C", "\u304B\u3099\u3093\u306F\u3099\u308C")]
+    [InlineData("\uD55C", "\u1112\u1161\u11AB")]
+    public void AComposedNameFindsTheFileTheVolumeListsDecomposed(string composed, string listed)
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        var app0Root = Path.Combine(_tempRoot, "app0");
+        var unique = $"unicode_{Guid.NewGuid():N}";
+        var directory = Path.Combine(app0Root, unique, listed);
+        Directory.CreateDirectory(directory);
+        File.WriteAllBytes(Path.Combine(directory, listed + ".bin"), [1, 2, 3]);
+        KernelMemoryCompatExports.RegisterGuestPathMount("/app0", app0Root);
+
+        // Only under the configured game directory is a name missing from the listing final.
+        var previousRoot = Environment.GetEnvironmentVariable("SHARPEMU_APP0_DIR");
+        Environment.SetEnvironmentVariable("SHARPEMU_APP0_DIR", app0Root);
+        GameFileOverlayFastPathTests.ForgetCachedApp0Root();
+        try
+        {
+            // The first lookup builds the listings, the second reads them.
+            for (var i = 0; i < 2; i++)
+            {
+                Assert.Equal(0, PosixStat($"/app0/{unique}/{composed}"));
+                Assert.Equal(0, PosixStat($"/app0/{unique}/{composed}/{composed}.bin"));
+                Assert.Equal(3UL, AprResolveSize($"/app0/{unique}/{composed}/{composed}.bin"));
+                Assert.Equal(-1, PosixStat($"/app0/{unique}/{composed}/{composed}2.bin"));
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("SHARPEMU_APP0_DIR", previousRoot);
+            GameFileOverlayFastPathTests.ForgetCachedApp0Root();
+        }
     }
 
     [Fact]

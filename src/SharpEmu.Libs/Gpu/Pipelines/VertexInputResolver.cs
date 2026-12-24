@@ -717,7 +717,7 @@ public static class VertexInputResolver
 
     private const int BufferDescriptorBytes = 16;
 
-    // Attributes with one stride and fetch rate whose bases lie within one record share a buffer.
+    // Attributes with one stride, fetch rate and record count whose bases lie within one record share a buffer.
     public static VertexInputBuffer[] MergeBuffers(List<VertexAttributeResource> resources, ulong shaderAddress)
     {
         // Per-thread scratch: this runs for every draw, and the buffers never outlive the call.
@@ -738,7 +738,7 @@ public static class VertexInputResolver
             foreach (var buffer in buffers)
             {
                 ulong stride = buffer.Stride;
-                if (stride != descriptor.Stride || buffer.FetchIndex != resource.FetchIndex)
+                if (stride != descriptor.Stride || buffer.FetchIndex != resource.FetchIndex || buffer.RecordCount != descriptor.RecordCount)
                 {
                     continue;
                 }
@@ -749,12 +749,6 @@ public static class VertexInputResolver
                 var offset2 = buffer.Address - lowest;
                 if (offset1 < stride && offset2 < stride)
                 {
-                    if (buffer.RecordCount != descriptor.RecordCount)
-                    {
-                        throw GpuFatal.Fatal(
-                            $"Two attributes of one vertex buffer disagree on the record count: shader=0x{shaderAddress:X16} records={buffer.RecordCount}/{descriptor.RecordCount}.");
-                    }
-
                     buffer.Address = lowest;
                     if (buffer.AttributeIndices.Count >= VertexInputInfo.MaxBuffers)
                     {

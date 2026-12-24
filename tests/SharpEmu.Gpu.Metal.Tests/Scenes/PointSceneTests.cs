@@ -116,6 +116,16 @@ public sealed class PointSceneTests(ITestOutputHelper output) : SceneTestBase(ou
         Assert.Equal([(16, 4), (8, 16), (24, 16)], Lit(pixels));
     }
 
+    // CULL_FRONT and CULL_BACK drop polygons by their facing; a point has none.
+    [Fact]
+    public void CullingBothFacesLeavesPointsAlone()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var pixels = Render(rig, [Centre(8, 16), Centre(24, 16)], Prim.PointList, state => state.Context[Cx.PaSuScModeCntl] = 3);
+        Assert.Equal([(8, 16), (24, 16)], Lit(pixels));
+    }
+
     [Fact]
     public void APointListWithoutAnExportedSizeTakesPaSuPointSize()
     {

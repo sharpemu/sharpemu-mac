@@ -242,6 +242,15 @@ public static class GuestTlsTemplate
         }
     }
 
+    /// <summary>Whether <paramref name="threadPointer"/>'s blocks are seeded and belong to the loaded process.</summary>
+    public static bool HasThreadBlock(ulong threadPointer)
+    {
+        lock (_gate)
+        {
+            return _threadDtvs.ContainsKey(threadPointer);
+        }
+    }
+
     /// <summary>Returns the static TP-relative block offset for a module that has static TLS.</summary>
     public static bool TryGetStaticOffset(ulong moduleId, out ulong staticOffset)
     {

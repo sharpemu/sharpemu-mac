@@ -1,7 +1,10 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE;
 using SharpEmu.Libs.Ampr;
+using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.Tests.Cpu;
 using SharpEmu.Libs.Tests.Kernel;
 using Xunit;
 
@@ -331,6 +334,82 @@ public class AmprFileRegistryTests
             Assert.Equal(expectedUpper, actualUpper);
             Assert.Equal(expectedLower, actualLower);
         }
+    }
+
+    // Neither directory for the index cache can be made, as on a full disk. The index is first asked for by a command
+    // buffer's constructor, which failed, or by a read on the queue's thread, where the failure ended the process.
+    [Fact]
+    public async Task AReadByCookedIdWorksWhereTheIndexCacheCannotBeStored()
+    {
+        const string workerVariable = "SHARPEMU_TEST_INDEX_CACHE_WORKER";
+        if (Environment.GetEnvironmentVariable(workerVariable) is { } askedBy)
+        {
+            ReadByCookedId(indexOnTheQueue: askedBy == "queue");
+            return;
+        }
+
+        var root = Path.Combine(Path.GetTempPath(), "sharpemu-ampr-nocache-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(root, "app0", "data"));
+            File.WriteAllBytes(Path.Combine(root, "app0", "data", "asset.bin"), [1, 2, 3, 4]);
+            var file = Path.Combine(root, "file");
+            File.WriteAllText(file, string.Empty);
+            var results = await Task.WhenAll(new[] { "constructor", "queue" }.Select(asker => SpawnedProcess.RunAsync(
+                IsolatedTestWorker.ResolveDotnetHost(),
+                IsolatedTestWorker.Arguments(typeof(AmprFileRegistryTests), nameof(AReadByCookedIdWorksWhereTheIndexCacheCannotBeStored)),
+                new Dictionary<string, string?>
+                {
+                    [workerVariable] = asker,
+                    ["SHARPEMU_APP0_DIR"] = Path.Combine(root, "app0"),
+                    ["SHARPEMU_AMPR_INDEX_CACHE"] = Path.Combine(file, "cache"),
+                    ["SHARPEMU_DATA_ROOT"] = Path.Combine(file, "data"),
+                },
+                TimeSpan.FromMinutes(1))));
+            Assert.All(results, result =>
+            {
+                Assert.True(result is { Completed: true, ExitCode: 0 }, result.Output);
+                Assert.Contains("ampr.app0_index_cache_unavailable", result.Output);
+            });
+        }
+        finally
+        {
+            TryDeleteDirectory(root);
+        }
+    }
+
+    private static void ReadByCookedId(bool indexOnTheQueue)
+    {
+        const string app0Variable = "SHARPEMU_APP0_DIR";
+        var app0 = Environment.GetEnvironmentVariable(app0Variable);
+        Environment.SetEnvironmentVariable(app0Variable, indexOnTheQueue ? null : app0);
+        const ulong memory = 0x3_0000_0000, buffer = memory + 0x100, stack = memory + 0x800, destination = memory + 0x900;
+        const ulong id = memory + 0x40, result = memory + 0x60;
+        var context = new CpuContext(new FakeCpuMemory(memory, 0x1000), Generation.Gen5);
+        context[CpuRegister.Rdi] = buffer;
+        context[CpuRegister.Rsi] = memory + 0x200;
+        context[CpuRegister.Rdx] = 0x100;
+        Assert.Equal(0, AmprExports.CommandBufferConstructor(context));
+        Assert.Equal(0, AmprExports.CommandBufferSetBuffer(context));
+        context[CpuRegister.Rcx] = AmprFileRegistry.ComputeFileId("/app0/data/asset.bin");
+        context[CpuRegister.R8] = destination;
+        context[CpuRegister.R9] = 4;
+        context[CpuRegister.Rsp] = stack;
+        Assert.Equal(0, AmprExports.AprCommandBufferReadFile(context));
+        Environment.SetEnvironmentVariable(app0Variable, app0);
+
+        context[CpuRegister.Rsi] = 0;
+        context[CpuRegister.Rdx] = result;
+        context[CpuRegister.Rcx] = id;
+        Assert.True(context.TryWriteUInt64(result, ulong.MaxValue));
+        Assert.Equal(0, KernelAprCompatExports.KernelAprSubmitCommandBufferAndGetResult(context));
+        Assert.True(context.TryReadUInt32(id, out var submission));
+        context[CpuRegister.Rdi] = submission;
+        Assert.Equal(0, KernelAprCompatExports.KernelAprWaitCommandBuffer(context));
+        Assert.True(context.TryReadUInt64(result, out var outcome));
+        Assert.Equal(0UL, outcome);
+        Assert.True(context.TryReadUInt32(destination, out var bytes));
+        Assert.Equal(0x04030201u, bytes);
     }
 
     private static void TryDeleteDirectory(string path)

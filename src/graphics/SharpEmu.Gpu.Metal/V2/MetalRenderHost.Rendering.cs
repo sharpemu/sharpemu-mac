@@ -1992,25 +1992,19 @@ internal sealed partial class MetalRenderHost
         var bottom = (uint)Math.Clamp(scissor.Bottom, 0, (int)height);
         var scissorWidth = right > left ? right - left : 0;
         var scissorHeight = bottom > top ? bottom - top : 0;
-        if (_boundGraphicsPipeline is { CullsEverything: true } && !MetalV2Diagnostics.IgnoreCulling)
+        if (_boundGraphicsPipeline is { CullsEverything: true } pipeline && RasterizesTriangles(pipeline) &&
+            !MetalV2Diagnostics.IgnoreCulling)
         {
-            // Metal has no "cull both faces"; a one-pixel scissor is the cheapest
-            // equivalent, and the draw then covers nothing it would have kept.
-            left = 0;
-            top = 0;
-            scissorWidth = 1;
-            scissorHeight = 1;
+            // Metal has no "cull both faces"; an empty scissor keeps no pixel of the triangles
+            // either. Points and lines have no face, so the guest's culling leaves them alone.
+            scissorWidth = 0;
+            scissorHeight = 0;
         }
 
-        // Metal refuses an empty scissor rectangle; an empty guest rectangle becomes
-        // one pixel at its corner, which the clamped viewport keeps out of the image.
-        var scissorRect = new MtlScissorRect
-        {
-            X = left,
-            Y = top,
-            Width = Math.Max(scissorWidth, 1),
-            Height = Math.Max(scissorHeight, 1),
-        };
+        // Metal takes an empty scissor rectangle: the vertices run and no pixel is written.
+        var scissorRect = scissorWidth == 0 || scissorHeight == 0
+            ? default
+            : new MtlScissorRect { X = left, Y = top, Width = scissorWidth, Height = scissorHeight };
         var allSlots = _boundGraphicsPipeline is { WritesViewportIndex: true };
         if (_boundViewportKnown && _boundViewportAllSlots == allSlots &&
             _boundViewport.OriginX == viewport.OriginX && _boundViewport.OriginY == viewport.OriginY &&

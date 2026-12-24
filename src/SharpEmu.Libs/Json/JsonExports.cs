@@ -20,13 +20,7 @@ public static class JsonExports
 
     private sealed record JsonValueState(JsonElement Element);
 
-    private sealed record JsonStringState(
-        string Value,
-        ulong GuestBufferAddress = 0,
-        int GuestBufferCapacity = 0);
-
     private static readonly ConcurrentDictionary<ulong, JsonValueState> _values = new();
-    private static readonly ConcurrentDictionary<ulong, JsonStringState> _strings = new();
     private static readonly JsonElement _nullElement = CreateNullElement();
 
     // sce::Json::Array is reached through Value::getArray and walked with an 8-byte iterator. The
@@ -404,7 +398,7 @@ public static class JsonExports
         var keyStringAddress = ctx[CpuRegister.Rsi];
 
         if (thisAddress == 0 ||
-            !_strings.TryGetValue(keyStringAddress, out var keyState) ||
+            !JsonObjectHeap.Strings.TryGetValue(keyStringAddress, out var key) ||
             !TryAllocateGuestObject(ctx, ValueObjectSize, out var childAddress))
         {
             ctx[CpuRegister.Rax] = 0;
@@ -414,13 +408,13 @@ public static class JsonExports
         var parent = GetValue(thisAddress);
 
         var child = parent.ValueKind == System.Text.Json.JsonValueKind.Object &&
-                    parent.TryGetProperty(keyState.Value, out var property)
+                    parent.TryGetProperty(key, out var property)
                     ? property.Clone() : _nullElement;
 
         StoreValue(ctx, childAddress, child);
 
         ctx[CpuRegister.Rax] = childAddress;
-        TraceJsonText("Value.referValue", thisAddress, keyState.Value);
+        TraceJsonText("Value.referValue", thisAddress, key);
         return 0;
     }
 
@@ -562,7 +556,7 @@ public static class JsonExports
             var value = element.ValueKind == System.Text.Json.JsonValueKind.String
                 ? element.GetString() ?? string.Empty
                 : element.GetRawText();
-            _strings[stringAddress] = new JsonStringState(value);
+            JsonObjectHeap.SetString(stringAddress, value);
         }
 
         ctx[CpuRegister.Rax] = 0;
@@ -577,36 +571,29 @@ public static class JsonExports
     public static int StringCStr(CpuContext ctx)
     {
         var stringAddress = ctx[CpuRegister.Rdi];
-        if (!_strings.TryGetValue(stringAddress, out var state))
+        var text = JsonObjectHeap.GetStringOrEmpty(stringAddress);
+        var bytes = Encoding.UTF8.GetBytes(text + '\0');
+        if (!JsonObjectHeap.StringBuffers.TryGetValue(stringAddress, out var buffer) || buffer.Capacity < bytes.Length)
         {
-            state = new JsonStringState(string.Empty);
-        }
-
-        var bytes = Encoding.UTF8.GetBytes(state.Value + '\0');
-        var guestBufferAddress = state.GuestBufferAddress;
-        if (guestBufferAddress == 0 || state.GuestBufferCapacity < bytes.Length)
-        {
-            if (!TryAllocateGuestObject(ctx, bytes.Length, out guestBufferAddress))
+            if (!TryAllocateGuestObject(ctx, bytes.Length, out var address))
             {
                 ctx[CpuRegister.Rax] = 0;
                 return 0;
             }
+
+            buffer = (address, bytes.Length);
         }
 
-        if (!ctx.Memory.TryWrite(guestBufferAddress, bytes))
+        if (!ctx.Memory.TryWrite(buffer.Address, bytes))
         {
             ctx[CpuRegister.Rax] = 0;
             return 0;
         }
 
-        _strings[stringAddress] = state with
-        {
-            GuestBufferAddress = guestBufferAddress,
-            GuestBufferCapacity = bytes.Length,
-        };
-        ctx.TryWriteUInt64(stringAddress, guestBufferAddress);
-        ctx[CpuRegister.Rax] = guestBufferAddress;
-        TraceJsonText("String.c_str", stringAddress, state.Value);
+        JsonObjectHeap.StringBuffers[stringAddress] = buffer;
+        ctx.TryWriteUInt64(stringAddress, buffer.Address);
+        ctx[CpuRegister.Rax] = buffer.Address;
+        TraceJsonText("String.c_str", stringAddress, text);
         return 0;
     }
 
@@ -958,7 +945,7 @@ public static class JsonExports
             return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
         }
 
-        _strings[thisAddress] = new JsonStringState(string.Empty);
+        JsonObjectHeap.SetString(thisAddress, string.Empty);
         ctx.TryWriteUInt64(thisAddress, 0);
         ctx[CpuRegister.Rax] = thisAddress;
         return 0;
@@ -967,7 +954,7 @@ public static class JsonExports
     private static int DestroyString(CpuContext ctx)
     {
         var thisAddress = ctx[CpuRegister.Rdi];
-        _strings.TryRemove(thisAddress, out _);
+        JsonObjectHeap.RemoveString(thisAddress);
         if (thisAddress != 0)
         {
             ctx.TryWriteUInt64(thisAddress, 0);
