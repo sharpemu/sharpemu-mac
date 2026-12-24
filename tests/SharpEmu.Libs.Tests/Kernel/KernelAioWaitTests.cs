@@ -23,6 +23,8 @@ public sealed class KernelAioWaitTests : IDisposable
     private const int Efault = unchecked((int)0x8002000E);
     private const int Einval = unchecked((int)0x80020016);
     private const int Ebadf = unchecked((int)0x80020009);
+    private const int Eio = unchecked((int)0x80020005);
+    private const int Efbig = unchecked((int)0x8002001B);
     private const int Etimedout = unchecked((int)0x8002003C);
 
     private const uint Submitted = 1;
@@ -148,6 +150,58 @@ public sealed class KernelAioWaitTests : IDisposable
         Assert.Equal("67WXYZ"u8.ToArray(), ReadBytes(BufferAddress + 0x40, 6));
         _ = Delete(id, out _);
         _ = Delete(readId, out _);
+    }
+
+    // The host refuses the offset with EFBIG, which .NET raises as an ArgumentOutOfRangeException, on the worker's thread.
+    [Theory]
+    [InlineData(1L << 62)]
+    [InlineData(long.MaxValue - 1)]
+    public void AWriteBeyondWhatAFileCanHoldFailsThatRequest(long offset)
+    {
+        WriteRequest(0, offset, length: 4, BufferAddress, ResultAddress);
+        WriteRequest(1, offset: 0, length: 4, BufferAddress, ResultAddress + 16);
+        var id = 0;
+        var log = LogOf(() =>
+        {
+            id = Submit(KernelMemoryCompatExports.KernelAioSubmitWriteCommands, 2);
+            Assert.Equal(0, WaitOne(id, timeout: null));
+        });
+
+        Assert.Contains($"aio.write_too_far fd={_fd} offset=0x{offset:X}", log);
+        Assert.Equal((Efbig, Aborted), ReadResult(ResultAddress));
+        Assert.Equal((4L, Completed), ReadResult(ResultAddress + 16));
+        Assert.Equal(Seed.Length, new FileInfo(Path.Combine(_hostRoot, "data.bin")).Length);
+
+        // A read there is at the end of the file.
+        WriteRequest(0, offset, length: 4, BufferAddress, ResultAddress);
+        var read = Submit(KernelMemoryCompatExports.KernelAioSubmitReadCommands, 1);
+        Assert.Equal(0, WaitOne(read, timeout: null));
+        Assert.Equal((0L, Completed), ReadResult(ResultAddress));
+        _ = Delete(id, out _);
+        _ = Delete(read, out _);
+    }
+
+    [Fact]
+    public void ABugUnderTheWorkerFailsThatRequestOnly()
+    {
+        var context = new CpuContext(new FaultyCpuMemory(_context.Memory, BufferAddress), Generation.Gen5);
+        WriteRequest(0, offset: 0, length: 4, BufferAddress, ResultAddress);
+        WriteRequest(1, offset: 8, length: 4, BufferAddress + 16, ResultAddress + 16);
+        context[CpuRegister.Rdi] = RequestAddress;
+        context[CpuRegister.Rsi] = 2;
+        context[CpuRegister.Rcx] = IdAddress;
+        var id = 0;
+        var log = LogOf(() =>
+        {
+            Assert.Equal(0, KernelMemoryCompatExports.KernelAioSubmitReadCommands(context));
+            id = (int)ReadUInt32(IdAddress);
+            Assert.Equal(0, WaitOne(id, timeout: null));
+        });
+
+        Assert.Contains("InvalidOperationException: " + FaultyCpuMemory.Message, log);
+        Assert.Equal((Eio, Aborted), ReadResult(ResultAddress));
+        Assert.Equal((4L, Completed), ReadResult(ResultAddress + 16));
+        _ = Delete(id, out _);
     }
 
     [Fact]
@@ -282,6 +336,23 @@ public sealed class KernelAioWaitTests : IDisposable
     }
 
     // ---- helpers ----
+
+    private static string LogOf(Action action)
+    {
+        var log = new StringWriter();
+        var console = Console.Error;
+        Console.SetError(log);
+        try
+        {
+            action();
+        }
+        finally
+        {
+            Console.SetError(console);
+        }
+
+        return log.ToString();
+    }
 
     private void WriteRequest(int index, long offset, ulong length, ulong buffer, ulong resultAddress, int? fd = null)
     {

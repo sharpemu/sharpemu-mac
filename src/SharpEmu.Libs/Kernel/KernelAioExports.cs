@@ -43,6 +43,7 @@ public static partial class KernelMemoryCompatExports
     private const int SceAioEtimedout = unchecked((int)0x8002003C);
     private const int SceAioEcanceled = unchecked((int)0x80020055);
     private const int SceAioEio = unchecked((int)0x80020005);
+    private const int SceAioEfbig = unchecked((int)0x8002001B);
 
     internal const string AioWakeKey = "sceKernelAioWait";
 
@@ -367,7 +368,18 @@ public static partial class KernelMemoryCompatExports
                         return done == 0 ? SceAioEfault : (long)done;
                     }
 
-                    WriteOpenFileAt(stream, span, position);
+                    try
+                    {
+                        WriteOpenFileAt(stream, span, position);
+                    }
+                    catch (ArgumentOutOfRangeException)
+                    {
+                        // What .NET makes of the host's EFBIG.
+                        Console.Error.WriteLine(
+                            $"[LOADER][WARN] aio.write_too_far fd={transfer.Fd} offset=0x{position:X} length=0x{chunk:X}: no file reaches that offset");
+                        return SceAioEfbig;
+                    }
+
                     done += (ulong)chunk;
                     continue;
                 }
@@ -398,6 +410,13 @@ public static partial class KernelMemoryCompatExports
         catch (UnauthorizedAccessException)
         {
             return SceAioEbadf;
+        }
+        catch (Exception exception)
+        {
+            // Nothing the file or the request can cause. Uncaught here, it ends the process instead of this request.
+            Console.Error.WriteLine(
+                $"[LOADER][ERROR] aio.{(write ? "write" : "read")}_failed fd={transfer.Fd} offset=0x{transfer.Offset:X} length=0x{transfer.Length:X}: {exception}");
+            return SceAioEio;
         }
         finally
         {
