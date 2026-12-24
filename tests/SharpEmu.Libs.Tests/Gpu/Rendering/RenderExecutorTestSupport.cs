@@ -536,6 +536,23 @@ internal sealed class RecordingRenderHost : IRenderHost
         return new BufferBinding(GuardScratchHandle, offset);
     }
 
+    private sealed class FetchedDispatchCounts : IIndirectDispatchArguments
+    {
+        public void Rebind()
+        {
+        }
+
+        public void Dispose()
+        {
+        }
+    }
+
+    public IIndirectDispatchArguments PrepareFetchedDispatchArguments(byte[] words)
+    {
+        Calls.Add($"fetched_dispatch {BitConverter.ToUInt32(words, 0)} {BitConverter.ToUInt32(words, 4)} {BitConverter.ToUInt32(words, 8)}");
+        return new FetchedDispatchCounts();
+    }
+
     public BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
         ReadOnlySpan<int> physicalAxisOfLogical)
     {
@@ -606,6 +623,9 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     // Vulkan's minimum maxComputeWorkGroupCount.
     public (uint X, uint Y, uint Z) MaxComputeWorkGroupCount { get; set; } = (65535, 65535, 65535);
+
+    // The Metal host's cap on the groups of an indirect record (IRenderHost.MaxIndirectWorkGroups).
+    public ulong MaxIndirectWorkGroups { get; set; } = ulong.MaxValue;
 
     public uint ReserveLocalDataShareSpill(ulong groups)
     {

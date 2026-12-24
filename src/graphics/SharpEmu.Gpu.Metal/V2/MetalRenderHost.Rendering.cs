@@ -2530,8 +2530,12 @@ internal sealed partial class MetalRenderHost
                 throw Fatal($"The Metal host was handed indirect dispatch arguments it did not prepare: {arguments.GetType().Name}.");
             var limits = MaxComputeWorkGroupCount;
             Span<uint> groups = stackalloc uint[3];
-            IndirectArgumentGuard.GuardDispatchRecord(
-                [fetched.X, fetched.Y, fetched.Z], groups, _indirectDispatchAxes, [limits.X, limits.Y, limits.Z]);
+            if (!IndirectArgumentGuard.GuardDispatchRecord(
+                [fetched.X, fetched.Y, fetched.Z], groups, _indirectDispatchAxes, [limits.X, limits.Y, limits.Z], MaxIndirectWorkGroups))
+            {
+                NoteRefusedGroups(fetched.X, fetched.Y, fetched.Z);
+            }
+
             _indirectDispatchFetched = new FetchedDispatchArguments(groups[0], groups[1], groups[2]);
             _indirectDispatchArguments = 0;
             return NullBuffer;

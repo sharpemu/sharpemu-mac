@@ -2365,6 +2365,28 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     /// <summary>Where the once-per-host error lines go: standard error; tests read them.</summary>
     internal TextWriter ErrorLines { get; set; } = Console.Error;
 
+    // Whether a store not landed yet lies in these bytes, for a reader that is not made to wait for it.
+    private bool OwesCompletionStoreIn(ulong address, ulong size)
+    {
+        if (!CompletionStoresMayOverlap(address, size))
+        {
+            return false;
+        }
+
+        lock (_completionStores)
+        {
+            foreach (var store in _completionStores)
+            {
+                if (!store.Landed && store.OrdersBefore(address, size))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     // An image upload under the cache lock reads these bytes from guest memory, and it cannot wait there (the completion
     // takes the lock). Every upload is ordered before the lock instead: the binds, transfers, flips and resolves land the
     // stores under their image (MetalImageCache.LandCompletionStoresUnder), an alias refreshed for another image's

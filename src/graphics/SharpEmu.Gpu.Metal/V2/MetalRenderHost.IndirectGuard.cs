@@ -14,8 +14,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// <remarks>
 /// <para>
 /// A record nothing wrote yet, or that a program filled with garbage, would otherwise draw billions of instances or
-/// launch 2^32 groups, which hangs the GPU. The draw or dispatch takes its counts from a slot the guard writes from the
-/// guest's record; the guest's record is never changed.
+/// launch 2^32 groups, which hangs the GPU (the dispatch cap: MetalRenderHost.IndirectGroupCap.cs). The draw or dispatch
+/// takes its counts from a slot the guard writes from the guest's record; the guest's record is never changed.
 /// </para>
 /// <para>
 /// Draws: the guard is a point draw without rasterization in the draw's own render pass, one vertex per record, with a
@@ -65,14 +65,13 @@ internal sealed partial class MetalRenderHost
         public uint Axis0;
         public uint Axis1;
         public uint Axis2;
-        public uint Reserved;
+        public uint Program;
     }
 
     // The clamps are IndirectArgumentGuard's: GuardDispatchRecord, ClampDrawIndexed and GuardDrawRecord with a first
     // instance allowed (every Apple GPU takes one).
-    private const string IndirectGuardSource = """
-        #include <metal_stdlib>
-        using namespace metal;
+    private const string IndirectGuardSource = GroupCapSource + """
+
 
         struct sharpemu_guard_record
         {
@@ -81,30 +80,13 @@ internal sealed partial class MetalRenderHost
             uint kind;
             uint limits[3];
             uint axes[3];
-            uint reserved;
+            uint program;
         };
 
-        static void sharpemu_guard(device const sharpemu_guard_record& record)
+        static void sharpemu_guard_draw(device const sharpemu_guard_record& record)
         {
             device const uint* source = record.source;
             device uint* slot = record.slot;
-            if (record.kind == 0u)
-            {
-                uint groups[3] = { source[0], source[1], source[2] };
-                bool over = false;
-                for (uint axis = 0u; axis < 3u; axis++)
-                {
-                    over = over || groups[axis] > record.limits[record.axes[axis]];
-                }
-
-                for (uint axis = 0u; axis < 3u; axis++)
-                {
-                    slot[record.axes[axis]] = over ? 0u : groups[axis];
-                }
-
-                return;
-            }
-
             const uint count = source[0];
             const uint instances = source[1];
             const uint first = source[2];
@@ -126,13 +108,20 @@ internal sealed partial class MetalRenderHost
 
         vertex void sharpemu_guard_draws(uint index [[vertex_id]], device const uchar* batch [[buffer(30)]])
         {
-            sharpemu_guard(reinterpret_cast<device const sharpemu_guard_record*>(batch + 16)[index]);
+            sharpemu_guard_draw(reinterpret_cast<device const sharpemu_guard_record*>(batch + 16)[index]);
         }
 
         kernel void sharpemu_guard_dispatches(uint3 group [[threadgroup_position_in_grid]],
-                                              device const uchar* batch [[buffer(0)]])
+                                              device const uchar* batch [[buffer(0)]],
+                                              device sharpemu_refused_groups& refused [[buffer(1)]])
         {
-            sharpemu_guard(reinterpret_cast<device const sharpemu_guard_record*>(batch + 16)[group.x]);
+            device const sharpemu_guard_record& record = reinterpret_cast<device const sharpemu_guard_record*>(batch + 16)[group.x];
+            const uint3 groups = sharpemu_capped_groups(
+                uint3(record.source[0], record.source[1], record.source[2]), record.limits[0], record.program, refused);
+            for (uint axis = 0u; axis < 3u; axis++)
+            {
+                record.slot[record.axes[axis]] = groups[axis];
+            }
         }
         """;
 
@@ -209,7 +198,8 @@ internal sealed partial class MetalRenderHost
     /// <summary>Guard draws and dispatches recorded and the records they clamp; reported and reset.</summary>
     internal string TakeIndirectGuardCounters() =>
         $"guard_draws={Interlocked.Exchange(ref _drawGuardsRecorded, 0)}/{Interlocked.Exchange(ref _drawGuardRecords, 0)} " +
-        $"guard_dispatches={Interlocked.Exchange(ref _dispatchGuardsRecorded, 0)}/{Interlocked.Exchange(ref _dispatchGuardRecords, 0)}";
+        $"guard_dispatches={Interlocked.Exchange(ref _dispatchGuardsRecorded, 0)}/{Interlocked.Exchange(ref _dispatchGuardRecords, 0)} " +
+        $"guard_refused={TakeRefusedGroups()}";
 
     /// <summary>Guard draws and dispatches recorded, and the records given to them, for tests.</summary>
     internal (long Draws, long DrawRecords, long Dispatches, long DispatchRecords) IndirectGuardCounts =>
@@ -379,6 +369,7 @@ internal sealed partial class MetalRenderHost
 
         var slot = _guestMemory.Allocate(4 * sizeof(uint), 16, out var slotContents);
         slotContents.Clear();
+        ReportRefusedGroups();
         NameSubmissionResidents(encoder, stages: 0, ResidentMarkCompute);
         ref var batch = ref _dispatchGuardBatch;
         var overlaps = _computeEncoderConcurrent && _nextDispatchMayOverlap;
@@ -399,8 +390,9 @@ internal sealed partial class MetalRenderHost
             batch.Scope = overlaps ? _dispatchGroup : _dispatchGroup + 1;
             MetalNative.SendVoid(encoder, SelSetComputePipelineState, DispatchGuardPipeline());
             _boundComputePipeline = _dispatchGuardPipeline;
-            // The stage bindings set slot 0 again.
+            // The stage bindings set slots 0 and 1 again.
             MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, list.Buffer, (nuint)list.Offset, 0);
+            BindRefusedGroups(encoder, 1);
             MetalV2Native.SendDispatchIndirect(
                 encoder, SelDispatchIndirect, list.Buffer, (nuint)list.Offset, new MtlSize { Width = 1, Height = 1, Depth = 1 });
             if (_computeEncoderConcurrent)
@@ -411,18 +403,16 @@ internal sealed partial class MetalRenderHost
             Interlocked.Increment(ref _dispatchGuardsRecorded);
         }
 
-        var limits = MaxComputeWorkGroupCount;
         batch.Add(new GuardRecord
         {
             Source = record.GpuAddress,
             Slot = slot.GpuAddress,
             Kind = GuardKindDispatch,
-            Limit0 = limits.X,
-            Limit1 = limits.Y,
-            Limit2 = limits.Z,
+            Limit0 = IndirectGroupCap,
             Axis0 = (uint)physicalAxisOfLogical[0],
             Axis1 = (uint)physicalAxisOfLogical[1],
             Axis2 = (uint)physicalAxisOfLogical[2],
+            Program = (uint)(_pendingComputePipeline?.VertexHash ?? 0),
         });
         Interlocked.Increment(ref _dispatchGuardRecords);
         return slot;

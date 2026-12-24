@@ -134,6 +134,26 @@ public sealed class EmittedStubLayoutTests
         Assert.True(accesses > 200 && lengthened > 100, $"{lengthened} of {accesses}");
     }
 
+    // The dispatch tells the request of a copy stub from a guest call by its return address, which moves with the code.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheReturnAddressOfACopyStubsRequestIsReadFromTheCodeAsItIsInstalled(bool memset)
+    {
+        var kind = memset ? DirectExecutionBackend.GuestFastPathStub.MemorySet : DirectExecutionBackend.GuestFastPathStub.MemoryCopy;
+        var code = DirectExecutionBackend.EmitGuestFastPathStub(kind, 40, Trampoline, 0x7777_3000);
+        var widened = EmittedStubLayout.WithRoomForJumps(code);
+        Assert.NotEqual(code.Count, widened.Length);
+        foreach (var installed in new IReadOnlyList<byte>[] { code, widened })
+        {
+            var instructions = Decode(kind.ToString(), installed);
+            var call = Assert.Single(instructions, static instruction => instruction.Code == Code.Call_rm64);
+            Assert.Equal((int)(call.NextIP - instructions[0].IP), DirectExecutionBackend.CallReturnOffset(installed));
+        }
+
+        Assert.Equal(0, DirectExecutionBackend.CallReturnOffset(DirectExecutionBackend.EmitGuestFastPathStub(kind, 40, Trampoline)));
+    }
+
     [Fact]
     public void WhatBranchesToAStringInstructionFindsItsPrefixesToo()
     {

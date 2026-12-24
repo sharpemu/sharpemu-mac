@@ -14,6 +14,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// As upstream, a target takes the rectangle only when it is new, and a texture whenever the other size was written since.
 /// Unlike upstream a read leaves the ownership with the size the GPU wrote: guest memory gets that one's bytes in its own
 /// layout, never the copy's.
+///
+/// The larger size has bytes past the smaller one's end inside the rectangle too. Once the guest or a GPU store wrote some
+/// after the smaller size was drawn, its texels are older than they are, and nothing is copied (upstream refuses an image
+/// with buffer stores of its own).
 /// </summary>
 internal sealed partial class MetalImageCache
 {
@@ -40,7 +44,7 @@ internal sealed partial class MetalImageCache
             SameTexelLayout(in image.Description, in other.Description) ||
             (takesGpuOwnership && image.HasTexels) || other.GpuWriteSequence <= image.GpuWriteSequence ||
             // Newer guest bytes reach the image through its own refresh; the copy would put older texels over them.
-            other.IsCpuDirty ||
+            other.IsCpuDirty || GuestWroteSince(image, other) ||
             image.Description.Resources.Layers != 1 || image.Description.IsBlock || image.Description.HasStencil ||
             image.Texture == 0 || other.Texture == 0 || image.IsWindowLinearView || other.IsWindowLinearView ||
             image.FirstLevel != 0 || other.FirstLevel != 0 || SparseOf(image) is not null || SparseOf(other) is not null ||
@@ -56,6 +60,59 @@ internal sealed partial class MetalImageCache
         }
 
         return true;
+    }
+
+    // The position in the GPU write order of the last GPU store into each 64 KiB of guest memory, by address modulo the table
+    // (4 GiB). Kept for memory no image is over yet: the size that takes the rectangle may be made after the store.
+    private const int StoreOrderShift = 16;
+    private const ulong StoreOrderSlots = 1 << 16;
+    private const ulong StoreOrderMaxSlots = 128;
+    private readonly long[] _storeOrder = new long[StoreOrderSlots];
+
+    // A store over more than 8 MiB is a binding's range and not what it wrote, so it does not count.
+    private void NoteGuestStoreOrder(ulong address, ulong size)
+    {
+        var first = address >> StoreOrderShift;
+        var last = (address + size - 1) >> StoreOrderShift;
+        if (last - first >= StoreOrderMaxSlots)
+        {
+            return;
+        }
+
+        var order = MetalCachedImage.CurrentGpuWriteSequence;
+        for (var slot = first; slot <= last; slot++)
+        {
+            Volatile.Write(ref _storeOrder[slot % StoreOrderSlots], order);
+        }
+    }
+
+    // Whether the image's bytes past the other's end were stored to after the GPU last wrote the other: by the CPU, as far as
+    // the image's page watch saw it, or by the GPU. The slots that lie wholly in those bytes count, so a store beside the
+    // image does not refuse the copy.
+    private bool GuestWroteSince(MetalCachedImage image, MetalCachedImage other)
+    {
+        var end = image.Description.Data.Address + image.Description.Data.Size;
+        var otherEnd = other.Description.Data.Address + other.Description.Data.Size;
+        if (end <= otherEnd)
+        {
+            return false;
+        }
+
+        if (image.CpuWriteSequence >= other.GpuWriteSequence)
+        {
+            return true;
+        }
+
+        const ulong SlotBytes = 1UL << StoreOrderShift;
+        for (var slot = (otherEnd + SlotBytes - 1) >> StoreOrderShift; slot < end >> StoreOrderShift; slot++)
+        {
+            if (Volatile.Read(ref _storeOrder[slot % StoreOrderSlots]) >= other.GpuWriteSequence)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // Caller holds the lock, after the sync's loop. False when the image could not reload what it owes from guest memory

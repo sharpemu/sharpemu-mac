@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Gpu.Metal.V2;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Images;
 using Xunit;
 
@@ -204,5 +205,55 @@ public sealed unsafe partial class MetalImageAliasTests
 
         Assert.Equal(0, rig.Cache.ResizedSiblingCopies);
         Assert.All(Texels(rig, read).Cast<uint>(), texel => Assert.Equal(0u, texel));
+    }
+
+    // The drawn size ends at tile 4; the larger one has six tiles. A GPU store, or the guest where the larger size is watched,
+    // writes the last two. Tile 4 lies in the rectangle the two share: written after the draw its bytes are newer than the
+    // drawn texels and stay, on every read until the next draw; written before it, or beside the image, they are not.
+    [Theory]
+    [InlineData("gpu", false)]
+    [InlineData("gpu", true)]
+    [InlineData("cpu", true)]
+    [InlineData("before", false)]
+    [InlineData("beside", false)]
+    public void GuestBytesPastTheDrawnSizeAreNotReplacedByItsOlderTexels(string store, bool held)
+    {
+        if (!RequireDevice()) return;
+        using var rig = NoiseRig(true);
+        rig.Cache.AliasRunSetsEnabled = true;
+        const ulong past = ImageAddress + TiledOffset + 0x40000;
+        var drawnSurface = new Surface(TiledOffset, 256, 256, Tiled: true);
+        var wide = new Surface(TiledOffset, 384, 256, Tiled: true);
+        Assert.Equal(0x60000ul, wide.Size);
+        rig.WriteGuest(ImageAddress + TiledOffset, MetalTileOracle.Pattern((int)wide.Size, 0x11));
+        if (held) Sample(rig, wide);
+        if (store == "before") rig.Cache.InvalidateMemoryFromGpu(past, 0x20000);
+        var (drawn, _, _) = GpuWritten(rig, drawnSurface, 0x3D);
+        rig.WriteGuest(past, MetalTileOracle.Pattern(0x20000, 0xA7));
+        if (store == "gpu") rig.Cache.InvalidateMemoryFromGpu(past, 0x20000);
+        if (store == "cpu") Assert.True(((IGuestImageStore)rig.Cache).MarkPreciseCpuWrite(past, 8));
+        if (store == "beside") rig.Cache.InvalidateMemoryFromGpu(past + 0x20000, 0x1000);
+        Assert.True(drawn is { IsGpuModified: true, IsCpuDirty: false });
+
+        var newer = store is "gpu" or "cpu";
+        var guest = LoadedFromGuest(rig, wide);
+        var drawnTexels = Texels(rig, drawn);
+        for (var turn = 0; turn < 2; turn++)
+        {
+            var read = Texels(rig, Sample(rig, wide));
+            for (var y = 128; y < 256; y++)
+            {
+                for (var x = 128; x < 384; x++)
+                {
+                    var expected = !newer && x < 256 ? drawnTexels[y, x] : guest[y, x];
+                    Assert.True(read[y, x] == expected, $"turn {turn}, texel {x},{y}: {read[y, x]:X8} instead of {expected:X8}");
+                }
+            }
+        }
+
+        Assert.Equal(newer ? 0 : 1, rig.Cache.ResizedSiblingCopies);
+        Draw(rig, drawnSurface);
+        Sample(rig, wide);
+        Assert.Equal(newer ? 1 : 2, rig.Cache.ResizedSiblingCopies);
     }
 }

@@ -162,7 +162,11 @@ public sealed partial class RenderExecutor
             return;
         }
 
-        if (!useThreadDimensions && ExceedsDeviceGroups(compute, groupsX, groupsY, groupsZ, indirectArgumentsAddress))
+        // Thread counts read from an indirect record are capped as its group counts are; a direct dispatch's are not.
+        if (useThreadDimensions
+            ? indirectArgumentsAddress != 0 && !threadsOnGpu && !gpuThreadCounts &&
+                ExceedsIndirectGroups(compute, groupsX, groupsY, groupsZ, threads: true)
+            : ExceedsDeviceGroups(compute, groupsX, groupsY, groupsZ, indirectArgumentsAddress))
         {
             TraceFrameDispatch(_host, "past-device-limit", compute.Address, 0, groupsX, groupsY, groupsZ, indirectArgumentsAddress);
             Record(record);
@@ -263,8 +267,16 @@ public sealed partial class RenderExecutor
                 throw _host.Fatal($"The indirect dispatch arguments cannot be read: address=0x{indirectArgumentsAddress:X16} shader=0x{compute.Address:X16}.");
             }
 
+            var (readX, readY, readZ) = (BitConverter.ToUInt32(words), BitConverter.ToUInt32(words[4..]), BitConverter.ToUInt32(words[8..]));
+            if (ExceedsIndirectGroups(compute, readX, readY, readZ, useThreadDimensions))
+            {
+                TraceFrameDispatch(_host, "past-device-limit", compute.Address, program.Hash, readX, readY, readZ, indirectArgumentsAddress);
+                Record(record);
+                return;
+            }
+
             _pool.Return(record);
-            Dispatch(submitId, banks, BitConverter.ToUInt32(words), BitConverter.ToUInt32(words[4..]), BitConverter.ToUInt32(words[8..]),
+            Dispatch(submitId, banks, readX, readY, readZ,
                 dispatchInitiator | (mayOverlap ? DispatchMayOverlapBit : 0));
             return;
         }
@@ -400,6 +412,10 @@ public sealed partial class RenderExecutor
             }
 
             (groupsX, groupsY, groupsZ) = (BitConverter.ToUInt32(fetched, 0), BitConverter.ToUInt32(fetched, 4), BitConverter.ToUInt32(fetched, 8));
+            if (ExceedsIndirectGroups(compute, groupsX, groupsY, groupsZ, threads: false))
+            {
+                return true;
+            }
         }
 
         var physical = PhysicalGroups(compute, groupsX, groupsY, groupsZ, _host.RunsYOnlyGroupsOnX);
@@ -411,6 +427,25 @@ public sealed partial class RenderExecutor
 
         WarnDispatchLimit(
             $"Groups {physical.X}x{physical.Y}x{physical.Z} past the device's group count {max.X}x{max.Y}x{max.Z} run nothing: shader=0x{compute.Address:X16}");
+        return true;
+    }
+
+    // Whether the counts of an indirect record the CPU read are past what any such record may ask for
+    // (IRenderHost.MaxIndirectWorkGroups), as the host's guard decides it for a record only the GPU reads.
+    private bool ExceedsIndirectGroups(ComputeStageRegisters compute, uint x, uint y, uint z, bool threads)
+    {
+        if (threads)
+        {
+            (x, y, z) = (GroupsFromThreads(x, compute.ThreadsX), GroupsFromThreads(y, compute.ThreadsY), GroupsFromThreads(z, compute.ThreadsZ));
+        }
+
+        var max = _host.MaxIndirectWorkGroups;
+        if (ShaderCompiler.LocalDataShareSpill.GroupCount(x, y, z) <= max)
+        {
+            return false;
+        }
+
+        WarnDispatchLimit($"Groups {x}x{y}x{z} of an indirect record are past the {max} one may ask for and run nothing: shader=0x{compute.Address:X16}");
         return true;
     }
 

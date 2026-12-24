@@ -53,12 +53,14 @@ public sealed class HtileRewriteSceneTests(ITestOutputHelper output) : SceneTest
             return state.DepthControl(true, true, compare);
         }
 
-        public void Fill(ScenePm4 pm4, bool whole = true)
+        public void Fill(ScenePm4 pm4, bool whole = true) => FillGroups(pm4, (_records / 64) - (whole ? 0u : 1u));
+
+        public void FillGroups(ScenePm4 pm4, uint groups)
         {
             const uint Uint32x4 = 75;
             uint[] userData =
                 [.. Descriptors.Buffer(_htile, 16, _records, Uint32x4), 0, 0, 0, 0, KeptBits, KeptBits, KeptBits, KeptBits];
-            _rig.Dispatch(pm4, MaskedFill, userData, (_records / 64) - (whole ? 0u : 1u));
+            _rig.Dispatch(pm4, MaskedFill, userData, groups);
         }
 
         public uint[] Words() => _rig.Read<uint>(_htile, (int)_records * 4);
@@ -129,6 +131,50 @@ public sealed class HtileRewriteSceneTests(ITestOutputHelper output) : SceneTest
         {
             Assert.Equal(index % Size < Size / 2 ? 0.125f : Clear, values[index]);
         }
+    }
+
+    // The fill comes before any bind named the HTile, as in a surface's first frame. Without all of its words zeroed the
+    // surface starts as the fill left it, with the depth its memory holds: zero, which hides both rectangles.
+    [Theory]
+    [InlineData("none", true)]
+    [InlineData("whole", true)]
+    [InlineData("part", false)]
+    public void AFirstBindAfterTheMaskedFillLoadsTheClearDepth(string fill, bool cleared)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var scene = new Scene(rig);
+        var depth = scene.Depth;
+        var next = depth.Pm4;
+        if (fill != "none") scene.Fill(next, whole: fill == "whole");
+        rig.DrawMesh(next, scene.State(CompareFunc.Less), depth.Rect(0.125f, 0, 1, 0, 0, 0, Size / 2, Size));
+        rig.DrawMesh(next, scene.State(CompareFunc.Less), depth.Rect(0.375f, 0, 0, 1, Size / 2, 0, Size, Size));
+        var sampled = Sample(rig, next, depth.Depth);
+        rig.Submit(next);
+
+        Assert.Empty(rig.Fatals);
+        var values = sampled();
+        for (var index = 0; index < values.Length; index++)
+        {
+            Assert.Equal(!cleared ? 0f : index % Size < Size / 2 ? 0.125f : Clear, values[index]);
+        }
+    }
+
+    // A dispatch of no groups stores nothing, so the clear before it stands.
+    [Fact]
+    public void ADispatchOfNoGroupsOverTheWordsLeavesTheClear()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var scene = new Scene(rig);
+        scene.Depth.Draw(scene.State(), scene.Depth.Full(Drawn, 1, 0, 0));
+        scene.Fill(scene.Depth.Pm4);
+        scene.FillGroups(scene.Depth.Pm4, 0);
+        var sampled = Sample(rig, scene.Depth.Pm4, scene.Depth.Depth);
+        rig.Submit(scene.Depth.Pm4);
+
+        Assert.Empty(rig.Fatals);
+        Assert.All(sampled(), static value => Assert.Equal(Clear, value));
     }
 
     // One group fewer leaves words as they were: no clear of the surface.

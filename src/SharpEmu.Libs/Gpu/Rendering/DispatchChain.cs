@@ -3,6 +3,7 @@
 
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.ShaderCompiler.Resources;
 
@@ -74,6 +75,7 @@ internal sealed class DispatchChain
     private bool _groupConservative;
     private bool _groupReadImages;
     private bool _groupWroteImages;
+    private bool _groupIndirect;
     // The data each image the group's and this dispatch's shaders use covers (OverlapImageSpans), and whether one of them
     // has none the request builders resolve.
     private readonly List<GuestSpan> _groupImageRead = new();
@@ -101,6 +103,12 @@ internal sealed class DispatchChain
     private readonly List<GuestSpan> _groupAddressedWritten = new();
     private readonly List<GuestSpan> _recordAddressed = new();
     private readonly List<GuestSpan> _recordAddressedWritten = new();
+    // What the pointers of the group and of this dispatch can read past the ranges above: a handle whose run-time offset
+    // nothing bounds (DeviceAddressBands.TryGetTail). One with a proven offset counts with its bands above instead.
+    private readonly List<GuestSpan> _groupPointerTails = new();
+    private readonly List<GuestSpan> _recordPointerTails = new();
+    private readonly List<(ulong Start, ulong End)> _addressWindows = new();
+    private readonly List<DeviceAddressBands.Entry> _addressBands = new();
 
     /// <summary>
     /// Called after <see cref="NeedsHazardBarrier"/> for the same dispatch: whether it may still run beside the dispatches
@@ -113,8 +121,9 @@ internal sealed class DispatchChain
     /// only where their data does (<see cref="OverlapImageSpans"/>), and two writes of the same buffer or image bytes that
     /// neither reads are not ordered (<see cref="OverlapWritesApart"/>), nor atomics against atomics on buffers both sides access
     /// solely through atomics (<see cref="OverlapAtomicsApart"/>), nor, while <see cref="LiveSwitches.OverlapBuffersApart"/>
-    /// is on, any two accesses through buffer descriptors. SHARPEMU_DISPATCH_OVERLAP_HAZARDS=0 runs every
-    /// marked dispatch beside the ones before it again.
+    /// is on and the group used no images and no indirect arguments, any two accesses through buffer descriptors. A pointer reads the bytes its offset is proven to reach, the same
+    /// the host binds, or its whole window without a proof (<see cref="LiveSwitches.OverlapPointerWindow"/>).
+    /// SHARPEMU_DISPATCH_OVERLAP_HAZARDS=0 runs every marked dispatch beside the ones before it again.
     /// </summary>
     public bool KeepsOverlap(bool marked)
     {
@@ -136,12 +145,14 @@ internal sealed class DispatchChain
         {
             cause = OverlapCause.Indirect;
         }
-        else if (BuffersApart)
+        else if (BuffersApart && !_groupReadImages && !_groupWroteImages && !_groupIndirect)
         {
             // The rule of EndSegment: the guest put no wait or cache event between these dispatches, so it does not rely
             // on their order for what their shaders do to buffers. A guest wait clears the mark (DispatchOverlap.Keeps),
-            // and the dispatch behind it takes a barrier against everything before it. An access by address is still
-            // ordered: a reader ran beside the copy that writes what its pointer names, and read the bytes from before it.
+            // and the dispatch behind it takes a barrier against everything before it. As there, the rule is not for a
+            // group that used images or indirect arguments, whose buffers the rules below compare. An access by address is
+            // still ordered: a reader ran beside the copy that writes what its pointer names, and read the bytes from
+            // before it.
             cause = Overlaps(_recordAddressed, _groupWritten) || Overlaps(_groupRecordTouched, _groupAddressedWritten)
                     ? OverlapCause.BufferReadAfterWrite
                 : Overlaps(_groupRecordWritten, _groupAddressed) || Overlaps(_recordAddressedWritten, _groupTouched)
@@ -201,6 +212,14 @@ internal sealed class DispatchChain
             }
         }
 
+        if (cause == OverlapCause.None)
+        {
+            // Last, so that its counts are the orderings nothing else asked for.
+            cause = Overlaps(_recordPointerTails, _groupWritten) ? OverlapCause.PointerWindowReadAfterWrite
+                : Overlaps(_groupRecordWritten, _groupPointerTails) ? OverlapCause.PointerWindowWriteAfterRead
+                : OverlapCause.None;
+        }
+
         if (cause != OverlapCause.None)
         {
             DispatchChainTally.NoteOverlapOrdered(cause);
@@ -249,9 +268,11 @@ internal sealed class DispatchChain
         _groupAtomic.Clear();
         _groupAddressed.Clear();
         _groupAddressedWritten.Clear();
+        _groupPointerTails.Clear();
         _groupConservative = false;
         _groupReadImages = false;
         _groupWroteImages = false;
+        _groupIndirect = false;
         _groupImageRead.Clear();
         _groupImageWritten.Clear();
         _groupImagesUnresolved = false;
@@ -266,9 +287,11 @@ internal sealed class DispatchChain
         _groupAtomic.AddRange(_groupRecordAtomic);
         _groupAddressed.AddRange(_recordAddressed);
         _groupAddressedWritten.AddRange(_recordAddressedWritten);
+        _groupPointerTails.AddRange(_recordPointerTails);
         _groupConservative |= _recordConservative;
         _groupReadImages |= _recordReadsImages;
         _groupWroteImages |= _recordWritesImages;
+        _groupIndirect |= _recordIndirect.Size != 0;
         _groupImageRead.AddRange(_recordImageRead);
         _groupImageWritten.AddRange(_recordImageWritten);
         _groupImagesUnresolved |= _recordImagesUnresolved;
@@ -421,6 +444,7 @@ internal sealed class DispatchChain
         _groupRecordAtomic.Clear();
         _recordAddressed.Clear();
         _recordAddressedWritten.Clear();
+        _recordPointerTails.Clear();
         _recordConservative = false;
         _recordReadsImages = false;
         _recordWritesImages = false;
@@ -571,9 +595,14 @@ internal sealed class DispatchChain
             }
         }
 
-        // Device-address ranges always count as reads; written ones as writes too.
-        foreach (var range in resources.DeviceAddressRanges)
+        // Device-address ranges always count as reads; written ones as writes too. They are the ranges the host binds: a
+        // handle with a run-time offset is the bytes it is proven to read, or its first 16 MiB and the tail behind them.
+        var narrowed = DeviceAddressBands.TryNarrow(program, resources, TrackerLayout.SpaceBytes, _addressWindows, _addressBands);
+        var ranges = resources.DeviceAddressRanges;
+        var rangeCount = narrowed ? _addressBands.Count : ranges.Length;
+        for (var index = 0; index < rangeCount; index++)
         {
+            var (range, band) = narrowed ? _addressBands[index] : new DeviceAddressBands.Entry(ranges[index], Band: false);
             if (!range.Planned || range.Size == 0)
             {
                 // A read of unknown extent is one more access the guest left unordered; a write may reach indirect arguments.
@@ -593,6 +622,11 @@ internal sealed class DispatchChain
                 _recordWritten.Add(span);
                 _groupRecordWritten.Add(span);
                 _recordPlainWritten.Add(span);
+            }
+
+            if (!band && LiveSwitches.OverlapPointerWindow.Value != 0 && DeviceAddressBands.TryGetTail(program, in range, out var tail))
+            {
+                _recordPointerTails.Add(tail);
             }
         }
 
@@ -678,6 +712,8 @@ internal enum OverlapCause
     BufferWriteAfterRead,
     BufferWriteAfterWrite,
     BufferAtomics,
+    PointerWindowReadAfterWrite,
+    PointerWindowWriteAfterRead,
     Image,
     ImageWriteAfterWrite,
     ImageUnresolved,
@@ -744,6 +780,7 @@ public static class DispatchChainTally
         FormattableString.Invariant($"overlap_ordered=[hazard:{Interlocked.Exchange(ref _overlapsOrderedHazard, 0)},unknown:{Interlocked.Exchange(ref _overlapsOrderedUnknown, 0)}] ") +
         FormattableString.Invariant($"overlap_by=[indirect:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.Indirect], 0)},raw:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.BufferReadAfterWrite], 0)},") +
         FormattableString.Invariant($"war:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.BufferWriteAfterRead], 0)},waw:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.BufferWriteAfterWrite], 0)},") +
+        FormattableString.Invariant($"window_raw:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.PointerWindowReadAfterWrite], 0)},window_war:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.PointerWindowWriteAfterRead], 0)},") +
         FormattableString.Invariant($"image:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.Image], 0)},image_waw:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.ImageWriteAfterWrite], 0)},image_unresolved:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.ImageUnresolved], 0)},") +
         FormattableString.Invariant($"images_apart:{Interlocked.Exchange(ref _overlapImagesApart, 0)},writes_apart:{Interlocked.Exchange(ref _overlapWritesApart, 0)},atomics:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.BufferAtomics], 0)},atomics_apart:{Interlocked.Exchange(ref _overlapAtomicsApart, 0)}]");
 

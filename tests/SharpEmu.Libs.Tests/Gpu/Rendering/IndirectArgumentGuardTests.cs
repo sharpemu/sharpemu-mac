@@ -276,6 +276,22 @@ public sealed class IndirectArgumentGuardTests
         Assert.Equal([0u, 0u, 0u], physical);
     }
 
+    // The cap is on the groups in all, whatever the axes, and a product past 64 bits is past it.
+    [Theory]
+    [InlineData(1u << 24, 1u, 1u, true)]
+    [InlineData(1u << 12, 1u << 6, 1u << 6, true)]
+    [InlineData((1u << 24) + 1, 1u, 1u, false)]
+    [InlineData(1u << 12, 1u << 12, 2u, false)]
+    [InlineData(1u << 22, 1u << 22, 1u << 20, false)]
+    [InlineData(uint.MaxValue, 0u, 1u, true)]
+    public void GuardDispatchRecord_CapsTheGroupsInAll(uint x, uint y, uint z, bool runs)
+    {
+        uint[] limits = [uint.MaxValue, uint.MaxValue, uint.MaxValue];
+        var physical = new uint[3];
+        Assert.Equal(runs, IndirectArgumentGuard.GuardDispatchRecord([x, y, z], physical, [0, 1, 2], limits, 1ul << 24));
+        Assert.Equal(runs ? [x, y, z] : [0u, 0u, 0u], physical);
+    }
+
     private static uint[] GuardDraw(uint[] words, bool indexed, uint boundIndexRange, bool firstInstanceAllowed)
     {
         var slot = new uint[IndirectArgumentGuard.SlotWords];

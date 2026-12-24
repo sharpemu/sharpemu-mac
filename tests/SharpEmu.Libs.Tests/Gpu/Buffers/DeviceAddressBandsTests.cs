@@ -52,6 +52,76 @@ public sealed class DeviceAddressBandsTests
         Assert.Empty(_entries);
     }
 
+    // Two loads of neighbouring words are one range to bind and to compare, one further on is its own.
+    [Theory]
+    [InlineData(4, 1)]
+    [InlineData(0x1000, 2)]
+    public void BandsThatMeetAreOne(int distance, int bands)
+    {
+        var plan = Extract(Program(Sop2(0, "SMulI32", 18, Gen5Operand.Scalar(4), Gen5Operand.Scalar(5)),
+            ScalarLoad(4, 0, 30, dynamicOffsetRegister: 18), ScalarLoad(12, 0, 31, immediateOffset: distance, dynamicOffsetRegister: 18), EndProgram(20)));
+        const ulong read = 0x2_0000_4000 + 0x300_0000;
+        var ranges = DeviceAddressRangePlanner.Evaluate(plan, Inputs([0x4000, 2]));
+
+        Assert.True(DeviceAddressBands.TryNarrow(Module(plan, [0, 1, 4, 5]), ranges, [0x4000, 2, 0x100, 0x3_0000], [], AddressSpace, _windows, _entries));
+        Assert.Equal(bands, _entries.Count);
+        foreach (var word in new[] { read, read + (ulong)distance })
+        {
+            Assert.Contains(_entries, entry => entry.Range.Base <= word && entry.Range.Base + entry.Range.Size >= word + 4);
+        }
+
+        Assert.True(_entries.Aggregate(0UL, static (sum, entry) => sum + entry.Range.Size) <= 32);
+    }
+
+    // The words the host binds first in the stage's shader data are the snapshot's user data, so the bands are known before
+    // anything is bound: to the pass that lands the stores under them and to the check that orders the dispatches.
+    [Fact]
+    public void TheSnapshotGivesTheBandsOfTheShaderDataTheHostBinds()
+    {
+        var plan = ScaledLoad();
+        var program = Module(plan, [0, 1, 4, 5]);
+        var ranges = DeviceAddressRangePlanner.Evaluate(plan, Inputs([0x4000, 2]));
+        ResourceSnapshot Snapshot(params uint[] userData) => new() { UserData = userData, DeviceAddressRanges = ranges };
+        Assert.True(DeviceAddressBands.TryNarrow(program, ranges, [0x4000, 2, 0x100, 0x3_0000], [], AddressSpace, _windows, _entries));
+        var bound = _entries.ToArray();
+
+        Assert.True(DeviceAddressBands.TryNarrow(program, Snapshot(0x4000, 2, 0xAAAA, 0xBBBB, 0x100, 0x3_0000), AddressSpace, _windows, _entries));
+        Assert.Equal(bound, _entries);
+        // A word the snapshot does not hold, no wide range, the switch: the ranges as they are.
+        Assert.False(DeviceAddressBands.TryNarrow(program, Snapshot(0x4000, 2, 0xAAAA, 0xBBBB, 0x100), AddressSpace, _windows, _entries));
+        Assert.False(DeviceAddressBands.TryNarrow(program, new ResourceSnapshot
+        {
+            UserData = [0x4000, 2, 0, 0, 0x100, 0x3_0000], DeviceAddressRanges = [ranges[0] with { Size = 64 }],
+        }, AddressSpace, _windows, _entries));
+        Assert.Empty(_entries);
+    }
+
+    // What the 16 MiB of a pointer nothing bounds leave out: the rest of the window its reads stay in, or every address.
+    [Fact]
+    public void TheTailOfARangeCutAtTheCapIsTheRestOfItsWindow()
+    {
+        const ulong pointer = 0x2_0000_4000;
+        var plan = ScaledLoad();
+        Assert.True(plan.DeviceAddressWindowBytes >= 1UL << 32);
+        var cut = new DeviceAddressRange(0, pointer, DeviceAddressRangePlanner.MaxRangeBytes, Planned: true, Written: false);
+        Assert.True(DeviceAddressBands.TryGetTail(Module(plan), cut, out var tail));
+        Assert.Equal((pointer + DeviceAddressRangePlanner.MaxRangeBytes, pointer + plan.DeviceAddressWindowBytes), (tail.Address, tail.End));
+
+        // Read through no window, or written: anywhere.
+        var unwindowed = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, UsesDeviceAddresses = true };
+        Assert.True(DeviceAddressBands.TryGetTail(unwindowed, cut, out tail));
+        Assert.Equal((0UL, ulong.MaxValue), (tail.Address, tail.End));
+        Assert.True(DeviceAddressBands.TryGetTail(Module(plan), cut with { Written = true }, out tail));
+        Assert.Equal((0UL, ulong.MaxValue), (tail.Address, tail.End));
+
+        // All the handle reaches: a shorter range, and one the plan bounds however long.
+        Assert.False(DeviceAddressBands.TryGetTail(Module(plan), cut with { Size = 0x1000 }, out _));
+        var bounded = Extract(Program(Vop1(0, "VMovB32", 1, Gen5Operand.Source(128)),
+            GlobalMemory(4, "GlobalLoadDword", 0, 1, 30, 0, 8, dwords: 1), EndProgram(12)));
+        Assert.True(Assert.Single(bounded.DeviceAddressRanges).Bounded);
+        Assert.False(DeviceAddressBands.TryGetTail(Module(bounded), cut, out _));
+    }
+
     [Fact]
     public void AHandleWithoutAProofKeepsItsRangeBesideOneWithBands()
     {

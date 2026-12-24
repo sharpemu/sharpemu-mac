@@ -250,7 +250,7 @@ public static class AcmExports
             !TryReadBatchInfo(ctx, ctx[CpuRegister.Rdi], out var buffer, out var built, out var size) ||
             built > size || size - built < AcmReverbBatches.PacketBytes)
         {
-            // No packet a start call could name the job by: it runs here.
+            // No packet a start call could name the job by: it runs here, after the ones before it whose memory it shares.
             return ConvReverbSharedInput(ctx, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null);
         }
 
@@ -261,6 +261,7 @@ public static class AcmExports
             : CheckReverb(ctx.Memory, request);
         if (result == OrbisGen2Result.ORBIS_GEN2_OK && !ReverbBatches.TryStage(buffer + built, request!))
         {
+            ReverbBatches.CompleteBefore(ctx, request!);
             result = RunReverb(ctx, request!, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null, DefaultReverbPaths);
         }
 
@@ -283,6 +284,11 @@ public static class AcmExports
     internal static int ConvReverbSharedInput(CpuContext ctx, bool fast, AcmSpectrumCache? cache, ReverbPaths paths)
     {
         var request = ReadReverbRequest(ctx);
+        if (request is not null)
+        {
+            ReverbBatches.CompleteBefore(ctx, request);
+        }
+
         var result = request is null
             ? OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT
             : RunReverb(ctx, request, fast, cache, paths);
