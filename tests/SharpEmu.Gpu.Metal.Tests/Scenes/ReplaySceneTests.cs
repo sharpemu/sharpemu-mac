@@ -528,6 +528,25 @@ public sealed class ReplaySceneTests(ITestOutputHelper output) : SceneTestBase(o
         return new ColorTargetState(in resolution, 0, image);
     }
 
+    // Upstream #1263: a draw's kept targets are dropped when its own bindings replaced one (RenderRecorder.KeepTargets asks
+    // IRenderHost.HoldsImage). An image found again in the same memory is another one.
+    [Fact]
+    public void TheHostTellsAnImageTheCacheDropped()
+    {
+        using var rig = CreateReplayRig();
+        if (rig is null) return;
+        IRenderHost host = rig.Host;
+        var address = rig.Memory.Allocate(DirtyBytes, 0x10000);
+        var first = DirtyTarget(rig, address).Image;
+        Assert.True(host.HoldsImage(first));
+        ((IGuestImageStore)rig.Host.ImageCache).Unregister(address, DirtyBytes);
+        Assert.False(host.HoldsImage(first));
+        var second = DirtyTarget(rig, address).Image;
+        Assert.True(host.HoldsImage(second));
+        Assert.False(host.HoldsImage(first));
+        Assert.Empty(rig.Fatals);
+    }
+
     // An image's upload is left pending (a deferred refresh) as the preparation opens, after the engine found the draw
     // equal to the sealed one: the host's check, inside the preparation, refuses (images) while it is pending, and the
     // draw renders as without replay.
