@@ -11,10 +11,10 @@ public sealed class HostWorkSchedulerTests
 {
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(30);
 
-    [Fact]
+    [SchedulingClassFact]
     public void AJobRunsAboveTheThreadPoolsPriority()
     {
-        if (!OperatingSystem.IsMacOS() || !HostHelperThread.QosEnabled)
+        if (!HostHelperThread.QosEnabled)
         {
             return;
         }

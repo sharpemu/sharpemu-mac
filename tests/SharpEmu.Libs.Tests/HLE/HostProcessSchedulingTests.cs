@@ -7,6 +7,38 @@ using Xunit;
 namespace SharpEmu.Libs.Tests.HLE;
 
 /// <summary>
+/// Needs macOS and a process nobody has capped. GitHub's runner starts its jobs with a ceiling (as <c>taskpolicy -c
+/// utility</c> does): there every class ends at the utility one's priority, with the role or without. A process that only
+/// lacks the role still has its default class above the utility one, so a broken role fails these tests and does not skip them.
+/// </summary>
+public sealed class SchedulingClassFactAttribute : FactAttribute
+{
+    private static readonly string? _obstacle = Obstacle();
+
+    public SchedulingClassFactAttribute()
+    {
+        Skip = _obstacle;
+    }
+
+    private static string? Obstacle()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return "The scheduling classes exist only on macOS.";
+        }
+
+        var normal = HostProcessScheduling.MeasureBasePriority(HostThreadQos.Default);
+        var utility = HostProcessScheduling.MeasureBasePriority(HostThreadQos.Utility);
+        return IsCapped(normal, utility)
+            ? $"The test host was started with a ceiling on its scheduling classes (default {normal}, utility {utility})."
+            : null;
+    }
+
+    /// <summary>A priority that could not be measured (-1) is no proof of a ceiling.</summary>
+    internal static bool IsCapped(int normal, int utility) => normal > 0 && normal <= utility;
+}
+
+/// <summary>
 /// The class a thread asked for says nothing: macOS confirms it and runs the thread at the default priority all the same
 /// when the process has no application role. These read the priority the scheduler uses.
 /// </summary>
@@ -41,14 +73,18 @@ public sealed class HostProcessSchedulingTests
     public void OnlyZeroLeavesTheProcessWithoutARole(string? value, bool expected) =>
         Assert.Equal(expected, HostProcessScheduling.IsEnabled(value));
 
-    [Fact]
+    [Theory]
+    [InlineData(20, 20, true)] // taskpolicy -c utility, and GitHub's runner
+    [InlineData(4, 4, true)] // taskpolicy -c background
+    [InlineData(31, 20, false)] // with the role, and also without it
+    [InlineData(-1, 20, false)]
+    [InlineData(-1, -1, false)]
+    public void OnlyACeilingSkipsTheTestsBelow(int normal, int utility, bool capped) =>
+        Assert.Equal(capped, SchedulingClassFactAttribute.IsCapped(normal, utility));
+
+    [SchedulingClassFact]
     public void WithARoleEveryClassGetsItsOwnPriority()
     {
-        if (!OperatingSystem.IsMacOS())
-        {
-            return;
-        }
-
         // Against each other: a test run started with nice has all of them lower.
         var (interactive, initiated, normal) = WithRole(static () => (
                 HostProcessScheduling.MeasureBasePriority(HostThreadQos.UserInteractive),
@@ -77,14 +113,9 @@ public sealed class HostProcessSchedulingTests
     public void TheLogTellsAnIgnoredClassFromOneItCouldNotMeasure(int priority, string expected) =>
         Assert.StartsWith(expected, HostProcessScheduling.Report("game", 0, priority));
 
-    [Fact]
+    [SchedulingClassFact]
     public void AThreadItDidNotStartIsRaisedByName()
     {
-        if (!OperatingSystem.IsMacOS())
-        {
-            return;
-        }
-
         using var ready = new ManualResetEventSlim();
         using var raised = new ManualResetEventSlim();
         var before = 0;
