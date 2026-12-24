@@ -87,7 +87,7 @@ public sealed class ComputeTickets : IDisposable
     private readonly Func<ResolveReadLog, bool> _validate;
     private readonly BlockingCollection<Ticket>? _queue;
     private readonly List<Ticket>? _manual;
-    private readonly Thread[] _threads;
+    private readonly HostHelperThread[] _threads;
     private readonly Queue<Ticket> _lead = new();
     private readonly ConcurrentQueue<Ticket> _spare = new();
     // Only the command thread creates tickets. Overflow tickets serve their request once.
@@ -121,11 +121,10 @@ public sealed class ComputeTickets : IDisposable
         if (workers > 0)
         {
             _queue = new BlockingCollection<Ticket>();
-            _threads = new Thread[workers];
+            _threads = new HostHelperThread[workers];
             for (var index = 0; index < workers; index++)
             {
-                _threads[index] = new Thread(Run) { IsBackground = true, Name = $"SharpEmu compute ticket worker {index}" };
-                _threads[index].Start();
+                _threads[index] = HostHelperThread.Start($"SharpEmu compute ticket worker {index}", 16 * 1024 * 1024, Run);
             }
         }
         else if (workers < 0)
@@ -412,7 +411,7 @@ public sealed class ComputeTickets : IDisposable
         var ended = true;
         foreach (var thread in _threads)
         {
-            ended &= HostThreadLifetime.JoinOrReport(thread, StopTimeout);
+            ended &= thread.JoinOrReport(StopTimeout);
         }
 
         Volatile.Write(ref _ended, ended);

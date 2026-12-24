@@ -237,6 +237,26 @@ public sealed class GuestFramePacerTests
         Assert.False(GuestClockHold.Paused);
     }
 
+    // Its owner releases what the polls read once Stop answers true, and a poll that calls it is still reading.
+    [Fact]
+    public void StoppedFromItsOwnPollItHasNotEnded()
+    {
+        GuestFramePacer? pacer = null;
+        bool? ended = null;
+        pacer = new GuestFramePacer(() =>
+        {
+            if (Volatile.Read(ref pacer) is { } self && ended is null)
+            {
+                ended = self.Stop();
+            }
+
+            return false;
+        }, minGuestFps: 50);
+        WaitFor(() => ended is not null);
+        Assert.False(ended);
+        Assert.True(pacer.Stop());
+    }
+
     [Fact]
     public void AnIdleStreamNeverHoldsTheClock()
     {

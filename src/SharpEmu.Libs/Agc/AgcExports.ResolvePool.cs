@@ -554,7 +554,7 @@ public static partial class AgcExports
             {
                 public readonly BlockingCollection<DeferredDraw> Queue = new();
                 public readonly CapturingSink Sink = new();
-                public Thread Thread = null!;
+                public SharpEmu.HLE.Host.HostHelperThread Thread = null!;
                 public RenderExecutor Executor = null!;
 
                 // The worker's copy of its last repeatable record, with its reads, image version and shader registrations;
@@ -575,9 +575,9 @@ public static partial class AgcExports
                 {
                     var worker = new Worker();
                     worker.Executor = new RenderExecutor(host, owner._pipelines!, worker.Sink, owner._executor!.PendingWrites, owner._pool);
-                    worker.Thread = new Thread(() => Run(worker)) { IsBackground = true, Name = $"SharpEmu resolve worker {index}" };
                     _workers[index] = worker;
-                    worker.Thread.Start();
+                    worker.Thread = SharpEmu.HLE.Host.HostHelperThread.Start(
+                        $"SharpEmu resolve worker {index}", 16 * 1024 * 1024, () => Run(worker));
                 }
             }
 
@@ -751,7 +751,7 @@ public static partial class AgcExports
                 var ended = true;
                 foreach (var worker in _workers)
                 {
-                    ended &= SharpEmu.HLE.Host.HostThreadLifetime.JoinOrReport(worker.Thread, TimeSpan.FromSeconds(5));
+                    ended &= worker.Thread.JoinOrReport(TimeSpan.FromSeconds(5));
                 }
 
                 Volatile.Write(ref _ended, ended);

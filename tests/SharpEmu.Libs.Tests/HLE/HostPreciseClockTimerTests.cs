@@ -14,7 +14,9 @@ namespace SharpEmu.Libs.Tests.HLE;
 public sealed class HostPreciseClockTimerTests
 {
     private const long SleepMicroseconds = 16_000;
-    private const long LateLimitMicroseconds = 700;
+
+    // The new timer's rounds end about 20 us late, the best round of the old waits was 325 us.
+    private const long LateLimitMicroseconds = 200;
 
     [Theory]
     [InlineData(null, true)]
@@ -56,8 +58,15 @@ public sealed class HostPreciseClockTimerTests
         signaller.Join();
 
         // The timer of an interrupted short wait fires inside the next, longer one, which must still last its time.
-        var interrupter = new Thread(() => signal.Signal());
+        using var waitingAgain = new ManualResetEventSlim();
+        var interrupter = new Thread(() =>
+        {
+            waitingAgain.Wait();
+            Thread.Sleep(2);
+            signal.Signal();
+        });
         interrupter.Start();
+        waitingAgain.Set();
         _ = signal.WaitUntil(Stopwatch.GetTimestamp() + Ticks(30_000));
         interrupter.Join();
         while (signal.WaitUntil(Stopwatch.GetTimestamp()))
@@ -67,6 +76,47 @@ public sealed class HostPreciseClockTimerTests
         var deadline = Stopwatch.GetTimestamp() + Ticks(60_000);
         Assert.False(signal.WaitUntil(deadline));
         Assert.True(Stopwatch.GetTimestamp() >= deadline);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AThreadsTimerIsClosedWhenTheThreadEnds(bool native)
+    {
+        if (!HostPreciseClock.IsPrecise)
+        {
+            return;
+        }
+
+        Func<bool>? isOpen = null;
+        var openWhileRunning = false;
+        void Body()
+        {
+            // Long enough that compiling the sleep the first time does not eat the whole of it.
+            HostPreciseClock.SleepUntil(Stopwatch.GetTimestamp() + Ticks(300_000));
+            isOpen = HostPreciseClock.ThreadTimerIsOpenProbe();
+            openWhileRunning = isOpen?.Invoke() == true;
+            if (!native)
+            {
+                HostPreciseClock.ReleaseThreadTimer(); // What a guest thread's managed stand-in does as it ends.
+            }
+        }
+
+        if (native)
+        {
+            var thread = HostQosThread.TryStart("timer-test", HostThreadQos.UserInitiated, 1024 * 1024, Body, out _);
+            Assert.NotNull(thread);
+            Assert.True(thread.Join(10_000));
+        }
+        else
+        {
+            var thread = new Thread(Body);
+            thread.Start();
+            thread.Join();
+        }
+
+        Assert.True(openWhileRunning);
+        Assert.False(isOpen!());
     }
 
     [Fact]

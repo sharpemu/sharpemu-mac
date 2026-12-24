@@ -5,6 +5,7 @@ using System.Buffers.Binary;
 using System.Collections;
 using System.Reflection;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.AvPlayer;
 using SharpEmu.Libs.Tests.Kernel;
 using Xunit;
@@ -128,7 +129,7 @@ public sealed class AvPlayerPlaybackTests
         private readonly FakeCpuMemory _memory = new(MemoryAddress, 0x10000);
         private readonly CpuContext _context;
         private readonly object _player;
-        private readonly Thread _decoderWorker;
+        private readonly HostHelperThread _decoderWorker;
 
         public DecodedPlayback(
             int firstVideoFrame,
@@ -170,7 +171,7 @@ public sealed class AvPlayerPlaybackTests
             var queueType = typeof(AvPlayerExports).GetNestedType("VideoFrameQueue", BindingFlags.NonPublic)!;
             var decoder = Activator.CreateInstance(queueType, new MemoryStream(videoBytes), FrameByteCount, 16)!;
             SetState("VideoDecoder", decoder);
-            _decoderWorker = (Thread)queueType.GetField("_worker", PrivateInstance)!.GetValue(decoder)!;
+            _decoderWorker = (HostHelperThread)queueType.GetField("_worker", PrivateInstance)!.GetValue(decoder)!;
             Assert.True(_decoderWorker.Join(TimeSpan.FromSeconds(10)), "The test decoder did not finish.");
         }
 

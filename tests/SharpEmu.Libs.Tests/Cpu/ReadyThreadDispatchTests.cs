@@ -5,6 +5,7 @@ using System.Collections;
 using System.Reflection;
 using SharpEmu.Core.Cpu.Native;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Cpu;
@@ -73,7 +74,7 @@ public sealed class ReadyThreadDispatchTests
         harness.WaitUntilParked();
         var stopped = harness.Dispatcher;
         harness.Stop();
-        Assert.False(stopped.IsAlive);
+        Assert.True(stopped.Join(TimeSpan.Zero));
         var thread = harness.CreateThread(50);
         harness.Enqueue(thread);
         harness.Start();
@@ -122,7 +123,7 @@ public sealed class ReadyThreadDispatchTests
             BackendType.GetField("_forcedGuestExit", PrivateInstance)!.SetValue(_backend, true);
         }
 
-        internal Thread Dispatcher => (Thread)BackendType.GetField("_readyDispatchThread", PrivateInstance)!.GetValue(_backend)!;
+        internal HostHelperThread Dispatcher => (HostHelperThread)BackendType.GetField("_readyDispatchThread", PrivateInstance)!.GetValue(_backend)!;
         internal void Start() => Invoke("StartReadyThreadDispatcher");
         internal void Stop() => Invoke("StopReadyThreadDispatcher");
         internal void Drain() => Invoke("DispatchReadyGuestThreads");
@@ -170,7 +171,8 @@ public sealed class ReadyThreadDispatchTests
         }
 
         internal void WaitUntilParked() => Assert.True(SpinWait.SpinUntil(
-            () => (Dispatcher.ThreadState & ThreadState.WaitSleepJoin) != 0, TimeSpan.FromSeconds(10)));
+            () => Dispatcher.ManagedThread is { } dispatcher && (dispatcher.ThreadState & ThreadState.WaitSleepJoin) != 0,
+            TimeSpan.FromSeconds(10)));
 
         internal void WaitUntilCompleted(object thread) => Assert.True(SpinWait.SpinUntil(
             () => ReadState(thread) == "Faulted" && !ReadActive(thread), TimeSpan.FromSeconds(10)));

@@ -37,21 +37,28 @@ public sealed class HostHelperThread
 
     public bool IsCurrentThread => _native?.IsCurrentThread ?? ReferenceEquals(Thread.CurrentThread, _managed);
 
+    /// <summary>For tests: the runtime's object of this thread, null until it has started.</summary>
+    internal Thread? ManagedThread => _native is null ? _managed : _native.ManagedThread;
+
     /// <summary>Waits for the body to return.</summary>
     public bool Join(TimeSpan timeout) =>
         _native?.Join((int)Math.Min(timeout.TotalMilliseconds, int.MaxValue)) ?? _managed!.Join(timeout);
 
-    /// <summary>Waits up to <paramref name="timeout"/> for the body to return; reports the thread if it has not.</summary>
-    public bool JoinOrReport(TimeSpan timeout) => IsCurrentThread || HostThreadLifetime.JoinOrReport(Name, Join, timeout);
+    /// <summary>
+    /// Waits up to <paramref name="timeout"/> for the body to return; reports the thread if it has not. Called on the
+    /// thread itself it does not wait: that thread has not ended, so the answer is false.
+    /// </summary>
+    public bool JoinOrReport(TimeSpan timeout) => !IsCurrentThread && HostThreadLifetime.JoinOrReport(Name, Join, timeout);
 
+    /// <param name="qos">The class it starts at; null starts a managed thread at the runtime's own class.</param>
     /// <param name="managedPriority">The priority of the managed thread that stands in where the class cannot be given.</param>
     public static HostHelperThread Start(string name, int stackBytes, Action body,
-        HostThreadQos qos = HostThreadQos.UserInteractive, ThreadPriority managedPriority = ThreadPriority.Normal)
+        HostThreadQos? qos = HostThreadQos.UserInteractive, ThreadPriority managedPriority = ThreadPriority.Normal)
     {
         ArgumentNullException.ThrowIfNull(body);
         // Counted while it runs (HostThreadLifetime), so a test sees whether its owner ended it.
         body = HostThreadLifetime.Tracked(name, body);
-        if (QosEnabled && HostQosThread.TryStart(name, qos, stackBytes, body, out _) is { } native)
+        if (QosEnabled && qos is { } wanted && HostQosThread.TryStart(name, wanted, stackBytes, body, out _) is { } native)
         {
             return new HostHelperThread(name, native, null);
         }

@@ -733,29 +733,28 @@ public sealed unsafe partial class DirectExecutionBackend :
 		ulong ExceptionStackBase,
 		GuestExceptionHandlerArguments Arguments);
 
+	// Reserved, not used up: a continuation can block in an import and nest further host frames.
+	private const int ContinuationStackBytes = 16 * 1024 * 1024;
+
 	private sealed class GuestContinuationRunner : IDisposable
 	{
 		private readonly ulong _guestThreadHandle;
 		private readonly object _runGate = new();
 		private readonly AutoResetEvent _workAvailable = new(false);
 		private readonly AutoResetEvent _workCompleted = new(false);
-		private readonly Thread _thread;
+		private readonly SharpEmu.HLE.Host.HostHelperThread _thread;
 		private Action? _work;
 		private volatile bool _stopping;
 
-		public GuestContinuationRunner(ulong guestThreadHandle, ThreadPriority priority)
+		// The guest thread goes on here while its own host thread waits, so it keeps the class that one started at.
+		public GuestContinuationRunner(ulong guestThreadHandle, SharpEmu.HLE.Host.HostThreadQos? qos, ThreadPriority priority)
 		{
 			_guestThreadHandle = guestThreadHandle;
-			_thread = new Thread(ThreadMain)
-			{
-				IsBackground = true,
-				Name = $"GuestContinuation-{guestThreadHandle:X}",
-				Priority = priority,
-			};
-			_thread.Start();
+			_thread = SharpEmu.HLE.Host.HostHelperThread.Start(
+				$"GuestContinuation-{guestThreadHandle:X}", ContinuationStackBytes, ThreadMain, qos, priority);
 		}
 
-		public bool IsCurrentThread => ReferenceEquals(Thread.CurrentThread, _thread);
+		public bool IsCurrentThread => _thread.IsCurrentThread;
 
 		public void Run(Action work)
 		{
@@ -803,7 +802,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 			_workAvailable.Set();
 			if (!IsCurrentThread)
 			{
-				_thread.Join(500);
+				_thread.Join(TimeSpan.FromMilliseconds(500));
 			}
 			_workAvailable.Dispose();
 			_workCompleted.Dispose();
@@ -821,7 +820,6 @@ public sealed unsafe partial class DirectExecutionBackend :
 		private readonly Thread? _thread;
 		private readonly SharpEmu.HLE.Host.HostQosThread? _qosThread;
 		private readonly string _hostName;
-		private readonly SharpEmu.HLE.Host.HostThreadQos? _qosClass;
 		private Action? _work;
 		private volatile bool _stopping;
 
@@ -840,12 +838,10 @@ public sealed unsafe partial class DirectExecutionBackend :
 			// threads can never take a QoS class afterwards (EPERM), so such a thread is
 			// created natively with the class in its attributes and gets no priority.
 			// Without a name rule a high guest priority picks the class.
-			if (SharpEmu.HLE.Host.GuestThreadQosPolicy.TryGetClassForNewThread(name, out var qosClass) ||
-				SharpEmu.HLE.Host.GuestThreadQosPolicy.TryGetClassForGuestPriority(guestPriority, out qosClass))
+			if (SharpEmu.HLE.Host.GuestThreadQosPolicy.ClassForGuestThread(name, guestPriority) is { } qosClass)
 			{
-				_qosClass = qosClass;
 				_qosThread = SharpEmu.HLE.Host.HostQosThread.TryStart(
-					_hostName, qosClass, GuestExecutionStackBytes, () => ThreadMain(guestThreadHandle), out var errno);
+					_hostName, qosClass, GuestExecutionStackBytes, () => ThreadMain(guestThreadHandle, qosClass), out var errno);
 				if (_qosThread is not null)
 				{
 					return;
@@ -853,7 +849,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 				Console.Error.WriteLine(
 					$"[SCHED][QOS] thread={name} class={qosClass} ok=False errno={errno} (native thread create failed, using managed thread)");
 			}
-			_thread = new Thread(() => ThreadMain(guestThreadHandle), GuestExecutionStackBytes)
+			_thread = new Thread(() => ThreadMain(guestThreadHandle, null), GuestExecutionStackBytes)
 			{
 				IsBackground = true,
 				Name = _hostName,
@@ -886,7 +882,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 		private static readonly bool _logGuestThreadQos =
 			Environment.GetEnvironmentVariable("SHARPEMU_LOG_GUEST_THREAD_QOS") == "1";
 
-		private void ThreadMain(ulong guestThreadHandle)
+		private void ThreadMain(ulong guestThreadHandle, SharpEmu.HLE.Host.HostThreadQos? nativeClass)
 		{
 			var inheritedQos = SharpEmu.HLE.Host.HostThreadQualityOfService.GetCurrentThreadClassForDiagnostics();
 			bool? applied = _guestThreadQosOverride switch
@@ -913,9 +909,9 @@ public sealed unsafe partial class DirectExecutionBackend :
 				}
 				DsTrace.RegisterThread(1, guestThreadHandle, dsName, applied is null ? 2 : applied.Value ? 1 : 0);
 			}
-			if (_qosThread is not null)
+			if (nativeClass is { } startedAt)
 			{
-				SharpEmu.HLE.Host.GuestThreadQosPolicy.LogNativeThreadStart(_hostName["SharpEmu-".Length..], _qosClass!.Value);
+				SharpEmu.HLE.Host.GuestThreadQosPolicy.LogNativeThreadStart(_hostName["SharpEmu-".Length..], startedAt);
 			}
 			var previousGuestThreadHandle = GuestThreadExecution.EnterGuestThread(guestThreadHandle);
 			try
@@ -940,6 +936,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 			finally
 			{
 				ReleaseNestedGuestCallbackStacks();
+				SharpEmu.HLE.Host.HostPreciseClock.ReleaseThreadTimer();
 				GuestThreadExecution.RestoreGuestThread(previousGuestThreadHandle);
 				_workAvailable.Dispose();
 			}
@@ -1074,7 +1071,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 
 	private volatile bool _readyDispatchStop;
 
-	private Thread? _readyDispatchThread;
+	private SharpEmu.HLE.Host.HostHelperThread? _readyDispatchThread;
 
 	private GCHandle _selfHandle;
 
@@ -5491,6 +5488,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 				{
 					runner = guestThread.ContinuationRunner ??= new GuestContinuationRunner(
 						currentGuestThreadHandle,
+						SharpEmu.HLE.Host.GuestThreadQosPolicy.ClassForGuestThread(guestThread.Name, guestThread.Priority),
 						MapGuestThreadPriority(guestThread.Priority));
 				}
 				else
@@ -6179,7 +6177,8 @@ public sealed unsafe partial class DirectExecutionBackend :
 
 	private static void RunContinuationOnTemporaryThread(ulong guestThreadHandle, Action continuation)
 	{
-		var continuationThread = new Thread(() =>
+		// The program's main thread waits here meanwhile, at the class of a guest thread with the usual default priority.
+		var continuationThread = SharpEmu.HLE.Host.HostHelperThread.Start($"GuestContinuationNested-{guestThreadHandle:X}", ContinuationStackBytes, () =>
 		{
 			var previousGuestThreadHandle = GuestThreadExecution.EnterGuestThread(guestThreadHandle);
 			try
@@ -6190,14 +6189,8 @@ public sealed unsafe partial class DirectExecutionBackend :
 			{
 				GuestThreadExecution.RestoreGuestThread(previousGuestThreadHandle);
 			}
-		})
-		{
-			IsBackground = true,
-			Name = $"GuestContinuationNested-{guestThreadHandle:X}",
-			Priority = ThreadPriority.BelowNormal,
-		};
-		continuationThread.Start();
-		continuationThread.Join();
+		}, SharpEmu.HLE.Host.GuestThreadQosPolicy.ClassForGuestThread(null, SharpEmu.HLE.Host.GuestThreadQosPolicy.DefaultGuestPriority));
+		continuationThread.Join(Timeout.InfiniteTimeSpan);
 	}
 
 	// A module start of this process created guest threads, which the next start or the entry finds running.
@@ -8525,7 +8518,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 					if (thread.State == GuestThreadRunState.Blocked) NotifyRestoredDeadlineLocked(thread);
 			}
 		}
-		_readyDispatchThread = new Thread(new ThreadStart(delegate
+		_readyDispatchThread = SharpEmu.HLE.Host.HostHelperThread.Start("SharpEmu-ReadyDispatch", 4 * 1024 * 1024, delegate
 		{
 			while (!_readyDispatchStop)
 			{
@@ -8567,12 +8560,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 					nextSnapshotTimestamp = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
 				}
 			}
-		}))
-		{
-			IsBackground = true,
-			Name = "SharpEmu-ReadyDispatch",
-		};
-		_readyDispatchThread.Start();
+		});
 	}
 
 	private void StopReadyThreadDispatcher()
@@ -8586,16 +8574,16 @@ public sealed unsafe partial class DirectExecutionBackend :
 			_checkReleasedDeadlines = false;
 			Monitor.PulseAll(_guestThreadGate);
 		}
-		Thread? readyDispatchThread = _readyDispatchThread;
+		var readyDispatchThread = _readyDispatchThread;
 		if (readyDispatchThread == null)
 		{
 			return;
 		}
-		if (!ReferenceEquals(Thread.CurrentThread, readyDispatchThread))
+		if (!readyDispatchThread.IsCurrentThread)
 		{
 			try
 			{
-				readyDispatchThread.Join();
+				readyDispatchThread.Join(Timeout.InfiniteTimeSpan);
 			}
 			catch
 			{
