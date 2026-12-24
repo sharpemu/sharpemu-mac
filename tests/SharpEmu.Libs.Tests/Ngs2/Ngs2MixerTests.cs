@@ -116,6 +116,29 @@ public sealed partial class Ngs2MixerTests : IDisposable
         Assert.Equal(.25f, Render()[0]);
     }
 
+    [Theory]
+    [InlineData(4u)]
+    [InlineData(8u)]
+    public void StopImmediatelyLeavesTheVoiceFree(uint stop)
+    {
+        Setup(); Pcm(8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192); Add(samples: 8); Play(); Render();
+        Assert.Equal(3u, StateFlags());
+        Kick(stop);
+        Assert.Equal(0u, StateFlags());
+        Assert.All(Render(), sample => Assert.Equal(0f, sample));
+        Assert.Equal(0u, StateFlags());
+    }
+
+    [Fact]
+    public void AReleaseStopFreesTheVoiceAtTheNextRender()
+    {
+        Setup(); Pcm(8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192); Add(samples: 8); Play(); Render();
+        Kick(2);
+        Assert.Equal(9u, StateFlags());
+        Assert.All(Render(), sample => Assert.Equal(0f, sample));
+        Assert.Equal(0u, StateFlags());
+    }
+
     [Fact]
     public void GrainAndRateOptionsResamplePcmWithoutRestartingEachRender()
     {
@@ -465,7 +488,14 @@ public sealed partial class Ngs2MixerTests : IDisposable
 
     private void Setup(uint id = 0x10000000, int channels = 1, uint rate = 48000) =>
         Control(_voice, Parameter(id, 40, data => Format(0x12, (uint)channels, rate).CopyTo(data, 8)));
-    private void Play() => Control(_voice, Parameter(6, 12, data => U32(data, 8, 1)));
+    private void Play() => Kick(1);
+    private void Kick(uint events) => Control(_voice, Parameter(6, 12, data => U32(data, 8, events)));
+    private uint StateFlags()
+    {
+        _ctx[CpuRegister.Rdi] = _voice; _ctx[CpuRegister.Rsi] = Params;
+        Assert.Equal(0, Ngs2Exports.Ngs2VoiceGetStateFlags(_ctx));
+        return Read32(Params);
+    }
     private void Add(uint count = 1, uint samples = 4)
     {
         if (count == 1) Block(Blocks, 0, samples * 2, samples);

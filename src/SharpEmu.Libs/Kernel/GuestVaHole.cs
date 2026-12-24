@@ -91,14 +91,28 @@ internal static class GuestVaHole
     public static bool Translates =>
         TranslatesOverride ?? (RelocatesOverride is null && GuestAddressWindow.Enabled && !Volatile.Read(ref _arenaBaseMoved));
 
-    // SHARPEMU_VA_WINDOW_GRANT_HINT=1 (diagnostic): a large reservation that asks for an address in the window
-    // without insisting gets it. By default it is placed above the window, where accesses need no translation;
-    // this puts a title that would run there into the window instead, to exercise translation.
+    // A mapping whose non-fixed request names a free place in the window gets that place, as the console's kernel
+    // gives it. Titles rely on it: one that lays its arenas out from a base of its own passes each address as a hint,
+    // never looks at the answer and writes to the address it asked for.
+    //
+    // A reservation is not memory yet, and whatever a title maps in it later names its own address, so a reservation
+    // is still placed above the window, where accesses need no translation. SHARPEMU_VA_WINDOW_GRANT_HINT=1
+    // (diagnostic) gives a large one its hint too, to exercise translation with a title that would run above the
+    // window. 0 moves mappings as well.
     internal static bool? GrantsHintOverride { get; set; }
 
-    private static readonly bool GrantsHintSetting = Environment.GetEnvironmentVariable("SHARPEMU_VA_WINDOW_GRANT_HINT") == "1";
+    private static readonly bool? GrantsHintSetting = Environment.GetEnvironmentVariable("SHARPEMU_VA_WINDOW_GRANT_HINT") switch
+    {
+        "1" => true,
+        "0" => false,
+        _ => null,
+    };
 
-    public static bool GrantsHint => (GrantsHintOverride ?? GrantsHintSetting) && Translates;
+    public static bool GrantsReservationHint => (GrantsHintOverride ?? GrantsHintSetting) == true && Translates;
+
+    // Where a fixed request in the window is served too: translated, or on a macOS that does not block it.
+    public static bool GrantsMappingHint =>
+        (GrantsHintOverride ?? GrantsHintSetting) != false && SkipsSearch && (Translates || !BlocksFixed);
 
     // SHARPEMU_VA_HOLE_RELOCATE=0 turns the kernel-side relocation off, which brings the refusal back.
     private static readonly bool RelocationDisabled = Environment.GetEnvironmentVariable("SHARPEMU_VA_HOLE_RELOCATE") == "0";
@@ -176,6 +190,14 @@ internal static class GuestVaHole
         return true;
     }
 
+    private static int _grantedHintLogs;
+
+    public static void NoteGrantedHint(ulong address, ulong length)
+    {
+        if (Interlocked.Increment(ref _grantedHintLogs) <= 8)
+            Console.Error.WriteLine($"[LOADER][INFO] Guest mapping placed at its hint in the host's blocked window: 0x{address:X} size=0x{length:X}");
+    }
+
     // Moves a kernel-chosen search start past the window when the range would touch it, and past the
     // shadow of the window too unless the caller is out of other room (avoidShadow false).
     public static ulong SkipForSearch(ulong desired, ulong length, bool avoidShadow = true)
@@ -183,7 +205,8 @@ internal static class GuestVaHole
         // Each step only moves forward over a finite span, so this ends.
         while (true)
         {
-            if (SkipsSearch && Overlaps(desired, length))
+            // The translated window starts a little below the host's guard, and a range across that edge is in two places.
+            if (SkipsSearch && (Overlaps(desired, length) || (desired < End && !GuestAddressWindow.IsContiguous(desired, length))))
                 desired = End;
             else if (avoidShadow && Relocates && OverlapsShadow(desired, length))
                 desired = unchecked(End + Shift);

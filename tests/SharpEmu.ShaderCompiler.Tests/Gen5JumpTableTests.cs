@@ -98,4 +98,62 @@ public sealed class Gen5JumpTableTests
         Assert.Equal(0x30u, program.Instructions[^1].Pc);
         Assert.DoesNotContain(program.Instructions, static instruction => instruction.Pc >= 0x34);
     }
+
+    // S_BRANCH reaches 128 KB either way; a longer branch adds a constant distance to s_getpc_b64.
+    [Fact]
+    public void ConstantForwardJumpIsABranchAndTheCodeAfterItIsDecoded()
+    {
+        var program = DecodeHarness.Decode(
+        [
+            0xBF068102,       // s_cmp_eq_u32 s2, 1
+            0xBF840005,       // s_cbranch_scc0 0x1C
+            GetPc,            // 0x08
+            0x8002FF02, 0x14, // 0x0C: s_add_u32 s2, s2, 0x14
+            AddCarry,
+            0xBE802002,       // 0x18: s_setpc_b64 s[2:3] -> 0x20
+            Case1,            // 0x1C
+            Case2,            // 0x20
+            EndProgram,
+        ]);
+
+        var jump = program.Instructions.Single(static instruction => instruction.Pc == 0x18);
+        Assert.Equal("SBranch", jump.Opcode);
+        Assert.Equal(0x20u, Assert.IsType<ShaderLinkedBranchControl>(jump.Control).TargetPc);
+        Assert.Equal(0x24u, program.Instructions[^1].Pc);
+        Assert.Equal("SEndpgm", program.Instructions[^1].Opcode);
+    }
+
+    // The block of a loop placed after s_endpgm ends in a backward jump, and what follows is not code.
+    [Theory]
+    [InlineData(0x8082FF02u, 0x08u, SubtractBorrow)] // s_sub_u32 s2, s2, 8; s_subb_u32 s3, s3, 0
+    [InlineData(0x8002FF02u, 0xFFFFFFF8u, 0x8203C103u)] // s_add_u32 s2, s2, -8; s_addc_u32 s3, s3, -1
+    public void ConstantBackwardJumpEndsTheDecode(uint step, uint distance, uint carry)
+    {
+        var program = DecodeHarness.Decode(
+        [
+            0xBF850001,       // s_cbranch_scc1 0x08
+            EndProgram,       // 0x04
+            GetPc,            // 0x08
+            step, distance,
+            carry,
+            0xBE802002,       // 0x18: s_setpc_b64 s[2:3] -> 0x04
+            0xFFFFFFFF,
+        ]);
+
+        var jump = program.Instructions[^1];
+        Assert.Equal((0x18u, "SBranch"), (jump.Pc, jump.Opcode));
+        Assert.Equal(0x04u, Assert.IsType<ShaderLinkedBranchControl>(jump.Control).TargetPc);
+    }
+
+    // A return or a jump to another program is not a branch inside this one.
+    [Theory]
+    [InlineData(0xBF800000u, 0x14u)]  // no s_getpc_b64: the register pair is an argument
+    [InlineData(GetPc, 0x12u)]        // not the address of an instruction
+    [InlineData(GetPc, 0xFFFFFFF0u)]  // 4 GB ahead
+    public void OtherJumpsEndTheDecode(uint first, uint distance)
+    {
+        var program = DecodeHarness.Decode([first, 0x8002FF02, distance, AddCarry, 0xBE802002, Case1, Case2, EndProgram]);
+
+        Assert.Equal((0x10u, "SSetpcB64"), (program.Instructions[^1].Pc, program.Instructions[^1].Opcode));
+    }
 }

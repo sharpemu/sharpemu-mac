@@ -386,16 +386,18 @@ public sealed class KernelMemoryValidationTests
     {
         using var test = new BackedKernelMemory();
         GuestVaHole.SkipsSearchOverride = true;
+        GuestVaHole.GrantsHintOverride = false;
         try
         {
             test.Allocate(0, 0x4000);
-            // A hint inside the window is only a hint: the placement moves above it.
+            // A search that starts at an address inside the window goes on above it.
             Assert.Equal(0, MapDirect(test, 0, 0x4000, 0x20_0000_0000, 0));
             Assert.True(test.Context.TryReadUInt64(test.Output, out var address));
             Assert.False(GuestVaHole.Overlaps(address, 0x4000));
         }
         finally
         {
+            GuestVaHole.GrantsHintOverride = null;
             GuestVaHole.SkipsSearchOverride = null;
         }
     }

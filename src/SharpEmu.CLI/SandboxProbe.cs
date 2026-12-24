@@ -138,8 +138,7 @@ internal static unsafe class SandboxProbe
         }
 
         Expect("jit.x64", true, RunGeneratedCode);
-        // On a thread of its own: routing a thread's access faults to signals is what guest threads do, and a managed
-        // null dereference on such a thread is not the runtime's to catch any more.
+        // On a thread of its own, which stays one whose access faults go to signals, as a guest thread's do.
         Expect("fault.bridge", true, () =>
         {
             string? result = "did not run";
@@ -148,19 +147,7 @@ internal static unsafe class SandboxProbe
             thread.Join();
             return result;
         });
-        Expect("fault.managed", true, () =>
-        {
-            try
-            {
-                string? text = null;
-                _ = text!.Length;
-                return "no exception";
-            }
-            catch (NullReferenceException)
-            {
-                return null;
-            }
-        });
+        Expect("fault.managed", true, () => NullDereferenceIsAnException() ? null : "no exception");
         Expect("shm.existing", true, () =>
         {
             var bytes = (byte*)region;
@@ -333,7 +320,8 @@ internal static unsafe class SandboxProbe
     }
 
     // ud2 (SIGILL), then a load from an inaccessible page (SIGBUS/SIGSEGV through the Mach-to-signal routing), each
-    // stepped over by the probe's recovery inside the fork's POSIX fault bridge; then mov eax, 7; ret.
+    // stepped over by the probe's recovery inside the fork's POSIX fault bridge; then mov eax, 7; ret. In between, a null
+    // dereference of managed code on the same thread is an exception, and the thread's faults are the bridge's again after it.
     private static string? RaiseBridgedFaults()
     {
         var size = (nuint)Environment.SystemPageSize;
@@ -356,13 +344,32 @@ internal static unsafe class SandboxProbe
             Volatile.Write(ref _faultCodeStart, (ulong)page);
             _faultsRecovered = 0;
             DirectExecutionPlatform.Current.RouteGuestFaultsOnCurrentThread();
-            var result = ((delegate* unmanaged<byte*, int>)page)(guard);
-            return result == 7 && _faultsRecovered == 2 ? null : $"returned {result}, recovered {_faultsRecovered}";
+            var fault = (delegate* unmanaged<byte*, int>)page;
+            var first = fault(guard);
+            var caught = NullDereferenceIsAnException();
+            var second = fault(guard);
+            return first == 7 && caught && second == 7 && _faultsRecovered == 4
+                ? null
+                : $"returned {first}, {second}, recovered {_faultsRecovered}, null dereference caught {caught}";
         }
         finally
         {
             Volatile.Write(ref _faultCodeStart, 0UL);
             HostMemory.Free(page, 0, HostMemory.MEM_RELEASE);
+        }
+    }
+
+    private static bool NullDereferenceIsAnException()
+    {
+        try
+        {
+            string? text = null;
+            _ = text!.Length;
+            return false;
+        }
+        catch (NullReferenceException)
+        {
+            return true;
         }
     }
 

@@ -353,6 +353,16 @@ internal static partial class Rdna2Ops
         yield return new VectorOp("v_sad_u32", Vop3, OpType.U32, u32x3,
             Saturating(32, false, static lane => (Int128)AbsDiff((uint)lane.S0, (uint)lane.S1) + U32Of(lane.S2)), Unclamped)
             { Citation = "ISA 12.12 V_SAD_U32" };
+        yield return new VectorOp("v_sad_u8", Vop3, OpType.U32, u32x3,
+            Saturating(32, false, static lane => SadU8((uint)lane.S0, (uint)lane.S1, U32Of(lane.S2), masked: false)), Unclamped)
+            { Citation = "ISA 12.12 V_SAD_U8" };
+        yield return new VectorOp("v_sad_hi_u8", Vop3, OpType.U32, u32x3,
+            Saturating(32, false, static lane => (SadU8((uint)lane.S0, (uint)lane.S1, 0, masked: false) << 16) + U32Of(lane.S2)), Unclamped)
+            { Citation = "ISA 12.12 V_SAD_HI_U8" };
+        yield return new VectorOp("v_sad_u16", Vop3, OpType.U32, u32x3,
+            Saturating(32, false, static lane => (Int128)AbsDiff((uint)lane.S0 & 0xFFFF, (uint)lane.S1 & 0xFFFF) +
+                AbsDiff((uint)lane.S0 >> 16, (uint)lane.S1 >> 16) + U32Of(lane.S2)), Unclamped)
+            { Citation = "ISA 12.12 V_SAD_U16" };
         yield return new VectorOp("v_msad_u8", Vop3, OpType.U32, u32x3,
             Saturating(32, false, static lane => SadU8((uint)lane.S0, (uint)lane.S1, U32Of(lane.S2), masked: true)), Unclamped)
             { Citation = "ISA 12.12 V_MSAD_U8" };

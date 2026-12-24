@@ -210,6 +210,141 @@ public sealed class SaveDataMemoryExportsTests : IDisposable
         Assert.Equal(ParameterError, SaveDataExports.SaveDataSetSaveDataMemory2(Invoke()));
     }
 
+    // Set and Get carry the save's metadata next to its data; either may be absent.
+    [Fact]
+    public void SetThenGet_CarriesTheParamBlock()
+    {
+        Assert.Equal(0, Setup());
+        var param = ParamBlock("Title", 7);
+        Assert.True(_ctx.Memory.TryWrite(PayloadAddress, param));
+        WriteRawRequest(data: 0, param: PayloadAddress);
+        Assert.Equal(0, SaveDataExports.SaveDataSetSaveDataMemory2(Invoke()));
+        Assert.Equal("Title", SaveDataStorage.ReadMetadata(Path.GetDirectoryName(MemoryPath)!).Title);
+
+        FillWithCanary(LargeReadbackAddress, 0x540);
+        WriteRawRequest(data: 0, param: LargeReadbackAddress);
+        Assert.Equal(0, SaveDataExports.SaveDataGetSaveDataMemory2(Invoke()));
+        var readback = new byte[0x540];
+        Assert.True(_ctx.Memory.TryRead(LargeReadbackAddress, readback));
+        Assert.Equal(param[..0x504], readback[..0x504]);
+        Assert.InRange(
+            DateTimeOffset.UtcNow.ToUnixTimeSeconds() - BinaryPrimitives.ReadInt64LittleEndian(readback.AsSpan(0x508)), 0, 60);
+        Assert.All(readback[0x530..], value => Assert.Equal(0xCC, value));
+    }
+
+    [Fact]
+    public void Set_WritesEveryDataEntryOrNone()
+    {
+        Assert.Equal(0, Setup());
+        Assert.True(_ctx.Memory.TryWrite(PayloadAddress, new byte[] { 1, 2, 3, 4 }));
+        WriteData(0, PayloadAddress, 2, 0x10);
+        WriteData(1, PayloadAddress + 2, 2, 0x20);
+        WriteRawRequest(DataStructAddress, setCount: 2);
+        Assert.Equal(0, SaveDataExports.SaveDataSetSaveDataMemory2(Invoke()));
+        var stored = File.ReadAllBytes(MemoryPath);
+        Assert.Equal([1, 2], stored[0x10..0x12]);
+        Assert.Equal([3, 4], stored[0x20..0x22]);
+
+        WriteData(0, PayloadAddress + 2, 2, 0x10);
+        WriteData(1, PayloadAddress, 2, MemorySize);
+        WriteRawRequest(DataStructAddress, setCount: 2);
+        Assert.Equal(ParameterError, SaveDataExports.SaveDataSetSaveDataMemory2(Invoke()));
+        Assert.Equal(stored, File.ReadAllBytes(MemoryPath));
+    }
+
+    [Fact]
+    public void Slots_AreSeparateSaves()
+    {
+        Assert.Equal(0, Setup());
+        WriteRawRequest(data: 0, setSlot: 1);
+        Assert.Equal(MemoryNotReady, SaveDataExports.SaveDataSetSaveDataMemory2(Invoke()));
+        Assert.Equal(MemoryNotReady, Sync(slot: 1));
+        Assert.Equal(0, Setup(slot: 1));
+        Assert.True(_ctx.TryReadUInt64(SetupResultAddress, out var existedSize));
+        Assert.Equal(0ul, existedSize);
+
+        Assert.True(_ctx.Memory.TryWrite(PayloadAddress, new byte[] { 9 }));
+        WriteData(0, PayloadAddress, 1, 0);
+        WriteRawRequest(DataStructAddress, setSlot: 1);
+        Assert.Equal(0, SaveDataExports.SaveDataSetSaveDataMemory2(Invoke()));
+        Assert.Equal(0, Sync(slot: 1));
+
+        WriteData(0, ReadbackAddress, 1, 0);
+        WriteRawRequest(DataStructAddress);
+        Assert.Equal(0, SaveDataExports.SaveDataGetSaveDataMemory2(Invoke()));
+        Assert.True(_ctx.TryReadByte(ReadbackAddress, out var slot0));
+        WriteRawRequest(DataStructAddress, getSlot: 1);
+        Assert.Equal(0, SaveDataExports.SaveDataGetSaveDataMemory2(Invoke()));
+        Assert.True(_ctx.TryReadByte(ReadbackAddress, out var slot1));
+        Assert.Equal((0, 9), (slot0, slot1));
+
+        Assert.Equal(0, CountSaves());
+        Assert.Equal(ParameterError, Setup(slot: 4));
+        WriteRawRequest(DataStructAddress, getSlot: 4);
+        Assert.Equal(ParameterError, SaveDataExports.SaveDataGetSaveDataMemory2(Invoke()));
+    }
+
+    [Fact]
+    public void Setup_InitParam_AppliesOnlyToANewSave()
+    {
+        Assert.True(_ctx.Memory.TryWrite(PayloadAddress, ParamBlock("First", 1)));
+        Assert.Equal(0, Setup(initParam: PayloadAddress));
+        var slotDir = Path.GetDirectoryName(MemoryPath)!;
+        Assert.Equal("First", SaveDataStorage.ReadMetadata(slotDir).Title);
+
+        Assert.True(_ctx.Memory.TryWrite(PayloadAddress, ParamBlock("Second", 2)));
+        Assert.Equal(0, Setup(initParam: PayloadAddress));
+        Assert.Equal("First", SaveDataStorage.ReadMetadata(slotDir).Title);
+    }
+
+    private static byte[] ParamBlock(string title, uint userParam)
+    {
+        var raw = new byte[0x530];
+        System.Text.Encoding.ASCII.GetBytes(title).CopyTo(raw, 0);
+        "Sub"u8.CopyTo(raw.AsSpan(0x80));
+        "Detail"u8.CopyTo(raw.AsSpan(0x100));
+        BinaryPrimitives.WriteUInt32LittleEndian(raw.AsSpan(0x500), userParam);
+        return raw;
+    }
+
+    private void FillWithCanary(ulong address, int size)
+    {
+        var filler = new byte[size];
+        Array.Fill(filler, (byte)0xCC);
+        Assert.True(_ctx.Memory.TryWrite(address, filler));
+    }
+
+    private int CountSaves()
+    {
+        _ctx[CpuRegister.Rdi] = 0;
+        _ctx[CpuRegister.Rsi] = ReadbackAddress;
+        Assert.Equal(0, SaveDataExports.SaveDataGetSaveDataCount(_ctx));
+        Assert.True(_ctx.TryReadUInt32(ReadbackAddress, out var count));
+        return (int)count;
+    }
+
+    // SceSaveDataMemoryData is 64 bytes: buffer, size, offset, reserved.
+    private void WriteData(int index, ulong buffer, ulong size, ulong offset)
+    {
+        var data = new byte[0x40];
+        BinaryPrimitives.WriteUInt64LittleEndian(data, buffer);
+        BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(0x08), size);
+        BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(0x10), offset);
+        Assert.True(_ctx.Memory.TryWrite(DataStructAddress + (ulong)index * 0x40, data));
+    }
+
+    // Get has its slot where Set has the entry count, so one block serves both calls.
+    private void WriteRawRequest(ulong data, ulong param = 0, uint setCount = 0, uint setSlot = 0, uint getSlot = 0)
+    {
+        var request = new byte[0x40];
+        BinaryPrimitives.WriteInt32LittleEndian(request, UserId);
+        BinaryPrimitives.WriteUInt64LittleEndian(request.AsSpan(0x08), data);
+        BinaryPrimitives.WriteUInt64LittleEndian(request.AsSpan(0x10), param);
+        BinaryPrimitives.WriteUInt32LittleEndian(request.AsSpan(0x20), setCount | getSlot);
+        BinaryPrimitives.WriteUInt32LittleEndian(request.AsSpan(0x24), setSlot);
+        Assert.True(_ctx.Memory.TryWrite(RequestAddress, request));
+    }
+
     [Fact]
     public void V1_SetupSetThenGet_RoundTripsWithDirectRegisterArgs()
     {
@@ -276,12 +411,15 @@ public sealed class SaveDataMemoryExportsTests : IDisposable
         Assert.False(File.Exists(MemoryPath));
     }
 
-    private int Setup(ulong memorySize = MemorySize, ulong resultAddress = SetupResultAddress)
+    private int Setup(
+        ulong memorySize = MemorySize, ulong resultAddress = SetupResultAddress, uint slot = 0, ulong initParam = 0)
     {
         Span<byte> param = stackalloc byte[0x40];
         param.Clear();
         BinaryPrimitives.WriteInt32LittleEndian(param[0x04..], UserId);
         BinaryPrimitives.WriteUInt64LittleEndian(param[0x08..], memorySize);
+        BinaryPrimitives.WriteUInt64LittleEndian(param[0x18..], initParam);
+        BinaryPrimitives.WriteUInt32LittleEndian(param[0x28..], slot);
         Assert.True(_ctx.Memory.TryWrite(SetupParamAddress, param));
 
         _ctx[CpuRegister.Rdi] = SetupParamAddress;
@@ -289,11 +427,12 @@ public sealed class SaveDataMemoryExportsTests : IDisposable
         return SaveDataExports.SaveDataSetupSaveDataMemory2(_ctx);
     }
 
-    private int Sync()
+    private int Sync(uint slot = 0)
     {
         Span<byte> param = stackalloc byte[0x28];
         param.Clear();
         BinaryPrimitives.WriteInt32LittleEndian(param, UserId);
+        BinaryPrimitives.WriteUInt32LittleEndian(param[0x04..], slot);
         Assert.True(_ctx.Memory.TryWrite(SyncParamAddress, param));
 
         _ctx[CpuRegister.Rdi] = SyncParamAddress;

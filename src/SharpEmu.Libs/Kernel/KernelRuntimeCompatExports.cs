@@ -903,6 +903,38 @@ public static partial class KernelRuntimeCompatExports
         return true;
     }
 
+    // The address of the size, a u32 (Superliminal keeps it 4-aligned with other data right behind it).
+    private const ulong ProcParamMainThreadStackSizeOffset = 0x30;
+
+    /// <summary>The stack size the title's process parameters ask for its main thread; false when they name none.</summary>
+    internal static bool TryGetMainThreadStackSize(ICpuMemory memory, out uint stackSize)
+    {
+        stackSize = 0;
+        ulong address;
+        lock (_stateGate)
+        {
+            address = _processProcParamAddress;
+        }
+
+        Span<byte> value = stackalloc byte[sizeof(ulong)];
+        if (address == 0 ||
+            !memory.TryRead(address, value) ||
+            BinaryPrimitives.ReadUInt64LittleEndian(value) < ProcParamMainThreadStackSizeOffset + sizeof(ulong) ||
+            !memory.TryRead(address + ProcParamMainThreadStackSizeOffset, value))
+        {
+            return false;
+        }
+
+        var sizeAddress = BinaryPrimitives.ReadUInt64LittleEndian(value);
+        if (sizeAddress == 0 || !memory.TryRead(sizeAddress, value[..sizeof(uint)]))
+        {
+            return false;
+        }
+
+        stackSize = BinaryPrimitives.ReadUInt32LittleEndian(value);
+        return stackSize != 0;
+    }
+
     public static void ConfigureProcessProcParamAddress(ulong procParamAddress)
     {
         lock (_stateGate)

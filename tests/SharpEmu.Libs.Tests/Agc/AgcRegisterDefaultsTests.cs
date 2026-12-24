@@ -4,6 +4,8 @@
 using System.Buffers.Binary;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Kernel;
 using Xunit;
 
@@ -265,6 +267,66 @@ public sealed class AgcRegisterDefaultsTests
 
         Assert.NotEqual(version8Address, version12Address);
         Assert.Equal(version8Address, ctx[CpuRegister.Rax]);
+    }
+
+    // A game writes these register groups back, whole or with some fields changed, to reach a known state.
+    [Theory]
+    [InlineData(7u)]
+    [InlineData(8u)]
+    [InlineData(9u)]
+    [InlineData(10u)]
+    [InlineData(11u)]
+    [InlineData(12u)]
+    public void EveryPublishedDefaultIsAcceptedByTheRegisterBanks(uint version)
+    {
+        var memory = new SparseGuestAddressSpace();
+        var banks = new RegisterBanks(static message => new InvalidOperationException(message));
+        var refused = new List<string>();
+        foreach (var getDefaults in new Func<CpuContext, int>[] { AgcExports.GetRegisterDefaults2, AgcExports.GetRegisterDefaults2Internal })
+        {
+            var ctx = new CpuContext(memory, Generation.Gen5);
+            ctx[CpuRegister.Rdi] = version;
+            Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, getDefaults(ctx));
+            var address = ctx[CpuRegister.Rax];
+            Apply(address + 0x08, address + 0x24, RegisterBankLayout.ShaderRegisterNop, "shader",
+                (offset, value) => RegisterWriteTable.WriteShaderEntry(banks, offset, value, 0));
+            Apply(address + 0x10, address + 0x28, RegisterBankLayout.UserConfigNop, "user-config",
+                (offset, value) => RegisterWriteTable.WriteUserConfigEntry(banks, offset, value, 0));
+        }
+
+        Assert.Empty(refused);
+
+        void Apply(ulong tableField, ulong countField, uint nop, string bank, Action<uint, uint> write)
+        {
+            var count = ReadUInt32(memory, countField);
+            if (count == 0) return;
+            // The first group starts at the first register pair.
+            var registers = ReadUInt64(memory, ReadUInt64(memory, tableField));
+            for (var index = 0u; index < count; index++)
+            {
+                var offset = RegisterBankLayout.Normalize(ReadUInt32(memory, registers + (index * 8)));
+                if (offset == nop) continue;
+                try
+                {
+                    write(offset, ReadUInt32(memory, registers + (index * 8) + 4));
+                }
+                catch (InvalidOperationException)
+                {
+                    refused.Add($"{bank}:0x{offset:X3}");
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void AnUnmodeledUserConfigRegisterWithAnotherValueIsFatal()
+    {
+        var banks = new RegisterBanks(static message => new InvalidOperationException(message));
+
+        RegisterWriteTable.WriteUserConfigEntry(banks, 0x2C4, 0, 0);
+        var fatal = Assert.Throws<InvalidOperationException>(() => RegisterWriteTable.WriteUserConfigEntry(banks, 0x2C4, 1, 0));
+
+        Assert.Contains("offset=0x02C4", fatal.Message);
     }
 
     private static void AssertRegister(

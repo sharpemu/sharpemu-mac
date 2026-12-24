@@ -53,7 +53,7 @@ internal static partial class RegisterWriters
         {
             foreach (var first in new[] { SpiShaderUserAccumPs0, SpiShaderUserAccumVs0, SpiShaderUserAccumEsGs0, SpiShaderUserAccumLsHs0, ComputeUserAccum0 })
             {
-                direct[first + slot] = UserAccumulatorPacket;
+                direct[first + slot] = ForwardShaderPacket;
                 indirect[first + slot] = UserAccumulatorEntry;
             }
         }
@@ -174,23 +174,6 @@ internal static partial class RegisterWriters
         target.Set(index, value, banks.UserDataMarker);
         banks.UserDataMarker = UserScalarKind.Unknown;
     }
-
-    private static uint UserAccumulatorPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values)
-    {
-        var count = (uint)values.Length;
-        var inRange = IsUserAccumulatorRange(offset, count, SpiShaderUserAccumPs0) || IsUserAccumulatorRange(offset, count, SpiShaderUserAccumVs0) ||
-                      IsUserAccumulatorRange(offset, count, SpiShaderUserAccumEsGs0) ||
-                      IsUserAccumulatorRange(offset, count, SpiShaderUserAccumLsHs0) || IsUserAccumulatorRange(offset, count, ComputeUserAccum0);
-        if (count == 0 || !inRange)
-        {
-            throw PacketError(banks, "The user accumulator packet is outside its range", in packet, offset, values.Length);
-        }
-
-        return EachValue(banks, in packet, offset, values, UserAccumulatorEntry);
-    }
-
-    private static bool IsUserAccumulatorRange(uint firstOffset, uint count, uint rangeStart) =>
-        firstOffset >= rangeStart && firstOffset - rangeStart < UserAccumulatorCount && count <= UserAccumulatorCount - (firstOffset - rangeStart);
 
     private static void UserAccumulatorEntry(RegisterBanks banks, uint offset, uint value)
     {

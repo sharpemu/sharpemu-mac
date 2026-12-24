@@ -104,6 +104,35 @@ public sealed unsafe class Sse4aRewriteTests
         }
     }
 
+    [Fact]
+    public void RegisterInsertMatchesRecoveryForEveryControl()
+    {
+        if (!IsSupportedHost) return;
+        using var harness = new Harness(Instruction.Create(Code.Insertq_xmm_xmm, Register.XMM2, Register.XMM5));
+        foreach (var (destination, source) in InsertPairs)
+        for (var length = 0; length < 64; length++)
+        for (var index = 0; index < 64; index++)
+        {
+            // Bits outside the control fields must not matter.
+            harness.Run(destination, source, aliased: false, 0xFEDC_BA98_7654_C0C0UL | (uint)length | ((ulong)index << 8));
+            harness.AssertResult(Sse4aBitFieldEmulator.InsertBitField(destination, source, length, index),
+                $"register insert length={length} index={index} destination=0x{destination:X16} source=0x{source:X16}");
+        }
+    }
+
+    [Fact]
+    public void RegisterInsertReadsTheSourceBeforeWritingAnAliasedDestination()
+    {
+        if (!IsSupportedHost) return;
+        using var harness = new Harness(Instruction.Create(Code.Insertq_xmm_xmm, Register.XMM2, Register.XMM2));
+        foreach (var value in Values)
+        {
+            // The harness puts 0x1111_2222_3333_4444 into bits 127:64: length 4 at index 4.
+            harness.Run(value, 0, aliased: true);
+            harness.AssertResult(Sse4aBitFieldEmulator.InsertBitField(value, value, 4, 4), $"aliased register insert value=0x{value:X16}");
+        }
+    }
+
     private static bool IsSupportedHost => Avx.IsSupported;
 
     private sealed class Harness : IDisposable
@@ -164,11 +193,11 @@ public sealed unsafe class Sse4aRewriteTests
             _buffer = (ulong*)NativeMemory.AlignedAlloc(64 * 8, 64);
         }
 
-        public void Run(ulong value, ulong control, bool aliased)
+        public void Run(ulong value, ulong control, bool aliased, ulong controlHigh = 0xDDDD_EEEE_FFFF_0000)
         {
             _aliased = aliased;
             _input = [value, 0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x9999_AAAA_BBBB_CCCC,
-                control, 0xDDDD_EEEE_FFFF_0000, 0x0F0F_0F0F_0F0F_0F0F, 0xF0F0_F0F0_F0F0_F0F0,
+                control, controlHigh, 0x0F0F_0F0F_0F0F_0F0F, 0xF0F0_F0F0_F0F0_F0F0,
                 0xCAFE_BABE_0000_0001, 0xCAFE_BABE_0000_0002, 0xCAFE_BABE_0000_0003, 0xCAFE_BABE_0000_0004,
                 0x0102_0304_0506_0708, 0x0102_0304_0506_0709, 0, 0];
             for (var i = 0; i < 64; i++) _buffer[i] = 0;

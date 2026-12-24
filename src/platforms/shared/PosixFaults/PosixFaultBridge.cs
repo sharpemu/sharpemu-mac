@@ -126,7 +126,10 @@ internal static unsafe class PosixFaultBridge
         _ = platform.TryGetCurrentThreadHostStack(out _, out _);
     }
 
-    internal static void Install(in DirectExecutionFaultHandlers handlers)
+    /// <param name="emitNativeStep">Emits what runs first in the signal's native entry, before any managed code: with the
+    /// signal in EDI and an aligned stack, it leaves EAX not zero if the handler is to return at once. It keeps the
+    /// saved registers.</param>
+    internal static void Install(in DirectExecutionFaultHandlers handlers, Action<Assembler>? emitNativeStep = null)
     {
         if (string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_DISABLE_POSIX_SIGNALS"), "1", StringComparison.Ordinal))
         {
@@ -136,11 +139,11 @@ internal static unsafe class PosixFaultBridge
 
         lock (InstallGate)
         {
-            InstallLocked(handlers);
+            InstallLocked(handlers, emitNativeStep);
         }
     }
 
-    private static void InstallLocked(in DirectExecutionFaultHandlers handlers)
+    private static void InstallLocked(in DirectExecutionFaultHandlers handlers, Action<Assembler>? emitNativeStep)
     {
         _rawRecovery = handlers.RawRecovery;
         _recovery = handlers.Recovery;
@@ -162,7 +165,7 @@ internal static unsafe class PosixFaultBridge
         WarmUpSignalPath(handlers.WarmUp);
         GuestImageWriteTracker.WarmUp();
 
-        _signalTrampoline = CreateSignalTrampoline();
+        _signalTrampoline = CreateSignalTrampoline(emitNativeStep);
         PublishStackState(handlers.HostRspSlotTlsIndex, handlers.TlsGetValueAddress);
         if (!InstallSignalHandler(PosixSigSegv) ||
             !InstallSignalHandler(PosixSignalLayout.SigBus) ||
@@ -792,10 +795,13 @@ internal static unsafe class PosixFaultBridge
     // so managed code that runs on the guest stack can make a garbage collection misread the frames
     // of that thread. Windows swaps the stack bounds in the TEB while guest code runs; POSIX cannot,
     // so the signal handler moves to the host stack below the frames that entered guest code first.
-    private static nint CreateSignalTrampoline()
+    internal static nint CreateSignalTrampoline(Action<Assembler>? emitNativeStep)
     {
-        _signalStackCells = (nint)NativeMemory.AllocZeroed(16);
-        *(uint*)_signalStackCells = uint.MaxValue;
+        if (_signalStackCells == 0)
+        {
+            _signalStackCells = (nint)NativeMemory.AllocZeroed(16);
+            *(uint*)_signalStackCells = uint.MaxValue;
+        }
 
         var a = new Assembler(64);
         var direct = a.CreateLabel();
@@ -811,6 +817,12 @@ internal static unsafe class PosixFaultBridge
         a.mov(r13, rsi);
         a.mov(r14, rdx);
         a.mov(rbx, rsp);
+        if (emitNativeStep is not null)
+        {
+            emitNativeStep(a);
+            a.test(eax, eax);
+            a.jne(done);
+        }
 
         // The saved host RSP of this thread, when it entered guest code.
         a.mov(rax, (ulong)_signalStackCells);

@@ -12,6 +12,22 @@ public static class HostSessionControl
     private static Action<string>? _shutdownHandler;
     private static string? _pendingShutdownReason;
     private static int _shutdownRequested;
+    private static string? _failureReason;
+
+    /// <summary>
+    /// Why the emulator, not the user or the guest, ended this session; null for a normal end. The process then
+    /// exits with a failure code, so the launcher shows the run as failed.
+    /// </summary>
+    public static string? FailureReason => Volatile.Read(ref _failureReason);
+
+    /// <summary>Records why the session cannot go on, unless it is ending already.</summary>
+    public static void ReportFailure(string reason)
+    {
+        if (!IsShutdownRequested)
+        {
+            Interlocked.CompareExchange(ref _failureReason, reason, null);
+        }
+    }
 
     /// <summary>
     /// Indicates that the active host session is being stopped. Runtime code
@@ -27,6 +43,7 @@ public static class HostSessionControl
     public static void ResetShutdownRequest()
     {
         Interlocked.Exchange(ref _pendingShutdownReason, null);
+        Volatile.Write(ref _failureReason, null);
         Volatile.Write(ref _shutdownRequested, 0);
     }
 

@@ -276,6 +276,9 @@ public static class UserConfigRegisterOffset
     public const uint GeMaxVtxIndx = 0x259;
     public const uint VgtInstanceBaseId = 0x25A;
     public const uint GeCntl = 0x25B;
+    public const uint GeUserVgpr1 = 0x25C;
+    public const uint GeUserVgpr2 = 0x25D;
+    public const uint GeUserVgpr3 = 0x25E;
     public const uint GeStereoCntl = 0x25F;
     public const uint ParameterOversubscription = 0x260;
     public const uint GeUserVgprEn = 0x262;

@@ -74,6 +74,14 @@ public sealed class MetalRuntimeTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void JumpsPastTheReachOfABranchRunLikeBranches()
+    {
+        if (SkipWithoutMetalDevice("the execution test")) return;
+
+        Assert.Equal(15u, ReadDword(ExecuteRequestOrThrow(Gen5ComputeFixtures.FarJumpLoop, new byte[16]), 0));
+    }
+
+    [Fact]
     public void ALoopContinuingThroughASharedLatchIsStructuredAndRunsCorrectly()
     {
         var shader = Gen5ComputeFixtures.CompileRequestOrThrow(Gen5ComputeFixtures.SharedLatchLoop);

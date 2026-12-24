@@ -358,7 +358,17 @@ public sealed class ZArchive : IApp0Source
         else
         {
             ReadExactly(_stream, _dataOffset + offset, _compressed.AsSpan(0, size));
-            if (!_decompressor.TryUnwrap(_compressed.AsSpan(0, size), data, out var produced) || produced != BlockSize)
+            int produced;
+            try
+            {
+                _ = _decompressor.TryUnwrap(_compressed.AsSpan(0, size), data, out produced);
+            }
+            catch (ZstdException exception)
+            {
+                throw new InvalidDataException($"The archive block {block} does not decompress: {exception.Message}.", exception);
+            }
+
+            if (produced != BlockSize)
             {
                 throw new InvalidDataException($"The archive block {block} does not decompress to {BlockSize} bytes.");
             }

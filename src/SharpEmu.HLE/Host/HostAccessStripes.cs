@@ -95,7 +95,7 @@ internal sealed class HostAccessStripes
         {
             var message = $"Unbalanced access exit: stripe lane {lane} sums to {sum}.";
             if (OnFatalForControl is { } fatal) fatal(message);
-            else Environment.FailFast(message);
+            else SharpEmu.Logging.ConsoleFileMirror.FailFast(message);
         }
 
         return sum;

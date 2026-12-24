@@ -24,6 +24,28 @@ internal static class KernelPthreadState
 
     internal readonly record struct ThreadIdentity(ulong UniqueId, string Name);
 
+    private static readonly object MainThreadGate = new();
+    private static (ulong Handle, ulong StackBase, ulong StackSize) _mainThread;
+
+    /// <summary>Makes the calling host thread the process's main thread, with this guest stack.</summary>
+    internal static void SetMainThread(ulong stackBase, ulong stackSize)
+    {
+        var handle = GetCurrentThreadHandle();
+        lock (MainThreadGate)
+        {
+            _mainThread = (handle, stackBase, stackSize);
+        }
+    }
+
+    internal static bool TryGetMainThreadStack(ulong threadHandle, out ulong stackBase, out ulong stackSize)
+    {
+        lock (MainThreadGate)
+        {
+            (var handle, stackBase, stackSize) = _mainThread;
+            return handle != 0 && handle == threadHandle;
+        }
+    }
+
     internal static ulong GetCurrentThreadHandle()
     {
         var guestThreadHandle = GuestThreadExecution.CurrentGuestThreadHandle;

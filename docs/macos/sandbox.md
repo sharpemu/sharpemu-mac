@@ -72,7 +72,8 @@ both. The guest probe checks:
 - Refused: another title's save and game logs, the game folder, the home folder, a file outside the plan, `/bin/ls`,
   and a loopback TCP connect.
 - A generated x86-64 function, run and then patched (Rosetta translates new code under the profile).
-- A `ud2` and a guard-page load, both recovered through the fork's POSIX fault bridge.
+- A `ud2` and a guard-page load, both recovered through the fork's POSIX fault bridge, before and after a managed null
+  dereference on the same thread.
 - A managed null dereference, the shared-memory mapping made before the profile, CoreAudio output, and the access
   log line.
 

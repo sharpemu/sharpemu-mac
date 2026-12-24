@@ -60,6 +60,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// pipelines it refuses (<see cref="RebuildWithoutRefused"/>) and written without them.
 /// serializeToURL also reports success and writes nothing when an archive is unchanged since
 /// its last serialization, which is what adding a pipeline it already holds leaves it.
+/// Metal leaves the folder it collects an archive in behind; <see cref="MetalArchiverFolder"/>
+/// removes it.
 ///
 /// Nothing may remove a file or directory an archive of this process (or another) may be
 /// serializing into. serializeToURL has the compiler service write DIR/UUID.metallib next to the
@@ -565,7 +567,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
                 if (disposed || sequences is null || !sequences.Contains(sequence) || _resident.ContainsKey(sequence))
                 {
                     // Gone, dropped meanwhile, or another lookup opened it first.
-                    MetalNative.SendVoid(archive, SelRelease);
+                    MetalArchiverFolder.Release(archive);
                     continue;
                 }
 
@@ -711,7 +713,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         {
             if (archive != 0)
             {
-                MetalNative.SendVoid(archive, SelRelease);
+                MetalArchiverFolder.Release(archive);
             }
 
             MetalNative.objc_autoreleasePoolPop(pool);
@@ -831,7 +833,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         {
             foreach (var segment in _resident.Values)
             {
-                MetalNative.SendVoid(segment.Archive, SelRelease);
+                MetalArchiverFolder.Release(segment.Archive);
             }
 
             _resident.Clear();
@@ -1132,7 +1134,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
 
     private void CloseSegment()
     {
-        MetalNative.SendVoid(_segment, SelRelease);
+        MetalArchiverFolder.Release(_segment);
         _segment = 0;
         ReleaseEntries(_segmentEntries);
         _segmentEntries.Clear();
@@ -1255,13 +1257,13 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         {
             if (archive != 0)
             {
-                MetalNative.SendVoid(archive, SelRelease);
+                MetalArchiverFolder.Release(archive);
             }
 
             return -1;
         }
 
-        MetalNative.SendVoid(_segment, SelRelease);
+        MetalArchiverFolder.Release(_segment);
         _segment = archive;
         ReleaseEntries(refused);
         _segmentEntries.Clear();
@@ -1300,14 +1302,14 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         if (bytes >= 0)
         {
             Interlocked.Increment(ref _segmentsRewrittenFresh);
-            MetalNative.SendVoid(_segment, SelRelease);
+            MetalArchiverFolder.Release(_segment);
             _segment = fresh;
             _recoveryKind = "rewritten from a fresh archive";
             _recoverySaved = entries.Length;
             return bytes;
         }
 
-        MetalNative.SendVoid(fresh, SelRelease);
+        MetalArchiverFolder.Release(fresh);
         var sequence = _segmentSequence;
         var written = WritePieces(entries, 0, entries.Length, ref sequence);
         Interlocked.Increment(ref _segmentsWrittenInPieces);
@@ -1353,7 +1355,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         }
         finally
         {
-            MetalNative.SendVoid(archive, SelRelease);
+            MetalArchiverFolder.Release(archive);
         }
 
         if (count == 1)
@@ -1427,7 +1429,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         }
         finally
         {
-            MetalNative.SendVoid(archive, SelRelease);
+            MetalArchiverFolder.Release(archive);
         }
     }
 
@@ -1504,7 +1506,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         }
         finally
         {
-            MetalNative.SendVoid(archive, SelRelease);
+            MetalArchiverFolder.Release(archive);
         }
     }
 
@@ -1680,7 +1682,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
                 break;
             }
 
-            MetalNative.SendVoid(_resident[victim].Archive, SelRelease);
+            MetalArchiverFolder.Release(_resident[victim].Archive);
             _residentBytes -= _resident[victim].Bytes;
             _resident.Remove(victim);
         }
@@ -1834,7 +1836,10 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             $"{path}.{Environment.ProcessId}.{Interlocked.Increment(ref _temporarySerial)}.tmp");
         BeforeSerialize?.Invoke(path);
         nint error = 0;
-        if (!SendBoolError(archive, MetalNative.Selector("serializeToURL:error:"), FileUrl(temporary), ref error))
+        var folder = MetalArchiverFolder.ForSerializing(archive);
+        var serialized = SendBoolError(archive, MetalNative.Selector("serializeToURL:error:"), FileUrl(temporary), ref error);
+        MetalArchiverFolder.RemoveUnlessUsed(archive, folder);
+        if (!serialized)
         {
             failure = MetalNative.DescribeError(error);
             if (!quiet)

@@ -57,8 +57,12 @@ internal sealed partial class ShaderPipelineCache
         while (attributes != 0)
         {
             var attribute = System.Numerics.BitOperations.TrailingZeroCount(attributes);
-            var offset = attribute < controls.Length ? controls[attribute] & 0x1Fu : (uint)attribute;
-            parameters |= 1u << (int)offset;
+            var control = attribute < controls.Length ? controls[attribute] : (uint)attribute;
+            if (!Gen5PixelInputMapping.ReadsOnlyDefaults(control))
+            {
+                parameters |= 1u << (int)(control & 0x1Fu);
+            }
+
             attributes &= attributes - 1;
         }
 

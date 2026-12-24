@@ -361,7 +361,8 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
 
     // The rig sees the hazard: with the shared signal taken away (a device-only event), or with the shared signal but
     // nothing waiting for it, the label overtakes the earlier stores. How often is up to the GPU's clock and to what else
-    // the machine runs (most tries on an idle Mac, one in a hundred on a busy one), so it tries until it has seen enough.
+    // the machine runs (most tries on an idle Mac, one in five thousand on a busy one), so it tries until it has seen it:
+    // the order cannot appear unless the hazard is real, so once is proof.
     [Theory]
     [InlineData(true, RaceSeparator.DeviceEvent)]
     [InlineData(false, RaceSeparator.DeviceEvent)]
@@ -370,9 +371,9 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
     public void WithoutTheSharedSignalAndAWaitOnItTheLabelOvertakesEarlierStores(bool fragment, RaceSeparator separator)
     {
         if (!RequireDevice()) return;
-        var result = RunRace(fragment, separator, withStore: false, tries: 5000, untilOvertaken: 10);
+        var result = RunRace(fragment, separator, withStore: false, tries: 20000, untilOvertaken: 1);
         output.WriteLine(Describe(result));
         Assert.Equal(0, result.Timeouts);
-        Assert.True(result.Stale + result.Late >= 10, Describe(result));
+        Assert.True(result.Stale + result.Late >= 1, Describe(result));
     }
 }

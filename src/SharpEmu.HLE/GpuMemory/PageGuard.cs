@@ -13,7 +13,7 @@ public enum FaultKind
 
 public sealed class PageGuard : IDisposable
 {
-    internal static Action<string> OnFatal = message => Environment.FailFast(message);
+    internal static Action<string> OnFatal = message => SharpEmu.Logging.ConsoleFileMirror.FailFast(message);
 
     private const ulong PageBytes = TrackerLayout.PageBytes;
     private const ulong BlockBytes = TrackerLayout.BlockBytes;

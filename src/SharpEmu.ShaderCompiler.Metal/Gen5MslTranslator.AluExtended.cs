@@ -268,12 +268,28 @@ public static partial class Gen5MslTranslator
             return $"({string.Join(" + ", terms)})";
         }
 
-        /// <summary>V_MSAD_U8: D = S2 + MSAD_U8(S0, S1), overflow wrapping.</summary>
-        private string EmitMsadU8(Gen5ShaderInstruction instruction)
+        /// <summary>V_SAD_U8 / V_MSAD_U8: D = S2 + (M)SAD_U8(S0, S1); V_SAD_HI_U8: D = S2 + (SAD_U8(S0, S1) &lt;&lt; 16).
+        /// The sums wrap.</summary>
+        private string EmitSadU8(Gen5ShaderInstruction instruction)
         {
             var window = Temp("uint", RawSource(instruction, 0));
             var reference = Temp("uint", RawSource(instruction, 1));
-            return $"(({RawSource(instruction, 2)}) + {ByteSad(window, reference, masked: true)})";
+            var sum = ByteSad(window, reference, masked: instruction.Opcode == "VMsadU8");
+            return $"(({RawSource(instruction, 2)}) + {(instruction.Opcode == "VSadHiU8" ? $"({sum} << 16)" : sum)})";
+        }
+
+        /// <summary>V_SAD_U16: D = S2 + the absolute differences of the two halves, wrapping.</summary>
+        private string EmitSadU16(Gen5ShaderInstruction instruction)
+        {
+            var a = Temp("uint", RawSource(instruction, 0));
+            var b = Temp("uint", RawSource(instruction, 1));
+            var halves = Enumerable.Range(0, 2).Select(index =>
+            {
+                var x = UnsignedField(a, index * 16, 16);
+                var y = UnsignedField(b, index * 16, 16);
+                return $"(max({x}, {y}) - min({x}, {y}))";
+            });
+            return $"(({RawSource(instruction, 2)}) + {string.Join(" + ", halves)})";
         }
 
         /// <summary>

@@ -8,22 +8,44 @@ namespace SharpEmu.Libs.Gpu.GpuCommands.Registers;
 // The user-config bank writers: primitive assembly and the ordered-append counters.
 internal static partial class RegisterWriters
 {
+    // Registers AGC's default tables (sceAgcGetRegisterDefaults2) hand the game with a value of zero and nothing here
+    // models: that value is the state every draw already assumes, any other asks for something unknown.
+    private static readonly uint[] UnmodeledDefaultOffsets =
+    [
+        0x035, 0x036, 0x037, 0x038, 0x039, 0x03A, 0x03B, 0x03C,
+        0x2BB, 0x2BC, 0x2BD, 0x2BE, 0x2BF,
+        0x2C4, 0x2C5, 0x2C6, 0x2C7, 0x2C8, 0x2C9, 0x2CA, 0x2CB, 0x2CC, 0x2CD, 0x2CE, 0x2CF, 0x2D0, 0x2D1, 0x2D2, 0x2D3,
+        0x2E4, 0x2E5, 0x2E6, 0x2E7, 0x2E8, 0x2E9, 0x2EA, 0x2EB,
+    ];
+
+    private static void DefaultOnlyEntry(RegisterBanks banks, uint offset, uint value)
+    {
+        if (value != 0)
+        {
+            throw banks.Fatal($"The user-config register is not modeled and its value is not the default: offset=0x{offset:X4} value=0x{value:X8}.");
+        }
+    }
+
     public static void FillUserConfig(RegisterPacketWriter?[] direct, RegisterWriter?[] indirect)
     {
         direct[VgtPrimitiveType] = PrimitiveTypePacket;
         direct[VgtIndexType] = IndexTypePacket;
         direct[VgtObjectId] = ObjectIdPacket;
-        direct[TextureGradientFactors] = TextureGradientPacket;
-        direct[TextureGradientControl] = TextureGradientPacket;
-        direct[IaMultiVgtParam] = IgnoreValues;
         direct[GeMultiPrimIbResetEn] = PrimitiveResetControlPacket;
-        direct[TaCsBcBaseAddr] = BorderColorTablePacket;
-        direct[TaCsBcBaseAddrHi] = BorderColorTablePacket;
         direct[GeIndexOffset] = IndexOffsetPacket;
         direct[GdsOaCntl] = OrderedAppendPacket;
         direct[GdsOaCounter] = OrderedAppendPacket;
         direct[GdsOaAddress] = OrderedAppendPacket;
 
+        foreach (var offset in UnmodeledDefaultOffsets)
+        {
+            indirect[offset] = DefaultOnlyEntry;
+        }
+
+        // The GE loads these only when GE_USER_VGPR_EN names them, which a draw refuses (RenderExecutor.Validation.cs).
+        indirect[GeUserVgpr1] = IgnoreEntry;
+        indirect[GeUserVgpr2] = IgnoreEntry;
+        indirect[GeUserVgpr3] = IgnoreEntry;
         indirect[GeCntl] = static (banks, _, value) => banks.UserConfig.GeometryEngineControl = new GeometryEngineControlRegisters
         {
             PrimitiveGroupSize = (ushort)RegisterField.Get(value, 0, 0x1FF),
@@ -62,9 +84,11 @@ internal static partial class RegisterWriters
         };
         indirect[GeVrsRate] = static (banks, offset, value) =>
         {
-            if (value != 0)
+            // As for DB_VRS_OVERRIDE_CNTL: the 1x1 rate shades every pixel the coarse one covers.
+            if (value != 0 && Interlocked.Exchange(ref _coarseVertexRateReported, 1) == 0)
             {
-                throw banks.Fatal($"Variable-rate shading is not emulated: GE_VRS_RATE offset=0x{offset:X4} value=0x{value:X8}.");
+                Console.Error.WriteLine(
+                    $"[GPU][WARN] A coarse shading rate is drawn at the 1x1 rate: GE_VRS_RATE value=0x{value:X8}.");
             }
         };
         indirect[VgtInstanceBaseId] = static (banks, offset, value) =>
@@ -83,6 +107,8 @@ internal static partial class RegisterWriters
         };
     }
 
+    private static int _coarseVertexRateReported;
+
     private static uint PrimitiveTypePacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
         SingleUserConfigValue(banks, in packet, offset, values, PrimitiveTypeEntry);
 
@@ -92,14 +118,8 @@ internal static partial class RegisterWriters
     private static uint ObjectIdPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
         SingleUserConfigValue(banks, in packet, offset, values, RegisterWriteTable.UserConfigIndirect[VgtObjectId]!);
 
-    private static uint TextureGradientPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
-        RequireUserConfigRange(banks, in packet, offset, values, TextureGradientFactors, TextureGradientControl);
-
     private static uint PrimitiveResetControlPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
         SingleUserConfigValue(banks, in packet, offset, values, RegisterWriteTable.UserConfigIndirect[GeMultiPrimIbResetEn]!);
-
-    private static uint BorderColorTablePacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
-        RequireUserConfigRange(banks, in packet, offset, values, TaCsBcBaseAddr, TaCsBcBaseAddrHi);
 
     private static uint IndexOffsetPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
         SingleUserConfigValue(banks, in packet, offset, values, RegisterWriteTable.UserConfigIndirect[GeIndexOffset]!);
@@ -116,17 +136,6 @@ internal static partial class RegisterWriters
 
         entry(banks, offset, values[0]);
         return 1;
-    }
-
-    // The values in the range are ignored; a packet outside the range is fatal.
-    private static uint RequireUserConfigRange(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values, uint first, uint last)
-    {
-        if (values.Length == 0 || offset < first || offset + (uint)values.Length - 1 > last)
-        {
-            throw banks.Fatal($"The user-config register packet is outside its range: offset=0x{offset:X4} count={values.Length} range=0x{first:X4}-0x{last:X4} header=0x{packet.Header:X8} address=0x{packet.PacketAddress:X16}.");
-        }
-
-        return (uint)values.Length;
     }
 
     private static void PrimitiveTypeEntry(RegisterBanks banks, uint offset, uint value) =>

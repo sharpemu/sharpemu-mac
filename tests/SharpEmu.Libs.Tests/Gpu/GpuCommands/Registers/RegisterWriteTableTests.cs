@@ -650,7 +650,7 @@ public sealed class RegisterWriteTableTests
         Assert.Equal(37, banks.Shader.Pixel.Resource2.UserScalarCount);
         Assert.Equal(0xFF, banks.Shader.Pixel.Resource2.ExtraLocalDataShareSize);
         Assert.Contains("accumulator", Assert.Throws<InvalidOperationException>(() => WriteShader(banks, SpiShaderUserAccumPs0, 0x80)).Message);
-        Assert.Contains("accumulator", Assert.Throws<InvalidOperationException>(() => WriteShader(banks, SpiShaderUserAccumPs0 + 3, 1, 2)).Message);
+        Assert.Contains("unsupported=0x0036", Assert.Throws<InvalidOperationException>(() => WriteShader(banks, SpiShaderUserAccumPs0 + 3, 1, 2)).Message);
     }
 
     [Fact]
@@ -694,7 +694,63 @@ public sealed class RegisterWriteTableTests
         Assert.True(banks.UserConfig.GeometryEngineUserVectorEnable.VectorRegister1);
         Assert.False(banks.UserConfig.GeometryEngineUserVectorEnable.VectorRegister2);
         Assert.True(banks.UserConfig.GeometryEngineUserVectorEnable.VectorRegister3);
-        Assert.Contains("outside its range", Assert.Throws<InvalidOperationException>(() => WriteUserConfig(banks, TextureGradientControl, 1, 2)).Message);
-        Assert.Contains("one value", Assert.Throws<InvalidOperationException>(() => WriteUserConfig(banks, VgtPrimitiveType, 1, 2)).Message);
+        Assert.Contains("unsupported=0x0385", Assert.Throws<InvalidOperationException>(() => WriteUserConfig(banks, TextureGradientControl, 1, 2)).Message);
+    }
+
+    // SET_UCONFIG_REG writes consecutive registers, and sceAgcCbSetUcRegistersDirect makes one packet of each such run:
+    // the primitive and index type of a draw come in one.
+    [Fact]
+    public void AUserConfigRunWritesEveryRegister()
+    {
+        var banks = NewBanks();
+
+        Assert.Equal(2u, WriteUserConfig(banks, VgtPrimitiveType, 0x11, 1));
+        Assert.Equal(2u, WriteUserConfig(banks, GeIndexOffset, 12, 1));
+        Assert.Equal(4u, WriteUserConfig(banks, IaMultiVgtParam, 0, uint.MaxValue, 0, 3u | (7u << 9)));
+
+        Assert.Equal(0x11u, banks.UserConfig.PrimitiveType);
+        Assert.Equal(1u, banks.IndexTypeAndSize);
+        Assert.Equal(12u, banks.UserConfig.IndexOffset);
+        Assert.Equal(1u, banks.UserConfig.PrimitiveResetControl);
+        Assert.Equal(3, banks.UserConfig.GeometryEngineControl.PrimitiveGroupSize);
+        Assert.Equal(7, banks.UserConfig.GeometryEngineControl.VertexGroupSize);
+    }
+
+    [Fact]
+    public void AUserConfigRunIntoAnUnknownRegisterIsFatal()
+    {
+        var fatal = Assert.Throws<InvalidOperationException>(() => WriteUserConfig(NewBanks(), VgtIndexType, 1, 0));
+
+        Assert.Contains("unsupported=0x0244", fatal.Message);
+    }
+
+    // COMPUTE_PGM_RSRC3 follows the four compute user accumulators.
+    [Fact]
+    public void AComputeRunPastTheUserAccumulatorsWritesTheProgramRegister()
+    {
+        var banks = NewBanks();
+
+        Assert.Equal(5u, WriteShader(banks, ComputeUserAccum0, 0, 0, 0, 0, 5));
+
+        Assert.Equal(5, banks.Shader.Compute.SharedVectorRegisters);
+    }
+
+    // The GE loads these three only when GE_USER_VGPR_EN asks for them, and a draw with that enabled stops.
+    [Fact]
+    public void UserVectorValuesAreAccepted()
+    {
+        var banks = NewBanks();
+
+        Assert.Equal(3u, WriteUserConfig(banks, GeUserVgpr1, 7, 8, 9));
+        RegisterWriteTable.WriteUserConfigEntry(banks, GeUserVgpr1, 7, 0);
+    }
+
+    [Fact]
+    public void AVertexShadingRateIsAccepted()
+    {
+        var banks = NewBanks();
+
+        Assert.Equal(1u, WriteUserConfig(banks, GeVrsRate, 0x11));
+        RegisterWriteTable.WriteUserConfigEntry(banks, GeVrsRate, 0x11, 0);
     }
 }

@@ -27,7 +27,10 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
     // cache / vdso and (under Rosetta 2) the translator runtime, so POSIX
     // hosts use the equivalent layout one slot lower at 0x6FFx.
     private static readonly ulong StackBaseAddress = OperatingSystem.IsWindows() ? 0x7FFF_F000_0000UL : 0x6FFF_F000_0000UL;
-    private const ulong StackSize = 0x0020_0000UL;
+    private const ulong DefaultStackSize = 0x0020_0000UL;
+    // Leaves the guest threads' stacks, 256 MB below, alone.
+    private const ulong MaximumStackSize = 0x0800_0000UL;
+    private const ulong GuestPageSize = 0x4000UL;
     private static readonly ulong TlsBaseAddress = OperatingSystem.IsWindows() ? 0x7FFE_0000_0000UL : 0x6FFE_0000_0000UL;
     private const ulong TlsSize = 0x0001_0000UL;
     // The static TLS blocks live at negative offsets from the TCB (FreeBSD
@@ -50,6 +53,8 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
     private readonly IVirtualMemory _virtualMemory;
     private readonly IModuleManager _moduleManager;
     private INativeCpuBackend? _nativeCpuBackend;
+    private ulong _mainThreadTlsBase;
+    private ulong _mainThreadStackSize;
 
     public CpuDispatcher(
         IVirtualMemory virtualMemory,
@@ -183,16 +188,27 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
             return result;
         }
 
-        var stackBase = TryMapStackRegion();
+        var stackSize = GetMainThreadStackSize();
+        var stackBase = TryMapStackRegion(stackSize);
         if (stackBase == 0)
         {
             return FailEarly(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
-        var tlsBase = TryMapTlsRegion();
-        if (tlsBase == 0)
+        KernelPthreadState.SetMainThread(stackBase, stackSize);
+
+        // The module starts and the entry run on one thread: what a start leaves in its thread-locals stays there.
+        var tlsBase = _mainThreadTlsBase;
+        var newMainThread = tlsBase == 0 || !GuestTlsTemplate.HasThreadBlock(tlsBase);
+        if (newMainThread)
         {
-            return FailEarly(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            tlsBase = TryMapTlsRegion();
+            if (tlsBase == 0)
+            {
+                return FailEarly(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            }
+
+            _mainThreadTlsBase = tlsBase;
         }
 
         var trackedMemory = new TrackedCpuMemory(_virtualMemory);
@@ -210,7 +226,7 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
             return FailEarly(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
-        context[CpuRegister.Rsp] = stackBase + StackSize - sizeof(ulong);
+        context[CpuRegister.Rsp] = stackBase + stackSize - sizeof(ulong);
         if (!context.TryWriteUInt64(context[CpuRegister.Rsp], returnToHostStubAddress))
         {
             return FailEarly(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
@@ -221,7 +237,7 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
             return FailEarly(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
-        if (!InitializeTls(context, tlsBase))
+        if (newMainThread && !InitializeTls(context, tlsBase))
         {
             return FailEarly(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
@@ -287,6 +303,7 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
             entryFrameDiagnostic,
             Environment.NewLine,
             "CpuEngine: native-only");
+        executionOptions = executionOptions with { ModuleStart = frameKind == EntryFrameKind.ModuleInitializer };
         // Frame boundaries an attached debugger observes; null hook = a branch.
         var debugHook = executionOptions.DebugHook;
         var debugFrame = debugHook is null
@@ -374,18 +391,44 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
         GuestHostMappings.Register(_virtualMemory, address, size, protection, kind);
     }
 
-    private ulong TryMapStackRegion()
+    private ulong GetMainThreadStackSize()
+    {
+        var stackSize = DefaultStackSize;
+        if (KernelRuntimeCompatExports.TryGetMainThreadStackSize(_virtualMemory, out var requested))
+        {
+            if (requested > MaximumStackSize)
+            {
+                Log.Warn($"The title asks for a main thread stack of 0x{requested:X} bytes; it gets 0x{MaximumStackSize:X}.");
+            }
+
+            // A title may name less than the 2 MB every main thread had before; more room does no harm.
+            stackSize = Math.Clamp(
+                AlignDown(requested + GuestPageSize - 1, GuestPageSize), DefaultStackSize, MaximumStackSize);
+        }
+
+        if (_mainThreadStackSize != stackSize)
+        {
+            _mainThreadStackSize = stackSize;
+            KernelPosixCompatExports.SetMainThreadStackLimit(stackSize);
+            Log.Info($"Main thread stack: 0x{stackSize:X} bytes.");
+        }
+
+        return stackSize;
+    }
+
+    // The top is the same for every size.
+    private ulong TryMapStackRegion(ulong stackSize)
     {
         const ulong stackStride = 0x0100_0000UL;
         for (var i = 0; i < 32; i++)
         {
-            var candidateBase = StackBaseAddress - ((ulong)i * stackStride);
+            var candidateBase = StackBaseAddress + DefaultStackSize - stackSize - ((ulong)i * stackStride);
             try
             {
                 MapGuestRegion(
                     KernelMemoryCompatExports.HostMappingKind.Stack,
                     candidateBase,
-                    StackSize,
+                    stackSize,
                     fileOffset: 0,
                     fileData: ReadOnlySpan<byte>.Empty,
                     ProgramHeaderFlags.Read | ProgramHeaderFlags.Write);
