@@ -11,10 +11,12 @@ namespace SharpEmu.HLE.Host;
 ///
 /// Deadlines are <see cref="Stopwatch"/> timestamps throughout the emulator. On macOS
 /// <see cref="SleepUntil"/> converts the remaining interval into a
-/// <c>mach_absolute_time</c> deadline and parks in <c>mach_wait_until</c>, which wakes
-/// within a few microseconds and burns no CPU. <see cref="PreciseSignal"/> adds an
-/// interruptible wait (a kqueue <c>EVFILT_USER</c> event with a nanosecond timeout) so
-/// one thread can sleep until the next deadline and still be woken early when an
+/// <c>mach_absolute_time</c> deadline and sleeps on a kqueue timer marked critical, the one
+/// timer the kernel does not coalesce: it wakes about 20 us after the deadline, where
+/// <c>mach_wait_until</c> (the path for the shortest waits and for
+/// <c>SHARPEMU_MACOS_PRECISE_SLEEP=0</c>) ends a 16 ms sleep up to 2 ms late.
+/// <see cref="PreciseSignal"/> adds an interruptible wait (the same timer beside a kqueue
+/// <c>EVFILT_USER</c> event) so one thread can sleep until the next deadline and still be woken early when an
 /// earlier deadline arrives. On Linux <see cref="SleepUntil"/> sleeps in
 /// <c>clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)</c> straight to the deadline with the
 /// calling thread's timer slack lowered to 1 ns (<c>SHARPEMU_LINUX_PRECISE_SLEEP=0</c>
@@ -35,6 +37,17 @@ public static unsafe partial class HostPreciseClock
     private static long _machSleepCalls;
     private static long _machSleepPasses;
     private static long _machSleepEarlyWakes;
+
+    // Below this much remaining time arming a timer costs as much as the lateness it saves.
+    private static readonly long CriticalTimerFloorTicks = MicrosecondsToTicks(40);
+
+    // SHARPEMU_MACOS_PRECISE_SLEEP=0: waits go through mach_wait_until alone again.
+    private static readonly bool CriticalTimers = MachAvailable &&
+        CriticalTimersEnabled(Environment.GetEnvironmentVariable("SHARPEMU_MACOS_PRECISE_SLEEP"));
+    private static int _criticalTimerRefused;
+
+    [ThreadStatic]
+    private static ThreadTimer? _threadTimer;
 
     private const int LinuxClockMonotonic = 1;
     private const int LinuxTimerAbstime = 1;
@@ -84,6 +97,10 @@ public static unsafe partial class HostPreciseClock
 
     /// <summary>Whether a <c>SHARPEMU_LINUX_PRECISE_SLEEP</c> value leaves the Linux precise path on (only "0" turns it off).</summary>
     public static bool LinuxPreciseSleepEnabled(string? environmentValue) =>
+        !string.Equals(environmentValue?.Trim(), "0", StringComparison.Ordinal);
+
+    /// <summary>Whether a <c>SHARPEMU_MACOS_PRECISE_SLEEP</c> value leaves the critical timers on (only "0" turns them off).</summary>
+    internal static bool CriticalTimersEnabled(string? environmentValue) =>
         !string.Equals(environmentValue?.Trim(), "0", StringComparison.Ordinal);
 
     /// <summary>
@@ -156,8 +173,12 @@ public static unsafe partial class HostPreciseClock
 
                 waited = true;
                 _ = Interlocked.Increment(ref _machSleepPasses);
-                var machTicks = MachTickScale.Convert(remaining);
-                _ = mach_wait_until(mach_absolute_time() + Math.Max(1UL, machTicks));
+                var deadline = MachDeadline(remaining);
+                if (!CriticalTimers || remaining < CriticalTimerFloorTicks || !(_threadTimer ??= new ThreadTimer()).Wait(deadline))
+                {
+                    _ = mach_wait_until(deadline);
+                }
+
                 continue;
             }
 
@@ -390,6 +411,77 @@ public static unsafe partial class HostPreciseClock
         LinuxSpinUntil(deadline);
     }
 
+    private static ulong MachDeadline(long remaining) =>
+        mach_absolute_time() + Math.Max(1UL, MachTickScale.Convert(remaining));
+
+    // A one-shot timer the kernel does not coalesce. XNU delays every other deadline of a thread by a share of the wait
+    // (mach_wait_until and a kevent timeout alike): a quarter, up to 2 ms, in an app started normally, and half, up to
+    // 10 ms, in one that inherits a background app's latency tier. Neither NSActivityLatencyCritical nor the thread's QoS
+    // class takes that away.
+    private static KEvent CriticalTimer(ulong machDeadline) => new()
+    {
+        Ident = TimerIdent,
+        Filter = EvFiltTimer,
+        Flags = EvAdd | EvOneShot,
+        FFlags = NoteAbsolute | NoteCritical | NoteMachTime,
+        Data = unchecked((nint)machDeadline),
+    };
+
+    private static void ReportCriticalTimerRefused(string call)
+    {
+        if (Interlocked.Exchange(ref _criticalTimerRefused, 1) == 0)
+        {
+            Console.Error.WriteLine(
+                $"[SCHED][WARN] {call} refused a precise timer (errno {Marshal.GetLastPInvokeError()}); sleeps may end up to 2 ms late.");
+        }
+    }
+
+    /// <summary>The kqueue a thread sleeps on. Closed by its finalizer after the thread has ended.</summary>
+    private sealed class ThreadTimer
+    {
+        private readonly int _kq = kqueue();
+
+        public ThreadTimer()
+        {
+            if (_kq < 0)
+            {
+                ReportCriticalTimerRefused("kqueue");
+            }
+        }
+
+        ~ThreadTimer()
+        {
+            if (_kq >= 0)
+            {
+                _ = close(_kq);
+            }
+        }
+
+        /// <summary>
+        /// Sleeps until the deadline or an interruption; the caller looks at the clock again. False when this thread has
+        /// no such timer.
+        /// </summary>
+        public bool Wait(ulong machDeadline)
+        {
+            if (_kq < 0)
+            {
+                return false;
+            }
+
+            // Arming it again replaces a timer an interrupted wait left behind.
+            var timer = CriticalTimer(machDeadline);
+            KEvent received;
+            var count = kevent(_kq, &timer, 1, &received, 1, null);
+            if ((count > 0 && (received.Flags & EvError) != 0) || (count < 0 && Marshal.GetLastPInvokeError() != ErrnoInterrupted))
+            {
+                ReportCriticalTimerRefused("kevent");
+                return false;
+            }
+
+            return true;
+        }
+    }
+
     /// <summary>Blocks for <paramref name="microseconds"/>.</summary>
     public static void SleepMicroseconds(long microseconds)
     {
@@ -513,8 +605,10 @@ public static unsafe partial class HostPreciseClock
     /// </summary>
     public sealed class PreciseSignal : IDisposable
     {
-        // Below this much remaining time the kqueue wait is skipped for mach_wait_until.
-        private static readonly long UninterruptibleTailTicks = MicrosecondsToTicks(300);
+        // Below this much remaining time the kqueue wait is skipped for SleepUntil: with a critical timer because arming
+        // one is not worth it, without because the kernel ends a kevent timeout late.
+        private static readonly long UninterruptibleTailTicks =
+            CriticalTimers ? CriticalTimerFloorTicks : MicrosecondsToTicks(300);
         private readonly int _kq = -1;
         private readonly AutoResetEvent? _fallback;
         private int _pending;
@@ -621,6 +715,17 @@ public static unsafe partial class HostPreciseClock
                 {
                     _ = kevent(_kq, null, 0, &received, 1, null);
                 }
+                else if (CriticalTimers)
+                {
+                    // A signal that ends the wait leaves the timer armed. It is replaced by the next wait's, and one that
+                    // still fires only makes the loop look at the clock.
+                    var timer = CriticalTimer(MachDeadline(remaining));
+                    if (kevent(_kq, &timer, 1, &received, 1, null) > 0 && (received.Flags & EvError) != 0)
+                    {
+                        ReportCriticalTimerRefused("kevent");
+                        SleepUntil(Math.Min(deadlineTimestamp, Stopwatch.GetTimestamp() + MicrosecondsToTicks(1000)));
+                    }
+                }
                 else
                 {
                     var waitTicks = remaining - UninterruptibleTailTicks;
@@ -658,8 +763,16 @@ public static unsafe partial class HostPreciseClock
         }
     }
 
+    private const nuint TimerIdent = 2;
+    private const short EvFiltTimer = -7;
     private const short EvFiltUser = -10;
     private const ushort EvAdd = 0x0001;
+    private const ushort EvOneShot = 0x0010;
+    private const ushort EvError = 0x4000;
+    private const uint NoteAbsolute = 0x00000008;
+    private const uint NoteCritical = 0x00000020;
+    private const uint NoteMachTime = 0x00000100;
+    private const int ErrnoInterrupted = 4;
     private const ushort EvClear = 0x0020;
     private const uint NoteTrigger = 0x01000000;
 
@@ -706,10 +819,10 @@ public static unsafe partial class HostPreciseClock
     [LibraryImport("libSystem.B.dylib")]
     private static partial int mach_wait_until(ulong deadline);
 
-    [LibraryImport("libSystem.B.dylib")]
+    [LibraryImport("libSystem.B.dylib", SetLastError = true)]
     private static partial int kqueue();
 
-    [LibraryImport("libSystem.B.dylib")]
+    [LibraryImport("libSystem.B.dylib", SetLastError = true)]
     private static partial int kevent(int kq, KEvent* changelist, int nchanges, KEvent* eventlist, int nevents, Timespec* timeout);
 
     [LibraryImport("libSystem.B.dylib")]

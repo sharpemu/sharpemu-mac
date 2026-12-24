@@ -33,7 +33,7 @@ internal static class DescriptorReadinessMonitor
     private static readonly object _gate = new();
     private static readonly Dictionary<Key, Entry> _armed = new();
     private static readonly Dictionary<Key, long> _lastReported = new();
-    private static Thread? _thread;
+    private static SharpEmu.HLE.Host.HostHelperThread? _thread;
     private static Socket? _wakeReceiver;
     private static Socket? _wakeSender;
     private static EndPoint? _wakeEndpoint;
@@ -92,12 +92,7 @@ internal static class DescriptorReadinessMonitor
         _wakeReceiver = receiver;
         _wakeEndpoint = receiver.LocalEndPoint;
         _wakeSender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-        _thread = new Thread(Run)
-        {
-            IsBackground = true,
-            Name = "SharpEmu descriptor readiness",
-        };
-        _thread.Start();
+        _thread = SharpEmu.HLE.Host.HostHelperThread.Start("SharpEmu descriptor readiness", 1024 * 1024, Run, SharpEmu.HLE.Host.HostThreadQos.UserInitiated);
     }
 
     private static void Wake()

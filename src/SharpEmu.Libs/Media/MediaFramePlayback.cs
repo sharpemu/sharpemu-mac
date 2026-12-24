@@ -31,7 +31,7 @@ internal sealed class MediaFramePlayback : IDisposable
     private readonly IMediaFrameDecoder _decoder;
     private readonly Queue<byte[]> _freeBuffers = new();
     private readonly Queue<DecodedFrame> _decodedFrames = new();
-    private readonly Thread _decoderThread;
+    private readonly HostHelperThread _decoderThread;
     private byte[]? _currentFrame;
     private byte[]? _retiredFrame;
     private long _currentFrameIndex = -1;
@@ -64,12 +64,8 @@ internal sealed class MediaFramePlayback : IDisposable
             _freeBuffers.Enqueue(GC.AllocateUninitializedArray<byte>(frameBytes));
         }
 
-        _decoderThread = new Thread(DecodeLoop)
-        {
-            IsBackground = true,
-            Name = "SharpEmu Bink video decoder",
-        };
-        _decoderThread.Start();
+        _decoderThread = HostHelperThread.Start("SharpEmu Bink video decoder", 2 * 1024 * 1024, DecodeLoop,
+            HostThreadQos.UserInitiated);
     }
 
     internal uint Width { get; }
@@ -515,7 +511,7 @@ internal sealed class MediaFramePlayback : IDisposable
             _stopRequested = true;
             Monitor.PulseAll(_gate);
         }
-        if (Thread.CurrentThread != _decoderThread &&
+        if (!_decoderThread.IsCurrentThread &&
             !_decoderThread.Join(TimeSpan.FromMilliseconds(100)))
         {
             _decoder.Dispose();
@@ -539,7 +535,7 @@ internal sealed class MediaFramePlayback : IDisposable
             return $"current={_currentFrameIndex} queued={_decodedFrames.Count} " +
                    $"next_queued={(_decodedFrames.Count > 0 ? _decodedFrames.Peek().Index : -1)} " +
                    $"decoded={_nextDecodedFrameIndex} decoder_completed={_decoderCompleted} " +
-                   $"decoder_thread={_decoderThread.ThreadState} free_buffers={_freeBuffers.Count} " +
+                   $"decoder_running={!_decoderThread.Join(TimeSpan.Zero)} free_buffers={_freeBuffers.Count} " +
                    $"finished={_finished} paused={_paused} clock_started={_playbackClockStarted} " +
                    $"target={CurrentTargetFrameIndexLocked()} playback_s={CurrentPlaybackSecondsLocked():F3} " +
                    $"wall_s={(_playbackClockStarted ? CurrentWallPlaybackSecondsLocked() : 0):F3} " +

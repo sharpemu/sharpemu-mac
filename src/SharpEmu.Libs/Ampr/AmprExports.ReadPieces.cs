@@ -254,7 +254,7 @@ public static partial class AmprExports
                 if (_workers < MaxReadWorkers && _pending.Count + _busy > _workers)
                 {
                     var worker = _workers++;
-                    new Thread(() => Run(worker)) { IsBackground = true, Name = $"SharpEmu-APR read {worker}" }.Start();
+                    _ = SharpEmu.HLE.Host.HostHelperThread.Start($"SharpEmu-APR read {worker}", 1024 * 1024, () => Run(worker), SharpEmu.HLE.Host.HostThreadQos.UserInitiated);
                 }
                 Monitor.Pulse(_pending);
             }
