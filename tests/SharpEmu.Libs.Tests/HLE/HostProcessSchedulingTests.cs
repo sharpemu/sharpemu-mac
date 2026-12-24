@@ -10,8 +10,29 @@ namespace SharpEmu.Libs.Tests.HLE;
 /// The class a thread asked for says nothing: macOS confirms it and runs the thread at the default priority all the same
 /// when the process has no application role. These read the priority the scheduler uses.
 /// </summary>
+[Collection(Role)]
 public sealed class HostProcessSchedulingTests
 {
+    /// <summary>The tests that need the process's role, or take it away, run one after another.</summary>
+    public const string Role = "application role";
+
+    /// <summary>
+    /// Measures with the role. A test of another collection that asks AppKit for a screen meanwhile takes it away, so a
+    /// measurement that does not satisfy <paramref name="expected"/> is repeated.
+    /// </summary>
+    internal static T WithRole<T>(Func<T> measure, Func<T, bool> expected)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            Assert.Equal(0, HostProcessScheduling.EnsureApplicationRole());
+            var measured = measure();
+            if (expected(measured) || attempt == 9)
+            {
+                return measured;
+            }
+        }
+    }
+
     [Theory]
     [InlineData(null, true)]
     [InlineData("1", true)]
@@ -28,14 +49,33 @@ public sealed class HostProcessSchedulingTests
             return;
         }
 
-        Assert.Equal(0, HostProcessScheduling.EnsureApplicationRole());
-        Assert.Equal(0, HostProcessScheduling.EnsureApplicationRole());
-        var interactive = HostProcessScheduling.MeasureBasePriority(HostThreadQos.UserInteractive);
-        var initiated = HostProcessScheduling.MeasureBasePriority(HostThreadQos.UserInitiated);
-        var normal = HostProcessScheduling.MeasureBasePriority(HostThreadQos.Default);
         // Against each other: a test run started with nice has all of them lower.
+        var (interactive, initiated, normal) = WithRole(static () => (
+                HostProcessScheduling.MeasureBasePriority(HostThreadQos.UserInteractive),
+                HostProcessScheduling.MeasureBasePriority(HostThreadQos.UserInitiated),
+                HostProcessScheduling.MeasureBasePriority(HostThreadQos.Default)),
+            static measured => measured.Item1 > measured.Item2 && measured.Item2 > measured.Item3);
         Assert.True(normal > 0, $"default {normal}");
         Assert.True(interactive > initiated, $"interactive {interactive}, initiated {initiated}");
+        Assert.True(initiated > normal, $"initiated {initiated}, default {normal}");
+    }
+
+    // A role was set, so the process counted as having one, and its threads were left where the build beside it runs.
+    [Fact]
+    public void ARoleWithoutAnInterfaceIsReplaced()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        Assert.Equal(0, HostProcessScheduling.LoseApplicationRole());
+        Assert.Equal(HostProcessScheduling.MeasureBasePriority(HostThreadQos.Default),
+            HostProcessScheduling.MeasureBasePriority(HostThreadQos.UserInitiated));
+        var (initiated, normal) = WithRole(static () => (
+                HostProcessScheduling.MeasureBasePriority(HostThreadQos.UserInitiated),
+                HostProcessScheduling.MeasureBasePriority(HostThreadQos.Default)),
+            static measured => measured.Item1 > measured.Item2);
         Assert.True(initiated > normal, $"initiated {initiated}, default {normal}");
     }
 

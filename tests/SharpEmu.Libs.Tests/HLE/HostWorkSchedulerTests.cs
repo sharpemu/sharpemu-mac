@@ -6,23 +6,23 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.HLE;
 
+[Collection(HostProcessSchedulingTests.Role)]
 public sealed class HostWorkSchedulerTests
 {
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(30);
 
     [Fact]
-    public async Task AJobRunsAboveTheThreadPoolsPriority()
+    public void AJobRunsAboveTheThreadPoolsPriority()
     {
         if (!OperatingSystem.IsMacOS() || !HostHelperThread.QosEnabled)
         {
             return;
         }
 
-        Assert.Equal(0, HostProcessScheduling.EnsureApplicationRole());
-        var pool = await Task.Run(HostProcessScheduling.CurrentBasePriority);
-        var (job, onPool) = await HostWorkScheduler.Shared.Run(
-            static () => (HostProcessScheduling.CurrentBasePriority(), Thread.CurrentThread.IsThreadPoolThread));
-        Assert.False(onPool);
+        var (job, pool) = HostProcessSchedulingTests.WithRole(static () => (
+                PriorityOf(HostWorkScheduler.Shared.Run(HostProcessScheduling.CurrentBasePriority)),
+                PriorityOf(Task.Run(HostProcessScheduling.CurrentBasePriority))),
+            static measured => measured.Item1 > measured.Item2);
         Assert.True(job > pool, $"job {job}, pool {pool}");
     }
 
@@ -108,6 +108,13 @@ public sealed class HostWorkSchedulerTests
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => scheduler.Run(() => throw new InvalidOperationException("job")));
         Assert.Equal("job", failure.Message);
         Assert.Equal(7, await scheduler.Run(() => 7));
+    }
+
+    // WaitAny leaves the job to the thread it was queued for.
+    private static int PriorityOf(Task<int> measurement)
+    {
+        Assert.Equal(0, Task.WaitAny([measurement], Limit));
+        return measurement.Result;
     }
 
     private static void InterlockedMax(ref int target, int value)
