@@ -19,7 +19,9 @@ namespace SharpEmu.HLE.Host;
 /// guest has no collector threads on macOS: there the thread whose allocation starts a collection does it.) Jobs a raised thread waits
 /// for run on <see cref="HostWorkScheduler"/> instead of the thread pool.
 /// The role is the one of an application whose window is not in front, and stays the same when the window loses the focus:
-/// a game keeps running at the pace of any other open application then.
+/// a game keeps running at the pace of any other open application then. AppKit replaces it: in a process without a window
+/// one question to NSScreen is enough to end up as an application without an interface, whose classes macOS ignores
+/// again. So the process that runs the guest leaves AppKit alone.
 /// SHARPEMU_APPLICATION_ROLE=0 leaves all of it as macOS starts it.
 /// </remarks>
 public static unsafe partial class HostProcessScheduling
@@ -30,6 +32,7 @@ public static unsafe partial class HostProcessScheduling
     private const int UserInteractiveBasePriority = 46;
     private const int TaskCategoryPolicy = 1;
     private const int TaskUnspecified = 0;
+    private const int TaskNonUiApplication = 6;
 
     // "May render an interface, focal or not": the classes count, without the lead of the application in front.
     private const int TaskDefaultApplication = 7;
@@ -80,21 +83,23 @@ public static unsafe partial class HostProcessScheduling
         _ => $"[SCHED][INFO] {process} process: user-initiated threads run at priority {priority}.",
     };
 
-    /// <summary>Takes the application role unless the process has one. Returns the kernel's result, 0 for success.</summary>
+    /// <summary>
+    /// Takes the application role unless the process has one that makes the classes count. Returns the kernel's result, 0
+    /// for success.
+    /// </summary>
     internal static int EnsureApplicationRole()
     {
         var role = TaskUnspecified;
         uint count = 1;
         var isDefault = 0;
         var result = task_policy_get(CurrentTask, TaskCategoryPolicy, &role, &count, &isDefault);
-        if (result != 0 || role != TaskUnspecified)
-        {
-            return result;
-        }
-
-        role = TaskDefaultApplication;
-        return task_policy_set(CurrentTask, TaskCategoryPolicy, &role, 1);
+        return result != 0 || role is not (TaskUnspecified or TaskNonUiApplication) ? result : SetRole(TaskDefaultApplication);
     }
+
+    /// <summary>For tests: what AppKit does to a process without a window.</summary>
+    internal static int LoseApplicationRole() => SetRole(TaskNonUiApplication);
+
+    private static int SetRole(int role) => task_policy_set(CurrentTask, TaskCategoryPolicy, &role, 1);
 
     /// <summary>The base priority a new thread of <paramref name="qos"/> runs at, -1 when it cannot be told.</summary>
     internal static int MeasureBasePriority(HostThreadQos qos)
