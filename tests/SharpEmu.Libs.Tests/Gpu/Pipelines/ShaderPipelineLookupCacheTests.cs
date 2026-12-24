@@ -439,6 +439,40 @@ public sealed class ShaderPipelineLookupCacheTests : IDisposable
         Assert.Equal(2, _cache.GraphicsPipelineCount);
     }
 
+    // What is started for a queued draw is the pipeline its own request then names, by the same key; one the host compiles
+    // already or the cache has starts nothing, and starting one ahead stores nothing in the cache.
+    [Fact]
+    public void APipelineStartedAheadHasTheKeyItsDrawAsksWith()
+    {
+        var programs = Draw();
+        var depth = default(DepthAttachmentState);
+        var rendering = default(RenderingState);
+        PipelineAheadResult Ahead(GpuPrimitiveTopology topology) => _cache.StartGraphicsPipelineAhead([], in depth, programs.VertexInput,
+            programs.PixelInput, _banks.Context, in rendering, topology, false, false, programs.Vertex, programs.Pixel, 5);
+
+        Assert.Equal(PipelineAheadResult.Started, Ahead(GpuPrimitiveTopology.TriangleList));
+        var (description, distance) = Assert.Single(_host.AheadPipelines);
+        Assert.Equal(5, distance);
+        Assert.Empty(_host.GraphicsPipelines);
+        Assert.Equal(0, _cache.GraphicsPipelineCount);
+
+        // The host knows the compile by the key the description makes; the look-up asks with an equal one.
+        var started = ShaderPipelineCache.KeyOf(description);
+        foreach (var known in new[] { PipelineAheadResult.Compiling, PipelineAheadResult.Unwanted })
+        {
+            _host.KnownAhead = (key, _) => started.Equals(key) && started.GetHashCode() == key.GetHashCode() ? known : null;
+            Assert.Equal(known, Ahead(GpuPrimitiveTopology.TriangleList));
+        }
+
+        Assert.Equal(PipelineAheadResult.Started, Ahead(GpuPrimitiveTopology.LineList));
+
+        Assert.True(_cache.TryCreateGraphicsPipeline([], in depth, programs.VertexInput, programs.PixelInput, _banks.Context, in rendering,
+            GpuPrimitiveTopology.TriangleList, false, false, programs.Vertex, programs.Pixel, out _));
+        Assert.Equal(started, ShaderPipelineCache.KeyOf(Assert.Single(_host.GraphicsPipelines)));
+        Assert.Equal(PipelineAheadResult.Built, Ahead(GpuPrimitiveTopology.TriangleList));
+        Assert.Equal(2, _host.AheadPipelines.Count);
+    }
+
     // The registry takes the descriptor snapshot the create export captured (upstream capture-at-create); the tests
     // capture it from the header the program was registered with, without counting it as a draw-time read.
     private ShaderDescriptorSnapshot? HeaderSnapshot(ulong code) =>

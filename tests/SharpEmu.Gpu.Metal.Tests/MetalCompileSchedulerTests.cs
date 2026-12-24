@@ -134,6 +134,33 @@ public sealed class MetalCompileSchedulerTests
         scheduler.RuntimeDone();
     }
 
+    // A starved prewarm or variant compile starts beside the game's, but not while the worker waits for one of those, nor in
+    // the gap between two such waits.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NothingTricklesWhileTheWorkerWaitsNorWithinTheQuietPeriodAfter(bool variant)
+    {
+        var quiet = TimeSpan.FromMilliseconds(300);
+        var scheduler = new MetalCompileScheduler(4, quiet, TimeSpan.FromMilliseconds(1));
+        scheduler.RuntimeStarted();
+        scheduler.WorkerWaitStarted();
+        Assert.True(scheduler.WorkerWaits);
+        var starved = Task.Factory.StartNew(
+            () => variant ? scheduler.EnterVariant(static () => false) : scheduler.EnterPrewarm(static () => false), TaskCreationOptions.LongRunning);
+        Assert.False(starved.Wait(quiet + Held));
+
+        // Taken before the wait ends, so a descheduled thread cannot shorten the elapsed time.
+        var ended = Stopwatch.GetTimestamp();
+        scheduler.WorkerWaitDone();
+        Assert.False(scheduler.WorkerWaits);
+        Assert.True(starved.Wait(Released));
+        Assert.True(Stopwatch.GetElapsedTime(ended) >= quiet - TimeSpan.FromMilliseconds(20));
+        Assert.Equal(1, scheduler.TakeCounters().Trickled);
+        starved.Result.Dispose();
+        scheduler.RuntimeDone();
+    }
+
     [Fact]
     public void AStoppingPrewarmLeavesWithoutASlot()
     {

@@ -25,7 +25,12 @@ namespace SharpEmu.Gpu.Metal.V2;
 ///
 /// So that the prewarm is not starved forever while the game compiles continuously, a
 /// prewarm thread that has waited for <see cref="StarvationLimit"/> may start one compile
-/// whenever no other prewarm compile is in the driver: a trickle of one.
+/// whenever no other prewarm compile is in the driver: a trickle of one. Not while the GPU
+/// worker itself waits for a compile, nor within the quiet period after such a wait
+/// (<see cref="WorkerWaitStarted"/>): with several threads past that limit the trickle never paused,
+/// and a first visit in Demon's Souls, where the worker waits most of the time, had a
+/// background compile in the driver throughout (268 of them in 84 s of the walk). Nothing the
+/// worker waits for is held by it: a source is marked as compiling only after its thread entered.
 ///
 /// Buffer-word variants (MetalRenderHost.BufferWordVariants) compile through a lane of their
 /// own (<see cref="EnterVariant"/>): the same rule against the game's compiles, but their own
@@ -48,6 +53,8 @@ internal sealed class MetalCompileScheduler
     private long _heldTicks;
     private long _trickled;
     private long _runtimeCompiles;
+    private int _workerWaits;
+    private long _lastWorkerWaitTicks;
     // Told of the runtime compiles: the stall watchdog must not end a guest whose GPU work waits for one (a dispatch
     // suspended on its pipeline waits in no HostCompileStall scope). The variants' are nobody's wait, and the prewarm's only
     // while it holds the game, which its gate tells (MetalShaderPrewarmGate.Wait).
@@ -63,6 +70,7 @@ internal sealed class MetalCompileScheduler
         _starvationTicks = (long)(starvationLimit.TotalSeconds * Stopwatch.Frequency);
         StarvationLimit = starvationLimit;
         _lastRuntimeDoneTicks = Stopwatch.GetTimestamp() - _quietTicks;
+        _lastWorkerWaitTicks = _lastRuntimeDoneTicks;
     }
 
     /// <summary>
@@ -83,6 +91,9 @@ internal sealed class MetalCompileScheduler
 
     /// <summary>Variant compiles in the driver right now.</summary>
     public int VariantInFlight => Volatile.Read(ref _variantInFlight);
+
+    /// <summary>The GPU worker waits for a compile (<see cref="WorkerWaitStarted"/>).</summary>
+    public bool WorkerWaits => Volatile.Read(ref _workerWaits) != 0;
 
     /// <summary>Runtime compiles asked for and not yet done.</summary>
     public int RuntimePending => Volatile.Read(ref _runtimePending);
@@ -110,6 +121,16 @@ internal sealed class MetalCompileScheduler
                 Monitor.PulseAll(_sync);
             }
         }
+    }
+
+    /// <summary>The GPU worker starts to wait for a compile: until it is done no background compile starts at all.</summary>
+    public void WorkerWaitStarted() => Interlocked.Increment(ref _workerWaits);
+
+    /// <summary>The wait <see cref="WorkerWaitStarted"/> announced is over.</summary>
+    public void WorkerWaitDone()
+    {
+        Volatile.Write(ref _lastWorkerWaitTicks, Stopwatch.GetTimestamp());
+        Interlocked.Decrement(ref _workerWaits);
     }
 
     /// <summary>A runtime compile for the length of a using block.</summary>
@@ -153,12 +174,14 @@ internal sealed class MetalCompileScheduler
                     var now = Stopwatch.GetTimestamp();
                     var quiet = Volatile.Read(ref _runtimePending) == 0 &&
                                 now - Volatile.Read(ref _lastRuntimeDoneTicks) >= _quietTicks;
-                    if (quiet && inFlight < slots)
+                    var workerWaits = Volatile.Read(ref _workerWaits) != 0 ||
+                                      now - Volatile.Read(ref _lastWorkerWaitTicks) < _quietTicks;
+                    if (quiet && !workerWaits && inFlight < slots)
                     {
                         break;
                     }
 
-                    if (!quiet && inFlight == 0 && now - started >= _starvationTicks)
+                    if (!quiet && !workerWaits && inFlight == 0 && now - started >= _starvationTicks)
                     {
                         Interlocked.Increment(ref _trickled);
                         break;

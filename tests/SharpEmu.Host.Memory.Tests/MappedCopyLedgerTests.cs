@@ -22,7 +22,9 @@ public sealed unsafe partial class MappedCopyLedgerTests
 
     private sealed class State : IDisposable
     {
-        public const ulong Page = 16384, Address = 0x100000000;
+        // Below 4 GiB, where a macOS process maps nothing: a pinned test buffer can land on any address above, and
+        // on this one the ledger rightly refused the view as an overlap with its own backing.
+        public const ulong Page = 16384, Address = 0x40000000;
         public readonly object Gate = new();
         public readonly HostMappedCopyLedger Ledger;
         public readonly HostBackingObject Backing;

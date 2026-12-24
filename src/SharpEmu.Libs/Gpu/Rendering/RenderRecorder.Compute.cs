@@ -310,8 +310,7 @@ internal sealed partial class RenderRecorder
                                 }
                                 else
                                 {
-                                    // On the window's thread the window keeps reading its messages meanwhile.
-                                    HostWindowPump.Wait(completion);
+                                    _host.WaitForComputePipeline(computeProgram.Program, completion);
                                     completion.GetAwaiter().GetResult();
                                 }
                             }
