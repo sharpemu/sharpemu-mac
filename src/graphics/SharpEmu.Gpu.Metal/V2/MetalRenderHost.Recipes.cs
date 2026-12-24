@@ -61,6 +61,11 @@ internal sealed partial class MetalRenderHost
     /// <summary>Tests: the samplers released and made anew, as far as recipes and stage plans can tell.</summary>
     internal void AdvanceSamplerGenerationForTest() => _samplerGeneration++;
 
+    /// <summary>Tests: whether the open encoder was told of a texture over the guest range (useResource).</summary>
+    internal bool EncoderNamesForTest(ulong address, ulong size) =>
+        _imageCache.ImagesOverForTest(address, size).Any(image =>
+            _encoderResidentResources.AsSpan(0, _encoderResidentCount).Contains(image.Texture));
+
     bool IRenderHost.KeepsDrawRecipes => DrawReplayEnabled;
 
     object? IRenderHost.KeepDrawRecipe(out DrawRecipes.CaptureRefusal refusal)
@@ -175,7 +180,7 @@ internal sealed partial class MetalRenderHost
         }
 
         capture.StageCount = kept.Stages.Length;
-        // Writing the argument buffers names the textures (WriteTextureField).
+        // Writing the argument buffers names the textures (WriteTextureField); the seal keeps them for the replays after it.
         capture.UsedCount = 0;
         // The draw binds its own vertex buffers after the replay; the seal reads where they came from.
         capture.VertexCount = 0;

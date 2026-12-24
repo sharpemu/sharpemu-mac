@@ -483,6 +483,14 @@ internal sealed partial class MetalRenderHost
         }
 
         capture.StageCount = _replayCommitStageCount;
+        CaptureUsedResources(capture);
+        capture.Commit = _replayCommits;
+        return true;
+    }
+
+    // What the draw just bound reads and writes through its argument buffers: a replay names it for its encoder again.
+    private void CaptureUsedResources(ReplayCapture capture)
+    {
         if (capture.Used.Length < _usedResourceCount)
         {
             capture.Used = new nint[_usedResourceCount];
@@ -492,8 +500,6 @@ internal sealed partial class MetalRenderHost
         _usedResources.AsSpan(0, _usedResourceCount).CopyTo(capture.Used);
         _usedResourceUsage.AsSpan(0, _usedResourceCount).CopyTo(capture.UsedUsage);
         capture.UsedCount = _usedResourceCount;
-        capture.Commit = _replayCommits;
-        return true;
     }
 
     private ReplayRefusal? CaptureStage(ReplayStage captured, MetalStageBindings stage, int stageIndex, bool compute)
@@ -742,6 +748,9 @@ internal sealed partial class MetalRenderHost
         }
         else if (capture.OwnVertexBuffers)
         {
+            // A played recipe. The resources are named when a draw is encoded, and one whose final record draws nothing
+            // encodes none: the replay after it is the first to name them.
+            CaptureUsedResources(capture);
             capture.OwnVertexBuffers = false;
             if (!CaptureVertexStreams(capture))
             {

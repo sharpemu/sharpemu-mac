@@ -3,6 +3,7 @@
 
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Rendering;
 using Xunit;
 using Xunit.Abstractions;
@@ -464,6 +465,47 @@ public sealed class DrawRecipeSceneTests(ITestOutputHelper output) : SceneTestBa
         }
 
         Assert.Equal(recipes, TakeCounters("mapped anew").GetValueOrDefault("images") >= 1);
+    }
+
+    // An indexed draw whose final record has no instances plays its recipe and encodes nothing, so nothing is named for the
+    // encoder. The same draw with an instance is a plain replay of it and has to name the texture: it sampled one the encoder
+    // had not been told of.
+    [Fact]
+    public void AReplayAfterARecipeThatDrewNothingNamesItsTexture()
+    {
+        using var rig = CreateRig();
+        if (rig is null || EngineReplayOff || LiveSwitches.DirectFinalRecords.Value == 0) return;
+        DrawRecipes.Mode = DrawRecipes.RecipeMode.On;
+        var world = new World(rig);
+        var indices = rig.Memory.Upload<ushort>([0, 1, 2, 3, 4, 5], 256);
+        var nothing = rig.Memory.Upload<uint>([6, 0, 0, 0, 0], 256);
+        var quad = rig.Memory.Upload<uint>([6, 1, 0, 0, 0], 256);
+        ScenePm4 Frame(ulong first)
+        {
+            var pm4 = new ScenePm4();
+            world.State.ColorTarget(0, world.Targets[0], Size, Size).Viewport(0, 0, Size, Size).ScreenScissor(0, 0, 4, (int)Size);
+            world.Emit(pm4, ConstantColour, Colour(0.25f, 0, 0.5f), 6);
+            world.State.ScreenScissor(4, 0, 8, (int)Size).VertexShader(rig.Program(ScenePrograms.FetchVertex), world.Mesh)
+                .PixelShader(rig.Program(Sample), [.. world.Texture, .. world.Sampler, 0, 0, 0, 0]).Emit(pm4);
+            pm4.NumInstances(1).IndexType(0).Packet(ScenePm4.OpIndexBase, (uint)indices, (uint)(indices >> 32))
+                .Packet(ScenePm4.OpIndexBufferSize, 6u);
+            pm4.DrawIndexIndirect(first).DrawIndexIndirect(quad);
+            world.State.ScreenScissor(8, 0, 12, (int)Size);
+            world.Emit(pm4, ConstantColour, Colour(0.25f, 0, 0.5f), 6);
+            return pm4;
+        }
+
+        for (var frame = 0; frame < 3; frame++) rig.Submit(Frame(quad));
+        _ = DrawRecipes.TakeReport();
+        // Asked at each recipe: the pass's first draw, the sampling one, and the draw after the replay.
+        var named = new List<bool>();
+        rig.Host.RecipeProbe = () => named.Add(rig.Host.EncoderNamesForTest(world.Textures[0], TextureBytes));
+        rig.Submit(Frame(nothing));
+        rig.Host.RecipeProbe = null;
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(2, TakeCounters("nothing first")["plays"]);
+        Assert.Equal([false, true], named[^2..]);
+        Assert.Equal(0xFF00FF00, SceneDraws.Pixel(rig.ReadImage(world.Targets[0], Size, Size), Size, 5, 8));
     }
 
     // Vertex buffers are the drawing draw's: two meshes through vertex attributes, by turns with a draw of another pixel
