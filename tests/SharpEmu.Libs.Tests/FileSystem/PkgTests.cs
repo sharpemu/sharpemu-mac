@@ -600,7 +600,10 @@ public sealed class PkgTests
         {
             File.WriteAllBytes(packagePath, pkg);
             using var package = PkgPackage.Open(packagePath);
+            // Also on a full drive, where it used to be called one that is too small. Nothing is written either way.
+            Assert.Throws<InvalidDataException>(() => package.Extract(destination, null, default, PkgPackage.ProgressStepBytes, availableBytes: 0));
             Assert.Throws<InvalidDataException>(() => package.Extract(destination));
+            Assert.False(Directory.Exists(destination));
         }
         finally
         {

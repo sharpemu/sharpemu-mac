@@ -154,11 +154,7 @@ public sealed class PkgPackage : IGamePackage, IPackageContent
     public byte[] ReadEntry(PkgEntry entry)
     {
         // A corrupt table must never make us allocate gigabytes before we notice.
-        if ((ulong)entry.Offset + entry.Size > Header.PkgSize)
-        {
-            throw new InvalidDataException("PKG entry lies outside the package.");
-        }
-
+        RequireInside(entry, entry.Size);
         var data = new byte[entry.Size];
         _file.Position = entry.Offset;
         _file.ReadExactly(data);
@@ -184,15 +180,19 @@ public sealed class PkgPackage : IGamePackage, IPackageContent
         }
 
         var storedSize = ((ulong)entry.Size + 15) & ~15UL;
-        if (entry.Offset + storedSize > Header.PkgSize)
-        {
-            throw new InvalidDataException("PKG entry lies outside the package.");
-        }
-
+        RequireInside(entry, storedSize);
         var data = new byte[storedSize];
         _file.Position = entry.Offset;
         _file.ReadExactly(data);
         return PkgCrypto.DecryptEntry(row, Dk3(), data)[..(int)entry.Size];
+    }
+
+    private void RequireInside(PkgEntry entry, ulong size)
+    {
+        if (entry.Offset + size > Header.PkgSize)
+        {
+            throw new InvalidDataException("PKG entry lies outside the package.");
+        }
     }
 
     public byte[]? ReadParamSfo()
@@ -230,6 +230,8 @@ public sealed class PkgPackage : IGamePackage, IPackageContent
         {
             if (entry.Name is not null)
             {
+                // A damaged package is that, not a drive too small for the gigabytes one of its entries claims.
+                RequireInside(entry, entry.Size);
                 size += entry.Size;
             }
         }
