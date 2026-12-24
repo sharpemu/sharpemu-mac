@@ -82,6 +82,23 @@ public sealed class AprAsyncSubmissionTests
     }
 
     [Fact]
+    public void ABugUnderACommandFailsThatSubmissionOnly()
+    {
+        var context = new CpuContext(new FaultyCpuMemory(_memory, FirstDoneAddress + 0x60), Generation.Gen5);
+        var broken = BuildBuffer(0x100, waitFor: null, writes: [(SecondDoneAddress + 0x60, 1), (FirstDoneAddress + 0x60, 1)]);
+        var brokenId = SubmitAndGetResult(broken, priority: 1, context);
+        Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, Wait(brokenId));
+        Assert.Equal(1UL, Read(SecondDoneAddress + 0x60));
+        Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT, unchecked((int)Read(ResultAddress)));
+        Assert.NotEqual(0UL, Read(ResultAddress) >> 32);
+
+        var next = SubmitAndGetResult(BuildBuffer(0x400, waitFor: null, writes: [(FirstDoneAddress + 0x60, 2)]), priority: 1);
+        Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, Wait(next));
+        Assert.Equal(2UL, Read(FirstDoneAddress + 0x60));
+        Assert.Equal(0UL, Read(ResultAddress));
+    }
+
+    [Fact]
     public void AprWaitCommandBufferCanPark()
     {
         // The wait must not be dispatched as a leaf, which could not park the thread.
@@ -119,15 +136,16 @@ public sealed class AprAsyncSubmissionTests
         return commandBuffer;
     }
 
-    private uint SubmitAndGetResult(ulong commandBuffer, ulong priority)
+    private uint SubmitAndGetResult(ulong commandBuffer, ulong priority, CpuContext? submitter = null)
     {
-        Assert.True(_context.TryWriteUInt64(ResultAddress, 0));
-        _context[CpuRegister.Rdi] = commandBuffer;
-        _context[CpuRegister.Rsi] = priority;
-        _context[CpuRegister.Rdx] = ResultAddress;
-        _context[CpuRegister.Rcx] = IdAddress;
-        Assert.Equal(0, KernelAprCompatExports.KernelAprSubmitCommandBufferAndGetResult(_context));
-        Assert.True(_context.TryReadUInt32(IdAddress, out var id));
+        var context = submitter ?? _context;
+        Assert.True(context.TryWriteUInt64(ResultAddress, 0));
+        context[CpuRegister.Rdi] = commandBuffer;
+        context[CpuRegister.Rsi] = priority;
+        context[CpuRegister.Rdx] = ResultAddress;
+        context[CpuRegister.Rcx] = IdAddress;
+        Assert.Equal(0, KernelAprCompatExports.KernelAprSubmitCommandBufferAndGetResult(context));
+        Assert.True(context.TryReadUInt32(IdAddress, out var id));
         Assert.NotEqual(0u, id);
         return id;
     }

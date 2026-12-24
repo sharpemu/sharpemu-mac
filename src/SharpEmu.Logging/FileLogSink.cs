@@ -43,13 +43,18 @@ public sealed class FileLogSink : ISharpEmuLogSink, IDisposable
         };
 
         IncludeTimestamp = includeTimestamp;
-
-        _flushTimer = new Timer(
-            static state => ((FileLogSink)state!).FlushBuffered(),
-            this,
-            FlushInterval,
-            FlushInterval);
+        _flushTimer = StartFlushTimer(FlushInterval);
     }
+
+    internal FileLogSink(Stream stream, TimeSpan flushInterval)
+    {
+        _path = "stream";
+        _writer = new StreamWriter(stream, Encoding.UTF8, bufferSize: 65536);
+        _flushTimer = StartFlushTimer(flushInterval);
+    }
+
+    private Timer StartFlushTimer(TimeSpan interval) =>
+        new(static state => ((FileLogSink)state!).FlushBuffered(), this, interval, interval);
 
     public bool IncludeTimestamp { get; set; }
 
@@ -62,45 +67,57 @@ public sealed class FileLogSink : ISharpEmuLogSink, IDisposable
                 return;
             }
 
-            if (IncludeTimestamp)
+            try
             {
-                _writer.Write('[');
-                _writer.Write(entry.Timestamp.ToString("yyyy-MM-dd HH:mm:ss.fff"));
-                _writer.Write(']');
+                WriteLocked(in entry);
             }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                EndFile(exception);
+            }
+        }
+    }
 
+    private void WriteLocked(in LogEntry entry)
+    {
+        if (IncludeTimestamp)
+        {
             _writer.Write('[');
-            _writer.Write(ToLevelLabel(entry.Level));
+            _writer.Write(entry.Timestamp.ToString("yyyy-MM-dd HH:mm:ss.fff"));
             _writer.Write(']');
-            _writer.Write('[');
-            _writer.Write(entry.Category);
-            _writer.Write(']');
-            _writer.Write(' ');
+        }
 
-            _writer.Write(entry.SourceFileName);
-            if (entry.SourceLine > 0)
-            {
-                _writer.Write(':');
-                _writer.Write(entry.SourceLine);
-            }
+        _writer.Write('[');
+        _writer.Write(ToLevelLabel(entry.Level));
+        _writer.Write(']');
+        _writer.Write('[');
+        _writer.Write(entry.Category);
+        _writer.Write(']');
+        _writer.Write(' ');
 
-            _writer.Write(' ');
-            _writer.WriteLine(entry.Message);
+        _writer.Write(entry.SourceFileName);
+        if (entry.SourceLine > 0)
+        {
+            _writer.Write(':');
+            _writer.Write(entry.SourceLine);
+        }
 
-            if (entry.Exception is not null)
-            {
-                _writer.WriteLine(entry.Exception);
-            }
+        _writer.Write(' ');
+        _writer.WriteLine(entry.Message);
 
-            if (entry.Level >= LogLevel.Error)
-            {
-                _writer.Flush();
-            }
+        if (entry.Exception is not null)
+        {
+            _writer.WriteLine(entry.Exception);
+        }
 
-            if (_maxBytes > 0 && _writer.BaseStream.Position >= _maxBytes)
-            {
-                TryRollover();
-            }
+        if (entry.Level >= LogLevel.Error)
+        {
+            _writer.Flush();
+        }
+
+        if (_maxBytes > 0 && _writer.BaseStream.Position >= _maxBytes)
+        {
+            TryRollover();
         }
     }
 
@@ -113,7 +130,35 @@ public sealed class FileLogSink : ISharpEmuLogSink, IDisposable
                 return;
             }
 
-            _writer.Flush();
+            try
+            {
+                _writer.Flush();
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                EndFile(exception);
+            }
+        }
+    }
+
+    // Called inside _sync. A disk that fills up or goes away ends the file, not the thread that logs or, from the
+    // flush timer, the process.
+    private void EndFile(Exception reason)
+    {
+        _disposed = true;
+        CloseWriter();
+        Console.Error.WriteLine($"[SHARPEMU_LOG] The log file '{_path}' cannot be written any more and ends here: {reason.Message}");
+    }
+
+    private void CloseWriter()
+    {
+        try
+        {
+            _writer.Dispose();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // What it still buffered cannot be written either.
         }
     }
 
@@ -183,8 +228,7 @@ public sealed class FileLogSink : ISharpEmuLogSink, IDisposable
             }
 
             _disposed = true;
-            _writer.Flush();
-            _writer.Dispose();
+            CloseWriter();
         }
     }
 

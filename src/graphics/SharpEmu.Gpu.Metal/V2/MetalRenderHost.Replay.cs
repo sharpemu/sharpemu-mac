@@ -592,6 +592,12 @@ internal sealed partial class MetalRenderHost
             var range = stage.Buffers[index];
             if (!range.IsValid)
             {
+                // The next item has to ask again whether the memory is mapped.
+                if (IsUnmappedBufferDescriptor(snapshot.Buffers[index]))
+                {
+                    return ReplayRefusal.Bindings;
+                }
+
                 continue;
             }
 
@@ -1123,7 +1129,9 @@ internal sealed partial class MetalRenderHost
         for (var index = 0; index < bindings.BufferCount; index++)
         {
             BindStageStorageBuffer(bindings, index, info, stage.Resources);
-            if (bindings.Buffers[index] is { IsValid: true } range && !_guestMemory.IsInPlace(in range))
+            if (bindings.Buffers[index] is { IsValid: true } range
+                ? !_guestMemory.IsInPlace(in range)
+                : IsUnmappedBufferDescriptor(stage.Resources.Buffers[index]))
             {
                 return false;
             }

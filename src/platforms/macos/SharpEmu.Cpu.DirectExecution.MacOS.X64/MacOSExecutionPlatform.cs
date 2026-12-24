@@ -145,12 +145,12 @@ public sealed unsafe class MacOSExecutionPlatform : IDirectExecutionPlatform
     public void InstallFaultHandling(in DirectExecutionFaultHandlers handlers)
     {
         PosixFaultBridge.WarmUpPlatformEntries(this);
-        PosixFaultBridge.Install(handlers);
+        PosixFaultBridge.Install(handlers, MacOSGuestFaultRouting.EmitReturnToRuntime);
     }
 
     public void RemoveFaultHandling() => PosixFaultBridge.Remove();
 
-    public void RouteGuestFaultsOnCurrentThread() => MacOSGuestFaultRouting.RouteGuestAccessFaultsToSignals();
+    public void RouteGuestFaultsOnCurrentThread() => MacOSGuestFaultRouting.RouteGuestFaultsToSignals();
 
     public bool TryReadHostMemory(ulong address, byte* destination, int byteCount) =>
         MacOSHostMemoryProbe.TryRead(GuestAddressWindow.ToHost(address), destination, byteCount);

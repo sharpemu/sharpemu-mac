@@ -142,6 +142,24 @@ public sealed class AmprCommandQueueTests
         Assert.NotEqual(0, KernelAprCompatExports.KernelAprWaitCommandBuffer(waiter));
     }
 
+    // The queue's thread has no dispatcher above it: what escaped a command there ended the process.
+    [Fact]
+    public void ABugUnderAQueuedCommandFailsItsBufferAndTheQueueGoesOn()
+    {
+        var context = new CpuContext(new FaultyCpuMemory(new FakeCpuMemory(MemoryBase, 0x1000), Output), Generation.Gen5);
+        var broken = Submit(context, Build(context, 0, [Wait(Label, 1), Write(Output, 1), Write(SecondOutput, 2)]),
+            AmprExports.AmprEngine.Apr, 0x7108);
+        var next = Submit(context, Build(context, 1, [Write(SecondOutput, 3)]), AmprExports.AmprEngine.Apr, 0x7108);
+        Assert.True(context.TryWriteUInt64(Label, 1));
+
+        Assert.True(broken.Wait(Timeout));
+        Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT, broken.ExecutionResult);
+        Assert.NotEqual(0u, broken.ErrorOffset);
+        Assert.True(next.Wait(Timeout));
+        Assert.Equal(0, next.ExecutionResult);
+        Assert.Equal(3UL, Read(context, SecondOutput));
+    }
+
     private static CpuContext CreateContext() =>
         new(new FakeCpuMemory(MemoryBase, 0x1000), Generation.Gen5);
 

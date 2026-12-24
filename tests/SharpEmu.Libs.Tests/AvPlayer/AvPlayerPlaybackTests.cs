@@ -159,6 +159,7 @@ public sealed class AvPlayerPlaybackTests
             {
                 buffers[bufferIndex] = MemoryAddress + 0x1000 + (ulong)bufferIndex * 0x2000;
             }
+            SetState("GuestBufferStride", 0x2000);
 
             var videoBytes = new byte[videoFrameCount * FrameByteCount];
             for (var frameIndex = 0; frameIndex < videoFrameCount; frameIndex++)

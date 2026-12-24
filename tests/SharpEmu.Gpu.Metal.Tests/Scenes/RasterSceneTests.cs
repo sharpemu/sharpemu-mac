@@ -533,6 +533,39 @@ public sealed class RasterSceneTests(ITestOutputHelper output) : SceneTestBase(o
         AssertCoverage(pixels, Rect(5, 5, 27, 24), "intersection of screen, window, generic and viewport scissors");
     }
 
+    // A full-target quad, so a scissor that kept a single pixel anywhere would show it.
+    [Theory]
+    [InlineData("an empty scissor")]
+    [InlineData("a scissor outside the target")]
+    [InlineData("both faces culled")]
+    [InlineData("rasterization killed")]
+    public void ADrawThatRasterizesNothingWritesNoPixel(string reason)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var pixels = FullQuad(rig, s =>
+        {
+            switch (reason)
+            {
+                case "an empty scissor":
+                    s.Context[Cx.PaScGenericScissorTl] = Tl(9, 11, noWindowOffset: true);
+                    s.Context[Cx.PaScGenericScissorBr] = Br(9, 11);
+                    break;
+                case "a scissor outside the target":
+                    s.Context[Cx.PaScGenericScissorTl] = Tl(40, 40, noWindowOffset: true);
+                    s.Context[Cx.PaScGenericScissorBr] = Br(50, 50);
+                    break;
+                case "both faces culled":
+                    s.Context[Cx.PaSuScModeCntl] = 3;
+                    break;
+                default:
+                    s.Context[Cx.PaClClipCntl] = ClipDxSpace | (1u << 22);
+                    break;
+            }
+        });
+        AssertCoverage(pixels, new byte[W * H], reason);
+    }
+
     // ---------------------------------------------------------------- 4. clipping
 
     private static List<(double X, double Y)[]> ClippedTriangles(Vp vp, IEnumerable<V4[]> triangles, params Func<V4, double>[] extraPlanes)

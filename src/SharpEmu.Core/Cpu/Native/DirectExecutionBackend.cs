@@ -1571,7 +1571,17 @@ public sealed unsafe partial class DirectExecutionBackend :
 		{
 			_prtLazyCommitRanges.Clear();
 		}
-		ClearGuestThreads();
+		var carriesThreads = _moduleStartLeftThreads;
+		_moduleStartLeftThreads = false;
+		if (carriesThreads)
+		{
+			// Same process, same main thread, new context: an exception for it needs the current one.
+			RegisterGuestThreadContext(KernelPthreadState.GetCurrentThreadHandle(), context);
+		}
+		else
+		{
+			ClearGuestThreads();
+		}
 		_contextualUnresolvedReturnSites.Clear();
 		_stallWatchdogTriggered = 0;
 		_stallWatchdogStop = false;
@@ -1580,11 +1590,24 @@ public sealed unsafe partial class DirectExecutionBackend :
 		MarkExecutionProgress();
 		BindTlsBase(context);
 		ExecutionPlatform.RouteGuestFaultsOnCurrentThread();
-		var previousGuestThreadScheduler = GuestThreadExecution.Scheduler;
+		if (!carriesThreads)
+		{
+			_schedulerBeforeProcess = GuestThreadExecution.Scheduler;
+		}
 		GuestThreadExecution.Scheduler = this;
 		try
 		{
-			if (!SetupImportStubs(importStubs))
+			if (carriesThreads)
+			{
+				// A running thread may be inside any trampoline or TLS stub, so those stay; only new modules get theirs.
+				if (!TryInstallAdditionalModule(importStubs, runtimeSymbols, out var moduleError))
+				{
+					LastError = moduleError;
+					result = OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+					return false;
+				}
+			}
+			else if (!SetupImportStubs(importStubs))
 			{
 				if (string.IsNullOrEmpty(LastError))
 				{
@@ -1593,10 +1616,15 @@ public sealed unsafe partial class DirectExecutionBackend :
 				result = OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
 				return false;
 			}
-			CreateTlsHandler();
+			if (!carriesThreads)
+			{
+				CreateTlsHandler();
+			}
 			PatchTlsPatterns();
             _nativeFunctionTrace ??= NativeFunctionTrace.FromEnvironment();
-			return ExecuteEntry(context, entryPoint, out result);
+			var completed = ExecuteEntry(context, entryPoint, executionOptions.ModuleStart, out result);
+			_moduleStartLeftThreads = completed && executionOptions.ModuleStart && HasGuestThreads();
+			return completed;
 		}
 		catch (Exception ex)
 		{
@@ -1610,7 +1638,12 @@ public sealed unsafe partial class DirectExecutionBackend :
 		finally
 		{
 			HostSessionControl.SetShutdownHandler(null);
-			GuestThreadExecution.Scheduler = previousGuestThreadScheduler;
+			// Threads that go on need their scheduler between two module starts, too.
+			if (!_moduleStartLeftThreads)
+			{
+				GuestThreadExecution.Scheduler = _schedulerBeforeProcess;
+				_schedulerBeforeProcess = null;
+			}
 			Console.Error.WriteLine("[LOADER][INFO] === Execute END (LastError: " + (LastError ?? "null") + ") ===");
 		}
 	}
@@ -6167,6 +6200,18 @@ public sealed unsafe partial class DirectExecutionBackend :
 		continuationThread.Join();
 	}
 
+	// A module start of this process created guest threads, which the next start or the entry finds running.
+	private bool _moduleStartLeftThreads;
+	private IGuestThreadScheduler? _schedulerBeforeProcess;
+
+	private bool HasGuestThreads()
+	{
+		lock (_guestThreadGate)
+		{
+			return _guestThreads.Count != 0;
+		}
+	}
+
 	private void ClearGuestThreads()
 	{
 		IGuestThreadBlockWaiter[] waiters;
@@ -7808,7 +7853,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 		}
 	}
 
-	private unsafe bool ExecuteEntry(CpuContext context, ulong entryPoint, out OrbisGen2Result result)
+	private unsafe bool ExecuteEntry(CpuContext context, ulong entryPoint, bool moduleStart, out OrbisGen2Result result)
 	{
 		Console.Error.WriteLine($"[LOADER][INFO] ExecuteEntry starting at 0x{entryPoint:X16}");
 		Console.Error.WriteLine($"[LOADER][INFO] RSP=0x{context[CpuRegister.Rsp]:X16}, RDI=0x{context[CpuRegister.Rdi]:X16}");
@@ -8016,8 +8061,8 @@ public sealed unsafe partial class DirectExecutionBackend :
 				// A host stop has already invalidated the session. Draining guest
 				// continuations here can re-enter a blocked HLE call after its owner
 				// has exited, preventing the embedded GUI from receiving its exit
-				// callback.
-				if (!ActiveForcedGuestExit)
+				// callback. A module start has nothing to wait for: its threads live on with the process.
+				if (!ActiveForcedGuestExit && !moduleStart)
 				{
 					PumpUntilGuestThreadsIdle(context, "entry_return");
 				}
@@ -8874,7 +8919,14 @@ public sealed unsafe partial class DirectExecutionBackend :
 		_forcedGuestExit = true;
 		StopReadyThreadDispatcher();
 		StopStallWatchdog();
-		if (!WaitForGuestThreadQuiescence(TimeSpan.FromSeconds(5)))
+		var quiescent = WaitForGuestThreadQuiescence(TimeSpan.FromSeconds(5));
+		if (ReferenceEquals(GuestThreadExecution.Scheduler, this))
+		{
+			// The process ended between a module start that left threads and the next call.
+			GuestThreadExecution.Scheduler = _schedulerBeforeProcess;
+		}
+
+		if (!quiescent)
 		{
 			GuestSessionLeaked = true;
 			WriteGuestFlowTraces();

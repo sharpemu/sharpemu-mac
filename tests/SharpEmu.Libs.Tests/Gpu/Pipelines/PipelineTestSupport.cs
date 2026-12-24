@@ -259,6 +259,19 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
     // Whether a draw that must have its pipeline waits in WaitForGraphicsPipeline (IShaderPipelineHost.WaitsForGraphicsPipelines).
     public bool WaitsForGraphicsPipelines { get; set; }
 
+    // Pipelines started ahead of their draw, with the draw's distance, and what the host says it knows of one.
+    public List<(GraphicsPipelineDescription Description, int Distance)> AheadPipelines { get; } = new();
+
+    public Func<GraphicsPipelineKey, int, PipelineAheadResult?>? KnownAhead { get; set; }
+
+    public PipelineAheadResult? KnownGraphicsPipeline(GraphicsPipelineKey key, int distance) => KnownAhead?.Invoke(key, distance);
+
+    public bool StartGraphicsPipelineAhead(GraphicsPipelineDescription description, int distance)
+    {
+        AheadPipelines.Add((description, distance));
+        return true;
+    }
+
     public bool TryCreateGraphicsPipeline(GraphicsPipelineDescription description, out PipelineHandle handle)
     {
         GraphicsPipelineRequests.Add(description);

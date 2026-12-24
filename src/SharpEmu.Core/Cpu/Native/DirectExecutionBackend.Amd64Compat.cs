@@ -1,11 +1,12 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Collections.Concurrent;
 using System.Threading;
 using Iced.Intel;
 using SharpEmu.Core.Cpu.Emulation;
-
 using SharpEmu.Core.Cpu.Native.Platform;
+using SharpEmu.Core.Loader;
 
 namespace SharpEmu.Core.Cpu.Native;
 
@@ -25,10 +26,18 @@ public sealed partial class DirectExecutionBackend
     private static long _sse4aInstructionsEmulated;
     private static int _monitorxSoftwareFallbackAnnounced;
     private static long _monitorxInstructionsEmulated;
+    private static int _streamingStoreAnnounced;
+    private static int _clzeroStubAnnounced;
+    private readonly ConcurrentDictionary<ulong, byte> _replacedStreamingStores = new();
 
     private unsafe bool TryRecoverAmdCompatInstruction(void* contextRecord, ulong rip)
     {
         if (TryRecoverMonitorxMwaitx(contextRecord, rip))
+        {
+            return true;
+        }
+
+        if (TryRecoverStreamingStoreOrCacheLine(contextRecord, rip))
         {
             return true;
         }
@@ -75,6 +84,120 @@ public sealed partial class DirectExecutionBackend
         return true;
     }
 
+    private unsafe bool TryRecoverStreamingStoreOrCacheLine(void* contextRecord, ulong rip)
+    {
+        if (!TryReadFaultingInstruction(rip, out var instruction))
+        {
+            return false;
+        }
+
+        switch (instruction.Mnemonic)
+        {
+            case Mnemonic.Movntss or Mnemonic.Movntsd:
+                return TryReplaceStreamingStore(rip, in instruction);
+
+            // Another thread replaced the store between this thread's fault and now.
+            case Mnemonic.Movss or Mnemonic.Movsd when _replacedStreamingStores.ContainsKey(rip):
+                return true;
+
+            case Mnemonic.Clwb:
+                WriteCtxU64(contextRecord, CTX_RIP, rip + (ulong)instruction.Length);
+                return true;
+
+            case Mnemonic.Clzero:
+                return TryResumeInClzeroStub(contextRecord, rip, in instruction);
+
+            default:
+                return false;
+        }
+    }
+
+    // MOVNTSS/MOVNTSD (F3/F2 0F 2B) store like MOVSS/MOVSD (F3/F2 0F 11) and add only a cache hint, and the two
+    // encodings differ in that one opcode byte: no thread can see a half-written site, and it faults once.
+    private bool TryReplaceStreamingStore(ulong rip, in Instruction instruction)
+    {
+        var code = new byte[instruction.Length];
+        var written = false;
+        lock (ImportStubPatchGate)
+        {
+            if (!TryReadExecutableBytes(rip, code))
+            {
+                return false;
+            }
+
+            var escape = Array.IndexOf(code, (byte)0x0F);
+            if (escape < 0 || escape + 1 >= code.Length)
+            {
+                return false;
+            }
+
+            // Another thread replaced it after this one decoded it.
+            if (code[escape + 1] == 0x11 && _replacedStreamingStores.ContainsKey(rip))
+            {
+                return true;
+            }
+
+            if (code[escape + 1] != 0x2B)
+            {
+                return false;
+            }
+
+            _replacedStreamingStores[rip] = 0;
+            var opcode = rip + (ulong)escape + 1;
+            ChangeGuestCode(opcode, () => written = WriteTlsInstructionLocked((nint)opcode, [0x11]));
+        }
+
+        if (written && Interlocked.Exchange(ref _streamingStoreAnnounced, 1) == 0)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][INFO] Host lacks SSE4a MOVNTSS/MOVNTSD used by the guest (first at 0x{rip:X16}); " +
+                "each site becomes the plain store.");
+        }
+
+        return written;
+    }
+
+    // The loader rewrites CLZERO where a span of its function can be moved. The other sites are too short for a jump,
+    // so each execution faults and runs the zeroing from a stub, where its stores fault like any guest store.
+    private unsafe bool TryResumeInClzeroStub(void* contextRecord, ulong rip, in Instruction instruction)
+    {
+        nint stub;
+        lock (ImportStubPatchGate)
+        {
+            if (!_patchedHotSites.TryGetValue(rip, out stub))
+            {
+                if (!TryWriteHotSiteStub(rip, BuildClzeroStub(in instruction), rip + (ulong)instruction.Length, out stub))
+                {
+                    return false;
+                }
+
+                _patchedHotSites[rip] = stub;
+            }
+        }
+
+        WriteCtxU64(contextRecord, CTX_RIP, (ulong)stub);
+        if (Interlocked.Exchange(ref _clzeroStubAnnounced, 1) == 0)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][INFO] Host lacks CLZERO used by the guest at 0x{rip:X16}, where the loader could not rewrite it; " +
+                "each execution faults and zeroes the line from a stub.");
+        }
+
+        return true;
+    }
+
+    private static List<Instruction> BuildClzeroStub(in Instruction instruction)
+    {
+        var assembler = new Assembler(64);
+        CacheLineRewrite.EmitExpansion(assembler, in instruction);
+        return
+        [
+            Instruction.Create(Code.Lea_r64_m, Register.RSP, new MemoryOperand(Register.RSP, -128, DisplacementSize(-128))),
+            .. assembler.Instructions,
+            Instruction.Create(Code.Lea_r64_m, Register.RSP, new MemoryOperand(Register.RSP, 128, DisplacementSize(128))),
+        ];
+    }
+
     private unsafe bool TryRecoverSse4aExtractInsert(void* contextRecord, ulong rip)
     {
         if (!FaultContextHasVectorRegisters ||
@@ -93,7 +216,8 @@ public sealed partial class DirectExecutionBackend
         var isImmediateExtrq = isExtrq && instruction.OpCount == 3;
         var isRegisterExtrq = isExtrq && instruction.OpCount == 2;
         var isImmediateInsertq = isInsertq && instruction.OpCount == 4;
-        if (!isImmediateExtrq && !isRegisterExtrq && !isImmediateInsertq)
+        var isRegisterInsertq = isInsertq && instruction.OpCount == 2;
+        if (!isImmediateExtrq && !isRegisterExtrq && !isImmediateInsertq && !isRegisterInsertq)
         {
             return false;
         }
@@ -140,8 +264,21 @@ public sealed partial class DirectExecutionBackend
                 return false;
             }
 
-            var length = (int)instruction.GetImmediate(2);
-            var index = (int)instruction.GetImmediate(3);
+            int length;
+            int index;
+            if (isRegisterInsertq)
+            {
+                // The register form takes the field length from xmm2[69:64] and the index from xmm2[77:72].
+                var control = ReadCtxU64(contextRecord, srcOffset + 8);
+                length = (int)(control & 0x3F);
+                index = (int)((control >> 8) & 0x3F);
+            }
+            else
+            {
+                length = (int)instruction.GetImmediate(2);
+                index = (int)instruction.GetImmediate(3);
+            }
+
             WriteCtxU64(contextRecord, destOffset, Sse4aBitFieldEmulator.InsertBitField(
                 destLow, ReadCtxU64(contextRecord, srcOffset), length, index));
             WriteCtxU64(contextRecord, destOffset + 8, 0);

@@ -918,12 +918,34 @@ internal sealed partial class MetalRenderHost
         }
 
         var done = ((IAsyncResult)compiling).AsyncWaitHandle;
-        do
+        if (!LooksAhead)
         {
-            _imageCache.ServiceStoreRequests();
-            ServiceCommitRequest();
+            do
+            {
+                _imageCache.ServiceStoreRequests();
+                ServiceCommitRequest();
+            }
+            while (!done.WaitOne(LibraryWaitServiceMilliseconds));
+
+            return;
         }
-        while (!done.WaitOne(LibraryWaitServiceMilliseconds));
+
+        BeginLookingAhead();
+        try
+        {
+            bool more;
+            do
+            {
+                _imageCache.ServiceStoreRequests();
+                ServiceCommitRequest();
+                more = LookAhead(compiling);
+            }
+            while (!done.WaitOne(more ? 0 : LibraryWaitServiceMilliseconds));
+        }
+        finally
+        {
+            EndLookingAhead();
+        }
     }
 
     /// <summary>A rectangle list draws one patch per rectangle, so its count is needed up
@@ -948,12 +970,14 @@ internal sealed partial class MetalRenderHost
         RequireDrawableDescription(description);
         // A draw that could be left out may have started this compile; it is waited for
         // rather than built a second time.
-        if (_compiler is { } compiler && compiler.TryWait(GraphicsCompileKey(description), out var started))
+        var waited = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (_compiler is not { } compiler || !compiler.TryWait(GraphicsCompileKey(description), out var built))
         {
-            return RegisterGraphicsPipeline(description, started!);
+            built = BuildGraphicsPipelineStates(description, onWorker: true);
         }
 
-        return RegisterGraphicsPipeline(description, BuildGraphicsPipelineStates(description, onWorker: true));
+        _pipelineWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - waited;
+        return RegisterGraphicsPipeline(description, built!);
     }
 
     /// <summary>
@@ -1004,7 +1028,8 @@ internal sealed partial class MetalRenderHost
 
     /// <summary>
     /// Waits for the compile TryCreateGraphicsPipeline started for this description, as CreateGraphicsPipeline would:
-    /// a compile no compiler thread took yet is built on this thread, one a compiler thread runs is waited for. Inside
+    /// a compile no compiler thread took yet is built on this thread (or, while the worker looks ahead meanwhile, on one of
+    /// its own: MetalRenderHost.PipelinesAhead), one a compiler thread runs is waited for. Inside
     /// the draw's preparation, as the blocking build was: the store requests are not served here (the draw's
     /// programs were waited for, serving them, in AwaitProgramsBeforePreparation).
     /// </summary>
@@ -1016,7 +1041,18 @@ internal sealed partial class MetalRenderHost
         Interlocked.Increment(ref _graphicsWaitsOffCache);
         NoteBlockingBuild();
         using var stall = SharpEmu.HLE.HostCompileStall.Shared.Begin();
-        Compiler.WaitFor(GraphicsCompileKey(description));
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var key = GraphicsCompileKey(description);
+        if (!LooksAhead)
+        {
+            Compiler.WaitFor(key);
+        }
+        else if (Compiler.StartNow(key) is { } compiling)
+        {
+            WaitLookingAhead(compiling);
+        }
+
+        _pipelineWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - started;
     }
 
     private long _graphicsWaitsOffCache;
@@ -1226,6 +1262,7 @@ internal sealed partial class MetalRenderHost
         }
 
         nint state;
+        MetalPipelineStateKey? buildingKey = null;
         vertexLayout = null;
         var pointForm = UsesPointForm(description, vertexModule, mesh, rectangleList);
         var rectangleForm = rectangleList ? RequireRectangleForm(vertexModule, RectangleFlatLocationsOf(pixelModule)) : null;
@@ -1405,7 +1442,19 @@ internal sealed partial class MetalRenderHost
                     description.LodStatistics && pixelModule is { Shader.UsesMipStatisticsConstant: true },
                     bufferWords?.Values,
                     bufferWords?.VertexCount ?? 0);
-                if (_states.TryAcquire(shareKey, out var shared, out _))
+                nint shared;
+                // A variant waits in its lane for the game's compiles (below): none of those may wait for it here.
+                if (PipelinesAhead && bufferWords is null)
+                {
+                    shared = AcquireStateOrBeginBuild(shareKey);
+                    buildingKey = shared == 0 ? shareKey : null;
+                }
+                else
+                {
+                    _ = _states.TryAcquire(shareKey, out shared, out _);
+                }
+
+                if (shared != 0)
                 {
                     Interlocked.Increment(ref _pipelineDedups);
                     return shared;
@@ -1505,6 +1554,11 @@ internal sealed partial class MetalRenderHost
         }
         finally
         {
+            if (buildingKey is not null)
+            {
+                EndStateBuild(buildingKey);
+            }
+
             MetalNative.SendVoid(descriptor, SelRelease);
         }
 
@@ -1711,7 +1765,7 @@ internal sealed partial class MetalRenderHost
             var stride = vertexInput.Bindings[binding].Stride;
             // A zero stride means every vertex reads the same record; Metal expresses
             // that as a constant step function with a nonzero stride.
-            MetalV2Native.SendVoidValue(layout, MetalNative.Selector("setStride:"), Math.Max(stride, 4u));
+            MetalV2Native.SendVoidValue(layout, MetalNative.Selector("setStride:"), stride == 0 ? 4u : stride);
             MetalV2Native.SendVoidValue(
                 layout,
                 MetalNative.Selector("setStepFunction:"),

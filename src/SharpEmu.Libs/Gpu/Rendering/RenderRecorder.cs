@@ -2315,7 +2315,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             if (state.PixelActive)
             {
                 // Rasterization with no attachment: the scissor bounds the pixels the program runs on.
-                var scissor = RenderExecutor.ResolveScissor(context.ScreenViewport, context.ScanMode, rendering.Width, rendering.Height);
+                var scissor = context.Clip.RasterizationKill
+                    ? default
+                    : RenderExecutor.ResolveScissor(context.ScreenViewport, context.ScanMode, rendering.Width, rendering.Height);
                 rendering.Width = (uint)Math.Max(1, scissor.Left + Math.Max(0, scissor.Right - scissor.Left));
                 rendering.Height = (uint)Math.Max(1, scissor.Top + Math.Max(0, scissor.Bottom - scissor.Top));
                 rendering.RasterizesWithoutAttachments = true;

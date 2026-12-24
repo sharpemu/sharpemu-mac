@@ -9,7 +9,8 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 public sealed partial class RenderExecutor
 {
     private const uint AttributeWriteShadingRateHintToCmask = 1u << 31;
-    private const uint DccControlOverwriteCombinerDisable = 1u << 0;
+    private const uint UseVertexViewportIndex = 1u << 19;
+    private const uint UseVertexKillFlag = 1u << 20;
     private const uint DccControlKeyClearEnable = 1u << 1;
 
     private static int _wideLineWarningShown;
@@ -45,11 +46,15 @@ public sealed partial class RenderExecutor
         }
 
         var clip = context.Clip;
-        if (clip.VertexKillAny || clip.CullOnClippingErrorDisable || clip.ForceViewportIndexFromVertexShader)
+        // The kill rule and the viewport's provoking vertex matter only for the vertex exports they combine
+        // (PA_CL_VS_OUT_CNTL). Clip error detection culls primitives with NaN positions, which Metal leaves undefined.
+        var vertexOutputs = context.ShaderInterface.VertexOutputControl;
+        if ((clip.VertexKillAny && (vertexOutputs & UseVertexKillFlag) != 0) ||
+            (clip.ForceViewportIndexFromVertexShader && (vertexOutputs & UseVertexViewportIndex) != 0))
         {
             throw _host.Fatal(
                 $"The clip control state is not supported: killAny={clip.VertexKillAny} " +
-                $"cullOnError={clip.CullOnClippingErrorDisable} viewportIndex={clip.ForceViewportIndexFromVertexShader}.");
+                $"viewportIndex={clip.ForceViewportIndexFromVertexShader} vsOutCntl=0x{vertexOutputs:X8}.");
         }
 
         // User clip planes are clip distances, which cull a point by its vertex: PS_UCP_MODE
@@ -137,11 +142,6 @@ public sealed partial class RenderExecutor
         if ((target.Attrib3 & AttributeWriteShadingRateHintToCmask) != 0)
         {
             throw _host.Fatal($"Writing the shading rate hint to CMASK is not supported: slot={slot} attrib3=0x{target.Attrib3:X8}.");
-        }
-
-        if ((target.DccControl & DccControlOverwriteCombinerDisable) != 0)
-        {
-            throw _host.Fatal($"DCC overwrite combiner disable is not supported: slot={slot} dccControl=0x{target.DccControl:X8}.");
         }
 
         if ((target.DccControl & DccControlKeyClearEnable) != 0)

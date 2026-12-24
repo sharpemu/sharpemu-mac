@@ -16,7 +16,7 @@ public readonly record struct OwnedRange(ulong Address, ulong Size, RangeKind Ki
 
 public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMappedReadWatchSource, ICpuMappedPublicationSource
 {
-    internal static Action<string> OnFatal = message => Environment.FailFast(message);
+    internal static Action<string> OnFatal = message => SharpEmu.Logging.ConsoleFileMirror.FailFast(message);
 
     public const ulong GuestPage = 0x4000;
     private const ulong LowFixedAddressStart = 0x1_0000_0000;

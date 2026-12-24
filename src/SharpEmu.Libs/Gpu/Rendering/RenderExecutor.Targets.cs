@@ -535,29 +535,36 @@ public sealed partial class RenderExecutor
             return false;
         }
 
+        if (!CopiesDepthStencil(context, out var depthCopy, out var stencilCopy))
+        {
+            return false;
+        }
+
+        ref readonly var words = ref context.DepthTarget;
+        ResolveDepthStencilCopy(in words, record, depthCopy, stencilCopy);
+        return true;
+    }
+
+    // The registers ask for a depth or stencil copy between two planes instead of a draw (colour mode 0).
+    private static bool CopiesDepthStencil(ContextRegisters context, out bool depthCopy, out bool stencilCopy)
+    {
         ref readonly var words = ref context.DepthTarget;
         var renderOverride = context.DepthRenderOverride;
-        var depthCopy =
+        depthCopy =
             renderOverride.ForceZDirty &&
             renderOverride.ForceZValid &&
             words.DepthFormat != GuestDepthFormat.Invalid &&
             words.ZReadBase != 0 &&
             words.ZWriteBase != 0 &&
             words.ZReadBase != words.ZWriteBase;
-        var stencilCopy =
+        stencilCopy =
             renderOverride.ForceStencilDirty &&
             renderOverride.ForceStencilValid &&
             words.StencilFormat != GuestStencilFormat.Invalid &&
             words.StencilReadBase != 0 &&
             words.StencilWriteBase != 0 &&
             words.StencilReadBase != words.StencilWriteBase;
-        if (!depthCopy && !stencilCopy)
-        {
-            return false;
-        }
-
-        ResolveDepthStencilCopy(in words, record, depthCopy, stencilCopy);
-        return true;
+        return depthCopy || stencilCopy;
     }
 
     private void ResolveDepthStencilCopy(in DepthTargetWords words, ResolvedDraw record, bool depthCopy, bool stencilCopy)

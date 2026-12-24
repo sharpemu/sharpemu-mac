@@ -94,9 +94,12 @@ public static class SaveDataStorage
     public static string SlotDir(string titleRoot, string dirName) =>
         Path.Combine(titleRoot, Sanitize(dirName));
 
-    /// <summary>The SaveDataMemory blob shared by a title.</summary>
-    public static string MemoryPath(string titleRoot) =>
-        Path.Combine(titleRoot, "sce_sdmemory", "memory.dat");
+    /// <summary>The directory of a SaveDataMemory slot: <c>sce_sdmemory</c>, <c>sce_sdmemory1</c>, ...</summary>
+    public static string MemorySlotName(uint slotId) => slotId == 0 ? "sce_sdmemory" : $"sce_sdmemory{slotId}";
+
+    /// <summary>The SaveDataMemory blob of a title's slot.</summary>
+    public static string MemoryPath(string titleRoot, uint slotId = 0) =>
+        Path.Combine(titleRoot, MemorySlotName(slotId), "memory.dat");
 
     public static string ParamPath(string slotDir) =>
         Path.Combine(slotDir, "sce_sys", "param.json");

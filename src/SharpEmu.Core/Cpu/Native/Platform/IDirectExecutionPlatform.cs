@@ -171,10 +171,10 @@ public unsafe interface IDirectExecutionPlatform
 
 
     /// <summary>
-    /// Makes the calling thread's guest access faults reach the installed
-    /// handler. macOS reroutes the thread's Mach exception port so
-    /// <c>EXC_BAD_ACCESS</c> becomes a signal instead of being called a stack
-    /// overflow by the runtime; other platforms do nothing.
+    /// Makes the calling thread's guest faults reach the installed handler
+    /// with the guest stack untouched. macOS takes the thread's access and
+    /// illegal-instruction faults from the runtime's Mach exception port, so
+    /// they become signals; other platforms do nothing.
     /// </summary>
     void RouteGuestFaultsOnCurrentThread();
 

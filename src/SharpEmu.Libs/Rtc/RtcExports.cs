@@ -572,28 +572,28 @@ public static class RtcExports
         ExportName = "sceRtcTickAddDays",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceRtc")]
-    public static int RtcTickAddDays(CpuContext ctx) => AddTickDelta(ctx, MicrosecondsPerDay);
+    public static int RtcTickAddDays(CpuContext ctx) => AddTickDelta(ctx, MicrosecondsPerDay, unchecked((int)ctx[CpuRegister.Rdx]));
 
     [SysAbiExport(
         Nid = "MDc5cd8HfCA",
         ExportName = "sceRtcTickAddHours",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceRtc")]
-    public static int RtcTickAddHours(CpuContext ctx) => AddTickDelta(ctx, MicrosecondsPerHour);
+    public static int RtcTickAddHours(CpuContext ctx) => AddTickDelta(ctx, MicrosecondsPerHour, unchecked((int)ctx[CpuRegister.Rdx]));
 
     [SysAbiExport(
         Nid = "XPIiw58C+GM",
         ExportName = "sceRtcTickAddMicroseconds",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceRtc")]
-    public static int RtcTickAddMicroseconds(CpuContext ctx) => AddTickDelta(ctx, 1UL);
+    public static int RtcTickAddMicroseconds(CpuContext ctx) => AddTickDelta(ctx, 1UL, unchecked((long)ctx[CpuRegister.Rdx]));
 
     [SysAbiExport(
         Nid = "mn-tf4QiFzk",
         ExportName = "sceRtcTickAddMinutes",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceRtc")]
-    public static int RtcTickAddMinutes(CpuContext ctx) => AddTickDelta(ctx, MicrosecondsPerMinute);
+    public static int RtcTickAddMinutes(CpuContext ctx) => AddTickDelta(ctx, MicrosecondsPerMinute, unchecked((long)ctx[CpuRegister.Rdx]));
 
     [SysAbiExport(
         Nid = "CL6y9q-XbuQ",
@@ -610,21 +610,21 @@ public static class RtcExports
         ExportName = "sceRtcTickAddSeconds",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceRtc")]
-    public static int RtcTickAddSeconds(CpuContext ctx) => AddTickDelta(ctx, MicrosecondsPerSecond);
+    public static int RtcTickAddSeconds(CpuContext ctx) => AddTickDelta(ctx, MicrosecondsPerSecond, unchecked((long)ctx[CpuRegister.Rdx]));
 
     [SysAbiExport(
         Nid = "AqVMssr52Rc",
         ExportName = "sceRtcTickAddTicks",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceRtc")]
-    public static int RtcTickAddTicks(CpuContext ctx) => AddTickDelta(ctx, 1UL);
+    public static int RtcTickAddTicks(CpuContext ctx) => AddTickDelta(ctx, 1UL, unchecked((long)ctx[CpuRegister.Rdx]));
 
     [SysAbiExport(
         Nid = "gI4t194c2W8",
         ExportName = "sceRtcTickAddWeeks",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceRtc")]
-    public static int RtcTickAddWeeks(CpuContext ctx) => AddTickDelta(ctx, MicrosecondsPerWeek);
+    public static int RtcTickAddWeeks(CpuContext ctx) => AddTickDelta(ctx, MicrosecondsPerWeek, unchecked((int)ctx[CpuRegister.Rdx]));
 
     [SysAbiExport(
         Nid = "-5y2uJ62qS8",
@@ -1351,11 +1351,11 @@ public static class RtcExports
         return false;
     }
 
-    private static int AddTickDelta(CpuContext ctx, ulong microsecondsPerUnit)
+    // delta: the count argument, 32 bits wide for days, hours and weeks and 64 for the finer units.
+    private static int AddTickDelta(CpuContext ctx, ulong microsecondsPerUnit, long delta)
     {
         var destinationAddress = ctx[CpuRegister.Rdi];
         var sourceAddress = ctx[CpuRegister.Rsi];
-        var delta = unchecked((long)ctx[CpuRegister.Rdx]);
         if (destinationAddress == 0 || sourceAddress == 0)
         {
             return unchecked((int)0x80B50002);

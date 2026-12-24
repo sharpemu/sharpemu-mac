@@ -304,6 +304,21 @@ public interface IShaderPipelineHost
     {
     }
 
+    // What the host knows of a pipeline a queued draw will ask for: Compiling (or done and waiting to be taken), Unwanted
+    // (compiled ahead before, and no draw took it), or null when its compile may be started. The key is the caller's scratch
+    // object: it is only compared. distance: how many queue items after the one running now the draw that will ask for it
+    // runs; the host keeps a finished compile at least until then.
+    PipelineAheadResult? KnownGraphicsPipeline(GraphicsPipelineKey key, int distance) => PipelineAheadResult.Refused;
+
+    // Starts the compile TryCreateGraphicsPipeline would start for this pipeline, for a draw still queued, and takes nothing.
+    // Speculative: a failure is reported only by the draw's own request, which compiles again. False when nothing started.
+    bool StartGraphicsPipelineAhead(GraphicsPipelineDescription description, int distance) => false;
+
+    // The same two for a queued dispatch's pipeline.
+    PipelineAheadResult? KnownComputePipeline(ShaderProgram program, int distance) => PipelineAheadResult.Refused;
+
+    bool StartComputePipelineAhead(ComputePipelineDescription description, int distance) => false;
+
     // A pixel program was created; the host can start compiling what depends on the program alone.
     void PixelProgramCreated(ShaderProgramInfo program, ulong module)
     {

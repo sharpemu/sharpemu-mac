@@ -94,13 +94,54 @@ public sealed class TextureOutsideGuestMemoryTests : IDisposable
             Assert.Throws<TextureDescriptorRejectedException>(() => description.Validate());
     }
 
-    [Fact]
-    public void AFormatWithoutAHostFormatIsRejectedInsideTheRejectionScope()
+    // Words a game left in a slot can hold any size and format. The builder must reject them like any other
+    // description of no texture; outside the scope they still stop.
+    public static TheoryData<GuestPixelFormat, uint, uint, GuestImageType, GuestTileMode, uint> ImpossibleTextures => new()
     {
-        var words = RegisterWords.Texture(0x2_0000_0000, GuestPixelFormat.Fmask64S16F8, 256, 256);
+        { GuestPixelFormat.Bits32_32_32_32Float, 16384, 16384, GuestImageType.Color2D, GuestTileMode.Linear, 1 },
+        { GuestPixelFormat.Bits32_32_32_32Float, 16384, 16384, GuestImageType.Color2D, GuestTileMode.Standard64KB, 1 },
+        { GuestPixelFormat.Bits8_8_8_8UNorm, 16384, 16384, GuestImageType.Color2DArray, GuestTileMode.Standard64KB, 8 },
+        { GuestPixelFormat.Bits32_32_32_32Float, 4096, 4096, GuestImageType.Color3D, GuestTileMode.Standard64KB, 4096 },
+        { GuestPixelFormat.Invalid, 256, 256, GuestImageType.Color2D, GuestTileMode.Standard64KB, 1 },
+        { (GuestPixelFormat)100, 256, 256, GuestImageType.Color2D, GuestTileMode.Standard64KB, 1 },
+        { (GuestPixelFormat)0x1F8, 256, 256, GuestImageType.Color2D, GuestTileMode.Standard64KB, 1 },
+    };
+
+    [Theory]
+    [MemberData(nameof(ImpossibleTextures))]
+    public void WordsThatDescribeNoTextureAreRejectedInsideTheRejectionScope(GuestPixelFormat format, uint width, uint height,
+        GuestImageType type, GuestTileMode tile, uint layers)
+    {
+        using var fatal = new FatalScope();
+        var words = RegisterWords.Texture(0x2_0000_0000, format, width, height, type, tile, layers: layers);
+        var shape = Shape with { Volume = type == GuestImageType.Color3D, Arrayed = type == GuestImageType.Color2DArray };
 
         using (ImageRequestBuilders.RejectInvalidDescriptors())
-            Assert.Throws<TextureDescriptorRejectedException>(() => ImageRequestBuilders.Texture(words, Shape));
+        {
+            Assert.Throws<TextureDescriptorRejectedException>(() => ImageRequestBuilders.Texture(words, shape));
+        }
+
+        Assert.Empty(fatal.Messages);
+        Assert.Throws<SchedulerFatalException>(() => ImageRequestBuilders.Texture(words, shape));
+    }
+
+    // Formats the console has and the host does not (4:2:2, an FMASK of 16 samples): a slot that holds one binds as null,
+    // and the reason names the format.
+    [Theory]
+    [InlineData((GuestPixelFormat)147)]
+    [InlineData(GuestPixelFormat.Fmask64S16F8)]
+    public void AFormatWithoutAHostFormatIsRejectedInsideTheRejectionScope(GuestPixelFormat format)
+    {
+        using var fatal = new FatalScope();
+        var words = RegisterWords.Texture(0x2_0000_0000, format, 256, 256);
+
+        using (ImageRequestBuilders.RejectInvalidDescriptors())
+        {
+            var rejection = Assert.Throws<TextureDescriptorRejectedException>(() => ImageRequestBuilders.Texture(words, Shape));
+            Assert.Contains($"format={(uint)format}", rejection.Message, StringComparison.Ordinal);
+        }
+
+        Assert.Empty(fatal.Messages);
     }
 
     // Horizon Zero Dawn streams with MIN_LOD (4.8 fixed point) while BASE_LEVEL stays 0: the levels under it are unmapped.

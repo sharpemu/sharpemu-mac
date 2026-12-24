@@ -1140,6 +1140,26 @@ public sealed class KernelBackedMemoryTests
         Assert.Equal(0, KernelMemoryCompatExports.KernelMprotect(test.Context));
     }
 
+    // FreeBSD's mprotect skips pages nobody mapped and changes the rest.
+    [Fact]
+    public void ProtectionOverAHoleChangesTheMappingsOnBothSides()
+    {
+        using var test = new BackedKernelMemory();
+        test.Allocate(0, 0xC000);
+        var address = test.Map(0, 0xC000);
+        Assert.Equal(0, test.Unmap(address + 0x4000, 0x4000));
+        test.Context[CpuRegister.Rdi] = address;
+        test.Context[CpuRegister.Rsi] = 0xC000;
+        test.Context[CpuRegister.Rdx] = 0x11;
+        Assert.Equal(0, KernelMemoryCompatExports.KernelMprotect(test.Context));
+        foreach (var page in new[] { address, address + 0x8000 })
+        {
+            Assert.Equal((page, page + 0x4000), test.Query(page));
+            Assert.True(test.Context.TryReadUInt32(test.Output + 0x118, out var protection));
+            Assert.Equal(0x11u, protection);
+        }
+    }
+
     [Fact]
     public void ClearResetsPhysicalStateBeforeTheSameMemoryMapsAgain()
     {
@@ -1161,15 +1181,42 @@ public sealed class KernelBackedMemoryTests
         Assert.Equal(55UL, value);
     }
 
-    [Fact]
-    public void UnalignedUnmapIsRefusedByTheOwnerAsAccessDenied()
+    // FreeBSD's munmap rounds the start down and the end up to whole pages.
+    [Theory]
+    [InlineData(0x1000UL, 0x2000UL)]
+    [InlineData(0UL, 0x3FFFUL)]
+    [InlineData(0x3FFFUL, 1UL)]
+    public void AnUnalignedUnmapRemovesTheWholePagesItTouches(ulong offset, ulong length)
     {
         using var test = new BackedKernelMemory();
-        test.Allocate(0, 0x4000);
-        var address = test.Map(0, 0x4000);
-        Assert.Equal(unchecked((int)0x8002000D), test.Unmap(address + 0x1000, 0x2000));
-        Assert.True(test.Memory.IsBackedView(address));
-        Assert.Equal(0, test.Unmap(address, 0x4000));
+        test.Allocate(0, 0x8000);
+        var address = test.Map(0, 0x8000);
+        Assert.Equal(0, test.Unmap(address + offset, length));
+        Assert.False(test.Memory.IsBackedView(address));
+        Assert.Equal((address + 0x4000, address + 0x8000), test.Query(address + 0x4000));
+        Assert.Equal(0, test.Unmap(address, 0x8000));
+    }
+
+    [Fact]
+    public void UnmappingWhatAReleaseAlreadyUnmappedSucceeds()
+    {
+        using var test = new BackedKernelMemory();
+        test.Allocate(0, 0x8000);
+        var address = test.Map(0, 0x8000);
+        Assert.Equal(0, test.Release(0, 0x8000));
+        Assert.Equal(0, test.Unmap(address, 0x8000));
+    }
+
+    [Fact]
+    public void AnUnmapOverAHoleRemovesTheMappingsOnBothSides()
+    {
+        using var test = new BackedKernelMemory();
+        test.Allocate(0, 0xC000);
+        var address = test.Map(0, 0xC000);
+        Assert.Equal(0, test.Unmap(address + 0x4000, 0x4000));
+        Assert.Equal(0, test.Unmap(address, 0xC000));
+        Assert.False(test.Memory.IsBackedView(address));
+        Assert.False(test.Memory.IsBackedView(address + 0x8000));
     }
 
     [Fact]

@@ -936,6 +936,90 @@ public sealed class MetalBinaryArchiveTests(ITestOutputHelper output) : IDisposa
         Release(function, library);
     }
 
+    // Metal keeps the folder it collects an archive in; a title's first run left thousands. A pipeline this process
+    // built before the archive got it, which is how a title's arrive, is collected only while the archive is serialized.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NoArchiveLeavesItsScratchFolderBehind(bool builtBefore)
+    {
+        if (!RequireDevice()) return;
+        // Shaders no process built before: Metal remembers across processes which pipelines it knows.
+        var vertexSource = VertexSource.Replace("0.25f", $"0.{Random.Shared.Next(1_000_000, 10_000_000)}f", StringComparison.Ordinal);
+        Assert.NotEqual(VertexSource, vertexSource);
+        var library = Compile(ComputeSource);
+        var function = Function(library, "gen5_cs");
+        var vertexLibrary = Compile(vertexSource);
+        var pixelLibrary = Compile(PixelSource);
+        var descriptor = RenderDescriptor(Function(vertexLibrary, "gen5_vs"), Function(pixelLibrary, "gen5_ps"));
+        var second = RenderDescriptor(Function(vertexLibrary, "gen5_vs"), Function(pixelLibrary, "gen5_ps"), PixelFormatBgra8Unorm);
+        var vertexKey = MetalBinaryArchive.LibraryKey(vertexSource, usesPerVertexInputs: false);
+        var pixelKey = MetalBinaryArchive.LibraryKey(PixelSource, usesPerVertexInputs: false);
+        if (builtBefore)
+        {
+            foreach (var used in new[] { descriptor, second })
+            {
+                var state = NewRender(used, 0, 0);
+                Assert.NotEqual(0, state);
+                Release(state);
+            }
+        }
+
+        var folders = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>();
+        MetalArchiverFolder.Found = folder => folders.TryAdd(folder, 0);
+        try
+        {
+            // Released with a pipeline in it and never serialized.
+            nint error = 0;
+            var archiveDescriptor = New("MTLBinaryArchiveDescriptor");
+            var dropped = MetalNative.Send(Device.Value, MetalNative.Selector("newBinaryArchiveWithDescriptor:error:"), archiveDescriptor, ref error);
+            Assert.Null(MetalArchiverFolder.Of(dropped));
+            MetalNative.Send(dropped, MetalNative.Selector("addRenderPipelineFunctionsWithDescriptor:error:"), descriptor, ref error);
+            var folder = MetalArchiverFolder.Of(dropped);
+            Assert.Equal(!builtBefore, folder is not null);
+            folder = MetalArchiverFolder.ForSerializing(dropped);
+            Assert.True(System.IO.Directory.Exists(folder), folder ?? "no folder");
+            MetalArchiverFolder.Release(dropped);
+            Assert.False(System.IO.Directory.Exists(folder), folder);
+
+            using (var writing = MetalBinaryArchive.Open(_root, Device.Value, "translator-a", Budget))
+            {
+                Assert.True(writing.WaitLoaded(TimeSpan.FromSeconds(10)));
+                writing.CaptureCompute(MetalBinaryArchive.LibraryKey(ComputeSource, usesPerVertexInputs: false), function);
+                writing.NoteRenderPipeline(descriptor, MetalBinaryArchive.PipelineKind.Render, vertexKey, pixelKey, missed: true);
+                writing.Flush(wait: true);
+                // The segment stays open and collects its next pipeline in another folder.
+                writing.NoteRenderPipeline(second, MetalBinaryArchive.PipelineKind.Render, vertexKey, pixelKey, missed: true);
+                writing.Flush(wait: true);
+                Assert.Equal(2, writing.Counters.PipelinesAdded);
+                Assert.Equal(3, writing.Counters.LibrariesWritten);
+            }
+
+            // The dropped archive's, the compute library's, the render pipeline's (one archive for both
+            // stages' library files) and the segment's two.
+            Assert.Equal(5, folders.Count);
+            Assert.Empty(folders.Keys.Where(System.IO.Directory.Exists));
+            Release(archiveDescriptor);
+        }
+        finally
+        {
+            MetalArchiverFolder.Found = null;
+        }
+
+        using var reading = MetalBinaryArchive.Open(_root, Device.Value, "translator-a", Budget);
+        Assert.True(reading.WaitLoaded(TimeSpan.FromSeconds(10)));
+        var archives = reading.AcquirePipelineArchives(vertexKey, pixelKey);
+        Assert.NotEqual(0, archives);
+        foreach (var stored in new[] { descriptor, second })
+        {
+            var state = NewRender(stored, archives, MetalBinaryArchive.FailOnBinaryArchiveMiss);
+            Assert.NotEqual(0, state);
+            Release(state);
+        }
+
+        Release(archives, second, descriptor, function, library, vertexLibrary, pixelLibrary);
+    }
+
     private static nint Compile(string source)
     {
         var library = MetalRenderHost.TryCompileLibrary(Device.Value, source, usesPerVertexInputs: false, out var error);

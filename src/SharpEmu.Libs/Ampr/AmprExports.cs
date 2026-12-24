@@ -1286,6 +1286,31 @@ public static partial class AmprExports
         out int executionResult,
         out uint errorOffset)
     {
+        try
+        {
+            return RunCommandsUnguarded(ctx, captured, ref next, stopAtUnmetWait, out executionResult, out errorOffset);
+        }
+        catch (Exception exception)
+        {
+            // Not a way a command fails. On a queue's thread it would end the process, and a buffer that never ends holds
+            // back later work on its memory; the guest is told that this command failed.
+            var (offset, kind, _) = captured.Order[Math.Min(next, captured.Order.Length - 1)];
+            Console.Error.WriteLine(
+                $"[LOADER][ERROR] ampr.command_failed cmd=0x{captured.CommandBuffer:X16} offset=0x{offset:X} kind={kind}: {exception}");
+            executionResult = (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+            errorOffset = unchecked((uint)offset);
+            return true;
+        }
+    }
+
+    private static bool RunCommandsUnguarded(
+        CpuContext ctx,
+        CapturedCommands captured,
+        ref int next,
+        bool stopAtUnmetWait,
+        out int executionResult,
+        out uint errorOffset)
+    {
         executionResult = (int)OrbisGen2Result.ORBIS_GEN2_OK;
         errorOffset = 0;
         var commandBuffer = captured.CommandBuffer;

@@ -190,7 +190,8 @@ internal sealed class GuestProcessSide : ISplitGuestSide
     public void OnGpuProcessLost(string reason)
     {
         Console.Error.WriteLine($"[GPU-SPLIT][ERROR] {reason} The guest is stopped.");
-        // The window-closed path is the cooperative shutdown with a bounded exit behind it.
-        VideoOutBackendServices.NotifyPresentationWindowClosed();
+        // The cooperative shutdown with a bounded exit behind it. This process owns the video-out state, so there is
+        // no redirect to go through.
+        VideoOutExports.NotifyGpuProcessLost(reason);
     }
 }

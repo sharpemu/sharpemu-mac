@@ -720,6 +720,9 @@ internal sealed partial class MetalRenderHost
     // [METAL-V2][WARN] line of each one.
     internal long DirectTextureNullBindings;
 
+    // Storage V#s that started in unmapped memory and were bound as null (BindUnmappedBufferAsNull), read by tests.
+    internal long UnmappedBufferNullBindings;
+
     // One warning per distinct shader, image slot and descriptor (upstream's ReportSkippedTexture), up to a total cap:
     // garbage T#s that vary per frame would otherwise grow the set for the whole session. Past the cap the bindings are
     // still counted (DirectTextureNullBindings) and one line says the warnings stopped.
@@ -1313,6 +1316,34 @@ internal sealed partial class MetalRenderHost
         }
     }
 
+    // The console reads a V# only when an instruction uses it, so a slot the shader skips can name memory that is not
+    // mapped, and an access to a page of a partly resident buffer that has no memory reads zero and drops writes. Both are
+    // the null buffer; the port of upstream's VulkanVideoPresenter.IsUnmappedBufferStart (b9fefb9b8).
+    private void BindUnmappedBufferAsNull(
+        MetalStageBindings stage, int index, in BufferDescriptorWords descriptor, ulong requested, BufferResource resource, ResourceSnapshot snapshot)
+    {
+        Interlocked.Increment(ref UnmappedBufferNullBindings);
+        stage.Buffers[index] = default;
+        stage.BufferLengths[index] = 0;
+        if (TakeBoundedWarning(_unmappedBufferWarnings, (stage.Program.Hash, index), SkippedTextureWarningCap))
+        {
+            Console.Error.WriteLine(
+                $"[METAL-V2][WARN] A buffer descriptor starts in unmapped memory and binds as a null buffer: " +
+                $"address=0x{descriptor.Address:X16} size=0x{requested:X16} " +
+                $"stage={stage.Program.Stage} hash=0x{stage.Program.Hash:X16} shader=0x{stage.StageResources.ShaderBase:X16} " +
+                $"buffer={index} source={resource.Source} pc=0x{resource.FirstUsePc:X} written={resource.Written} " +
+                $"descriptor=[{string.Join(',', snapshot.Buffers[index].Select(word => $"{word:X8}"))}] " +
+                $"user_data=[{string.Join(',', snapshot.UserData.ToArray().Select(word => $"{word:X8}"))}].");
+        }
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Hash, int Buffer), byte>
+        _unmappedBufferWarnings = new();
+
+    // Whether an invalid range stands for a V# that names memory (BindUnmappedBufferAsNull) rather than for a null V#.
+    private static bool IsUnmappedBufferDescriptor(uint[] words) =>
+        BufferDescriptorWords.From(words) is { Address: not 0 } descriptor && descriptor.Footprint() is not 0;
+
     // One storage buffer of a stage, as BindResources binds it: a read-only range the binding before it answered
     // (MetalRenderHost.ReadBindingMemo.cs), or the whole chain (flush, resolve, and for a written range its
     // invalidation and write record). A replayed dispatch that writes takes it again for every buffer (MetalRenderHost.Replay.cs).
@@ -1377,13 +1408,8 @@ internal sealed partial class MetalRenderHost
 
         if (!readable)
         {
-            var resource = info.Buffers[index];
-            throw Fatal(
-                $"The buffer range starts in unmapped memory: address=0x{descriptor.Address:X16} size=0x{requested:X16} " +
-                $"stage={stage.Program.Stage} hash=0x{stage.Program.Hash:X16} shader=0x{stage.StageResources.ShaderBase:X16} " +
-                $"buffer={index} source={resource.Source} pc=0x{resource.FirstUsePc:X} written={resource.Written} " +
-                $"descriptor=[{string.Join(',', words.ToArray().Select(word => $"{word:X8}"))}] " +
-                $"user_data=[{string.Join(',', snapshot.UserData.ToArray().Select(word => $"{word:X8}"))}].");
+            BindUnmappedBufferAsNull(stage, index, in descriptor, requested, info.Buffers[index], snapshot);
+            return;
         }
 
         var size = mappedWhole ? requested : ClampMappedSize(descriptor.Address, requested);

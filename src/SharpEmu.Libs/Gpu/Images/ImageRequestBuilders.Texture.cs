@@ -367,6 +367,10 @@ public static partial class ImageRequestBuilders
         return resolution;
     }
 
+    // IMG_FORMAT values RDNA2 leaves undefined, and INVALID, which reads as zero. Words that hold other data (a float in
+    // the format's place) usually land here. A format the hardware has but the host does not is not one of them.
+    private static bool HasNoHardwareFormat(GuestPixelFormat format) => (uint)format is 0 or (>= 78 and <= 127) or >= 286;
+
     private static TextureRequestResolution BuildTexture(ReadOnlySpan<uint> words, in ShaderImageShape shape,
         ulong shaderHash, int imageIndex)
     {
@@ -454,6 +458,13 @@ public static partial class ImageRequestBuilders
                 SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.NullFmaskOneFragment);
             return NullTextureResolution(shape);
         }
+        if (HasNoHardwareFormat(format))
+        {
+            throw InvalidDescriptor($"The texture format does not exist: address=0x{address:X16} format={(uint)format}.");
+        }
+
+        // One the console has: the caller that lets a slot bind as null logs the words and this reason, so the missing
+        // picture has a name.
         if (GuestPixelFormats.HostFormat(GuestPixelFormats.RemapTextureFormat(format)) == GpuFormat.Undefined)
         {
             throw InvalidDescriptor($"The guest texture format has no host format: format={(uint)format}.");

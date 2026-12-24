@@ -618,7 +618,21 @@ public sealed class GpuCommandInterpreterDrawTests
             StreamRunner.Packet(PacketOpcode.DrawIndirectMulti, 0, 0, 0, 0, 0, 0, 0, 32, 2));
 
         Assert.Equal(new uint[] { 1, 2 }, runner.Host.AutoDraws.Select(draw => draw.VertexCount));
-        Assert.Contains("stride is smaller", runner.RunExpectingFatal(StreamRunner.Packet(PacketOpcode.DrawIndirectMulti, 0, 0, 0, 0, 1, 0, 0, 8, 2)).Message);
+    }
+
+    // The CP adds the stride to the record address whatever it is: one draw needs none, and records may overlap.
+    [Fact]
+    public void IndirectMulti_AcceptsAStrideBelowTheArgumentSize()
+    {
+        var runner = new StreamRunner();
+        runner.Host.WriteWords(Arguments, new uint[] { 5, 1, 7, 1, 0, 0 });
+
+        runner.Run(
+            SetBase(Arguments, dispatch: false),
+            StreamRunner.Packet(PacketOpcode.DrawIndirectMulti, 0, 0, 0, 0, 1, 0, 0, 0, 2),
+            StreamRunner.Packet(PacketOpcode.DrawIndirectMulti, 0, 0, 0, 0, 2, 0, 0, 8, 2));
+
+        Assert.Equal(new uint[] { 5, 5, 7 }, runner.Host.AutoDraws.Select(draw => draw.VertexCount));
     }
 
     // A base vertex or start instance in one of the vertex program's live user data registers stays in the arguments: the

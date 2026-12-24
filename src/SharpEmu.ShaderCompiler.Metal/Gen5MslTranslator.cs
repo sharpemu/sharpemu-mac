@@ -403,6 +403,8 @@ public static partial class Gen5MslTranslator
         private readonly uint _pixelInputAddress;
         private readonly uint[] _pixelInputCntl;
         private readonly SortedSet<uint> _pixelAttributes = [];
+        // Slots that read only their DEFAULT_VAL: no host input.
+        private readonly SortedSet<uint> _defaultPixelAttributes = [];
         private readonly SortedSet<uint> _vertexOutputs = [];
         private readonly Dictionary<uint, ShaderVertexInput> _vertexInputsByPc = [];
         private readonly int _requiredVertexOutputCount;
@@ -735,7 +737,9 @@ public static partial class Gen5MslTranslator
                     _usesShaderClock |= instruction.Opcode is "SMemtime" or "SMemrealtime";
                     if (instruction.Control is Gen5InterpolationControl interpolationControl)
                     {
-                        _pixelAttributes.Add(interpolationControl.Attribute);
+                        (Gen5PixelInputMapping.ReadsOnlyDefaults(PixelInputControl(interpolationControl.Attribute))
+                            ? _defaultPixelAttributes
+                            : _pixelAttributes).Add(interpolationControl.Attribute);
                     }
 
                     if (_stage is Gen5MslStage.Vertex or Gen5MslStage.Mesh &&
@@ -818,6 +822,12 @@ public static partial class Gen5MslTranslator
                             }
                         }
                     }
+                }
+
+                if (InterfaceLimitFailure() is { } interfaceFailure)
+                {
+                    error = interfaceFailure;
+                    return false;
                 }
 
                 // Emit the block bodies first: block translation discovers nothing

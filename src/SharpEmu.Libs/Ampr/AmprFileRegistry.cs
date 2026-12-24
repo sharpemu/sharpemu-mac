@@ -588,7 +588,20 @@ internal static class AmprFileRegistry
             // to the profile AppData directory. Keep the index beside the
             // executable so the next launch can still reuse it.
             var fallbackDir = SharpEmuPaths.UserPath("ampr-index");
-            Directory.CreateDirectory(fallbackDir);
+            try
+            {
+                Directory.CreateDirectory(fallbackDir);
+            }
+            catch (Exception fallback) when (fallback is UnauthorizedAccessException or IOException)
+            {
+                // The index works without its files: loading finds none and saving reports its own failure. A full disk
+                // must not fail the file read that asked for the index.
+                Console.Error.WriteLine(
+                    $"[LOADER][WARN] ampr.app0_index_cache_unavailable path={preferredDir}: {exception.Message} " +
+                    $"fallback={fallbackDir}: {fallback.Message}");
+                return preferredDir;
+            }
+
             Console.Error.WriteLine(
                 $"[LOADER][WARN] ampr.app0_index_cache_fallback path={fallbackDir}: {exception.Message}");
             return fallbackDir;

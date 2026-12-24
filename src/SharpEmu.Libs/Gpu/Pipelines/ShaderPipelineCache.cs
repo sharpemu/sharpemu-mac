@@ -3558,23 +3558,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         compiling = null;
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.PipelineCreation);
         // The lookup fills objects this thread reuses for every draw; only a new pipeline gets its own.
-        var lookup = _graphicsLookup ??= new GraphicsPipelineKey
-        {
-            Rendering = new PipelineRenderingState(),
-            VertexInput = new PipelineVertexInputState(),
-            StaticParameters = new PipelineStaticParameters(),
-        };
-        lookup.Rendering.Reset();
-        lookup.VertexInput.Reset();
-        lookup.StaticParameters.Reset();
-        FillGraphicsState(colors, in depth, vertexInput, pixelInput, context, in rendering, topology, primitiveRestartEnabled, disableBlending,
-            vertexProgram, pixelProgram, _host.NoAttachmentSampleCounts, lookup.Rendering, lookup.StaticParameters, lookup.VertexInput,
-            _host.DepthBoundsInPipelineState);
-        lookup.VertexProgramId = vertexProgram.Id;
-        lookup.PixelProgramId = pixelInput is not null ? pixelProgram.Id : 0;
-        var lodStatistics = pixelInput is not null && _host.PixelPipelinesFollowLodStatistics && MipStatistics.TitleUsesCounters;
-        lookup.LodStatistics = lodStatistics;
-        lookup.Tessellation = vertexInput.Tessellation;
+        var lookup = _graphicsLookup ??= NewGraphicsLookup();
+        var lodStatistics = FillGraphicsLookup(lookup, colors, in depth, vertexInput, pixelInput, context, in rendering, topology,
+            primitiveRestartEnabled, disableBlending, vertexProgram, pixelProgram);
         if (_graphicsPipelines.TryGetValue(lookup, out handle))
         {
             return true;
@@ -3639,6 +3625,93 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             return true;
         }
     }
+
+    private static GraphicsPipelineKey NewGraphicsLookup() => new()
+    {
+        Rendering = new PipelineRenderingState(),
+        VertexInput = new PipelineVertexInputState(),
+        StaticParameters = new PipelineStaticParameters(),
+    };
+
+    // The key of the pipeline these make, written over the last one; returns whether it carries the LOD statistics counters.
+    private bool FillGraphicsLookup(
+        GraphicsPipelineKey lookup,
+        ReadOnlySpan<ColorTargetState> colors,
+        in DepthAttachmentState depth,
+        VertexInputInfo vertexInput,
+        PixelInputInfo? pixelInput,
+        ContextRegisters context,
+        in RenderingState rendering,
+        GpuPrimitiveTopology topology,
+        bool primitiveRestartEnabled,
+        bool disableBlending,
+        ShaderProgram vertexProgram,
+        ShaderProgram pixelProgram)
+    {
+        lookup.Rendering.Reset();
+        lookup.VertexInput.Reset();
+        lookup.StaticParameters.Reset();
+        FillGraphicsState(colors, in depth, vertexInput, pixelInput, context, in rendering, topology, primitiveRestartEnabled, disableBlending,
+            vertexProgram, pixelProgram, _host.NoAttachmentSampleCounts, lookup.Rendering, lookup.StaticParameters, lookup.VertexInput,
+            _host.DepthBoundsInPipelineState);
+        lookup.VertexProgramId = vertexProgram.Id;
+        lookup.PixelProgramId = pixelInput is not null ? pixelProgram.Id : 0;
+        var lodStatistics = pixelInput is not null && _host.PixelPipelinesFollowLodStatistics && MipStatistics.TitleUsesCounters;
+        lookup.LodStatistics = lodStatistics;
+        lookup.Tessellation = vertexInput.Tessellation;
+        return lodStatistics;
+    }
+
+    // The draw this looks at runs later: its lookup object is not the one of the draw running now.
+    private GraphicsPipelineKey? _aheadLookup;
+
+    // GPU worker only. The cache's lock is not taken: a resolving thread can hold it for a whole program preparation, and
+    // the worker looks ahead while it waits for something else. A pipeline the cache gains meanwhile costs one compile
+    // nobody takes; the host knows its own running compiles.
+    public PipelineAheadResult StartGraphicsPipelineAhead(
+        ReadOnlySpan<ColorTargetState> colors,
+        in DepthAttachmentState depth,
+        VertexInputInfo vertexInput,
+        PixelInputInfo? pixelInput,
+        ContextRegisters context,
+        in RenderingState rendering,
+        GpuPrimitiveTopology topology,
+        bool primitiveRestartEnabled,
+        bool disableBlending,
+        ShaderProgram vertexProgram,
+        ShaderProgram pixelProgram,
+        int distance)
+    {
+        var lookup = _aheadLookup ??= NewGraphicsLookup();
+        var lodStatistics = FillGraphicsLookup(lookup, colors, in depth, vertexInput, pixelInput, context, in rendering, topology,
+            primitiveRestartEnabled, disableBlending, vertexProgram, pixelProgram);
+        if (_graphicsPipelines.ContainsKey(lookup))
+        {
+            return PipelineAheadResult.Built;
+        }
+
+        if (_host.KnownGraphicsPipeline(lookup, distance) is { } known)
+        {
+            return known;
+        }
+
+        var description = BuildGraphicsDescription(
+            colors, in depth, vertexInput, pixelInput, context, in rendering, topology, primitiveRestartEnabled, disableBlending,
+            vertexProgram, pixelProgram, _host.NoAttachmentSampleCounts, _host.DepthBoundsInPipelineState, lodStatistics);
+        return _host.StartGraphicsPipelineAhead(description, distance) ? PipelineAheadResult.Started : PipelineAheadResult.Refused;
+    }
+
+    // As above, without the cache's lock: only the GPU worker takes a finished pipeline from the host and stores it here,
+    // so on the worker there is no moment between the two (StartComputePipeline starts from other threads and needs it).
+    public PipelineAheadResult? KnownComputePipeline(ShaderProgram program, int distance) =>
+        _computePipelines.ContainsKey(new ComputePipelineKey(program.Id)) ? PipelineAheadResult.Built
+        : _host.KnownComputePipeline(program, distance);
+
+    public PipelineAheadResult StartComputePipelineAhead(ComputeInputInfo input, ShaderProgram program, int distance) =>
+        input.Stage.Program is { } stage && program.IsValid &&
+        _host.StartComputePipelineAhead(new ComputePipelineDescription { Input = input, Program = program, Stage = stage }, distance)
+            ? PipelineAheadResult.Started
+            : PipelineAheadResult.Refused;
 
     // Caller holds _gate.
     private void AddGraphicsPipeline(GraphicsPipelineKey key, GraphicsPipelineDescription description, PipelineHandle handle)

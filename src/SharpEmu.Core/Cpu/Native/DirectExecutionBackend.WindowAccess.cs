@@ -168,6 +168,7 @@ public sealed partial class DirectExecutionBackend
     private long _windowSiteSlowFaults;
     private long _windowJumpsAimedAnew;
     private long _windowSitesForgotten;
+    private long _windowCodeEntries;
 
     /// <summary>
     /// Sites rewritten, sites that keep faulting, how often those did, how often a jump was aimed anew, how many
@@ -183,6 +184,9 @@ public sealed partial class DirectExecutionBackend
             }
         }
     }
+
+    /// <summary>How often the guest went to code inside the window.</summary>
+    internal long WindowCodeEntries => Volatile.Read(ref _windowCodeEntries);
 
     private const int WindowBlockBytes = 0x10000;
     private const int WindowNarrowBlockBytes = 0x1000;
@@ -204,7 +208,7 @@ public sealed partial class DirectExecutionBackend
         if (GuestAddressWindow.Contains(native))
         {
             return access == 8 || native == rip
-                ? RefuseWindowAccess(rip, native, "the guest runs code inside the window")
+                ? ContinueAtTwin(context, rip, native)
                 : FindWindowTrampoline(rip) is { } inside
                     ? RestartWindowString(inside, context, rip, native)
                     : TranslateWindowSite(context, rip, native);
@@ -215,6 +219,29 @@ public sealed partial class DirectExecutionBackend
         return native - TwinEnd < 64 && FindWindowTrampoline(rip) is { } trampoline
             ? RestartWindowString(trampoline, context, rip, native)
             : WindowFault.NotOurs;
+    }
+
+    // The guest went to code inside the window: memory it mapped there and made executable. Its bytes are at the twin
+    // like all others, so it runs there. What such code names relative to itself (constants, calls, return addresses)
+    // are twins too, which guest memory accepts as the addresses they stand for. Only the way in faults, every time.
+    // A twin that is not mapped or not executable faults again there, as an ordinary fault of the guest's.
+    private unsafe WindowFault ContinueAtTwin(void* context, ulong rip, ulong address)
+    {
+        if (address != rip)
+        {
+            return RefuseWindowAccess(rip, address, "an instruction runs across the window's lower edge");
+        }
+
+        var count = Interlocked.Increment(ref _windowCodeEntries);
+        if (count == 1 || (count >= 1024 && BitOperations.IsPow2(count)))
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][{(count == 1 ? "INFO" : "WARN")}] Blocked window: the guest runs code at 0x{rip:X}, which this host cannot map; it runs at +0x{GuestAddressWindow.TwinOffset:X}, " +
+                $"and each way in costs a fault ({count} so far).");
+        }
+
+        WriteCtxU64(context, CTX_RIP, GuestAddressWindow.ToHost(rip));
+        return WindowFault.Resumed;
     }
 
     private unsafe WindowFault TranslateWindowSite(void* context, ulong rip, ulong address)

@@ -127,7 +127,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		{
 			// As in the fault path: one store may already have released its watch, and continuing the copy after an
 			// unexpected failure would lose the other store's notification.
-			Environment.FailFast($"GPU copy destination release failed at 0x{destination:X} size 0x{size:X}.", exception);
+			SharpEmu.Logging.ConsoleFileMirror.FailFast($"GPU copy destination release failed at 0x{destination:X} size 0x{size:X}.", exception);
 			throw;
 		}
 	}

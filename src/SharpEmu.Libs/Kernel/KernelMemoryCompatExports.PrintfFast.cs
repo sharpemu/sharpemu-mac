@@ -195,37 +195,21 @@ public static partial class KernelMemoryCompatExports
                 case 'u':
                 case 'x':
                 case 'X':
+                case 'p':
                     {
                         var raw = arguments.NextGpArg();
                         ulong value = lengthMod switch
                         {
+                            _ when specifier == 'p' => raw,
                             FastLength.Char => (byte)raw,
                             FastLength.Short => (ushort)raw,
                             FastLength.Long => raw,
                             _ => (uint)raw,
                         };
 
-                        var numberFormat = specifier == 'u' ? "D" : specifier == 'x' ? "x" : "X";
+                        var numberFormat = specifier == 'u' ? "D" : specifier == 'X' ? "X" : "x";
                         value.TryFormat(output[(length + width)..], out var written, numberFormat, CultureInfo.InvariantCulture);
                         length = PadFormattedNumber(output, length, written, width, leftAlign, zeroPad);
-                    }
-                    break;
-
-                case 'p':
-                    {
-                        var value = arguments.NextGpArg();
-                        if (value == 0)
-                        {
-                            "(nil)"u8.CopyTo(output[length..]);
-                            length += 5;
-                        }
-                        else
-                        {
-                            output[length++] = (byte)'0';
-                            output[length++] = (byte)'x';
-                            value.TryFormat(output[length..], out var written, "X", CultureInfo.InvariantCulture);
-                            length += written;
-                        }
                     }
                     break;
 
@@ -257,8 +241,7 @@ public static partial class KernelMemoryCompatExports
                         var address = arguments.NextGpArg();
                         if (address == 0)
                         {
-                            "(null)"u8.CopyTo(output[length..]);
-                            length += 6;
+                            length = AppendPadded(output, length, "(null)"u8, width, leftAlign);
                             break;
                         }
 

@@ -35,6 +35,7 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
     private const uint HalfWidth = Width / 2;
     private const ulong ImageBytes = Width * Height * 4;
     private const uint Float2Format = 64;
+    private const uint SNorm8x2Format = 15;
 
     // Positions for two rectangles, the second at vertices 3..5.
     private static readonly float[] Positions = [-1, -1, 0, -1, -1, 1, 0, -1, 1, -1, 0, 1];
@@ -88,6 +89,21 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
         });
         AssertHalf(indexed, 0, false);
         AssertHalf(indexed, 1, true);
+
+        var both = rig.Render(host => host.Draw(6, 1, 0, 0));
+        AssertHalf(both, 0, true);
+        AssertHalf(both, 1, true);
+    }
+
+    // A record of two bytes, whose stride is not a multiple of four.
+    [Fact]
+    public void CornersPackedIntoTwoBytesAreFetchedAtTheirOwnStride()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value, fetched: true, packed: true);
+        var second = rig.Render(host => host.Draw(3, 1, 3, 0));
+        AssertHalf(second, 0, false);
+        AssertHalf(second, 1, true);
 
         var both = rig.Render(host => host.Draw(6, 1, 0, 0));
         AssertHalf(both, 0, true);
@@ -365,14 +381,16 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
         private readonly PageGuard _pages;
         private readonly Backing _backing = new();
         private readonly bool _fetched;
+        private readonly bool _packed;
         private readonly GpuPrimitiveTopology _topology;
         private readonly List<nint> _buffers = [];
         private PipelineHandle? _pipeline;
 
-        public Rig(nint device, bool fetched, GpuPrimitiveTopology topology = GpuPrimitiveTopology.PatchList)
+        public Rig(nint device, bool fetched, GpuPrimitiveTopology topology = GpuPrimitiveTopology.PatchList, bool packed = false)
         {
             _device = device;
             _fetched = fetched;
+            _packed = packed;
             _topology = topology;
             _queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
             _pages = new PageGuard(_space);
@@ -404,7 +422,8 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
                     0, 0, 0, 0, false, false, GpuCompareOp.Always, false, 0, 0, 0, false, 0, 1, false, default, default, 1, 0xF));
                 if (_fetched)
                 {
-                    var positions = Buffer(MemoryMarshal.AsBytes(Positions.AsSpan()));
+                    var packed = Array.ConvertAll(Positions, static value => (sbyte)(value * 127));
+                    var positions = Buffer(_packed ? MemoryMarshal.AsBytes(packed.AsSpan()) : MemoryMarshal.AsBytes(Positions.AsSpan()));
                     host.BindVertexBuffers([new BufferBinding((ulong)positions, 0)], new VertexInputInfo());
                 }
 
@@ -470,13 +489,14 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
             var vertexInfo = new VertexInputInfo();
             if (_fetched)
             {
-                vertexInput.Bindings[0] = new PipelineVertexBinding(8, false);
+                var (stride, format) = _packed ? (2u, SNorm8x2Format) : (8u, Float2Format);
+                vertexInput.Bindings[0] = new PipelineVertexBinding(stride, false);
                 vertexInput.Attributes[0] = new PipelineVertexAttribute(0, 0);
                 vertexInput.BindingCount = 1;
                 vertexInput.AttributeCount = 1;
                 vertexInfo = new VertexInputInfo
                 {
-                    Attributes = [new VertexAttributeResource(new BufferDescriptorWords(0, 8u << 16, 6, Float2Format << 12), 0, 2, 0, 0, 0, 0)],
+                    Attributes = [new VertexAttributeResource(new BufferDescriptorWords(0, stride << 16, 6, format << 12), 0, 2, 0, 0, 0, 0)],
                 };
             }
 

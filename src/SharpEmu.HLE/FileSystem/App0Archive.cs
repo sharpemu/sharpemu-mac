@@ -391,7 +391,7 @@ public sealed class ZArchiveFileStream : Stream
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
         if (_overlay is null)
         {
-            return _archive.Read(_node, (ulong)offset, buffer);
+            return ReadArchive(buffer, offset);
         }
 
         if (_overlay.Content is not null)
@@ -399,9 +399,33 @@ public sealed class ZArchiveFileStream : Stream
             return _overlay.ReadContent(buffer, offset);
         }
 
-        var read = _archive.Read(_node, (ulong)offset, buffer);
+        var read = ReadArchive(buffer, offset);
         _overlay.Apply(buffer, offset, read);
         return read;
+    }
+
+    private const int MaximumDamageReports = 8;
+    private static int _damageReports;
+
+    // A damaged block is an I/O error of this read, as a bad sector is. The archive readers report it as
+    // InvalidDataException, which is no IOException: the guest's file calls did not take it for a failed read, and on
+    // an asynchronous read's worker thread it ended the process.
+    private int ReadArchive(Span<byte> buffer, long offset)
+    {
+        try
+        {
+            return _archive.Read(_node, (ulong)offset, buffer);
+        }
+        catch (InvalidDataException exception)
+        {
+            var message = $"The game archive is damaged: {Name} cannot be read at 0x{offset:X} (+0x{buffer.Length:X}). {exception.Message}";
+            if (Interlocked.Increment(ref _damageReports) <= MaximumDamageReports)
+            {
+                Console.Error.WriteLine($"[LOADER][ERROR] {message}");
+            }
+
+            throw new IOException(message, exception);
+        }
     }
 
     public override int Read(Span<byte> buffer)

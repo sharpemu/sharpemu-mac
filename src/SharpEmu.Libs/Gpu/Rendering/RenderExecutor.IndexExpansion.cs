@@ -57,11 +57,6 @@ public sealed partial class RenderExecutor
     private ReadOnlySpan<uint> TriangulateFansScratch(GuestPrimitiveType type, ReadOnlySpan<uint> vertices, uint? restartIndex,
         bool lastProvoking)
     {
-        if (type == GuestPrimitiveType.QuadListLegacy && (vertices.Length & 0x3) != 0)
-        {
-            throw _host.Fatal($"A legacy quad list count is not a multiple of four: count={vertices.Length}.");
-        }
-
         var capacity = IndexExpansion.MaxTriangleListCount(type, vertices.Length);
         var output = IndexExpansionScratch.Current.List(capacity).AsSpan(0, capacity);
         var written = IndexExpansion.TriangulateFans(type, vertices, restartIndex, output, lastProvoking);
@@ -156,8 +151,7 @@ internal static class IndexExpansion
     /// next index starting a new one. A polygon is one fan. Each quad of a quad list is a fan of its own
     /// four vertices, as upstream draws it (a four-vertex VK triangle fan per quad): (q1, q2, q0) and
     /// (q2, q3, q0), whose first-mode provoking vertices are q1 and q2. Returns the index count written;
-    /// the destination holds <see cref="MaxTriangleListCount"/> indices, and a quad count that is not
-    /// a whole number of quads is the caller's to refuse.
+    /// the destination holds <see cref="MaxTriangleListCount"/> indices. An incomplete last quad is dropped.
     /// With <paramref name="lastProvoking"/> (PA_SU_SC_MODE_CNTL.PROVOKING_VTX_LAST) a fan triangle is listed as
     /// (v[0], v[i+1], v[i+2]): the same winding, with the vertex the last mode names for a fan (v[i+2], as
     /// VK_EXT_provoking_vertex's last mode and upstream's native fans have it) last, where a host's last-vertex rule for

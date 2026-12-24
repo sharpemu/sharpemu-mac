@@ -240,7 +240,7 @@ public static partial class Gen5MslTranslator
             if (intClamp)
             {
                 if (instruction.Opcode is "VMulU32U24" or "VMulI32I24" or "VMadU32U24" or "VMadI32I24" or
-                    "VSadU32" or "VMadU64U32" or "VMadI64I32" or
+                    "VSadU8" or "VSadHiU8" or "VSadU16" or "VSadU32" or "VMadU64U32" or "VMadI64I32" or
                     "VMsadU8" or "VQsadPkU16U8" or "VMqsadPkU16U8" or "VMqsadU32U8")
                 {
                     error = $"{instruction.Opcode}: clamped integer results are not supported";
@@ -450,7 +450,7 @@ public static partial class Gen5MslTranslator
                 "VMulHiI32I24" => EmitSignedMultiplyHigh24(instruction),
                 "VDot4cI32I8" => EmitDot4cI32I8(instruction, destination),
                 "VLerpU8" => EmitLerpU8(instruction),
-                "VMsadU8" => EmitMsadU8(instruction),
+                "VSadU8" or "VSadHiU8" or "VMsadU8" => EmitSadU8(instruction),
                 "VPermB32" => EmitPermB32(instruction),
                 "VMulLoU16" or "VMadU16" or "VMadI16" or "VMadI32I16" or
                     "VMin3I16" or "VMin3U16" or "VMax3I16" or "VMax3U16" or "VMed3I16" or "VMed3U16" =>
@@ -465,6 +465,7 @@ public static partial class Gen5MslTranslator
                     $"(({RawSource(instruction, 0)}) + ({RawSource(instruction, 1)}) + ({RawSource(instruction, 2)}))",
                 "VXadU32" =>
                     $"((({RawSource(instruction, 0)}) ^ ({RawSource(instruction, 1)})) + ({RawSource(instruction, 2)}))",
+                "VSadU16" => EmitSadU16(instruction),
                 "VSadU32" =>
                     $"((max({RawSource(instruction, 0)}, {RawSource(instruction, 1)}) - min({RawSource(instruction, 0)}, {RawSource(instruction, 1)})) + ({RawSource(instruction, 2)}))",
                 "VAddLshlU32" =>
