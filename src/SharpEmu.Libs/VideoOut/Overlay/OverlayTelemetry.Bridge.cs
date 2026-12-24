@@ -95,13 +95,10 @@ public static partial class OverlayTelemetry
                 return;
             }
 
-            var thread = new Thread(GuestLoop)
-            {
-                IsBackground = true,
-                Name = "SharpEmu overlay bridge",
-                Priority = ThreadPriority.BelowNormal,
-            };
-            thread.Start();
+            // A collection stops every thread first, and one that was displaced in managed code holds it up until it runs
+            // again. So this one runs at the class of the game's threads, though nothing waits for what it does.
+            _ = SharpEmu.HLE.Host.HostHelperThread.Start("SharpEmu overlay bridge", 1024 * 1024, GuestLoop,
+                SharpEmu.HLE.Host.HostThreadQos.UserInitiated, ThreadPriority.BelowNormal);
         }
 
         private static unsafe void GuestLoop()
