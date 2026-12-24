@@ -87,9 +87,9 @@ public sealed class HostPreciseClockTimerTests
     // in twenty tells the two apart.
     private static void AssertPunctual(Action<long> sleepUntil)
     {
-        if (!HostPreciseClock.IsPrecise || !HostPreciseClock.CriticalTimersEnabled(Environment.GetEnvironmentVariable("SHARPEMU_MACOS_PRECISE_SLEEP")))
+        if (!HostPreciseClock.IsPrecise)
         {
-            return;
+            return; // Not macOS. SHARPEMU_MACOS_PRECISE_SLEEP=0 fails this test, as it should.
         }
 
         var best = double.MaxValue;
