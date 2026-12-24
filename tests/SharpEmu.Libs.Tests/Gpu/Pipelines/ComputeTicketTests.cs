@@ -368,6 +368,14 @@ public sealed class ComputeTicketTests
             runner.Host.OnDispatch = () =>
             {
                 peakLead = Math.Max(peakLead, tickets.LeadCount);
+                if (tickets.LeadCount != 0)
+                {
+                    // Every worker holds a ticket before its pair is dropped. One whose thread starts later than that finds
+                    // only dropped tickets, which it recycles without starting.
+                    Assert.True(SpinWait.SpinUntil(
+                        () => Volatile.Read(ref started) >= Math.Min(Interlocked.Read(ref tickets.Requested), ComputeTickets.WorkerCount), TimeSpan.FromSeconds(30)));
+                }
+
                 var program = cache.GetComputeProgram(banks, Initiator, 1, 1, 1);
                 Assert.Equal(++dispatched, program.Input.Stage.Resources.UserData[0]);
             };
