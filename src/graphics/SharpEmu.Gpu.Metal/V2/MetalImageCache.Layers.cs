@@ -148,18 +148,60 @@ internal sealed partial class MetalImageCache
         return true;
     }
 
+    // One unmap over several mappings is told mapping by mapping before the first view goes away, so a layer told of
+    // earlier still counts as mapped: what the guest unmapped is asked too.
     private bool HoldsMappedLayerOutside(MetalCachedImage image, uint first, uint last)
     {
-        for (var layer = 0u; layer < image.Description.Resources.Layers; layer++)
+        lock (_guestUnmappedGate)
         {
-            if ((layer < first || layer > last) &&
-                ResidentImageBacking.IsMapped(_backing, image.Description.Data.Address + (layer * image.LayerBytes), 1))
+            for (var layer = 0u; layer < image.Description.Resources.Layers; layer++)
             {
-                return true;
+                var address = image.Description.Data.Address + (layer * image.LayerBytes);
+                if ((layer < first || layer > last) && ResidentImageBacking.IsMapped(_backing, address, 1) &&
+                    !_guestUnmapped.Contains(address, 1))
+                {
+                    return true;
+                }
             }
         }
 
         return false;
+    }
+
+    // The guest mapped some layers of an array the GPU wrote: they hold what guest memory holds now, and the texture alone
+    // holds the rest. The unmap's counterpart (TryKeepOtherLayersLocked), under its conditions. Caller holds the lock.
+    private bool TryTakeMappedLayersLocked(MetalCachedImage image, ulong address, ulong size)
+    {
+        if (!TakesMappedLayers(image, address, size, out var first, out var last))
+        {
+            return false;
+        }
+
+        TakeLayersLocked(image, first, last);
+        Interlocked.Increment(ref _layerStores);
+        return true;
+    }
+
+    private bool TakesMappedLayers(MetalCachedImage image, ulong address, ulong size, out uint first, out uint last)
+    {
+        first = last = 0;
+        return image.IsGpuModified && CanTakeLayers(image) && image.TryGetLayers(address, size, out first, out last) &&
+            image.CanAddStaleRun(first * image.LayerBytes, (last + 1) * image.LayerBytes);
+    }
+
+    // Whether everything the GPU wrote over a range the guest mapped stays in its textures: then nothing has to reach guest
+    // memory first, which the GPU worker, where a mapping is told, cannot wait for. Caller holds the lock.
+    private bool KeepsGpuWritesOverMappedLocked(ulong address, ulong size)
+    {
+        foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: true))
+        {
+            if (_slots.TryGet(imageIdentifier) is { IsGpuModified: true } image && !TakesMappedLayers(image, address, size, out _, out _))
+            {
+                return false;
+            }
+        }
+
+        return !(MayHaveStencilPlane(address, size) && OwesStencilPlaneInRangeLocked(address, size));
     }
 
     // The refresh of an array stale over some of its layers: those alone, however many. An array in partially resident

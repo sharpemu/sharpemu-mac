@@ -43,6 +43,12 @@ public sealed class GuestGpuMemoryTests
             return ImageHandles;
         }
 
+        bool IGuestImageStore.MarkMapped(ulong address, ulong size)
+        {
+            Calls.Add($"image.mapped {address:X}+{size:X}");
+            return ImageHandles;
+        }
+
         public void Unregister(ulong address, ulong size) => Calls.Add($"image.unregister {address:X}+{size:X}");
 
         void IGuestBufferStore.EnsureDeviceAddressCoverage(ulong address, ulong size) =>
@@ -188,7 +194,7 @@ public sealed class GuestGpuMemoryTests
         Assert.True(_memory.Covers(frameBuffer, 0x4000));
         Assert.True(_memory.Covers(frameBuffer + 0x3FF8, 0x8));
         Assert.False(_memory.Covers(frameBuffer + 0x3FF8, 0x10));
-        Assert.Equal(new[] { "buffer.write 12FC0000000+4000", "image.write 12FC0000000+4000" }, _stores.Calls);
+        Assert.Equal(new[] { "buffer.write 12FC0000000+4000", "image.mapped 12FC0000000+4000" }, _stores.Calls);
 
         _stores.Calls.Clear();
         _memory.Unregister(frameBuffer, 0x4000);
@@ -205,7 +211,7 @@ public sealed class GuestGpuMemoryTests
         Assert.True(_memory.Covers(0x11000, 0x8));
         Assert.False(_memory.Covers(0x13FF8, 0x10));
         Assert.False(_memory.Covers(TrackerLayout.SpaceBytes, 0x8));
-        Assert.Equal(new[] { "buffer.write 10000+4000", "image.write 10000+4000" }, _stores.Calls);
+        Assert.Equal(new[] { "buffer.write 10000+4000", "image.mapped 10000+4000" }, _stores.Calls);
 
         _stores.Calls.Clear();
         _memory.Unregister(0x10000, 0x4000);
@@ -525,7 +531,7 @@ public sealed class GuestGpuMemoryTests
         _memory.Register(0x20000, 0x2000, ReadWrite);
 
         Assert.Equal(1, queue.Posts);
-        Assert.Equal(new[] { "buffer.write 20000+2000", "image.write 20000+2000" }, _stores.Calls);
+        Assert.Equal(new[] { "buffer.write 20000+2000", "image.mapped 20000+2000" }, _stores.Calls);
         Assert.Empty(scheduler.Calls);
         _memory.AttachGpuQueue(null, null);
         _memory.Dispose();

@@ -240,6 +240,70 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
         Assert.Equal(0, rig.Pages.LiveWriteWatches);
     }
 
+    // The mapping is told on the GPU worker, which cannot wait for a writeback: what the GPU wrote into the other layers
+    // stays in the texture. The whole array was reloaded from guest memory, which never had it.
+    [Theory]
+    [InlineData(ArrayKind.Color, false)]
+    [InlineData(ArrayKind.Color, true)]
+    [InlineData(ArrayKind.DepthTexture, false)]
+    [InlineData(ArrayKind.DepthTarget, false)]
+    public void MappingALayerBackKeepsWhatTheGpuWroteIntoTheOthers(ArrayKind kind, bool sparseTexture)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value, 4 * LayerBytes, sparseTexture, partlyResident: true);
+        for (var layer = 0u; layer < 4; layer++)
+        {
+            rig.Map(layer * LayerBytes, Filled(Quarter, LayerBytes));
+        }
+
+        var identifier = rig.Acquire(Request(kind, ArrayAddress));
+        var image = rig.Cache.GetImage(identifier);
+        rig.Render(kind, 0, 3);
+        rig.Unmap(LayerBytes, LayerBytes);
+        rig.Map(LayerBytes, Filled(Eighth, LayerBytes));
+        Assert.True(image.IsGpuModified);
+        Assert.Equal(identifier, rig.Acquire(Request(kind, ArrayAddress)));
+        AssertLayers(rig, image, Rendered, Eighth, Quarter, Rendered);
+
+        // Without an unmap before it, over a layer the GPU wrote: that one is the guest's now.
+        rig.Map(3 * LayerBytes, Filled(Half, LayerBytes));
+        Assert.Equal(identifier, rig.Acquire(Request(kind, ArrayAddress)));
+        AssertLayers(rig, image, Rendered, Eighth, Quarter, Half);
+        Assert.Equal(0, rig.Cache.StorePublishCounts.Fallbacks);
+    }
+
+    // Each mapping is told while the views of all of them are still there, so every other layer looked mapped and the array
+    // stayed for good.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OneUnmapOverTheMappingsOfAllLayersReleasesTheArray(bool rendered)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value, 4 * LayerBytes, partlyResident: true);
+        for (var layer = 0u; layer < 4; layer++)
+        {
+            rig.Map(layer * LayerBytes, Filled(Quarter, LayerBytes));
+        }
+
+        var image = rig.Cache.GetImage(rig.Acquire(Request(ArrayKind.Color, ArrayAddress)));
+        if (rendered)
+        {
+            rig.Render(ArrayKind.Color, 0, 3);
+        }
+
+        rig.Unmap((0, LayerBytes), (LayerBytes, LayerBytes));
+        Assert.True(image.Registered);
+        // Layer 1 is mapped again, so it holds the array once more.
+        rig.Map(LayerBytes, Filled(Eighth, LayerBytes));
+        rig.Unmap((2 * LayerBytes, LayerBytes), (3 * LayerBytes, LayerBytes));
+        Assert.True(image.Registered);
+        rig.Map(3 * LayerBytes, Filled(Half, LayerBytes));
+        rig.Unmap((LayerBytes, LayerBytes), (3 * LayerBytes, LayerBytes));
+        Assert.False(image.Registered);
+        Assert.Equal(0, rig.Pages.LiveWriteWatches);
+    }
+
     [Theory]
     [InlineData(ArrayKind.Color, false)]
     [InlineData(ArrayKind.Color, true)]
@@ -463,12 +527,22 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
         }
 
         // As the guest's memory manager reports it: before the views go away, then the images over them.
-        public void Unmap(ulong offset, ulong size)
+        public void Unmap(ulong offset, ulong size) => Unmap((offset, size));
+
+        // One unmap over several mappings: every mapping is reported before the first view goes away.
+        public void Unmap(params (ulong Offset, ulong Size)[] mappings)
         {
             IGuestImageStore images = Cache;
-            images.NoteBackingUnmapped(ArrayAddress + offset, size);
-            images.Unregister(ArrayAddress + offset, size);
-            _backing.SetMapped(ArrayAddress + offset, size, mapped: false);
+            foreach (var (offset, size) in mappings)
+            {
+                images.NoteBackingUnmapped(ArrayAddress + offset, size);
+                images.Unregister(ArrayAddress + offset, size);
+            }
+
+            foreach (var (offset, size) in mappings)
+            {
+                _backing.SetMapped(ArrayAddress + offset, size, mapped: false);
+            }
         }
 
         public void Map(ulong offset, byte[] contents)
@@ -477,7 +551,7 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
             var address = ArrayAddress + offset;
             _backing.SetMapped(address, (ulong)contents.Length, mapped: true);
             images.NoteMapped(address, (ulong)contents.Length);
-            _ = images.MarkCpuWrite(address, (ulong)contents.Length);
+            _ = images.MarkMapped(address, (ulong)contents.Length);
             Write(address, contents);
         }
 
