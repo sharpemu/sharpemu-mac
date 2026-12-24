@@ -10,7 +10,7 @@ namespace SharpEmu.Libs;
 /// High-resolution host sleeps for guest pacing. <see cref="Thread.Sleep(int)"/>
 /// routinely overshoots by a scheduler quantum, which turns per-frame waits
 /// (flip pacing, usleep-based game loops) into a hard frame-rate cap. On macOS
-/// these are absolute-deadline <c>mach_wait_until</c> waits
+/// these are absolute-deadline waits on an uncoalesced kernel timer
 /// (<see cref="HostPreciseClock"/>) that burn no CPU, as do Linux's absolute-deadline
 /// <c>clock_nanosleep</c> waits; elsewhere (or with SHARPEMU_LINUX_PRECISE_SLEEP=0) they sleep coarsely
 /// for the bulk of the interval and yield-spin the remainder so wakeups land
