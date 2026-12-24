@@ -55,7 +55,7 @@ public sealed unsafe partial class MetalImageBudgetTests
     {
         IGuestImageStore images = rig.Cache;
         images.NoteMapped(address, size);
-        _ = images.MarkCpuWrite(address, size);
+        _ = images.MarkMapped(address, size);
     }
 
     private static byte[] Filled(ulong size, byte value)

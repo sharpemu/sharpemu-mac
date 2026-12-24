@@ -794,7 +794,7 @@ public sealed class GuestGpuMemory : IDisposable
         Interlocked.Increment(ref _mappedContentInvalidations);
         Images?.NoteMapped(address, size);
         var buffers = Buffers?.MarkCpuWrite(address, size) ?? false;
-        var images = Images?.MarkCpuWrite(address, size) ?? false;
+        var images = Images?.MarkMapped(address, size) ?? false;
         if (buffers || images)
         {
             Interlocked.Increment(ref _mappedContentOwned);

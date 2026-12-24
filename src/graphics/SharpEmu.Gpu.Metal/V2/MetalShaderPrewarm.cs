@@ -1184,9 +1184,11 @@ internal static class MetalShaderPrewarm
     /// A recorded compute program translated as the live host translates it: the compile flags the host answers
     /// (MetalRenderHost.Prewarm*) and its stable image budget (MetalStableImageLimits.Of of the same device), so the
     /// plan admits stable image bindings exactly when the session's did and the recorded specialization applies.
+    /// <paramref name="prepared"/> keeps the decoded program and its resource plan for the session's first use of it
+    /// (<see cref="ShaderPrewarmList.Prepared"/>), which then neither decodes nor plans it again; null keeps nothing.
     /// </summary>
     internal static bool TryCompileCompute(ComputePrewarmRecord record, ShaderCodeCapture code, IGuestGpuBackend compiler,
-        SharpEmu.ShaderCompiler.Resources.StableImageDescriptorLimits stableImageLimits,
+        SharpEmu.ShaderCompiler.Resources.StableImageDescriptorLimits stableImageLimits, PreparedComputePrograms? prepared,
         out IGuestCompiledShader? compiled, out string error) =>
         ShaderPrewarmCompiler.TryCompilePrewarm(
             record,
@@ -1206,7 +1208,8 @@ internal static class MetalShaderPrewarm
             maxComputeSharedMemoryBytes: SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.MaxComputeSharedMemoryBytes,
             // As the live dispatch plans it (IShaderPipelineHost.SupportsBindlessHeap): a linked record holds the
             // heap policy it was linked with and is refused under another.
-            bindlessHeap: MetalRenderHost.BindlessHeapEnabled);
+            bindlessHeap: MetalRenderHost.BindlessHeapEnabled,
+            prepared: prepared);
 
     // False when a stop turned the record away before its compile: it is not done, and the next start takes it.
     private static bool PrewarmComputePipeline(
@@ -1216,7 +1219,7 @@ internal static class MetalShaderPrewarm
         nint device,
         bool backgroundLinked = false)
     {
-        if (!TryCompileCompute(record, code, compiler, MetalStableImageLimits.Of(device), out var compiled, out var error))
+        if (!TryCompileCompute(record, code, compiler, MetalStableImageLimits.Of(device), List?.Prepared, out var compiled, out var error))
         {
             NoteComputeRefusal(record, error);
             return true;
@@ -1409,7 +1412,9 @@ internal static class MetalShaderPrewarm
             $"graphics_stale={Volatile.Read(ref _graphicsStale)} compute_stale={Volatile.Read(ref _computeStale)} " +
             $"ms={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} " +
             $"yielded_ms={Interlocked.Read(ref _yieldedTicks) * 1000 / Stopwatch.Frequency} " +
-            $"runtime_compute_modules={runtime.Count} matched={matched}";
+            $"runtime_compute_modules={runtime.Count} matched={matched} " +
+            // What the session has not used yet of the plans kept for its first uses.
+            $"prepared={list.Prepared.Count} prepared_mb={list.Prepared.RetainedBytes >> 20}";
         if (Precompile.HoldsUntilComplete)
         {
             // The library list compiles to completion before the guest goes, or the session closes; with linked records

@@ -144,14 +144,19 @@ public static class GuestThreadQosPolicy
             $"[SCHED][QOS] thread={name} class={qos} ok={ok}{(ok ? string.Empty : $" errno={errno}")}{suffix}");
     }
 
+    /// <summary>What a thread created without a priority of its own gets.</summary>
+    public const int DefaultGuestPriority = 700;
+
     private static readonly bool s_priorityQos =
         Environment.GetEnvironmentVariable("SHARPEMU_GUEST_PRIORITY_QOS") != "0";
 
     /// <summary>
     /// The class a new guest thread executor gets from its guest priority when no name rule
     /// matches (Orbis: 256 highest .. 767 lowest, 700 is the usual default). High-priority
-    /// threads (audio, render, input; priority 256-300) start USER_INTERACTIVE, priorities
-    /// 301-599 USER_INITIATED; everything else keeps the runtime's class. Only ever raises,
+    /// threads (audio, render, input; priority 256-300) start USER_INTERACTIVE, everything down to
+    /// the usual default USER_INITIATED: at the runtime's class they share the processor evenly
+    /// with every build or indexer the Mac runs beside the title. Threads the title itself puts
+    /// below the default keep the runtime's class. Only ever raises,
     /// never demotes a thread below the runtime's default. The class is fixed
     /// at thread creation (a CoreCLR-created thread cannot change class later), so a later
     /// scePthreadSetprio does not move it. SHARPEMU_GUEST_PRIORITY_QOS=0 disables.
@@ -170,7 +175,7 @@ public static class GuestThreadQosPolicy
             return true;
         }
 
-        if (priority < 600)
+        if (priority <= DefaultGuestPriority)
         {
             qos = HostThreadQos.UserInitiated;
             return true;
@@ -187,13 +192,22 @@ public static class GuestThreadQosPolicy
         return rules is not null && !string.IsNullOrEmpty(name) && TryResolve(rules, name, out qos);
     }
 
-    /// <summary>Verifies and logs the class of a thread created with <see cref="HostQosThread"/>;
-    /// call from that thread.</summary>
+    /// <summary>
+    /// Verifies the class of a thread created with <see cref="HostQosThread"/>; call from that thread. Logs it where a
+    /// name rule asked for a class, and always when the thread did not get its class.
+    /// </summary>
     public static void LogNativeThreadStart(string name, HostThreadQos qos)
     {
-        var actual = HostThreadQualityOfService.GetCurrentThreadClassForDiagnostics();
-        LogApply(name, qos, actual == HostThreadQualityOfService.ToDarwinClass(qos), 0, " (native thread)");
+        var ok = HostThreadQualityOfService.GetCurrentThreadClassForDiagnostics() == HostThreadQualityOfService.ToDarwinClass(qos);
+        if (!ok || s_rules is not null)
+        {
+            LogApply(name, qos, ok, 0, " (native thread)");
+        }
     }
+
+    /// <summary>The class a guest thread starts at: a name rule's, else its priority's; null for the runtime's own.</summary>
+    public static HostThreadQos? ClassForGuestThread(string? name, int guestPriority) =>
+        TryGetClassForNewThread(name, out var qos) || TryGetClassForGuestPriority(guestPriority, out qos) ? qos : null;
 
     /// <summary>
     /// A rename aimed at <paramref name="targetHandle"/>. Self-renames apply now;

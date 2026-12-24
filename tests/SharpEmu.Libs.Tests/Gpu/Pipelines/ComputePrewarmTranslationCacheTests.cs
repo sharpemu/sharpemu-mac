@@ -82,6 +82,101 @@ public sealed class ComputePrewarmTranslationCacheTests : IDisposable
         Assert.Single(CacheEntries());
     }
 
+    [Fact]
+    public void ASessionTakesThePreparedProgramOnce()
+    {
+        var (record, code) = RecordedComputeProgram();
+        TranslationDiskCache.UseGameFolder(Path.Combine(_directory, "translations"), "test-stamp");
+        using var list = ShaderPrewarmList.Open(_directory) ?? throw new InvalidOperationException("The list did not reopen.");
+        Assert.True(ShaderProgramCache.TryCompilePrewarm(record, code, new FakeShaderCompiler(Translate), false, true, false,
+            out _, out _, out var error, prepared: list.Prepared), error);
+        Assert.Equal(1, list.Prepared.Count);
+        Session(list);
+
+        Assert.Equal(0, list.Prepared.Count);
+        Assert.Equal(0, list.Prepared.RetainedBytes);
+        Assert.Single(CacheEntries());
+        Session(list);
+        Assert.Single(CacheEntries());
+    }
+
+    [Fact]
+    public void ProgramsPastTheByteLimitAreNotKept()
+    {
+        var (record, code) = RecordedComputeProgram();
+        TranslationDiskCache.UseGameFolder(Path.Combine(_directory, "translations"), "test-stamp");
+        var prepared = new PreparedComputePrograms(retainedByteLimit: 1);
+
+        Assert.True(ShaderProgramCache.TryCompilePrewarm(record, code, new FakeShaderCompiler(Translate), false, true, false,
+            out _, out _, out var error, prepared: prepared), error);
+
+        Assert.Equal(0, prepared.Count);
+        Assert.Equal(0, prepared.RetainedBytes);
+    }
+
+    [Fact]
+    public void ASessionWithOtherThreadCountsLeavesThePreparedProgram()
+    {
+        var (record, code) = RecordedComputeProgram();
+        TranslationDiskCache.UseGameFolder(Path.Combine(_directory, "translations"), "test-stamp");
+        using var list = ShaderPrewarmList.Open(_directory) ?? throw new InvalidOperationException("The list did not reopen.");
+        Assert.True(ShaderProgramCache.TryCompilePrewarm(record, code, new FakeShaderCompiler(Translate), false, true, false,
+            out _, out _, out var error, prepared: list.Prepared), error);
+
+        Session(list, threadsX: 32);
+
+        Assert.Equal(1, list.Prepared.Count);
+        Assert.Equal(2, CacheEntries().Length);
+    }
+
+    // The Metal prewarm (MetalShaderPrewarm.TryCompileCompute, as its workers call it) keeps the program and its plan for a
+    // session whose host answers what MetalRenderHost answers, and the session's own request has the key the prewarm stored
+    // the translation under: the first session takes the program and translates nothing, and one that plans for itself
+    // finds the same entry.
+    [Fact]
+    public void ASessionOnMetalTakesTheProgramTheMetalPrewarmPrepared()
+    {
+        var limits = MetalStableImagePrewarmTests.MetalLimits;
+        void AnswerAsMetal(FakePipelineHost host)
+        {
+            host.ComputeImageDescriptorLimits = limits;
+            host.GraphicsImageDescriptorLimits = limits;
+            host.MaxComputeSharedMemoryBytes = SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.MaxComputeSharedMemoryBytes;
+            host.SupportsBindlessHeap = SharpEmu.Gpu.Metal.V2.MetalRenderHost.BindlessHeapEnabled;
+            host.ShaderSignedZeroInfNanPreserveFloat32Supported = SharpEmu.Gpu.Metal.V2.MetalRenderHost.PrewarmSignedZeroInfNanPreserve;
+            host.RuntimeImageSwizzlesSupported = SharpEmu.Gpu.Metal.V2.MetalRenderHost.PrewarmRuntimeImageSwizzles;
+            host.NonUniformSampledImageIndexingEnabled = SharpEmu.Gpu.Metal.V2.MetalRenderHost.PrewarmNonUniformSampledImageIndexing;
+        }
+
+        var (record, code) = RecordedComputeProgram(AnswerAsMetal);
+        TranslationDiskCache.UseGameFolder(Path.Combine(_directory, "translations"), "test-stamp");
+        using var list = ShaderPrewarmList.Open(_directory) ?? throw new InvalidOperationException("The list did not reopen.");
+        Assert.True(SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.TryCompileCompute(record, code, new FakeShaderCompiler(Translate), limits,
+            list.Prepared, out _, out var error), error);
+        Assert.Equal(1, list.Prepared.Count);
+        Assert.Single(CacheEntries());
+
+        Session(list, answer: AnswerAsMetal);
+        Assert.Equal(0, list.Prepared.Count);
+        Assert.Single(CacheEntries());
+
+        Session(list, answer: AnswerAsMetal);
+        Assert.Single(CacheEntries());
+    }
+
+    private static void Session(ShaderPrewarmList list, uint threadsX = 64, Action<FakePipelineHost>? answer = null)
+    {
+        var guest = new PipelineTestGuest(Translate);
+        guest.Host.ShaderPrewarm = list;
+        answer?.Invoke(guest.Host);
+        guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.FormatLoadProgram);
+        var cursor = 0u;
+        guest.Programs.GetOrCompile(
+            guest.Source(CodeAddress, ShaderStage.Compute,
+                PipelineTestGuest.BufferDescriptor(BufferAddress, 4, 64, BufferDescriptorWords.Format32UInt)),
+            PipelineTestGuest.ComputeOptions(threadsX: threadsX), ref cursor, out _);
+    }
+
     private const ulong LinkedCaller = PipelineTestGuest.MemoryBase + 0x1000;
     private const ulong LinkedTable = PipelineTestGuest.MemoryBase + 0x10000;
     private const ulong LinkedCallee = PipelineTestGuest.MemoryBase + 0x20000;
@@ -123,12 +218,13 @@ public sealed class ComputePrewarmTranslationCacheTests : IDisposable
         return shader.Spirv;
     }
 
-    private (ComputePrewarmRecord Record, ShaderCodeCapture Code) RecordedComputeProgram()
+    private (ComputePrewarmRecord Record, ShaderCodeCapture Code) RecordedComputeProgram(Action<FakePipelineHost>? answer = null)
     {
         using (var list = ShaderPrewarmList.Open(_directory) ?? throw new InvalidOperationException("The list did not open."))
         {
             var guest = new PipelineTestGuest(Translate);
             guest.Host.ShaderPrewarm = list;
+            answer?.Invoke(guest.Host);
             guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.FormatLoadProgram);
             var cursor = 0u;
             guest.Programs.GetOrCompile(

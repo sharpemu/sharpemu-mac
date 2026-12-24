@@ -24,6 +24,10 @@ public interface IGuestImageStore
     // The guest mapped the range (again), before its contents are marked written.
     void NoteMapped(ulong address, ulong size) { }
 
+    // The range holds what the guest mapped there, whatever images over it held. Unlike a store, nothing the GPU wrote has
+    // to reach guest memory first: the mapping replaced it.
+    bool MarkMapped(ulong address, ulong size) => MarkCpuWrite(address, size);
+
     // Part of an unmap that was registered (mapped), before Unregister and before its views go away.
     void NoteBackingUnmapped(ulong address, ulong size) { }
 }

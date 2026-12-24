@@ -102,6 +102,8 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
     // Off as on Metal (IShaderPipelineHost.RuntimeImageSwizzlesSupported); a test of the Vulkan plan turns it on.
     public bool RuntimeImageSwizzlesSupported { get; set; }
 
+    public bool NonUniformSampledImageIndexingEnabled { get; set; }
+
     public bool PixelSubgroupArithmetic { get; set; }
 
     public RenderHostLimits Limits => new(16384, 16384, 16384, 16384);

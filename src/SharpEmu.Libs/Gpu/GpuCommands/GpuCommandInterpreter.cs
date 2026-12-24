@@ -250,7 +250,8 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
     }
 
     private readonly IndirectArgumentWindow _indirectArguments;
-    internal IndirectArgumentWindow? IndirectArguments => ReferenceEquals(_packetHandlers, PacketDispatchTable.Opcodes) &&
+    internal bool RunsNativeCommands => ReferenceEquals(_packetHandlers, PacketDispatchTable.Opcodes);
+    internal IndirectArgumentWindow? IndirectArguments => RunsNativeCommands &&
         _host.IndirectArgumentWrites is not null ? _indirectArguments : null;
 
     public int QueueId { get; }
@@ -480,13 +481,14 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
         _runs = _host.DispatchRuns;
         try
         {
-            var native = ReferenceEquals(_packetHandlers, PacketDispatchTable.Opcodes);
+            var native = RunsNativeCommands;
             if (native) _commandStamps.Begin(TypedRegisters);
             // The per-packet diagnostics need every packet to go through the general loop. With packet blocks on, the root
             // comes from the submit-time copy only when blocks would serve it from there too.
             var direct = native && QueueId == 0 && !RenderPhaseProfile.Enabled && !Diagnostics.PacketHandlerTally.Enabled &&
                 !PacketProfile.Enabled && !CommandStreamQueue.TraceBoundaryWaits && !CommandProcessorWriteHistory.Reuse &&
-                (ServeRootFromCopy || !UsePacketBlocks) && !commandBytes.IsEmpty &&
+                (ServeRootFromCopy || !UsePacketBlocks) &&
+                !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoDirectPackets) && !commandBytes.IsEmpty &&
                 (ulong)commandBytes.Length == (ulong)dwordCount * sizeof(uint) && address <= ulong.MaxValue - (ulong)commandBytes.Length;
             RunPackets(execution, 0, direct ? MemoryMarshal.Cast<byte, uint>(commandBytes.Span) : default);
         }

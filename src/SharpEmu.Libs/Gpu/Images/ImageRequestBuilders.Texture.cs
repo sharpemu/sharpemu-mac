@@ -463,6 +463,13 @@ public static partial class ImageRequestBuilders
             throw InvalidDescriptor($"The texture format does not exist: address=0x{address:X16} format={(uint)format}.");
         }
 
+        // One the console has: the caller that lets a slot bind as null logs the words and this reason, so the missing
+        // picture has a name.
+        if (GuestPixelFormats.HostFormat(GuestPixelFormats.RemapTextureFormat(format)) == GpuFormat.Undefined)
+        {
+            throw InvalidDescriptor($"The guest texture format has no host format: format={(uint)format}.");
+        }
+
         var surfaceFormat = GuestSurfaceFormats.SurfaceFormat(format);
         var shaderConversion = surfaceFormat.ConversionFormat != GuestPixelFormat.Invalid;
         var volume = type == GuestImageType.Color3D;

@@ -82,8 +82,8 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
             SingleWriter = true,
         });
 
-    private readonly Thread _worker;
-    private readonly Thread _scheduler;
+    private readonly SharpEmu.HLE.Host.HostHelperThread _worker;
+    private readonly SharpEmu.HLE.Host.HostHelperThread _scheduler;
 
     // Cancelled on Dispose so both loops stop within one access unit; disposed only after both have joined.
     private readonly CancellationTokenSource _workerCts = new();
@@ -103,18 +103,10 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
         _codecContext = codecContext;
         _frame = frame;
         _packet = packet;
-        _worker = new Thread(WorkerLoop)
-        {
-            IsBackground = true,
-            Name = "SharpEmu Videodec2 Worker",
-        };
-        _scheduler = new Thread(SchedulerLoop)
-        {
-            IsBackground = true,
-            Name = "SharpEmu Videodec2 Scheduler",
-        };
-        _worker.Start();
-        _scheduler.Start();
+        _worker = SharpEmu.HLE.Host.HostHelperThread.Start("SharpEmu Videodec2 Worker", 2 * 1024 * 1024, WorkerLoop,
+            SharpEmu.HLE.Host.HostThreadQos.UserInitiated);
+        _scheduler = SharpEmu.HLE.Host.HostHelperThread.Start("SharpEmu Videodec2 Scheduler", 1024 * 1024, SchedulerLoop,
+            SharpEmu.HLE.Host.HostThreadQos.UserInitiated);
     }
 
     /// <summary>Opens a new H.264 session, or null if FFmpeg is unavailable or the decoder couldn't open.</summary>
@@ -905,8 +897,8 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
         _workChannel.Writer.TryComplete();
         _frameQueue.Writer.TryComplete();
         _workerCts.Cancel();
-        _worker.Join();
-        _scheduler.Join();
+        _worker.Join(Timeout.InfiniteTimeSpan);
+        _scheduler.Join(Timeout.InfiniteTimeSpan);
         _workerCts.Dispose();
 
         lock (_gate)

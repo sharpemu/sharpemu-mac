@@ -237,6 +237,10 @@ public static class LiveSwitches
     // A GPU-written image publishes only what the loss of part of it needs (MetalImageCache.ReplacedRuns.cs).
     public static readonly LiveSwitch ReplacedRuns = Add(Flag("SHARPEMU_METAL_V2_REPLACED_RUNS"));
 
+    // A guest store into a big array image, or an unmap of some of its layers, costs those layers and not the array
+    // (MetalImageCache.Layers.cs).
+    public static readonly LiveSwitch LayerTracking = Add(Flag("SHARPEMU_METAL_V2_LAYER_TRACKING"));
+
     // A write over part of an image laid out differently does not take that image's bytes
     // (MetalImageCache.AliasNoise.cs).
     public static readonly LiveSwitch AliasNoiseRuns = Add(Flag("SHARPEMU_METAL_V2_ALIAS_NOISE_RUNS"));
@@ -283,6 +287,10 @@ public static class LiveSwitches
 
     // A draw with other buffers or another table than the sealed one replays with them bound again (MetalRenderHost.Replay.cs).
     public static readonly LiveSwitch DrawBufferReplay = Add(Flag("SHARPEMU_METAL_V2_DRAW_BUFFER_REPLAY"));
+
+    // A draw that repeats an earlier one's programs, images and samplers binds what was prepared for that one
+    // (DrawRecipes.RecipeMode order). Upstream's switch for its direct draws, which read it at start only.
+    public static readonly LiveSwitch DirectDraws = Add(Verified("SHARPEMU_DIRECT_DRAWS"));
 
     // Whether a mesh draw whose counts the GPU writes may run cached meshlets (MetalRenderHost.IndirectMeshlets.cs).
     public static readonly LiveSwitch IndirectMeshlets = Add(Flag("SHARPEMU_METAL_V2_INDIRECT_MESHLETS"));

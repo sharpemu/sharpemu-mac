@@ -976,6 +976,9 @@ internal static unsafe partial class VulkanVideoPresenter
         internal delegate* unmanaged<CommandBuffer, uint, uint, uint, void> _cmdDrawMeshTasks;
         private const string FragmentShaderBarycentricExtensionName = "VK_KHR_fragment_shader_barycentric";
         private const string Maintenance5ExtensionName = "VK_KHR_maintenance5";
+        private const string Maintenance7ExtensionName = "VK_KHR_maintenance7";
+        private const string NestedCommandBufferExtensionName = "VK_EXT_nested_command_buffer";
+        internal bool _supportsSecondaryScopes;
         // SHARPEMU_GPU_CHECKPOINTS=1: see GpuHangReport.
         private const string DeviceCheckpointsExtensionName = "VK_NV_device_diagnostic_checkpoints";
         private const string ImageViewMinLodExtensionName = "VK_EXT_image_view_min_lod";
@@ -1001,7 +1004,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var names = new List<string>();
             for (var index = 0; index < count; index++)
             {
-                if (SilkMarshal.PtrToString((nint)extensions[index]) is { } name)
+                if (SilkMarshal.PtrToString((nint)extensions[index]) is { } name and not (Maintenance7ExtensionName or NestedCommandBufferExtensionName))
                 {
                     names.Add(name);
                 }
@@ -1062,6 +1065,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _supportsFillModeNonSolid = supportedFeatures.FillModeNonSolid;
             _supportsTessellation = supportedFeatures.TessellationShader;
             _supportsPreciseOcclusion = supportedFeatures.OcclusionQueryPrecise;
+            var recordsStrands = SharpEmu.Libs.Agc.AgcExports.DirectDrawsEnabled && supportedFeatures.InheritedQueries;
             var sparseTable = SparseAddressTable.CanEnable(_vk, _physicalDevice, _queueFamilyIndex, supportedFeatures);
             var enabledFeatures = new PhysicalDeviceFeatures
             {
@@ -1072,6 +1076,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 FillModeNonSolid = supportedFeatures.FillModeNonSolid,
                 GeometryShader = supportedFeatures.GeometryShader,
                 OcclusionQueryPrecise = supportedFeatures.OcclusionQueryPrecise,
+                InheritedQueries = recordsStrands,
                 IndependentBlend = supportedFeatures.IndependentBlend,
                 DualSrcBlend = supportedFeatures.DualSrcBlend,
                 VertexPipelineStoresAndAtomics = supportedFeatures.VertexPipelineStoresAndAtomics,
@@ -1196,6 +1201,31 @@ internal static unsafe partial class VulkanVideoPresenter
                 _vk.GetPhysicalDeviceFeatures2(_physicalDevice, &maintenance5Query);
                 supportsMaintenance5 = maintenance5Features.Maintenance5;
             }
+
+            var maintenance7Features = new PhysicalDeviceMaintenance7FeaturesKHR
+            {
+                SType = StructureType.PhysicalDeviceMaintenance7FeaturesKhr,
+            };
+            var nestedCommandBufferFeatures = new PhysicalDeviceNestedCommandBufferFeaturesEXT
+            {
+                SType = StructureType.PhysicalDeviceNestedCommandBufferFeaturesExt,
+            };
+            string? secondaryScopesName = null;
+            if (recordsStrands && IsDeviceExtensionAvailable(Maintenance7ExtensionName))
+            {
+                var maintenance7Query = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &maintenance7Features };
+                _vk.GetPhysicalDeviceFeatures2(_physicalDevice, &maintenance7Query);
+                if (maintenance7Features.Maintenance7) secondaryScopesName = Maintenance7ExtensionName;
+            }
+
+            if (recordsStrands && secondaryScopesName is null && IsDeviceExtensionAvailable(NestedCommandBufferExtensionName))
+            {
+                var nestedQuery = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &nestedCommandBufferFeatures };
+                _vk.GetPhysicalDeviceFeatures2(_physicalDevice, &nestedQuery);
+                if (nestedCommandBufferFeatures.NestedCommandBufferRendering) secondaryScopesName = NestedCommandBufferExtensionName;
+            }
+
+            _supportsSecondaryScopes = secondaryScopesName is not null;
 
             var pipelineBinaryFeatures = new PhysicalDevicePipelineBinaryFeaturesKHR
             {
@@ -1529,6 +1559,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var stencilExportExtension = (byte*)SilkMarshal.StringToPtr("VK_EXT_shader_stencil_export");
             var viewportIndexLayerExtension = (byte*)SilkMarshal.StringToPtr("VK_EXT_shader_viewport_index_layer");
             var maintenance5Extension = (byte*)SilkMarshal.StringToPtr(Maintenance5ExtensionName);
+            var secondaryScopesExtension = secondaryScopesName is null ? null : (byte*)SilkMarshal.StringToPtr(secondaryScopesName);
             var imageViewMinLodExtension = (byte*)SilkMarshal.StringToPtr(ImageViewMinLodExtensionName);
             var fillRectangleExtension = (byte*)SilkMarshal.StringToPtr(FillRectangleExtensionName);
             var mixedSamplesExtension = _mixedSamplesExtensionName is null ? null : (byte*)SilkMarshal.StringToPtr(_mixedSamplesExtensionName);
@@ -1627,6 +1658,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (supportsMaintenance5)
                 {
                     extensions[extensionCount++] = maintenance5Extension;
+                }
+
+                if (secondaryScopesExtension is not null)
+                {
+                    extensions[extensionCount++] = secondaryScopesExtension;
                 }
 
                 if (_supportsPipelineBinaries)
@@ -1768,6 +1804,22 @@ internal static unsafe partial class VulkanVideoPresenter
                         PNext = renderingChain,
                     };
                     renderingChain = &maintenance5Features;
+                }
+                if (secondaryScopesName == Maintenance7ExtensionName)
+                {
+                    maintenance7Features.PNext = renderingChain;
+                    renderingChain = &maintenance7Features;
+                }
+                else if (secondaryScopesName is not null)
+                {
+                    nestedCommandBufferFeatures = new PhysicalDeviceNestedCommandBufferFeaturesEXT
+                    {
+                        SType = StructureType.PhysicalDeviceNestedCommandBufferFeaturesExt,
+                        NestedCommandBuffer = nestedCommandBufferFeatures.NestedCommandBuffer,
+                        NestedCommandBufferRendering = true,
+                        PNext = renderingChain,
+                    };
+                    renderingChain = &nestedCommandBufferFeatures;
                 }
                 if (_supportsPipelineBinaries)
                 {
@@ -2057,6 +2109,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
                 SilkMarshal.Free((nint)maintenance8Extension);
                 SilkMarshal.Free((nint)maintenance5Extension);
+                SilkMarshal.Free((nint)secondaryScopesExtension);
                 SilkMarshal.Free((nint)imageViewMinLodExtension);
                 SilkMarshal.Free((nint)unifiedImageLayoutsExtension);
                 SilkMarshal.Free((nint)fillRectangleExtension);

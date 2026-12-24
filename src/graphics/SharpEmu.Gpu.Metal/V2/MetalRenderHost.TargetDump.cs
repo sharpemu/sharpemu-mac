@@ -207,7 +207,7 @@ internal sealed partial class MetalRenderHost
         // or unrelated pictures read the wrong surface, which only the addresses tell.
         string StageImages(int stage)
         {
-            var bindings = _stageBindings[stage];
+            var bindings = DrawStage(stage);
             var images = new System.Text.StringBuilder();
             for (var index = 0; index < bindings.ImageCount && index < bindings.Textures.Length; index++)
             {
@@ -236,7 +236,7 @@ internal sealed partial class MetalRenderHost
 
         Console.Error.WriteLine($"[METAL-V2][DRAW]   #{_drawStateLines} ps_images{StageImages(StageFragment)}");
         // And what the vertex stage samples (a wind field, a height map), when it samples anything.
-        if (_stageBindings[StageVertex].ImageCount != 0)
+        if (DrawStage(StageVertex).ImageCount != 0)
         {
             Console.Error.WriteLine($"[METAL-V2][DRAW]   #{_drawStateLines} vs_images{StageImages(StageVertex)}");
         }

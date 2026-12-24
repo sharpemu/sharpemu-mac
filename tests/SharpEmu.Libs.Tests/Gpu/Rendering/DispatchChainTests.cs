@@ -167,9 +167,10 @@ public sealed class DispatchChainTests : IDisposable
         Assert.Equal(barriers, HazardBarriers);
     }
 
-    // The emulator itself orders images and the indirect arguments it reads before a dispatch's shaders run: the barrier
-    // stays when an earlier dispatch of the chain used either, and when the dispatch reads its arguments from bytes
-    // written in the chain, also in front of a dropped barrier.
+    // The emulator itself orders written images and the indirect arguments it reads before a dispatch's shaders run: the
+    // barrier stays when both dispatches use an image and one of them writes it, when an earlier dispatch of the chain read
+    // unguarded arguments, and when the dispatch reads its arguments from bytes written in the chain, also in front of a
+    // dropped barrier.
     [Theory]
     [InlineData("image")]
     [InlineData("arguments")]
@@ -182,9 +183,8 @@ public sealed class DispatchChainTests : IDisposable
         switch (earlier)
         {
             case "image":
-                DispatchStage(1, new(Program(ShaderStageKind.Compute, buffers: [Written], images: [new ImageResourceInfo(ImageResourceClass.Sampled, false)]),
-                    new ResourceSnapshot { Buffers = [a16], Images = [[0x0012_3400, 0, 0, 0, 0, 0, 0, 0]] }));
-                DispatchStage(2, reader);
+                DispatchStage(1, WithImage(Written, a16, written: true));
+                DispatchStage(2, WithImage(Read, a16, written: false));
                 break;
             case "arguments":
                 DispatchIndirect(1, Stage(Program(ShaderStageKind.Compute, buffers: [Written]), buffers: [a16]), BufferB + 0x1000);
@@ -202,6 +202,60 @@ public sealed class DispatchChainTests : IDisposable
         }
 
         Assert.Equal(2, HazardBarriers);
+    }
+
+    private static ShaderStageResources WithImage(BufferResourceInfo access, uint[] descriptor, bool written) =>
+        new(Program(ShaderStageKind.Compute, buffers: [access], images: [new ImageResourceInfo(ImageResourceClass.Sampled, written)]),
+            new ResourceSnapshot { Buffers = [descriptor], Images = [[0x0012_3400, 0, 0, 0, 0, 0, 0, 0]] });
+
+    [Fact]
+    public void ImagesTheChainOnlyReadsDoNotKeepTheBarrier()
+    {
+        var a16 = BufferDescriptor(BufferA, 4, 16);
+        DispatchStage(1, WithImage(Written, a16, written: false));
+        DispatchStage(2, WithImage(Read, a16, written: false));
+
+        Assert.Equal(1, HazardBarriers);
+    }
+
+    [Fact]
+    public void AnImageWriteInFrontOfADroppedBarrierKeepsTheNextImageBarrier()
+    {
+        var a16 = BufferDescriptor(BufferA, 4, 16);
+        DispatchStage(1, WithImage(Written, a16, written: true));
+        Dispatch(2, [Read, Written], [a16, BufferDescriptor(BufferB, 4, 16)]);
+        Assert.Equal(1, HazardBarriers);
+        DispatchStage(3, WithImage(Read, BufferDescriptor(BufferB + 0x1000, 4, 16), written: false));
+
+        Assert.Equal(2, HazardBarriers);
+    }
+
+    [Fact]
+    public void GuardedArgumentsDoNotKeepTheBarrier()
+    {
+        _host.GuardsIndirectArguments = true;
+        var a16 = BufferDescriptor(BufferA, 4, 16);
+        DispatchIndirect(1, Stage(Program(ShaderStageKind.Compute, buffers: [Written]), buffers: [a16]), BufferB + 0x1000);
+        Dispatch(2, [Read, Written], [a16, BufferDescriptor(BufferB, 4, 16)]);
+
+        Assert.Equal(1, HazardBarriers);
+    }
+
+    [Theory]
+    [InlineData(0x40, true)]
+    [InlineData(0x3C, false)]
+    [InlineData(0x10, false)]
+    public void AGuardPassHoldsArgumentsNoLaterDispatchWrote(uint offset, bool held)
+    {
+        var chain = new DispatchChain();
+        Assert.False(chain.HoldsGuardedArguments(BufferA + offset, 12));
+        chain.NoteGuardPass();
+        Assert.True(chain.HoldsGuardedArguments(BufferA + offset, 12));
+        var stage = Stage(Program(ShaderStageKind.Compute, buffers: [Written]), buffers: [BufferDescriptor(BufferA, 4, 16)]);
+        chain.NeedsHazardBarrier(new ResolvedDispatch { HasStorageWrites = true }, in stage, promotions: 0);
+        chain.Commit(deferred: false, promotions: 0);
+
+        Assert.Equal(held, chain.HoldsGuardedArguments(BufferA + offset, 12));
     }
 
     // A write of unknown extent may reach anything, indirect arguments included.
@@ -616,9 +670,10 @@ public sealed class DispatchChainTests : IDisposable
         Assert.Equal(2, _host.Calls.Count(call => call == "access_barrier"));
     }
 
-    // ABarrierIsNotDroppedOverWhatTheEmulatorOrders for the mark: a buffer written beside images or indirect arguments and
-    // then read keeps the barrier the chain gives it, so the mark may not put the reader beside the writer. Two writes of
-    // the same bytes stay beside each other there too (OverlapWritesApart).
+    // ABarrierIsNotDroppedOverWhatTheEmulatorOrders for the mark: the mark may not put the reader of a buffer beside a
+    // dispatch that wrote it next to images or indirect arguments. Two writes of the same bytes stay beside each other there
+    // too (OverlapWritesApart). The mark's rule is stricter than the chain's, which drops the barrier over images that are
+    // only read (ImagesTheChainOnlyReadsDoNotKeepTheBarrier).
     [Theory]
     [InlineData("image", true)]
     [InlineData("arguments", true)]
@@ -645,7 +700,7 @@ public sealed class DispatchChainTests : IDisposable
         // An ordered dispatch starts a new group, which has used neither: its buffers are left unordered again.
         DispatchMarked(3, [Read], [BufferDescriptor(BufferB, 4, 16)]);
 
-        Assert.Equal(2, HazardBarriers);
+        Assert.Equal(earlier == "image" ? 1 : 2, HazardBarriers);
         Assert.Equal([true, !reads, reads], _host.DispatchOverlaps);
     }
 

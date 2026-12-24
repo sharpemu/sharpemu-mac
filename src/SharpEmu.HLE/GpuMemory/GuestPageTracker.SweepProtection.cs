@@ -75,7 +75,7 @@ public sealed partial class GuestPageTracker
         private readonly List<ProtectedBlock> _lower = [], _upper = [];
         private readonly AutoResetEvent _work = new(false);
         private readonly ManualResetEventSlim _done = new(false);
-        private Thread? _thread;
+        private Host.HostHelperThread? _thread;
         private SweepPlan? _plan;
         private PageCoverage _coverage = null!;
         private ulong _split;
@@ -90,11 +90,7 @@ public sealed partial class GuestPageTracker
                 return;
             }
 
-            if (_thread is null)
-            {
-                _thread = new Thread(Run) { IsBackground = true, Name = "SharpEmu window protection" };
-                _thread.Start();
-            }
+            _thread ??= Host.HostHelperThread.Start("SharpEmu window protection", 1024 * 1024, Run);
 
             _plan = plan;
             _coverage = coverage;
@@ -163,7 +159,7 @@ public sealed partial class GuestPageTracker
         {
             _plan = null;
             _work.Set();
-            _thread?.Join();
+            _thread?.Join(Timeout.InfiniteTimeSpan);
             _work.Dispose();
             _done.Dispose();
         }

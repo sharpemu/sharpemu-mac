@@ -139,6 +139,40 @@ public interface ICommandStreamHost
     // it, as the same work recorded in stream order would have before the packet was reached.
     bool SettleDeferredWork() => false;
 
+    // Whether this host evaluates direct draws (TryEvaluateDirect). Without it the command thread neither identifies draws
+    // nor learns their states, which would cost every draw a digest for nothing.
+    internal bool EvaluatesDirectDraws => false;
+
+    internal unsafe bool TryEvaluateDirect(Direct.DirectTable table, ReadOnlySpan<uint> userData, ulong shaderBase, uint* output, ulong* registers) => false;
+
+    internal long DirectOrder => 0;
+
+    internal void NoteDirectSubmission()
+    {
+    }
+
+    internal void RunBetweenDirectDraws()
+    {
+    }
+
+    internal int RecordDirect(Direct.DirectBatch batch, int index, int end, RenderRecorder recorder) => 0;
+
+    internal bool RecordsDirectStrands => false;
+
+    internal void DispatchDirectStrand(Direct.DirectStrand strand)
+    {
+    }
+
+    internal bool ReleaseDirectStrands(Direct.DirectBatch batch) => true;
+
+    internal void BeginDirectCapture(Direct.DirectVariant variant)
+    {
+    }
+
+    internal void EndDirectCapture()
+    {
+    }
+
     IRenderHost? RenderHost => this as IRenderHost;
 
     bool TryRecordLodStatistics(ulong destination, uint size) => false;
@@ -251,6 +285,8 @@ public interface ICommandStreamHost
 
     // At the stream position of the draw: whether the bytes a worker read are what it would read now.
     bool ValidateWorkerReads(ResolveReadLog reads) => true;
+
+    bool ValidateWorkerReads(ResolveReadLog reads, long sequence) => ValidateWorkerReads(reads);
 
     /// <summary>
     /// Reads the label a wait packet polls, as memory holds it now.

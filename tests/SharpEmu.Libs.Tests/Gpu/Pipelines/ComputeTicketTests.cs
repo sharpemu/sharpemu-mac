@@ -357,7 +357,6 @@ public sealed class ComputeTicketTests
             Interlocked.Increment(ref started);
             release.Wait();
         });
-        int sparesWhileRunning;
         try
         {
             var runner = new StreamRunner();
@@ -392,8 +391,7 @@ public sealed class ComputeTicketTests
             Assert.Equal(0, tickets.SpareCount);
             Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref started) == ComputeTickets.WorkerCount, TimeSpan.FromSeconds(10)));
             release.Set();
-            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref started) == pairs, TimeSpan.FromSeconds(30)));
-            sparesWhileRunning = tickets.SpareCount;
+            Assert.True(SpinWait.SpinUntil(() => tickets.SpareCount == ComputeTickets.MaxLead + ComputeTickets.WorkerCount, TimeSpan.FromSeconds(30)));
         }
         finally
         {
@@ -401,9 +399,8 @@ public sealed class ComputeTicketTests
             tickets.Dispose();
         }
 
-        Assert.Equal(pairs, started);
+        Assert.Equal(ComputeTickets.WorkerCount, started);
         Assert.Equal(ComputeTickets.MaxLead + ComputeTickets.WorkerCount, tickets.SpareCount);
-        Assert.InRange(sparesWhileRunning, 1, ComputeTickets.MaxLead + ComputeTickets.WorkerCount);
     }
 
     [Fact]

@@ -12,5 +12,6 @@ public enum ScopeBreak
     GuestFlush,
     DeferredFlush,
     GlobalDataShare,
+    SliceStore,
     Count,
 }

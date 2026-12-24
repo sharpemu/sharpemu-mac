@@ -96,6 +96,9 @@ internal sealed partial class MetalRenderHost
         _ = image;
     }
 
+    /// <summary>False once the cache dropped the image, its slot reused or not: the draw's own bindings replaced it.</summary>
+    public bool HoldsImage(ResourceSlotIdentifier image) => _imageCache.TryGetImage(image, out _);
+
     ColorAttachmentAcquisition IRenderHost.AcquireColorAttachment(in ColorTargetState target)
     {
         var request = target.Resolution.Request;

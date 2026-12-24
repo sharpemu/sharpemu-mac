@@ -172,7 +172,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         var host = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
         SetHostField(host, "_presenter", presenter);
         SetHostField(host, "_bufferCache", RuntimeHelpers.GetUninitializedObject(typeof(GuestBufferCache)));
-        SetHostField(host, "_failedSliceLookups", new List<ulong>());
+        SetHostField(host, "_failedSliceLookups", new List<(ulong, long)>());
         SetHostField(host, "_arena", new SliceArena(null!, 1));
         SetHostField(host, "_sliceDescriptors", new SharpEmu.Gpu.Vulkan.Pipelines.SliceDescriptorHeap(null!, null!));
         var slice = Activator.CreateInstance(SliceType, nonPublic: true)!;
@@ -218,7 +218,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         var host = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
         SetHostField(host, "_presenter", presenter);
         SetHostField(host, "_bufferCache", RuntimeHelpers.GetUninitializedObject(typeof(GuestBufferCache)));
-        SetHostField(host, "_failedSliceLookups", new List<ulong>());
+        SetHostField(host, "_failedSliceLookups", new List<(ulong, long)>());
         SetHostField(host, "_arena", new SliceArena(null!, 1));
         SetHostField(host, "_sliceDescriptors", new SharpEmu.Gpu.Vulkan.Pipelines.SliceDescriptorHeap(null!, null!));
         var resolvedWork = typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDrawWork", BindingFlags.NonPublic)!;
@@ -912,6 +912,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         SetHostField(host, "_worker", true);
         SetHostField(host, "_bufferCache", harness.Cache);
         SetHostField(host, "_presenter", presenter.Instance);
+        SetHostField(host, "_segmentStores", new List<(ulong, ulong, bool)>());
         var segment = Activator.CreateInstance(SegmentType, nonPublic: true)!;
         SetHostField(host, "_segment", segment);
         var requests = SegmentType.GetField("Requests")!.GetValue(segment)!;

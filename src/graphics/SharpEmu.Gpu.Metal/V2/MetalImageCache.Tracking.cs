@@ -255,6 +255,11 @@ internal sealed partial class MetalImageCache
         // pages costs this image nothing.
         var begin = image.Description.Data.Address + image.ResidentStart;
         var end = image.Description.Data.Address + image.ResidentEnd;
+        if (image.UnwatchedLayers is { Any: true } unwatched)
+        {
+            WatchLayersLocked(image, unwatched);
+        }
+
         if (begin == image.WatchBegin && end == image.WatchEnd)
         {
             return;
@@ -291,7 +296,11 @@ internal sealed partial class MetalImageCache
         var size = image.WatchEnd - image.WatchBegin;
         image.WatchBegin = 0;
         image.WatchEnd = 0;
-        if (size != 0)
+        if (image.UnwatchedLayers is { Any: true } unwatched)
+        {
+            UnwatchRemainingLayersLocked(image, unwatched);
+        }
+        else if (size != 0)
         {
             _pages.RemoveWatch(address, size, blockReads: false);
         }
@@ -364,6 +373,8 @@ internal sealed partial class MetalImageCache
     // touch no image page, and the live-owner counts answer those without the lock.
     bool IGuestImageStore.MarkCpuWrite(ulong address, ulong size) => MarkCpuWrite(address, size, publish: true);
 
+    bool IGuestImageStore.MarkMapped(ulong address, ulong size) => MarkCpuWrite(address, size, publish: true, mapped: true);
+
     // The write is in guest memory already, so no GPU bytes may be put under it.
     bool IGuestImageStore.MarkCpuWriteLanded(ulong address, ulong size)
     {
@@ -371,7 +382,7 @@ internal sealed partial class MetalImageCache
         return MarkCpuWrite(address, size, publish: false);
     }
 
-    private bool MarkCpuWrite(ulong address, ulong size, bool publish)
+    private bool MarkCpuWrite(ulong address, ulong size, bool publish, bool mapped = false)
     {
         if (!IsValidRange(address, size))
         {
@@ -399,7 +410,7 @@ internal sealed partial class MetalImageCache
         bool hit;
         using (_lock.Hold())
         {
-            if ((mayOwn || planes) && publish)
+            if ((mayOwn || planes) && publish && !(mapped && KeepsGpuWritesOverMappedLocked(address, size)))
             {
                 // A GPU-written image's bytes reach guest memory before the store lands over them
                 // (MetalImageCache.CpuStores.cs).
@@ -412,7 +423,7 @@ internal sealed partial class MetalImageCache
             }
 
             var metadataHit = OnMetadataCpuWriteLocked(address, size);
-            var imageHit = mayOwn && !told && InvalidateAliases(address, size);
+            var imageHit = mayOwn && !told && InvalidateAliases(address, size, mapped);
             CountOwnerCpuWriteOutcome(mayOwn, imageHit);
             hit = imageHit | metadataHit;
         }
@@ -615,7 +626,7 @@ internal sealed partial class MetalImageCache
         return covered;
     }
 
-    private bool InvalidateAliases(ulong address, ulong size)
+    private bool InvalidateAliases(ulong address, ulong size, bool mapped = false)
     {
         var covered = false;
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: true))
@@ -626,6 +637,11 @@ internal sealed partial class MetalImageCache
             }
 
             covered = true;
+            if (TryInvalidateLayersLocked(image, address, size) || (mapped && TryTakeMappedLayersLocked(image, address, size)))
+            {
+                continue;
+            }
+
             image.InvalidateCpuWrite(address, size);
             UnwatchImage(imageIdentifier);
         }
@@ -669,6 +685,11 @@ internal sealed partial class MetalImageCache
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
         {
             if (_slots.TryGet(imageIdentifier) is not { } image)
+            {
+                continue;
+            }
+
+            if (TryKeepOtherLayersLocked(image, address, size))
             {
                 continue;
             }

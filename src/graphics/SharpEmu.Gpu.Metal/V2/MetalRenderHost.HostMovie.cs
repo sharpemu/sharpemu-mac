@@ -67,6 +67,10 @@ internal sealed partial class MetalRenderHost
         }
     }
 
+    /// <summary>Tests: the host movie holds a decoded frame, as if the bridge had just decoded it.</summary>
+    internal void AcceptHostMovieFrameForTest(byte[] pixels, uint width, uint height, long frameSerial) =>
+        _hostMovie.Accept(true, pixels, width, height, true, frameSerial, "test");
+
     // Before any stage of the next draw or dispatch selects its movie planes: once the
     // bridge owns a movie its clock advances on every call, so texture discovery that
     // lags the first decoded frame cannot leave the guest stuck on an attract movie.

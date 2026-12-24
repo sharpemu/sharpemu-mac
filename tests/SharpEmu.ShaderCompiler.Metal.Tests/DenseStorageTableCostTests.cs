@@ -25,10 +25,21 @@ public sealed class DenseStorageTableCostTests(ITestOutputHelper output)
     [Fact]
     public void TheCostOfADenseStorageTableIsLinearInItsEntries()
     {
-        var small = MaterializeMilliseconds(10);
-        var large = MaterializeMilliseconds(12);
-        output.WriteLine($"1024 entries {small:F2} ms, 4096 entries {large:F2} ms");
-        Assert.True(large < 8 * small, $"1024 entries: {small:F2} ms, 4096 entries: {large:F2} ms");
+        // Another program's load can slow the two measurements unevenly. The old cost was sixteen times in every round.
+        var report = string.Empty;
+        for (var round = 0; round < 6; round++)
+        {
+            var small = MaterializeMilliseconds(10);
+            var large = MaterializeMilliseconds(12);
+            report = $"1024 entries: {small:F2} ms, 4096 entries: {large:F2} ms";
+            output.WriteLine(report);
+            if (large < 8 * small)
+            {
+                return;
+            }
+        }
+
+        Assert.Fail(report);
     }
 
     private static double MaterializeMilliseconds(int keyBits)

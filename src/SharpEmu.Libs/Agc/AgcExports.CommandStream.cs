@@ -70,6 +70,11 @@ public static partial class AgcExports
         {
         }
 
+        // Host-visible bytes a dispatch copies on the device: a host that keeps both sides' memory apart mirrors them.
+        void NoteDeviceCopy(ulong destination, ulong source, ulong bytes, long sequence)
+        {
+        }
+
         // A metadata (DCC/HTILE/CMASK) clear, fill or copy at this sequence; a later sample of that range waits for it.
         // The Vulkan command thread records these (LatestPendingMetadataWrite); the Metal deferred thread does not yet.
         void NoteMetadataWrite(long sequence, ulong address, ulong size)
@@ -313,6 +318,8 @@ public static partial class AgcExports
             public uint[]? IndirectOffsets;
             // Its packet's indirect-argument window (RenderExecutor.DeferredArguments).
             public RenderExecutor.DeferredArgumentWindow Arguments;
+            // The recipe its resolved record completes (DirectDraws.Complete), or null.
+            public Gpu.Direct.DirectCandidate? Candidate;
         }
 
         // Only the interpreter/render thread's local queue owns reusable wrappers. A sink
@@ -341,6 +348,7 @@ public static partial class AgcExports
             draw.Job = job;
             draw.IndirectOffsets = null;
             draw.Arguments = default;
+            draw.Candidate = null;
             return draw;
         }
 
@@ -360,6 +368,7 @@ public static partial class AgcExports
             draw.Job = null;
             draw.IndirectOffsets = null;
             draw.Arguments = default;
+            draw.Candidate = null;
             _spareLocalDraws.Push(draw);
         }
 
@@ -447,6 +456,7 @@ public static partial class AgcExports
             public void Record(ResolvedDraw record)
             {
                 owner.LearnDrawWrites(record);
+                owner.CompleteDirect(ref owner._directCandidate, record, owner._executor!);
                 if (owner.Producing)
                 {
                     owner.Sink!.EnqueueDeferred(new ResolvedDrawWork(record), isDraw: true);
@@ -475,6 +485,10 @@ public static partial class AgcExports
                     record.Program.KnownWrite is { } known)
                 {
                     sink.NoteKnownWrite(known, record.Sequence);
+                }
+                else if (!record.Skipped && record.DeviceCopy && record.BoundedCopy is { } copy)
+                {
+                    sink.NoteDeviceCopy(copy.Destination, copy.Source, copy.Words * sizeof(uint), record.Sequence);
                 }
 
                 owner._executor!.StartComputePipeline(record);
@@ -549,6 +563,7 @@ public static partial class AgcExports
 
                     var arguments = EnterArgumentWindow(draw.Arguments);
                     OfferPreviousPrograms(draw);
+                    _directCandidate = draw.Candidate;
                     try
                     {
                         RunExecutorDraw(draw.SubmitId, draw.State, draw.Banks, draw.Indexed, draw.IndexedArguments, draw.AutoArguments,
@@ -556,6 +571,7 @@ public static partial class AgcExports
                     }
                     finally
                     {
+                        _directCandidate = null;
                         LeaveArgumentWindow(arguments, draw.Arguments);
                         _executing = executing;
                         _executor!.EndProgramCarry();
@@ -605,6 +621,12 @@ public static partial class AgcExports
             if (work is DeferredDispatch deferredDispatch)
             {
                 JoinDeferredDispatch(deferredDispatch);
+                return;
+            }
+
+            if (work is Gpu.Direct.DirectBatch batch)
+            {
+                RunDirectBatch(batch);
                 return;
             }
 
@@ -917,9 +939,16 @@ public static partial class AgcExports
                 return true;
             }
 
+            if (TryDirectDraw(submitId, banks, state, indexed, in indexedArguments, in autoArguments, null, out var candidate))
+            {
+                state.CurrentIndexSnapshot = null;
+                state.CurrentVertexSnapshot = null;
+                return true;
+            }
+
             if (_defersWholeWork && (_parallel is not null || producing))
             {
-                DeferWholeDraw(producing, submitId, state, banks, indexed, in indexedArguments, in autoArguments, offsets: null);
+                DeferWholeDraw(producing, submitId, state, banks, indexed, in indexedArguments, in autoArguments, offsets: null, candidate);
                 return true;
             }
 
@@ -938,20 +967,22 @@ public static partial class AgcExports
                 if (predicted is not null)
                     foreach (var mark in predicted) IndirectArguments!.BeforeShaderWrite(mark.Address, mark.Size);
                 var deferStarted = DcbParseProfile.Begin();
-                DeferDraw(pool, submitId, banks, indexed, in indexedArguments, in autoArguments, predicted: predicted, template: template);
+                DeferDraw(pool, submitId, banks, indexed, in indexedArguments, in autoArguments, predicted: predicted, template: template, candidate: candidate);
                 DcbParseProfile.RecordDraw(deferStarted);
                 state.CurrentIndexSnapshot = null;
                 state.CurrentVertexSnapshot = null;
                 return true;
             }
 
+            _directCandidate = candidate;
             RunExecutorDraw(submitId, state, banks, indexed, in indexedArguments, in autoArguments);
+            _directCandidate = null;
             return true;
         }
 
         // A draw (or an indexed draw run) deferred whole to where it runs, with its programs prefetched (_defersWholeWork).
         private void DeferWholeDraw(bool producing, ulong submitId, SubmittedDcbState state, RegisterBanks banks, bool indexed,
-            in DrawIndexedArguments indexedArguments, in DrawAutoArguments autoArguments, uint[]? offsets)
+            in DrawIndexedArguments indexedArguments, in DrawAutoArguments autoArguments, uint[]? offsets, Gpu.Direct.DirectCandidate? candidate = null)
         {
             var snapshot = banks.Snapshot();
             var gate = producing ? Sink!.Gate : 0;
@@ -961,6 +992,7 @@ public static partial class AgcExports
                     indexed ? indexedArguments.StartInstanceUserData : autoArguments.StartInstanceUserData);
             var pending = TakePendingDraw(producing, submitId, state, snapshot, indexed, in indexedArguments, in autoArguments, job);
             pending.IndirectOffsets = offsets;
+            pending.Candidate = candidate;
             // An indirect draw's packet fetched its record for itself (IndirectArgumentWindow.Executing): the draw's own
             // writes over it keep the operand that packet fetched, as an indirect dispatch's do.
             pending.Arguments = CaptureArgumentWindow(0, mayKeep: offsets is null);
@@ -1051,6 +1083,8 @@ public static partial class AgcExports
             state.ActiveVertexSnapshots = snapshots?.VertexSnapshots;
             _current = state;
             _currentQueueId = queueId;
+            _directSubmissions++;
+            _host.NoteDirectSubmission();
         }
 
         private SubmittedDcbState GetQueueState(int queueId)
@@ -1105,6 +1139,7 @@ public static partial class AgcExports
             var producing = Producing;
             var whole = _defersWholeWork && (_parallel is not null || producing);
             var pool = _resolvePool;
+            if (TryDirectRun(submitId, banks, state, in first, offsets, out var candidate)) return true;
             if ((!whole && (pool is null || !producing)) || _executor is null ||
                 state.ActiveVertexSnapshots is { Count: > 0 } || state.ActiveIndexSnapshots is { Count: > 0 } ||
                 !_drawWrites.TryGetValue((banks.Shader.Vertex.ExportAddress, banks.Shader.Pixel.Address), out var known) ||
@@ -1126,12 +1161,12 @@ public static partial class AgcExports
                     RecordKnownColorTargets(state, banks);
                 }
 
-                DeferWholeDraw(producing, submitId, state, banks, indexed: true, in first, default, run);
+                DeferWholeDraw(producing, submitId, state, banks, indexed: true, in first, default, run, candidate);
             }
             else
             {
                 RecordKnownColorTargets(state, banks);
-                DeferDraw(pool!, submitId, banks, true, in first, default, run);
+                DeferDraw(pool!, submitId, banks, true, in first, default, run, candidate: candidate);
             }
 
             state.FrameDrawCount += (uint)run.Length;

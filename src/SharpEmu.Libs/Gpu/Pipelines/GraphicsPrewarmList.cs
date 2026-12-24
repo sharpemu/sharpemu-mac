@@ -450,7 +450,9 @@ public sealed class GraphicsPrewarmList : IDisposable
             property is nameof(BindlessHeapDescriptor.PointeeOffset) or nameof(BindlessHeapDescriptor.FieldBytes)) ||
         // A draw's own value, set after the program is found; and what only compute programs have.
         (type == typeof(ShaderStageResources) && property == nameof(ShaderStageResources.ObjectId)) ||
-        (type == typeof(ShaderProgramInfo) && property == nameof(ShaderProgramInfo.HtileMaskedFill));
+        (type == typeof(ShaderProgramInfo) && property == nameof(ShaderProgramInfo.HtileMaskedFill)) ||
+        // A frontend's own counter of the textures it prepared; no translation reads it.
+        (type == typeof(IShaderFrontend) && property == nameof(IShaderFrontend.PreparedTextureVersion));
 
     private static IEnumerable<PropertyInfo> NamedProperties(Type type) =>
         type.GetProperties().Where(property => !IsAddedSinceNaming(type, property.Name));

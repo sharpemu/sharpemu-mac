@@ -3,6 +3,7 @@
 
 using System.Runtime.InteropServices;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -219,6 +220,7 @@ internal sealed class ProgramSourceEntry
     // needs another layout replans the program to heap records, since every new candidate count would compile a module.
     public ImageSpecialization[]? IndexedImageLayout;
     public required Gen5ShaderProgram Program { get; init; }
+    public PreparedComputeProgram? Prepared { get; init; }
     public required bool HasBitwiseExclusiveOr { get; init; }
     public required bool HasShaderCalls { get; init; }
 
@@ -1198,7 +1200,7 @@ internal sealed partial class ShaderProgramCache
     // - Locks: this thread holds none of this cache's locks while it waits. A pending resolve leaves _callGate and _gate as
     //   its exception unwinds; the link is read under _callGate and the translation under _gate (the locks that guard
     //   them), and both are waited on outside the locks.
-    // - The worker runs on the thread pool and uses only what was captured before it started. A link takes the caller,
+    // - The worker runs on HostWorkScheduler.Shared and uses only what was captured before it started. A link takes the caller,
     //   its callee library and the library's code, which this thread read before the link started. A translation takes
     //   the plan, the specialization and the compile request, generates SPIR-V and uses the translation disk cache, which
     //   holds no lock across a translation (a join waits only for another translation of the same key). Neither reads
@@ -1206,8 +1208,9 @@ internal sealed partial class ShaderProgramCache
     //   this cache can hold.
     // - The guest clock: only guest audio outputs block while it is held (GuestClockHold.WaitWhilePaused), and the
     //   worker never does.
-    // - Task.WaitAny neither runs the task inline on this thread nor throws for a failed task, and the thread pool grows
-    //   when its threads block, so the worker always gets a thread.
+    // - Task.WaitAny neither runs the task inline on this thread nor throws for a failed task. The scheduler has more
+    //   threads than any of its users takes, and the only wait inside a job is for another one that runs, so the worker
+    //   always gets a thread.
     private bool WaitForPendingWork(ShaderSource source) => WaitForPendingWork(source, Timeout.Infinite);
 
     // The same wait for at most boundMilliseconds (Timeout.Infinite: unbounded). The pipeline cache holds a dispatch through
@@ -2307,7 +2310,7 @@ internal sealed partial class ShaderProgramCache
         var capturePrewarm = _host.ShaderPrewarm is not null;
         var frontend = source.Registered.Frontend;
         var preferHeapRecords = PrefersHeapRecords(source);
-        _pendingLinks.Add(source.Hash, (linkedKey, Task.Run(() =>
+        _pendingLinks.Add(source.Hash, (linkedKey, HostWorkScheduler.Shared.Run(() =>
             LinkProgram(caller, library, stage, hash, userDataBase, userDataCount, waveSize, null, runtimeRecords, callMarks, bindlessHeap,
                 capturePrewarm, frontend, preferHeapRecords))));
         throw new ShaderProgramPendingException();
@@ -2536,6 +2539,12 @@ internal sealed partial class ShaderProgramCache
         state.Add(tessellation.MaxFactor);
     }
 
+    private PreparedComputeProgram? TakePrepared(ShaderSource source, StageCompileOptions options, bool preferHeapRecords) =>
+        source.Stage == ShaderStage.Compute && source.Registered.Frontend is null && options.TessellationHull is null &&
+        _host.ShaderPrewarm is { } prewarm
+            ? prewarm.Prepared.Take(KeyFor(source, options), source.UserDataBase, preferHeapRecords)
+            : null;
+
     private ProgramSourceEntry CreateEntry(ShaderSource source, StageCompileOptions options)
     {
         using var planningScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPlanning);
@@ -2565,6 +2574,7 @@ internal sealed partial class ShaderProgramCache
         }
 
         var preferHeapRecords = PrefersHeapRecords(source);
+        var prepared = dumpPlanning ? null : TakePrepared(source, options, preferHeapRecords);
         ShaderResourcePlan plan;
         var deviceDataLoads = DeviceDataLoads.CountFor(source.Hash);
         var deviceDataGeneration = DeviceDataLoads.Generation;
@@ -2572,7 +2582,16 @@ internal sealed partial class ShaderProgramCache
         {
             try
             {
-                plan = ExtractPlan(source, options, program, fetch, preferHeapRecords, dumpPlanning);
+                if (prepared is not null)
+                {
+                    program = prepared.Program;
+                    plan = prepared.Plan;
+                    plan.ReplanOversizedImageTables = _host.SupportsBindlessHeap;
+                }
+                else
+                {
+                    plan = ExtractPlan(source, options, program, fetch, preferHeapRecords, dumpPlanning);
+                }
             }
             catch (ResourcePlanException) when (preferHeapRecords)
             {
@@ -2606,6 +2625,7 @@ internal sealed partial class ShaderProgramCache
             ReplanWithHeapRecords = (replanSource, replanOptions) =>
                 ExtractPlan(replanSource, replanOptions, program, fetch, preferHeapRecords: true, dumpPlanning: false),
             Program = program,
+            Prepared = prepared,
             HasBitwiseExclusiveOr = exclusiveOr,
             HasShaderCalls = program.Instructions.Any(instruction => instruction.Opcode == "SSwappcB64"),
             ConstantFill = source.Stage == ShaderStage.Compute ? ConstantFillDetector.Detect(program) : null,
@@ -2799,7 +2819,7 @@ internal sealed partial class ShaderProgramCache
         var tessellationLaunch = options.Tessellation;
         var usesTessellationData = options.TessellationInfo is not null || tessellationHull is not null;
         var tableBlocks = UsesComputeTableBlock(plan, _host.TableBlocks);
-        _pendingTranslations[source.Hash] = new(entry, plan, specialization, pushDataCursor, Task.Run(() =>
+        _pendingTranslations[source.Hash] = new(entry, plan, specialization, pushDataCursor, HostWorkScheduler.Shared.Run(() =>
         {
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             var layout = AllocateLayout(program, plan, resources, userDataBase, userDataCount, pushDataCursor, info.DispatchThreadDimensions,
@@ -2959,8 +2979,12 @@ internal sealed partial class ShaderProgramCache
         {
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramTranslation))
             {
+                var translationKey = entry.Prepared is { } prepared && ReferenceEquals(prepared.Plan, plan)
+                    ? prepared.TakeTranslationKey(specialization, layout.AllocationCursor, options.ComputeSystemRegisters)
+                    : null;
                 translated = TranslationDiskCache.TryTranslate(_compiler, request,
-                    TranslationDiskCache.Key(key, source.UserDataBase, specialization, layout.AllocationCursor, request), out compiled, out error);
+                    translationKey ?? TranslationDiskCache.Key(key, source.UserDataBase, specialization, layout.AllocationCursor, request),
+                    out compiled, out error);
             }
         }
 
@@ -3628,7 +3652,8 @@ internal sealed partial class ShaderProgramCache
         bool nativeFloat16Conversions = false, bool tableBlocks = false, Func<ulong, IShaderFrontend?>? frontendOf = null,
         bool runtimeImageSwizzles = false,
         uint maxComputeSharedMemoryBytes = ShaderCompileRequest.OfflineComputeSharedMemoryBytes, bool subgroupVotesAsBallots = false,
-        bool nonUniformSampledImageIndexing = false, bool roundingModeRteFloat32 = false, bool fmaFloat16 = false)
+        bool nonUniformSampledImageIndexing = false, bool roundingModeRteFloat32 = false, bool fmaFloat16 = false,
+        PreparedComputePrograms? prepared = null)
     {
         compiled = null;
         layout = null;
@@ -3707,7 +3732,7 @@ internal sealed partial class ShaderProgramCache
             // and the session's request for the variant, take the SPIR-V from disk instead of translating it again (seconds
             // each for the largest programs).
             var options = new StageCompileOptions { ComputeInfo = record.Info, ComputeSystemRegisters = record.SystemRegisters };
-            if (!record.DeviceRecordCounts)
+            if (!record.DeviceRecordCounts && DeviceRecordCountPlan.Create(plan.Graph, ShaderStage.Compute) is not null)
             {
                 options = options.WithoutDeviceRecordCounts();
             }
@@ -3716,9 +3741,19 @@ internal sealed partial class ShaderProgramCache
             BuildStaticState(ShaderStage.Compute, options, state);
             var key = new ProgramKey(ShaderStage.Compute, record.Hash, record.UserDataCount, record.CodeSize,
                 record.ContinuationAddressOffset, [.. state]);
-            return TranslationDiskCache.TryTranslate(compiler, request,
-                    TranslationDiskCache.Key(key, record.UserDataBase, specialization, record.PushDataCursor, request),
-                    out compiled, out error) && compiled is not null;
+            var translationKey = TranslationDiskCache.Key(key, record.UserDataBase, specialization, record.PushDataCursor, request);
+            if (!TranslationDiskCache.TryTranslate(compiler, request, translationKey, out compiled, out error) || compiled is null)
+            {
+                return false;
+            }
+
+            if (translationKey is not null && frontend is null && (!record.DeviceRecordCounts || DeviceRecordCountPlan.Enabled) && !TranslationDiskCache.AddressInKey)
+            {
+                prepared?.Add(key, record.UserDataBase, record.PreferHeapRecords, program, plan, specialization,
+                    record.PushDataCursor, record.SystemRegisters, translationKey);
+            }
+
+            return true;
         }
         catch (Exception exception)
         {

@@ -280,7 +280,7 @@ public static partial class AmprExports
         private readonly object _gate = new();
         private readonly Queue<QueuedRun> _pending = new();
         private readonly QueueOrder _order = SubmissionOrder.Register(name);
-        private Thread? _worker;
+        private SharpEmu.HLE.Host.HostHelperThread? _worker;
 
         public AmprSubmission Submit(
             CpuContext ctx,
@@ -318,8 +318,7 @@ public static partial class AmprExports
                 _pending.Enqueue(new QueuedRun(context, captured, next, onQueuedCompletion, submission));
                 if (_worker is null)
                 {
-                    _worker = new Thread(Drain) { IsBackground = true, Name = name };
-                    _worker.Start();
+                    _worker = SharpEmu.HLE.Host.HostHelperThread.Start(name, 1024 * 1024, Drain, SharpEmu.HLE.Host.HostThreadQos.UserInitiated);
                 }
                 else
                 {

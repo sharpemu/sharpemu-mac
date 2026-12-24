@@ -46,7 +46,7 @@ public static partial class AmprExports
     private sealed class AprWorker
     {
         public readonly Queue<AprSubmission> Pending = new();
-        public Thread? Thread;
+        public SharpEmu.HLE.Host.HostHelperThread? Thread;
     }
 
     private static readonly object _aprGate = new();
@@ -83,7 +83,7 @@ public static partial class AmprExports
                 }
                 foreach (var worker in Workers)
                 {
-                    worker.Thread?.Join();
+                    worker.Thread?.Join(Timeout.InfiniteTimeSpan);
                 }
                 lock (_aprGate)
                 {
@@ -228,12 +228,8 @@ public static partial class AmprExports
                 if (worker.Thread is null)
                 {
                     var index = Array.IndexOf(session.Workers, worker);
-                    worker.Thread = new Thread(() => RunAprWorker(session, worker))
-                    {
-                        IsBackground = true,
-                        Name = $"SharpEmu apr p{index}",
-                    };
-                    worker.Thread.Start();
+                    worker.Thread = SharpEmu.HLE.Host.HostHelperThread.Start($"SharpEmu apr p{index}", 1024 * 1024,
+                        () => RunAprWorker(session, worker), SharpEmu.HLE.Host.HostThreadQos.UserInitiated);
                 }
 
                 Monitor.PulseAll(_aprGate);

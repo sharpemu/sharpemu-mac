@@ -329,21 +329,19 @@ internal static partial class Program
             }
 
             // This thread runs the guest's main thread: it drives the ELF entry point and
-            // everything the title does before it spawns a pthread of its own. Frame deadlines
-            // live here, so it takes the same QoS class as the presenter. Darwin refuses
-            // pthread_set_qos_class_self_np on a thread CoreCLR created (EPERM, measured), so
-            // the class goes into the attributes of a natively created thread instead.
-            // Guest pthreads are managed threads and do not inherit it (measured: a managed
-            // child of a user-interactive thread reports no class), which is what keeps a
-            // title with thirty worker threads from outranking the presenter.
-            // Opt-in (SHARPEMU_EMULATION_THREAD_QOS=1): on a user-interactive thread every guest
-            // sleep overshoots ~20% more (synthetic test eboot: usleep(1000) 1.27 -> 1.51 ms,
-            // usleep(16000) 18.1 -> 20-22 ms, sched_yield 322 -> 383 us), which outweighs anything
-            // the class was measured to give.
-            var emulationQos = string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_EMULATION_THREAD_QOS"), "1", StringComparison.Ordinal)
+            // everything the title does before it spawns a pthread of its own. It takes the QoS
+            // class the title's other threads get (GuestThreadQosPolicy), one below the presenter's:
+            // without it they would run ahead of it on a busy Mac, and so would any other program.
+            // Darwin refuses pthread_set_qos_class_self_np on a thread CoreCLR created (EPERM,
+            // measured), so the class goes into the attributes of a natively created thread instead.
+            // SHARPEMU_EMULATION_THREAD_QOS=1
+            // raises it to user-interactive, =0 leaves it a managed thread.
+            SharpEmu.HLE.Host.HostProcessScheduling.Configure("game");
+            var emulationQos = Environment.GetEnvironmentVariable("SHARPEMU_EMULATION_THREAD_QOS") is var qosSetting && qosSetting != "0"
                 ? SharpEmu.HLE.Host.HostQosThread.TryStart(
-                    "SharpEmu Emulation", SharpEmu.HLE.Host.HostThreadQos.UserInteractive, 32 * 1024 * 1024,
-                    RunEmulation, out _)
+                    "SharpEmu Emulation",
+                    qosSetting == "1" ? SharpEmu.HLE.Host.HostThreadQos.UserInteractive : SharpEmu.HLE.Host.HostThreadQos.UserInitiated,
+                    32 * 1024 * 1024, RunEmulation, out _)
                 : null;
             Thread? emulation = null;
             if (emulationQos is null)

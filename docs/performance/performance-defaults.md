@@ -46,7 +46,6 @@ The three promoted shader properties also default on in explicitly constructed
 | `SHARPEMU_MSL_MESH_LDS_FORWARDING` | Same-binary shadow time 34.238 → 36.422 ms; title median 7.97 → 7.47 FPS. |
 | `SHARPEMU_MSL_MESH_HOT_LDS` | Same-binary total encoder time 108.483 → 109.451 ms; no benefit established. |
 | `SHARPEMU_MSL_MESH_EXIT_JOIN`, `SHARPEMU_MSL_UNOBSERVED_ALU` | Correctness coverage exists, but isolated performance evidence is inconclusive and their combined run had an unresolved mapping failure. |
-| Command-thread QoS | `SHARPEMU_METAL_V2_COMMAND_THREAD_QOS=1`; no gain established. |
 | Concurrent tiling and floating-point contraction | Representative writeback regressions or numerical differences remain; the original audit did not accept them. |
 
 Background program resolution is a separate existing default: it remains enabled

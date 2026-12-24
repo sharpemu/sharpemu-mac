@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using SharpEmu.Logging;
@@ -12,20 +13,23 @@ namespace SharpEmu.Libs.VideoOut;
 /// (or 1 for frame-times-&lt;timestamp&gt;.txt under the logs folder) writes one line per guest flip request, "&lt;sequence&gt; &lt;microseconds on the monotonic clock
 /// since the log opened&gt;", after a header line that carries the wall-clock time of that origin
 /// ("# t0_unix_us=..."), so a script can place every flip on the same timeline as its own
-/// markers. Lines are buffered and flushed once a second; when the variable is unset no
+/// markers. A flip only queues its time: the lines are written once a second by a thread no flip
+/// waits for, or the measurement would add the stalls it looks for. When the variable is unset no
 /// instance exists and a flip pays one null check.
 /// </summary>
 internal sealed class FrameTimeLog : IDisposable
 {
     public const string EnvironmentVariable = "SHARPEMU_FRAME_TIMES";
 
+    // Held by the threads that write the file only.
     private readonly object _gate = new();
+    private readonly ConcurrentQueue<(long Microseconds, string? Label)> _pending = new();
     private readonly TextWriter _writer;
     private readonly long _originTimestamp;
     private readonly long _frequency;
     private readonly Timer? _flushTimer;
     private long _sequence;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public FrameTimeLog(
         TextWriter writer,
@@ -95,31 +99,18 @@ internal sealed class FrameTimeLog : IDisposable
 
     public void Record(long timestamp)
     {
-        var microseconds = (timestamp - _originTimestamp) * 1_000_000 / _frequency;
-        lock (_gate)
+        if (!_disposed)
         {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _writer.Write(++_sequence);
-            _writer.Write(' ');
-            _writer.Write(microseconds);
-            _writer.Write('\n');
+            _pending.Enqueue(((timestamp - _originTimestamp) * 1_000_000 / _frequency, null));
         }
     }
 
     /// <summary>Writes <c># mark &lt;microseconds&gt; &lt;label&gt;</c> on the log's clock (a comment line to readers of the samples).</summary>
     public void Mark(string label)
     {
-        var microseconds = (Stopwatch.GetTimestamp() - _originTimestamp) * 1_000_000 / _frequency;
-        lock (_gate)
+        if (!_disposed)
         {
-            if (!_disposed)
-            {
-                _writer.Write($"# mark {microseconds.ToString(CultureInfo.InvariantCulture)} {label}\n");
-            }
+            _pending.Enqueue(((Stopwatch.GetTimestamp() - _originTimestamp) * 1_000_000 / _frequency, label));
         }
     }
 
@@ -129,8 +120,26 @@ internal sealed class FrameTimeLog : IDisposable
         {
             if (!_disposed)
             {
+                WritePendingLocked();
                 _writer.Flush();
             }
+        }
+    }
+
+    private void WritePendingLocked()
+    {
+        while (_pending.TryDequeue(out var entry))
+        {
+            if (entry.Label is { } label)
+            {
+                _writer.Write($"# mark {entry.Microseconds.ToString(CultureInfo.InvariantCulture)} {label}\n");
+                continue;
+            }
+
+            _writer.Write(++_sequence);
+            _writer.Write(' ');
+            _writer.Write(entry.Microseconds);
+            _writer.Write('\n');
         }
     }
 
@@ -145,6 +154,7 @@ internal sealed class FrameTimeLog : IDisposable
 
             _disposed = true;
             _flushTimer?.Dispose();
+            WritePendingLocked();
             _writer.Flush();
             _writer.Dispose();
         }

@@ -108,6 +108,20 @@ public static class KernelPthreadBarrierCancelCompatExports
             _barriers.TryGetValue(handle, out state!);
     }
 
+    /// <summary>For tests: how many threads wait at the barrier.</summary>
+    internal static uint BarrierArrivals(CpuContext ctx, ulong barrierAddress)
+    {
+        if (!TryResolveBarrier(ctx, barrierAddress, out _, out var state))
+        {
+            return 0;
+        }
+
+        lock (state.Queue.Gate)
+        {
+            return (uint)state.Arrived;
+        }
+    }
+
     private static int BarrierDestroyCore(CpuContext ctx, ulong barrierAddress)
     {
         if (!TryResolveBarrier(ctx, barrierAddress, out var handle, out var state))

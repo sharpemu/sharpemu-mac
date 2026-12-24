@@ -258,6 +258,8 @@ public interface IRenderHost
 
     void BindRenderTarget(ResourceSlotIdentifier image);
 
+    bool HoldsImage(ResourceSlotIdentifier image) => true;
+
     void ResetBindings();
 
     // Finds the image again when it changed, makes the view and resolves a metadata clear.
@@ -435,6 +437,35 @@ public interface IRenderHost
     // vertexTable, pixelTable: the stages whose buffers or table differ from the sealed draw's.
     bool TryReplayDrawTables(in PipelineHandle pipeline, in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive,
         bool vertexTable, bool pixelTable) => false;
+
+    // Draw recipes (DrawRecipes, RenderRecorder.Recipes.cs): whether the host keeps what it prepared for a sealed draw's
+    // programs, images and samplers beyond the draws right after it.
+    bool KeepsDrawRecipes => false;
+
+    // Right after SealDrawReplay of a draw the full path recorded: what LoadDrawRecipe needs to bind its images and samplers
+    // again, or null (refusal says why).
+    object? KeepDrawRecipe(out DrawRecipes.CaptureRefusal refusal)
+    {
+        refusal = DrawRecipes.CaptureRefusal.Unsealed;
+        return null;
+    }
+
+    // Confirms the recipe's images and samplers as a full path would find them now and puts it in the place of the sealed
+    // draw, for a TryReplayDrawTables of all its stages. The caller binds the vertex buffers after that one. Any other answer
+    // than Count bound nothing.
+    DrawRecipes.Refusal LoadDrawRecipe(object recipe) => DrawRecipes.Refusal.Rendering;
+
+    // SHARPEMU_DIRECT_DRAWS=verify: works out what the recipe would bind for these stages without leaving it bound, and
+    // after the full path of the same draw committed its bindings, what differs (null: nothing). compared: false when a
+    // commit between the two left nothing to compare.
+    DrawRecipes.Refusal ExpectDrawRecipe(object recipe, in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive) =>
+        DrawRecipes.Refusal.Rendering;
+
+    string? CompareDrawRecipe(out bool compared)
+    {
+        compared = false;
+        return null;
+    }
 
     void RebindBuffers(IPreparedBindings prepared)
     {
@@ -618,6 +649,9 @@ public interface IRenderHost
     // DispatchIndirect takes NextDispatchMayOverlap, not a pass recorded here.
     BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
         ReadOnlySpan<int> physicalAxisOfLogical) => default;
+
+    internal BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
+        ReadOnlySpan<int> physicalAxisOfLogical, DispatchChain chain) => GuardIndirectDispatch(arguments, argumentsAddress, physicalAxisOfLogical);
 
     // Executes vkCmdDispatchIndirect from pre-guarded scratch arguments.
     void DispatchIndirect(BufferBinding arguments) =>
@@ -811,6 +845,8 @@ public interface IRenderHost
     bool TryPostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) => false;
 
     void NoteGpuWordCopy(ulong destination, ulong size) { }
+    bool MirrorsDeviceCopy(ulong destination, ulong source, ulong size) => false;
+    void MirrorDeviceCopy(ulong destination, ulong source, ulong size) { }
     void PrepareMaskedHtileDepthClear(ulong address, ulong size) { }
     void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth) { }
 

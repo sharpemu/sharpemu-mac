@@ -240,6 +240,8 @@ internal static unsafe partial class VulkanVideoPresenter
             TrackImageBinding(imageIdentifier);
         }
 
+        public bool HoldsImage(ResourceSlotIdentifier imageIdentifier) => _imageCache.PeekImage(imageIdentifier) is { } image && !IsStale(image);
+
         internal void ResetImageBindings()
         {
             if (_worker)

@@ -321,7 +321,8 @@ public sealed class PthreadRwlockBarrierCancelTests
         var waiterResult = 99;
         var waiter = new Thread(() => waiterResult = KernelPthreadBarrierCancelCompatExports.PosixPthreadBarrierWait(NewContext(memory, barrier)));
         waiter.Start();
-        Thread.Sleep(30);
+        Assert.True(SpinWait.SpinUntil(
+            () => KernelPthreadBarrierCancelCompatExports.BarrierArrivals(ctx, barrier) == 1, TimeSpan.FromSeconds(10)));
         Assert.Equal(EBUSY, KernelPthreadBarrierCancelCompatExports.PosixPthreadBarrierDestroy(ctx));
         Assert.Equal(KernelPthreadBarrierCancelCompatExports.BarrierSerialThread, KernelPthreadBarrierCancelCompatExports.PosixPthreadBarrierWait(ctx));
         Assert.True(waiter.Join(TimeSpan.FromSeconds(10)));

@@ -318,7 +318,7 @@ public static class AvPlayerExports
         private readonly ConcurrentQueue<byte[]> _reusableFrames = new();
         private byte[]? _currentFrame;
         private readonly CancellationTokenSource _stop = new();
-        private readonly Thread _worker;
+        private readonly SharpEmu.HLE.Host.HostHelperThread _worker;
         private int _completed;
         private int _disposed;
 
@@ -331,12 +331,8 @@ public static class AvPlayerExports
             _frameByteCount = frameByteCount;
             _frames = new BlockingCollection<byte[]>(
                 Math.Clamp(capacity, MinimumFrameBufferCount, MaximumFrameBufferCount));
-            _worker = new Thread(DecodeFrames)
-            {
-                IsBackground = true,
-                Name = "SharpEmu AvPlayer Video Decoder",
-            };
-            _worker.Start();
+            _worker = SharpEmu.HLE.Host.HostHelperThread.Start("SharpEmu AvPlayer Video Decoder", 2 * 1024 * 1024, DecodeFrames,
+                SharpEmu.HLE.Host.HostThreadQos.UserInitiated);
         }
 
         public VideoFrameReadResult TryRead(out byte[]? frame)

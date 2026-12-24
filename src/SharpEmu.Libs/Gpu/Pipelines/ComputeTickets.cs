@@ -34,6 +34,37 @@ public sealed class ComputeTickets : IDisposable
         _ => TicketMode.On,
     };
 
+    public static readonly bool CoversIndirect = Environment.GetEnvironmentVariable("SHARPEMU_INDIRECT_TICKETS") != "0";
+
+    private static readonly bool PastWaits = Environment.GetEnvironmentVariable("SHARPEMU_TICKETS_PAST_WAITS") != "0";
+
+    public static bool ScansPastWaits => PastWaits && !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoTicketsPastWaits);
+
+    internal const int ScanStopAtEnd = 256 + (int)PacketCustomCode.Count;
+    internal const int ScanStopAtRun = ScanStopAtEnd + 1;
+    private static readonly long[] _scanStops = new long[ScanStopAtRun + 1];
+
+    internal static bool NoteScanStop(int packet)
+    {
+        if (VideoOut.RenderPhaseProfile.Enabled) Interlocked.Increment(ref _scanStops[packet]);
+        return true;
+    }
+
+    private static string TakeScanStops()
+    {
+        var stops = new List<(long Count, string Name)>();
+        for (var index = 0; index < _scanStops.Length; index++)
+        {
+            if (Interlocked.Exchange(ref _scanStops[index], 0) is var count and not 0)
+            {
+                stops.Add((count, index == ScanStopAtRun ? "run" : index == ScanStopAtEnd ? "end" : index >= 256 ? $"nop_{index - 256:X2}" : $"op_{index:X2}"));
+            }
+        }
+
+        return stops.Count == 0 ? "none" : string.Join(",", stops.OrderByDescending(static stop => stop.Count).Take(8)
+            .Select(static stop => FormattableString.Invariant($"{stop.Name}:{stop.Count}")));
+    }
+
     public const int WorkerCount = 3;
 
     // Dispatches requested ahead of the command thread, and the lead below which a dispatch scans again.
@@ -87,7 +118,7 @@ public sealed class ComputeTickets : IDisposable
     private readonly Func<ResolveReadLog, bool> _validate;
     private readonly BlockingCollection<Ticket>? _queue;
     private readonly List<Ticket>? _manual;
-    private readonly Thread[] _threads;
+    private readonly HostHelperThread[] _threads;
     private readonly Queue<Ticket> _lead = new();
     private readonly ConcurrentQueue<Ticket> _spare = new();
     // Only the command thread creates tickets. Overflow tickets serve their request once.
@@ -101,6 +132,7 @@ public sealed class ComputeTickets : IDisposable
 
     public long Requested;
     public long Served;
+    public long ServedIndirect;
     public long NotReady;
     public long NoTicket;
     public long Unused;
@@ -121,11 +153,10 @@ public sealed class ComputeTickets : IDisposable
         if (workers > 0)
         {
             _queue = new BlockingCollection<Ticket>();
-            _threads = new Thread[workers];
+            _threads = new HostHelperThread[workers];
             for (var index = 0; index < workers; index++)
             {
-                _threads[index] = new Thread(Run) { IsBackground = true, Name = $"SharpEmu compute ticket worker {index}" };
-                _threads[index].Start();
+                _threads[index] = HostHelperThread.Start($"SharpEmu compute ticket worker {index}", 16 * 1024 * 1024, Run);
             }
         }
         else if (workers < 0)
@@ -357,6 +388,12 @@ public sealed class ComputeTickets : IDisposable
 
     private void RunTicket(Ticket ticket)
     {
+        if (Volatile.Read(ref ticket.State) == 2)
+        {
+            Recycle(ticket);
+            return;
+        }
+
         _beginWorker(ticket.Reads);
         ticket.Reads.TrackCleanMisses = true;
         ShaderProgramCache.SpeculativeResolve = true;
@@ -391,7 +428,7 @@ public sealed class ComputeTickets : IDisposable
         }
 
         return FormattableString.Invariant(
-            $"[PERF][TICKETS] requested={Interlocked.Exchange(ref tickets.Requested, 0)} served={Interlocked.Exchange(ref tickets.Served, 0)} not_ready={Interlocked.Exchange(ref tickets.NotReady, 0)} no_ticket={Interlocked.Exchange(ref tickets.NoTicket, 0)} unused={Interlocked.Exchange(ref tickets.Unused, 0)} refused={Interlocked.Exchange(ref tickets.Refused, 0)} verified={Interlocked.Exchange(ref tickets.Verified, 0)} mismatches={Interlocked.Exchange(ref tickets.Mismatches, 0)}");
+            $"[PERF][TICKETS] requested={Interlocked.Exchange(ref tickets.Requested, 0)} served={Interlocked.Exchange(ref tickets.Served, 0)}/indirect:{Interlocked.Exchange(ref tickets.ServedIndirect, 0)} not_ready={Interlocked.Exchange(ref tickets.NotReady, 0)} no_ticket={Interlocked.Exchange(ref tickets.NoTicket, 0)} unused={Interlocked.Exchange(ref tickets.Unused, 0)} refused={Interlocked.Exchange(ref tickets.Refused, 0)} verified={Interlocked.Exchange(ref tickets.Verified, 0)} mismatches={Interlocked.Exchange(ref tickets.Mismatches, 0)} scan_stops={TakeScanStops()}");
     }
 
     private int _stopped;
@@ -412,7 +449,7 @@ public sealed class ComputeTickets : IDisposable
         var ended = true;
         foreach (var thread in _threads)
         {
-            ended &= HostThreadLifetime.JoinOrReport(thread, StopTimeout);
+            ended &= thread.JoinOrReport(StopTimeout);
         }
 
         Volatile.Write(ref _ended, ended);

@@ -125,17 +125,23 @@ public sealed class TextureOutsideGuestMemoryTests : IDisposable
         Assert.Throws<SchedulerFatalException>(() => ImageRequestBuilders.Texture(words, shape));
     }
 
-    // 4:2:2 is a real RDNA2 format without a host mapping: a null texture would hide the missing picture.
-    [Fact]
-    public void AnUnmappedHardwareFormatStopsInsideTheRejectionScope()
+    // Formats the console has and the host does not (4:2:2, an FMASK of 16 samples): a slot that holds one binds as null,
+    // and the reason names the format.
+    [Theory]
+    [InlineData((GuestPixelFormat)147)]
+    [InlineData(GuestPixelFormat.Fmask64S16F8)]
+    public void AFormatWithoutAHostFormatIsRejectedInsideTheRejectionScope(GuestPixelFormat format)
     {
         using var fatal = new FatalScope();
-        var words = RegisterWords.Texture(0x2_0000_0000, (GuestPixelFormat)147, 256, 256);
+        var words = RegisterWords.Texture(0x2_0000_0000, format, 256, 256);
 
         using (ImageRequestBuilders.RejectInvalidDescriptors())
         {
-            Assert.Throws<SchedulerFatalException>(() => ImageRequestBuilders.Texture(words, Shape));
+            var rejection = Assert.Throws<TextureDescriptorRejectedException>(() => ImageRequestBuilders.Texture(words, Shape));
+            Assert.Contains($"format={(uint)format}", rejection.Message, StringComparison.Ordinal);
         }
+
+        Assert.Empty(fatal.Messages);
     }
 
     // Horizon Zero Dawn streams with MIN_LOD (4.8 fixed point) while BASE_LEVEL stays 0: the levels under it are unmapped.

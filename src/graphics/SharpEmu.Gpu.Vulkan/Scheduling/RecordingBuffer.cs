@@ -124,6 +124,8 @@ public sealed class RecordingBuffer
 
     public long RecordedBarriers { get; private set; }
 
+    internal long NativeAccesses { get; private set; }
+
     public bool MayWriteMappedMemory { get; private set; }
 
     public void NoteMappedMemoryWrite() => MayWriteMappedMemory = true;
@@ -146,6 +148,7 @@ public sealed class RecordingBuffer
 
             FlushPendingBarrier();
             _handleWasRequested = true;
+            if (!_checkedWindow) NativeAccesses++;
             return Buffer;
         }
     }
@@ -168,6 +171,7 @@ public sealed class RecordingBuffer
 
             FlushPendingBarrier();
             _handleWasRequested = true;
+            NativeAccesses++;
             return Buffer;
         }
     }

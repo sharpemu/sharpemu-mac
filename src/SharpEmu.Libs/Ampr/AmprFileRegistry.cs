@@ -7,6 +7,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Diagnostics;
 using SharpEmu.Logging;
 
@@ -53,6 +54,8 @@ internal static class AmprFileRegistry
     private static string? _indexedApp0Root;
     private static string? _indexingApp0Root;
     private static int _preloadStarted;
+
+    public static bool IsApp0Indexed => Volatile.Read(ref _indexedApp0Root) is not null;
 
     public static uint Register(string guestPath, string hostPath)
     {
@@ -206,20 +209,20 @@ internal static class AmprFileRegistry
         }
 
         var root = app0Root;
-        ThreadPool.UnsafeQueueUserWorkItem(
-            static state =>
+        // The guest waits for the walk when it needs a file before it is done.
+        _ = HostWorkScheduler.Shared.Run(
+            () =>
             {
                 try
                 {
-                    EnsureApp0Indexed((string)state!);
+                    EnsureApp0Indexed(root);
                 }
                 catch (Exception exception)
                 {
                     Console.Error.WriteLine(
                         $"[LOADER][WARN] ampr.app0_index_preload_failed: {exception.Message}");
                 }
-            },
-            root);
+            });
     }
 
     /// <summary>
@@ -370,6 +373,7 @@ internal static class AmprFileRegistry
                 new ParallelOptions
                 {
                     MaxDegreeOfParallelism = Math.Max(2, Environment.ProcessorCount - 1),
+                    TaskScheduler = HostWorkScheduler.Shared,
                 },
                 relative =>
                 {
@@ -684,6 +688,7 @@ internal static class AmprFileRegistry
                     new ParallelOptions
                     {
                         MaxDegreeOfParallelism = Math.Max(2, Environment.ProcessorCount - 1),
+                        TaskScheduler = HostWorkScheduler.Shared,
                     },
                     entry =>
                     {
@@ -718,6 +723,7 @@ internal static class AmprFileRegistry
                     new ParallelOptions
                     {
                         MaxDegreeOfParallelism = Math.Max(2, Environment.ProcessorCount - 1),
+                        TaskScheduler = HostWorkScheduler.Shared,
                     },
                     relative =>
                     {

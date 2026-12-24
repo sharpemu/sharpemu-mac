@@ -22,25 +22,56 @@ public static class GcnBufferDescriptor
     {
         if (words.Length != 4)
             throw new InvalidDataException("A GCN buffer descriptor must contain four dwords.");
-        if ((words[3] & GcnStorageImageLowering.ProjectionMask) == GcnStorageImageLowering.ProjectionMarker)
+        if (IsProjection(words))
             return GcnStorageImageLowering.NormalizeProjection(words);
-        if ((words[3] >> 30) != 0)
-            return new uint[4];
-        if ((words[1] & 0x80000000) != 0)
-            throw new InvalidDataException("GCN swizzled buffer addressing requires legacy element-size lowering.");
         var result = words.ToArray();
-        // GCN V# addresses are 40-bit; bits 40..47 are not RDNA's address extension.
-        result[1] &= 0xFFFF00FF;
+        if (TryNormalizeInPlace(result))
+            return result;
+        if (IsSwizzled(words))
+            throw new InvalidDataException("GCN swizzled buffer addressing requires legacy element-size lowering.");
         var format = (words[3] >> 12) & 127;
+        throw new InvalidDataException($"Unsupported GCN buffer format: data={format >> 3} number={format & 7}.");
+    }
+
+    public static bool TryNormalize(Span<uint> words)
+    {
+        if (words.Length != 4)
+            return false;
+        if (!IsProjection(words))
+            return TryNormalizeInPlace(words);
+        try
+        {
+            GcnStorageImageLowering.NormalizeProjection(words).CopyTo(words);
+            return true;
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsProjection(ReadOnlySpan<uint> words) =>
+        (words[3] & GcnStorageImageLowering.ProjectionMask) == GcnStorageImageLowering.ProjectionMarker;
+
+    private static bool IsSwizzled(ReadOnlySpan<uint> words) => (words[1] & 0x80000000) != 0;
+
+    private static bool TryNormalizeInPlace(Span<uint> words)
+    {
+        if ((words[3] >> 30) != 0)
+        {
+            words.Clear();
+            return true;
+        }
         // Untyped byte buffers do not give NUM_FORMAT a meaning when DATA_FORMAT is zero.
-        var unified = format < 8 ? 0u : Formats[format];
-        if (unified == uint.MaxValue)
-            throw new InvalidDataException($"Unsupported GCN buffer format: data={format >> 3} number={format & 7}.");
+        if (IsSwizzled(words) || !TryNormalizeFormat((words[3] >> 12) & 127, out var unified))
+            return false;
+        // GCN V# addresses are 40-bit; bits 40..47 are not RDNA's address extension.
+        words[1] &= 0xFFFF00FF;
         // Word 3 bits 27-29 are GCN MTYPE, a cache policy with no unified meaning; left in place, bits 28-29 read as
         // RDNA OOB_SELECT. A GCN V#'s range is its byte footprint (stride == 0 ? NUM_RECORDS : NUM_RECORDS * stride)
         // whatever MTYPE says, so the unified words carry OOB_SELECT 0 and no consumer selects a bounds mode from it.
-        result[3] = (words[3] & ~(127u << 12) & ~MemoryTypeMask) | (unified << 12);
-        return result;
+        words[3] = (words[3] & ~(127u << 12) & ~MemoryTypeMask) | (unified << 12);
+        return true;
     }
 
     private static uint[] BuildFormats()

@@ -79,6 +79,8 @@ public static class GpuHostMain
         }
 
         MirrorConsoleToLogFile();
+        // AppKit gives this process its role with the window; until then, and without one, its classes would not count.
+        SharpEmu.HLE.Host.HostProcessScheduling.Configure("GPU");
         // The delay probe and live A/B: the same settings as the guest process, against its clock (LiveAb).
         try
         {

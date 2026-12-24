@@ -1996,6 +1996,11 @@ public static partial class VideoOutExports
 
     private static void ReportFrameRate(bool presented)
     {
+        if (presented)
+        {
+            SharpEmu.HLE.Diagnostics.LiveComparison.NoteFrame();
+        }
+
         if (!_logFrameRate)
         {
             return;
@@ -2178,7 +2183,7 @@ public static partial class VideoOutExports
         Environment.GetEnvironmentVariable("SHARPEMU_NO_FLIP_PACING"),
         "1",
         StringComparison.Ordinal);
-    private static Thread? _vblankThread;
+    private static SharpEmu.HLE.Host.HostHelperThread? _vblankThread;
     private static readonly object _vblankThreadGate = new();
 
     /// <summary>
@@ -2201,13 +2206,8 @@ public static partial class VideoOutExports
                 return;
             }
 
-            var thread = new Thread(VblankTickLoop)
-            {
-                IsBackground = true,
-                Name = "SharpEmu-Vblank",
-            };
-            _vblankThread = thread;
-            thread.Start();
+            // The class has to be given at creation: macOS refuses it to a thread CoreCLR made.
+            _vblankThread = SharpEmu.HLE.Host.HostHelperThread.Start("SharpEmu-Vblank", 1024 * 1024, VblankTickLoop);
         }
     }
 
@@ -2216,10 +2216,8 @@ public static partial class VideoOutExports
         // This loop *is* the guest's frame clock: titles that park their main or
         // render loop on a vblank equeue advance only when it fires. Timer
         // coalescing on a non-user-interactive thread would smear those wakeups
-        // across tens of milliseconds and show up directly as judder, so it asks
-        // for the one QoS class macOS exempts from coalescing.
-        SharpEmu.HLE.Host.HostThreadQualityOfService.TryApplyToCurrentThread(
-            SharpEmu.HLE.Host.HostThreadQos.UserInteractive);
+        // across tens of milliseconds and show up directly as judder, so it runs at the
+        // user-interactive class and sleeps on an uncoalesced timer (HostPreciseClock).
         var pending = new List<(ulong Equeue, ulong Ident, ulong DataHint, ulong UserData)>();
         while (Volatile.Read(ref _vblankStopRequested) == 0)
         {

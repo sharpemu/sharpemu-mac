@@ -1,0 +1,138 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Gpu.Images;
+using Xunit;
+
+namespace SharpEmu.Libs.Tests.Gpu.Images;
+
+/// <summary>
+/// The partially resident image read of a process without the kernel (ResidentImageBacking.TryReadMirroredPrtBacking, the
+/// split's GPU process on macOS) places every mapped page and clears every gap, small reads and the large ones it copies in
+/// parallel, as the kernel's own read does (KernelBackedMemoryTests.LargeSparseImageReadPlacesEveryPieceAndClearsTheGaps).
+/// </summary>
+[Collection("PartiallyResidentRanges")]
+public sealed class MirroredSparseReadTests : IDisposable
+{
+    private const ulong Base = 0x3_0000_0000;
+    private const int PageBytes = 0x4000;
+    private const int Pages = 512;
+
+    public MirroredSparseReadTests() =>
+        _ = PartiallyResidentRanges.Mirror(new PartiallyResidentRanges.Range(1, Base, Pages * PageBytes, LazilyBacked: false));
+
+    public void Dispose() => PartiallyResidentRanges.ResetMirror();
+
+    [Theory]
+    [InlineData(0, Pages * PageBytes)]
+    [InlineData(0, 64 * PageBytes)]
+    [InlineData(5, 0x4000)]
+    [InlineData(PageBytes - 16, 32)]
+    [InlineData((37 * PageBytes) + 0x123, (300 * PageBytes) + 0x777)]
+    public void PlacesEveryMappedPageAndClearsTheGaps(int offset, int length)
+    {
+        var random = new System.Random(0x51A7);
+        // Runs of mapped and unmapped pages of every length up to 40, so that some are longer than one piece.
+        var backing = new PagedBacking();
+        for (var page = 0; page < Pages;)
+        {
+            var mapped = random.Next(2) == 0;
+            for (var left = random.Next(1, 40); left > 0 && page < Pages; left--)
+            {
+                backing.Mapped[page++] = mapped;
+            }
+        }
+
+        var expected = new byte[length];
+        for (var index = 0; index < length; index++)
+        {
+            expected[index] = backing.Mapped[(offset + index) / PageBytes] ? backing.Bytes[offset + index] : (byte)0;
+        }
+
+        var actual = new byte[length];
+        Array.Fill(actual, (byte)0xCC);
+        var before = ResidentImageBacking.MirroredPrtReads;
+        Assert.True(ResidentImageBacking.TryRead(backing, Base + (ulong)offset, actual, allowHoles: false));
+        Assert.Equal(-1, actual.AsSpan().CommonPrefixLength(expected) is var same && same == length ? -1 : same);
+        Assert.True(ResidentImageBacking.MirroredPrtReads > before || backing.IsBackedRange(Base + (ulong)offset, (ulong)length));
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(256)]
+    public void APageUnmappedBeforeItIsReadFailsTheRead(int pages)
+    {
+        var backing = new PagedBacking { RefusedPage = pages / 2 };
+        Array.Fill(backing.Mapped, true);
+        backing.Mapped[0] = false;
+        Assert.False(ResidentImageBacking.TryReadMirroredPrtBacking(backing, Base, new byte[pages * PageBytes]));
+    }
+
+    [Fact]
+    public void SaysWhatIsPartlyResidentAndWhatIsMappedThere()
+    {
+        var backing = new PagedBacking();
+        backing.Mapped[7] = true;
+        Assert.True(ResidentImageBacking.IsPartlyResident(backing, Base, Pages * PageBytes));
+        Assert.False(ResidentImageBacking.IsPartlyResident(backing, Base + PageBytes, Pages * PageBytes));
+        Assert.True(ResidentImageBacking.HoldsMappedPage(backing, Base, 8 * PageBytes));
+        Assert.False(ResidentImageBacking.HoldsMappedPage(backing, Base, 7 * PageBytes));
+        Assert.True(ResidentImageBacking.IsMapped(backing, Base + (7 * PageBytes), PageBytes));
+        Assert.False(ResidentImageBacking.IsMapped(backing, Base + (6 * PageBytes), 2 * PageBytes));
+    }
+
+    private sealed class PagedBacking : IGuestBackedSpace
+    {
+        public PagedBacking() => new System.Random(0x77).NextBytes(Bytes);
+
+        public byte[] Bytes { get; } = new byte[Pages * PageBytes];
+
+        public bool[] Mapped { get; } = new bool[Pages];
+
+        // Answers as mapped and then fails its read: unmapped in between.
+        public int RefusedPage { get; init; } = -1;
+
+        public bool IsBackedRange(ulong address, ulong size)
+        {
+            if (size == 0 || address < Base || address - Base + size > Pages * PageBytes)
+            {
+                return false;
+            }
+
+            var first = (int)((address - Base) / PageBytes);
+            var last = (int)((address - Base + size - 1) / PageBytes);
+            return !Mapped.AsSpan(first, last - first + 1).Contains(false);
+        }
+
+        public bool TryReadBacking(ulong address, Span<byte> destination)
+        {
+            if (!IsBackedRange(address, (ulong)destination.Length))
+            {
+                return false;
+            }
+
+            var offset = (int)(address - Base);
+            if (RefusedPage >= offset / PageBytes && RefusedPage <= (offset + destination.Length - 1) / PageBytes)
+            {
+                return false;
+            }
+
+            Bytes.AsSpan(offset, destination.Length).CopyTo(destination);
+            return true;
+        }
+
+        public bool IsBackedView(ulong address) => IsBackedRange(address, 1);
+        public bool TryWriteBacking(ulong address, ReadOnlySpan<byte> data) => false;
+        public bool TryHoldRange(ulong address, ulong size) => false;
+        public bool TryHoldRangeAtOrAbove(ulong searchStart, ulong size, ulong alignment, out ulong address) { address = 0; return false; }
+        public bool TryMapBacked(ulong address, ulong size, ulong backingOffset, GuestPageProtection protection, out HostViewFailure failure) { failure = HostViewFailure.None; return false; }
+        public bool TryUnmapBacked(ulong address, ulong size) => false;
+        public bool TryClearBacking(ulong offset, ulong size) => false;
+        public (ulong Base, ulong Size) BackingAliasRange => default;
+        public bool TryResolveBackingAlias(ulong address, ulong size, out ulong alias) { alias = 0; return false; }
+        public bool TryResolveBackingAliasSpan(ulong address, ulong size, out ulong alias) { alias = 0; return false; }
+    }
+}

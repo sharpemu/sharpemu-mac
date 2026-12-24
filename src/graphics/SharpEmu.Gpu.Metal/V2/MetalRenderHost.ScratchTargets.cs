@@ -49,7 +49,7 @@ internal sealed partial class MetalRenderHost
             return 0;
         }
 
-        var stage = _stageBindings[StageFragment];
+        var stage = DrawStage(StageFragment);
         var count = Math.Min(Math.Min((int)state.ColorAttachmentCount, _attachmentCount), MaxColorAttachments);
         uint mask = 0;
         for (var index = 0; index < count; index++)

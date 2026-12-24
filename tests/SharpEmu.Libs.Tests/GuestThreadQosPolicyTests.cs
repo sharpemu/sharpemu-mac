@@ -110,4 +110,32 @@ public sealed class GuestThreadQosPolicyTests
             Assert.Equal(0x19u, actual);
         }
     }
+
+    [Theory]
+    [InlineData(HostThreadQos.UserInitiated)]
+    [InlineData(null)]
+    public void AHelperThreadHasNotEndedWhenItJoinsItself(HostThreadQos? qos)
+    {
+        bool? joined = null;
+        HostHelperThread? thread = null;
+        using var started = new ManualResetEventSlim(false);
+        thread = HostHelperThread.Start("helper-test", 1024 * 1024, () =>
+        {
+            started.Wait();
+            joined = thread!.JoinOrReport(TimeSpan.FromSeconds(30));
+        }, qos);
+        started.Set();
+
+        Assert.True(thread.JoinOrReport(TimeSpan.FromSeconds(10)));
+        Assert.False(joined);
+        Assert.False(qos is null && thread.HasQos);
+    }
+
+    [Fact]
+    public void AGuestThreadStartsAtTheClassOfItsPriority()
+    {
+        Assert.Equal(HostThreadQos.UserInteractive, GuestThreadQosPolicy.ClassForGuestThread("render", 256));
+        Assert.Equal(HostThreadQos.UserInitiated, GuestThreadQosPolicy.ClassForGuestThread(null, GuestThreadQosPolicy.DefaultGuestPriority));
+        Assert.Null(GuestThreadQosPolicy.ClassForGuestThread("loader", 767));
+    }
 }

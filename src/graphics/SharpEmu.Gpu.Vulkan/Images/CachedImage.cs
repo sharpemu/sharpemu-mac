@@ -51,6 +51,9 @@ public readonly record struct ImageAccessState(PipelineStageFlags Stage, AccessF
     public ImageAspectFlags WrittenAspects { get; init; }
 
     public ImageAccessState WithoutAspects() => this with { AspectsKnown = false, SampledAspects = 0, WrittenAspects = 0 };
+
+    internal bool SamplesWithoutBarrier =>
+        Layout == ImageLayout.General && !AspectsKnown && (Access & AccessFlags.ShaderReadBit) != 0 && OnlyReadsOutsideAttachments(Access);
 }
 
 public struct ImageUses
@@ -165,6 +168,12 @@ public sealed unsafe partial class CachedImage : IDisposable
         Description = description;
         Description.Validate();
         _cpuDirty = !ImageDescription.IsEmptyRange(Description.Data) && Description.Metadata.Compression == DisplayCompression.Uncompressed;
+        if (HoldsSeparateLayers(Description))
+        {
+            DirtyLayers = new LayerSet(Description.Resources.Layers);
+            UnwatchedLayers = new LayerSet(Description.Resources.Layers);
+        }
+
         if (Description.PixelFormat == GpuFormat.Undefined)
         {
             return;
@@ -501,6 +510,7 @@ public sealed unsafe partial class CachedImage : IDisposable
             _cpuDirty = true;
             _maybeCpuDirty = false;
             _maybeHashValid = false;
+            DirtyLayers?.Clear();
         }
         else if (GuestRangeOverlap.Pages(held.Address, held.Size, address, size))
         {
@@ -510,6 +520,8 @@ public sealed unsafe partial class CachedImage : IDisposable
             {
                 _maybeCpuDirty = true;
             }
+
+            DirtyLayers?.Clear();
         }
         else
         {
@@ -532,6 +544,7 @@ public sealed unsafe partial class CachedImage : IDisposable
             _maybeCpuDirty = true;
         }
 
+        DirtyLayers?.Clear();
         HeapChanged?.Invoke(this);
     }
 
@@ -571,6 +584,7 @@ public sealed unsafe partial class CachedImage : IDisposable
         _cpuDirty = false;
         _maybeCpuDirty = false;
         _maybeHashValid = false;
+        DirtyLayers?.Clear();
         LastCpuWriteAddress = 0;
         LastCpuWriteSize = 0;
     }
@@ -658,6 +672,7 @@ public sealed unsafe partial class CachedImage : IDisposable
             var before = GpuWriteSequence;
             GpuWriteSequence = Interlocked.Increment(ref _gpuWriteCounter);
             ContentSequence = GpuWriteSequence;
+            NoteWriter();
             NoteLayerWrite(before, firstLayer, layerCount);
             if (RawWriteAfterGpuWrite && EveryLayerWrittenSinceRawWrite())
             {
@@ -725,7 +740,15 @@ public sealed unsafe partial class CachedImage : IDisposable
 
     public void MarkBufferHoldsGpuContents() => _bufferHoldsGpuContents = true;
 
-    public void MarkBufferModified() => _bufferModified = true;
+    private static long _bufferModificationMarks;
+
+    internal static long BufferModificationMarks => Volatile.Read(ref _bufferModificationMarks);
+
+    public void MarkBufferModified()
+    {
+        _bufferModified = true;
+        Interlocked.Increment(ref _bufferModificationMarks);
+    }
 
     public void ClearBufferModified() => _bufferModified = false;
 

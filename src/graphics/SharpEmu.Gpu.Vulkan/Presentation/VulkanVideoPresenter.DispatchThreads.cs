@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Libs.VideoOut;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Gpu.Vulkan;
 using SharpEmu.Gpu.Vulkan.Buffers;
 using SharpEmu.Gpu.Vulkan.Images;
@@ -127,6 +128,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 _input = replacement;
                 previous?.Dispose();
             }
+
+            public GpuBuffer? Source => _input?.Buffer;
 
             public BufferBinding Use()
             {

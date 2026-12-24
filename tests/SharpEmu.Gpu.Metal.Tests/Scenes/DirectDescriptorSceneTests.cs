@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.InteropServices;
+using SharpEmu.Libs.Gpu.Images;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -51,18 +52,23 @@ public sealed class DirectDescriptorSceneTests(ITestOutputHelper output) : Scene
     // Words a game leaves in a slot it does not sample that the shared materializer's cheap check passes (a known type
     // and format; ResourceMaterializer.ValidImageDescriptor zeroes the rest before the host sees them) but that describe
     // no texture the builder can make: a view whose base level is past its last level, and a 2D texture whose base layer
-    // is past its one layer. (A T# at address zero is the null texture already, not a rejected one.)
+    // is past its one layer, and an FMASK format, which no host format reads (upstream a694a686b). (A T# at address zero is
+    // the null texture already, not a rejected one.)
     [Theory]
     [InlineData("mip-view")]
     [InlineData("base-layer")]
+    [InlineData("no-host-format")]
     public void ADirectTextureThatDescribesNoTextureBindsNullAndIsCounted(string kind)
     {
         using var rig = CreateRig();
         if (rig is null) return;
         var backing = rig.Memory.Allocate(0x40000, 0x10000);
-        var words = kind == "mip-view"
-            ? Descriptors.Texture(backing, Rgba8, 64, 64, baseLevel: 3, lastLevel: 1, maxMip: 6)
-            : Descriptors.Texture(backing, Rgba8, 64, 64, baseArray: 1);
+        var words = kind switch
+        {
+            "mip-view" => Descriptors.Texture(backing, Rgba8, 64, 64, baseLevel: 3, lastLevel: 1, maxMip: 6),
+            "base-layer" => Descriptors.Texture(backing, Rgba8, 64, 64, baseArray: 1),
+            _ => Descriptors.Texture(backing, (uint)GuestPixelFormat.Fmask64S16F8, 64, 64),
+        };
         var before = rig.Host.DirectTextureNullBindings;
         var pixels = Draw(rig, words);
         for (var pixel = 0; pixel < Size * Size; pixel++)

@@ -243,6 +243,8 @@ internal sealed partial class RenderRecorder
 
         // A suspended dispatch reaches these again when it runs: the host calls must take a repeat.
         NoteWholeWrites(record);
+        var mirrors = record.DeviceCopy && record.BoundedCopy is { } mirrored &&
+            _host.MirrorsDeviceCopy(mirrored.Destination, mirrored.Source, mirrored.Words * sizeof(uint));
         ReleaseFragmentWrites();
         _host.EndRendering("dispatch");
         if (record.MaskedHtileClear is { } pendingHtile)
@@ -330,7 +332,10 @@ internal sealed partial class RenderRecorder
         }
 
         if (record.BoundedCopy is { } wordCopy)
+        {
             _host.NoteGpuWordCopy(wordCopy.Destination, wordCopy.Words * sizeof(uint));
+            if (mirrors) _host.MirrorDeviceCopy(wordCopy.Destination, wordCopy.Source, wordCopy.Words * sizeof(uint));
+        }
 
         // AGC clears a depth surface's HTile with a masked fill that zeroes every tile's ZMask in place (Ghost of Yotei's
         // shadow maps, cs 0xB25B01FF1361E795; RenderExecutor.DecodeHtileDepthClear). The kernel ran, and the host records
@@ -392,6 +397,7 @@ internal sealed partial class RenderRecorder
                 ? _host.PrepareThreadDispatch(arguments ?? throw _host.Fatal("GPU thread counts have no prepared arguments."),
                     bindings, [input.ThreadsX, input.ThreadsY, input.ThreadsZ], threadAxisOrder)
                 : null;
+            var chain = _dispatchChain ??= new DispatchChain();
             // Only the GPU knows the group counts of any other indirect dispatch, and the record's own are zero or stale: it
             // runs from the host's guarded copy or not at all.
             var guardedDispatch = default(BufferBinding);
@@ -399,7 +405,7 @@ internal sealed partial class RenderRecorder
             {
                 Span<int> groupAxisOrder = stackalloc int[3];
                 GroupAxisOrder(input, groupAxisOrder);
-                guardedDispatch = _host.GuardIndirectDispatch(arguments, record.IndirectArgumentsAddress, groupAxisOrder);
+                guardedDispatch = _host.GuardIndirectDispatch(arguments, record.IndirectArgumentsAddress, groupAxisOrder, chain);
                 if (guardedDispatch.Handle == 0)
                 {
                     throw _host.Fatal(
@@ -409,11 +415,12 @@ internal sealed partial class RenderRecorder
 
             Span<IPreparedBindings> stages = [bindings];
             _host.CommitBindings(GpuBindPoint.Compute, in pipeline, stages);
-            var chain = _dispatchChain ??= new DispatchChain();
             var stage = input.Stage;
             // Every earlier read of the written resources completes before this dispatch writes,
             // unless the host deferred the last dispatches' barriers and none of them touched them.
-            if (chain.NeedsHazardBarrier(record, in stage, _host.DeferredBarrierPromotions))
+            // A host that does not guard hands the guest's own arguments back, and the dispatch reads those.
+            var argumentsGuarded = guardedDispatch.Handle != 0 && _host.GuardsIndirectArguments;
+            if (chain.NeedsHazardBarrier(record, in stage, _host.DeferredBarrierPromotions, argumentsGuarded))
             {
                 _host.ShaderWriteHazardBarrier();
             }
@@ -475,7 +482,6 @@ internal sealed partial class RenderRecorder
             if (dispatched && record.IndirectArgumentsAddress == 0 && computeProgram.KnownWrite is { } known)
             {
                 _host.NoteKnownGpuContents(known.Address, known.Words);
-                known.Release();
             }
 
             if (DispatchReplayEnabled && record.IndirectArgumentsAddress == 0 && !record.GpuThreadCounts && threadDispatch is null && imageSnapshot == 0 &&
@@ -593,7 +599,6 @@ internal sealed partial class RenderRecorder
         if (computeProgram.KnownWrite is { } known)
         {
             _host.NoteKnownGpuContents(known.Address, known.Words);
-            known.Release();
         }
 
         _dispatchReplayStage = stage;
@@ -721,7 +726,6 @@ internal sealed partial class RenderRecorder
 
             if (consumed)
             {
-                record.Program.KnownWrite?.Release();
                 disposition = "bounded-copy";
                 effect = DispatchEffectKind.KernelCopy;
                 return true;
