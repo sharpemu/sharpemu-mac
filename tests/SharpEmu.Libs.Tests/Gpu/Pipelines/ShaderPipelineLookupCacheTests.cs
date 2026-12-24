@@ -440,7 +440,7 @@ public sealed class ShaderPipelineLookupCacheTests : IDisposable
     }
 
     // What is started for a queued draw is the pipeline its own request then names, by the same key; one the host compiles
-    // already or the cache has starts nothing, and looking changes nothing for the draw in the middle of whose request it runs.
+    // already or the cache has starts nothing, and starting one ahead stores nothing in the cache.
     [Fact]
     public void APipelineStartedAheadHasTheKeyItsDrawAsksWith()
     {
