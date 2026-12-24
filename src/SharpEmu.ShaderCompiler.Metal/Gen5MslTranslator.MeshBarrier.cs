@@ -159,9 +159,9 @@ public static partial class Gen5MslTranslator
                 {
                     AppendIndented(text, $"while (active && pc >= {index}u && pc <= {hi}u)", 1);
                     AppendIndented(text, "{", 1);
-                    if (_maxDispatcherSteps > 0)
+                    if (StepLimit > 0)
                     {
-                        AppendIndented(text, $"if (++steps >= {_maxDispatcherSteps}u)", 2);
+                        AppendIndented(text, $"if (++steps >= {StepLimit}u)", 2);
                         AppendIndented(text, "{", 2);
                         AppendIndented(text, "active = false;", 3);
                         AppendIndented(text, StepCapReportCode, 3);

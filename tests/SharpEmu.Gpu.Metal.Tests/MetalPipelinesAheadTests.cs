@@ -23,6 +23,11 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
 
     private static bool Soon(Func<bool> condition) => SpinWait.SpinUntil(condition, Patience);
 
+    // A compile leaves the in-flight count just before its result is there to take, so what takes it next waits for the
+    // compile itself.
+    private static bool Finished(MetalPipelineCompiler compiler, params object[] keys) =>
+        Array.TrueForAll(keys, key => compiler.Completion(key) is { } done && done.Wait(Patience));
+
     [Fact]
     public void WhatADrawAskedForIsBuiltBeforeWhatWasOnlyStartedAhead()
     {
@@ -46,7 +51,7 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
         Assert.False(compiler.TryTake("second", Build("again"), out _));
         free.Set();
 
-        Assert.True(Soon(() => compiler.InFlight == 0));
+        Assert.True(Finished(compiler, "asked", "second", "first"));
         Assert.Equal(["asked", "second", "first"], order);
         Assert.True(compiler.TryTake("second", Build("again"), out var second));
         Assert.Equal("second", second!.VertexLayout);
@@ -63,7 +68,7 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
 
         // The only compiler thread is free for this one.
         Assert.False(compiler.TryTake("asked", () => Named("asked"), out _));
-        Assert.True(Soon(() => compiler.InFlight == 1));
+        Assert.True(Finished(compiler, "asked"));
         Assert.True(compiler.TryTake("asked", () => Named("asked"), out _));
         Assert.Equal(0, Volatile.Read(ref builds));
 
@@ -102,10 +107,10 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
         Assert.True(compiler.StartAhead("asked", Fail, null, 1, null));
         Assert.True(compiler.StartAhead("waited", Fail, null, 1, null));
         Assert.True(compiler.StartAhead("never", Fail, null, 1, null));
-        Assert.True(Soon(() => compiler.InFlight == 0));
+        Assert.True(Finished(compiler, "asked", "waited", "never"));
 
         Assert.False(compiler.TryTake("asked", () => Named("again"), out _));
-        Assert.True(Soon(() => compiler.InFlight == 0));
+        Assert.True(Finished(compiler, "asked"));
         Assert.True(compiler.TryTake("asked", () => Named("third"), out var asked));
         Assert.Equal("again", asked!.VertexLayout);
         // Nothing to wait for: the caller builds it itself.
@@ -116,7 +121,7 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
 
         // The draw's own compile failing is the draw's failure.
         Assert.False(compiler.TryTake("asked", static () => throw new InvalidOperationException("real"), out _));
-        Assert.True(Soon(() => compiler.InFlight == 0));
+        Assert.True(Finished(compiler, "asked"));
         Assert.Equal("real", Assert.Throws<InvalidOperationException>(() => compiler.TryTake("asked", () => Named("late"), out _)).Message);
     }
 
@@ -126,7 +131,7 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
         using var compiler = new MetalPipelineCompiler(static () => { }, 1);
         Assert.False(compiler.Expects("a", 10));
         Assert.True(compiler.StartAhead("a", () => Named("a"), null, 10, null));
-        Assert.True(Soon(() => compiler.InFlight == 0));
+        Assert.True(Finished(compiler, "a"));
 
         Assert.Equal(0, compiler.DropAbandoned(long.MaxValue, 10));
         Assert.True(compiler.Expects("a", 12));
@@ -182,7 +187,7 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
         Assert.Null(rig.Host.KnownComputePipeline(program, 1));
         Assert.True(rig.Host.PipelineCompiler.StartAhead(program.Id, () => Named("ahead"), null, 1, null));
         Assert.Equal(PipelineAheadResult.Compiling, rig.Host.KnownComputePipeline(program, 1));
-        Assert.True(Soon(() => rig.Host.PipelineCompiler.InFlight == 0));
+        Assert.True(Finished(rig.Host.PipelineCompiler, program.Id));
         Assert.Equal(1, rig.Host.PipelineCompiler.DropAbandoned(long.MaxValue));
         Assert.Equal(PipelineAheadResult.Unwanted, rig.Host.KnownComputePipeline(program, 1));
     }
@@ -259,7 +264,8 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
                 everythingEnded = Soon(() =>
                 {
                     started += host.PipelineCompiler.TakeCounters().Started;
-                    return started >= draws + own && host.PipelineCompiler.InFlight == own;
+                    // As the draws will find them: without a result, not in flight (see Finished).
+                    return started >= draws + own && host.PipelineCompiler.DescribeInFlight(0) == $"n={own} ";
                 });
                 backgroundHeld |= MetalCompileScheduler.Shared.WorkerWaits;
                 left += $"[{Thread.CurrentThread.Name}] {host.PipelineCompiler.DescribeInFlight(12)} looks={string.Join(",", Enum.GetValues<PipelineAheadResult>().Take((int)PipelineAheadResult.Count).Select(result => $"{result}:{host.PeekPipelinesAhead(result)}"))}; ";
@@ -472,8 +478,7 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
             return;
         }
 
-        Assert.True(Soon(() => host.PipelineCompiler.InFlight == 0));
-        Assert.Equal(1, host.PipelineCompiler.DropAbandoned(long.MaxValue));
+        Assert.True(Soon(() => host.PipelineCompiler.DropAbandoned(long.MaxValue) == 1));
         var (_, taken, unused, failed) = host.TakePipelinesAheadCounters();
         Assert.Equal((0L, 1L, 0L), (taken, unused, failed));
 

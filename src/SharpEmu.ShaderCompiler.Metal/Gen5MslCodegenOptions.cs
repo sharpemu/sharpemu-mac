@@ -192,6 +192,10 @@ public sealed record Gen5MslCodegenOptions(
     /// follows a refusal has to work all the same.</summary>
     internal bool RefuseExecRuns { get; init; }
 
+    /// <summary>Tests only: the step limit of this program in place of SHARPEMU_SHADER_MAX_STEPS, so that reaching it
+    /// takes a moment. A mesh shader that spins to the usual limit can hang a busy GPU.</summary>
+    internal int? StepLimit { get; init; }
+
     /// <summary>EXEC guard elision follows a saved full EXEC that the guest parks in a VGPR
     /// lane (V_WRITELANE_B32) and reloads (V_READLANE_B32) before restoring it, so the code
     /// after such an if counts as running with every lane set again

@@ -207,8 +207,10 @@ public sealed class DeferredCommandThreadLookAheadTests
         var clock = System.Diagnostics.Stopwatch.StartNew();
         while (producer.IsAlive || thread.HasWork)
         {
+            // An item can run before the producer has counted it.
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref queued) >= ran, TimeSpan.FromSeconds(30)));
             var most = Volatile.Read(ref queued);
-            Assert.True(most == during ? ran <= during : ran > during - (usual / 2) && most - ran <= usual, $"queued={most} ran={ran}");
+            Assert.True(most == during || (ran > during - (usual / 2) && most - ran <= usual), $"queued={most} ran={ran}");
             ran += thread.RunBatch(long.MaxValue, 1, Nothing);
             Assert.True(clock.Elapsed < TimeSpan.FromSeconds(60), $"queued={most} ran={ran}");
         }

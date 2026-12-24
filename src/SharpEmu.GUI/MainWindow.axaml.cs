@@ -343,14 +343,18 @@ public partial class MainWindow : Window
         GameList.SelectionChanged += (_, _) => OnGameListSelectionChanged();
         GameList.DoubleTapped += OnGameListDoubleTapped;
         GameList.Tapped += OnGameListTapped;
-        GameList.KeyDown += (_, args) =>
-        {
-            if (args.Key == Key.Enter && !args.Handled)
+        // On the way down: the selected tile takes Enter for itself (it selects), and it never comes back up unhandled.
+        GameList.AddHandler(
+            KeyDownEvent,
+            (_, args) =>
             {
-                args.Handled = true;
-                LaunchSelected();
-            }
-        };
+                if (args.Key == Key.Enter)
+                {
+                    args.Handled = true;
+                    LaunchSelected();
+                }
+            },
+            RoutingStrategies.Tunnel);
         SearchBox.TextChanged += (_, _) => RefreshVisibleGames();
         ConsoleSearchBox.TextChanged += (_, _) => RefreshVisibleConsoleLines();
         InitializeLibraryToolbar();
