@@ -476,6 +476,7 @@ internal sealed partial class MetalRenderHost
         // What the resolving thread decoded of this stage already (MetalBindingPacket), when it stands for it.
         var packet = TakeBindingPacket(in stage, program, stageIndex == StageCompute);
         var prepared = _stageBindings[stageIndex];
+        _drawStages[stageIndex] = prepared;
         prepared.StageResources = stage;
         prepared.Program = program;
         prepared.Committed = false;

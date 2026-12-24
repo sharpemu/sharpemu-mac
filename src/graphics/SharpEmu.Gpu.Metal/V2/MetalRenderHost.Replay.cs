@@ -231,6 +231,9 @@ internal sealed partial class MetalRenderHost
         public int ObtainCount;
         public readonly ReplayObtain[] Obtains = new ReplayObtain[MaxVertexBufferSlots];
         public readonly ulong[] ObtainRequested = new ulong[MaxVertexBufferSlots];
+
+        // A recipe was loaded (MetalRenderHost.Recipes.cs): the draw bound its vertex buffers itself.
+        public bool OwnVertexBuffers;
     }
 
     private readonly ReplayCapture _drawReplay = new();
@@ -727,6 +730,7 @@ internal sealed partial class MetalRenderHost
                 return;
             }
 
+            capture.OwnVertexBuffers = false;
             _drawCaptures++;
         }
         else if (capture.Serial != _submissionSerial)
@@ -735,6 +739,14 @@ internal sealed partial class MetalRenderHost
             // buffer that may complete and be reused: it is never sealed again.
             RefuseCapture(capture, ReplayRefusal.SerialMoved);
             return;
+        }
+        else if (capture.OwnVertexBuffers)
+        {
+            capture.OwnVertexBuffers = false;
+            if (!CaptureVertexStreams(capture))
+            {
+                return;
+            }
         }
 
         capture.Serial = _submissionSerial;
@@ -881,6 +893,7 @@ internal sealed partial class MetalRenderHost
         _stageArgumentValid[index] = stage.ArgumentValid;
         _stageUsesDeviceAddresses[index] = stage.UsesDeviceAddresses;
         _preparedStageMask |= 1 << index;
+        _drawStages[index] = bindings;
         BeginLabelStagedStage(compute ? bindings : null);
         _writtenViewRanges.Clear();
         _readOnlyBufferBinds += stage.ReadCount;
