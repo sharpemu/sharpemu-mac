@@ -152,7 +152,7 @@ public sealed class LinkedCallSceneTests(ITestOutputHelper output) : SceneTestBa
         Assert.Empty(rig.Fatals);
     }
 
-    // The caller's first program is still compiling at its first dispatch (the compiler is held): the dispatch waits for it
+    // The caller's first program is still compiling at its first dispatch (its build is held): the dispatch waits for it
     // within SHARPEMU_LINKED_COMPILE_WAIT_MS and runs once it is ready, instead of being left out; the relink that follows
     // compiles behind the same gate and brings the callee in.
     [Fact]
@@ -167,9 +167,11 @@ public sealed class LinkedCallSceneTests(ITestOutputHelper output) : SceneTestBa
             using var rig = CreateRig();
             if (rig is null) return;
             rig.Host.LinkedProgramCacheDirectory = directory;
-            rig.Host.PipelineCompiler.Gate = gate;
+            // The build itself, not the compiler's threads: what the worker waits for is built on a thread of its own.
+            rig.Host.WhileComputePipelineBuilds = gate.Wait;
             var scene = new CallScene(rig, Callee, 0x99);
-            using var release = Task.Delay(TimeSpan.FromMilliseconds(500)).ContinueWith(_ => gate.Set());
+            // Not disposed: disposing it before it ran throws, and that would hide why the test failed.
+            _ = Task.Delay(TimeSpan.FromMilliseconds(500)).ContinueWith(_ => gate.Set());
 
             var first = scene.Dispatch();
 
