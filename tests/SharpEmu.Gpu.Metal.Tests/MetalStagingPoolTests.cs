@@ -139,13 +139,16 @@ public sealed unsafe class MetalStagingPoolTests(ITestOutputHelper output)
         now = MetalStagingPool.VolatileAfterMilliseconds;
         pool.Trim(1);
         Assert.Equal(2 * MiB, pool.VolatileBytes);
-        // It is volatile: asking again (keep current) reports it so.
-        Assert.Equal(MetalStagingPool.PurgeableVolatile, MetalStagingPool.SetPurgeableState(first.Buffer, 1));
+        // It is volatile: asking again (keep current) reports it so. A host short of memory
+        // may have emptied it already, which is what a volatile slab allows.
+        var idle = MetalStagingPool.SetPurgeableState(first.Buffer, 1);
+        Assert.Contains(idle, new[] { MetalStagingPool.PurgeableVolatile, MetalStagingPool.PurgeableEmpty });
+        var purgedByTheHost = idle == MetalStagingPool.PurgeableEmpty ? 1L : 0L;
 
-        // An unpurged volatile slab comes back as itself.
+        // An unpurged volatile slab comes back as itself, one the host emptied is replaced.
         var again = pool.Acquire(2, 1, 2 * MiB);
-        Assert.Equal(first.Buffer, again.Buffer);
-        Assert.Equal(0L, pool.SlabsPurged);
+        if (purgedByTheHost == 0) Assert.Equal(first.Buffer, again.Buffer);
+        Assert.Equal(purgedByTheHost, pool.SlabsPurged);
         Assert.Equal(MetalStagingPool.PurgeableNonVolatile, MetalStagingPool.SetPurgeableState(again.Buffer, 1));
 
         // Volatile again, then emptied the way the OS empties it under pressure.
@@ -155,7 +158,7 @@ public sealed unsafe class MetalStagingPoolTests(ITestOutputHelper output)
         Assert.Equal(2 * MiB, pool.VolatileBytes);
         _ = MetalStagingPool.SetPurgeableState(again.Buffer, MetalStagingPool.PurgeableEmpty);
         var replaced = pool.Acquire(3, 2, 2 * MiB);
-        Assert.Equal(1L, pool.SlabsPurged);
+        Assert.Equal(purgedByTheHost + 1, pool.SlabsPurged);
         Assert.Equal(2 * MiB, pool.TotalBytes);
         Assert.Equal(MetalStagingPool.PurgeableNonVolatile, MetalStagingPool.SetPurgeableState(replaced.Buffer, 1));
 
