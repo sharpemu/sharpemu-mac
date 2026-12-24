@@ -336,6 +336,7 @@ internal static partial class Program
             // measured), so the class goes into the attributes of a natively created thread instead.
             // SHARPEMU_EMULATION_THREAD_QOS=1
             // raises it to user-interactive, =0 leaves it a managed thread.
+            SharpEmu.HLE.Host.HostProcessScheduling.Configure("game");
             var emulationQos = Environment.GetEnvironmentVariable("SHARPEMU_EMULATION_THREAD_QOS") is var qosSetting && qosSetting != "0"
                 ? SharpEmu.HLE.Host.HostQosThread.TryStart(
                     "SharpEmu Emulation",
