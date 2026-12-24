@@ -427,33 +427,73 @@ public static unsafe partial class HostPreciseClock
         Data = unchecked((nint)machDeadline),
     };
 
-    private static void ReportCriticalTimerRefused(string call)
+    private static void ReportCriticalTimerRefused(string call, long error)
     {
         if (Interlocked.Exchange(ref _criticalTimerRefused, 1) == 0)
         {
             Console.Error.WriteLine(
-                $"[SCHED][WARN] {call} refused a precise timer (errno {Marshal.GetLastPInvokeError()}); sleeps may end up to 2 ms late.");
+                $"[SCHED][WARN] {call} refused a precise timer (errno {error}); sleeps may end up to 2 ms late.");
         }
     }
 
-    /// <summary>The kqueue a thread sleeps on. Closed by its finalizer after the thread has ended.</summary>
-    private sealed class ThreadTimer
+    /// <summary>
+    /// The error of a one-event kevent wait, or 0. A refused change comes back as an event that carries the error; an
+    /// interruption is none, the caller looks at the clock again.
+    /// </summary>
+    private static long KEventError(int count, in KEvent received)
     {
-        private readonly int _kq = kqueue();
+        if (count > 0)
+        {
+            return (received.Flags & EvError) != 0 ? received.Data : 0;
+        }
+
+        var error = count < 0 ? Marshal.GetLastPInvokeError() : 0;
+        return error == ErrnoInterrupted ? 0 : error;
+    }
+
+    /// <summary>
+    /// Closes the kqueue the calling thread sleeps on; the next sleep opens another. A thread calls it as it ends: a title
+    /// starts threads by the thousand, and their descriptors would otherwise stay open until the collector finds them.
+    /// </summary>
+    public static void ReleaseThreadTimer()
+    {
+        var timer = _threadTimer;
+        _threadTimer = null;
+        timer?.Dispose();
+    }
+
+    /// <summary>For tests: whether the calling thread's timer is open, asked again after the thread has ended.</summary>
+    internal static Func<bool>? ThreadTimerIsOpenProbe() => _threadTimer is { } timer ? () => timer.IsOpen : null;
+
+    /// <summary>The kqueue a thread sleeps on. <see cref="ReleaseThreadTimer"/> closes it, or its finalizer.</summary>
+    private sealed class ThreadTimer : IDisposable
+    {
+        private int _kq = kqueue();
 
         public ThreadTimer()
         {
             if (_kq < 0)
             {
-                ReportCriticalTimerRefused("kqueue");
+                ReportCriticalTimerRefused("kqueue", Marshal.GetLastPInvokeError());
             }
         }
 
-        ~ThreadTimer()
+        ~ThreadTimer() => Close();
+
+        public bool IsOpen => Volatile.Read(ref _kq) >= 0;
+
+        public void Dispose()
         {
-            if (_kq >= 0)
+            Close();
+            GC.SuppressFinalize(this);
+        }
+
+        private void Close()
+        {
+            var kq = Interlocked.Exchange(ref _kq, -1);
+            if (kq >= 0)
             {
-                _ = close(_kq);
+                _ = close(kq);
             }
         }
 
@@ -470,11 +510,11 @@ public static unsafe partial class HostPreciseClock
 
             // Arming it again replaces a timer an interrupted wait left behind.
             var timer = CriticalTimer(machDeadline);
-            KEvent received;
-            var count = kevent(_kq, &timer, 1, &received, 1, null);
-            if ((count > 0 && (received.Flags & EvError) != 0) || (count < 0 && Marshal.GetLastPInvokeError() != ErrnoInterrupted))
+            KEvent received = default;
+            var error = KEventError(kevent(_kq, &timer, 1, &received, 1, null), received);
+            if (error != 0)
             {
-                ReportCriticalTimerRefused("kevent");
+                ReportCriticalTimerRefused("kevent", error);
                 return false;
             }
 
@@ -710,7 +750,7 @@ public static unsafe partial class HostPreciseClock
                     continue;
                 }
 
-                KEvent received;
+                KEvent received = default;
                 if (remaining == long.MaxValue)
                 {
                     _ = kevent(_kq, null, 0, &received, 1, null);
@@ -720,9 +760,10 @@ public static unsafe partial class HostPreciseClock
                     // A signal that ends the wait leaves the timer armed. It is replaced by the next wait's, and one that
                     // still fires only makes the loop look at the clock.
                     var timer = CriticalTimer(MachDeadline(remaining));
-                    if (kevent(_kq, &timer, 1, &received, 1, null) > 0 && (received.Flags & EvError) != 0)
+                    var error = KEventError(kevent(_kq, &timer, 1, &received, 1, null), received);
+                    if (error != 0)
                     {
-                        ReportCriticalTimerRefused("kevent");
+                        ReportCriticalTimerRefused("kevent", error);
                         SleepUntil(Math.Min(deadlineTimestamp, Stopwatch.GetTimestamp() + MicrosecondsToTicks(1000)));
                     }
                 }

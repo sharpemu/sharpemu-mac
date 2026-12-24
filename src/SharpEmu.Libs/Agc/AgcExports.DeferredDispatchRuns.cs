@@ -193,7 +193,7 @@ public static partial class AgcExports
             private const uint DispatchPacketDwords = 5;
 
             private readonly CommandStreamTranslation _owner;
-            private readonly Thread[] _threads;
+            private readonly SharpEmu.HLE.Host.HostHelperThread[] _threads;
             private readonly ConcurrentQueue<DeferredDispatch> _queue = new();
             private readonly SemaphoreSlim _wake = new(0);
             private readonly ConcurrentQueue<DeferredDispatch> _spare = new();
@@ -223,12 +223,12 @@ public static partial class AgcExports
             {
                 _owner = owner;
                 _maxComputeWorkGroupCount = host.MaxComputeWorkGroupCount;
-                _threads = new Thread[workers];
+                _threads = new SharpEmu.HLE.Host.HostHelperThread[workers];
                 for (var index = 0; index < workers; index++)
                 {
                     var executor = new RenderExecutor(host, owner._pipelines!, new CapturingSink(), owner._executor!.PendingWrites, owner._pool);
-                    _threads[index] = new Thread(() => Run(executor)) { IsBackground = true, Name = $"SharpEmu deferred dispatch worker {index}" };
-                    _threads[index].Start();
+                    _threads[index] = SharpEmu.HLE.Host.HostHelperThread.Start(
+                        $"SharpEmu deferred dispatch worker {index}", 16 * 1024 * 1024, () => Run(executor));
                 }
             }
 
@@ -696,7 +696,7 @@ public static partial class AgcExports
                 var ended = true;
                 foreach (var thread in _threads)
                 {
-                    ended &= SharpEmu.HLE.Host.HostThreadLifetime.JoinOrReport(thread, TimeSpan.FromSeconds(5));
+                    ended &= thread.JoinOrReport(TimeSpan.FromSeconds(5));
                 }
 
                 Volatile.Write(ref _ended, ended);

@@ -144,8 +144,8 @@ public static class GuestThreadQosPolicy
             $"[SCHED][QOS] thread={name} class={qos} ok={ok}{(ok ? string.Empty : $" errno={errno}")}{suffix}");
     }
 
-    // What a thread created without a priority of its own gets.
-    private const int DefaultGuestPriority = 700;
+    /// <summary>What a thread created without a priority of its own gets.</summary>
+    public const int DefaultGuestPriority = 700;
 
     private static readonly bool s_priorityQos =
         Environment.GetEnvironmentVariable("SHARPEMU_GUEST_PRIORITY_QOS") != "0";
@@ -192,13 +192,22 @@ public static class GuestThreadQosPolicy
         return rules is not null && !string.IsNullOrEmpty(name) && TryResolve(rules, name, out qos);
     }
 
-    /// <summary>Verifies and logs the class of a thread created with <see cref="HostQosThread"/>;
-    /// call from that thread.</summary>
+    /// <summary>
+    /// Verifies the class of a thread created with <see cref="HostQosThread"/>; call from that thread. Logs it where a
+    /// name rule asked for a class, and always when the thread did not get its class.
+    /// </summary>
     public static void LogNativeThreadStart(string name, HostThreadQos qos)
     {
-        var actual = HostThreadQualityOfService.GetCurrentThreadClassForDiagnostics();
-        LogApply(name, qos, actual == HostThreadQualityOfService.ToDarwinClass(qos), 0, " (native thread)");
+        var ok = HostThreadQualityOfService.GetCurrentThreadClassForDiagnostics() == HostThreadQualityOfService.ToDarwinClass(qos);
+        if (!ok || s_rules is not null)
+        {
+            LogApply(name, qos, ok, 0, " (native thread)");
+        }
     }
+
+    /// <summary>The class a guest thread starts at: a name rule's, else its priority's; null for the runtime's own.</summary>
+    public static HostThreadQos? ClassForGuestThread(string? name, int guestPriority) =>
+        TryGetClassForNewThread(name, out var qos) || TryGetClassForGuestPriority(guestPriority, out qos) ? qos : null;
 
     /// <summary>
     /// A rename aimed at <paramref name="targetHandle"/>. Self-renames apply now;

@@ -109,6 +109,7 @@ public sealed unsafe partial class HostQosThread
         }
         finally
         {
+            HostPreciseClock.ReleaseThreadTimer();
             self._exited.Set();
         }
 

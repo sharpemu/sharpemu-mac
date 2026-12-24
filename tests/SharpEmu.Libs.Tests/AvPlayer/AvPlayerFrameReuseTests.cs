@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Reflection;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.AvPlayer;
 using Xunit;
 using static SharpEmu.Libs.AvPlayer.AvPlayerExports;
@@ -37,11 +38,10 @@ public sealed class AvPlayerFrameReuseTests
 
             using var source = new PatternStream(384, 3);
             using var queue = new VideoFrameQueue(source, 384, 2);
-            var decoder = (Thread)typeof(VideoFrameQueue)
-                .GetField("_worker", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(queue)!;
             Assert.True(SpinWait.SpinUntil(
-                () => (decoder.ThreadState & ThreadState.WaitSleepJoin) != 0,
-                TimeSpan.FromSeconds(5)), "The decoder did not fill the queue.");
+                () => queue.QueuedFrameCount == 2 && source.CompletedFrames == 3,
+                TimeSpan.FromSeconds(5)), "The decoder did not fill the queue and read the frame after it.");
+            Thread.Sleep(20); // It now waits for room.
 
             for (var frameIndex = 0; frameIndex < 3; frameIndex++)
             {
@@ -147,7 +147,7 @@ public sealed class AvPlayerFrameReuseTests
 
     private static void WaitForWorker(VideoFrameQueue queue)
     {
-        var worker = (Thread)typeof(VideoFrameQueue)
+        var worker = (HostHelperThread)typeof(VideoFrameQueue)
             .GetField("_worker", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(queue)!;
         Assert.True(worker.Join(TimeSpan.FromSeconds(10)), "The decoder worker did not finish.");
     }
