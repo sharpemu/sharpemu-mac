@@ -213,10 +213,12 @@ public static partial class Gen5MslTranslator
         // the queue 64 times as long and stalled GTA's prologue load.
         private const int PollingStepMultiplier = 64;
 
+        private int StepLimit => _options.StepLimit ?? _maxDispatcherSteps;
+
         private int MaxDispatcherSteps =>
-            _maxDispatcherSteps > 0 && PollsCoherentMemory && IsPersistentThreadsKernel()
-                ? (int)Math.Min((long)_maxDispatcherSteps * PollingStepMultiplier, int.MaxValue)
-                : _maxDispatcherSteps;
+            StepLimit > 0 && PollsCoherentMemory && IsPersistentThreadsKernel()
+                ? (int)Math.Min((long)StepLimit * PollingStepMultiplier, int.MaxValue)
+                : StepLimit;
 
         private bool? _pollsCoherentMemory;
 
