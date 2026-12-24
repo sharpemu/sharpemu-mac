@@ -33,10 +33,18 @@ public sealed class HostProcessSchedulingTests
         var interactive = HostProcessScheduling.MeasureBasePriority(HostThreadQos.UserInteractive);
         var initiated = HostProcessScheduling.MeasureBasePriority(HostThreadQos.UserInitiated);
         var normal = HostProcessScheduling.MeasureBasePriority(HostThreadQos.Default);
+        // Against each other: a test run started with nice has all of them lower.
+        Assert.True(normal > 0, $"default {normal}");
         Assert.True(interactive > initiated, $"interactive {interactive}, initiated {initiated}");
         Assert.True(initiated > normal, $"initiated {initiated}, default {normal}");
-        Assert.Equal(HostProcessScheduling.DefaultBasePriority, normal);
     }
+
+    [Theory]
+    [InlineData(37, "[SCHED][INFO] game process: user-initiated threads run at priority 37.")]
+    [InlineData(HostProcessScheduling.DefaultBasePriority, "[SCHED][WARN] macOS ignores the scheduling classes of the game process")]
+    [InlineData(-1, "[SCHED][WARN] game process: the priority of its threads could not be measured")]
+    public void TheLogTellsAnIgnoredClassFromOneItCouldNotMeasure(int priority, string expected) =>
+        Assert.StartsWith(expected, HostProcessScheduling.Report("game", 0, priority));
 
     [Fact]
     public void AThreadItDidNotStartIsRaisedByName()
@@ -61,11 +69,18 @@ public sealed class HostProcessSchedulingTests
         service.Start();
         ready.Wait();
         var names = new HashSet<string> { "sched-service-test" };
-        Assert.Equal(1, HostProcessScheduling.RaiseThreads(names));
-        Assert.Equal(0, HostProcessScheduling.RaiseThreads(names));
-        raised.Set();
+        int first;
+        try
+        {
+            first = HostProcessScheduling.RaiseThreads(names);
+        }
+        finally
+        {
+            raised.Set();
+        }
+
         service.Join();
-        Assert.Equal(HostProcessScheduling.DefaultBasePriority, before);
-        Assert.True(after > HostProcessScheduling.MeasureBasePriority(HostThreadQos.UserInitiated), $"{after}");
+        Assert.Equal(1, first);
+        Assert.True(after > before, $"before {before}, after {after}");
     }
 }

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime;
 using System.Runtime.InteropServices;
 
 namespace SharpEmu.HLE.Host;
@@ -13,8 +14,12 @@ namespace SharpEmu.HLE.Host;
 /// (31), and still answers that they have their class. Only the process that owns the window gets a role by itself. The
 /// process that runs the guest has none, so all its threads shared the processor evenly with every build or browser: beside
 /// twelve busy programs a thread got a quarter of a core, and a whole one with the role.
-/// The threads .NET and Rosetta make themselves have no class. Every other thread waits for the collector's and for the one
-/// that delivers page faults, so those go up with the rest.
+/// The threads .NET and Rosetta make themselves have no class. Every other thread waits for the one that delivers page
+/// faults and, in the process that draws, for the collector's, so those go up with the rest. (The process that runs the
+/// guest has no collector threads on macOS: there the thread whose allocation starts a collection does it.) Jobs a raised thread waits
+/// for run on <see cref="HostWorkScheduler"/> instead of the thread pool.
+/// The role is the one of an application whose window is not in front, and stays the same when the window loses the focus:
+/// a game keeps running at the pace of any other open application then.
 /// SHARPEMU_APPLICATION_ROLE=0 leaves all of it as macOS starts it.
 /// </remarks>
 public static unsafe partial class HostProcessScheduling
@@ -56,21 +61,24 @@ public static unsafe partial class HostProcessScheduling
 
         var result = EnsureApplicationRole();
         var priority = MeasureBasePriority(HostThreadQos.UserInitiated);
-        if (result != 0 || priority <= DefaultBasePriority)
-        {
-            Console.Error.WriteLine(
-                $"[SCHED][WARN] macOS ignores the scheduling classes of the {process} process (role result {result}, priority {priority}): " +
-                "other busy programs slow the game down more.");
-        }
-        else
-        {
-            Console.Error.WriteLine($"[SCHED][INFO] {process} process: user-initiated threads run at priority {priority}.");
-        }
-
+        Console.Error.WriteLine(Report(process, result, priority));
         RaiseServiceThreads();
-        // The collector starts some of its threads at its first background collection, so after each full one again.
-        _ = new AfterFullCollection();
+        // The background collector starts its threads at its first collection, so after each full one again.
+        if (GCSettings.IsServerGC || GCSettings.LatencyMode != GCLatencyMode.Batch)
+        {
+            _ = new AfterFullCollection();
+        }
     }
+
+    /// <summary>The log line for a role request's <paramref name="result"/> and the probe's <paramref name="priority"/>.</summary>
+    internal static string Report(string process, int result, int priority) => priority switch
+    {
+        < 0 => $"[SCHED][WARN] {process} process: the priority of its threads could not be measured (role result {result}).",
+        <= DefaultBasePriority =>
+            $"[SCHED][WARN] macOS ignores the scheduling classes of the {process} process (role result {result}, priority {priority}): " +
+            "other busy programs slow the game down more.",
+        _ => $"[SCHED][INFO] {process} process: user-initiated threads run at priority {priority}.",
+    };
 
     /// <summary>Takes the application role unless the process has one. Returns the kernel's result, 0 for success.</summary>
     internal static int EnsureApplicationRole()

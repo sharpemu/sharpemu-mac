@@ -46,17 +46,25 @@ public sealed class FrameTimeLogTests
         writer.Block();
         var flusher = new Thread(log.Flush);
         flusher.Start();
-        Assert.True(writer.Entered.Wait(TimeSpan.FromSeconds(10)));
-
-        var flip = new Thread(() =>
+        bool waited;
+        try
         {
-            log.Record(2);
-            log.Mark("begin");
-            log.Record(3);
-        });
-        flip.Start();
-        var waited = !flip.Join(TimeSpan.FromSeconds(10));
-        writer.Release.Set();
+            Assert.True(writer.Entered.Wait(TimeSpan.FromSeconds(10)));
+            var flip = new Thread(() =>
+            {
+                log.Record(2);
+                log.Mark("begin");
+                log.Record(3);
+            });
+            flip.Start();
+            waited = !flip.Join(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            // The flusher and the log's own last flush wait for this.
+            writer.Release.Set();
+        }
+
         Assert.False(waited, "a flip waited for the flush");
         flusher.Join();
         log.Flush();

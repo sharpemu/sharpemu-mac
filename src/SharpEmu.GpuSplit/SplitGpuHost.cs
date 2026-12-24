@@ -1162,7 +1162,8 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     private void StartReplicaFollower()
     {
         var replica = _guestMemory!.Replica;
-        new Thread(() =>
+        // It holds the replica's lock while it replays, and the GPU worker takes that lock: not a thread to be displaced.
+        _ = SharpEmu.HLE.Host.HostHelperThread.Start("SharpEmu GPU split replica", 1024 * 1024, () =>
         {
             while (!_stopping && _channel.IsPeerAlive)
             {
@@ -1176,11 +1177,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                     return;
                 }
             }
-        })
-        {
-            IsBackground = true,
-            Name = "SharpEmu GPU split replica",
-        }.Start();
+        }, SharpEmu.HLE.Host.HostThreadQos.UserInitiated);
     }
 
     private const int ReplicaFollowMilliseconds = 100;

@@ -3,6 +3,7 @@
 
 using System.Runtime.InteropServices;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -1198,7 +1199,7 @@ internal sealed partial class ShaderProgramCache
     // - Locks: this thread holds none of this cache's locks while it waits. A pending resolve leaves _callGate and _gate as
     //   its exception unwinds; the link is read under _callGate and the translation under _gate (the locks that guard
     //   them), and both are waited on outside the locks.
-    // - The worker runs on the thread pool and uses only what was captured before it started. A link takes the caller,
+    // - The worker runs on HostWorkScheduler.Shared and uses only what was captured before it started. A link takes the caller,
     //   its callee library and the library's code, which this thread read before the link started. A translation takes
     //   the plan, the specialization and the compile request, generates SPIR-V and uses the translation disk cache, which
     //   holds no lock across a translation (a join waits only for another translation of the same key). Neither reads
@@ -1206,8 +1207,9 @@ internal sealed partial class ShaderProgramCache
     //   this cache can hold.
     // - The guest clock: only guest audio outputs block while it is held (GuestClockHold.WaitWhilePaused), and the
     //   worker never does.
-    // - Task.WaitAny neither runs the task inline on this thread nor throws for a failed task, and the thread pool grows
-    //   when its threads block, so the worker always gets a thread.
+    // - Task.WaitAny neither runs the task inline on this thread nor throws for a failed task. The scheduler has more
+    //   threads than any of its users takes, and the only wait inside a job is for another one that runs, so the worker
+    //   always gets a thread.
     private bool WaitForPendingWork(ShaderSource source) => WaitForPendingWork(source, Timeout.Infinite);
 
     // The same wait for at most boundMilliseconds (Timeout.Infinite: unbounded). The pipeline cache holds a dispatch through
@@ -2307,7 +2309,7 @@ internal sealed partial class ShaderProgramCache
         var capturePrewarm = _host.ShaderPrewarm is not null;
         var frontend = source.Registered.Frontend;
         var preferHeapRecords = PrefersHeapRecords(source);
-        _pendingLinks.Add(source.Hash, (linkedKey, Task.Run(() =>
+        _pendingLinks.Add(source.Hash, (linkedKey, HostWorkScheduler.Shared.Run(() =>
             LinkProgram(caller, library, stage, hash, userDataBase, userDataCount, waveSize, null, runtimeRecords, callMarks, bindlessHeap,
                 capturePrewarm, frontend, preferHeapRecords))));
         throw new ShaderProgramPendingException();
@@ -2799,7 +2801,7 @@ internal sealed partial class ShaderProgramCache
         var tessellationLaunch = options.Tessellation;
         var usesTessellationData = options.TessellationInfo is not null || tessellationHull is not null;
         var tableBlocks = UsesComputeTableBlock(plan, _host.TableBlocks);
-        _pendingTranslations[source.Hash] = new(entry, plan, specialization, pushDataCursor, Task.Run(() =>
+        _pendingTranslations[source.Hash] = new(entry, plan, specialization, pushDataCursor, HostWorkScheduler.Shared.Run(() =>
         {
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             var layout = AllocateLayout(program, plan, resources, userDataBase, userDataCount, pushDataCursor, info.DispatchThreadDimensions,

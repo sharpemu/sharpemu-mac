@@ -36,8 +36,10 @@ public sealed class DeferredLinkingWaitTests : IDisposable
         const int translationMilliseconds = 300;
         var testThread = Environment.CurrentManagedThreadId;
         var translationThread = -1;
+        var translatedOnThreadPool = true;
         var guest = CreateGuest(_ =>
         {
+            Volatile.Write(ref translatedOnThreadPool, Thread.CurrentThread.IsThreadPoolThread);
             Volatile.Write(ref translationThread, Environment.CurrentManagedThreadId);
             Thread.Sleep(translationMilliseconds);
             return [];
@@ -64,6 +66,8 @@ public sealed class DeferredLinkingWaitTests : IDisposable
             CultureInfo.InvariantCulture, out var milliseconds) && milliseconds > 0, duration);
         Assert.NotEqual(-1, Volatile.Read(ref translationThread));
         Assert.NotEqual(testThread, Volatile.Read(ref translationThread));
+        // The operation's thread has a class the thread pool's do not, so its work must not queue behind the game's threads.
+        Assert.False(Volatile.Read(ref translatedOnThreadPool));
         var translationTicks = System.Diagnostics.Stopwatch.Frequency * translationMilliseconds / 1000;
         Assert.True(real >= translationTicks * 9 / 10, $"real={real} translation={translationTicks}");
         // The guest clock stood still while the operation waited for the translation.

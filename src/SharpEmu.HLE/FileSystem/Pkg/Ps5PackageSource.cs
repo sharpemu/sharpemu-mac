@@ -4,6 +4,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using SharpEmu.HLE.Host;
 
 namespace SharpEmu.HLE.FileSystem.Pkg;
 
@@ -364,8 +365,8 @@ public sealed class Ps5PackageSource : IApp0Source
         }
 
         Interlocked.Increment(ref _readAheadStarted);
-        ThreadPool.UnsafeQueueUserWorkItem(
-            _ =>
+        _ = HostWorkScheduler.Shared.Run(
+            () =>
             {
                 try
                 {
@@ -394,8 +395,7 @@ public sealed class Ps5PackageSource : IApp0Source
                 {
                     Interlocked.Decrement(ref _readAheadInFlight);
                 }
-            },
-            null);
+            });
         return true;
     }
 
@@ -410,7 +410,7 @@ public sealed class Ps5PackageSource : IApp0Source
         }
 
         // Whoever claims the block decodes it, the reader that created the entry included. A queued read-ahead decode
-        // has no deadline on the thread pool (long shader translations run there too), so a reader that finds the
+        // has no deadline (long shader translations run on the same threads), so a reader that finds the
         // block not started yet decodes it itself instead of blocking on queued work.
         return entry.TryClaim() ? Decode(entry) : entry.Completion.Task.GetAwaiter().GetResult();
     }

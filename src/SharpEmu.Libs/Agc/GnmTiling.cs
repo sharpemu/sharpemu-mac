@@ -201,6 +201,7 @@ public static unsafe class GnmTiling
     private static readonly ParallelOptions _parallelDetileOptions = new()
     {
         MaxDegreeOfParallelism = Math.Min(MaxDetileWorkers, Environment.ProcessorCount),
+        TaskScheduler = SharpEmu.HLE.Host.HostWorkScheduler.Shared,
     };
 
     public static bool Enabled => _enabled || !_disabled;
