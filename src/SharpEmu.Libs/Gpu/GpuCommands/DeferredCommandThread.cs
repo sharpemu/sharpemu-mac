@@ -56,7 +56,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         // Orders GPU commands and changes nothing a program resolution reads: the draws after it
         // resolve without waiting for it, as they do behind a draw.
         public bool Ungated;
-        // A look over the queue is done with this draw (VisitQueuedDraws). The consumer's alone.
+        // A look over the queue is done with this draw or dispatch (VisitQueuedWork). The consumer's alone.
         public bool LookedAhead;
         public AgcExports.DeferredWork? Work;
         public Action? Action;
@@ -111,6 +111,10 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     private List<Item> _draining = new();
     private int _drainIndex;
     private int _outstanding;
+    // The guest's work (IsGuestWork) ever queued and ever run: the first is written under _lock, the second by the consumer
+    // alone. An item is counted as queued before the consumer can take it.
+    private long _guestWorkQueued;
+    private long _guestWorkRan;
     // What the producer sleeps on: room in the queue, or its synchronous item.
     private volatile bool _waitingForSpace;
     private volatile bool _waitingForSync;
@@ -208,6 +212,15 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     /// (<c>GuestFramePacer</c>).
     /// </summary>
     public bool Producing => _producerState is ProducerBusy or ProducerSpaceWait or ProducerRunWait;
+
+    /// <summary>
+    /// Guest work the stream queued has not run yet: the consumer is in it or has it before it. It runs whatever the guest
+    /// does, so the frame it belongs to is still being made although the stream is through with it (BeginDeepQueue lets
+    /// the stream queue a whole frame while the consumer waits for a pipeline). Host calls do not count: a blocked stream
+    /// posts them for ever.
+    /// </summary>
+    public bool GuestWorkQueued =>
+        Volatile.Read(ref _guestWorkRan) != Volatile.Read(ref _guestWorkQueued) && _failure is null;
 
     /// <summary>For a stall report, from any thread and without a lock: what the stream and its consumer are doing.</summary>
     public string DescribeState()
@@ -993,6 +1006,11 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
 
         lock (_lock)
         {
+            if (IsGuestWork(item))
+            {
+                _guestWorkQueued++;
+            }
+
             _incoming.Add(item);
         }
 
@@ -1107,6 +1125,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             if (IsGuestWork(item))
             {
                 _queue.Progress.Advance();
+                Volatile.Write(ref _guestWorkRan, _guestWorkRan + 1);
             }
 
             ran++;
@@ -1147,9 +1166,10 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         return ran;
     }
 
-    // What the stall watchdog counts as the GPU side getting on (GuestGpuProgress): the guest's draws, dispatches, writes,
-    // copies and labels. A plain call is not one: a stream blocked on a label that never comes posts them for ever (the
-    // commit before each wait, the submission it re-enters every retry interval), each with its slice's prologue in front.
+    // What the stall watchdog counts as the GPU side getting on (GuestGpuProgress), and the frame pacer as a frame still
+    // being made while it is queued (GuestWorkQueued): the guest's draws, dispatches, writes, copies and labels. A plain
+    // call is not one: a stream blocked on a label that never comes posts them for ever (the commit before each wait, the
+    // submission it re-enters every retry interval), each with its slice's prologue in front.
     private static bool IsGuestWork(Item item) => item.Kind switch
     {
         Kind.Call => item.RangeSize != 0,
