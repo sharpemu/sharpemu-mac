@@ -611,6 +611,77 @@ public sealed class Gen5ManualInterpolationTests
         ], out _));
     }
 
+    [Theory]
+    // s_and_b64 s[12:13], s[12:13], vcc takes lanes away; s_or_b64 or another mask may bring some back.
+    [InlineData("SAndB64", 12u, true)]
+    [InlineData("SAndn2B64", 12u, true)]
+    [InlineData("SOrB64", 12u, false)]
+    [InlineData("SAndB64", 30u, false)]
+    public void ADiscardOnOnePath_LeavesTheMaskInsideTheLanesThatWereLive(string opcode, uint source, bool expectPlan)
+    {
+        // The copy of EXEC is narrowed where a branch says so, and then the export runs for it: v20 lost its first phase in
+        // the lanes that were live before, whichever way it went.
+        var plan = AnalyzeSmooth(
+        [
+            HalfPhase(0x00, "VInterpP1llF16", 20, 0, high: false),
+            HalfPhase(0x08, "VInterpP2F16", 22, 1, high: false, V(20)),
+            Sop1(0x10, "SMovB64", 126, 2),
+            Sop1(0x14, "SMovB64", 12, 126),
+            Branch(0x18, "SCbranchVccz", 0x20),
+            new(0x1C, Gen5ShaderEncoding.Sop2, opcode, [0], [Gen5Operand.Scalar(source), Gen5Operand.Scalar(106)],
+                [Gen5Operand.Scalar(12)], null),
+            Vop1(0x20, "VMovB32", 20, Inline(128)),
+            Sop1(0x24, "SMovB64", 126, 12),
+            ReadHalf(0x28, 21, 20, high: false),
+            ReadHalf(0x30, 24, 22, high: false),
+            Export(21), Export(24) with { Pc = 0xFF08 },
+        ], out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+    }
+
+    public enum LoopWrite
+    {
+        BeforeTheTest,
+        AfterTheTest,
+        OnlyForOtherLanes,
+        AgainAVertexValue,
+    }
+
+    [Theory]
+    // for (;; ) { v20 = 0; if (!(0 < v26)) break; ... } read v20: a lane has the 0 of its last turn.
+    [InlineData(LoopWrite.BeforeTheTest, true)]
+    // The lanes that leave in the first turn never had it.
+    [InlineData(LoopWrite.AfterTheTest, false)]
+    [InlineData(LoopWrite.OnlyForOtherLanes, false)]
+    // What is left of the lanes gets a first phase again, and leaves with it.
+    [InlineData(LoopWrite.AgainAVertexValue, false)]
+    public void ARegisterEveryTurnOfALoopWrites_HoldsNoVertexValueAfterIt(LoopWrite write, bool expectPlan)
+    {
+        Gen5ShaderInstruction Clear(uint pc, bool here) => here ? Vop1(pc, "VMovB32", 20, Inline(128)) : Vop1(pc, "VMovB32", 25, Inline(128));
+        var plan = AnalyzeSmooth(
+        [
+            HalfPhase(0x00, "VInterpP1llF16", 20, 0, high: false),
+            HalfPhase(0x08, "VInterpP2F16", 22, 1, high: false, V(20)),
+            Sop1(0x10, "SMovB64", 30, 126),
+            // The loop.
+            write == LoopWrite.OnlyForOtherLanes ? CompareTo(0x14, 27) : Clear(0x14, false),
+            Clear(0x18, write is not LoopWrite.AfterTheTest),
+            CompareTo(0x1C, 26),
+            Branch(0x20, "SCbranchExecz", 0x34),
+            Clear(0x24, write is LoopWrite.AfterTheTest),
+            write == LoopWrite.AgainAVertexValue ? HalfPhase(0x28, "VInterpP1llF16", 20, 0, high: false) : Clear(0x28, false),
+            CompareTo(0x2C, 28),
+            Branch(0x30, "SBranch", write == LoopWrite.AgainAVertexValue ? 0x1Cu : 0x14u),
+            Sop1(0x34, "SMovB64", 126, 30),
+            ReadHalf(0x38, 21, 20, high: false),
+            ReadHalf(0x40, 24, 22, high: false),
+            Export(21), Export(24) with { Pc = 0xFF08 },
+        ], out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+    }
+
     public enum SecondTest
     {
         Same,
@@ -650,6 +721,48 @@ public sealed class Gen5ManualInterpolationTests
             Export(21), Export(24) with { Pc = 0xFF08 },
         ];
         var plan = AnalyzeSmooth(instructions, out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+        if (expectPlan)
+        {
+            Assert.Equal(0x08u, Assert.Single(plan!.Rewrites).Pc);
+        }
+    }
+
+    [Theory]
+    // A program out of SGPRs keeps the tested number in a half of VCC, which it tests again as long as nothing writes VCC.
+    [InlineData(106u, "VMovB32", true)]
+    [InlineData(107u, "VMovB32", true)]
+    // These write VCC without naming it.
+    [InlineData(106u, "VCmpLtF32", false)]
+    [InlineData(107u, "VCmpLtF32", false)]
+    [InlineData(107u, "VAddCoCiU32", false)]
+    // V_CMPX writes EXEC only, and M0 is no number to test twice.
+    [InlineData(107u, "VCmpxLtF32", true)]
+    [InlineData(124u, "VMovB32", false)]
+    public void AConditionOfAHalfOfVccTestedTwice_HoldsUntilVccIsWritten(uint register, string between, bool expectPlan)
+    {
+        Gen5ShaderInstruction other = between switch
+        {
+            "VMovB32" => Vop1(0x20, between, 25, Inline(128)),
+            "VAddCoCiU32" => new(0x20, Gen5ShaderEncoding.Vop2, between, [0], [Inline(128), V(26)], [V(25)], null),
+            _ => new(0x20, Gen5ShaderEncoding.Vopc, between, [0], [Inline(128), V(26)], [], null),
+        };
+        var plan = AnalyzeSmooth(
+        [
+            HalfPhase(0x00, "VInterpP1llF16", 20, 0, high: false),
+            HalfPhase(0x08, "VInterpP2F16", 22, 1, high: false, V(20)),
+            Sop1(0x10, "SMovB32", register, 9),
+            CompareScalar(0x14, register),
+            Branch(0x18, "SCbranchScc0", 0x20),
+            Vop1(0x1C, "VMovB32", 20, Inline(128)),
+            other,
+            CompareScalar(0x24, register),
+            Branch(0x28, "SCbranchScc0", 0x34),
+            ReadHalf(0x2C, 21, 20, high: false),
+            ReadHalf(0x34, 24, 22, high: false),
+            Export(21), Export(24) with { Pc = 0xFF08 },
+        ], out var reason);
 
         Assert.True(expectPlan == plan is not null, reason);
         if (expectPlan)
@@ -1118,6 +1231,10 @@ public sealed class Gen5ManualInterpolationTests
     // v_cmpx_lt_f32 0, v20.
     private static Gen5ShaderInstruction Compare(uint pc) =>
         new(pc, Gen5ShaderEncoding.Vopc, "VCmpxLtF32", [0], [Inline(128), V(20)], [], null);
+
+    // v_cmpx_lt_f32 0, v[register].
+    private static Gen5ShaderInstruction CompareTo(uint pc, uint register) =>
+        Compare(pc) with { Sources = [Inline(128), V(register)] };
 
     // s_cmp_ge_i32 s[register], 0.
     private static Gen5ShaderInstruction CompareScalar(uint pc, uint register = 8) =>
