@@ -21,8 +21,9 @@ namespace SharpEmu.Host.MacOS;
 /// macOS 26 ends that reservation at 0x3_0000_0000, and what follows belongs to the process. Its memory allocator takes
 /// 24 GiB of it at an address that is random between 16 and 39 GiB, before any code of ours runs, and ends the process
 /// if it cannot (libmalloc, xzm_main_malloc_zone_init_range_groups). The console's program address is inside that
-/// block in most runs, so in every run programs go to 0x7E_0000_0000 and the kernel places memory above them
-/// (<see cref="GuestMemoryLayout.MoveImages"/>). A title that insists on a low address gets it if it is free.
+/// block in most runs, so in every run programs go to 0x7E_0000_0000, the stacks of guest threads right below them, and
+/// the kernel places memory above them (<see cref="GuestMemoryLayout.MoveLowAddresses"/>). A title that insists on a low
+/// address gets it if it is free.
 /// </para>
 /// </remarks>
 internal static unsafe partial class MacSharedRegion
@@ -35,6 +36,10 @@ internal static unsafe partial class MacSharedRegion
     // nothing is there and the first slot is always free. On macOS 27 the allocator's block is there, at random.
     private const ulong FirstSlot = 0x7E_0000_0000;
     private const ulong LastSlot = GuestMemoryLayout.HostBlockedWindowEnd;
+
+    // How far apart the places are that are tried for the stacks, and the least room that will do: over 200 of them.
+    private const ulong StackAreaStep = 256UL << 20;
+    private const ulong LeastStackRoom = 4UL << 30;
 
     // The kernel splits the reservation at the size of a second-level translation table.
     private const ulong TableSpan = 32UL << 20;
@@ -101,22 +106,62 @@ internal static unsafe partial class MacSharedRegion
 
     private static void MovePrograms(string reason)
     {
+        var images = FindImageArea(reason);
+        var stacks = FindStackArea(images, reason, out var room);
+        GuestMemoryLayout.MoveLowAddresses(images, stacks);
+        Log.Info($"The guest does not get the addresses below 0x{End:X} ({reason}): programs are loaded at 0x{images:X}, " +
+            $"thread stacks at 0x{stacks:X} (0x{room:X} bytes free), and the kernel places memory from " +
+            $"0x{GuestMemoryLayout.HostPlacementStart:X}.");
+    }
+
+    private static ulong FindImageArea(string reason)
+    {
         for (var slot = FirstSlot; slot >= LastSlot; slot -= GuestMemoryLayout.ImageAreaBytes)
         {
-            if (TryGetRegion(slot, out var region, out _, out _) && region < slot + GuestMemoryLayout.ImageAreaBytes)
+            if (!TryGetRegion(slot, out var region, out _, out _) || region >= slot + GuestMemoryLayout.ImageAreaBytes)
             {
-                continue;
+                return slot;
             }
-
-            GuestMemoryLayout.MoveImages(slot);
-            Log.Info($"The guest does not get the addresses below 0x{End:X} ({reason}): programs are loaded at " +
-                $"0x{slot:X}, and the kernel places memory from 0x{GuestMemoryLayout.HostPlacementStart:X}.");
-            return;
         }
 
         throw new PlatformNotSupportedException(
             $"macOS uses the addresses programs are loaded to ({reason}), and between 0x{LastSlot:X} and " +
             $"0x{FirstSlot + GuestMemoryLayout.ImageAreaBytes:X} no 0x{GuestMemoryLayout.ImageAreaBytes:X} bytes are free.");
+    }
+
+    /// <summary>
+    /// Where the stacks of guest threads go. They are placed from the top of their area down, and what is taken there is
+    /// passed over, so the place with the most room at its top is the best one. On macOS 26 that is all of the area right
+    /// below the programs.
+    /// </summary>
+    private static ulong FindStackArea(ulong images, string reason, out ulong room)
+    {
+        const ulong size = GuestMemoryLayout.StackAreaBytes;
+        var best = 0UL;
+        room = 0;
+        for (var start = FirstSlot + 2 * GuestMemoryLayout.ImageAreaBytes - size; start >= LastSlot && room < size; start -= StackAreaStep)
+        {
+            var end = start + size;
+            if (start < images + GuestMemoryLayout.ImageAreaBytes && images < end)
+            {
+                continue;
+            }
+
+            var taken = start;
+            while (taken < end && TryGetRegion(taken, out var region, out var bytes, out _) && region < end)
+            {
+                taken = region + bytes;
+            }
+
+            if (taken < end && end - taken > room)
+            {
+                (best, room) = (start, end - taken);
+            }
+        }
+
+        return room >= LeastStackRoom ? best : throw new PlatformNotSupportedException(
+            $"macOS uses the addresses of guest threads' stacks ({reason}), and between 0x{LastSlot:X} and " +
+            $"0x{FirstSlot + 2 * GuestMemoryLayout.ImageAreaBytes:X} only 0x{room:X} bytes are free for them.");
     }
 
     /// <summary>

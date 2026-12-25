@@ -845,7 +845,9 @@ public sealed partial class BlockedWindowExecutionTests
         InWorker(nameof(CodeIsRewrittenWhileItIsReadThroughGuestMemory), guest =>
         {
             // Each site lies across two pages, which are opened one after the other: time for a reader to close the first.
-            const int Pages = 2000, PageBytes = 0x1000, Before = 4;
+            const int PageBytes = 0x1000, Before = 4;
+            // Translated code is not rewritten any more once so many instructions have met the window: all new code looks.
+            var Pages = GuestExecution.IsTranslated ? SharpEmu.Cpu.Translation.RegionTranslator.ManyLookUps : 2000;
             // The readers and the rewrite take turns at one lock and at the pages' protection, which costs a busy host with
             // few cores 100 ms a page. It then stops early: every page is a try of its own, so fewer of them prove less, not
             // something else.
@@ -1717,7 +1719,10 @@ public sealed partial class BlockedWindowExecutionTests
                 }
             }
 
-            Assert.Equal(sites * rounds, guest.Backend.WindowAccessCounters.Patched + guest.Backend.WindowAccessCounters.Unpatched);
+            // Translated, the first site that meets the window makes the whole function look. A thread that is in the old
+            // translation then may still meet it at another.
+            var met = guest.Backend.WindowAccessCounters.Patched + guest.Backend.WindowAccessCounters.Unpatched;
+            Assert.InRange(met, GuestExecution.IsTranslated ? rounds : sites * rounds, sites * rounds);
         });
 
     [Fact]

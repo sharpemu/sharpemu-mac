@@ -284,9 +284,10 @@ scripts/macos/build-app.sh` makes an app bundle of it, in `artifacts/macos-arm64
 - **On macOS 26 programs are loaded somewhere else.** The reservation ends at 0x3_0000_0000 there, and malloc takes
   24 GiB behind it at a random address before any of our code runs. In about 70% of all starts that covers
   0x8_0000_0000. PS5 programs are position independent, so they always go to 0x7E_0000_0000 instead
-  (`GuestMemoryLayout.ImageBase`), and the kernel's choices start at 0x80_0000_0000. A title that insists on an address
-  below 0xF_C000_0000 gets it only if macOS has nothing there. `SHARPEMU_GUEST_LOW_ADDRESSES=0` gives a process on macOS
-  27 this layout.
+  (`GuestMemoryLayout.ImageBase`), and the kernel's choices start at 0x80_0000_0000. The stacks of guest threads, at
+  0xB_6000_0000 to 0xF_8000_0000 otherwise, go right below the programs (`GuestMemoryLayout.StackAreaStart`): titles
+  rely on a stack being at an address the console could return. A title that insists on an address below 0xF_C000_0000
+  gets it only if macOS has nothing there. `SHARPEMU_GUEST_LOW_ADDRESSES=0` gives a process on macOS 27 this layout.
 
 MMX instructions are not implemented.
 
