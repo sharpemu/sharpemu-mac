@@ -34,8 +34,12 @@ public sealed class MacSharedRegionTests
         }
         else
         {
-            Assert.InRange(GuestMemoryLayout.ImageBase, GuestMemoryLayout.HostBlockedWindowEnd,
-                GuestMemoryLayout.HostPlacementStart - GuestMemoryLayout.ImageAreaBytes);
+            Assert.True(GuestMemoryLayout.ImageBase >= GuestMemoryLayout.HostBlockedWindowEnd);
+#if SHARPEMU_NATIVE_ARM64
+            // Below what the kernel gives a title. Only the native build moves that up; another arm64 process, such as the
+            // one a plain `dotnet test` starts, runs no programs.
+            Assert.True(GuestMemoryLayout.ImageBase + GuestMemoryLayout.ImageAreaBytes <= GuestMemoryLayout.HostPlacementStart);
+#endif
         }
 
         // A second call must not map over what the emulator has placed there since, nor move the programs again.
