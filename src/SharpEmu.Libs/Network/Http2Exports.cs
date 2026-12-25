@@ -9,7 +9,11 @@ namespace SharpEmu.Libs.Network;
 
 public static class Http2Exports
 {
+    // BEFORE_SEND and ABORTED are inferred: the other codes here have the low bits of the
+    // libSceHttp code with the same name (0x80431065 and 0x80431080 there). Not seen on a console.
+    private const int Http2ErrorBeforeSend = unchecked((int)0x817B1065);
     private const int Http2ErrorInvalidVersion = unchecked((int)0x817B106A);
+    private const int Http2ErrorAborted = unchecked((int)0x817B1080);
     private const int Http2ErrorInvalidId = unchecked((int)0x817B1100);
     private const int Http2ErrorInvalidValue = unchecked((int)0x817B11FE);
     private const int Http2ErrorNullPointer = unchecked((int)0x817B1225);
@@ -44,6 +48,8 @@ public static class Http2Exports
         ulong SslUserArgument)
     {
         public static readonly Http2Options Default = new(0, 0, 0, 0, true, 0, 0, 0, 0, 0, false, 0, 0);
+
+        public int ResolveRetryCount { get; init; }
     }
 
     private sealed record Http2Header(string Name, string Value, uint Mode);
@@ -61,7 +67,8 @@ public static class Http2Exports
         string Url,
         ulong ContentLength,
         Http2Options Options,
-        Http2Header[] Headers);
+        Http2Header[] Headers,
+        bool Aborted = false);
 
     internal readonly record struct Http2OptionsSnapshot(
         uint MinimumSslVersion,
@@ -503,9 +510,14 @@ public static class Http2Exports
     public static int Http2SendRequest(CpuContext ctx)
     {
         var requestId = unchecked((int)ctx[CpuRegister.Rdi]);
-        if (!Requests.ContainsKey(requestId))
+        if (!Requests.TryGetValue(requestId, out var request))
         {
             return ctx.SetReturn(Http2ErrorInvalidId);
+        }
+
+        if (request.Aborted)
+        {
+            return ctx.SetReturn(Http2ErrorAborted);
         }
 
         // SharpEmu does not let guest applications open host network sessions.
@@ -522,15 +534,220 @@ public static class Http2Exports
     public static int Http2SendRequestAsync(CpuContext ctx)
     {
         var requestId = unchecked((int)ctx[CpuRegister.Rdi]);
-        if (!Requests.ContainsKey(requestId))
+        if (!Requests.TryGetValue(requestId, out var request))
         {
             return ctx.SetReturn(Http2ErrorInvalidId);
+        }
+
+        if (request.Aborted)
+        {
+            return ctx.SetReturn(Http2ErrorAborted);
         }
 
         // Blocked like sceHttp2SendRequest. The send fails before it starts, so no
         // completion event is queued for sceHttp2WaitAsync or the event queue.
         TraceHttp2("send_async_blocked", requestId, ctx[CpuRegister.Rsi], ctx[CpuRegister.Rdx], ctx[CpuRegister.Rcx], 0);
         return ctx.SetReturn(Http2ErrorProhibited);
+    }
+
+    // (int request)
+    [SysAbiExport(
+        Nid = "IZ-qjhRqvjk",
+        ExportName = "sceHttp2AbortRequest",
+        Target = Generation.Gen5,
+        LibraryName = "libSceHttp2")]
+    public static int Http2AbortRequest(CpuContext ctx)
+    {
+        var requestId = unchecked((int)ctx[CpuRegister.Rdi]);
+        while (Requests.TryGetValue(requestId, out var request))
+        {
+            if (Requests.TryUpdate(requestId, request with { Aborted = true }, request))
+            {
+                return TraceAndReturn(ctx, "abort_request", requestId, 0, 0, 0, 0);
+            }
+        }
+
+        return ctx.SetReturn(Http2ErrorInvalidId);
+    }
+
+    // (int request, int* statusCode)
+    [SysAbiExport(
+        Nid = "9XYJwCf3lEA",
+        ExportName = "sceHttp2GetStatusCode",
+        Target = Generation.Gen5,
+        LibraryName = "libSceHttp2")]
+    public static int Http2GetStatusCode(CpuContext ctx) =>
+        ResponseQuery(ctx, sizeof(int), secondSize: 0);
+
+    // (int request, int* result, u64* contentLength)
+    [SysAbiExport(
+        Nid = "o0DBQpFE13o",
+        ExportName = "sceHttp2GetResponseContentLength",
+        Target = Generation.Gen5,
+        LibraryName = "libSceHttp2")]
+    public static int Http2GetResponseContentLength(CpuContext ctx) =>
+        ResponseQuery(ctx, sizeof(int), sizeof(ulong));
+
+    // (int request, char** headers, size_t* headerSize)
+    [SysAbiExport(
+        Nid = "-rdXUi2XW90",
+        ExportName = "sceHttp2GetAllResponseHeaders",
+        Target = Generation.Gen5,
+        LibraryName = "libSceHttp2")]
+    public static int Http2GetAllResponseHeaders(CpuContext ctx) =>
+        ResponseQuery(ctx, sizeof(ulong), sizeof(ulong));
+
+    // (int request, void* buffer, size_t size)
+    [SysAbiExport(
+        Nid = "QygCNNmbGss",
+        ExportName = "sceHttp2ReadData",
+        Target = Generation.Gen5,
+        LibraryName = "libSceHttp2")]
+    public static int Http2ReadData(CpuContext ctx) => ReadResponse(ctx);
+
+    // (int request, void* buffer, size_t size, event*, int). A read that cannot start queues no completion event.
+    [SysAbiExport(
+        Nid = "bGN-6zbo7ms",
+        ExportName = "sceHttp2ReadDataAsync",
+        Target = Generation.Gen5,
+        LibraryName = "libSceHttp2")]
+    public static int Http2ReadDataAsync(CpuContext ctx) => ReadResponse(ctx);
+
+    // (int request, result*, ...). No asynchronous send or read ever starts, so there is nothing to wait for, and
+    // blocking here would hang the title.
+    [SysAbiExport(
+        Nid = "MOp-AUhdfi8",
+        ExportName = "sceHttp2WaitAsync",
+        Target = Generation.Gen5,
+        LibraryName = "libSceHttp2")]
+    public static int Http2WaitAsync(CpuContext ctx) => ctx.SetReturn(ResponseError(ctx));
+
+    // (int request, char* name)
+    [SysAbiExport(
+        Nid = "jHdP0CS4ZlA",
+        ExportName = "sceHttp2RemoveRequestHeader",
+        Target = Generation.Gen5,
+        LibraryName = "libSceHttp2")]
+    public static int Http2RemoveRequestHeader(CpuContext ctx)
+    {
+        var requestId = unchecked((int)ctx[CpuRegister.Rdi]);
+        var nameAddress = ctx[CpuRegister.Rsi];
+        if (nameAddress == 0)
+        {
+            return ctx.SetReturn(Http2ErrorNullPointer);
+        }
+
+        if (!TryReadUtf8Z(ctx, nameAddress, 4096, out var name))
+        {
+            return ctx.SetReturn(Http2ErrorInvalidValue);
+        }
+
+        while (Requests.TryGetValue(requestId, out var request))
+        {
+            var headers = Array.FindAll(
+                request.Headers,
+                header => !string.Equals(header.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (Requests.TryUpdate(requestId, request with { Headers = headers }, request))
+            {
+                return TraceAndReturn(ctx, "remove_request_header", requestId, nameAddress, 0, 0, 0);
+            }
+        }
+
+        return ctx.SetReturn(Http2ErrorInvalidId);
+    }
+
+    // (int cookieBox). Templates and requests that use the box go on without one.
+    [SysAbiExport(
+        Nid = "O9ync3F-JVI",
+        ExportName = "sceHttp2DeleteCookieBox",
+        Target = Generation.Gen5,
+        LibraryName = "libSceHttp2")]
+    public static int Http2DeleteCookieBox(CpuContext ctx)
+    {
+        var cookieBoxId = unchecked((int)ctx[CpuRegister.Rdi]);
+        if (!CookieBoxes.TryRemove(cookieBoxId, out _))
+        {
+            return ctx.SetReturn(Http2ErrorInvalidId);
+        }
+
+        foreach (var id in Templates.Keys.Concat(Requests.Keys))
+        {
+            TryUpdateOptions(
+                id,
+                options => options.CookieBoxId == cookieBoxId ? options with { CookieBoxId = 0 } : options);
+        }
+
+        return TraceAndReturn(ctx, "delete_cookie_box", cookieBoxId, 0, 0, 0, 0);
+    }
+
+    // (int id): the context in libSceHttp's function of this name; the cookie box is accepted too, because cookies
+    // moved there in this library. No response ever sets a cookie, so there is none to drop.
+    [SysAbiExport(
+        Nid = "5VlQSzXW-SQ",
+        ExportName = "sceHttp2CookieFlush",
+        Target = Generation.Gen5,
+        LibraryName = "libSceHttp2")]
+    public static int Http2CookieFlush(CpuContext ctx)
+    {
+        var id = unchecked((int)ctx[CpuRegister.Rdi]);
+        return ctx.SetReturn(Contexts.ContainsKey(id) || CookieBoxes.ContainsKey(id) ? 0 : Http2ErrorInvalidId);
+    }
+
+    // (int id, int count)
+    [SysAbiExport(
+        Nid = "Gcjh+CisAZM",
+        ExportName = "sceHttp2SetResolveRetry",
+        Target = Generation.Gen5,
+        LibraryName = "libSceHttp2")]
+    public static int Http2SetResolveRetry(CpuContext ctx)
+    {
+        var id = unchecked((int)ctx[CpuRegister.Rdi]);
+        var count = unchecked((int)ctx[CpuRegister.Rsi]);
+        if (count < 0)
+        {
+            return ctx.SetReturn(Http2ErrorInvalidValue);
+        }
+
+        return TryUpdateOptions(id, options => options with { ResolveRetryCount = count })
+            ? TraceAndReturn(ctx, "set_resolve_retry", id, unchecked((ulong)count), 0, 0, 0)
+            : ctx.SetReturn(Http2ErrorInvalidId);
+    }
+
+    // Why a live request has no response: every send is refused, so it is always one that was not sent.
+    private static int ResponseError(CpuContext ctx) =>
+        !Requests.TryGetValue(unchecked((int)ctx[CpuRegister.Rdi]), out var request) ? Http2ErrorInvalidId
+        : request.Aborted ? Http2ErrorAborted
+        : Http2ErrorBeforeSend;
+
+    private static int ReadResponse(CpuContext ctx) =>
+        ctx[CpuRegister.Rsi] == 0 ? ctx.SetReturn(Http2ErrorNullPointer)
+        : ctx[CpuRegister.Rdx] == 0 ? ctx.SetReturn(Http2ErrorInvalidValue)
+        : ctx.SetReturn(ResponseError(ctx));
+
+    // Clears the outputs in rsi and rdx (when secondSize is not 0), like libSceHttp's response queries, so a title
+    // that does not check the result reads no stale data.
+    private static int ResponseQuery(CpuContext ctx, int firstSize, int secondSize)
+    {
+        var first = ctx[CpuRegister.Rsi];
+        var second = ctx[CpuRegister.Rdx];
+        if (first == 0 || (secondSize != 0 && second == 0))
+        {
+            return ctx.SetReturn(Http2ErrorNullPointer);
+        }
+
+        var error = ResponseError(ctx);
+        if (error != Http2ErrorInvalidId)
+        {
+            Span<byte> zeros = stackalloc byte[sizeof(ulong)];
+            zeros.Clear();
+            if (!ctx.Memory.TryWrite(first, zeros[..firstSize]) ||
+                (secondSize != 0 && !ctx.Memory.TryWrite(second, zeros[..secondSize])))
+            {
+                return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            }
+        }
+
+        return ctx.SetReturn(error);
     }
 
     private static void RemoveTemplateRequests(int templateId)
