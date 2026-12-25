@@ -107,8 +107,26 @@ internal static unsafe class GuestProgram
 
     public static readonly GuestRange Stops = new(Stop, Import + 1);
 
+    /// <summary>
+    /// Whether programs run in the CPU's alternate floating-point mode, which M1 to M3 do not have.
+    /// SHARPEMU_TEST_ALTERNATE_FLOAT=0 runs the tests as those run them.
+    /// </summary>
+    public static readonly bool AlternateFloat =
+        Environment.GetEnvironmentVariable("SHARPEMU_TEST_ALTERNATE_FLOAT") != "0" && CpuHasAlternateFloat();
+
     public static SoleRunner Runner(MemoryOrdering ordering, bool alternateFloat = true) =>
-        new(new GuestCode(GuestMemory.Read, ordering, Stops, default, 8 << 20, alternateFloat));
+        new(new GuestCode(GuestMemory.Read, ordering, Stops, default, 8 << 20, alternateFloat && AlternateFloat));
+
+    private static bool CpuHasAlternateFloat()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
+        {
+            return false;
+        }
+
+        using var code = new GuestCode(GuestMemory.Read, MemoryOrdering.Hardware, Stops, default, 8 << 20, true);
+        return code.AlternateFloat;
+    }
 
     public static byte[] WithExit(ReadOnlySpan<byte> body)
     {

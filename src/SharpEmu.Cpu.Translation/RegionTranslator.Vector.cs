@@ -565,18 +565,20 @@ internal sealed partial class RegionTranslator
         _code.Ubfx(false, T3, T3, 7, 6);
         _code.Cbnz(false, T3, SideExit(i.IP, GuestExit.Unsupported));
 
-        // Sticky flags: IE DE ZE OE UE PE to IOC IDC DZC OFC UFC IXC.
+        // Sticky flags: IE ZE OE PE to IOC DZC OFC IXC. DE and UE stay with the control bits (GuestState.Control).
         _code.Ubfx(false, T3, T2, 0, 1);
-        _code.Ubfx(false, T4, T2, 2, 3);
-        _code.Bfi(false, T3, T4, 1, 3);
+        _code.Ubfx(false, T4, T2, 2, 2);
+        _code.Bfi(false, T3, T4, 1, 2);
         _code.Ubfx(false, T4, T2, 5, 1);
         _code.Bfi(false, T3, T4, 4, 1);
-        _code.Ubfx(false, T4, T2, 1, 1);
-        _code.Bfi(false, T3, T4, 7, 1);
         _code.MsrFpsr(T3);
 
         _code.Ubfx(false, T4, T2, 6, 10);
         _code.LslImmediate(false, T4, T4, 6);
+        _code.Ubfx(false, T5, T2, 1, 1);
+        _code.Bfi(false, T4, T5, 1, 1);
+        _code.Ubfx(false, T5, T2, 4, 1);
+        _code.Bfi(false, T4, T5, 4, 1);
         _code.LoadStore(false, 2, T4, StateRegister, GuestState.ControlOffset);
 
         // Rounding: 01 is down on x86 and up on ARM64.
@@ -607,11 +609,16 @@ internal sealed partial class RegionTranslator
         _code.MrsFpsr(T3);
         _code.Bfi(false, T2, T3, 0, 1);
         _code.Ubfx(false, T4, T3, 7, 1);
-        _code.Bfi(false, T2, T4, 1, 1);
-        _code.Ubfx(false, T4, T3, 1, 3);
-        _code.Bfi(false, T2, T4, 2, 3);
-        _code.Ubfx(false, T4, T3, 4, 1);
-        _code.Bfi(false, T2, T4, 5, 1);
+        _code.Ubfx(false, T5, T2, 6, 1);
+        _code.Bic(false, T4, T4, T5);
+        _code.Orr(false, T2, T2, T4, Shift.Lsl, 1);
+        _code.Ubfx(false, T4, T3, 1, 2);
+        _code.Bfi(false, T2, T4, 2, 2);
+        _code.Ubfx(false, T4, T3, 3, 1);
+        _code.Orr(false, T2, T2, T4, Shift.Lsl, 4);
+        _code.Ubfx(false, T5, T3, 4, 1);
+        _code.Orr(false, T4, T4, T5);
+        _code.Orr(false, T2, T2, T4, Shift.Lsl, 5);
         var (register, offset) = EmitAddress(i, 2, true);
         Store(2, T2, register, offset);
     }

@@ -149,7 +149,12 @@ public unsafe struct GuestState
     /// <summary>The divisor of a <see cref="GuestExit.WideDivide"/>, read once by the translated code.</summary>
     [FieldOffset(DivisorOffset)] internal ulong Divisor;
 
-    /// <summary>MXCSR without its sticky flags, which live in <see cref="Fpsr"/>.</summary>
+    /// <summary>
+    /// MXCSR as it was loaded, without the sticky flags that live in <see cref="Fpsr"/>. Two are in both, because what
+    /// FPSR collects of them since then is not what x86 does. ARM64 raises IDC for an operand that is flushed to zero,
+    /// where x86 raises nothing with DAZ set. For a result that is flushed to zero, x86 raises UE and PE, and ARM64
+    /// without the alternate mode only UFC.
+    /// </summary>
     [FieldOffset(ControlOffset)] internal uint Control;
     [FieldOffset(FpcrOffset)] internal ulong Fpcr;
     [FieldOffset(FpsrOffset)] internal ulong Fpsr;
@@ -225,13 +230,15 @@ public unsafe struct GuestState
         readonly get
         {
             var flags = (uint)Fpsr;
-            return Control | (flags & 1) | ((flags >> 7 & 1) << 1) | ((flags >> 1 & 7) << 2) | ((flags >> 4 & 1) << 5);
+            var denormal = flags >> 7 & ~(Control >> 6) & 1;
+            var inexact = (flags >> 4 | flags >> 3) & 1;
+            return Control | (flags & 1) | (denormal << 1) | ((flags >> 1 & 7) << 2) | (inexact << 5);
         }
 
         set
         {
-            Control = value & 0xFFC0;
-            Fpsr = (value & 1) | ((value >> 1 & 1) << 7) | ((value >> 2 & 7) << 1) | ((value >> 5 & 1) << 4);
+            Control = value & 0xFFD2;
+            Fpsr = (value & 1) | ((value >> 2 & 3) << 1) | ((value >> 5 & 1) << 4);
             var alternate = Fpcr & AlternateFloat;
             var flushInputs = value >> 6 & 1;
             var flushResults = value >> 15 & 1;
