@@ -47,7 +47,7 @@ public sealed class ImageDescriptionTests
         MetadataDescription[] changed =
         [
             original with { Range = new GuestSpan(4096, 256) }, original with { Kind = MetadataKind.Dcc },
-            original with { Control = 1 }, original with { DccClearWord = 1 }, original with { Compression = DisplayCompression.Dcc256_256_0 },
+            original with { Control = 1 }, original with { DccClearWord = 1 }, original with { DccClearWord1 = 1 }, original with { Compression = DisplayCompression.Dcc256_256_0 },
             original with { StencilCompressed = true }, original with { DccClearRegisterValid = true }, original with { DccAlphaMsb = true },
             original with { NativeColorClear = true }, original with { ColorAlphaOnLeastSignificantBits = true },
             original with { ColorMetadataBaseLayer = 1 }, original with { PackedColorClearSupported = true },
@@ -337,6 +337,59 @@ public sealed class ImageDescriptionTests
         Assert.False(PackedClearValue.TryDecodeDepth(GpuFormat.D32Sfloat, BitConverter.SingleToUInt32Bits(2.0f), out _));
         Assert.False(PackedClearValue.TryDecodeDepth(GpuFormat.D32SfloatS8Uint, BitConverter.SingleToUInt32Bits(float.NaN), out _));
     }
+
+    // The clear registers hold one packed texel, unlike a fill, whose word is in every texel: -10000 in red alone is what a
+    // velocity target is cleared to.
+    [Theory]
+    [InlineData(GpuFormat.R16G16Sfloat, 0x0000F0E2u, 0u, -10000f, 0f, 0f, 0f)]
+    [InlineData(GpuFormat.R16Sfloat, 0xBC003C00u, 0u, 1f, 0f, 0f, 0f)]
+    [InlineData(GpuFormat.R16G16B16A16Sfloat, 0xBC003C00u, 0x3C003800u, 1f, -1f, 0.5f, 1f)]
+    [InlineData(GpuFormat.R32G32Sfloat, 0x3F800000u, 0xBF800000u, 1f, -1f, 0f, 0f)]
+    [InlineData(GpuFormat.R32G32B32A32Sfloat, 0x3F000000u, 0x3F800000u, 0.5f, 0.5f, 0.5f, 1f)]
+    [InlineData(GpuFormat.B10G11R11UfloatPack32, (0x1E0u << 22) | (0x380u << 11) | 0x3C0u, 0u, 1f, 0.5f, 1f, 1f)]
+    [InlineData(GpuFormat.R8Unorm, 0xFFFFFF33u, 0u, 0.2f, 0f, 0f, 0f)]
+    [InlineData(GpuFormat.R8G8SNorm, 0xFFFF7F81u, 0u, -1f, 1f, 0f, 0f)]
+    [InlineData(GpuFormat.R16G16Unorm, 0xFFFF3333u, 0u, 0.2f, 1f, 0f, 0f)]
+    [InlineData(GpuFormat.R16G16B16A16SNorm, 0x80007FFFu, 0x7FFF0000u, 1f, -1f, 0f, 1f)]
+    [InlineData(GpuFormat.R5G6B5UnormPack16, 0xFFFFF81Fu, 0u, 1f, 0f, 1f, 1f)]
+    [InlineData(GpuFormat.A1R5G5B5UnormPack16, 0x0000FC00u, 0u, 1f, 0f, 0f, 1f)]
+    [InlineData(GpuFormat.R8G8B8A8Unorm, 0xFF000033u, 0u, 0.2f, 0f, 0f, 1f)]
+    public void TheClearRegistersHoldOnePackedTexel(GpuFormat format, uint word0, uint word1, float red, float green, float blue, float alpha)
+    {
+        Assert.True(PackedClearValue.TryDecodeRegisterColor(format, word0, word1, out var clear));
+        Assert.Equal((red, green, blue, alpha), (clear.Float32_0, clear.Float32_1, clear.Float32_2, clear.Float32_3));
+
+        // The same registers through a DCC key that names them (clear-to-register).
+        var metadata = new MetadataDescription { DccClearWord = word0, DccClearWord1 = word1, DccClearRegisterValid = true };
+        Assert.True(PackedClearValue.TryDecodeDccColor(format, 0x20202020, metadata, allowClearToRegister: true, out var keyed));
+        Assert.Equal((red, green, blue, alpha), (keyed.Float32_0, keyed.Float32_1, keyed.Float32_2, keyed.Float32_3));
+    }
+
+    [Theory]
+    [InlineData(GpuFormat.R8Uint, 0xFFFFFF80u, 0u, 0x80, 0, 0, 0)]
+    [InlineData(GpuFormat.R8G8Sint, 0xFFFF7F80u, 0u, -128, 127, 0, 0)]
+    [InlineData(GpuFormat.R8G8B8A8Uint, 0x04030201u, 0u, 1, 2, 3, 4)]
+    [InlineData(GpuFormat.R16Sint, 0x0001FFFEu, 0u, -2, 0, 0, 0)]
+    [InlineData(GpuFormat.R16G16Uint, 0x0001FFFEu, 0u, 0xFFFE, 1, 0, 0)]
+    [InlineData(GpuFormat.A2B10G10R10UintPack32, 0xC0100BFFu, 0u, 0x3FF, 2, 1, 3)]
+    [InlineData(GpuFormat.R16G16B16A16Sint, 0xFFFF0001u, 0x0002FFFEu, 1, -1, -2, 2)]
+    [InlineData(GpuFormat.R32G32Uint, 7u, 9u, 7, 9, 0, 0)]
+    [InlineData(GpuFormat.R32G32B32A32Uint, 7u, 9u, 7, 7, 7, 9)]
+    public void TheClearRegistersOfAnIntegerTargetHoldIntegers(GpuFormat format, uint word0, uint word1, int red, int green, int blue, int alpha)
+    {
+        Assert.True(PackedClearValue.TryDecodeRegisterColor(format, word0, word1, out var clear));
+        Assert.Equal((red, green, blue, alpha), (clear.Int32_0, clear.Int32_1, clear.Int32_2, clear.Int32_3));
+    }
+
+    [Theory]
+    [InlineData(GpuFormat.R16Sfloat, 0x7E00u, 0u)]
+    [InlineData(GpuFormat.R16G16Sfloat, 0x7E003C00u, 0u)]
+    [InlineData(GpuFormat.R16G16B16A16Sfloat, 0u, 0x00007E00u)]
+    [InlineData(GpuFormat.B10G11R11UfloatPack32, 0x7FFu, 0u)]
+    [InlineData(GpuFormat.R32G32Sfloat, 0u, 0x7FC00001u)]
+    [InlineData(GpuFormat.D32Sfloat, 0u, 0u)]
+    public void AClearRegisterTexelThatCannotBeCarriedIsRefused(GpuFormat format, uint word0, uint word1) =>
+        Assert.False(PackedClearValue.TryDecodeRegisterColor(format, word0, word1, out _));
 
     [Fact]
     public void Overlaps_AreByteExactOrPageBased()

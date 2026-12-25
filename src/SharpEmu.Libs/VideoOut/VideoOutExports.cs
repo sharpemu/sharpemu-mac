@@ -2623,8 +2623,8 @@ public static partial class VideoOutExports
     // Maps the PS5 VideoOut pixel format space to the AGC "guest texture format" tags
     // the backend keys its guest-image registry on (see the presenter's
     // GetGuestTextureFormat: format=10 => 56 for 8-bit RGBA variants, format=9 => 9 for 10-bit).
-    // Unknown formats default to 56 (8-bit RGBA) with a logged warning so games
-    // display something rather than silently failing the flip pipeline.
+    // Zero, and a warning, for a format the display path (DisplayFormatRule) does not know either: a flip of such a buffer
+    // is refused there.
     private static uint MapPixelFormatToGuestTextureFormat(ulong pixelFormat)
     {
         var normalized = NormalizePixelFormat(pixelFormat);
@@ -2643,15 +2643,14 @@ public static partial class VideoOutExports
             SceVideoOutPixelFormat2B10G10R10A2Srgb or
             SceVideoOutPixelFormat2R10G10B10A2Bt2100Pq or
             SceVideoOutPixelFormat2B10G10R10A2Bt2100Pq => 9u,
-            _ => 0u,
+            _ => DisplayFormatRule.TryDecode(pixelFormat, out var display) ? (uint)display.GuestFormat : 0u,
         };
 
         if (result == 0u)
         {
             Console.Error.WriteLine(
-                $"[LOADER][WARN] vk: unknown pixel format 0x{pixelFormat:X16} (normalized=0x{normalized:X16}) " +
-                $"— falling back to format 56 (8-bit RGBA). Report this format to the project.");
-            result = 56u;
+                $"[LOADER][WARN] VideoOut: display buffers registered in an unknown pixel format 0x{pixelFormat:X16}: " +
+                "they cannot be shown. Report this format to the project.");
         }
 
         return result;

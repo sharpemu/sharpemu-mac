@@ -2690,10 +2690,11 @@ internal sealed partial class MetalRenderHost :
 
     // A read this small that waits for the GPU is a command-processor operand (an indirect
     // draw's arguments, a count, a predicate) rather than data; each distinct reader is
-    // named once, with its stack, so the stall can be traced to the packet that asked.
+    // named once, with its callers, so the stall can be traced to the packet that asked.
     // With SHARPEMU_METAL_V2_WAIT_ORIGINS=1 the readers of data are named as well.
     private const ulong SmallReadWaitBytes = 0x14;
     private const int MaxSmallReadWaitSites = 64;
+    private const int SmallReadWaitCallers = 10;
     private readonly HashSet<string> _smallReadWaitSites = new(StringComparer.Ordinal);
 
     private void ReportSmallReadWaitSite(ulong address, ulong size)
@@ -2703,21 +2704,37 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
-        // The first frame past this host's and the interpreter's read helpers says who read.
-        var site = "unknown";
+        // The first frame past this host's and the interpreter's read helpers says who read, the next ones for what. They
+        // stand in one line: a stack trace under it was taken for an exception.
+        var site = string.Empty;
+        var callers = new System.Text.StringBuilder();
+        var named = 0;
         foreach (var frame in new System.Diagnostics.StackTrace(1, false).GetFrames())
         {
             var method = frame.GetMethod();
             var type = method?.DeclaringType;
-            if (method is null || type is null || type == typeof(MetalRenderHost) ||
-                method.Name.StartsWith("Read", StringComparison.Ordinal) ||
-                method.Name.StartsWith("TryRead", StringComparison.Ordinal))
+            if (method is null || type is null || (named == 0 &&
+                (type == typeof(MetalRenderHost) ||
+                 method.Name.StartsWith("Read", StringComparison.Ordinal) ||
+                 method.Name.StartsWith("TryRead", StringComparison.Ordinal))))
             {
                 continue;
             }
 
-            site = $"{type.FullName}.{method.Name}";
-            break;
+            if (named == 0)
+            {
+                site = $"{type.FullName}.{method.Name}";
+                if (_smallReadWaitSites.Contains(site))
+                {
+                    return;
+                }
+            }
+
+            callers.Append(named == 0 ? string.Empty : " < ").Append(type.Name).Append('.').Append(method.Name);
+            if (++named == SmallReadWaitCallers)
+            {
+                break;
+            }
         }
 
         if (!_smallReadWaitSites.Add(site))
@@ -2726,8 +2743,8 @@ internal sealed partial class MetalRenderHost :
         }
 
         Console.Error.WriteLine(
-            $"[METAL-V2][{(size <= SmallReadWaitBytes ? "SMALL-READ-WAIT" : "READ-WAIT")}] read=0x{address:X16}+0x{size:X} site={site}{Environment.NewLine}" +
-            Environment.StackTrace);
+            $"[METAL-V2][INFO] A guest read waited for the GPU to write its bytes (named once per reader): " +
+            $"read=0x{address:X16}+0x{size:X} by={callers}.");
     }
 
     /// <summary>

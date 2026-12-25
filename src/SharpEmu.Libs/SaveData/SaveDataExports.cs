@@ -145,7 +145,10 @@ public static class SaveDataExports
         ulong Blocks,
         uint MountMode)
     {
-        public bool ReadOnly => IsReadOnlyMode(MountMode);
+        // sceSaveDataPrepare opened the mount for the writes of its transaction.
+        public bool Prepared { get; init; }
+
+        public bool ReadOnly => !Prepared && IsReadOnlyMode(MountMode);
     }
 
     private static bool IsReadOnlyMode(uint mountMode) =>
@@ -2142,6 +2145,20 @@ public static class SaveDataExports
             }
 
             _preparedTransactionResources[resource] = mountPoint;
+        }
+
+        // A title updates an existing save by mounting it RDONLY with a transaction resource and preparing it: Demon's
+        // Souls turns its own RDWR request into exactly that (app+0x87F8A3), then sets the params and writes the files.
+        // So the mount takes writes from here on. What a write after the commit does is not known; it stays allowed
+        // until the unmount.
+        lock (_mountGate)
+        {
+            if (_mounts.TryGetValue(mountPoint, out var entry) && entry.ReadOnly)
+            {
+                entry = entry with { Prepared = true };
+                _mounts[mountPoint] = entry;
+                KernelMemoryCompatExports.RegisterGuestPathMount(mountPoint, entry.SlotDir, entry.ReadOnly);
+            }
         }
 
         TraceSaveData($"prepare mount_point={mountPoint} resource={resource} mode=0x{prepareMode:X}");
