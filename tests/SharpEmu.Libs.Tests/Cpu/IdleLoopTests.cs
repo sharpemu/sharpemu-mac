@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using Iced.Intel;
 using SharpEmu.Core.Cpu.Native;
 using SharpEmu.HLE;
+using SharpEmu.Tests.Shared;
 using Xunit;
 using static Iced.Intel.AssemblerRegisters;
 
@@ -223,6 +224,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
         {
             while (!Volatile.Read(ref stopping))
             {
+                GcSafePoint.Poll();
                 ((delegate* unmanaged<void>)code)();
                 Interlocked.Increment(ref rounds);
             }
