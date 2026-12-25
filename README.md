@@ -101,8 +101,8 @@ System Settings, Privacy and Security, or remove the quarantine attribute:
 xattr -dr com.apple.quarantine SharpEmu.app
 ```
 
-The app cannot update itself in place. The GUI reports new releases and opens
-the releases page. If something does not start, see
+The update dialog installs new releases and nightly builds, see
+[Updating](docs/macos/running-games.md#updating). If something does not start, see
 [macOS troubleshooting](docs/macos/troubleshooting.md).
 
 ## Quick start
