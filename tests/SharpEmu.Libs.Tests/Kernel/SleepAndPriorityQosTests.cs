@@ -169,22 +169,16 @@ public sealed class SleepAndPriorityQosTests
         // fatal('GPU hanged')". The label is written by the GPU some milliseconds later.
         // When usleep(1) only yielded, the 500 polls finished in well under the nap
         // window and the guest declared a hang.
+        // The clock says when the label lands, not a second thread: a loaded runner can wake that one
+        // so late that even a budget of 170 ms is over before it writes.
         Thread.Sleep(5);
-        var label = 0;
-        // A dedicated thread, not a pool timer: the pool can run the timer seconds late on a
-        // loaded runner, which is the label landing later than the budget models.
-        var writer = new Thread(() =>
-        {
-            Thread.Sleep(20);
-            Volatile.Write(ref label, 1);
-        }) { IsBackground = true };
-        writer.Start();
+        var lands = Stopwatch.GetTimestamp() + (20 * Stopwatch.Frequency / 1000);
         var polls = 500;
-        while (Volatile.Read(ref label) == 0 && --polls > 0)
+        while (Stopwatch.GetTimestamp() < lands && --polls > 0)
         {
             KernelRuntimeCompatExports.ShortUsleep(1);
         }
 
-        Assert.True(Volatile.Read(ref label) != 0, "the 500-poll budget ran out before the label landed");
+        Assert.True(polls > 0, "the 500-poll budget ran out before the label landed");
     }
 }
