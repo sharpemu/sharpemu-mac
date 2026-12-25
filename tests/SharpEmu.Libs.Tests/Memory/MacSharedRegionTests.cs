@@ -19,6 +19,15 @@ public sealed class MacSharedRegionTests
     [Fact]
     public unsafe void ProgramsHaveAFreeAreaToBeLoadedTo()
     {
+#if !SHARPEMU_NATIVE_ARM64
+        // Another arm64 process, such as the one a plain `dotnet test` starts, runs no programs and keeps the usual layout:
+        // the tests that run beside this one read it.
+        if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
+        {
+            return;
+        }
+#endif
+
         var freed = MacSharedRegion.PrepareLowAddresses();
         if (RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
         {
@@ -35,11 +44,8 @@ public sealed class MacSharedRegionTests
         else
         {
             Assert.True(GuestMemoryLayout.ImageBase >= GuestMemoryLayout.HostBlockedWindowEnd);
-#if SHARPEMU_NATIVE_ARM64
-            // Below what the kernel gives a title. Only the native build moves that up; another arm64 process, such as the
-            // one a plain `dotnet test` starts, runs no programs.
+            // Below what the kernel gives a title.
             Assert.True(GuestMemoryLayout.ImageBase + GuestMemoryLayout.ImageAreaBytes <= GuestMemoryLayout.HostPlacementStart);
-#endif
         }
 
         // A second call must not map over what the emulator has placed there since, nor move the programs again.

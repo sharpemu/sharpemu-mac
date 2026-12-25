@@ -47,7 +47,10 @@ public static unsafe class SdlDisplayCatalog
                 result.Add(new HostDisplayInfo(
                     index,
                     string.IsNullOrWhiteSpace(name) ? $"Display {index + 1}" : name,
-                    modes));
+                    modes)
+                {
+                    DesktopMode = ReadMode(SDL_GetDesktopDisplayMode(display)),
+                });
             }
 
             return result;
@@ -92,14 +95,22 @@ public static unsafe class SdlDisplayCatalog
 
     private static void AddMode(HashSet<HostDisplayMode> modes, SDL_DisplayMode* mode)
     {
+        if (ReadMode(mode) is { } read)
+        {
+            modes.Add(read);
+        }
+    }
+
+    private static HostDisplayMode? ReadMode(SDL_DisplayMode* mode)
+    {
         if (mode is null || mode->w <= 0 || mode->h <= 0)
         {
-            return;
+            return null;
         }
 
         var refreshRate = mode->refresh_rate > 0
             ? Math.Max(1, (int)Math.Round(mode->refresh_rate, MidpointRounding.AwayFromZero))
             : 0;
-        modes.Add(new HostDisplayMode(mode->w, mode->h, refreshRate));
+        return new HostDisplayMode(mode->w, mode->h, refreshRate);
     }
 }

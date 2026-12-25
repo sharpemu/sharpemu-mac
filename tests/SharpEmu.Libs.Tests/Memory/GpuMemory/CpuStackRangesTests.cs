@@ -118,7 +118,7 @@ public sealed class CpuStackRangesTests : IDisposable
     [Fact]
     public void ThreadStacks_KeepTheirAccessWithoutBeingRegistered()
     {
-        const ulong before = 0xF_6000_0000, after = before - 0x100_0000;
+        ulong before = GuestMemoryLayout.GuestThreadStackSlot, after = before - 0x100_0000;
         using var memory = new GuestGpuMemory(_space);
         var previous = GuestGpuMemoryHook.Current;
         GuestGpuMemoryHook.Attach(null);
@@ -154,7 +154,7 @@ public sealed class CpuStackRangesTests : IDisposable
     {
         if (!OperatingSystem.IsMacOS())
             return;
-        const ulong stack = 0xF_6000_0000, mapped = 0xC_0000_0000;
+        ulong stack = GuestMemoryLayout.GuestThreadStackSlot, mapped = GuestMemoryLayout.StackAreaStart + 0xA000_0000;
         var store = new RecordingStore();
         using var memory = new GuestGpuMemory(_space);
         memory.AttachStores(store, null);
@@ -168,7 +168,7 @@ public sealed class CpuStackRangesTests : IDisposable
         store.Writes.Clear();
         using (memory.BeginManagedWrite(mapped, 8)) { }
         Assert.NotEmpty(store.Writes);
-        Assert.All(store.Writes, static write => Assert.Equal(mapped, write.Address));
+        Assert.All(store.Writes, write => Assert.Equal(mapped, write.Address));
     }
 
     private sealed class RecordingStore : IGuestBufferStore

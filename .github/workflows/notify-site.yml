@@ -28,7 +28,7 @@ jobs:
           TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
         run: |
           if [ -z "$TOKEN" ]; then
-            echo "SITE_DISPATCH_TOKEN is not set — skipping website rebuild."
+            echo "::warning::SITE_DISPATCH_TOKEN is not set: the website was not told about the release."
             exit 0
           fi
           curl -fsS -X POST \

@@ -89,6 +89,8 @@ public sealed class ApplicationSettings
 
     public string PssrUpscaler { get; set; } = "Auto";
 
+    public string PssrQuality { get; set; } = "Off";
+
     /// <summary>Publish launcher/game status to Discord Rich Presence.</summary>
     public bool DiscordRichPresence { get; set; } = true;
 
@@ -204,6 +206,7 @@ public sealed class ApplicationSettings
         // Every OS's values are kept (a file saved on Windows may say Dlss, one saved on macOS MetalFxTemporal);
         // PssrUpscalerChoices.Effective says what a value acts as on this OS.
         settings.PssrUpscaler = NormalizeChoice(settings.PssrUpscaler, PssrUpscalerChoices.Auto, [.. PssrUpscalerChoices.All]);
+        settings.PssrQuality = NormalizeChoice(settings.PssrQuality, PssrQualityChoices.Off, [.. PssrQualityChoices.All]);
         settings.EmbeddedConsoleHeight = NormalizeConsoleSize(settings.EmbeddedConsoleHeight, 240, 120);
         settings.ConsoleWindowWidth = NormalizeConsoleSize(settings.ConsoleWindowWidth, 980, 520);
         settings.ConsoleWindowHeight = NormalizeConsoleSize(settings.ConsoleWindowHeight, 620, 320);

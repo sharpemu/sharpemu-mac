@@ -69,6 +69,13 @@ internal sealed class MetalSuperResolutionFrame
     public uint OutputWidth { get; init; }
     public uint OutputHeight { get; init; }
 
+    // What the MetalFX scaler outputs: the plan's output size when the frame follows a PS5-mode upscaling plan
+    // (SuperResolutionPlan.Covers), which the last pass expands to the output rectangle; else the output rectangle.
+    public uint ScaledWidth { get => field != 0 ? field : OutputWidth; init; }
+    public uint ScaledHeight { get => field != 0 ? field : OutputHeight; init; }
+
+    public bool Expands => ScaledWidth != OutputWidth || ScaledHeight != OutputHeight;
+
     // Guest jitter in render pixels after SHARPEMU_PSSR_JITTER_SIGN (upstream's convention: the raster
     // the guest drew is displaced by +jitter, which is where the jitter-compensated blit samples).
     public float JitterX { get; init; }
@@ -103,7 +110,7 @@ internal sealed class MetalSuperResolutionFrame
         SuperResolutionDispatch dispatch,
         uint colorWidth, uint colorHeight, uint outputTextureWidth, uint outputTextureHeight,
         uint motionWidth = 0, uint motionHeight = 0, uint exposureWidth = 0, uint exposureHeight = 0,
-        ulong colorFormat = 0, ulong outputFormat = 0)
+        ulong colorFormat = 0, ulong outputFormat = 0, SuperResolutionPlan? plan = null)
     {
         var renderX = Math.Min(dispatch.RenderOffsetX, colorWidth - 1);
         var renderY = Math.Min(dispatch.RenderOffsetY, colorHeight - 1);
@@ -111,6 +118,7 @@ internal sealed class MetalSuperResolutionFrame
         var renderHeight = dispatch.RenderHeight is > 0 and var height ? Math.Min(height, colorHeight - renderY) : colorHeight - renderY;
         var outputWidth = dispatch.OutputWidth is > 0 and var contextWidth ? Math.Min(contextWidth, outputTextureWidth) : outputTextureWidth;
         var outputHeight = dispatch.OutputHeight is > 0 and var contextHeight ? Math.Min(contextHeight, outputTextureHeight) : outputTextureHeight;
+        var planned = plan is { } sizes && sizes.Covers(renderWidth, renderHeight, outputWidth, outputHeight);
         var displayMotion = (renderWidth != outputWidth || renderHeight != outputHeight) &&
             motionWidth == outputWidth && motionHeight == outputHeight;
         var motionSizeX = displayMotion ? outputWidth : renderWidth;
@@ -133,6 +141,8 @@ internal sealed class MetalSuperResolutionFrame
             RenderHeight = renderHeight,
             OutputWidth = outputWidth,
             OutputHeight = outputHeight,
+            ScaledWidth = planned ? plan!.Value.OutputWidth : 0,
+            ScaledHeight = planned ? plan!.Value.OutputHeight : 0,
             JitterX = FiniteOr(dispatch.JitterX, 0) * MetalSuperResolutionTuning.JitterSignX,
             JitterY = FiniteOr(dispatch.JitterY, 0) * MetalSuperResolutionTuning.JitterSignY,
             MotionScaleX = MotionScale(dispatch.MotionVectorScaleX, motionSizeX) * MetalSuperResolutionTuning.MotionSignX,
@@ -252,6 +262,10 @@ internal static class MetalSuperResolutionTuning
 /// Metal's hazard tracking of the scaler's own (tracked) textures, and a second compute pass (which
 /// updates the fence) copies the result into the guest output. The two basic paths write the guest
 /// output directly from one compute pass.
+///
+/// In PS5 mode a <see cref="SuperResolutionPlan"/> sizes the game for the display: the scaler stops at the plan's
+/// output and the last pass expands it to the guest output, each guest pixel taking the area it covers, so the
+/// presenter's scale back down to the display returns the scaler's pixels.
 /// </remarks>
 internal sealed class MetalSuperResolution : IDisposable
 {
@@ -377,7 +391,7 @@ internal sealed class MetalSuperResolution : IDisposable
 
         if (backend is SuperResolutionBackend.MetalFxTemporal or SuperResolutionBackend.MetalFxSpatial)
         {
-            if (spatialSupported && frame.OutputWidth >= frame.RenderWidth && frame.OutputHeight >= frame.RenderHeight)
+            if (spatialSupported && frame.ScaledWidth >= frame.RenderWidth && frame.ScaledHeight >= frame.RenderHeight)
             {
                 return (MetalSuperResolutionPath.Spatial, reason);
             }
@@ -426,8 +440,8 @@ internal sealed class MetalSuperResolution : IDisposable
             return MetalSuperResolutionReason.ViewSpaceDepth;
         }
 
-        var scaleX = (float)frame.OutputWidth / frame.RenderWidth;
-        var scaleY = (float)frame.OutputHeight / frame.RenderHeight;
+        var scaleX = (float)frame.ScaledWidth / frame.RenderWidth;
+        var scaleY = (float)frame.ScaledHeight / frame.RenderHeight;
         return scaleX < scaleRange.Min || scaleX > scaleRange.Max || scaleY < scaleRange.Min || scaleY > scaleRange.Max
             ? MetalSuperResolutionReason.ScaleOutOfRange
             : MetalSuperResolutionReason.None;
@@ -481,6 +495,7 @@ internal sealed class MetalSuperResolution : IDisposable
 
         var detail = FormattableString.Invariant(
             $"render={frame.RenderWidth}x{frame.RenderHeight}+{frame.RenderX},{frame.RenderY} output={frame.OutputWidth}x{frame.OutputHeight} ") +
+            (frame.Expands ? FormattableString.Invariant($"scaled={frame.ScaledWidth}x{frame.ScaledHeight} ") : "") +
             FormattableString.Invariant($"jitter={frame.JitterX},{frame.JitterY} depth={frame.HasDepth} motion={frame.HasMotion} backend={_backend}");
         Console.Error.WriteLine(path switch
         {
@@ -555,10 +570,18 @@ internal sealed class MetalSuperResolution : IDisposable
     internal static ulong StagingColorFormat(ulong guestColorFormat) =>
         guestColorFormat is MtlFormat.Rgba8Unorm or MtlFormat.Bgra8Unorm ? MtlFormat.Rgba8Unorm : MtlFormat.Rgba16Float;
 
+    // The scaler's input textures hold the render rectangle, with room for it to grow inside the colour image
+    // (dynamic resolution), but no more than the scaler outputs: it cannot be made for an input above its output,
+    // and a planned output is smaller than the colour image of a game that keeps its full-size targets.
+    internal static (uint Width, uint Height) ScalerInputSize(MetalSuperResolutionFrame frame) => (
+        Math.Max(frame.RenderWidth, Math.Min(frame.ColorWidth, frame.ScaledWidth)),
+        Math.Max(frame.RenderHeight, Math.Min(frame.ColorHeight, frame.ScaledHeight)));
+
     private bool TryEncodeTemporal(MetalCommandBuffer commandBuffer, MetalSuperResolutionFrame frame, Action<MetalEncoder>? started, Action<MetalEncoder>? ending)
     {
         var useReactive = frame.Reactive != 0;
-        var key = new TemporalKey(frame.ContextId, frame.ColorWidth, frame.ColorHeight, frame.OutputWidth, frame.OutputHeight,
+        var (scalerWidth, scalerHeight) = ScalerInputSize(frame);
+        var key = new TemporalKey(frame.ContextId, scalerWidth, scalerHeight, frame.ScaledWidth, frame.ScaledHeight,
             StagingColorFormat(frame.ColorFormat), !frame.UseExposureTexture, useReactive);
         if (_temporal is not { } state || state.Key != key)
         {
@@ -787,7 +810,8 @@ internal sealed class MetalSuperResolution : IDisposable
 
     private bool TryEncodeSpatial(MetalCommandBuffer commandBuffer, MetalSuperResolutionFrame frame, Action<MetalEncoder>? started, Action<MetalEncoder>? ending)
     {
-        var key = new SpatialKey(frame.ColorWidth, frame.ColorHeight, frame.OutputWidth, frame.OutputHeight,
+        var (scalerWidth, scalerHeight) = ScalerInputSize(frame);
+        var key = new SpatialKey(scalerWidth, scalerHeight, frame.ScaledWidth, frame.ScaledHeight,
             StagingColorFormat(frame.ColorFormat), SpatialProcessingMode(frame.ColorFormat));
         if (_spatial is not { } state || state.Key != key)
         {
@@ -871,8 +895,17 @@ internal sealed class MetalSuperResolution : IDisposable
     private void CopyOut(MetalCommandBuffer commandBuffer, nint scaled, MetalSuperResolutionFrame frame, Action<MetalEncoder>? started, Action<MetalEncoder>? ending)
     {
         var encoder = OpenCompute(commandBuffer, started);
-        Kernels().Stage(encoder, scaled, frame.Output,
-            MetalStageParameters.Exact(0, 0, frame.OutputWidth, frame.OutputHeight, frame.OutputWidth, frame.OutputHeight));
+        if (frame.Expands)
+        {
+            Kernels().Expand(encoder, scaled, frame.Output,
+                MetalBlitParameters.Expand(frame.ScaledWidth, frame.ScaledHeight, frame.OutputWidth, frame.OutputHeight));
+        }
+        else
+        {
+            Kernels().Stage(encoder, scaled, frame.Output,
+                MetalStageParameters.Exact(0, 0, frame.OutputWidth, frame.OutputHeight, frame.OutputWidth, frame.OutputHeight));
+        }
+
         CloseCompute(encoder, ending);
     }
 

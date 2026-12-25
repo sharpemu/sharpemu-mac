@@ -27,7 +27,7 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
     // cache / vdso and (under Rosetta 2) the translator runtime, so POSIX
     // hosts use the equivalent layout one slot lower at 0x6FFx. macOS keeps
     // stacks at addresses the console could return (GuestMemoryLayout.StackAreaStart).
-    internal static readonly ulong StackBaseAddress =
+    internal static ulong StackBaseAddress =>
         OperatingSystem.IsWindows() ? 0x7FFF_F000_0000UL :
         OperatingSystem.IsMacOS() ? GuestMemoryLayout.MainThreadStackSlot : 0x6FFF_F000_0000UL;
     private const ulong DefaultStackSize = 0x0020_0000UL;

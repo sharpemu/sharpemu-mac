@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Kernel;
+
 namespace SharpEmu.Libs.VideoOut.Upscaling;
 
 public enum SuperResolutionUpscaler
@@ -28,6 +30,7 @@ public enum SuperResolutionBackend
 public static class SuperResolutionSettings
 {
     public const string UpscalerVariable = "SHARPEMU_PSSR_UPSCALER";
+    public const string QualityVariable = "SHARPEMU_PSSR_QUALITY";
 
     // SHARPEMU_METAL_V2_METALFX=0 keeps the Metal backend off MetalFX: every PSSR dispatch takes the basic
     // (jitter-compensated, else plain scaled) path, whatever SHARPEMU_PSSR_UPSCALER asks for.
@@ -100,6 +103,115 @@ public static class SuperResolutionSettings
     public static bool WantsDlss => Backend == SuperResolutionBackend.Dlss;
 
     public static bool WantsFsr => Backend == SuperResolutionBackend.Fsr;
+
+    public static SuperResolutionQuality? ParseQuality(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        "quality" => SuperResolutionQuality.Quality,
+        "dlaa" => SuperResolutionQuality.Dlaa,
+        _ => null,
+    };
+
+    public static SuperResolutionQuality? Quality { get; private set; }
+
+    public static SuperResolutionPlan? Plan { get; private set; }
+
+    public static bool Enabled => ConsoleHardware.IsPro || Quality is not null;
+
+    /// <summary>
+    /// The GPU process of the two-process split: takes the quality and the plan the guest process chose, which cannot be
+    /// worked out here (the game's patch entry and the display query live there).
+    /// </summary>
+    public static void Adopt(SuperResolutionQuality? quality, SuperResolutionPlan? plan)
+    {
+        Quality = quality;
+        Plan = plan;
+    }
+
+    /// <summary>
+    /// Why PS5-mode upscaling cannot run with the basic path chosen: a plain stretch of the planned render size would
+    /// only blur the game.
+    /// </summary>
+    internal static string BasicRefusal(bool metal, bool metalFxAllowed) => (metal, metalFxAllowed) switch
+    {
+        (true, false) => $"it needs MetalFX, which {MetalFxVariable}=0 turns off.",
+        (true, true) => $"it needs MetalFX; {UpscalerVariable} selects the basic upscaler.",
+        _ => "it needs DLSS, FSR or XeSS.",
+    };
+
+    /// <summary>
+    /// Whether the scaler has nothing to do at this quality: at the full resolution there is nothing to enlarge, and MetalFX's
+    /// spatial scaler reads no earlier frames that would smooth edges.
+    /// </summary>
+    public static bool HasNoEffect(SuperResolutionQuality? quality, SuperResolutionBackend backend) =>
+        quality == SuperResolutionQuality.Dlaa && backend == SuperResolutionBackend.MetalFxSpatial;
+
+    internal static void SelectQuality(Func<bool> gameSupportsUpscaling)
+    {
+        Quality = null;
+        Plan = null;
+        var value = Environment.GetEnvironmentVariable(QualityVariable);
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return;
+        }
+
+        if (ParseQuality(value) is not { } quality)
+        {
+            Console.Error.WriteLine(
+                $"[PSSR][WARN] {QualityVariable}={value.Trim()} is unknown; use quality or dlaa.");
+            return;
+        }
+
+        if (ConsoleHardware.IsPro)
+        {
+            Console.Error.WriteLine($"[PSSR][INFO] {QualityVariable} applies to the PS5 console model; in PS5 Pro mode the game sets its resolution.");
+            return;
+        }
+
+        if (!gameSupportsUpscaling())
+        {
+            return;
+        }
+
+        var (missing, directory) = Backend switch
+        {
+            SuperResolutionBackend.Dlss => (DlssRuntimeFiles.Missing(DlssRuntimeFiles.DefaultDirectory).Select(file => file.Name).ToArray(),
+                DlssRuntimeFiles.DefaultDirectory),
+            SuperResolutionBackend.Fsr => (FsrRuntimeFiles.Missing(FsrRuntimeFiles.DefaultDirectory), FsrRuntimeFiles.DefaultDirectory),
+            SuperResolutionBackend.Xess => (XessRuntimeFiles.Missing(XessRuntimeFiles.DefaultDirectory), XessRuntimeFiles.DefaultDirectory),
+            _ => ((IReadOnlyList<string>)[], string.Empty),
+        };
+        if (Backend == SuperResolutionBackend.Basic || missing.Count != 0)
+        {
+            Console.Error.WriteLine($"[PSSR][WARN] {QualityVariable} is ignored: " + (missing.Count == 0
+                ? BasicRefusal(OperatingSystem.IsMacOS(), MetalFxAllowed)
+                : $"{Backend} needs {string.Join(", ", missing)} in {directory}."));
+            return;
+        }
+
+        if (HasNoEffect(quality, Backend))
+        {
+            Console.Error.WriteLine($"[PSSR][WARN] {QualityVariable}=dlaa smooths no edges with {UpscalerVariable}=metalfx-spatial, which reads no earlier frames; use metalfx.");
+        }
+
+        Quality = quality;
+    }
+
+    public static SuperResolutionPlan CreatePlan(SuperResolutionQuality quality, uint gameWidth, uint gameHeight)
+    {
+        if (HostVideoHost.QueryDisplaySize() is not var (displayWidth, displayHeight))
+        {
+            (displayWidth, displayHeight) = ((int)gameWidth, (int)gameHeight);
+            Console.Error.WriteLine($"[PSSR][WARN] The display's size is unknown; upscaling is planned for the game's own {gameWidth}x{gameHeight}.");
+        }
+
+        var plan = SuperResolutionPlan.Create(quality, (uint)displayWidth, (uint)displayHeight, gameWidth, gameHeight);
+        Plan = plan;
+        Console.Error.WriteLine(
+            $"[PSSR][INFO] {Backend} {quality} for a {displayWidth}x{displayHeight} display: the game renders " +
+            $"{plan.RenderWidth}x{plan.RenderHeight}, the upscaler outputs {plan.OutputWidth}x{plan.OutputHeight}.");
+        return plan;
+    }
 }
 
 public static class SuperResolutionStartup
@@ -110,7 +222,7 @@ public static class SuperResolutionStartup
 
     public static void Begin()
     {
-        if (!SharpEmu.Libs.Kernel.ConsoleHardware.IsPro)
+        if (!SuperResolutionSettings.Enabled)
         {
             return;
         }
@@ -148,7 +260,7 @@ public static class SuperResolutionStartup
             default:
                 Console.Error.WriteLine(OperatingSystem.IsMacOS() && !SuperResolutionSettings.MetalFxAllowed
                     ? $"[PSSR][INFO] PSSR upscaler: basic ({SuperResolutionSettings.MetalFxVariable}=0)."
-                    : "[PSSR][INFO] PSSR upscaler: basic (set in the PSSR settings).");
+                    : "[PSSR][INFO] PSSR upscaler: basic (set in the upscaling settings).");
                 break;
         }
     }

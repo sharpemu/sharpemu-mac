@@ -876,14 +876,15 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
             return;
         }
 
-        // Programs are loaded into the application area on a host that keeps their usual addresses.
+        // Programs and the stacks of guest threads are in the application area on a host that keeps their usual addresses.
+        // They are mapped at an address of their own, which has to be free then.
         var images = new HostAddressRange(GuestMemoryLayout.ImageBase, GuestMemoryLayout.ImageAreaBytes);
-        foreach (var outside in ExcludeDriverAperture(UserAddressStart, UserAddressEnd))
+        var stacks = new HostAddressRange(GuestMemoryLayout.StackAreaStart, GuestMemoryLayout.StackAreaBytes);
+        foreach (var (address, size) in ExcludeDriverAperture(UserAddressStart, UserAddressEnd)
+                     .SelectMany(range => Exclude(images, range.Address, range.Address + range.Size))
+                     .SelectMany(range => Exclude(stacks, range.Address, range.Address + range.Size)))
         {
-            foreach (var (address, size) in Exclude(images, outside.Address, outside.Address + outside.Size))
-            {
-                ReserveFreeRanges(address, address + size);
-            }
+            ReserveFreeRanges(address, address + size);
         }
     }
 

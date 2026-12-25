@@ -4,6 +4,7 @@
 using System.Runtime.InteropServices;
 using SharpEmu.Core.Cpu.Native.Platform;
 using SharpEmu.Cpu.Translation;
+using SharpEmu.HLE;
 using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.Host;
 
@@ -34,8 +35,8 @@ public sealed unsafe class MacOSTranslatedExecutionPlatform : IDirectExecutionPl
         DirectExecutionCapabilities.EmittedTlsFastPath |
         DirectExecutionCapabilities.GuestSignalDelivery;
 
-    /// <remarks>Below the shared libraries of the system, as in the x86-64 process, so that both lay out memory alike.</remarks>
-    public ulong GuestThreadStackBaseAddress => 0x6FFF_E000_0000UL;
+    /// <remarks>Where the x86-64 process has them, unless the host keeps those addresses.</remarks>
+    public ulong GuestThreadStackBaseAddress => GuestMemoryLayout.GuestThreadStackSlot;
 
     public ulong GuestThreadTlsBaseAddress => 0x6FFE_0000_0000UL;
 

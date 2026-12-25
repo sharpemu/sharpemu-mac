@@ -757,7 +757,7 @@ public sealed partial class ScalarValueGraph
                 return;
             }
 
-            if (opcode is "SBcnt1I32B64" or "SFF1I32B64" or "SFlbitI32B64" or "SWqmB64" or "SBrevB64" or "SBfeI64")
+            if (opcode is "SBcnt1I32B64" or "SFF1I32B64" or "SFlbitI32B64" or "SFlbitI32I64" or "SWqmB64" or "SBrevB64" or "SBfeI64")
             {
                 var (low, high) = ReadPair(instruction.Sources[0], state);
                 switch (opcode)
@@ -787,7 +787,15 @@ public sealed partial class ScalarValueGraph
                         break;
                     }
                     case "SFlbitI32B64":
+                    case "SFlbitI32I64":
                     {
+                        if (opcode == "SFlbitI32I64")
+                        {
+                            var sign = Binary(ScalarOperation.ShiftRightArithmetic32, high, _graph.Constant(31u));
+                            low = Binary(ScalarOperation.Xor32, low, sign);
+                            high = Binary(ScalarOperation.Xor32, high, sign);
+                        }
+
                         var highIndex = Binary(ScalarOperation.ISub32, _graph.Constant(31u), Unary(ScalarOperation.FindHighestBit32, high));
                         var lowIndex = Binary(ScalarOperation.ISub32, _graph.Constant(63u), Unary(ScalarOperation.FindHighestBit32, low));
                         var result = _graph.Select(Bool(ScalarOperation.INotEqual32, high, _graph.Constant(0u)), highIndex,
@@ -826,6 +834,12 @@ public sealed partial class ScalarValueGraph
                     state.Scc = NotZero(magnitude);
                     return;
                 }
+                case "SSextI32I8":
+                case "SSextI32I16":
+                    state.WriteScalar(destinationRegister, _graph.Operation(
+                        ScalarOperation.BitFieldSExtract, ScalarValueType.U32, left,
+                        _graph.Constant(0u), _graph.Constant(opcode == "SSextI32I8" ? 8u : 16u)));
+                    return;
                 case "SWqmB32":
                     state.WriteScalar(destinationRegister, Unary(ScalarOperation.QuadMask32, left));
                     state.Scc = NotZero(state.Scalars[destinationRegister]);
@@ -856,6 +870,14 @@ public sealed partial class ScalarValueGraph
                     state.WriteScalar(destinationRegister, _graph.FindLowestSetBit(left, instruction.Pc));
                     return;
                 case "SFlbitI32B32":
+                case "SFlbitI32":
+                    if (opcode == "SFlbitI32")
+                    {
+                        // The first bit that differs from the sign, none for 0 and -1.
+                        left = Binary(ScalarOperation.Xor32, left,
+                            Binary(ScalarOperation.ShiftRightArithmetic32, left, _graph.Constant(31u)));
+                    }
+
                     state.WriteScalar(destinationRegister, _graph.Select(NotZero(left),
                         Binary(ScalarOperation.ISub32, _graph.Constant(31u), Unary(ScalarOperation.FindHighestBit32, left)),
                         _graph.Constant(uint.MaxValue)));

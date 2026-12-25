@@ -102,6 +102,18 @@ internal sealed unsafe class SuperResolutionRig : IDisposable
         }
     }
 
+    /// <summary>Encodes one compute pass on a command buffer of its own and waits for it.</summary>
+    public void Compute(Action<MetalEncoder> encode)
+    {
+        using var pool = MetalAutoreleasePool.Enter();
+        var commandBuffer = Queue.NewCommandBuffer();
+        var encoder = commandBuffer.ComputeEncoder();
+        encode(encoder);
+        encoder.EndEncoding();
+        commandBuffer.Commit();
+        commandBuffer.WaitUntilCompleted();
+    }
+
     /// <summary>Encodes one dispatch on a command buffer of its own and waits for it.</summary>
     public MetalSuperResolutionPath Run(MetalSuperResolution upscaler, MetalSuperResolutionFrame frame)
     {
