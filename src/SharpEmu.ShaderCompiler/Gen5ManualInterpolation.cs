@@ -56,6 +56,10 @@ public sealed class Gen5ManualInterpolationPlan
     public required IReadOnlyList<Gen5Interpolant> Interpolants { get; init; }
 
     public required IReadOnlyList<Gen5InterpolationRewrite> Rewrites { get; init; }
+
+    /// <summary>The SPI_PS_INPUT_ADDR bits of the barycentrics whose I or J the program reads for something other than an
+    /// interpolation: their input VGPRs have to hold them.</summary>
+    public uint Barycentrics { get; init; }
 }
 
 /// <summary>
@@ -94,17 +98,22 @@ public static class Gen5ManualInterpolation
     private const int ScalarCount = 128;
     private const uint ProvokingVertexParameter = 2;
 
+    /// <summary>The perspective (SAMPLE, CENTER, CENTROID and the pull model) and the linear bits of SPI_PS_INPUT_ADDR.</summary>
+    public const uint PerspectiveInputs = 0x0F, LinearInputs = 0x70;
+
     private sealed class PlanFailure(string reason) : Exception(reason);
 
     /// <summary>The plan for a pixel program, or null with the reason it reads per-vertex values.</summary>
     /// <param name="controls">SPI_PS_INPUT_CNTL per input slot (OFFSET is the param).</param>
     /// <param name="customInterpolationMask">Slots whose P10/P20 are raw vertex values.</param>
     /// <param name="inputAddress">SPI_PS_INPUT_ADDR: the layout of the input VGPRs.</param>
+    /// <param name="wave32">SPI_PS_IN_CONTROL.PS_W32_EN: EXEC and the masks saved from it are single registers.</param>
     public static Gen5ManualInterpolationPlan? Analyze(
         Gen5ShaderProgram program,
         ReadOnlySpan<uint> controls,
         uint customInterpolationMask,
         uint inputAddress,
+        bool wave32,
         out string reason)
     {
         // A flat slot of f16 halves has no vertex differences: its flat input gives every form's value.
@@ -148,8 +157,9 @@ public static class Gen5ManualInterpolation
             Analysis? analysis = null;
             if (attributes != 0)
             {
-                analysis = new Analysis(program, locations, attributes, customInterpolationMask, inputAddress);
-                rewrites = analysis.Run();
+                analysis = AnalyzeByCondition(program, condition =>
+                    new Analysis(program, locations, attributes, customInterpolationMask, inputAddress, wave32, condition));
+                rewrites = [.. analysis.Rewrites];
             }
 
             var barycentrics = rewrites.Select(rewrite => (Rewrite: rewrite, Barycentric: analysis!.BarycentricOf(rewrite)))
@@ -167,18 +177,147 @@ public static class Gen5ManualInterpolation
                 interpolants[interpolant.Encoded] = interpolant;
             }
 
+            var barycentricsRead = analysis?.ReadBarycentrics ?? 0;
+            if ((barycentricsRead & PerspectiveInputs) != 0 && (barycentricsRead & LinearInputs) != 0)
+            {
+                // MSL 3.2 has one [[barycentric_coord]] input.
+                throw new PlanFailure("reads the perspective and the linear barycentrics");
+            }
+
             reason = $"{rewrites.Count} interpolations";
             return new Gen5ManualInterpolationPlan
             {
                 Attributes = attributes | shared,
                 Interpolants = [.. interpolants.Values],
                 Rewrites = rewrites,
+                Barycentrics = barycentricsRead,
             };
         }
         catch (PlanFailure failure)
         {
             reason = failure.Message;
             return null;
+        }
+    }
+
+    // The analysis of the program, or where that has no plan, of the two programs it is by one condition that holds or not for
+    // the whole wave: code that writes a register where the condition holds, and reads it later where it holds, looks to the
+    // joins between like a mixture of the register's values.
+    private static Analysis AnalyzeByCondition(Gen5ShaderProgram program, Func<(ScalarCondition, bool)?, Analysis> create)
+    {
+        PlanFailure failure;
+        try
+        {
+            return create(null).Run();
+        }
+        catch (PlanFailure exception)
+        {
+            failure = exception;
+        }
+
+        foreach (var condition in RepeatedConditions(program))
+        {
+            try
+            {
+                return create((condition, true)).Run().Join(create((condition, false)).Run());
+            }
+            catch (PlanFailure)
+            {
+                // The next one; the first failure names the program's own.
+            }
+        }
+
+        throw failure;
+    }
+
+    // A scalar compare: the opcode and its operands.
+    private readonly record struct ScalarCondition(string Opcode, Gen5Operand Left, Gen5Operand Right)
+    {
+        public static ScalarCondition? Of(Gen5ShaderInstruction instruction) =>
+            instruction.Encoding == Gen5ShaderEncoding.Sopc && instruction.Opcode.StartsWith("SCmp", StringComparison.Ordinal) &&
+            instruction.Opcode.EndsWith("32", StringComparison.Ordinal) && instruction.Sources is [var left, var right]
+                ? new ScalarCondition(instruction.Opcode, left, right)
+                : null;
+    }
+
+    // The conditions the program computes more than once, always with the same result: their registers have one write at
+    // most, which every path to a later instruction runs, and runs once.
+    private static IEnumerable<ScalarCondition> RepeatedConditions(Gen5ShaderProgram program)
+    {
+        var instructions = program.Instructions;
+        var branches = new List<(uint Pc, uint Target)>();
+        foreach (var instruction in instructions)
+        {
+            if (Gen5IrBranchResolver.Instance.TryGetBranchTarget(instruction, out var target))
+            {
+                branches.Add((instruction.Pc, target));
+            }
+        }
+
+        bool IsFixed(Gen5Operand operand, uint firstRead)
+        {
+            if (operand.Kind is Gen5OperandKind.EncodedConstant or Gen5OperandKind.LiteralConstant)
+            {
+                return true;
+            }
+
+            if (operand.Kind != Gen5OperandKind.ScalarRegister || operand.Value >= 106)
+            {
+                return false;
+            }
+
+            var writes = instructions.Where(instruction => ScalarWrites(instruction, maskRegisters: 2)
+                .Any(write => operand.Value >= write.Register && operand.Value < write.Register + write.Count)).Take(2).ToArray();
+            return writes.Length == 0 || writes.Length == 1 && writes[0].Pc < firstRead && !branches.Any(branch =>
+                branch.Pc < writes[0].Pc ? branch.Target > writes[0].Pc : branch.Target <= writes[0].Pc);
+        }
+
+        return instructions.Select(static instruction => (Condition: ScalarCondition.Of(instruction), instruction.Pc))
+            .Where(static compare => compare.Condition is not null)
+            .GroupBy(static compare => compare.Condition!.Value, static compare => compare.Pc)
+            .Where(group => group.Count() > 1 && IsFixed(group.Key.Left, group.Min()) && IsFixed(group.Key.Right, group.Min()))
+            .OrderByDescending(static group => group.Count())
+            .Take(8)
+            .Select(static group => group.Key);
+    }
+
+    // The SGPR ranges an instruction may write, but for EXEC. Every listed register is written; a 64-bit scalar result also
+    // the next one. A scalar load lists each register it loads.
+    private static IEnumerable<(uint Register, uint Count)> ScalarWrites(Gen5ShaderInstruction instruction, uint maskRegisters)
+    {
+        var opcode = instruction.Opcode;
+        var scalarDestination = instruction.Control switch
+        {
+            Gen5Vop3Control control => control.ScalarDestination,
+            Gen5SdwaControl control => control.ScalarDestination,
+            _ => null,
+        };
+        if (scalarDestination is { } mask)
+        {
+            yield return (mask, maskRegisters);
+        }
+        else if (opcode.StartsWith('V') &&
+            (opcode.StartsWith("VCmp", StringComparison.Ordinal) && !opcode.StartsWith("VCmpx", StringComparison.Ordinal) ||
+             opcode.Contains("Co", StringComparison.Ordinal)))
+        {
+            // VOPC compares and the VOP2 carry forms write VCC without listing it.
+            yield return (106, maskRegisters);
+        }
+
+        if (instruction.Control is Gen5ScalarMemoryControl load &&
+            instruction.Destinations is [{ Kind: Gen5OperandKind.ScalarRegister } first, ..])
+        {
+            yield return (first.Value, load.DestinationCount);
+        }
+
+        var wide = opcode.StartsWith('S') && instruction.Control is not Gen5ScalarMemoryControl &&
+            System.Text.RegularExpressions.Regex.IsMatch(opcode, "[BIU]64$");
+        foreach (var destination in instruction.Destinations)
+        {
+            if (destination.Kind == Gen5OperandKind.ScalarRegister)
+            {
+                yield return (destination.Value, wide ? 2u : 1u);
+            }
         }
     }
 
@@ -409,6 +548,9 @@ public static class Gen5ManualInterpolation
             _ => false,
         };
 
+        // Made of nothing but the I/J barycentrics and constants: the registers hold it when the input VGPRs hold I and J.
+        public bool IsOfBarycentricsOnly => Tag == Tag.Linear && Barycentric >= 0 && IsScalar;
+
         public bool IsScalar => Tag == Tag.Linear && Terms.All(term => term.Basis.Vertex < 0);
 
         // True for a known number without barycentrics.
@@ -453,6 +595,17 @@ public static class Gen5ManualInterpolation
         public int Epoch;
         // Epochs whose lanes include all of the current EXEC.
         public int[] Within = [];
+        public ExecRest? Rest;
+        // SCC, where it is the condition the analysis assumes something of.
+        public bool? Condition;
+        // Epochs without a lane on this path, which a branch on EXECZ showed.
+        public int[] Void = [];
+
+        // No lane runs what follows.
+        public bool Empty => Void.Length != 0 && (Void.Contains(Epoch) || Within.Any(Void.Contains));
+
+        // Nothing comes here: the program starts with a lane.
+        public bool Unreachable => Void.Contains(0);
 
         public State Clone() => new()
         {
@@ -464,18 +617,46 @@ public static class Gen5ManualInterpolation
             Facts = (ExecFact?[])Facts.Clone(),
             Epoch = Epoch,
             Within = Within,
+            Rest = Rest,
+            Void = Void,
+            Condition = Condition,
         };
 
         public bool Covers(int epoch) => epoch == 0 || epoch == Epoch || Within.Contains(epoch);
+
+        // The epochs without a lane when the current EXEC has none. If an else has none and its if had none, neither has the
+        // EXEC around them.
+        public int[] VoidWithoutLanes()
+        {
+            var epochs = Union(Void, [Epoch]);
+            return Rest is { } rest && rest.Taken.Any(epochs.Contains) ? Union(epochs, [rest.Whole]) : epochs;
+        }
+
+        // The register's Plain once no lane of the current EXEC holds a vertex value in it: they were just given another
+        // value, or there are none. With the lanes an if took free of one as well, so are all lanes of the EXEC around the
+        // if and its else.
+        public int PlainHere(int register) =>
+            Covers(Plain[register]) ? Plain[register]
+            : Rest is { } rest && rest.Taken.Contains(Plain[register]) ? rest.Whole
+            : Epoch;
+    }
+
+    // An EXEC that has the lanes of epoch Whole except those of a mask inside each epoch of Taken: the EXEC of an else.
+    private sealed record ExecRest(int[] Taken, int Whole)
+    {
+        public bool Equals(ExecRest? other) =>
+            other is not null && Whole == other.Whole && Taken.AsSpan().SequenceEqual(other.Taken);
+
+        public override int GetHashCode() => HashCode.Combine(Whole, Taken.Length);
     }
 
     // A mask equal to the EXEC of epoch Exact (or -1), inside the EXEC of every epoch in Within.
-    private sealed record ExecFact(int Exact, int[] Within)
+    private sealed record ExecFact(int Exact, int[] Within, ExecRest? Rest = null)
     {
         public int[] Containing => Exact < 0 ? Within : Union(Within, [Exact]);
 
         public bool Equals(ExecFact? other) =>
-            other is not null && Exact == other.Exact && Within.AsSpan().SequenceEqual(other.Within);
+            other is not null && Exact == other.Exact && Within.AsSpan().SequenceEqual(other.Within) && Equals(Rest, other.Rest);
 
         public override int GetHashCode() => HashCode.Combine(Exact, Within.Length);
     }
@@ -491,24 +672,70 @@ public static class Gen5ManualInterpolation
         private readonly uint _attributes;
         private readonly uint _custom;
         private readonly uint _inputAddress;
+        private readonly bool _wave32;
+        // A condition of the program and what it is taken to be.
+        private readonly (ScalarCondition Condition, bool Holds)? _assumed;
         private readonly IReadOnlySet<uint> _execFullPcs;
         private readonly Dictionary<(uint Pc, uint Register), int> _barycentrics = [];
+        private readonly HashSet<uint> _reached = [];
         private List<Gen5InterpolationRewrite>? _rewrites;
 
-        public Analysis(Gen5ShaderProgram program, uint[] locations, uint attributes, uint custom, uint inputAddress)
+        public Analysis(Gen5ShaderProgram program, uint[] locations, uint attributes, uint custom, uint inputAddress, bool wave32,
+            (ScalarCondition Condition, bool Holds)? assumed)
         {
+            _assumed = assumed;
             _program = program;
             _locations = locations;
             _attributes = attributes;
             _custom = custom;
             _inputAddress = inputAddress;
-            _execFullPcs = Gen5ExecFullAnalysis.Analyze(program, wave32: false);
+            _wave32 = wave32;
+            _execFullPcs = Gen5ExecFullAnalysis.Analyze(program, wave32);
+        }
+
+        public IReadOnlyList<Gen5InterpolationRewrite> Rewrites => _rewrites!;
+
+        public uint ReadBarycentrics { get; private set; }
+
+        // Takes in the program under the opposite assumption. What lanes run under both is the same code, so it has to be
+        // rewritten alike; what they run under one of them is rewritten for that one.
+        public Analysis Join(Analysis other)
+        {
+            var mine = _rewrites!.ToLookup(static rewrite => rewrite.Pc);
+            var others = other._rewrites!.ToLookup(static rewrite => rewrite.Pc);
+            List<Gen5InterpolationRewrite> joined = [];
+            foreach (var instruction in _program.Instructions)
+            {
+                var pc = instruction.Pc;
+                if (!other._reached.Contains(pc))
+                {
+                    joined.AddRange(mine[pc]);
+                    continue;
+                }
+
+                if (_reached.Contains(pc) &&
+                    !(mine[pc].SequenceEqual(others[pc]) && mine[pc].All(rewrite => BarycentricOf(rewrite) == other.BarycentricOf(rewrite))))
+                {
+                    throw new PlanFailure($"a value at 0x{pc:X} depends on a condition");
+                }
+
+                foreach (var rewrite in others[pc])
+                {
+                    joined.Add(rewrite);
+                    _barycentrics[(pc, rewrite.Register)] = (int)other.BarycentricOf(rewrite);
+                }
+            }
+
+            _reached.UnionWith(other._reached);
+            _rewrites = joined;
+            ReadBarycentrics |= other.ReadBarycentrics;
+            return this;
         }
 
         public uint BarycentricOf(Gen5InterpolationRewrite rewrite) =>
             (uint)_barycentrics[(rewrite.Pc, rewrite.Register)];
 
-        public List<Gen5InterpolationRewrite> Run()
+        public Analysis Run()
         {
             var instructions = _program.Instructions;
             if (instructions.Count == 0)
@@ -543,10 +770,29 @@ public static class Gen5ManualInterpolation
                 // input, a join builds a new one), so the first successor without a state takes the output itself rather
                 // than a second copy of the whole register state.
                 var outputStored = false;
-                foreach (var successor in Successors(instruction, index, indexByPc))
+                if (output.Unreachable)
+                {
+                    continue;
+                }
+
+                foreach (var (successor, withoutLanes) in Successors(instruction, index, indexByPc, output.Condition))
                 {
                     State merged;
-                    if (states[successor] is { } existing)
+                    if (withoutLanes)
+                    {
+                        merged = output.Clone();
+                        merged.Void = output.VoidWithoutLanes();
+                        if (merged.Unreachable)
+                        {
+                            continue;
+                        }
+
+                        if (states[successor] is { } other)
+                        {
+                            merged = Merge(other, merged, instructions[successor].Pc);
+                        }
+                    }
+                    else if (states[successor] is { } existing)
                     {
                         merged = Merge(existing, output, instructions[successor].Pc);
                     }
@@ -574,18 +820,25 @@ public static class Gen5ManualInterpolation
 
             // The rewrites, from each instruction's fixed-point input.
             _rewrites = [];
+            ReadBarycentrics = 0;
             for (var index = 0; index < instructions.Count; index++)
             {
                 if (states[index] is { } state)
                 {
                     Transfer(instructions[index], state);
+                    if (!state.Empty)
+                    {
+                        _reached.Add(instructions[index].Pc);
+                    }
                 }
             }
 
-            return _rewrites;
+            return this;
         }
 
-        private IEnumerable<int> Successors(Gen5ShaderInstruction instruction, int index, Dictionary<uint, int> indexByPc)
+        // Where the program goes on, and whether it does so because no lane is left.
+        private IEnumerable<(int Index, bool WithoutLanes)> Successors(
+            Gen5ShaderInstruction instruction, int index, Dictionary<uint, int> indexByPc, bool? condition)
         {
             if (instruction.Opcode is "SSetpcB64" or "SSwappcB64" or "SRfeB64" or "SCbranchJoin" or "SSetvskip")
             {
@@ -604,8 +857,18 @@ public static class Gen5ManualInterpolation
                     throw new PlanFailure($"branch out of the program at 0x{instruction.Pc:X}");
                 }
 
-                yield return target;
-                if (Gen5IrBranchResolver.IsUnconditionalBranch(instruction))
+                bool? branches = instruction.Opcode switch
+                {
+                    "SCbranchScc0" => !condition,
+                    "SCbranchScc1" => condition,
+                    _ => null,
+                };
+                if (branches != false)
+                {
+                    yield return (target, instruction.Opcode == "SCbranchExecz" && target != index + 1);
+                }
+
+                if (branches == true || Gen5IrBranchResolver.IsUnconditionalBranch(instruction))
                 {
                     yield break;
                 }
@@ -613,7 +876,9 @@ public static class Gen5ManualInterpolation
 
             if (index + 1 < _program.Instructions.Count)
             {
-                yield return index + 1;
+                yield return (index + 1, instruction.Opcode == "SCbranchExecnz" &&
+                    Gen5IrBranchResolver.Instance.TryGetBranchTarget(instruction, out var taken) &&
+                    taken != _program.Instructions[index + 1].Pc);
             }
         }
 
@@ -660,7 +925,8 @@ public static class Gen5ManualInterpolation
 
         private static bool SameState(State left, State right)
         {
-            if (left.Epoch != right.Epoch || !left.Within.AsSpan().SequenceEqual(right.Within) ||
+            if (left.Epoch != right.Epoch || left.Condition != right.Condition || !left.Void.AsSpan().SequenceEqual(right.Void) || !Equals(left.Rest, right.Rest) ||
+                !left.Within.AsSpan().SequenceEqual(right.Within) ||
                 !left.Facts.AsSpan().SequenceEqual(right.Facts))
             {
                 return false;
@@ -679,10 +945,11 @@ public static class Gen5ManualInterpolation
         }
 
         // A join: a VGPR keeps its value when every path holds it for the lanes the path
-        // arrives with; otherwise it is a lane mixture.
+        // arrives with; otherwise it is a lane mixture. A path without lanes holds anything.
         private static State Merge(State existing, State incoming, uint pc)
         {
             var epoch = existing.Epoch == incoming.Epoch ? existing.Epoch : unchecked((int)(0x4000_0000u | pc));
+            var live = existing.Empty ? incoming : existing;
             var merged = new State
             {
                 Vectors = new Value[VectorCount],
@@ -694,7 +961,17 @@ public static class Gen5ManualInterpolation
                 Epoch = epoch,
                 Within = Intersect(Union(existing.Within, [existing.Epoch]), Union(incoming.Within, [incoming.Epoch]))
                     .Where(value => value != epoch).ToArray(),
+                Rest = existing.Epoch == incoming.Epoch && Equals(existing.Rest, incoming.Rest) ? existing.Rest : null,
+                Condition = existing.Condition == incoming.Condition ? existing.Condition : null,
+                Void = Intersect(existing.Void, incoming.Void).Where(value => value != epoch).ToArray(),
             };
+            if (existing.Empty && incoming.Empty)
+            {
+                merged.Void = Union(merged.Void, [epoch]);
+            }
+
+            bool Cover(int left, int right) =>
+                (existing.Empty || existing.Covers(left)) && (incoming.Empty || incoming.Covers(right));
             for (var register = 0; register < VectorCount; register++)
             {
                 var left = existing.Vectors[register];
@@ -704,18 +981,24 @@ public static class Gen5ManualInterpolation
                 var shadow = existing.Shadows[register] || incoming.Shadows[register];
                 merged.Plain[register] = MergePlain(existing, incoming, register, epoch);
                 // An epoch this join made before (a loop's) names the lanes that arrived then.
-                if (left.Equals(right) && leftEpoch == rightEpoch &&
-                    (leftEpoch != epoch || existing.Covers(leftEpoch) && incoming.Covers(rightEpoch)))
+                if (left.Equals(right) && leftEpoch == rightEpoch && (leftEpoch != epoch || Cover(leftEpoch, rightEpoch)))
                 {
                     merged.Vectors[register] = left;
                     merged.Epochs[register] = leftEpoch;
                     merged.Shadows[register] = shadow;
                 }
-                else if (left.Equals(right) && existing.Covers(leftEpoch) && incoming.Covers(rightEpoch))
+                else if (left.Equals(right) && Cover(leftEpoch, rightEpoch))
                 {
                     merged.Vectors[register] = left;
                     merged.Epochs[register] = leftEpoch == 0 && rightEpoch == 0 ? 0 : epoch;
                     merged.Shadows[register] = shadow;
+                }
+                else if (existing.Empty != incoming.Empty && ReadVector(live, register) is var held &&
+                    held is not { Tag: Tag.Poison, Bytes: 0xF })
+                {
+                    merged.Vectors[register] = held;
+                    merged.Epochs[register] = epoch;
+                    merged.Shadows[register] = epoch != 0 && (left.Dependent || right.Dependent || shadow);
                 }
                 else if (epoch != 0 && (left.Dependent || right.Dependent || shadow) &&
                     !ReadVector(existing, register).Dependent && !ReadVector(incoming, register).Dependent)
@@ -746,21 +1029,30 @@ public static class Gen5ManualInterpolation
 
         private static int MergePlain(State existing, State incoming, int register, int epoch)
         {
-            var left = existing.Plain[register];
-            var right = incoming.Plain[register];
+            var (left, right) = (existing.Plain[register], incoming.Plain[register]);
+            if (left != right && existing.Empty != incoming.Empty)
+            {
+                (left, right) = existing.Empty ? (existing.PlainHere(register), right) : (left, incoming.PlainHere(register));
+            }
+
             if (left == State.NoEpoch || right == State.NoEpoch)
             {
                 return State.NoEpoch;
             }
 
-            var covered = existing.Covers(left) && incoming.Covers(right);
-            if (left == right && (left != epoch || covered))
+            if (left == right && left != epoch)
             {
                 return left;
             }
 
-            // Every lane of one path and an epoch of the other: that epoch's lanes on both.
-            return left == 0 ? right : right == 0 ? left : covered ? epoch : State.NoEpoch;
+            // Every lane of one path, and on the other those of an epoch around the lanes of both.
+            var wider = left == 0 ? right : left;
+            if ((left == 0 || right == 0) && wider != epoch && existing.Covers(wider) && incoming.Covers(wider))
+            {
+                return wider;
+            }
+
+            return existing.Covers(left) && incoming.Covers(right) ? epoch : State.NoEpoch;
         }
 
         // ---- transfer ----
@@ -784,6 +1076,7 @@ public static class Gen5ManualInterpolation
             {
                 state.Epoch = 0;
                 state.Within = [];
+                state.Rest = null;
             }
 
             var opcode = instruction.Opcode;
@@ -793,13 +1086,27 @@ public static class Gen5ManualInterpolation
                 throw new PlanFailure($"{opcode} at 0x{instruction.Pc:X}");
             }
 
-            if (instruction.Control is Gen5InterpolationControl interpolation)
+            if (state.Empty && opcode != "VWritelaneB32")
+            {
+                // No lane runs it, but V_WRITELANE_B32 writes and V_READFIRSTLANE_B32 reads a lane all the same.
+                RequireNoVertexValueInAnyLane(instruction, state);
+            }
+            else if (instruction.Control is Gen5InterpolationControl interpolation)
             {
                 TransferInterpolation(instruction, interpolation, state);
             }
             else if (!TryTransferArithmetic(instruction, state))
             {
                 TransferOther(instruction, state);
+            }
+
+            if (_assumed is { } assumed && ScalarCondition.Of(instruction) == assumed.Condition)
+            {
+                state.Condition = assumed.Holds;
+            }
+            else if (Gen5ReadOrderAnalysis.WritesScc(instruction))
+            {
+                state.Condition = null;
             }
 
             TransferScalars(instruction, state);
@@ -845,9 +1152,9 @@ public static class Gen5ManualInterpolation
             {
                 state.Plain[register] = State.NoEpoch;
             }
-            else if (!state.Covers(state.Plain[register]))
+            else
             {
-                state.Plain[register] = state.Epoch;
+                state.Plain[register] = state.PlainHere((int)register);
             }
 
             // A lane mixture is one for every lane. One with some bytes replaced is that for the lanes of this EXEC
@@ -1420,6 +1727,34 @@ public static class Gen5ManualInterpolation
 
         // ---- everything else ----
 
+        // An instruction no rule follows takes what its registers hold, which for a vertex value is the provoking vertex's.
+        // The barycentrics themselves can be there (Gen5ManualInterpolationPlan.Barycentrics).
+        private void RequireNoVertexValue(Gen5ShaderInstruction instruction, Value value, uint bytes)
+        {
+            if (!value.DependentIn(bytes))
+            {
+                return;
+            }
+
+            if (!value.IsOfBarycentricsOnly)
+            {
+                throw new PlanFailure($"{instruction.Opcode} at 0x{instruction.Pc:X} reads a vertex value");
+            }
+
+            ReadBarycentrics |= 1u << value.Barycentric;
+        }
+
+        // For the instructions that read a lane when EXEC has none.
+        private static void RequireNoVertexValueInAnyLane(Gen5ShaderInstruction instruction, State state)
+        {
+            if (instruction.Opcode is "VReadlaneB32" or "VReadfirstlaneB32" &&
+                instruction.Sources is [{ Kind: Gen5OperandKind.VectorRegister, Value: < VectorCount } source, ..] &&
+                state.Plain[source.Value] != 0 && (state.Vectors[source.Value].Dependent || state.Shadows[source.Value]))
+            {
+                throw new PlanFailure($"{instruction.Opcode} at 0x{instruction.Pc:X} reads a vertex value");
+            }
+        }
+
         private void TransferOther(Gen5ShaderInstruction instruction, State state)
         {
             var opcode = instruction.Opcode;
@@ -1441,17 +1776,17 @@ public static class Gen5ManualInterpolation
                     continue;
                 }
 
-                if (source.Kind == Gen5OperandKind.VectorRegister && ReadVector(state, source.Value).DependentIn(ReadBytes(instruction, index)))
+                if (source.Kind == Gen5OperandKind.VectorRegister)
                 {
-                    throw new PlanFailure($"{opcode} at 0x{instruction.Pc:X} reads a vertex value");
+                    RequireNoVertexValue(instruction, ReadVector(state, source.Value), ReadBytes(instruction, index));
                 }
             }
 
             foreach (var register in ControlSourceRegisters(instruction))
             {
-                if (register < VectorCount && ReadVector(state, register).Dependent)
+                if (register < VectorCount)
                 {
-                    throw new PlanFailure($"{opcode} at 0x{instruction.Pc:X} reads a vertex value");
+                    RequireNoVertexValue(instruction, ReadVector(state, register), 0xF);
                 }
             }
 
@@ -1699,7 +2034,7 @@ public static class Gen5ManualInterpolation
 
         // ---- SGPRs (constants only) and EXEC ----
 
-        private static void TransferScalars(Gen5ShaderInstruction instruction, State state)
+        private void TransferScalars(Gen5ShaderInstruction instruction, State state)
         {
             var opcode = instruction.Opcode;
             void Clear(uint register, uint count)
@@ -1710,36 +2045,12 @@ public static class Gen5ManualInterpolation
                     {
                         state.Scalars[register + offset] = null;
                         state.Facts[register + offset] = null;
-                        if (register + offset > 0)
+                        if (!_wave32 && register + offset > 0)
                         {
                             state.Facts[register + offset - 1] = null;
                         }
                     }
                 }
-            }
-
-            // VOPC compares and the VOP2 carry forms write VCC without listing it.
-            var scalarDestination = instruction.Control switch
-            {
-                Gen5Vop3Control control => control.ScalarDestination,
-                Gen5SdwaControl control => control.ScalarDestination,
-                _ => null,
-            };
-            if (opcode.StartsWith('V') && scalarDestination is null &&
-                (opcode.StartsWith("VCmp", StringComparison.Ordinal) && !opcode.StartsWith("VCmpx", StringComparison.Ordinal) ||
-                 opcode.Contains("Co", StringComparison.Ordinal)))
-            {
-                Clear(106, 2);
-            }
-
-            switch (instruction.Control)
-            {
-                case Gen5Vop3Control { ScalarDestination: { } vop3Destination }:
-                    Clear(vop3Destination, 2);
-                    break;
-                case Gen5SdwaControl { ScalarDestination: { } sdwaDestination }:
-                    Clear(sdwaDestination, 2);
-                    break;
             }
 
             uint? constant = null;
@@ -1767,23 +2078,9 @@ public static class Gen5ManualInterpolation
                 };
             }
 
-            if (instruction.Control is Gen5ScalarMemoryControl load &&
-                instruction.Destinations is [{ Kind: Gen5OperandKind.ScalarRegister } first, ..])
+            foreach (var (register, count) in ScalarWrites(instruction, _wave32 ? 1u : 2u))
             {
-                Clear(first.Value, load.DestinationCount);
-            }
-
-            foreach (var destination in instruction.Destinations)
-            {
-                if (destination.Kind != Gen5OperandKind.ScalarRegister)
-                {
-                    continue;
-                }
-
-                // Every listed register is written; a 64-bit scalar result also the next one.
-                // A scalar load lists each register it loads.
-                var wide = opcode.StartsWith('S') && System.Text.RegularExpressions.Regex.IsMatch(opcode, "[BIU]64$");
-                Clear(destination.Value, wide && instruction.Control is not Gen5ScalarMemoryControl ? 2u : 1u);
+                Clear(register, count);
             }
 
             if (constant is { } bits && instruction.Destinations.Count == 1 &&
@@ -1796,15 +2093,22 @@ public static class Gen5ManualInterpolation
         // Tracks which epochs' lanes contain the EXEC: a mask saved from EXEC restores its epoch,
         // a mask ANDed into EXEC stays inside the epochs containing the operand, a V_CMPX inside
         // those of the EXEC it compares under, and the source of a whole-quad EXEC is inside it.
-        private static void TransferExec(Gen5ShaderInstruction instruction, State input, State state)
+        private void TransferExec(Gen5ShaderInstruction instruction, State input, State state)
         {
             var opcode = instruction.Opcode;
-            var current = new ExecFact(input.Epoch, input.Within);
+            // The operation on whole masks. In a wave32 the low half of a 64-bit one is that too.
+            var operation = opcode.EndsWith("B64", StringComparison.Ordinal) || _wave32 && opcode.EndsWith("B32", StringComparison.Ordinal)
+                ? opcode[..^3]
+                : string.Empty;
+            var current = new ExecFact(input.Epoch, input.Within, input.Rest);
             ExecFact? Fact(int index) =>
                 index < instruction.Sources.Count && instruction.Sources[index] is { Kind: Gen5OperandKind.ScalarRegister } source
                     ? source.Value == 126 ? current : source.Value < ScalarCount ? input.Facts[source.Value] : null
                     : null;
             int[] Containing(int index) => Fact(index)?.Containing ?? [];
+            // Epoch whole without the lanes of the mask taken.
+            static ExecRest? Without(ExecFact? whole, ExecFact? taken) =>
+                whole is { Exact: >= 0 } && taken is not null ? new ExecRest(taken.Containing, whole.Exact) : null;
             var destination = instruction.Destinations.Count == 1 &&
                               instruction.Destinations[0] is { Kind: Gen5OperandKind.ScalarRegister, Value: < ScalarCount } scalar
                 ? (uint?)scalar.Value
@@ -1812,22 +2116,52 @@ public static class Gen5ManualInterpolation
 
             if (!WritesExec(instruction))
             {
-                if (opcode == "SMovB64" && destination is { } copy && Fact(0) is { } copied)
+                if (destination is { } mask)
                 {
-                    state.Facts[copy] = copied;
+                    state.Facts[mask] = operation switch
+                    {
+                        "SMov" => Fact(0),
+                        "SAnd" when Union(Containing(0), Containing(1)) is { Length: > 0 } both => new ExecFact(-1, both),
+                        "SAndn2" when Containing(0) is { Length: > 0 } first => new ExecFact(-1, first, Without(Fact(0), Fact(1))),
+                        _ => state.Facts[mask],
+                    };
                 }
 
                 return;
             }
 
+            var laneless = input.Void;
+            if (input.Empty)
+            {
+                // Said of the EXEC without lanes, before there may be some again.
+                laneless = input.VoidWithoutLanes();
+                for (var register = 0; register < VectorCount; register++)
+                {
+                    state.Plain[register] = input.PlainHere(register);
+                }
+            }
+
             var epoch = (int)instruction.Pc + 1;
             var within = Array.Empty<int>();
+            ExecRest? rest = null;
             if (opcode.Contains("Saveexec", StringComparison.Ordinal))
             {
-                within = opcode.StartsWith("SAndSaveexec", StringComparison.Ordinal) ? Union(Containing(0), current.Containing)
-                    : opcode.StartsWith("SAndn2Saveexec", StringComparison.Ordinal) ? Containing(0)
-                    : [];
-                if (destination is { } saved and not 126)
+                switch (operation)
+                {
+                    case "SAndSaveexec":
+                        within = Union(Containing(0), current.Containing);
+                        break;
+                    case "SAndn1Saveexec":
+                        within = current.Containing;
+                        rest = Without(current, Fact(0));
+                        break;
+                    case "SAndn2Saveexec":
+                        within = Containing(0);
+                        rest = Without(Fact(0), current);
+                        break;
+                }
+
+                if (destination is { } saved and not 126 && operation.Length != 0)
                 {
                     state.Facts[saved] = current;
                 }
@@ -1839,20 +2173,25 @@ public static class Gen5ManualInterpolation
             }
             else if (destination == 126)
             {
-                switch (opcode)
+                switch (operation)
                 {
-                    case "SMovB64" when Fact(0) is { Exact: >= 0 } restored:
+                    case "SMov" when Fact(0) is { Exact: >= 0 } restored:
                         epoch = restored.Exact;
                         within = restored.Within;
+                        rest = restored.Rest;
                         break;
-                    case "SMovB64":
-                    case "SAndn2B64":
+                    case "SMov":
                         within = Containing(0);
+                        rest = Fact(0)?.Rest;
                         break;
-                    case "SAndB64":
+                    case "SAndn2":
+                        within = Containing(0);
+                        rest = Without(Fact(0), Fact(1));
+                        break;
+                    case "SAnd":
                         within = Union(Containing(0), Containing(1));
                         break;
-                    case "SWqmB64" when instruction.Sources[0] is { Kind: Gen5OperandKind.ScalarRegister, Value: < 126 } quad:
+                    case "SWqm" when instruction.Sources[0] is { Kind: Gen5OperandKind.ScalarRegister, Value: < 126 } quad:
                         var known = input.Facts[quad.Value] ?? new ExecFact(-1, []);
                         state.Facts[quad.Value] = known with { Within = Union(known.Within, [epoch]) };
                         break;
@@ -1861,6 +2200,9 @@ public static class Gen5ManualInterpolation
 
             state.Epoch = epoch;
             state.Within = within.Where(value => value != epoch).ToArray();
+            state.Rest = rest;
+            // An EXEC restored from a saved mask is the one its epoch names; any other write makes the epoch anew.
+            state.Void = epoch == (int)instruction.Pc + 1 ? laneless.Where(value => value != epoch).ToArray() : laneless;
         }
 
         private static bool WritesExec(Gen5ShaderInstruction instruction)

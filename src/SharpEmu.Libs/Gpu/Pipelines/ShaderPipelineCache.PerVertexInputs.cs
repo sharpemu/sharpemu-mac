@@ -34,7 +34,7 @@ internal sealed partial class ShaderPipelineCache
     // the position.
     private const int MaxPixelInputVectors = 30;
 
-    private readonly Dictionary<(ulong Hash, uint Custom, uint Address, int Controls), (Gen5ManualInterpolationPlan? Plan, string Reason)>
+    private readonly Dictionary<(ulong Hash, uint Custom, uint Address, bool Wave32, int Controls), (Gen5ManualInterpolationPlan? Plan, string Reason)>
         _manualInterpolationPlans = new();
 
     private readonly HashSet<(ulong Hash, string Path)> _loggedPerVertexPaths = new();
@@ -101,11 +101,12 @@ internal sealed partial class ShaderPipelineCache
                 controlsHash.Add(control);
             }
 
-            var key = (pixelSource.Hash, pixelInfo.CustomInterpolationMask, pixelInputAddress, controlsHash.ToHashCode());
+            var key = (pixelSource.Hash, pixelInfo.CustomInterpolationMask, pixelInputAddress, pixelInfo.GuestWave32,
+                controlsHash.ToHashCode());
             if (!_manualInterpolationPlans.TryGetValue(key, out var entry))
             {
                 var plan = Gen5ManualInterpolation.Analyze(pixelProgram, controls, pixelInfo.CustomInterpolationMask, pixelInputAddress,
-                    out var analysisReason);
+                    pixelInfo.GuestWave32, out var analysisReason);
                 if (plan is not null && plan.Interpolants.Count + (int)attributeCount > MaxPixelInputVectors)
                 {
                     (plan, analysisReason) = (null, $"{plan.Interpolants.Count} interpolants over the input limit");

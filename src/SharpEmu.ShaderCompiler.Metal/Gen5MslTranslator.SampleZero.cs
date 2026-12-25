@@ -45,11 +45,11 @@ public static partial class Gen5MslTranslator
             PixelSampleZero.MovesPosition(SampleZeroState) && (EnabledPixelInputs & ((1u << 8) | (1u << 9))) != 0;
 
         // The I/J registers of PERSP_SAMPLE / LINEAR_SAMPLE come from moved [[barycentric_coord]] values.
-        private bool SampleZeroPerspectiveBarycentrics => SampleZeroBarycentrics && UsesPerVertexPixelInputs &&
-            (EnabledPixelInputs & 1u) != 0 && (ReconstructPerspectiveBarycentrics || _perspectiveBarycentric is not null);
+        private bool SampleZeroPerspectiveBarycentrics => SampleZeroBarycentrics &&
+            (SeededBarycentrics & 1u) != 0 && (ReconstructPerspectiveBarycentrics || _perspectiveBarycentric is not null);
 
-        private bool SampleZeroLinearBarycentrics => SampleZeroBarycentrics && UsesPerVertexPixelInputs &&
-            (EnabledPixelInputs & (1u << 4)) != 0 && _linearBarycentric is not null;
+        private bool SampleZeroLinearBarycentrics => SampleZeroBarycentrics &&
+            (SeededBarycentrics & (1u << 4)) != 0 && _linearBarycentric is not null;
 
         // The interpolant declaration of an input at a sample-rate location the draw moves to sample 0, else null.
         private string? SampleZeroInterpolant(int? bit) => SampleZeroBarycentrics

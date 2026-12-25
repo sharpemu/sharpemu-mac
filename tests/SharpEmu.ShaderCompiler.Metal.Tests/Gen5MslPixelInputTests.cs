@@ -806,6 +806,46 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
         }
     }
 
+    // The same with the I and J barycentrics (v0, v1) exported as the green and blue channels.
+    private static readonly uint[] HalfInstructionsAndBarycentrics = [.. HalfInstructionInterpolation[..^3], .. ExportAndEnd(5, 0, 1, 5)];
+
+    [Fact]
+    public void BarycentricsReadForThemselves_AreSeededBesideTheHostInterpolants()
+    {
+        const uint linearCenter = 1u << 5;
+        var shader = Compile(HalfInstructionsAndBarycentrics, PerspCenter | linearCenter, cntl: [0], supportsPerVertex: false,
+            manualInterpolation: true);
+
+        Assert.False(shader.UsesPerVertexInputs);
+        Assert.Contains("float3 sharpemu_bary_persp [[barycentric_coord, center_perspective]];", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("v0 = as_type<uint>(sharpemu_in.sharpemu_bary_persp.y);", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("v1 = as_type<uint>(sharpemu_in.sharpemu_bary_persp.z);", shader.Source, StringComparison.Ordinal);
+        // The draw enables LINEAR_CENTER as well, but the program does not read it.
+        Assert.DoesNotContain("sharpemu_bary_linear", shader.Source, StringComparison.Ordinal);
+        AssertCompiles(shader);
+    }
+
+    [Fact]
+    public void BarycentricsReadForThemselves_RenderTheGuestsValues()
+    {
+        if (SkipWithoutMetalDevice("the barycentric read test")) return;
+
+        var texels = Render(ManualInterpolationVertexSource, "manual_vs", 3, HalfInstructionsAndBarycentrics, PerspCenter,
+            Gen5PixelOutputKind.Float, languageVersion: null, cntl: [0], manualInterpolation: true);
+
+        var vertices = new (double X, double Y)[] { (0, TargetHeight * 1.0), (0, -TargetHeight * 1.0), (TargetWidth * 2.0, TargetHeight * 1.0) };
+        double[][] values = [[10, 20, 40], [0, 1, 0], [0, 0, 1]];
+        foreach (var (x, y) in new (uint, uint)[] { (1, 1), (7, 3), (12, 6) })
+        {
+            for (var component = 0; component < values.Length; component++)
+            {
+                var expected = Interpolate(vertices, values[component], x + 0.5, y + 0.5);
+                var actual = BitConverter.UInt32BitsToSingle(texels[(((y * TargetWidth) + x) * 4) + component]);
+                Assert.True(Math.Abs(actual - expected) < (component == 0 ? 0.02 : 1e-4), $"({x},{y})[{component}]: {actual} != {expected}");
+            }
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

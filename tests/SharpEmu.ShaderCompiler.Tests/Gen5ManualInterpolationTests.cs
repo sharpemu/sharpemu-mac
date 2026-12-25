@@ -261,7 +261,7 @@ public sealed class Gen5ManualInterpolationTests
     }
 
     [Fact]
-    public void WithThePreciseAnalysisOff_ByteWritesAndNsaPaddingRefuseAsBefore()
+    public void WithThePreciseAnalysisOff_AByteWriteRefusesAndNsaPaddingIsRead()
     {
         var instructions = HalfInterpolation(false, result: 20);
         var sample = new Gen5ShaderInstruction(0x40, Gen5ShaderEncoding.Mimg, "ImageSample", [0],
@@ -271,15 +271,15 @@ public sealed class Gen5ManualInterpolationTests
             [.. instructions.Take(3), SdwaByteWrite(0x0A, 11, 2), .. instructions.Skip(3), SdwaShift(0x30, 21, 11, 2), Export(21)];
         Gen5ShaderInstruction[] nsa = [.. instructions, sample, Export(30)];
         Assert.NotNull(Analyze(byteIdiom, out _));
-        Assert.NotNull(Analyze(nsa, out _));
+        Assert.Equal(0u, Analyze(nsa, out _)!.Barycentrics);
 
         Gen5ManualInterpolation.Precise = false;
         try
         {
             Assert.Null(Analyze(byteIdiom, out var byteReason));
             Assert.StartsWith("VLshlrevB32 at 0x30 reads a vertex value", byteReason);
-            Assert.Null(Analyze(nsa, out var nsaReason));
-            Assert.StartsWith("ImageSample at 0x40 reads a vertex value", nsaReason);
+            // The unused address byte names v0, the I barycentric.
+            Assert.Equal(PerspectiveCenter, Analyze(nsa, out _)!.Barycentrics);
         }
         finally
         {
@@ -345,7 +345,7 @@ public sealed class Gen5ManualInterpolationTests
     public void AnArrayImageAddress_ReadsItsSliceOnce(uint dimension, string opcode, int count)
     {
         // The registers it reads, then the encoding's padding: v0, which holds I.
-        foreach (var (read, expectPlan) in new[] { (count, true), (count - 1, false) })
+        foreach (var (read, expected) in new[] { (count, 0u), (count - 1, PerspectiveCenter) })
         {
             uint[] addresses = [.. Enumerable.Repeat(21u, read), 0, 0, 0, 0];
             var image = new Gen5ShaderInstruction(0x40, Gen5ShaderEncoding.Mimg, opcode, [0],
@@ -355,7 +355,8 @@ public sealed class Gen5ManualInterpolationTests
                 [.. HalfInterpolation(false, result: 20), Vop2(0x30, "VMulF32", 21, V(20), V(20)), image, Export(30)],
                 out var reason);
 
-            Assert.True(expectPlan == plan is not null, $"{read} of {count}: {reason}");
+            Assert.True(plan is not null, $"{read} of {count}: {reason}");
+            Assert.Equal(expected, plan!.Barycentrics);
         }
     }
 
@@ -555,6 +556,203 @@ public sealed class Gen5ManualInterpolationTests
         Assert.StartsWith("half of a partial interpolation", reason);
     }
 
+    [Theory]
+    // Both arms give v20 another value, only the if, only the else.
+    [InlineData(true, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    public void ARegisterBothArmsOfAnIfElseWrite_HoldsNoVertexValueAfterIt(bool ifWrites, bool elseWrites, bool expectPlan)
+    {
+        foreach (var wave32 in new[] { false, true })
+        {
+            var plan = Analyze(IfElse(ifWrites, elseWrites, branches: true, wave32), Controls, 0, out var reason, wave32);
+            Assert.True(expectPlan == plan is not null, $"wave32 {wave32}: {reason}");
+
+            plan = Analyze(IfElse(ifWrites, elseWrites, branches: false, wave32), Controls, 0, out reason, wave32);
+            Assert.True(expectPlan == plan is not null, $"wave32 {wave32} without branches: {reason}");
+        }
+    }
+
+    [Fact]
+    public void MasksOfTheOtherWaveSize_SayNothingOfExec()
+    {
+        // Half of the EXEC of a wave64.
+        Assert.Null(Analyze(IfElse(true, true, branches: true, wave32: true), Controls, 0, out _, wave32: false));
+    }
+
+    [Fact]
+    public void AnElseOfAnotherMask_IsNotTheRestOfTheIf()
+    {
+        // The second arm's lanes are s[0:1] without s[4:5]; the lanes of both that the if left out keep the vertex value.
+        var instructions = IfElse(true, true, branches: true, wave32: false);
+        var index = Array.FindIndex(instructions, static instruction => instruction.Opcode == "SAndn2B64");
+        instructions[index] = instructions[index] with { Sources = [Gen5Operand.Scalar(0), Gen5Operand.Scalar(4)] };
+
+        Assert.Null(Analyze(instructions, Controls, 0, out _));
+    }
+
+    [Fact]
+    public void AnIfWhoseLanesGrowInALoop_IsNotCoveredByAnEarlierTurn()
+    {
+        // The if of the first turn may have had no lane; v20 becomes a vertex value again in every turn, and only the lanes
+        // of that turn's if lose it.
+        Assert.Null(AnalyzeSmooth(
+        [
+            SaveExec(0x00),
+            Branch(0x04, "SCbranchExecz", 0x10),
+            Vop1(0x08, "VMovB32", 20, Inline(128)),
+            HalfPhase(0x10, "VInterpP1llF16", 20, 0, high: false),
+            SaveExec(0x18) with { Destinations = [Gen5Operand.Scalar(2)] },
+            Vop1(0x1C, "VMovB32", 20, Inline(128)),
+            Sop1(0x20, "SMovB64", 126, 2),
+            Branch(0x24, "SCbranchScc1", 0x10),
+            ReadHalf(0x28, 21, 20, high: false),
+            Export(21),
+        ], out _));
+    }
+
+    public enum SecondTest
+    {
+        Same,
+        Opposite,
+        AfterAnotherWrite,
+        InALoopWithTheWrite,
+    }
+
+    [Theory]
+    // if (s8 >= 0) v20 = 0; ... if (s8 >= 0) read v20: v20 held a first phase, which only the other way leaves there.
+    [InlineData(SecondTest.Same, true)]
+    [InlineData(SecondTest.Opposite, false)]
+    // s8 is another number by then.
+    [InlineData(SecondTest.AfterAnotherWrite, false)]
+    [InlineData(SecondTest.InALoopWithTheWrite, false)]
+    public void AConditionTestedTwice_HoldsBothTimesOrNeither(SecondTest second, bool expectPlan)
+    {
+        Gen5ShaderInstruction[] instructions =
+        [
+            HalfPhase(0x00, "VInterpP1llF16", 20, 0, high: false),
+            HalfPhase(0x08, "VInterpP2F16", 22, 1, high: false, V(20)),
+            Sop1(0x10, "SMovB32", 8, 9),
+            CompareScalar(0x14),
+            Branch(0x18, "SCbranchScc0", 0x20),
+            Vop1(0x1C, "VMovB32", 20, Inline(128)),
+            Sop1(0x20, "SMovB32", second == SecondTest.AfterAnotherWrite ? 8u : 11u, 10),
+            CompareScalar(0x24),
+            Branch(0x28, second == SecondTest.Opposite ? "SCbranchScc1" : "SCbranchScc0", 0x34),
+            ReadHalf(0x2C, 21, 20, high: false),
+            Branch(0x34, "SCbranchVccz", second == SecondTest.InALoopWithTheWrite ? 0x10u : 0x38u),
+            ReadHalf(0x38, 24, 22, high: false),
+            Export(21), Export(24) with { Pc = 0xFF08 },
+        ];
+        var plan = AnalyzeSmooth(instructions, out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+        if (expectPlan)
+        {
+            Assert.Equal(0x08u, Assert.Single(plan!.Rewrites).Pc);
+        }
+    }
+
+    [Theory]
+    [InlineData(0x3B808081u, true)]
+    [InlineData(0x3C008081u, false)]
+    public void AnInterpolationTheConditionChanges_HasNoOneRewrite(uint otherScale, bool expectPlan)
+    {
+        // ScaledByteInterpolation_KeepsTheScale with the scale from v30, which a condition tested twice decides.
+        var plan = Analyze(
+        [
+            Vop1(0x00, "VMovB32", 30, Literal(0x3B808081)),
+            CompareScalar(0x08),
+            Branch(0x0C, "SCbranchScc0", 0x18),
+            Vop1(0x10, "VMovB32", 30, Literal(otherScale)),
+            CompareScalar(0x18),
+            Mov(0x20, 10, 2), Mov(0x24, 11, 0), Mov(0x28, 12, 1),
+            Vop1(0x2C, "VCvtF32Ubyte1", 13, V(10)),
+            Vop1(0x30, "VCvtF32Ubyte1", 14, V(11)),
+            Vop1(0x34, "VCvtF32Ubyte1", 15, V(12)),
+            Vop2(0x38, "VSubF32", 16, V(14), V(13)),
+            Vop2(0x3C, "VSubF32", 17, V(15), V(13)),
+            Vop2(0x40, "VMulF32", 13, V(13), V(30)),
+            Vop2(0x44, "VMulF32", 16, V(16), V(30)),
+            Vop2(0x48, "VMulF32", 17, V(17), V(30)),
+            Vop3(0x4C, "VFmaF32", 18, V(0), V(16), V(13)),
+            Vop3(0x54, "VFmaF32", 19, V(1), V(17), V(18)),
+            Export(19),
+        ], out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+    }
+
+    [Theory]
+    [InlineData("SCbranchExecz", true)]
+    // The branch is taken with lanes left, which skip the write.
+    [InlineData("SCbranchVccz", false)]
+    public void APathWithoutLanes_KeepsNoVertexValue(string branch, bool expectPlan)
+    {
+        var plan = AnalyzeSmooth(
+        [
+            HalfPhase(0x00, "VInterpP1llF16", 20, 0, high: false),
+            HalfPhase(0x08, "VInterpP2F16", 22, 1, high: false, V(20)),
+            SaveExec(0x10),
+            Branch(0x14, branch, 0x20),
+            Vop1(0x18, "VMovB32", 20, Inline(128)),
+            ReadHalf(0x20, 21, 20, high: false),
+            Export(21),
+        ], out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+    }
+
+    [Theory]
+    [InlineData("VReadfirstlaneB32", false)]
+    [InlineData("VMovB32", true)]
+    public void AnInstructionWithoutLanes_ReadsNothingButAFirstLane(string opcode, bool expectPlan)
+    {
+        // 0x20 is reached by the branch only.
+        var plan = AnalyzeSmooth(
+        [
+            HalfPhase(0x00, "VInterpP1llF16", 20, 0, high: false),
+            HalfPhase(0x08, "VInterpP2F16", 22, 1, high: false, V(20)),
+            SaveExec(0x10),
+            Branch(0x14, "SCbranchExecz", 0x20),
+            Branch(0x18, "SBranch", 0x24),
+            new(0x20, Gen5ShaderEncoding.Vop1, opcode, [0], [V(20)],
+                [opcode == "VMovB32" ? V(21) : Gen5Operand.Scalar(9)], null),
+            ReadHalf(0x24, 21, 22, high: false),
+            Export(21),
+        ], out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+    }
+
+    [Fact]
+    public void ABarycentricReadForItself_IsAskedForInItsRegisters()
+    {
+        Gen5ShaderInstruction[] interpolated =
+            [.. HalfInstructions(20, 20, false, false), ReadHalf(0x18, 21, 20, false), Export(21)];
+        Assert.Equal(0u, AnalyzeSmooth(interpolated, out _)!.Barycentrics);
+
+        // I itself, and 1 - I - J.
+        var plan = AnalyzeSmooth(
+        [
+            .. interpolated[..^1],
+            Vop2(0x20, "VSubF32", 23, Inline(242), V(0)),
+            Vop2(0x24, "VSubF32", 23, V(23), V(1)),
+            Export(21), Export(0) with { Pc = 0xFF08 }, Export(23) with { Pc = 0xFF10 },
+        ], out var reason);
+        Assert.True(plan is not null, reason);
+        Assert.Equal(PerspectiveCenter, plan!.Barycentrics);
+
+        // PERSP_CENTER in v0 and v1, LINEAR_CENTER in v2 and v3: Metal has one barycentric input.
+        plan = Analyze([.. interpolated, Export(2) with { Pc = 0xFF08 }], Controls, 0, out reason,
+            inputAddress: PerspectiveCenter | (1u << 5));
+        Assert.True(plan is not null, reason);
+        Assert.Equal(1u << 5, plan!.Barycentrics);
+        Assert.Null(Analyze([.. interpolated, Export(2) with { Pc = 0xFF08 }, Export(1) with { Pc = 0xFF10 }], Controls, 0,
+            out reason, inputAddress: PerspectiveCenter | (1u << 5)));
+        Assert.Equal("reads the perspective and the linear barycentrics", reason);
+    }
+
     [Fact]
     public void EncodedInterpolant_RoundTrips()
     {
@@ -580,6 +778,32 @@ public sealed class Gen5ManualInterpolationTests
             Vop3(pc + 0x1C, "VMovB32", result, V(14)) with { Control = null, Sources = [V(14)] },
             new(pc + 0x20, Gen5ShaderEncoding.Vop2, "VMacF32", [0], [V(15), V(1)], [V(result)], null),
         ];
+    }
+
+    // v20 holds a first phase; if (vcc) v20 = 0; else v20 = 1; then all lanes read v20 and interpolate
+    // once more, for which the barycentrics have to be there still. The masks are in s0 (s[0:1]).
+    private static Gen5ShaderInstruction[] IfElse(bool ifWrites, bool elseWrites, bool branches, bool wave32)
+    {
+        var size = wave32 ? "B32" : "B64";
+        Gen5ShaderInstruction?[] instructions =
+        [
+            HalfPhase(0x00, "VInterpP1llF16", 20, 0, high: false),
+            HalfPhase(0x08, "VInterpP2F16", 22, 1, high: false, V(20)),
+            SaveExec(0x10) with { Opcode = "SAndSaveexec" + size },
+            branches ? Branch(0x14, "SCbranchExecz", 0x20) : null,
+            ifWrites ? Vop1(0x18, "VMovB32", 20, Inline(128)) : null,
+            new(0x20, Gen5ShaderEncoding.Sop2, "SAndn2" + size, [0],
+                [Gen5Operand.Scalar(0), Gen5Operand.Scalar(126)], [Gen5Operand.Scalar(126)], null),
+            branches ? Branch(0x24, "SCbranchExecz", 0x30) : null,
+            elseWrites ? Vop1(0x28, "VMovB32", 20, Inline(242)) : null,
+            Sop1(0x30, "SMov" + size, 126, 0),
+            ReadHalf(0x34, 21, 20, high: false),
+            HalfPhase(0x3C, "VInterpP1llF16", 23, 0, high: false),
+            HalfPhase(0x44, "VInterpP2F16", 23, 1, high: false, V(23)),
+            ReadHalf(0x4C, 24, 23, high: false),
+            Export(21), Export(24) with { Pc = 0xFF08 },
+        ];
+        return instructions.OfType<Gen5ShaderInstruction>().ToArray();
     }
 
     // The half interpolation inside a narrowed EXEC, followed by the given instructions.
@@ -608,10 +832,11 @@ public sealed class Gen5ManualInterpolationTests
         Analyze(instructions, Controls, customMask: 0, out reason);
 
     private static Gen5ManualInterpolationPlan? Analyze(
-        Gen5ShaderInstruction[] instructions, uint[] controls, uint customMask, out string reason)
+        Gen5ShaderInstruction[] instructions, uint[] controls, uint customMask, out string reason, bool wave32 = false,
+        uint inputAddress = PerspectiveCenter)
     {
         var program = new Gen5ShaderProgram(0, [.. instructions, new(0xFFF0, Gen5ShaderEncoding.Sopp, "SEndpgm", [0], [], [], null)]);
-        return Gen5ManualInterpolation.Analyze(program, controls, customMask, PerspectiveCenter, out reason);
+        return Gen5ManualInterpolation.Analyze(program, controls, customMask, inputAddress, wave32, out reason);
     }
 
     // V_INTERP_P1LL_F16 v[first] = P0 + I P10, then V_INTERP_P2_F16 v[result].half = v[first] + J P20.
@@ -676,6 +901,10 @@ public sealed class Gen5ManualInterpolationTests
     // v_cmpx_lt_f32 0, v20.
     private static Gen5ShaderInstruction Compare(uint pc) =>
         new(pc, Gen5ShaderEncoding.Vopc, "VCmpxLtF32", [0], [Inline(128), V(20)], [], null);
+
+    // s_cmp_ge_i32 s8, 0.
+    private static Gen5ShaderInstruction CompareScalar(uint pc) =>
+        new(pc, Gen5ShaderEncoding.Sopc, "SCmpGeI32", [0], [Gen5Operand.Scalar(8), Inline(128)], [], null);
 
     private static Gen5ShaderInstruction Branch(uint pc, string opcode, uint target) =>
         new(pc, Gen5ShaderEncoding.Sopp, opcode, [(ushort)((int)(target - pc - 4) / 4)], [], [], null);

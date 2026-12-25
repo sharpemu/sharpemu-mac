@@ -100,7 +100,7 @@ internal static partial class CorpusCommand
                 record.Options is { } flatOptions)
             {
                 if (SharpEmu.ShaderCompiler.Gen5ManualInterpolation.Analyze(request.Program, request.PixelInputCntl?.ToArray() ?? [],
-                    request.PixelCustomInterpolationMask, request.PixelInputAddress, out var noPlan) is not null)
+                    request.PixelCustomInterpolationMask, request.PixelInputAddress, request.PixelGuestWave32, out var noPlan) is not null)
                 {
                     flatOptions.ManualInterpolation = true;
                     if (!ShaderCorpus.TryBuildRequest(record, out request, out error) || request is null)
@@ -144,7 +144,8 @@ internal static partial class CorpusCommand
             {
                 var controls = request.PixelInputCntl?.ToArray() ?? [];
                 var interpolation = SharpEmu.ShaderCompiler.Gen5ManualInterpolation.Analyze(
-                    request.Program, controls, request.PixelCustomInterpolationMask, request.PixelInputAddress, out var interpReason);
+                    request.Program, controls, request.PixelCustomInterpolationMask, request.PixelInputAddress,
+                    request.PixelGuestWave32, out var interpReason);
                 if (interpReason != "no per-vertex input")
                 {
                     Console.WriteLine($"interp {Path.GetFileNameWithoutExtension(file)}: " +

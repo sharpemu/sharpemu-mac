@@ -166,6 +166,12 @@ public static partial class Gen5MslTranslator
 
         private uint EnabledPixelInputs => _pixelInputAddress & _pixelInputEnable;
 
+        // The barycentrics whose input VGPRs are written: every one the draw enables when the program interpolates by
+        // hand, else those it reads for something else than an interpolation.
+        private uint SeededBarycentrics => EnabledPixelInputs &
+            (Gen5ManualInterpolation.PerspectiveInputs | Gen5ManualInterpolation.LinearInputs) &
+            (UsesPerVertexPixelInputs ? uint.MaxValue : _manualInterpolation?.Barycentrics ?? 0);
+
         // SPI_PS_INPUT_CNTL for a slot: OFFSET in [4:0], FLAT_SHADE in bit 10.
         private uint PixelInputControl(uint attribute) =>
             attribute < (uint)_pixelInputCntl.Length ? _pixelInputCntl[attribute] : attribute;
@@ -245,7 +251,7 @@ public static partial class Gen5MslTranslator
             {
                 _manualInterpolation = Gen5ManualInterpolation.Analyze(
                     _request.Program, _pixelInputCntl, _request.PixelCustomInterpolationMask, _pixelInputAddress,
-                    out var reason);
+                    _request.PixelGuestWave32, out var reason);
                 _manualInterpolationFailure = _manualInterpolation is null ? reason : null;
                 _interpolationRewrites = _manualInterpolation?.Rewrites.ToLookup(rewrite => rewrite.Pc);
             }
@@ -335,24 +341,20 @@ public static partial class Gen5MslTranslator
                 }
             }
 
-            if (!UsesPerVertexPixelInputs)
-            {
-                return;
-            }
-
             // A V_INTERP_P1/P2 over a per-vertex slot reads the I/J barycentrics from the
-            // input VGPRs, so those are seeded from [[barycentric_coord]]. MSL 3.2 only
+            // input VGPRs, so those are seeded from [[barycentric_coord]], as are the ones a
+            // program reads for something else than an interpolation. MSL 3.2 only
             // accepts center_perspective/center_no_perspective on these built-ins, even
             // when SAMPLE or CENTROID is the only enabled guest location. Use the same
             // center approximation as mixed locations; exact multisample locations need
             // a separate implementation. Ordinary user interpolants keep their qualifiers.
-            var enabled = EnabledPixelInputs;
-            if ((enabled & 0xFu) != 0)
+            var seeded = SeededBarycentrics;
+            if ((seeded & Gen5ManualInterpolation.PerspectiveInputs) != 0)
             {
                 _perspectiveBarycentric = "center_perspective";
             }
 
-            if ((enabled & 0x70u) != 0)
+            if ((seeded & Gen5ManualInterpolation.LinearInputs) != 0)
             {
                 _linearBarycentric = "center_no_perspective";
             }
@@ -867,12 +869,12 @@ public static partial class Gen5MslTranslator
 
         /// <summary>
         /// The I/J barycentrics an interpolation slot's VGPRs carry when the program
-        /// interpolates per-vertex inputs by hand, or the I/W, J/W, 1/W of the pull
-        /// model. Null when the slot keeps its registers unwritten.
+        /// interpolates per-vertex inputs by hand or reads them for itself, or the I/W, J/W,
+        /// 1/W of the pull model. Null when the slot keeps its registers unwritten.
         /// </summary>
         private string[]? BarycentricInputRegisters(int bit)
         {
-            if (bit > 6 || !UsesPerVertexPixelInputs || (EnabledPixelInputs & (1u << bit)) == 0)
+            if (bit > 6 || (SeededBarycentrics & (1u << bit)) == 0)
             {
                 return null;
             }
