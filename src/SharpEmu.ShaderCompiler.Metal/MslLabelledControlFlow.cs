@@ -117,6 +117,11 @@ internal sealed class MslLabelledControlFlow
         public readonly Dictionary<int, int> IndexByNode = [];
         public readonly HashSet<(int From, int To)> Skips = [];
 
+        // The answers of SkipGroup for each item, made from the first GroupedSkips skips.
+        public int GroupedSkips;
+        public int[] SkipFirsts = [];
+        public bool[] SkipGuarded = [];
+
         public Item Add(int node, int id)
         {
             var item = new Item(node, id);
@@ -1090,6 +1095,41 @@ internal sealed class MslLabelledControlFlow
     private static string SkipVariable(Sequence sequence, int first) =>
         $"sharpemu_skip_{sequence.Id.ToString(CultureInfo.InvariantCulture)}_{first.ToString(CultureInfo.InvariantCulture)}";
 
+    // Skips are only ever added, so their number tells whether the groups are still right.
+    private static void GroupSkips(Sequence sequence)
+    {
+        var count = sequence.Items.Count;
+        var firsts = new int[count];
+        var guarded = new bool[count];
+        Array.Fill(firsts, -1);
+        // Sorted by where they start, skips that overlap follow each other; passed is where the last guarded item ends.
+        int first = -1, end = 0, passed = 0;
+        foreach (var (from, to) in sequence.Skips.Order())
+        {
+            if (from >= end)
+            {
+                first = from;
+            }
+
+            for (var index = Math.Max(from, end); index < to; index++)
+            {
+                firsts[index] = first;
+            }
+
+            for (var index = Math.Max(from + 1, passed); index < to; index++)
+            {
+                guarded[index] = true;
+            }
+
+            end = Math.Max(end, to);
+            passed = Math.Max(passed, to);
+        }
+
+        sequence.SkipFirsts = firsts;
+        sequence.SkipGuarded = guarded;
+        sequence.GroupedSkips = sequence.Skips.Count;
+    }
+
     // The first item of the run of overlapping skips an item is in, whose variable they share (-1 when it is in none),
     // and whether a skip passes over the item.
     private static (int First, bool Guarded) SkipGroup(Sequence sequence, int index)
@@ -1099,30 +1139,11 @@ internal sealed class MslLabelledControlFlow
             return (-1, false);
         }
 
-        var guarded = false;
-        var first = -1;
-        foreach (var (from, to) in sequence.Skips)
+        if (sequence.GroupedSkips != sequence.Skips.Count)
         {
-            if (from <= index && index < to)
-            {
-                guarded |= from < index;
-                first = first < 0 ? from : Math.Min(first, from);
-            }
+            GroupSkips(sequence);
         }
 
-        for (var grown = first >= 0; grown;)
-        {
-            grown = false;
-            foreach (var (from, to) in sequence.Skips)
-            {
-                if (from < first && first < to)
-                {
-                    first = from;
-                    grown = true;
-                }
-            }
-        }
-
-        return (first, guarded);
+        return (sequence.SkipFirsts[index], sequence.SkipGuarded[index]);
     }
 }

@@ -227,7 +227,9 @@ turns a compile request into Metal Shading Language source
   control-flow graph allows it (`Gen5MslTranslator.Structured.cs`), and with
   labelled breaks, which express any graph, when it does not
   (`MslLabelledControlFlow.cs`). The program-counter dispatcher is left for the
-  mesh programs neither can take: it is one loop around the whole program, and
+  mesh programs neither can take, for programs that would nest more than 110
+  levels deep, and for `SHARPEMU_MSL_STRUCTURED=0` or
+  `SHARPEMU_MSL_LABELLED_FLOW=0`: it is one loop around the whole program, and
   Metal's compile time grows with the square of the program inside a loop. Guest
   registers are declared only as far as the program uses them.
 - Primitive-shader (NGG) programs become Metal mesh functions
