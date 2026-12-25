@@ -166,6 +166,7 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_METAL_V2_SHADER_EVICTION` | on | `0` keeps every pipeline and module. |
 | `SHARPEMU_SHADER_CACHE` | on | `off`, `0`, `false`, `no` or `disabled` turns off the background compile of shaders the game has not used yet. CLI: `--shader-cache=on\|off`. |
 | `SHARPEMU_SHADER_LEARN` | off | `on` writes `user/shader_seeds/<title ID>.seed` when the session ends. CLI: `--shader-learn=on\|off`. |
+| `MTL_SHADER_CACHE_SIZE` | unset | Read by macOS, not by SharpEmu: the size of its own shader cache. Unset, the cache has its largest size, 1 GiB. SharpEmu writes a warning to the log when macOS would use another size than the value says or turn the cache off. |
 | `SHARPEMU_SHADER_PREWARM` | on | `0` disables the prewarm and the background compile. |
 | `SHARPEMU_SHADER_PREWARM_WAIT` | on | `0` stops the prewarm from holding the guest at its first frame. A number above 1 holds it at most that many seconds; `1` or unset holds until the prewarm is done. Holding Enter or Cross for a second in the window starts the game at once (keys of an input plan, `SHARPEMU_INPUT_FILE`, do not count). A prewarm left early goes on behind the game for 90 seconds; the next start compiles the rest. `--precompile-only` ignores both. |
 | `SHARPEMU_SHADER_PREWARM_HOLD` | unset | `complete` holds the guest until every recorded shader is compiled, linked computes too (by default those compile behind the game, as upstream's background linked lane). CLI: `--shader-prewarm-hold`. |
