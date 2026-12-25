@@ -448,6 +448,8 @@ public sealed class GraphicsPrewarmList : IDisposable
                 or nameof(StableImageDescriptorLimits.NonUniformStorageImageIndexing)) ||
         (type == typeof(BindlessHeapDescriptor) &&
             property is nameof(BindlessHeapDescriptor.PointeeOffset) or nameof(BindlessHeapDescriptor.FieldBytes)) ||
+        // What the host answers now is what a record is planned with (ShaderPrewarmCompiler.TryCompileGraphicsPrewarm).
+        (type == typeof(ShaderCorpusHostFlags) && property == nameof(ShaderCorpusHostFlags.BindlessHeap)) ||
         // A draw's own value, set after the program is found; and what only compute programs have.
         (type == typeof(ShaderStageResources) && property == nameof(ShaderStageResources.ObjectId)) ||
         (type == typeof(ShaderProgramInfo) && property == nameof(ShaderProgramInfo.HtileMaskedFill)) ||
