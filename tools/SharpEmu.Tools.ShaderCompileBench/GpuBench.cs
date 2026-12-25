@@ -102,7 +102,8 @@ internal static unsafe class GpuBench
         MetalRenderHost.ApplyTranslationSwitches();
         _device = MetalNative.MTLCreateSystemDefaultDevice();
         _queue = MetalNative.Send(_device, MetalNative.Selector("newCommandQueue"));
-        _synth = new Synth(_device, Arg("fill", "zero") == "pattern");
+        _synth = new Synth(_device, Arg("fill", "zero") != "zero",
+            Arg("fill", "zero").StartsWith("random", StringComparison.Ordinal) ? 1u + uint.Parse("0" + Arg("fill", "zero")["random".Length..].TrimStart(':'), CultureInfo.InvariantCulture) : 0);
         var kinds = Arg("kinds", "cs,vs,ms,ps").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet();
         var only = Arg("only", "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(text => text.ToUpperInvariant()).ToArray();
@@ -786,8 +787,11 @@ internal static unsafe class GpuBench
         public nint Depth;
         public nint SmallTarget;
 
-        public Synth(nint device, bool pattern)
+        private static uint _randomSeed;
+
+        public Synth(nint device, bool pattern, uint randomSeed = 0)
         {
+            _randomSeed = randomSeed;
             _device = device;
             _pattern = pattern;
             for (var i = 0; i < PoolBuffers; i++)
@@ -850,10 +854,30 @@ internal static unsafe class GpuBench
             return buffer;
         }
 
-        // Words of 0..7: small enough that a loop bound or an offset read from memory stays bounded.
+        // Words of 0..7: small enough that a loop bound or an offset read from memory stays bounded. fill=random[:seed] mixes
+        // small counts, offsets, floats of both signs and whole random words instead, for a comparison of outputs (check=1):
+        // lanes of a wave then take different paths, which is where a wrong EXEC guard shows. The step cap bounds its loops.
         private static void Fill(byte* contents, uint bytes)
         {
             var words = (uint*)contents;
+            if (_randomSeed != 0)
+            {
+                var random = new Random((int)_randomSeed);
+                for (uint i = 0; i < bytes / 4; i++)
+                {
+                    words[i] = random.Next(8) switch
+                    {
+                        0 or 1 or 2 => (uint)random.Next(8),
+                        3 => (uint)random.Next(4096),
+                        4 or 5 => BitConverter.SingleToUInt32Bits((float)(random.NextDouble() * 8 - 4)),
+                        6 => (uint)random.Next(1 << 20) * 4,
+                        _ => (uint)random.NextInt64(1L << 32),
+                    };
+                }
+
+                return;
+            }
+
             for (uint i = 0; i < bytes / 4; i++)
             {
                 words[i] = (i * 2654435761u) >> 29;
