@@ -371,15 +371,11 @@ public sealed unsafe class MetalSparseTextureTests(ITestOutputHelper output)
         {
             var bytes = (ulong)shape.Width * shape.Height * 4;
             var buffer = Harness.Buffer(bytes);
-            var blit = MetalNative.Send(Harness.CommandBuffer, MetalNative.Selector("blitCommandEncoder"));
-            MetalNative.SendCopyTextureToBufferOptions(
-                blit,
-                MetalNative.Selector(
-                    "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-                    "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:"),
+            var blit = Harness.CommandBuffer.BlitEncoder();
+            blit.CopyTextureToBuffer(
                 texture, layer, 0, default, new MtlSize { Width = shape.Width, Height = shape.Height, Depth = 1 },
                 buffer, 0, shape.Width * 4, (nuint)bytes, 0);
-            MetalNative.SendVoid(blit, MetalNative.Selector("endEncoding"));
+            blit.EndEncoding();
             Harness.Submit();
             Harness.Begin();
             return MemoryMarshal.Cast<byte, float>(Harness.Read(buffer, 0, bytes)).ToArray();
@@ -393,14 +389,14 @@ public sealed unsafe class MetalSparseTextureTests(ITestOutputHelper output)
             var pipeline = MetalGuestWindowResidencyTests.ComputePipeline(SampleKernel, "sample_layers");
             try
             {
-                var encoder = MetalNative.Send(Harness.CommandBuffer, MetalNative.Selector("computeCommandEncoder"));
-                MetalNative.SendVoid(encoder, MetalNative.Selector("setComputePipelineState:"), pipeline);
-                MetalNative.SendSetAtIndex(encoder, MetalNative.Selector("setTexture:atIndex:"), view, 0);
-                MetalNative.SendSetBuffer(encoder, MetalNative.Selector("setBuffer:offset:atIndex:"), buffer, 0, 0);
-                MetalNative.SendDispatch(encoder, MetalNative.Selector("dispatchThreads:threadsPerThreadgroup:"),
+                var encoder = Harness.CommandBuffer.ComputeEncoder();
+                encoder.SetComputePipelineState(pipeline);
+                encoder.SetTexture(MetalStage.Compute, view, 0);
+                encoder.SetBuffer(MetalStage.Compute, buffer, 0, 0);
+                encoder.DispatchThreads(
                     new MtlSize { Width = 64, Height = layers, Depth = 1 },
                     new MtlSize { Width = 64, Height = 1, Depth = 1 });
-                MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+                encoder.EndEncoding();
                 Harness.Submit();
                 Harness.Begin();
             }
@@ -450,7 +446,7 @@ public sealed unsafe class MetalSparseTextureTests(ITestOutputHelper output)
             }
         }
 
-        public static void EncodeDepthClear(nint commandBuffer, nint texture, uint slice, float depth)
+        public static void EncodeDepthClear(MetalCommandBuffer commandBuffer, nint texture, uint slice, float depth)
         {
             var descriptor = MetalNative.Send(MetalNative.Class("MTLRenderPassDescriptor"), MetalNative.Selector("renderPassDescriptor"));
             var attachment = MetalNative.Send(descriptor, MetalNative.Selector("depthAttachment"));
@@ -459,9 +455,9 @@ public sealed unsafe class MetalSparseTextureTests(ITestOutputHelper output)
             MetalNative.SendVoidNUInt(attachment, MetalNative.Selector("setLoadAction:"), 2);
             MetalNative.SendVoidNUInt(attachment, MetalNative.Selector("setStoreAction:"), 1);
             MetalNative.SendVoidDouble(attachment, MetalNative.Selector("setClearDepth:"), depth);
-            var encoder = MetalNative.Send(commandBuffer, MetalNative.Selector("renderCommandEncoderWithDescriptor:"), descriptor);
-            Assert.NotEqual(0, encoder);
-            MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+            var encoder = commandBuffer.RenderEncoder(descriptor);
+            Assert.False(encoder.IsNull);
+            encoder.EndEncoding();
         }
     }
 

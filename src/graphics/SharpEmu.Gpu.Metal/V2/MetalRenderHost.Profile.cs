@@ -23,7 +23,6 @@ internal sealed partial class MetalRenderHost
     private static readonly bool SplitComputeProfile =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_PROFILE_SPLIT_COMPUTE") == "1";
 
-    private static readonly nint SelCommandBufferStatus = MetalNative.Selector("status");
 
     // The pipeline entry's profile label, resolved once per pipeline so a draw only
     // concatenates its own shape onto it.
@@ -250,7 +249,7 @@ internal sealed partial class MetalRenderHost
         // FlushCommandBuffer parks the committed buffer in _previousCommandBuffer; the
         // next flush is what reports and releases it, so reading it here is safe.
         var buffer = _previousCommandBuffer;
-        if (buffer == 0)
+        if (buffer.IsNull)
         {
             return;
         }
@@ -259,21 +258,21 @@ internal sealed partial class MetalRenderHost
         // above returns before the driver has moved the buffer to Completed and its
         // GPU timestamps are not readable yet. The profiler wants the real status, and
         // this buffer holds one draw, so waiting on the buffer itself costs nothing.
-        MetalNative.SendVoid(buffer, SelWaitUntilCompleted);
+        buffer.WaitUntilCompleted();
         var key = $"{kind} {label}";
         var shapeText = shape.ToString();
         var detail = transfers == 0 ? shapeText : $"{shapeText} transfers={transfers}";
-        var status = MetalV2Native.SendValue(buffer, SelCommandBufferStatus);
+        var status = buffer.Status();
         if (status != CommandBufferStatusCompleted)
         {
-            var error = MetalNative.Send(buffer, MetalNative.Selector("error"));
+            var error = buffer.Error();
             MetalShaderProfile.NoteFailure(
                 key, detail, status, error == 0 ? "no error object" : MetalNative.DescribeError(error));
             return;
         }
 
-        var start = MetalNative.SendDouble(buffer, SelGpuStartTime);
-        var end = MetalNative.SendDouble(buffer, SelGpuEndTime);
+        var start = buffer.GpuStartTime();
+        var end = buffer.GpuEndTime();
         if (start <= 0)
         {
             MetalShaderProfile.NoteFailure(key, detail, status, "finished without its GPU times");

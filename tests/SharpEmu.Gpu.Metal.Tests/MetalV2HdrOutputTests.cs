@@ -148,7 +148,8 @@ public sealed class MetalV2HdrOutputTests(ITestOutputHelper output)
         const uint width = 4;
         var device = Device.Value;
         var pool = Native.objc_autoreleasePoolPush();
-        nint pipeline = 0, source = 0, target = 0, sampler = 0, buffer = 0, queue = 0;
+        nint pipeline = 0, source = 0, target = 0, sampler = 0, buffer = 0;
+        MetalQueue queue = default;
         try
         {
             Assert.True(MetalV2Presenter.TryCreateHdrPresentPipeline(device, out pipeline, out var error), error);
@@ -167,11 +168,12 @@ public sealed class MetalV2HdrOutputTests(ITestOutputHelper output)
             target = NewTexture(device, MetalV2HdrOutput.PixelFormat, width, usage: 4);
             var samplerDescriptor = Native.Send(
                 Native.Send(Native.Class("MTLSamplerDescriptor"), Native.Selector("alloc")), Native.Selector("init"));
+            Native.SendVoidBool(samplerDescriptor, Native.Selector("setSupportArgumentBuffers:"), true);
             sampler = Native.Send(device, Native.Selector("newSamplerStateWithDescriptor:"), samplerDescriptor);
             Native.SendVoid(samplerDescriptor, Native.Selector("release"));
             buffer = Native.SendNewBuffer(device, Native.Selector("newBufferWithLength:options:"), width * 8, 0);
-            queue = Native.Send(device, Native.Selector("newCommandQueue"));
-            var command = Native.Send(queue, Native.Selector("commandBuffer"));
+            queue = MetalQueue.Create(device);
+            var command = queue.NewCommandBuffer();
 
             var pass = Native.Send(Native.Class("MTLRenderPassDescriptor"), Native.Selector("renderPassDescriptor"));
             var attachment = Native.SendAtIndex(
@@ -179,20 +181,15 @@ public sealed class MetalV2HdrOutputTests(ITestOutputHelper output)
             Native.SendVoid(attachment, Native.Selector("setTexture:"), target);
             Native.SendVoidNUInt(attachment, Native.Selector("setLoadAction:"), (nuint)Mtl.LoadActionClear);
             Native.SendVoidNUInt(attachment, Native.Selector("setStoreAction:"), (nuint)Mtl.StoreActionStore);
-            var encoder = Native.Send(command, Native.Selector("renderCommandEncoderWithDescriptor:"), pass);
+            var encoder = command.RenderEncoder(pass);
             MetalV2Presenter.EncodeHdrPresentState(encoder, pipeline, pq, headroom);
-            Native.SendSetAtIndex(encoder, Native.Selector("setFragmentTexture:atIndex:"), source, 0);
-            Native.SendSetAtIndex(encoder, Native.Selector("setFragmentSamplerState:atIndex:"), sampler, 0);
-            Native.SendDrawPrimitives(
-                encoder, Native.Selector("drawPrimitives:vertexStart:vertexCount:"), Mtl.PrimitiveTriangle, 0, 3);
-            Native.SendVoid(encoder, Native.Selector("endEncoding"));
+            encoder.SetTexture(MetalStage.Fragment, source, 0);
+            encoder.SetSamplerState(MetalStage.Fragment, sampler, 0);
+            encoder.Draw(Mtl.PrimitiveTriangle, 0, 3);
+            encoder.EndEncoding();
 
-            var blit = Native.Send(command, Native.Selector("blitCommandEncoder"));
-            Native.SendCopyTextureToBuffer(
-                blit,
-                Native.Selector(
-                    "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:" +
-                    "destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"),
+            var blit = command.BlitEncoder();
+            blit.CopyTextureToBuffer(
                 target,
                 0,
                 0,
@@ -202,9 +199,9 @@ public sealed class MetalV2HdrOutputTests(ITestOutputHelper output)
                 0,
                 width * 8,
                 width * 8);
-            Native.SendVoid(blit, Native.Selector("endEncoding"));
-            Native.SendVoid(command, Native.Selector("commit"));
-            Native.SendVoid(command, Native.Selector("waitUntilCompleted"));
+            blit.EndEncoding();
+            command.Commit();
+            command.WaitUntilCompleted();
 
             var result = new Half[width * 4];
             new ReadOnlySpan<Half>((void*)Native.Send(buffer, Native.Selector("contents")), result.Length)
@@ -213,7 +210,8 @@ public sealed class MetalV2HdrOutputTests(ITestOutputHelper output)
         }
         finally
         {
-            foreach (var handle in new[] { pipeline, source, target, sampler, buffer, queue })
+            queue.Release();
+            foreach (var handle in new[] { pipeline, source, target, sampler, buffer })
             {
                 if (handle != 0)
                 {

@@ -110,25 +110,25 @@ internal sealed partial class MetalRenderHost
     private long _preludeUnencoded;
 
     // Committed prelude buffers, with the serial whose completion implies theirs.
-    private readonly List<(nint Buffer, ulong Serial)> _preludeBuffers = [];
+    private readonly List<(MetalCommandBuffer Buffer, ulong Serial)> _preludeBuffers = [];
     private UploadPreludeContext? _preludeContext;
 
     IMetalSubmissionContext? IMetalImageCacheOwner.BeginUploadPrelude()
     {
-        if (!UploadPreludeEnabled || _commandBuffer == 0 || _renderEncoder == 0 ||
+        if (!UploadPreludeEnabled || _commandBuffer.IsNull || _renderEncoder.IsNull ||
             EncoderOrdering != EncoderOrderingMode.Fence)
         {
             return null;
         }
 
         var buffer = NewCommandBuffer();
-        if (buffer == 0)
+        if (buffer.IsNull)
         {
             throw Fatal("A Metal command buffer could not be created for an upload prelude.");
         }
 
         // Kept until its status is read; the queue hands it back autoreleased.
-        MetalNative.SendVoid(buffer, SelRetain);
+        buffer.Retain();
         MetalMemoryTelemetry.CommandBuffers.Add();
         // An end-of-pipe completion of the open serial waits for the GPU: the prelude is its work too.
         NoteRecordedWork();
@@ -141,8 +141,8 @@ internal sealed partial class MetalRenderHost
     {
         var context = (UploadPreludeContext)prelude;
         var buffer = context.CommandBuffer;
-        context.CommandBuffer = 0;
-        MetalNative.SendVoid(buffer, SelCommit);
+        context.CommandBuffer = default;
+        buffer.Commit();
         MetalMemoryTelemetry.Commits.Add();
         _preludeBuffers.Add((buffer, _submissionSerial));
         _preludeHoisted++;
@@ -174,16 +174,16 @@ internal sealed partial class MetalRenderHost
                 continue;
             }
 
-            if (MetalV2Native.SendValue(buffer, MetalNative.Selector("status")) == CommandBufferStatusError)
+            if (buffer.Status() == CommandBufferStatusError)
             {
                 _preludeFailed++;
-                var error = MetalNative.Send(buffer, MetalNative.Selector("error"));
+                var error = buffer.Error();
                 Console.Error.WriteLine(
                     $"[METAL-V2][WARN] An upload prelude failed, so a texture it uploaded does not hold the guest's " +
                     $"bytes: serial={serial} {MetalNative.DescribeError(error)}");
             }
 
-            MetalNative.SendVoid(buffer, SelRelease);
+            buffer.Release();
         }
 
         _preludeBuffers.RemoveRange(kept, _preludeBuffers.Count - kept);
@@ -196,7 +196,7 @@ internal sealed partial class MetalRenderHost
     // orders its encoders with the host's encoder fence; it shares no encoder of the open buffer.
     private sealed class UploadPreludeContext(MetalRenderHost host) : IMetalSubmissionContext
     {
-        public nint CommandBuffer { get; set; }
+        public MetalCommandBuffer CommandBuffer { get; set; }
 
         public nint Device => host._device;
 
@@ -204,9 +204,9 @@ internal sealed partial class MetalRenderHost
 
         public ulong CompletedSerial => host.CompletedSerial;
 
-        public void EncoderStarted(nint encoder, bool render) => host.WaitForPreviousEncoder(encoder, render);
+        public void EncoderStarted(MetalEncoder encoder, bool render) => host.WaitForPreviousEncoder(encoder, render);
 
-        public void EncoderEnding(nint encoder, bool render) => host.UpdateEncoderFence(encoder, render);
+        public void EncoderEnding(MetalEncoder encoder, bool render) => host.UpdateEncoderFence(encoder, render);
     }
 
     private static readonly string[] PreludeBlockNames =
@@ -239,7 +239,7 @@ internal sealed partial class MetalRenderHost
     }
 
     // A transfer begun now ends an open render pass.
-    bool IMetalImageCacheOwner.UploadWouldEndRenderPass => _commandBuffer != 0 && _renderEncoder != 0;
+    bool IMetalImageCacheOwner.UploadWouldEndRenderPass => !_commandBuffer.IsNull && !_renderEncoder.IsNull;
 
     // What the host knows of the conditions for encoding an upload of this texture from these guest
     // bytes ahead of the open command buffer.

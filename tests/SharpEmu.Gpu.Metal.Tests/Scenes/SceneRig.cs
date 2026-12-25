@@ -28,7 +28,7 @@ internal sealed unsafe class SceneRig : IDisposable
     private static readonly FieldInfo[] BackendFields =
         new[] { "_factory", "_backendName", "_instance" }.Select(name => typeof(GuestGpu).GetField(name, Statics)!).ToArray();
 
-    private readonly nint _queue;
+    private readonly MetalQueue _queue;
     private readonly SceneAddressSpace _space = new();
     private readonly PageGuard _pages;
     // One registry for every live rig: a scene may hold two rigs at once, the hook takes
@@ -112,7 +112,7 @@ internal sealed unsafe class SceneRig : IDisposable
         BackendFields[0].SetValue(null, (Func<IGuestGpuBackend>)(() => new MetalV2Backend()));
         BackendFields[1].SetValue(null, "Metal");
         BackendFields[2].SetValue(null, new MetalV2Backend());
-        _queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+        _queue = MetalQueue.Create(device);
         _pages = new PageGuard(_space);
         // The guest GPU memory registry the emulator attaches at boot: the device-address
         // page table a shader dereferences raw guest pointers through is built from its
@@ -432,7 +432,7 @@ internal sealed unsafe class SceneRig : IDisposable
 
             _pages.Dispose();
             Memory.Dispose();
-            MetalNative.SendVoid(_queue, MetalNative.Selector("release"));
+            _queue.Release();
         }
     }
 

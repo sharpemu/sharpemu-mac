@@ -20,17 +20,8 @@ public sealed unsafe class MetalStagingPoolTests(ITestOutputHelper output)
     private static readonly nint SelNewSharedEvent = MetalNative.Selector("newSharedEvent");
     private static readonly nint SelSignaledValue = MetalNative.Selector("signaledValue");
     private static readonly nint SelSetSignaledValue = MetalNative.Selector("setSignaledValue:");
-    private static readonly nint SelEncodeWait = MetalNative.Selector("encodeWaitForEvent:value:");
-    private static readonly nint SelEncodeSignal = MetalNative.Selector("encodeSignalEvent:value:");
-    private static readonly nint SelBlit = MetalNative.Selector("blitCommandEncoder");
-    private static readonly nint SelFill = MetalNative.Selector("fillBuffer:range:value:");
-    private static readonly nint SelEnd = MetalNative.Selector("endEncoding");
-    private static readonly nint SelCommit = MetalNative.Selector("commit");
-    private static readonly nint SelWait = MetalNative.Selector("waitUntilCompleted");
     private static readonly nint SelContents = MetalNative.Selector("contents");
     private static readonly nint SelRelease = MetalNative.Selector("release");
-    private static readonly nint SelCommandBuffer = MetalNative.Selector("commandBuffer");
-    private static readonly nint SelNewQueue = MetalNative.Selector("newCommandQueue");
 
     [Theory]
     [InlineData(1UL)]
@@ -163,17 +154,17 @@ public sealed unsafe class MetalStagingPoolTests(ITestOutputHelper output)
         Assert.Equal(MetalStagingPool.PurgeableNonVolatile, MetalStagingPool.SetPurgeableState(replaced.Buffer, 1));
 
         // The replacement holds what the GPU writes into it.
-        var queue = MetalNative.Send(Device.Value, SelNewQueue);
-        var commandBuffer = MetalNative.Send(queue, SelCommandBuffer);
-        var blit = MetalNative.Send(commandBuffer, SelBlit);
-        MetalNative.SendFillBuffer(blit, SelFill, replaced.Buffer, new NsRange { Location = 0, Length = (nuint)replaced.Size }, 0x5A);
-        MetalNative.SendVoid(blit, SelEnd);
-        MetalNative.SendVoid(commandBuffer, SelCommit);
-        MetalNative.SendVoid(commandBuffer, SelWait);
+        var queue = MetalQueue.Create(Device.Value);
+        var commandBuffer = queue.NewCommandBuffer();
+        var blit = commandBuffer.BlitEncoder();
+        blit.FillBuffer(replaced.Buffer, new NsRange { Location = 0, Length = (nuint)replaced.Size }, 0x5A);
+        blit.EndEncoding();
+        commandBuffer.Commit();
+        commandBuffer.WaitUntilCompleted();
         var contents = (byte*)MetalNative.Send(replaced.Buffer, SelContents);
         Assert.Equal(0x5A, contents[0]);
         Assert.Equal(0x5A, contents[replaced.Size - 1]);
-        MetalNative.SendVoid(queue, SelRelease);
+        queue.Release();
     }
 
     // The slab of a command buffer the GPU has not finished is never lent again, however
@@ -186,20 +177,20 @@ public sealed unsafe class MetalStagingPoolTests(ITestOutputHelper output)
         using var pool = new MetalStagingPool(Device.Value);
         long now = 0;
         pool.Clock = () => now;
-        var queue = MetalNative.Send(Device.Value, SelNewQueue);
+        var queue = MetalQueue.Create(Device.Value);
         var gate = MetalNative.Send(Device.Value, SelNewSharedEvent);
         var completion = MetalNative.Send(Device.Value, SelNewSharedEvent);
         ulong Completed() => MetalV2Native.SendValue64(completion, SelSignaledValue);
 
         // Serial 1 waits on a gate the CPU opens later, then fills its slab.
-        var commandBuffer = MetalNative.Send(queue, SelCommandBuffer);
+        var commandBuffer = queue.NewCommandBuffer();
         var slab = pool.Acquire(1, Completed(), 4 * MiB);
-        MetalV2Native.SendEventValue(commandBuffer, SelEncodeWait, gate, 1);
-        var blit = MetalNative.Send(commandBuffer, SelBlit);
-        MetalNative.SendFillBuffer(blit, SelFill, slab.Buffer, new NsRange { Location = 0, Length = (nuint)slab.Size }, 0xC3);
-        MetalNative.SendVoid(blit, SelEnd);
-        MetalV2Native.SendEventValue(commandBuffer, SelEncodeSignal, completion, 1);
-        MetalNative.SendVoid(commandBuffer, SelCommit);
+        commandBuffer.WaitForEvent(gate, 1);
+        var blit = commandBuffer.BlitEncoder();
+        blit.FillBuffer(slab.Buffer, new NsRange { Location = 0, Length = (nuint)slab.Size }, 0xC3);
+        blit.EndEncoding();
+        commandBuffer.SignalEvent(completion, 1);
+        commandBuffer.Commit();
 
         // Recording serial 2 while serial 1 is still pending, long after by the clock.
         now = 10 * MetalStagingPool.IdleMilliseconds;
@@ -212,7 +203,7 @@ public sealed unsafe class MetalStagingPoolTests(ITestOutputHelper output)
         Assert.Equal(MetalStagingPool.PurgeableNonVolatile, MetalStagingPool.SetPurgeableState(slab.Buffer, 1));
 
         MetalNative.SendVoid(gate, SelSetSignaledValue, (nint)1);
-        MetalNative.SendVoid(commandBuffer, SelWait);
+        commandBuffer.WaitUntilCompleted();
         Assert.Equal(1UL, Completed());
         var back = pool.Acquire(3, Completed(), 4 * MiB);
         Assert.Equal(slab.Buffer, back.Buffer);
@@ -222,7 +213,7 @@ public sealed unsafe class MetalStagingPoolTests(ITestOutputHelper output)
 
         MetalNative.SendVoid(gate, SelRelease);
         MetalNative.SendVoid(completion, SelRelease);
-        MetalNative.SendVoid(queue, SelRelease);
+        queue.Release();
     }
 
     private bool RequireDevice()

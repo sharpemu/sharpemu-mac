@@ -22,7 +22,7 @@ internal static partial class MetalV2Presenter
 
     // Runs on the window thread, inside the present encoder, after the frame is drawn.
     // systemOnly: the paused presentation draws the system layers (the menu, its notices) only.
-    private static void EncodeOverlayLayers(nint encoder, bool systemOnly = false)
+    private static void EncodeOverlayLayers(MetalEncoder encoder, bool systemOnly = false)
     {
         var source = OverlayLayerOutput.Source;
         // Read before collecting: a change made while the layers are collected presents again.

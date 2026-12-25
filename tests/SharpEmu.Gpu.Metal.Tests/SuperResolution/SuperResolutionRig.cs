@@ -24,12 +24,12 @@ internal sealed unsafe class SuperResolutionRig : IDisposable
     public SuperResolutionRig(nint device)
     {
         Device = device;
-        Queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+        Queue = MetalQueue.Create(device);
     }
 
     public nint Device { get; }
 
-    public nint Queue { get; }
+    public MetalQueue Queue { get; }
 
     /// <summary>A shared 2D texture usable as a shader read and write target.</summary>
     public nint Texture(ulong format, uint width, uint height)
@@ -106,11 +106,11 @@ internal sealed unsafe class SuperResolutionRig : IDisposable
     public MetalSuperResolutionPath Run(MetalSuperResolution upscaler, MetalSuperResolutionFrame frame)
     {
         using var pool = MetalAutoreleasePool.Enter();
-        var commandBuffer = MetalNative.Send(Queue, MetalNative.Selector("commandBuffer"));
+        var commandBuffer = Queue.NewCommandBuffer();
         var path = upscaler.Encode(commandBuffer, frame);
-        MetalNative.SendVoid(commandBuffer, MetalNative.Selector("commit"));
-        MetalNative.SendVoid(commandBuffer, MetalNative.Selector("waitUntilCompleted"));
-        var status = (ulong)MetalV2Native.SendValue(commandBuffer, MetalNative.Selector("status"));
+        commandBuffer.Commit();
+        commandBuffer.WaitUntilCompleted();
+        var status = (ulong)commandBuffer.Status();
         if (status != 4)
         {
             throw new InvalidOperationException($"The PSSR command buffer did not complete: status={status}.");
@@ -127,18 +127,14 @@ internal sealed unsafe class SuperResolutionRig : IDisposable
         try
         {
             using var pool = MetalAutoreleasePool.Enter();
-            var commandBuffer = MetalNative.Send(Queue, MetalNative.Selector("commandBuffer"));
-            var blit = MetalNative.Send(commandBuffer, MetalNative.Selector("blitCommandEncoder"));
-            MetalNative.SendCopyTextureToBufferOptions(
-                blit,
-                MetalNative.Selector(
-                    "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-                    "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:"),
+            var commandBuffer = Queue.NewCommandBuffer();
+            var blit = commandBuffer.BlitEncoder();
+            blit.CopyTextureToBuffer(
                 texture, 0, 0, default, new MtlSize { Width = width, Height = height, Depth = 1 },
                 buffer, 0, width * 8, bytes, 0);
-            MetalNative.SendVoid(blit, MetalNative.Selector("endEncoding"));
-            MetalNative.SendVoid(commandBuffer, MetalNative.Selector("commit"));
-            MetalNative.SendVoid(commandBuffer, MetalNative.Selector("waitUntilCompleted"));
+            blit.EndEncoding();
+            commandBuffer.Commit();
+            commandBuffer.WaitUntilCompleted();
             var halves = new Half[width * height * 4];
             fixed (Half* destination = halves)
             {
@@ -160,7 +156,7 @@ internal sealed unsafe class SuperResolutionRig : IDisposable
             MetalNative.SendVoid(texture, MetalNative.Selector("release"));
         }
 
-        MetalNative.SendVoid(Queue, MetalNative.Selector("release"));
+        Queue.Release();
     }
 }
 

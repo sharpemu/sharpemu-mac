@@ -90,15 +90,15 @@ internal sealed partial class MetalRenderHost
             MaterializePendingClears();
             var encoder = PassProfileEnabled
                 ? PassProfileOpenEncoder(EnsureCommandBuffer(), MetalProfiledEncoder.HostCompute, "texture-stats")
-                : MetalNative.Send(EnsureCommandBuffer(), SelLodStatsComputeEncoder);
-            if (encoder == 0)
+                : EnsureCommandBuffer().ComputeEncoder();
+            if (encoder.IsNull)
             {
                 return;
             }
 
             WaitForPreviousEncoder(encoder, render: false);
-            MetalNative.SendVoid(encoder, SelLodStatsSetPipeline, TextureStatsPipeline(arrayed));
-            MetalNative.SendSetAtIndex(encoder, MetalNative.Selector("setTexture:atIndex:"), texture, 0);
+            encoder.SetComputePipelineState(TextureStatsPipeline(arrayed));
+            encoder.SetTexture(MetalStage.Compute, texture, 0);
             ulong offset = 0;
             for (uint layer = 0; layer < layers; layer++)
             {
@@ -107,9 +107,9 @@ internal sealed partial class MetalRenderHost
                     var w = Math.Max(width >> (int)level, 1u);
                     var h = Math.Max(height >> (int)level, 1u);
                     var arguments = stackalloc uint[4] { w, h, layer, level };
-                    MetalNative.SendSetBuffer(encoder, SelLodStatsSetBuffer, readback, (nuint)offset, 0);
-                    MetalNative.SendSetBytes(encoder, SelLodStatsSetBytes, (nint)arguments, 16, 1);
-                    MetalNative.SendDispatch(encoder, SelLodStatsDispatch,
+                    encoder.SetBuffer(MetalStage.Compute, readback, (nuint)offset, 0);
+                    encoder.SetBytes(MetalStage.Compute, (nint)arguments, 16, 1);
+                    encoder.DispatchThreadgroups(
                         new MtlSize { Width = (w + 7) / 8, Height = (h + 7) / 8, Depth = 1 },
                         new MtlSize { Width = 8, Height = 8, Depth = 1 });
                     offset += (ulong)w * h * 16;
@@ -117,7 +117,7 @@ internal sealed partial class MetalRenderHost
             }
 
             UpdateEncoderFence(encoder, render: false);
-            MetalNative.SendVoid(encoder, SelLodStatsEndEncoding);
+            encoder.EndEncoding();
             FlushAndWaitForGpu();
 
             var values = new ReadOnlySpan<float>((void*)contents, (int)(texels * layers * 4));

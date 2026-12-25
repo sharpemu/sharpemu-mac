@@ -43,7 +43,7 @@ internal static partial class MetalFlipCopyPool
         public uint Width;
         public uint Height;
         public MtlTextureSwizzleChannels Swizzle;
-        public nint LastSampledBy;
+        public MetalCommandBuffer LastSampledBy;
     }
 
     private static readonly object _gate = new();
@@ -54,8 +54,6 @@ internal static partial class MetalFlipCopyPool
     private static ulong _copyBytes;
 
     private static readonly nint SelSwizzle = MetalNative.Selector("swizzle");
-    private static readonly nint SelStatus = MetalNative.Selector("status");
-    private static readonly nint SelRetain = MetalNative.Selector("retain");
     private static readonly nint SelRelease = MetalNative.Selector("release");
     private static readonly nint SelSetUsage = MetalNative.Selector("setUsage:");
     private static readonly nint SelSetStorageMode = MetalNative.Selector("setStorageMode:");
@@ -150,9 +148,9 @@ internal static partial class MetalFlipCopyPool
     internal static string RefusalName(Refusal refusal) => RefusalNames[(int)refusal];
 
     /// <summary>A presentation command buffer, now committed, sampled this texture.</summary>
-    internal static void NoteSampled(nint texture, nint commandBuffer)
+    internal static void NoteSampled(nint texture, MetalCommandBuffer commandBuffer)
     {
-        if (texture == 0 || commandBuffer == 0)
+        if (texture == 0 || commandBuffer.IsNull)
         {
             return;
         }
@@ -166,10 +164,10 @@ internal static partial class MetalFlipCopyPool
                     continue;
                 }
 
-                MetalNative.SendVoid(commandBuffer, SelRetain);
-                if (entry.LastSampledBy != 0)
+                commandBuffer.Retain();
+                if (!entry.LastSampledBy.IsNull)
                 {
-                    MetalNative.SendVoid(entry.LastSampledBy, SelRelease);
+                    entry.LastSampledBy.Release();
                 }
 
                 entry.LastSampledBy = commandBuffer;
@@ -212,18 +210,18 @@ internal static partial class MetalFlipCopyPool
             return true;
         }
 
-        if (entry.LastSampledBy == 0)
+        if (entry.LastSampledBy.IsNull)
         {
             return false;
         }
 
-        if (MetalV2Native.SendValue(entry.LastSampledBy, SelStatus) < CommandBufferCompleted)
+        if (entry.LastSampledBy.Status() < CommandBufferCompleted)
         {
             return true;
         }
 
-        MetalNative.SendVoid(entry.LastSampledBy, SelRelease);
-        entry.LastSampledBy = 0;
+        entry.LastSampledBy.Release();
+        entry.LastSampledBy = default;
         return false;
     }
 
@@ -291,9 +289,9 @@ internal static partial class MetalFlipCopyPool
         }
 
         MetalNative.SendVoid(entry.Texture, SelRelease);
-        if (entry.LastSampledBy != 0)
+        if (!entry.LastSampledBy.IsNull)
         {
-            MetalNative.SendVoid(entry.LastSampledBy, SelRelease);
+            entry.LastSampledBy.Release();
         }
     }
 }

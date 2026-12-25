@@ -202,9 +202,6 @@ public sealed unsafe partial class MetalImageAliasTests
         return bytes;
     }
 
-    private static readonly nint SelCopyTextureToBuffer = MetalNative.Selector(
-        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-        "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:");
 
     // The stencil plane's texels, straight off the depth-stencil texture.
     private static byte[] ReadStencilTexels(Rig rig, MetalCachedImage image)
@@ -214,7 +211,7 @@ public sealed unsafe partial class MetalImageAliasTests
         var sliceBytes = rowBytes * description.Extent.Height;
         var buffer = rig.Harness.Buffer(sliceBytes);
         var blit = rig.Harness.Tiler.BeginBlit(rig.Harness);
-        MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+        blit.CopyTextureToBuffer(
             image.Texture, 0, 0, default,
             new MtlSize { Width = description.Extent.Width, Height = description.Extent.Height, Depth = 1 },
             buffer, 0, (nuint)rowBytes, (nuint)sliceBytes, (nuint)MtlBlitOption.StencilFromDepthStencil);

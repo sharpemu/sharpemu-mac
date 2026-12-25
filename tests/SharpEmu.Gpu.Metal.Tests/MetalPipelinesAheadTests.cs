@@ -19,7 +19,7 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
 {
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(10);
 
-    private static MetalPipelineCompiler.Result Named(string name) => new(0, null, name);
+    private static MetalPipelineCompiler.Result Named(string name) => new(0, name);
 
     private static bool Soon(Func<bool> condition) => SpinWait.SpinUntil(condition, Patience);
 

@@ -27,23 +27,7 @@ internal sealed partial class MetalRenderHost
     internal static bool PassProfileEnabled { get; set; } = string.Equals(
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_PROFILE_PASSES"), "1", StringComparison.Ordinal);
 
-    private const nuint PassProfileSamples = 4096;
-    private const ulong CounterErrorValue = ulong.MaxValue;
-
-    private static readonly nint SelSampleBufferAttachments = MetalNative.Selector("sampleBufferAttachments");
-    private static readonly nint SelSetSampleBuffer = MetalNative.Selector("setSampleBuffer:");
-    private static readonly nint SelSetStartOfVertexSampleIndex = MetalNative.Selector("setStartOfVertexSampleIndex:");
-    private static readonly nint SelSetEndOfVertexSampleIndex = MetalNative.Selector("setEndOfVertexSampleIndex:");
-    private static readonly nint SelSetStartOfFragmentSampleIndex =
-        MetalNative.Selector("setStartOfFragmentSampleIndex:");
-    private static readonly nint SelSetEndOfFragmentSampleIndex = MetalNative.Selector("setEndOfFragmentSampleIndex:");
-    private static readonly nint SelSetStartOfEncoderSampleIndex = MetalNative.Selector("setStartOfEncoderSampleIndex:");
-    private static readonly nint SelSetEndOfEncoderSampleIndex = MetalNative.Selector("setEndOfEncoderSampleIndex:");
-    private static readonly nint SelComputeEncoderWithDescriptor =
-        MetalNative.Selector("computeCommandEncoderWithDescriptor:");
-    private static readonly nint SelBlitEncoderWithDescriptor = MetalNative.Selector("blitCommandEncoderWithDescriptor:");
-    private static readonly nint SelSetDispatchType = MetalNative.Selector("setDispatchType:");
-    private static readonly nint SelResolveCounterRange = MetalNative.Selector("resolveCounterRange:");
+    private const int PassProfileSamples = 4096;
     private static readonly nint SelSampleTimestamps = MetalNative.Selector("sampleTimestamps:gpuTimestamp:");
 
     private sealed class PassRecord
@@ -75,7 +59,7 @@ internal sealed partial class MetalRenderHost
         public string Leading = string.Empty;
     }
 
-    private nint _ppCounterSet;
+    private bool _ppReady;
     private bool _ppUnavailable;
     private PassSubmission? _ppCurrent;
     private PassRecord? _ppOpen;
@@ -119,58 +103,31 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
-        if (_ppCounterSet != 0)
+        if (_ppReady)
         {
             return true;
         }
 
-        // MTLCounterSamplingPointAtStageBoundary = 0.
-        if (!MetalNative.SendBool(_device, MetalNative.Selector("supportsCounterSampling:"), 0))
+        if (!MetalTimestampBuffer.IsSupportedBy(_device, _queue.IsMetal4, out var reason))
         {
             _ppUnavailable = true;
-            Console.Error.WriteLine("[METAL-V2][PASS-PROF] stage-boundary counter sampling is not supported.");
+            Console.Error.WriteLine($"[METAL-V2][PASS-PROF] {reason}.");
             return false;
         }
 
-        // MTLCounterSamplingPoint: stage 0, draw 1, dispatch 2, tile dispatch 3, blit 4. Every
-        // encoder is sampled at its stage boundaries, through its pass descriptor's sample
-        // buffer attachments, which needs only the first.
-        var supportsSelector = MetalNative.Selector("supportsCounterSampling:");
-        Console.Error.WriteLine(
-            "[METAL-V2][PASS-PROF] counter sampling: stage=1 " +
-            $"draw={(MetalNative.SendBool(_device, supportsSelector, 1) ? 1 : 0)} " +
-            $"dispatch={(MetalNative.SendBool(_device, supportsSelector, 2) ? 1 : 0)} " +
-            $"tile_dispatch={(MetalNative.SendBool(_device, supportsSelector, 3) ? 1 : 0)} " +
-            $"blit={(MetalNative.SendBool(_device, supportsSelector, 4) ? 1 : 0)}");
-
-        var sets = MetalNative.Send(_device, MetalNative.Selector("counterSets"));
-        var count = sets == 0 ? 0 : MetalV2Native.SendValue(sets, MetalNative.Selector("count"));
-        for (nuint index = 0; index < count; index++)
-        {
-            var set = MetalNative.SendAtIndex(sets, SelObjectAtIndex, index);
-            var name = MetalNative.Send(set, MetalNative.Selector("name"));
-            var text = Marshal.PtrToStringUTF8(MetalNative.Send(name, MetalNative.Selector("UTF8String")));
-            if (string.Equals(text, "timestamp", StringComparison.Ordinal))
-            {
-                // Element of an autoreleased array: kept for the life of the host.
-                _ppCounterSet = MetalNative.Send(set, SelRetain);
-                break;
-            }
-        }
-
-        if (_ppCounterSet == 0)
-        {
-            _ppUnavailable = true;
-            Console.Error.WriteLine("[METAL-V2][PASS-PROF] the device has no timestamp counter set.");
-            return false;
-        }
-
+        _ppReady = true;
         PassProfileCalibrate();
         return true;
     }
 
     private unsafe void PassProfileCalibrate()
     {
+        if (_queue.IsMetal4)
+        {
+            _ppNsPerTick = MetalTimestampBuffer.Metal4NanosecondsPerTick(_device);
+            return;
+        }
+
         ulong cpu = 0;
         ulong gpu = 0;
         MetalNative.SendVoid(_device, SelSampleTimestamps, (nint)(&cpu), (nint)(&gpu));
@@ -196,27 +153,21 @@ internal sealed partial class MetalRenderHost
 
     private nint PassProfileTakeBuffer()
     {
-        var descriptor = MetalNative.Send(
-            MetalNative.Send(MetalNative.Class("MTLCounterSampleBufferDescriptor"), MetalNative.Selector("alloc")),
-            MetalNative.Selector("init"));
-        MetalNative.SendVoid(descriptor, MetalNative.Selector("setCounterSet:"), _ppCounterSet);
-        MetalV2Native.SendVoidValue(descriptor, MetalNative.Selector("setStorageMode:"), 0);
-        MetalV2Native.SendVoidValue(descriptor, MetalNative.Selector("setSampleCount:"), PassProfileSamples);
-        nint error = 0;
-        var buffer = MetalNative.Send(
-            _device, MetalNative.Selector("newCounterSampleBufferWithDescriptor:error:"), descriptor, ref error);
-        MetalNative.SendVoid(descriptor, SelRelease);
+        var buffer = MetalTimestampBuffer.Create(_device, _queue.IsMetal4, PassProfileSamples, out var error);
         if (buffer == 0)
         {
             Console.Error.WriteLine(
-                $"[METAL-V2][PASS-PROF] counter sample buffer allocation failed after {_ppAllocated}: " +
-                $"{(error == 0 ? "no error" : MetalNative.DescribeError(error))}");
+                $"[METAL-V2][PASS-PROF] a buffer for timestamps could not be made after {_ppAllocated}: {error}");
             return 0;
         }
 
         _ppAllocated++;
         return buffer;
     }
+
+    // Where the record's encoder has its times written; nowhere for one that is recorded unsampled.
+    private MetalTimestamps PassProfileTimes(PassRecord? record) =>
+        record is null || record.Buffer < 0 ? default : new(_ppBuffers[record.Buffer], record.FirstSample);
 
     // Reserves sample indices for one encoder of the submission being recorded. With
     // keepUnsampled an encoder the ring has no samples for is still recorded, with none,
@@ -229,7 +180,7 @@ internal sealed partial class MetalRenderHost
         }
 
         var submission = _ppCurrent ??= new PassSubmission { Frame = _ppFrame };
-        if (_ppCursorBuffer < 0 || _ppNextSample + samples > (int)PassProfileSamples)
+        if (_ppCursorBuffer < 0 || _ppNextSample + samples > PassProfileSamples)
         {
             var next = (_ppCursorBuffer + 1) % PassProfileBufferCount;
             if (next >= _ppBuffers.Count)
@@ -253,20 +204,10 @@ internal sealed partial class MetalRenderHost
                     return null;
                 }
 
-                _ppUnsampled++;
                 MetalV2Diagnostics.WarnOnce("pass-profile-unsampled",
                     "[METAL-V2][PASS-PROF] the counter sample ring has wrapped onto unread samples: encoders are " +
                     "recorded with us=? and counted as unsampled= on the sub line.");
-                var unsampled = new PassRecord
-                {
-                    Frame = _ppFrame,
-                    Index = submission.Records.Count,
-                    Kind = kind,
-                    Buffer = -1,
-                };
-                PassProfileTakeLeading(submission);
-                submission.Records.Add(unsampled);
-                return unsampled;
+                return PassProfileUnsampled(kind);
             }
 
             _ppCursorBuffer = next;
@@ -289,6 +230,22 @@ internal sealed partial class MetalRenderHost
         return record;
     }
 
+    // A record of an encoder that is named and placed in the submission, but not timed.
+    private PassRecord? PassProfileUnsampled(string kind)
+    {
+        if (!PassProfileReady())
+        {
+            return null;
+        }
+
+        var submission = _ppCurrent ??= new PassSubmission { Frame = _ppFrame };
+        _ppUnsampled++;
+        var record = new PassRecord { Frame = _ppFrame, Index = submission.Records.Count, Kind = kind, Buffer = -1 };
+        PassProfileTakeLeading(submission);
+        submission.Records.Add(record);
+        return record;
+    }
+
     private void PassProfileTakeLeading(PassSubmission submission)
     {
         if (_ppLeading is not null && submission.Records.Count == 0)
@@ -306,7 +263,7 @@ internal sealed partial class MetalRenderHost
     /// would be resolved with a submission it is not part of. One the ring has no samples for
     /// is opened plain and recorded unsampled.
     /// </summary>
-    private nint PassProfileOpenEncoder(nint commandBuffer, MetalProfiledEncoder kind, string? site, bool concurrent = false)
+    private MetalEncoder PassProfileOpenEncoder(MetalCommandBuffer commandBuffer, MetalProfiledEncoder kind, string? site, bool concurrent = false)
     {
         var name = kind switch
         {
@@ -314,7 +271,7 @@ internal sealed partial class MetalRenderHost
             MetalProfiledEncoder.TilerCompute => "tiler-compute",
             _ => "host-compute",
         };
-        var record = commandBuffer == _commandBuffer && commandBuffer != 0
+        var record = commandBuffer == _commandBuffer && !commandBuffer.IsNull
             ? PassProfileReserve(name, 2, keepUnsampled: true)
             : null;
         if (record is not null)
@@ -331,59 +288,32 @@ internal sealed partial class MetalRenderHost
             _ppLast = record;
         }
 
-        if (record is null || record.Buffer < 0)
-        {
-            return kind == MetalProfiledEncoder.Blit
-                ? MetalNative.Send(commandBuffer, SelBlitEncoder)
-                : concurrent
-                    ? MetalNative.Send(commandBuffer, SelComputeEncoderWithDispatchType, DispatchTypeConcurrent)
-                    : MetalNative.Send(commandBuffer, SelComputeEncoder);
-        }
-
-        var descriptor = kind == MetalProfiledEncoder.Blit
-            ? MetalNative.Send(MetalNative.Class("MTLBlitPassDescriptor"), MetalNative.Selector("blitPassDescriptor"))
-            : MetalNative.Send(MetalNative.Class("MTLComputePassDescriptor"), MetalNative.Selector("computePassDescriptor"));
-        var attachments = MetalNative.Send(descriptor, SelSampleBufferAttachments);
-        var slot = MetalNative.SendAtIndex(attachments, SelObjectAtIndex, 0);
-        MetalNative.SendVoid(slot, SelSetSampleBuffer, _ppBuffers[record.Buffer]);
-        MetalV2Native.SendVoidValue(slot, SelSetStartOfEncoderSampleIndex, (nuint)record.FirstSample);
-        MetalV2Native.SendVoidValue(slot, SelSetEndOfEncoderSampleIndex, (nuint)record.FirstSample + 1);
-        if (kind == MetalProfiledEncoder.Blit)
-        {
-            return MetalNative.Send(commandBuffer, SelBlitEncoderWithDescriptor, descriptor);
-        }
-
-        // MTLDispatchType: serial 0, concurrent 1, as the plain call would have opened it.
-        MetalV2Native.SendVoidValue(descriptor, SelSetDispatchType, concurrent ? (nuint)DispatchTypeConcurrent : 0);
-        return MetalNative.Send(commandBuffer, SelComputeEncoderWithDescriptor, descriptor);
+        var times = PassProfileTimes(record);
+        return kind == MetalProfiledEncoder.Blit
+            ? commandBuffer.BlitEncoder(times)
+            : commandBuffer.ComputeEncoderWithDispatchType(concurrent ? DispatchTypeConcurrent : 0, times);
     }
 
-    nint IMetalSubmissionContext.OpenProfiledEncoder(
-        nint commandBuffer, MetalProfiledEncoder kind, string? site, bool concurrent) =>
+    MetalEncoder IMetalSubmissionContext.OpenProfiledEncoder(
+        MetalCommandBuffer commandBuffer, MetalProfiledEncoder kind, string? site, bool concurrent) =>
         PassProfileOpenEncoder(commandBuffer, kind, site, concurrent);
 
-    /// <summary>Attaches stage-boundary timestamps to a render pass about to be encoded.</summary>
-    private void PassProfileAttachRender(nint descriptor)
+    /// <summary>
+    /// Records a render pass about to be opened: where its times go, the default when it is not sampled. One that opens on
+    /// a classic part of a Metal 4 command buffer is recorded without times.
+    /// </summary>
+    private MetalTimestamps PassProfileRender(bool sampled = true)
     {
         _ppOpen = null;
         _ppUnlabelled.Clear();
-        var record = PassProfileReserve("render", 4);
-        if (record is null)
+        var record = sampled ? PassProfileReserve("render", 4) : PassProfileUnsampled("render");
+        _ppOpen = record;
+        if (record is not null)
         {
-            return;
+            _ppLast = record;
         }
 
-        var attachments = MetalNative.Send(descriptor, SelSampleBufferAttachments);
-        var slot = MetalNative.SendAtIndex(attachments, SelObjectAtIndex, 0);
-        var buffer = _ppBuffers[record.Buffer];
-        MetalNative.SendVoid(slot, SelSetSampleBuffer, buffer);
-        var first = (nuint)record.FirstSample;
-        MetalV2Native.SendVoidValue(slot, SelSetStartOfVertexSampleIndex, first);
-        MetalV2Native.SendVoidValue(slot, SelSetEndOfVertexSampleIndex, first + 1);
-        MetalV2Native.SendVoidValue(slot, SelSetStartOfFragmentSampleIndex, first + 2);
-        MetalV2Native.SendVoidValue(slot, SelSetEndOfFragmentSampleIndex, first + 3);
-        _ppOpen = record;
-        _ppLast = record;
+        return PassProfileTimes(record);
     }
 
     /// <summary>Describes the attachments of the pass just opened, with its own load and store bytes.</summary>
@@ -437,23 +367,16 @@ internal sealed partial class MetalRenderHost
     }
 
     /// <summary>Opens a sampled compute encoder, or returns 0 to let the caller open a plain one.</summary>
-    private nint PassProfileComputeEncoder(nint commandBuffer)
+    private MetalEncoder PassProfileComputeEncoder(MetalCommandBuffer commandBuffer)
     {
         _ppUnlabelled.Clear();
         var record = PassProfileReserve("compute", 2);
         if (record is null)
         {
-            return 0;
+            return default;
         }
 
-        var descriptor = MetalNative.Send(
-            MetalNative.Class("MTLComputePassDescriptor"), MetalNative.Selector("computePassDescriptor"));
-        var attachments = MetalNative.Send(descriptor, SelSampleBufferAttachments);
-        var slot = MetalNative.SendAtIndex(attachments, SelObjectAtIndex, 0);
-        MetalNative.SendVoid(slot, SelSetSampleBuffer, _ppBuffers[record.Buffer]);
-        MetalV2Native.SendVoidValue(slot, SelSetStartOfEncoderSampleIndex, (nuint)record.FirstSample);
-        MetalV2Native.SendVoidValue(slot, SelSetEndOfEncoderSampleIndex, (nuint)record.FirstSample + 1);
-        var encoder = MetalNative.Send(commandBuffer, SelComputeEncoderWithDescriptor, descriptor);
+        var encoder = commandBuffer.ComputeEncoderWithDispatchType(0, PassProfileTimes(record));
         MetalMemoryTelemetry.ComputeEncoders.Add();
         _ppOpen = record;
         _ppLast = record;
@@ -499,7 +422,7 @@ internal sealed partial class MetalRenderHost
     private nint _ppIndirectCounts;
     private int _ppIndirectNext;
 
-    private unsafe void PassProfileNoteIndirectGroups(nint encoder, nint arguments, ulong offset)
+    private unsafe void PassProfileNoteIndirectGroups(MetalEncoder encoder, nint arguments, ulong offset)
     {
         var record = _ppOpen;
         if (record is null || (offset & 3) != 0)
@@ -530,15 +453,13 @@ internal sealed partial class MetalRenderHost
         parameters[5] = 2;
         parameters[6] = 0;
         parameters[7] = 0;
-        MetalNative.SendVoid(encoder, SelSetComputePipelineState, ThreadDispatchPipeline());
+        encoder.SetComputePipelineState(ThreadDispatchPipeline());
         _boundComputePipeline = _threadDispatchPipeline;
-        MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, arguments, (nuint)offset, 0);
-        MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, _ppIndirectCounts, (nuint)(slot * 16), 1);
-        MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, _ppIndirectCounts, (nuint)(slot * 16), 2);
-        MetalNative.SendSetBytes(encoder, SelHullSetBytes, (nint)parameters, 8 * sizeof(uint), 3);
-        MetalNative.SendDispatch(
-            encoder,
-            SelDispatchThreadgroups,
+        encoder.SetBuffer(MetalStage.Compute, arguments, (nuint)offset, 0);
+        encoder.SetBuffer(MetalStage.Compute, _ppIndirectCounts, (nuint)(slot * 16), 1);
+        encoder.SetBuffer(MetalStage.Compute, _ppIndirectCounts, (nuint)(slot * 16), 2);
+        encoder.SetBytes(MetalStage.Compute, (nint)parameters, 8 * sizeof(uint), 3);
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = 1, Height = 1, Depth = 1 },
             new MtlSize { Width = 1, Height = 1, Depth = 1 });
     }
@@ -660,8 +581,8 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    private double StageMicroseconds(long start, long end) =>
-        start != 0 && end != 0 && (ulong)start != CounterErrorValue && (ulong)end != CounterErrorValue && end > start
+    private double StageMicroseconds(ulong start, ulong end) =>
+        start != 0 && end != 0 && start != MetalTimestampBuffer.ErrorValue && end != MetalTimestampBuffer.ErrorValue && end > start
             ? (end - start) * _ppNsPerTick / 1000.0
             : 0.0;
 
@@ -679,19 +600,9 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        if (!completed)
-        {
-            foreach (var record in submission.Records)
-            {
-                _ppOutstanding[record.Buffer]--;
-            }
-
-            return;
-        }
-
         PassProfileCalibrate();
         var culture = CultureInfo.InvariantCulture;
-        var values = new long[4];
+        var values = new ulong[4];
         var sum = 0.0;
         ulong lastEnd = 0;
         ulong firstStart = ulong.MaxValue;
@@ -714,22 +625,16 @@ internal sealed partial class MetalRenderHost
                 continue;
             }
 
-            var data = MetalV2Native.SendRange(
-                _ppBuffers[record.Buffer], SelResolveCounterRange, (nuint)record.FirstSample, (nuint)record.SampleCount);
+            MetalTimestampBuffer.Read(
+                _ppBuffers[record.Buffer], _queue.IsMetal4, record.FirstSample, values.AsSpan(0, record.SampleCount));
             _ppOutstanding[record.Buffer]--;
-            if (data != 0)
-            {
-                var bytes = MetalNative.Send(data, MetalNative.Selector("bytes"));
-                var length = (int)MetalV2Native.SendValue(data, MetalNative.Selector("length"));
-                Marshal.Copy(bytes, values, 0, Math.Min(length / 8, record.SampleCount));
-            }
 
             ulong start = ulong.MaxValue;
             ulong end = 0;
             for (var sample = 0; sample < record.SampleCount; sample++)
             {
-                var value = (ulong)values[sample];
-                if (value == 0 || value == CounterErrorValue)
+                var value = values[sample];
+                if (value == 0 || value == MetalTimestampBuffer.ErrorValue)
                 {
                     continue;
                 }

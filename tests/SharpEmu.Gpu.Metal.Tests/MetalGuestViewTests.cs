@@ -31,14 +31,8 @@ public sealed unsafe partial class MetalGuestViewTests(ITestOutputHelper output)
     private const ulong GranuleBytes = 4 * Mib;
     private const ulong MaxWindowBytes = 128 * Mib;
 
-    private static readonly nint SelBlit = MetalNative.Selector("blitCommandEncoder");
-    private static readonly nint SelEnd = MetalNative.Selector("endEncoding");
     private static readonly nint SelNewFence = MetalNative.Selector("newFence");
-    private static readonly nint SelUpdateFence = MetalNative.Selector("updateFence:");
-    private static readonly nint SelWaitForFence = MetalNative.Selector("waitForFence:");
     private static readonly nint SelRelease = MetalNative.Selector("release");
-    private static readonly nint SelCopy =
-        MetalNative.Selector("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:");
 
     // A read of the whole scattered range is one guest view: the bytes the GPU reads are the
     // guest's, page for page, nothing goes through the ring, and only the submission that
@@ -78,9 +72,9 @@ public sealed unsafe partial class MetalGuestViewTests(ITestOutputHelper output)
         }
 
         var copy = harness.Buffer(ViewBytes);
-        var blit = MetalNative.Send(harness.CommandBuffer, SelBlit);
-        MetalNative.SendCopyBuffer(blit, SelCopy, view.Buffer, (nuint)view.Offset, copy, 0, (nuint)ViewBytes);
-        MetalNative.SendVoid(blit, SelEnd);
+        var blit = harness.CommandBuffer.BlitEncoder();
+        blit.CopyBuffer(view.Buffer, (nuint)view.Offset, copy, 0, (nuint)ViewBytes);
+        blit.EndEncoding();
         harness.Submit();
 
         AssertGuestBytes(backing, backing.Base, harness.Read(copy, 0, ViewBytes));
@@ -126,14 +120,14 @@ public sealed unsafe partial class MetalGuestViewTests(ITestOutputHelper output)
         var stores = MetalTileOracle.Pattern((int)ViewBytes, 0xC0FFEE);
         var source = harness.Buffer(stores);
         var fence = MetalNative.Send(Device.Value, SelNewFence);
-        var store = MetalNative.Send(harness.CommandBuffer, SelBlit);
-        MetalNative.SendCopyBuffer(store, SelCopy, source, 0, copy.Buffer, (nuint)copy.Offset, (nuint)ViewBytes);
-        MetalNative.SendVoid(store, SelUpdateFence, fence);
-        MetalNative.SendVoid(store, SelEnd);
+        var store = harness.CommandBuffer.BlitEncoder();
+        store.CopyBuffer(source, 0, copy.Buffer, (nuint)copy.Offset, (nuint)ViewBytes);
+        store.UpdateFence(fence);
+        store.EndEncoding();
         staged.Arm();
-        var wait = MetalNative.Send(harness.CommandBuffer, SelBlit);
-        MetalNative.SendVoid(wait, SelWaitForFence, fence);
-        MetalNative.SendVoid(wait, SelEnd);
+        var wait = harness.CommandBuffer.BlitEncoder();
+        wait.WaitForFence(fence);
+        wait.EndEncoding();
         Assert.Equal([(backing.Base, ViewBytes)], staged.EncodeWritebacks(harness.CommandBuffer));
         staged.MarkWrittenBack();
         harness.Submit();
@@ -182,14 +176,14 @@ public sealed unsafe partial class MetalGuestViewTests(ITestOutputHelper output)
         var stores = MetalTileOracle.Pattern((int)ViewBytes, 0xBEEF);
         var source = harness.Buffer(stores);
         var fence = MetalNative.Send(Device.Value, SelNewFence);
-        var store = MetalNative.Send(harness.CommandBuffer, SelBlit);
-        MetalNative.SendCopyBuffer(store, SelCopy, source, 0, copy.Buffer, (nuint)copy.Offset, (nuint)ViewBytes);
-        MetalNative.SendVoid(store, SelUpdateFence, fence);
-        MetalNative.SendVoid(store, SelEnd);
+        var store = harness.CommandBuffer.BlitEncoder();
+        store.CopyBuffer(source, 0, copy.Buffer, (nuint)copy.Offset, (nuint)ViewBytes);
+        store.UpdateFence(fence);
+        store.EndEncoding();
         staged.Arm();
-        var wait = MetalNative.Send(harness.CommandBuffer, SelBlit);
-        MetalNative.SendVoid(wait, SelWaitForFence, fence);
-        MetalNative.SendVoid(wait, SelEnd);
+        var wait = harness.CommandBuffer.BlitEncoder();
+        wait.WaitForFence(fence);
+        wait.EndEncoding();
         Assert.Equal([(backing.Base, ViewBytes)], staged.EncodeWritebacks(harness.CommandBuffer));
         staged.MarkWrittenBack();
         harness.Submit();
@@ -289,9 +283,9 @@ public sealed unsafe partial class MetalGuestViewTests(ITestOutputHelper output)
     {
         var destination = harness.Buffer(size);
         var context = ((IMetalImageCacheOwner)host).BeginTransfer(MetalTransferCause.GuestCopy);
-        var blit = MetalNative.Send(context.CommandBuffer, SelBlit);
-        MetalNative.SendCopyBuffer(blit, SelCopy, (nint)binding.Handle, (nuint)binding.Offset, destination, 0, (nuint)size);
-        MetalNative.SendVoid(blit, SelEnd);
+        var blit = context.CommandBuffer.BlitEncoder();
+        blit.CopyBuffer((nint)binding.Handle, (nuint)binding.Offset, destination, 0, (nuint)size);
+        blit.EndEncoding();
         return destination;
     }
 
@@ -407,9 +401,9 @@ public sealed unsafe partial class MetalGuestViewTests(ITestOutputHelper output)
     {
         harness.Begin();
         var copy = harness.Buffer(size);
-        var blit = MetalNative.Send(harness.CommandBuffer, SelBlit);
-        MetalNative.SendCopyBuffer(blit, SelCopy, buffer, (nuint)offset, copy, 0, (nuint)size);
-        MetalNative.SendVoid(blit, SelEnd);
+        var blit = harness.CommandBuffer.BlitEncoder();
+        blit.CopyBuffer(buffer, (nuint)offset, copy, 0, (nuint)size);
+        blit.EndEncoding();
         harness.Submit();
         return harness.Read(copy, 0, size);
     }
@@ -432,12 +426,12 @@ public sealed unsafe partial class MetalGuestViewTests(ITestOutputHelper output)
 
     private sealed class HostRig : IDisposable
     {
-        private readonly nint _queue;
+        private readonly MetalQueue _queue;
         private readonly PageGuard _pages = new(new SceneAddressSpace());
 
         public HostRig(nint device, ShmScatteredBacking backing)
         {
-            _queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+            _queue = MetalQueue.Create(device);
             Host = new MetalRenderHost(device, _queue, backing, backing, _pages, new MetalGpuWorkerRelay(static () => { }));
         }
 
@@ -448,7 +442,7 @@ public sealed unsafe partial class MetalGuestViewTests(ITestOutputHelper output)
             Host.ImageCache.StopWatching();
             Host.Dispose();
             _pages.Dispose();
-            MetalNative.SendVoid(_queue, MetalNative.Selector("release"));
+            _queue.Release();
         }
     }
 

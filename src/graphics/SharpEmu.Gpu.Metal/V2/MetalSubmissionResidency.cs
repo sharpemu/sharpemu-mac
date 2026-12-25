@@ -25,12 +25,9 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// </summary>
 internal sealed class MetalSubmissionResidency : IDisposable
 {
-    private static readonly nint SelRespondsTo = MetalNative.Selector("respondsToSelector:");
-    private static readonly nint SelNewSet = MetalNative.Selector("newResidencySetWithDescriptor:error:");
     private static readonly nint SelAddAllocations = MetalNative.Selector("addAllocations:count:");
     private static readonly nint SelRemoveAll = MetalNative.Selector("removeAllAllocations");
     private static readonly nint SelCommit = MetalNative.Selector("commit");
-    private static readonly nint SelUseResidencySet = MetalNative.Selector("useResidencySet:");
     private static readonly nint SelContains = MetalNative.Selector("containsAllocation:");
     private static readonly nint SelRelease = MetalNative.Selector("release");
 
@@ -40,6 +37,7 @@ internal sealed class MetalSubmissionResidency : IDisposable
     private nint _current;
     private ulong _currentSerial;
     private bool _currentDirty;
+    private bool _currentAttached;
     private int _currentAdds;
     private bool _disposed;
 
@@ -56,7 +54,7 @@ internal sealed class MetalSubmissionResidency : IDisposable
     /// <summary>Null when the device has no residency sets (macOS before 15): windows are then named per encoder.</summary>
     public static MetalSubmissionResidency? TryCreate(nint device)
     {
-        if (device == 0 || !MetalNative.SendBool(device, SelRespondsTo, SelNewSet))
+        if (!MetalResidencySets.AreSupportedBy(device))
         {
             Console.Error.WriteLine(
                 "[METAL-V2][WARN] MTLResidencySet is unavailable; guest windows are named per encoder.");
@@ -92,6 +90,7 @@ internal sealed class MetalSubmissionResidency : IDisposable
         _current = _free.Count != 0 ? _free.Pop() : CreateSet();
         _currentSerial = serial;
         _currentDirty = false;
+        _currentAttached = false;
         _currentAdds = 0;
     }
 
@@ -151,7 +150,7 @@ internal sealed class MetalSubmissionResidency : IDisposable
     /// committed; zero for a command buffer that will never be committed (its set is kept until
     /// its serial completes all the same).
     /// </summary>
-    public void Attach(nint commandBuffer)
+    public void Attach(MetalCommandBuffer commandBuffer)
     {
         if (_current == 0)
         {
@@ -164,14 +163,31 @@ internal sealed class MetalSubmissionResidency : IDisposable
             Interlocked.Increment(ref _commits);
         }
 
-        if (commandBuffer != 0 && _currentAdds != 0)
+        if (!commandBuffer.IsNull && _currentAdds != 0)
         {
-            MetalNative.SendVoid(commandBuffer, SelUseResidencySet, _current);
+            if (!_currentAttached)
+            {
+                commandBuffer.UseResidencySet(_current);
+            }
+
             Interlocked.Increment(ref _attached);
         }
 
         _inFlight.Add((_current, _currentSerial));
         _current = 0;
+    }
+
+    /// <summary>
+    /// Attaches the set to <paramref name="commandBuffer"/>, just opened, while it is still empty: what Metal 4 wants,
+    /// whose command buffers are several to Metal, and which reads a set's contents only at the commit.
+    /// </summary>
+    public void AttachAhead(MetalCommandBuffer commandBuffer)
+    {
+        if (commandBuffer.IsMetal4 && _current != 0)
+        {
+            commandBuffer.UseResidencySet(_current);
+            _currentAttached = true;
+        }
     }
 
     /// <summary>Whether the set being recorded holds <paramref name="allocation"/> (tests).</summary>
@@ -187,26 +203,8 @@ internal sealed class MetalSubmissionResidency : IDisposable
 
     private nint CreateSet()
     {
-        var pool = MetalNative.objc_autoreleasePoolPush();
-        try
-        {
-            var descriptor = MetalNative.Send(MetalNative.Class("MTLResidencySetDescriptor"), MetalNative.Selector("new"));
-            nint error = 0;
-            var set = MetalNative.Send(_device, SelNewSet, descriptor, ref error);
-            MetalNative.SendVoid(descriptor, SelRelease);
-            if (set == 0)
-            {
-                throw GpuFatal.Fatal(
-                    $"A per-command-buffer residency set could not be made: {MetalNative.DescribeError(error)}.");
-            }
-
-            _setsCreated++;
-            return set;
-        }
-        finally
-        {
-            MetalNative.objc_autoreleasePoolPop(pool);
-        }
+        _setsCreated++;
+        return MetalResidencySets.Create(_device, "a command buffer's windows");
     }
 
     public void Dispose()

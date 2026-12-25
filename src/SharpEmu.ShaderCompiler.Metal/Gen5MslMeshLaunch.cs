@@ -14,7 +14,7 @@ namespace SharpEmu.ShaderCompiler.Metal;
 /// The kernel writes one launch slot per thread. A slot is <see cref="SlotBytes"/> bytes:
 /// the draw-info block at 0 (or, for a non-indexed rectangle list, Gen5RectDraw), the grid at
 /// <see cref="GridByteOffset"/> - MTLDrawMeshThreadgroupsIndirectArguments, or
-/// MTLDrawPatchIndirectArguments for a rectangle list - and the parameters the host fills at
+/// MTLDrawPrimitivesIndirectArguments for a rectangle list - and the parameters the host fills at
 /// <see cref="ParametersByteOffset"/>. Buffer 0 holds the guest records, buffer 1 the slots,
 /// buffer 2 the index ranges the kernel found in them (<see cref="WriteObservedSlot"/>).
 /// </remarks>
@@ -178,7 +178,7 @@ public static class Gen5MslMeshLaunch
 
     /// <summary>
     /// The parameters of one non-indexed rectangle-list slot: the kernel writes Gen5RectDraw
-    /// (vertex_base = base_vertex = firstVertex) and MTLDrawPatchIndirectArguments with one patch per
+    /// (vertex_base = base_vertex = firstVertex) and MTLDrawPrimitivesIndirectArguments with two triangles per
     /// rectangle, as the CPU draw does.
     /// </summary>
     public static void WriteRectangleParameters(
@@ -244,18 +244,18 @@ public static class Gen5MslMeshLaunch
             const ulong limit = ulong(p.max_threadgroups_low) | (ulong(p.max_threadgroups_high) << 32);
 
             // A non-indexed rectangle list: Gen5RectDraw (vertex_base, vertex_offset,
-            // index_type, first_index, base_vertex), then (patchCount, instanceCount, patchStart,
-            // baseInstance), one patch per {{Gen5MslRectangleList.VerticesPerRectangle}} vertices.
+            // index_type, first_index, base_vertex), then MTLDrawPrimitivesIndirectArguments (vertexCount,
+            // instanceCount, vertexStart, baseInstance), {{Gen5MslRectangleList.DrawnVerticesPerRectangle}} drawn vertices per {{Gen5MslRectangleList.VerticesPerRectangle}} of the guest's.
             if (p.rectangle_list != 0u)
             {
                 const bool real = arguments[1] != 0u && arguments[1] <= p.max_instances && arguments[0] <= p.max_vertices;
-                const uint patches = real ? arguments[0] / {{Gen5MslRectangleList.VerticesPerRectangle}}u : 0u;
+                const uint rectangles = real ? arguments[0] / {{Gen5MslRectangleList.VerticesPerRectangle}}u : 0u;
                 block[0] = arguments[2];
                 block[1] = 0u;
                 block[2] = 0u;
                 block[3] = 0u;
                 block[4] = arguments[2];
-                grid[0] = ulong(patches) * ulong(arguments[1]) > limit ? 0u : patches;
+                grid[0] = ulong(rectangles) * ulong(arguments[1]) > limit ? 0u : rectangles * {{Gen5MslRectangleList.DrawnVerticesPerRectangle}}u;
                 grid[1] = arguments[1];
                 grid[2] = 0u;
                 grid[3] = arguments[3];

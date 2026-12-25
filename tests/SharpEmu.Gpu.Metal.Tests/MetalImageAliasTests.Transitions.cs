@@ -198,12 +198,12 @@ public sealed unsafe partial class MetalImageAliasTests
         tiled = new ImageRequest(tiled.Description, tiled.View, role);
         var (_, uploads, writebacks, _) = rig.Cache.Counters;
         var buffer = rig.Harness.CommandBuffer;
-        MetalNative.SendVoid(buffer, MetalNative.Selector("retain"));
+        buffer.Retain();
         var alias = rig.Cache.GetImage(rig.Acquire(tiled));
         rig.Harness.Submit();
-        var gpu = MetalNative.SendDouble(buffer, MetalNative.Selector("GPUEndTime")) -
-            MetalNative.SendDouble(buffer, MetalNative.Selector("GPUStartTime"));
-        MetalNative.SendVoid(buffer, MetalNative.Selector("release"));
+        var gpu = buffer.GpuEndTime() -
+            buffer.GpuStartTime();
+        buffer.Release();
         rig.Harness.Begin();
         var counts = rig.Cache.Counters;
         var text = rig.Cache.TakeAliasTransitionText();

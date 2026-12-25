@@ -32,8 +32,8 @@ internal sealed partial class MetalRenderHost
     private const ulong SrTextureType2D = 2;
 
     private MetalSuperResolution? _superResolution;
-    private Action<nint>? _superResolutionEncoderStarted;
-    private Action<nint>? _superResolutionEncoderEnding;
+    private Action<MetalEncoder>? _superResolutionEncoderStarted;
+    private Action<MetalEncoder>? _superResolutionEncoderEnding;
     private long _superResolutionDispatches;
     private long _superResolutionRefusals;
     private long _superResolutionReported;

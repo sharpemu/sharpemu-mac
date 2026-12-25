@@ -13,7 +13,6 @@ public sealed partial class NativeOcclusionSceneTests
 {
     private static readonly nint SelNewSharedEvent = MetalNative.Selector("newSharedEvent");
     private static readonly nint SelSetSignaledValue = MetalNative.Selector("setSignaledValue:");
-    private static readonly nint SelEncodeWaitForEvent = MetalNative.Selector("encodeWaitForEvent:value:");
     private static readonly nint SelRelease = MetalNative.Selector("release");
     private const int HeldGpuMilliseconds = 30_000;
 
@@ -135,7 +134,7 @@ public sealed partial class NativeOcclusionSceneTests
     {
         var gate = MetalNative.Send(((IMetalImageCacheOwner)host).Device, SelNewSharedEvent);
         Assert.NotEqual(0, gate);
-        MetalV2Native.SendEventValue(host.CommandBuffer, SelEncodeWaitForEvent, gate, 1);
+        host.CommandBuffer.WaitForEvent(gate, 1);
         var cancel = new CancellationTokenSource();
         var thread = new Thread(() =>
         {

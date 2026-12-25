@@ -221,11 +221,11 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void TheLaunchKernelWritesARectangleListsPatchDraw()
+    public void TheLaunchKernelWritesARectangleListsDraw()
     {
         if (SkipWithoutMetalDevice("the indirect launch kernel")) return;
 
-        // (vertexCount, instanceCount, firstVertex, firstInstance): three rectangles from
+        // (vertexCount, instanceCount, firstVertex, firstInstance): three rectangles, 18 drawn vertices, from
         // vertex 4, twice from instance 1; then an empty instance count, more instances and more
         // vertices than a draw has, which draw nothing.
         uint[] records =
@@ -248,7 +248,7 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
         var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(written);
         var grid = (int)Gen5MslMeshLaunch.GridByteOffset / 4;
         Assert.Equal([4u, 0u, 0u, 0u], words[..4].ToArray());
-        Assert.Equal([3u, 2u, 0u, 1u], words.Slice(grid, 4).ToArray());
+        Assert.Equal([18u, 2u, 0u, 1u], words.Slice(grid, 4).ToArray());
         for (var index = 1; index < 4; index++)
         {
             Assert.Equal(0u, words[(index * (int)Gen5MslMeshLaunch.SlotBytes / 4) + grid]);

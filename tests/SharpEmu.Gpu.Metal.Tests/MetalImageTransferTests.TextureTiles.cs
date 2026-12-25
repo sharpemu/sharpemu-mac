@@ -134,7 +134,7 @@ public sealed partial class MetalImageTransferTests
         foreach (var copy in copies)
         {
             var rowBytes = RowBytesOf(copy, element);
-            MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+            blit.CopyTextureToBuffer(
                 texture, copy.Slice, copy.Level, default,
                 new MtlSize { Width = copy.Width, Height = copy.Height, Depth = 1 },
                 readback, (nuint)copy.BufferOffset, (nuint)rowBytes, (nuint)(rowBytes * copy.Height),
@@ -177,7 +177,7 @@ public sealed partial class MetalImageTransferTests
         foreach (var copy in copies)
         {
             var rowBytes = RowBytesOf(copy, element);
-            MetalNative.SendCopyBufferToTextureOptions(blit, SelCopyBufferToTexture,
+            blit.CopyBufferToTexture(
                 source, (nuint)copy.BufferOffset, (nuint)rowBytes, (nuint)(rowBytes * copy.Height),
                 new MtlSize { Width = copy.Width, Height = copy.Height, Depth = 1 },
                 texture, copy.Slice, copy.Level, default, (nuint)MtlBlitOption.None);

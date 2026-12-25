@@ -31,10 +31,7 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
     private const ulong Mb = 1024 * 1024;
 
     private static readonly nint SelNewSharedEvent = MetalNative.Selector("newSharedEvent");
-    private static readonly nint SelCommandBuffer = MetalNative.Selector("commandBuffer");
-    private static readonly nint SelEncodeWait = MetalNative.Selector("encodeWaitForEvent:value:");
     private static readonly nint SelSetSignaledValue = MetalNative.Selector("setSignaledValue:");
-    private static readonly nint SelCommit = MetalNative.Selector("commit");
     private static readonly nint SelRelease = MetalNative.Selector("release");
 
     // Each submission resolves a range across one granule edge, the other edge each time, so the
@@ -532,7 +529,7 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
             if (armed)
             {
                 armed = false;
-                MetalV2Native.SendEventValue(host.CommandBuffer, SelEncodeWait, gate, 1);
+                host.CommandBuffer.WaitForEvent(gate, 1);
                 var context = owner.BeginTransfer(MetalTransferCause.Upload);
                 _ = host.StagingTiler!.Acquire(context, budget);
             }
@@ -641,7 +638,7 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
     private sealed class Rig : IDisposable
     {
         private readonly nint _device;
-        private readonly nint _queue;
+        private readonly MetalQueue _queue;
         private readonly AddressSpace _space = new();
         private readonly PageGuard _pages;
         private readonly List<nint> _gates = [];
@@ -650,7 +647,7 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
         public Rig(nint device)
         {
             _device = device;
-            _queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+            _queue = MetalQueue.Create(device);
             _pages = new PageGuard(_space);
             Host = new MetalRenderHost(device, _queue, Backing, Backing, _pages, new MetalGpuWorkerRelay(static () => { }));
         }
@@ -664,9 +661,9 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
         public nint HoldQueue()
         {
             var gate = MetalNative.Send(_device, SelNewSharedEvent);
-            var buffer = MetalNative.Send(_queue, SelCommandBuffer);
-            MetalV2Native.SendEventValue(buffer, SelEncodeWait, gate, 1);
-            MetalNative.SendVoid(buffer, SelCommit);
+            var buffer = _queue.NewCommandBuffer();
+            buffer.WaitForEvent(gate, 1);
+            buffer.Commit();
             _gates.Add(gate);
             return gate;
         }
@@ -689,7 +686,7 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
                 MetalNative.SendVoid(gate, SelRelease);
             }
 
-            MetalNative.SendVoid(_queue, SelRelease);
+            _queue.Release();
         }
     }
 

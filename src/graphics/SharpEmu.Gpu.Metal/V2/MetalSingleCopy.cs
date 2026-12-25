@@ -110,14 +110,6 @@ internal sealed unsafe class MetalSingleCopy : IGuestSingleCopyHandler, IDisposa
     private const ulong MiB = 1024 * 1024;
     private const ulong StatusCompleted = 4;
 
-    private static readonly nint SelNewCommandQueue = MetalNative.Selector("newCommandQueue");
-    private static readonly nint SelCommandBuffer = MetalNative.Selector("commandBuffer");
-    private static readonly nint SelBlit = MetalNative.Selector("blitCommandEncoder");
-    private static readonly nint SelFillBuffer = MetalNative.Selector("fillBuffer:range:value:");
-    private static readonly nint SelEndEncoding = MetalNative.Selector("endEncoding");
-    private static readonly nint SelCommit = MetalNative.Selector("commit");
-    private static readonly nint SelWait = MetalNative.Selector("waitUntilCompleted");
-    private static readonly nint SelStatus = MetalNative.Selector("status");
     private static readonly nint SelRetain = MetalNative.Selector("retain");
     private static readonly nint SelRelease = MetalNative.Selector("release");
     private static readonly nint SelContents = MetalNative.Selector("contents");
@@ -205,7 +197,7 @@ internal sealed unsafe class MetalSingleCopy : IGuestSingleCopyHandler, IDisposa
     {
         public nint Device { get; } = device;
 
-        public nint CommandBuffer { get; set; }
+        public MetalCommandBuffer CommandBuffer { get; set; }
 
         public ulong SubmissionSerial { get; set; } = 1;
 
@@ -213,7 +205,7 @@ internal sealed unsafe class MetalSingleCopy : IGuestSingleCopyHandler, IDisposa
     }
 
     private readonly nint _device;
-    private readonly nint _queue;
+    private readonly MetalQueue _queue;
     private readonly MetalImageTransfer _transfer;
     private readonly RestoreContext _context;
     private readonly GuestSingleCopy _state;
@@ -398,8 +390,8 @@ internal sealed unsafe class MetalSingleCopy : IGuestSingleCopyHandler, IDisposa
         _everReleased = new byte[_state.ChunkCount];
         _pinFlags = new byte[_state.ChunkCount];
         _shadow = memory.IsSingleCopyShadow;
-        _queue = MetalNative.Send(device, SelNewCommandQueue);
-        if (_queue == 0)
+        _queue = MetalQueue.Create(device);
+        if (_queue.IsNull)
         {
             throw GpuFatal.Fatal("Single-copy textures could not create their command queue.");
         }
@@ -1106,22 +1098,22 @@ internal sealed unsafe class MetalSingleCopy : IGuestSingleCopyHandler, IDisposa
                 throw GpuFatal.Fatal($"Single-copy textures could not allocate 0x{runSize:X} bytes of retile staging.");
             }
 
-            var commandBuffer = MetalNative.Send(MetalNative.Send(_queue, SelCommandBuffer), SelRetain);
-            var blit = MetalNative.Send(commandBuffer, SelBlit);
-            MetalNative.SendFillBuffer(blit, SelFillBuffer, staging,
+            var commandBuffer = _queue.NewCommandBuffer().Retain();
+            var blit = commandBuffer.BlitEncoder();
+            blit.FillBuffer(staging,
                 new NsRange { Location = 0, Length = (nuint)((runSize + 3) & ~3UL) }, 0);
-            MetalNative.SendVoid(blit, SelEndEncoding);
+            blit.EndEncoding();
             _context.CommandBuffer = commandBuffer;
             var description = record.Description;
             var range = new SubresourceRange(
                 record.FirstLevel, description.Resources.Levels - record.FirstLevel, 0, description.TransferLayers);
             _transfer.EncodeTextureToGuest(_context, in description, range, record.Texture,
                 new MetalGuestRange(staging, 0, runSize, 0), default, record.RunStart, runSize, record.FirstLevel);
-            MetalNative.SendVoid(commandBuffer, SelCommit);
-            MetalNative.SendVoid(commandBuffer, SelWait);
-            var status = (ulong)MetalV2Native.SendValue(commandBuffer, SelStatus);
-            MetalNative.SendVoid(commandBuffer, SelRelease);
-            _context.CommandBuffer = 0;
+            commandBuffer.Commit();
+            commandBuffer.WaitUntilCompleted();
+            var status = (ulong)commandBuffer.Status();
+            commandBuffer.Release();
+            _context.CommandBuffer = default;
             _context.CompletedSerial = _context.SubmissionSerial;
             _context.SubmissionSerial++;
             _transfer.Tiler.TrimStaging(_context.CompletedSerial);
@@ -2163,7 +2155,7 @@ internal sealed unsafe class MetalSingleCopy : IGuestSingleCopyHandler, IDisposa
         lock (_gpuLock)
         {
             _transfer.Dispose();
-            MetalNative.SendVoid(_queue, SelRelease);
+            _queue.Release();
         }
     }
 }

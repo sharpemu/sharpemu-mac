@@ -148,21 +148,16 @@ internal sealed partial class MetalRenderHost
         // ordering (a concurrent encoder runs nothing in order unless a barrier says so). The
         // recorder passes no overlap hint for this path, so a barrier still owed is recorded.
         OrderGuestDispatch(encoder);
-        MetalNative.SendVoid(encoder, SelSetComputePipelineState, ThreadDispatchPipeline());
+        encoder.SetComputePipelineState(ThreadDispatchPipeline());
         _boundComputePipeline = _threadDispatchPipeline;
-        MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, range.Buffer, (nuint)range.Offset, 0);
-        MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, groups.Buffer, (nuint)groups.Offset, 1);
-        MetalNative.SendSetBuffer(
-            encoder,
-            SelSetComputeBuffer,
-            limits.IsValid ? limits.Buffer : groups.Buffer,
+        encoder.SetBuffer(MetalStage.Compute, range.Buffer, (nuint)range.Offset, 0);
+        encoder.SetBuffer(MetalStage.Compute, groups.Buffer, (nuint)groups.Offset, 1);
+        encoder.SetBuffer(MetalStage.Compute, limits.IsValid ? limits.Buffer : groups.Buffer,
             (nuint)(limits.IsValid ? limits.Offset : groups.Offset),
             2);
-        MetalNative.SendSetBytes(encoder, SelHullSetBytes, (nint)parameters, 10 * sizeof(uint), 3);
+        encoder.SetBytes(MetalStage.Compute, (nint)parameters, 10 * sizeof(uint), 3);
         BindRefusedGroups(encoder, 4);
-        MetalNative.SendDispatch(
-            encoder,
-            SelDispatchThreadgroups,
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = 1, Height = 1, Depth = 1 },
             new MtlSize { Width = 1, Height = 1, Depth = 1 });
 
@@ -171,14 +166,12 @@ internal sealed partial class MetalRenderHost
         // past a barrier. Its slots are rebound by the stage bindings.
         if (_computeEncoderConcurrent)
         {
-            MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers);
+            encoder.MemoryBarrier(Mtl.BarrierScopeBuffers);
         }
 
         EnsureComputePipelineState(encoder, entry);
         ApplyStageBindings(graphics: false);
-        MetalV2Native.SendDispatchIndirect(
-            encoder,
-            SelDispatchIndirect,
+        encoder.DispatchIndirect(
             groups.Buffer,
             (nuint)groups.Offset,
             entry.ThreadsPerThreadgroup);

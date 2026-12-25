@@ -25,8 +25,7 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
             for (var round = 1u; round <= 3; round++)
             {
                 var transfer = ((IMetalImageCacheOwner)host).BeginTransfer(MetalTransferCause.GuestFill);
-                MetalV2Native.SendEventValue(transfer.CommandBuffer,
-                    MetalNative.Selector("encodeWaitForEvent:value:"), gate, round);
+                transfer.CommandBuffer.WaitForEvent(gate, round);
                 host.FillBufferInOrder(WindowedLabel, sizeof(uint), round);
                 // Opening and recording the next buffer must not report it completed.
                 Assert.True(host.SubmissionSerial > completed);
@@ -101,8 +100,7 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         try
         {
             var transfer = ((IMetalImageCacheOwner)host).BeginTransfer(MetalTransferCause.GuestFill);
-            MetalV2Native.SendEventValue(transfer.CommandBuffer,
-                MetalNative.Selector("encodeWaitForEvent:value:"), gate, 1);
+            transfer.CommandBuffer.WaitForEvent(gate, 1);
             Assert.True(host.FlushCommandBuffer() > serial);
             // Exercise the guard's cost when its shortcut is unavailable, too.
             Measure("pending");

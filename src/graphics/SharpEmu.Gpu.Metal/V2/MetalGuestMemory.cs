@@ -2134,7 +2134,11 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     /// <paramref name="commandBuffer"/>, about to be committed (zero: one never committed).
     /// Every path that commits a command buffer this memory began calls it first.
     /// </summary>
-    public void AttachSubmissionResidency(nint commandBuffer) => _submissionResidency?.Attach(commandBuffer);
+    public void AttachSubmissionResidency(MetalCommandBuffer commandBuffer) => _submissionResidency?.Attach(commandBuffer);
+
+    /// <summary>A command buffer was opened for the submission begun: see <see cref="MetalSubmissionResidency.AttachAhead"/>.</summary>
+    public void AttachSubmissionResidencyAhead(MetalCommandBuffer commandBuffer) =>
+        _submissionResidency?.AttachAhead(commandBuffer);
 
     private long _queueSetCommits;
 
@@ -2144,18 +2148,14 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         (_submissionResidency is { } sets ? " " + sets.TakeCounters() : string.Empty);
 
     /// <summary>Attaches the residency set to a queue, once per queue.</summary>
-    public void AttachToQueue(nint queue)
+    public void AttachToQueue(MetalQueue queue)
     {
-        if (_residencySet == 0 || queue == 0)
+        if (_residencySet == 0 || queue.IsNull)
         {
             return;
         }
 
-        var selector = MetalNative.Selector("addResidencySet:");
-        if (MetalNative.SendBool(queue, MetalNative.Selector("respondsToSelector:"), selector))
-        {
-            MetalNative.SendVoid(queue, selector, _residencySet);
-        }
+        _ = queue.TryAddResidencySet(_residencySet);
     }
 
     /// <summary>

@@ -298,7 +298,7 @@ internal sealed partial class MetalRenderHost
 
     /// <summary>What the chain behind a read-only binding can do, read on both sides of it in the verify mode.</summary>
     private readonly record struct ReadBindingChainSnapshot(
-        int LabelCopies, bool LandLabels, int Fills, long FillsLandedEarly, nint RenderEncoder, nint ComputeEncoder,
+        int LabelCopies, bool LandLabels, int Fills, long FillsLandedEarly, MetalEncoder RenderEncoder, MetalEncoder ComputeEncoder,
         long PassEndsOther, bool StoresOver, long WindowMoves, long WindowRenewals, long ImageWritebacks)
     {
         public static ReadBindingChainSnapshot Take(MetalRenderHost host, ulong address, ulong size) => new(

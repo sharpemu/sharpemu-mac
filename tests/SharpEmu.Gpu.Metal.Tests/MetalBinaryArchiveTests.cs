@@ -1083,34 +1083,33 @@ public sealed class MetalBinaryArchiveTests(ITestOutputHelper output) : IDisposa
     private static uint[] RunCompute(nint state)
     {
         var device = Device.Value;
-        var queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+        var queue = MetalQueue.Create(device);
         var buffer = MetalNative.SendNewBuffer(device, MetalNative.Selector("newBufferWithLength:options:"), Threads * sizeof(uint), 0);
-        var commands = MetalNative.Send(queue, MetalNative.Selector("commandBuffer"));
-        var encoder = MetalNative.Send(commands, MetalNative.Selector("computeCommandEncoder"));
-        MetalNative.SendVoid(encoder, MetalNative.Selector("setComputePipelineState:"), state);
-        MetalNative.SendSetBuffer(encoder, MetalNative.Selector("setBuffer:offset:atIndex:"), buffer, 0, 0);
-        MetalNative.SendDispatch(
-            encoder,
-            MetalNative.Selector("dispatchThreads:threadsPerThreadgroup:"),
+        var commands = queue.NewCommandBuffer();
+        var encoder = commands.ComputeEncoder();
+        encoder.SetComputePipelineState(state);
+        encoder.SetBuffer(MetalStage.Compute, buffer, 0, 0);
+        encoder.DispatchThreads(
             new MtlSize { Width = Threads, Height = 1, Depth = 1 },
             new MtlSize { Width = 64, Height = 1, Depth = 1 });
-        MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
-        MetalNative.SendVoid(commands, MetalNative.Selector("commit"));
-        MetalNative.SendVoid(commands, MetalNative.Selector("waitUntilCompleted"));
+        encoder.EndEncoding();
+        commands.Commit();
+        commands.WaitUntilCompleted();
         uint[] result;
         unsafe
         {
             result = new ReadOnlySpan<uint>((void*)MetalNative.Send(buffer, MetalNative.Selector("contents")), (int)Threads).ToArray();
         }
 
-        Release(buffer, queue);
+        Release(buffer);
+        queue.Release();
         return result;
     }
 
     private static byte[] Draw(nint state)
     {
         var device = Device.Value;
-        var queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+        var queue = MetalQueue.Create(device);
         var textureDescriptor = MetalNative.SendTextureDescriptor(
             MetalNative.Class("MTLTextureDescriptor"),
             MetalNative.Selector("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
@@ -1128,13 +1127,13 @@ public sealed class MetalBinaryArchiveTests(ITestOutputHelper output) : IDisposa
         MetalNative.SendVoidNUInt(attachment, MetalNative.Selector("setLoadAction:"), 2);
         MetalNative.SendVoidClearColor(attachment, MetalNative.Selector("setClearColor:"), default);
         MetalNative.SendVoidNUInt(attachment, MetalNative.Selector("setStoreAction:"), 1);
-        var commands = MetalNative.Send(queue, MetalNative.Selector("commandBuffer"));
-        var encoder = MetalNative.Send(commands, MetalNative.Selector("renderCommandEncoderWithDescriptor:"), pass);
-        MetalNative.SendVoid(encoder, MetalNative.Selector("setRenderPipelineState:"), state);
-        MetalNative.SendDrawPrimitivesInstanced(encoder, MetalNative.Selector("drawPrimitives:vertexStart:vertexCount:instanceCount:"), 3, 0, 3, 1);
-        MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
-        MetalNative.SendVoid(commands, MetalNative.Selector("commit"));
-        MetalNative.SendVoid(commands, MetalNative.Selector("waitUntilCompleted"));
+        var commands = queue.NewCommandBuffer();
+        var encoder = commands.RenderEncoder(pass);
+        encoder.SetRenderPipelineState(state);
+        encoder.DrawInstanced(3, 0, 3, 1);
+        encoder.EndEncoding();
+        commands.Commit();
+        commands.WaitUntilCompleted();
         var pixels = new byte[Side * Side * 4];
         unsafe
         {
@@ -1150,7 +1149,8 @@ public sealed class MetalBinaryArchiveTests(ITestOutputHelper output) : IDisposa
             }
         }
 
-        Release(texture, queue);
+        Release(texture);
+        queue.Release();
         return pixels;
     }
 

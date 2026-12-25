@@ -29,15 +29,8 @@ public sealed unsafe class MetalGuestWindowGranuleTests(ITestOutputHelper output
     private const ulong StraddleAddress = GuestBase + GranuleBytes - (32 * 1024);
     private const ulong StraddleSize = 64 * 1024;
 
-    private static readonly nint SelBlit = MetalNative.Selector("blitCommandEncoder");
-    private static readonly nint SelEnd = MetalNative.Selector("endEncoding");
     private static readonly nint SelNewFence = MetalNative.Selector("newFence");
-    private static readonly nint SelUpdateFence = MetalNative.Selector("updateFence:");
-    private static readonly nint SelWaitForFence = MetalNative.Selector("waitForFence:");
     private static readonly nint SelRelease = MetalNative.Selector("release");
-    private static readonly nint SelFill = MetalNative.Selector("fillBuffer:range:value:");
-    private static readonly nint SelCopy =
-        MetalNative.Selector("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:");
 
     internal sealed class Backing : IGuestBackedSpace, IDisposable
     {
@@ -120,20 +113,20 @@ public sealed unsafe class MetalGuestWindowGranuleTests(ITestOutputHelper output
         Assert.Equal(straddle.Buffer, low.Buffer);
         Assert.Equal(straddle.Buffer, high.Buffer);
 
-        var write = MetalNative.Send(harness.CommandBuffer, SelBlit);
+        var write = harness.CommandBuffer.BlitEncoder();
         Fill(write, low, 0xAB);
         Fill(write, high, 0xAB);
         // The windows are untracked, so the read is ordered after the write the way the
         // backend orders guest work: a fence between the two encoders.
         var fence = MetalNative.Send(Device.Value, SelNewFence);
-        MetalNative.SendVoid(write, SelUpdateFence, fence);
-        MetalNative.SendVoid(write, SelEnd);
+        write.UpdateFence(fence);
+        write.EndEncoding();
 
         var readback = harness.Buffer(StraddleSize);
-        var read = MetalNative.Send(harness.CommandBuffer, SelBlit);
-        MetalNative.SendVoid(read, SelWaitForFence, fence);
-        MetalNative.SendCopyBuffer(read, SelCopy, straddle.Buffer, (nuint)straddle.Offset, readback, 0, (nuint)StraddleSize);
-        MetalNative.SendVoid(read, SelEnd);
+        var read = harness.CommandBuffer.BlitEncoder();
+        read.WaitForFence(fence);
+        read.CopyBuffer(straddle.Buffer, (nuint)straddle.Offset, readback, 0, (nuint)StraddleSize);
+        read.EndEncoding();
         harness.Submit();
         MetalNative.SendVoid(fence, SelRelease);
 
@@ -242,9 +235,9 @@ public sealed unsafe class MetalGuestWindowGranuleTests(ITestOutputHelper output
 
         harness.Begin();
         var straddle = memory.Resolve(StraddleAddress, StraddleSize);
-        var write = MetalNative.Send(harness.CommandBuffer, SelBlit);
+        var write = harness.CommandBuffer.BlitEncoder();
         Fill(write, straddle, 0xCD);
-        MetalNative.SendVoid(write, SelEnd);
+        write.EndEncoding();
         harness.Submit();
 
         var bytes = new byte[StraddleSize];
@@ -349,9 +342,9 @@ public sealed unsafe class MetalGuestWindowGranuleTests(ITestOutputHelper output
         Assert.Equal(covered, prefix.Size);
         Assert.Equal(1UL, memory.OversizedInPlace);
         Assert.Equal(0UL, memory.RingFallbacks);
-        var write = MetalNative.Send(harness.CommandBuffer, SelBlit);
+        var write = harness.CommandBuffer.BlitEncoder();
         Fill(write, prefix, 0xCD);
-        MetalNative.SendVoid(write, SelEnd);
+        write.EndEncoding();
         harness.Submit();
 
         var bytes = new byte[covered];
@@ -401,10 +394,10 @@ public sealed unsafe class MetalGuestWindowGranuleTests(ITestOutputHelper output
         Assert.Equal(granules, covered.ToArray());
     }
 
-    private static void Fill(nint encoder, in MetalGuestRange range, byte value)
+    private static void Fill(MetalEncoder encoder, in MetalGuestRange range, byte value)
     {
         Assert.True(range.IsValid);
-        MetalNative.SendFillBuffer(encoder, SelFill, range.Buffer,
+        encoder.FillBuffer( range.Buffer,
             new NsRange { Location = (nuint)range.Offset, Length = (nuint)range.Size }, value);
     }
 

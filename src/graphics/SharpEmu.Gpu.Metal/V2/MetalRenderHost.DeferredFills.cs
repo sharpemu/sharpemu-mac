@@ -55,7 +55,7 @@ internal sealed partial class MetalRenderHost
     // Holds the fill for the end of the open pass; false leaves it to be encoded now.
     private bool TryDeferFillToPassEnd(ulong address, ulong size, uint value)
     {
-        if (!DeferPassFills || !_renderingActive || _renderEncoder == 0 || size > MaxDeferredFillBytes ||
+        if (!DeferPassFills || !_renderingActive || _renderEncoder.IsNull || size > MaxDeferredFillBytes ||
             _deferredFills.Count + _fillPieces.Count > MaxDeferredFills || DeferredLabelCopiesTouch(address, size) ||
             (_stagedStorageCopies is { Count: > 0 } staged && staged.HasRecordedStoresOver(address, size)) ||
             _imageCache.MayOwn(address, size))
@@ -218,9 +218,9 @@ internal sealed partial class MetalRenderHost
         {
             var encoder = PassProfileEnabled
                 ? PassProfileOpenEncoder(EnsureCommandBuffer(), MetalProfiledEncoder.Blit, $"deferred-fills n={_deferredFills.Count}")
-                : MetalNative.Send(EnsureCommandBuffer(), SelBlitEncoder);
+                : EnsureCommandBuffer().BlitEncoder();
             MetalMemoryTelemetry.BlitEncoders.Add();
-            if (encoder == 0)
+            if (encoder.IsNull)
             {
                 throw GpuFatal.Fatal("A Metal blit encoder could not be created for the fills a pass held.");
             }
@@ -236,7 +236,7 @@ internal sealed partial class MetalRenderHost
             finally
             {
                 UpdateEncoderFence(encoder, render: false);
-                MetalNative.SendVoid(encoder, SelEndEncoding);
+                encoder.EndEncoding();
             }
 
             _deferredFillLandings++;

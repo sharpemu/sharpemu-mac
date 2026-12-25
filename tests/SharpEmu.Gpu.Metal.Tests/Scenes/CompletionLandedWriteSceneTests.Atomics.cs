@@ -200,7 +200,7 @@ public sealed partial class CompletionLandedWriteSceneTests
             host.WriteFencePlantedHook = buffer =>
             {
                 Planted++;
-                MetalV2Native.SendEventValue(buffer, MetalNative.Selector("encodeWaitForEvent:value:"), _gate, 1);
+                buffer.WaitForEvent(_gate, 1);
             };
             _release = new Thread(() =>
             {

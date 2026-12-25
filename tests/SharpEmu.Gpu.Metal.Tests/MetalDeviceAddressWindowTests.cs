@@ -284,14 +284,14 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
             var count = (uint)Table.Count | MetalDeviceAddressIndex.IndexedFlag;
 
             _harness.Begin();
-            var encoder = MetalNative.Send(_harness.CommandBuffer, MetalNative.Selector("computeCommandEncoder"));
-            MetalNative.SendVoid(encoder, MetalNative.Selector("setComputePipelineState:"), _pipeline);
+            var encoder = _harness.CommandBuffer.ComputeEncoder();
+            encoder.SetComputePipelineState(_pipeline);
             var setBuffer = MetalNative.Selector("setBuffer:offset:atIndex:");
-            MetalNative.SendSetBuffer(encoder, setBuffer, tableBuffer, 0, 0);
-            MetalNative.SendSetBytes(encoder, MetalNative.Selector("setBytes:length:atIndex:"), (nint)(&count), sizeof(uint), 1);
-            MetalNative.SendSetBuffer(encoder, setBuffer, Reach.Buffer, 0, 2);
-            MetalNative.SendSetBuffer(encoder, setBuffer, addresses, 0, 3);
-            MetalNative.SendSetBuffer(encoder, setBuffer, results, 0, 4);
+            encoder.SetBuffer(MetalStage.Compute, tableBuffer, 0, 0);
+            encoder.SetBytes(MetalStage.Compute, (nint)(&count), sizeof(uint), 1);
+            encoder.SetBuffer(MetalStage.Compute, Reach.Buffer, 0, 2);
+            encoder.SetBuffer(MetalStage.Compute, addresses, 0, 3);
+            encoder.SetBuffer(MetalStage.Compute, results, 0, 4);
             var windows = new List<nint>();
             foreach (var id in nameWindows)
             {
@@ -301,14 +301,14 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
             var resident = windows.ToArray();
             fixed (nint* resources = resident)
             {
-                MetalNative.SendUseResources(encoder, MetalNative.Selector("useResources:count:usage:"), resources,
+                encoder.UseResources( resources,
                     (nuint)resident.Length, Mtl.ResourceUsageRead | Mtl.ResourceUsageWrite);
             }
 
-            MetalNative.SendDispatch(encoder, MetalNative.Selector("dispatchThreads:threadsPerThreadgroup:"),
+            encoder.DispatchThreads(
                 new MtlSize { Width = (nuint)Probes.Length, Height = 1, Depth = 1 },
                 new MtlSize { Width = (nuint)Probes.Length, Height = 1, Depth = 1 });
-            MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+            encoder.EndEncoding();
             _harness.Submit();
             var bytes = _harness.Read(results, 0, (ulong)(Probes.Length * sizeof(uint)));
             return MemoryMarshal.Cast<byte, uint>(bytes).ToArray();

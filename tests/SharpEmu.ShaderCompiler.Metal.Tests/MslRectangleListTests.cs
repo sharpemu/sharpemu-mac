@@ -24,14 +24,14 @@ public sealed class MslRectangleListTests(ITestOutputHelper output)
     // ---- structure ----
 
     [Fact]
-    public void TheVertexEntryBecomesAHelperBehindAPatchEntry()
+    public void TheVertexEntryBecomesAHelperBehindATriangleEntry()
     {
         var shader = Compile(VertexIdRectangles());
         var source = Gen5MslRectangleList.BuildSource(shader);
 
         Assert.DoesNotContain($"vertex Gen5VsOut {shader.EntryPoint}(", source);
         Assert.Contains("static inline Gen5VsOut gen5_vs_guest(", source);
-        Assert.Contains("[[patch(quad, 3)]]", source);
+        Assert.DoesNotContain("[[patch", source);
         Assert.Contains($"vertex Gen5VsOut {Gen5MslRectangleList.EntryPoint}(", source);
         Assert.Contains($"[[buffer({Gen5MslRectangleList.DrawInfoBufferIndex})]]", source);
         Assert.Contains($"[[buffer({Gen5MslRectangleList.IndexBufferIndex})]]", source);
@@ -42,12 +42,16 @@ public sealed class MslRectangleListTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void AProgramWithVertexInputsReadsThemAsPatchControlPoints()
+    public void AProgramWithVertexInputsFetchesThemItself()
     {
-        var source = Gen5MslRectangleList.BuildSource(CompileFetchedRectangles());
+        var shader = CompileFetchedRectangles();
+        var source = Gen5MslRectangleList.BuildSource(shader, attributes: Positions);
 
-        Assert.Contains("patch_control_point<Gen5VsIn> sharpemu_rect_points [[stage_in]]", source);
-        Assert.Contains("gen5_vs_guest(sharpemu_rect_points[corner]", source);
+        Assert.DoesNotContain("[[stage_in]]", source);
+        Assert.Contains($"device const uchar* sharpemu_vertex_buffer{MetalNative.RectanglePositionSlot} [[buffer({MetalNative.RectanglePositionSlot})]]", source);
+        Assert.Contains("gen5_vs_guest(input", source);
+        AssertCompiles(source);
+        Assert.Throws<ArgumentException>(() => Gen5MslRectangleList.BuildSource(shader));
     }
 
     [Fact]
@@ -156,7 +160,7 @@ public sealed class MslRectangleListTests(ITestOutputHelper output)
         AssertRectangle(pixels, 1, filled: true);
     }
 
-    // Positions from a vertex buffer: the corners reach the program as control points.
+    // Positions from a vertex buffer: the program fetches those of all three guest vertices.
     [Fact]
     public void FetchedVerticesReachEveryCorner()
     {
@@ -174,27 +178,31 @@ public sealed class MslRectangleListTests(ITestOutputHelper output)
 
     // ---- helpers ----
 
+    // MTLVertexFormatFloat2 at the start of an 8-byte record.
+    private static readonly Gen5MslVertexAttribute[] Positions = [new(0, 29, 0, MetalNative.RectanglePositionSlot, 8, false)];
+
     private float[] Render(Gen5MslShader shader, uint rectangles, uint vertexBase, ushort[]? indices, float[]? positions)
     {
-        var source = Gen5MslRectangleList.BuildSource(shader) + FragmentSource;
+        var source = Gen5MslRectangleList.BuildSource(shader, attributes: positions is null ? null : Positions) + FragmentSource;
         if (!MetalNative.TryCompileLibrary(source, out var library, out var compileError))
         {
             throw new InvalidOperationException($"Metal rejected the rectangle-list MSL: {compileError}\n{source}");
         }
 
         Assert.True(
-            MetalNative.TryRenderRectanglePatches(
+            MetalNative.TryRenderVertices(
                 library,
+                Gen5MslRectangleList.EntryPoint,
                 "rect_test_fs",
                 shader.ArgumentLayout?.ByteSize ?? 0,
-                rectangles,
-                vertexBase,
-                indices,
-                positions,
+                0,
                 TargetSize,
                 TargetSize,
+                1,
+                null,
                 out var pixels,
-                out var renderError),
+                out var renderError,
+                MetalNative.DrawRectangles(rectangles, vertexBase, indices, positions)),
             renderError);
         output.WriteLine($"drew {rectangles} rectangle(s)");
         return pixels;

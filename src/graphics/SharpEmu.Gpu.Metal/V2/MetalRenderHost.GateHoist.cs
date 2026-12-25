@@ -39,10 +39,9 @@ internal sealed partial class MetalRenderHost
     private static readonly long GateHoistGapTicks =
         ReadHoistSetting("SHARPEMU_GATE_HOIST_PROBE_GAP_MS", 0) * System.Diagnostics.Stopwatch.Frequency / 1000;
     private long _hoistGapEnds;
-    private static readonly nint SelNewCommandQueueForHoist = MetalNative.Selector("newCommandQueue");
     private const int MaxHoistReports = 400;
 
-    private nint _hoistQueue;
+    private MetalQueue _hoistQueue;
     private nint _hoistEvent;
     private MetalCompletionQueue? _hoistCompletions;
     private readonly ConcurrentDictionary<ulong, byte> _hoistedSerials = new();
@@ -56,7 +55,7 @@ internal sealed partial class MetalRenderHost
     private long _hoistedBuffers;
     private long _hoistedPresents;
 
-    private nint RecordQueue => _openOnHoist ? _hoistQueue : _queue;
+    private MetalQueue RecordQueue => _openOnHoist ? _hoistQueue : _queue;
 
     private static int ReadHoistSetting(string name, int fallback) =>
         int.TryParse(Environment.GetEnvironmentVariable(name), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) && value > 0
@@ -65,9 +64,9 @@ internal sealed partial class MetalRenderHost
 
     private void InitGateHoist(nint device)
     {
-        _hoistQueue = MetalNative.Send(device, SelNewCommandQueueForHoist);
+        _hoistQueue = MetalQueue.Create(device);
         _hoistEvent = MetalNative.Send(device, SelNewSharedEvent);
-        if (_hoistQueue == 0 || _hoistEvent == 0)
+        if (_hoistQueue.IsNull || _hoistEvent == 0)
         {
             throw GpuFatal.Fatal("SHARPEMU_GATE_HOIST_PROBE: a second Metal command queue or shared event could not be created.");
         }
@@ -120,20 +119,20 @@ internal sealed partial class MetalRenderHost
             _hoistCompletions!.Publish(serial);
             // The main queue's stand-in: the main event reaches this serial once everything before it on the
             // main queue and the hoisted buffer itself are done.
-            var shadow = MetalNative.Send(_queue, SelCommandBuffer);
-            if (shadow == 0)
+            var shadow = _queue.NewCommandBuffer();
+            if (shadow.IsNull)
             {
                 throw GpuFatal.Fatal("SHARPEMU_GATE_HOIST_PROBE: a Metal command buffer could not be created.");
             }
 
-            MetalV2Native.SendEventValue(shadow, SelEncodeWaitForEvent, _hoistEvent, serial);
-            MetalV2Native.SendEventValue(shadow, SelEncodeSignalEvent, _sharedEvent, serial);
+            shadow.WaitForEvent(_hoistEvent, serial);
+            shadow.SignalEvent(_sharedEvent, serial);
             if (_completions.WantsCompletionHandler)
             {
-                MetalNative.SendVoid(shadow, SelAddCompletedHandler, MetalCompletionSignal.Block);
+                shadow.SignalCompletion();
             }
 
-            MetalNative.SendVoid(shadow, SelCommit);
+            shadow.Commit();
             _hoistPhaseLine?.Append(CultureInfo.InvariantCulture, $" {serial}:{_drawsInBuffer}");
             string? end = present ? "present"
                 : GateHoistGapTicks == 0 && _drawsInBuffer >= GateHoistDraws ? "draws"

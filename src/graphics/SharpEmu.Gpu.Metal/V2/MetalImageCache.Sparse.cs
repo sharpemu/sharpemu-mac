@@ -83,13 +83,6 @@ internal sealed unsafe partial class MetalImageCache
     private static readonly nint SelFirstMipmapInTail = MetalNative.Selector("firstMipmapInTail");
     private static readonly nint SelRespondsToSelector = MetalNative.Selector("respondsToSelector:");
     private static readonly nint SelSparseTextureTier = MetalNative.Selector("sparseTextureTier");
-    private static readonly nint SelResourceStateEncoder = MetalNative.Selector("resourceStateCommandEncoder");
-    private static readonly nint SelUpdateTextureMapping = MetalNative.Selector("updateTextureMapping:mode:region:mipLevel:slice:");
-    private static readonly nint SelBlitCommandEncoder = MetalNative.Selector("blitCommandEncoder");
-    private static readonly nint SelCopyTextureSlice = MetalNative.Selector(
-        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-        "toTexture:destinationSlice:destinationLevel:destinationOrigin:");
-    private static readonly nint SelEndEncoding = MetalNative.Selector("endEncoding");
 
     // The key the heap hangs off its texture by; only its address matters.
     private static readonly nint HeapAssociationKey = (nint)NativeMemory.Alloc(1);
@@ -394,8 +387,8 @@ internal sealed unsafe partial class MetalImageCache
         }
 
         var context = _owner.BeginTransfer(MetalTransferCause.ImageCopy, image.Texture);
-        var encoder = MetalNative.Send(context.CommandBuffer, SelResourceStateEncoder);
-        if (encoder == 0)
+        var encoder = context.CommandBuffer.ResourceStateEncoder();
+        if (encoder.IsNull)
         {
             throw GpuFatal.Fatal("A Metal resource state encoder could not be created for a sparse texture.");
         }
@@ -417,7 +410,7 @@ internal sealed unsafe partial class MetalImageCache
             _sparseLayersMapped++;
         }
 
-        MetalNative.SendVoid(encoder, SelEndEncoding);
+        encoder.EndEncoding();
         if (_sparseMaps.Count != 0)
         {
             // Tiles fresh from the heap hold whatever they last held. A layer that gains
@@ -431,8 +424,8 @@ internal sealed unsafe partial class MetalImageCache
 
             var blit = MetalRenderHost.PassProfileEnabled
                 ? MetalTiler.ProfiledEncoder(context, context.CommandBuffer, MetalProfiledEncoder.Blit, "sparse", false)
-                : MetalNative.Send(context.CommandBuffer, SelBlitCommandEncoder);
-            if (blit == 0)
+                : context.CommandBuffer.BlitEncoder();
+            if (blit.IsNull)
             {
                 throw GpuFatal.Fatal("A Metal blit encoder could not be created for a sparse texture.");
             }
@@ -442,13 +435,12 @@ internal sealed unsafe partial class MetalImageCache
             var size = new MtlSize { Width = image.Shape.Width, Height = image.Shape.Height, Depth = 1 };
             foreach (var layer in _sparseMaps)
             {
-                MetalNative.SendCopyTextureSlice(
-                    blit, SelCopyTextureSlice, sparse.Texture, (nuint)zeroLayer, 0, default, size,
+                blit.CopyTexture(sparse.Texture, (nuint)zeroLayer, 0, default, size,
                     sparse.Texture, layer, 0, default);
             }
 
             context.EncoderEnding(blit, render: false);
-            MetalNative.SendVoid(blit, SelEndEncoding);
+            blit.EndEncoding();
         }
 
         image.NoteContentChanged();
@@ -458,9 +450,8 @@ internal sealed unsafe partial class MetalImageCache
         }
     }
 
-    private static void EncodeLayerMapping(nint encoder, MetalSparseResidency sparse, uint layer, nuint mode) =>
-        MetalV2Native.SendUpdateTextureMapping(
-            encoder, SelUpdateTextureMapping, sparse.Texture, mode,
+    private static void EncodeLayerMapping(MetalEncoder encoder, MetalSparseResidency sparse, uint layer, nuint mode) =>
+        encoder.UpdateTextureMapping(sparse.Texture, mode,
             new MtlRegion { Width = sparse.TilesWide, Height = sparse.TilesHigh, Depth = 1 }, 0, layer);
 
     // The heap has tiles for fewer layers than the image now needs: a texture on a heap for
@@ -493,8 +484,8 @@ internal sealed unsafe partial class MetalImageCache
         var context = _owner.BeginTransfer(MetalTransferCause.ImageCopy, image.Texture, texture);
         if (grown is not null)
         {
-            var encoder = MetalNative.Send(context.CommandBuffer, SelResourceStateEncoder);
-            if (encoder == 0)
+            var encoder = context.CommandBuffer.ResourceStateEncoder();
+            if (encoder.IsNull)
             {
                 throw GpuFatal.Fatal("A Metal resource state encoder could not be created for a sparse texture.");
             }
@@ -509,7 +500,7 @@ internal sealed unsafe partial class MetalImageCache
                 }
             }
 
-            MetalNative.SendVoid(encoder, SelEndEncoding);
+            encoder.EndEncoding();
         }
 
         if (grown is null)
@@ -522,8 +513,8 @@ internal sealed unsafe partial class MetalImageCache
         {
             var blit = MetalRenderHost.PassProfileEnabled
                 ? MetalTiler.ProfiledEncoder(context, context.CommandBuffer, MetalProfiledEncoder.Blit, "sparse", false)
-                : MetalNative.Send(context.CommandBuffer, SelBlitCommandEncoder);
-            if (blit == 0)
+                : context.CommandBuffer.BlitEncoder();
+            if (blit.IsNull)
             {
                 throw GpuFatal.Fatal("A Metal blit encoder could not be created for a sparse texture.");
             }
@@ -537,13 +528,12 @@ internal sealed unsafe partial class MetalImageCache
             {
                 if (target[layer])
                 {
-                    MetalNative.SendCopyTextureSlice(
-                        blit, SelCopyTextureSlice, image.Texture, layer, 0, default, size, texture, layer, 0, default);
+                    blit.CopyTexture(image.Texture, layer, 0, default, size, texture, layer, 0, default);
                 }
             }
 
             context.EncoderEnding(blit, render: false);
-            MetalNative.SendVoid(blit, SelEndEncoding);
+            blit.EndEncoding();
         }
 
         _sparseLayersMapped += _sparseMaps.Count;

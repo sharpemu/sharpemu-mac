@@ -54,12 +54,6 @@ internal sealed partial class MetalRenderHost
     private const string LodStatsFunction = "sharpemu_lod_stats_pack";
 
     private static readonly int LodStatsBankWords = (int)(MipStatistics.CounterBufferBytes / sizeof(uint));
-    private static readonly nint SelLodStatsComputeEncoder = MetalNative.Selector("computeCommandEncoder");
-    private static readonly nint SelLodStatsSetPipeline = MetalNative.Selector("setComputePipelineState:");
-    private static readonly nint SelLodStatsSetBuffer = MetalNative.Selector("setBuffer:offset:atIndex:");
-    private static readonly nint SelLodStatsSetBytes = MetalNative.Selector("setBytes:length:atIndex:");
-    private static readonly nint SelLodStatsDispatch = MetalNative.Selector("dispatchThreadgroups:threadsPerThreadgroup:");
-    private static readonly nint SelLodStatsEndEncoding = MetalNative.Selector("endEncoding");
 
     // One thread per slot. Each reads and, when asked, clears its own three words, so
     // nothing is shared but the tally; the header, the label the guest may poll, is
@@ -284,13 +278,13 @@ internal sealed partial class MetalRenderHost
         return true;
     }
 
-    private unsafe void EncodeLodStatisticsPack(nint commandBuffer, in MetalGuestRange target, bool reset)
+    private unsafe void EncodeLodStatisticsPack(MetalCommandBuffer commandBuffer, in MetalGuestRange target, bool reset)
     {
         var encoder = PassProfileEnabled
             ? PassProfileOpenEncoder(commandBuffer, MetalProfiledEncoder.HostCompute, "lod-stats")
-            : MetalNative.Send(commandBuffer, SelLodStatsComputeEncoder);
+            : commandBuffer.ComputeEncoder();
         MetalMemoryTelemetry.ComputeEncoders.Add();
-        if (encoder == 0)
+        if (encoder.IsNull)
         {
             throw Fatal("A Metal compute encoder could not be created for a GET_LOD_STATS report.");
         }
@@ -299,18 +293,18 @@ internal sealed partial class MetalRenderHost
         try
         {
             var arguments = new LodStatsArguments { Reset = reset ? 1u : 0u };
-            MetalNative.SendVoid(encoder, SelLodStatsSetPipeline, LodStatisticsPipeline());
-            MetalNative.SendSetBuffer(encoder, SelLodStatsSetBuffer, _lodStatsBuffer, 0, 0);
-            MetalNative.SendSetBuffer(encoder, SelLodStatsSetBuffer, target.Buffer, (nuint)target.Offset, 1);
-            MetalNative.SendSetBytes(encoder, SelLodStatsSetBytes, (nint)(&arguments), (nuint)sizeof(LodStatsArguments), 2);
-            MetalNative.SendDispatch(encoder, SelLodStatsDispatch,
+            encoder.SetComputePipelineState(LodStatisticsPipeline());
+            encoder.SetBuffer(MetalStage.Compute, _lodStatsBuffer, 0, 0);
+            encoder.SetBuffer(MetalStage.Compute, target.Buffer, (nuint)target.Offset, 1);
+            encoder.SetBytes(MetalStage.Compute, (nint)(&arguments), (nuint)sizeof(LodStatsArguments), 2);
+            encoder.DispatchThreadgroups(
                 new MtlSize { Width = 1, Height = 1, Depth = 1 },
                 new MtlSize { Width = LodStatsThreads, Height = 1, Depth = 1 });
         }
         finally
         {
             UpdateEncoderFence(encoder, render: false);
-            MetalNative.SendVoid(encoder, SelLodStatsEndEncoding);
+            encoder.EndEncoding();
         }
     }
 

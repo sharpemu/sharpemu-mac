@@ -195,7 +195,7 @@ internal sealed partial class MetalRenderHost
     /// </summary>
     private void LearnUnionPass(in RenderingState next)
     {
-        if (!UnionPasses || _openUnion is not null || !_renderingActive || _renderEncoder == 0)
+        if (!UnionPasses || _openUnion is not null || !_renderingActive || _renderEncoder.IsNull)
         {
             return;
         }
@@ -402,7 +402,7 @@ internal sealed partial class MetalRenderHost
             }
         }
 
-        if (upcoming.RectangleStates is not null || upcoming.GraphicsDescription is not { } description ||
+        if (upcoming.RectangleList || upcoming.GraphicsDescription is not { } description ||
             description.Rendering.ColorCount != count || description.StaticParameters.Samples != union.Samples ||
             description.ColorRemap != 0)
         {
@@ -439,7 +439,7 @@ internal sealed partial class MetalRenderHost
     /// </summary>
     private bool ContinueUnionPass(in RenderingState state, MetalPipelineEntry? upcoming)
     {
-        if (_openUnion is not { } union || _openUnionHit || !_renderingActive || _renderEncoder == 0)
+        if (_openUnion is not { } union || _openUnionHit || !_renderingActive || _renderEncoder.IsNull)
         {
             return false;
         }

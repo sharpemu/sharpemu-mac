@@ -209,7 +209,7 @@ internal sealed class MetalCompletionQueue : IDisposable
     private readonly object _wakeGate = new();
     private readonly List<(ulong Serial, Action Work)> _pending = new();
     private readonly SharpEmu.HLE.Host.HostHelperThread _thread;
-    private readonly Action<nint> _wakeHandler;
+    private readonly Action<MetalCommandBuffer> _wakeHandler;
     private readonly bool _handlerBound;
     private ulong _publishedSerial;
     private ulong _drainedSerial;
@@ -271,17 +271,16 @@ internal sealed class MetalCompletionQueue : IDisposable
     public long HandlerWakeups => Interlocked.Read(ref _handlerWakeups);
 
     // Metal finished a command buffer: everyone watching the shared event looks again.
-    private void OnGpuCompleted(nint commandBuffer)
+    private void OnGpuCompleted(MetalCommandBuffer commandBuffer)
     {
         Interlocked.Increment(ref _handlerWakeups);
-        if (commandBuffer != 0 && TryFindPending(commandBuffer, out var serial))
+        if (!commandBuffer.IsNull && TryFindPending(commandBuffer, out var serial))
         {
-            var status = MetalV2Native.SendValue(commandBuffer, SelStatus);
+            var status = commandBuffer.Status();
             if (status == CommandBufferStatusError)
             {
-                var error = MetalNative.Send(commandBuffer, SelError);
-                var code = error == 0 ? 0 : (long)MetalNative.Send(error, SelCode);
-                RecordFinished(serial, code == 0 ? -1 : code, MetalNative.DescribeError(error));
+                var code = commandBuffer.ErrorCode();
+                RecordFinished(serial, code == 0 ? -1 : code, MetalNative.DescribeError(commandBuffer.Error()));
             }
             else
             {
@@ -294,9 +293,6 @@ internal sealed class MetalCompletionQueue : IDisposable
         WakeWaiters();
     }
 
-    private static readonly nint SelStatus = MetalNative.Selector("status");
-    private static readonly nint SelError = MetalNative.Selector("error");
-    private static readonly nint SelCode = MetalNative.Selector("code");
     private const nuint CommandBufferStatusError = 5;
 
     /// <summary>MTLCommandBufferErrorOutOfMemory.</summary>
@@ -308,7 +304,7 @@ internal sealed class MetalCompletionQueue : IDisposable
     /// </summary>
     /// <paramref name="htileSlices"/>: HTile slices whose words the buffer generates (MetalRenderHost.Htile.cs); a failure
     /// carries them to the worker (<see cref="MetalSubmissionFailure.HtileSlicesDropped"/>).
-    public void Track(nint commandBuffer, ulong serial, int htileSlices = 0)
+    public void Track(MetalCommandBuffer commandBuffer, ulong serial, int htileSlices = 0)
     {
         lock (_trackGate)
         {
@@ -376,7 +372,7 @@ internal sealed class MetalCompletionQueue : IDisposable
         }
     }
 
-    private bool TryFindPending(nint commandBuffer, out ulong serial)
+    private bool TryFindPending(MetalCommandBuffer commandBuffer, out ulong serial)
     {
         lock (_trackGate)
         {
@@ -412,7 +408,7 @@ internal sealed class MetalCompletionQueue : IDisposable
     // LandedStores: completion-landed stores of the serial that landed while its outcome was still pending (the event
     // passed it before its handler ran); a failure carries them to the worker's count (MetalSubmissionFailure).
     // HtileSlices: HTile slices whose words the submission generates; a failure carries them too.
-    private record struct TrackedSubmission(nint Buffer, ulong Serial, MetalSubmissionOutcome Outcome, int LandedStores = 0,
+    private record struct TrackedSubmission(MetalCommandBuffer Buffer, ulong Serial, MetalSubmissionOutcome Outcome, int LandedStores = 0,
         int HtileSlices = 0);
 
     /// <summary>
@@ -483,7 +479,7 @@ internal sealed class MetalCompletionQueue : IDisposable
                 htileSlices = _tracked[index].Outcome == MetalSubmissionOutcome.Pending ? _tracked[index].HtileSlices : 0;
                 _tracked[index] = _tracked[index] with
                 {
-                    Buffer = 0,
+                    Buffer = default,
                     Outcome = errorCode != 0 ? MetalSubmissionOutcome.Failed : MetalSubmissionOutcome.Completed,
                     LandedStores = 0,
                     HtileSlices = 0,

@@ -182,8 +182,8 @@ public sealed unsafe class MetalDepthTwinTests(ITestOutputHelper output)
         MetalV2Native.SendVoidValue(stencil, MetalNative.Selector("setLoadAction:"), Mtl.LoadActionClear);
         MetalV2Native.SendVoidValue(stencil, MetalNative.Selector("setStoreAction:"), Mtl.StoreActionStore);
         MetalV2Native.SendVoidUInt(stencil, MetalNative.Selector("setClearStencil:"), 0x4C);
-        var encoder = MetalNative.Send(rig.Harness.CommandBuffer, MetalNative.Selector("renderCommandEncoderWithDescriptor:"), pass);
-        MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+        var encoder = rig.Harness.CommandBuffer.RenderEncoder(pass);
+        encoder.EndEncoding();
 
         var description = ImageDescription.Create();
         description.Data = depthRequest.Description.Stencil;
@@ -243,8 +243,8 @@ public sealed unsafe class MetalDepthTwinTests(ITestOutputHelper output)
         MetalV2Native.SendVoidValue(stencil, MetalNative.Selector("setLoadAction:"), Mtl.LoadActionClear);
         MetalV2Native.SendVoidValue(stencil, MetalNative.Selector("setStoreAction:"), Mtl.StoreActionStore);
         MetalV2Native.SendVoidUInt(stencil, MetalNative.Selector("setClearStencil:"), 0x5A);
-        var encoder = MetalNative.Send(rig.Harness.CommandBuffer, MetalNative.Selector("renderCommandEncoderWithDescriptor:"), pass);
-        MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+        var encoder = rig.Harness.CommandBuffer.RenderEncoder(pass);
+        encoder.EndEncoding();
 
         var description = ImageDescription.Create();
         description.Data = depthRequest.Description.Stencil;
@@ -410,14 +410,14 @@ public sealed unsafe class MetalDepthTwinTests(ITestOutputHelper output)
             var pipeline = MetalGuestWindowResidencyTests.ComputePipeline(ReadKernel, "read_twin");
             try
             {
-                var encoder = MetalNative.Send(Harness.CommandBuffer, MetalNative.Selector("computeCommandEncoder"));
-                MetalNative.SendVoid(encoder, MetalNative.Selector("setComputePipelineState:"), pipeline);
-                MetalNative.SendSetAtIndex(encoder, MetalNative.Selector("setTexture:atIndex:"), view, 0);
-                MetalNative.SendSetBuffer(encoder, MetalNative.Selector("setBuffer:offset:atIndex:"), buffer, 0, 0);
-                MetalNative.SendDispatch(encoder, MetalNative.Selector("dispatchThreads:threadsPerThreadgroup:"),
+                var encoder = Harness.CommandBuffer.ComputeEncoder();
+                encoder.SetComputePipelineState(pipeline);
+                encoder.SetTexture(MetalStage.Compute, view, 0);
+                encoder.SetBuffer(MetalStage.Compute, buffer, 0, 0);
+                encoder.DispatchThreads(
                     new MtlSize { Width = Width, Height = Height, Depth = 1 },
                     new MtlSize { Width = 16, Height = 16, Depth = 1 });
-                MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+                encoder.EndEncoding();
                 Harness.Submit();
                 Harness.Begin();
             }
@@ -438,14 +438,14 @@ public sealed unsafe class MetalDepthTwinTests(ITestOutputHelper output)
             var pipeline = MetalGuestWindowResidencyTests.ComputePipeline(single ? SingleStencilKernel : StencilKernel, "read_stencil");
             try
             {
-                var encoder = MetalNative.Send(Harness.CommandBuffer, MetalNative.Selector("computeCommandEncoder"));
-                MetalNative.SendVoid(encoder, MetalNative.Selector("setComputePipelineState:"), pipeline);
-                MetalNative.SendSetAtIndex(encoder, MetalNative.Selector("setTexture:atIndex:"), view, 0);
-                MetalNative.SendSetBuffer(encoder, MetalNative.Selector("setBuffer:offset:atIndex:"), buffer, 0, 0);
-                MetalNative.SendDispatch(encoder, MetalNative.Selector("dispatchThreads:threadsPerThreadgroup:"),
+                var encoder = Harness.CommandBuffer.ComputeEncoder();
+                encoder.SetComputePipelineState(pipeline);
+                encoder.SetTexture(MetalStage.Compute, view, 0);
+                encoder.SetBuffer(MetalStage.Compute, buffer, 0, 0);
+                encoder.DispatchThreads(
                     new MtlSize { Width = Width, Height = Height, Depth = 1 },
                     new MtlSize { Width = 16, Height = 16, Depth = 1 });
-                MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+                encoder.EndEncoding();
                 Harness.Submit();
                 Harness.Begin();
             }

@@ -612,9 +612,9 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
                     new MtlClearColor { Red = Rendered, Green = 0, Blue = 0, Alpha = 1 });
             }
 
-            var encoder = MetalNative.Send(Harness.CommandBuffer, MetalNative.Selector("renderCommandEncoderWithDescriptor:"), descriptor);
-            Assert.NotEqual(0, encoder);
-            MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+            var encoder = Harness.CommandBuffer.RenderEncoder(descriptor);
+            Assert.False(encoder.IsNull);
+            encoder.EndEncoding();
         }
 
         public byte[] ReadLevel(MetalCachedImage image, uint level, uint layer)
@@ -626,15 +626,11 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
             var rowBytes = (ulong)((width + block - 1) / block) * description.BytesPerBlock;
             var rows = (height + block - 1) / block;
             var buffer = Harness.Buffer(rowBytes * rows);
-            var blit = MetalNative.Send(Harness.CommandBuffer, MetalNative.Selector("blitCommandEncoder"));
-            MetalNative.SendCopyTextureToBufferOptions(
-                blit,
-                MetalNative.Selector(
-                    "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-                    "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:"),
+            var blit = Harness.CommandBuffer.BlitEncoder();
+            blit.CopyTextureToBuffer(
                 image.Texture, layer, level, default, new MtlSize { Width = width, Height = height, Depth = 1 },
                 buffer, 0, (nuint)rowBytes, (nuint)(rowBytes * rows), 0);
-            MetalNative.SendVoid(blit, MetalNative.Selector("endEncoding"));
+            blit.EndEncoding();
             Submit();
             return Harness.Read(buffer, 0, rowBytes * rows);
         }

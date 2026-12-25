@@ -24,16 +24,12 @@ internal sealed class MetalSuperResolutionCapture : IDisposable
 {
     private const long MaxBytes = 128L * 1024 * 1024;
 
-    private static readonly nint SelBlitEncoder = MetalNative.Selector("blitCommandEncoder");
-    private static readonly nint SelEndEncoding = MetalNative.Selector("endEncoding");
     private static readonly nint SelRelease = MetalNative.Selector("release");
     private static readonly nint SelContents = MetalNative.Selector("contents");
     private static readonly nint SelNewBuffer = MetalNative.Selector("newBufferWithLength:options:");
     private static readonly nint SelWidth = MetalNative.Selector("width");
     private static readonly nint SelHeight = MetalNative.Selector("height");
     private static readonly nint SelPixelFormat = MetalNative.Selector("pixelFormat");
-    private static readonly nint SelCopy = MetalNative.Selector(
-        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:");
 
     private readonly List<Pending> _pending = [];
 
@@ -56,8 +52,8 @@ internal sealed class MetalSuperResolutionCapture : IDisposable
     /// Copies <paramref name="texture"/>'s level 0 into a buffer on <paramref name="commandBuffer"/>; the
     /// files are written by <see cref="WriteCompleted"/> once that buffer has completed.
     /// </summary>
-    public void Copy(nint device, nint commandBuffer, nint texture, string path, ulong guestAddress, ulong tick,
-        Action<nint>? started = null, Action<nint>? ending = null)
+    public void Copy(nint device, MetalCommandBuffer commandBuffer, nint texture, string path, ulong guestAddress, ulong tick,
+        Action<MetalEncoder>? started = null, Action<MetalEncoder>? ending = null)
     {
         var width = (uint)MetalV2Native.SendValue(texture, SelWidth);
         var height = (uint)MetalV2Native.SendValue(texture, SelHeight);
@@ -77,14 +73,13 @@ internal sealed class MetalSuperResolutionCapture : IDisposable
             return;
         }
 
-        var blit = MetalNative.Send(commandBuffer, SelBlitEncoder);
+        var blit = commandBuffer.BlitEncoder();
         started?.Invoke(blit);
-        MetalNative.SendCopyTextureToBufferOptions(
-            blit, SelCopy, texture, 0, 0, default, new MtlSize { Width = width, Height = height, Depth = 1 },
+        blit.CopyTextureToBuffer(texture, 0, 0, default, new MtlSize { Width = width, Height = height, Depth = 1 },
             buffer, 0, (nuint)(width * bytesPerPixel), (nuint)size,
             (nuint)(format == MtlFormat.Depth32FloatStencil8 ? MtlBlitOption.DepthFromDepthStencil : MtlBlitOption.None));
         ending?.Invoke(blit);
-        MetalNative.SendVoid(blit, SelEndEncoding);
+        blit.EndEncoding();
         var manifest = FormattableString.Invariant(
             $"{{\"Address\":\"0x{guestAddress:X16}\",\"Format\":\"MTLPixelFormat{format}\",\"Width\":{width},\"Height\":{height},\"Depth\":1,") +
             FormattableString.Invariant($"\"BytesPerPixel\":{bytesPerPixel},\"Size\":{size},\"Tick\":{tick}}}");

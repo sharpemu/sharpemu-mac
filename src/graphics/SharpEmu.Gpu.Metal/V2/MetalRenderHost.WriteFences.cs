@@ -72,7 +72,7 @@ internal sealed partial class MetalRenderHost
     internal bool EagerWriteFences { get; set; } = EagerWriteFencesDefault;
 
     /// <summary>Tests only: runs with the command buffer just after a fence is planted.</summary>
-    internal Action<nint>? WriteFencePlantedHook { get; set; }
+    internal Action<MetalCommandBuffer>? WriteFencePlantedHook { get; set; }
 
     /// <summary>Host waits for the GPU since the last PERF report (tests read it).</summary>
     internal long HostGpuWaits => Interlocked.Read(ref _gpuWaits);
@@ -165,12 +165,12 @@ internal sealed partial class MetalRenderHost
     /// </summary>
     private void PlantWriteFenceIfWanted()
     {
-        if (!_writeFenceWanted || !WriteFences || _commandBuffer == 0)
+        if (!_writeFenceWanted || !WriteFences || _commandBuffer.IsNull)
         {
             return;
         }
 
-        if (_renderEncoder != 0)
+        if (!_renderEncoder.IsNull)
         {
             // Ending the pass costs more than the narrower wait saves; the want stays for the
             // next boundary, and a read before it waits for the whole buffer as before.
@@ -188,13 +188,13 @@ internal sealed partial class MetalRenderHost
         // held to the commit (LabelsAtCommit) and deferred fills are recorded but not encoded yet: they land behind the
         // signal, so their ranges take no fence.
         EndEncoders(PassEndCause.Other);
-        if (_renderEncoder != 0 || _computeEncoder != 0)
+        if (!_renderEncoder.IsNull || !_computeEncoder.IsNull)
         {
             return;
         }
 
         var value = ++_writeFencePlanted;
-        MetalV2Native.SendEventValue(_commandBuffer, SelEncodeSignalEvent, _writeFenceEvent, value);
+        _commandBuffer.SignalEvent(_writeFenceEvent, value);
         _gpuWrites.StampFence(_submissionSerial, value,
             _deferredLabelCopies.Count != 0 || _deferredFills.Count != 0 ? _heldWriteTouches ??= HeldWriteTouches : null);
         _writeFenceWanted = false;
@@ -275,7 +275,7 @@ internal sealed partial class MetalRenderHost
         }
 
         // The fence was planted in the serial's own command buffer: it signals once that runs.
-        if (_commandBuffer != 0 && pending >= _submissionSerial)
+        if (!_commandBuffer.IsNull && pending >= _submissionSerial)
         {
             FlushCommandBuffer(MetalFlushCause.WaitGpu);
         }

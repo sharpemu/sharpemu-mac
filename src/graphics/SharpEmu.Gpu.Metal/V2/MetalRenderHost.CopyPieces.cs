@@ -136,7 +136,7 @@ internal sealed partial class MetalRenderHost
     // ends covers the source (the copy would read the bytes before it) or the destination (it would land over the copy).
     private bool TryCopyInComputeEncoder(ulong destination, ulong source, ulong size)
     {
-        if (!CopiesShareCompute || _renderEncoder != 0)
+        if (!CopiesShareCompute || !_renderEncoder.IsNull)
         {
             return false;
         }
@@ -152,7 +152,7 @@ internal sealed partial class MetalRenderHost
         if (DeferredLabelCopiesTouch(destination, size) || DeferredLabelCopiesTouch(source, size) ||
             (_stagedStorageCopies is { Count: > 0 } staged &&
                 (staged.HasRecordedStoresOver(destination, size) || staged.HasRecordedStoresOver(source, size))) ||
-            ComputeEncoderForTransfer() is not (var encoder and not 0))
+            ComputeEncoderForTransfer() is not { IsNull: false } encoder)
         {
             return false;
         }

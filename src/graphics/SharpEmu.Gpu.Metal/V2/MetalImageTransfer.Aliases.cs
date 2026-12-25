@@ -97,7 +97,7 @@ internal sealed partial class MetalImageTransfer
         in ImageDescription targetDescription, nint targetTexture, out string refusal)
     {
         refusal = "shape";
-        if (_disposed || context.CommandBuffer == 0 || sourceTexture == 0 || targetTexture == 0 ||
+        if (_disposed || context.CommandBuffer.IsNull || sourceTexture == 0 || targetTexture == 0 ||
             sourceTexture == targetTexture || sourceDescription.IsDepth || targetDescription.IsDepth ||
             sourceDescription.HasStencil || targetDescription.HasStencil ||
             sourceDescription.IsBlock || targetDescription.IsBlock ||

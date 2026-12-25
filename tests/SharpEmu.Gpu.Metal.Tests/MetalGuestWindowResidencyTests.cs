@@ -154,11 +154,11 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests(ITestOutputHel
             }
 
             harness.Begin();
-            var encoder = MetalNative.Send(harness.CommandBuffer, MetalNative.Selector("computeCommandEncoder"));
-            MetalNative.SendVoid(encoder, MetalNative.Selector("setComputePipelineState:"), pipeline);
+            var encoder = harness.CommandBuffer.ComputeEncoder();
+            encoder.SetComputePipelineState(pipeline);
             fixed (ulong* data = addresses)
             {
-                MetalNative.SendSetBytes(encoder, MetalNative.Selector("setBytes:length:atIndex:"), (nint)data,
+                encoder.SetBytes(MetalStage.Compute, (nint)data,
                     (nuint)(addresses.Length * sizeof(ulong)), 0);
             }
 
@@ -166,14 +166,14 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests(ITestOutputHel
             var resident = memory.ResidentBuffers.ToArray();
             fixed (nint* resources = resident)
             {
-                MetalNative.SendUseResources(encoder, MetalNative.Selector("useResources:count:usage:"), resources,
+                encoder.UseResources( resources,
                     (nuint)resident.Length, Mtl.ResourceUsageRead | Mtl.ResourceUsageWrite);
             }
 
-            MetalNative.SendDispatch(encoder, MetalNative.Selector("dispatchThreads:threadsPerThreadgroup:"),
+            encoder.DispatchThreads(
                 new MtlSize { Width = (nuint)addresses.Length, Height = 1, Depth = 1 },
                 new MtlSize { Width = (nuint)addresses.Length, Height = 1, Depth = 1 });
-            MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+            encoder.EndEncoding();
             harness.Submit();
 
             var word = new byte[4];

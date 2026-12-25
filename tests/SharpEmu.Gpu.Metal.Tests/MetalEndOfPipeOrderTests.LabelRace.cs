@@ -3,6 +3,7 @@
 
 using System.Diagnostics;
 using Xunit;
+using SharpEmu.Gpu.Metal.V2;
 
 namespace SharpEmu.Gpu.Metal.Tests;
 
@@ -48,7 +49,7 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
     internal sealed class LabelRaceRig : IDisposable
     {
         private readonly nint _device;
-        private readonly nint _queue;
+        private readonly MetalQueue _queue;
         private readonly nint _compute;
         private readonly nint _render;
         private readonly nint _target;
@@ -58,17 +59,12 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         public readonly nint Staging;
         public readonly nint Slot;
         private uint _token = 0x1000;
-        private readonly nint _selSignal = MetalNative.Selector("encodeSignalEvent:value:");
-        private readonly nint _selWait = MetalNative.Selector("encodeWaitForEvent:value:");
         private readonly nint _selRelease = MetalNative.Selector("release");
-        private readonly nint _selEnd = MetalNative.Selector("endEncoding");
-        private readonly nint _selWaitFence = MetalNative.Selector("waitForFence:");
-        private readonly nint _selUpdateFence = MetalNative.Selector("updateFence:");
 
-        public LabelRaceRig(nint device)
+        public LabelRaceRig(nint device, bool? metal4 = null)
         {
             _device = device;
-            _queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+            _queue = MetalQueue.Create(device, metal4);
             _compute = SeparatorBenchPipeline(device,
                 "kernel void bench(device uint* words [[buffer(0)]], constant uint& token [[buffer(1)]], " +
                 "uint index [[thread_position_in_grid]]) { words[index] = token; }");
@@ -107,7 +103,7 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
             var events = new List<nint>();
             try
             {
-                var commandBuffer = MetalNative.Send(_queue, MetalNative.Selector("commandBuffer"));
+                var commandBuffer = _queue.NewCommandBuffer();
                 var tokenBytes = token;
                 if (fragment)
                 {
@@ -117,26 +113,26 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
                     MetalNative.SendVoid(attachment, MetalNative.Selector("setTexture:"), _target);
                     SharpEmu.Gpu.Metal.V2.MetalV2Native.SendVoidValue(attachment, MetalNative.Selector("setLoadAction:"), 0);
                     SharpEmu.Gpu.Metal.V2.MetalV2Native.SendVoidValue(attachment, MetalNative.Selector("setStoreAction:"), 0);
-                    var encoder = MetalNative.Send(commandBuffer, MetalNative.Selector("renderCommandEncoderWithDescriptor:"), pass);
-                    SharpEmu.Gpu.Metal.V2.MetalV2Native.SendWaitForFence(encoder, MetalNative.Selector("waitForFence:beforeStages:"), _fence, 1);
-                    MetalNative.SendVoid(encoder, MetalNative.Selector("setRenderPipelineState:"), _render);
-                    MetalNative.SendSetBuffer(encoder, MetalNative.Selector("setFragmentBuffer:offset:atIndex:"), Data, 0, 0);
-                    MetalNative.SendSetBytes(encoder, MetalNative.Selector("setFragmentBytes:length:atIndex:"), (nint)(&tokenBytes), 4, 1);
-                    MetalNative.SendDrawPrimitives(encoder, MetalNative.Selector("drawPrimitives:vertexStart:vertexCount:"), 3, 0, 3);
-                    SharpEmu.Gpu.Metal.V2.MetalV2Native.SendWaitForFence(encoder, MetalNative.Selector("updateFence:afterStages:"), _fence, 2);
-                    MetalNative.SendVoid(encoder, _selEnd);
+                    var encoder = commandBuffer.RenderEncoder(pass);
+                    encoder.WaitForFence(_fence, 1);
+                    encoder.SetRenderPipelineState(_render);
+                    encoder.SetBuffer(MetalStage.Fragment, Data, 0, 0);
+                    encoder.SetBytes(MetalStage.Fragment, (nint)(&tokenBytes), 4, 1);
+                    encoder.Draw(3, 0, 3);
+                    encoder.UpdateFence(_fence, 2);
+                    encoder.EndEncoding();
                 }
                 else
                 {
-                    var encoder = MetalNative.Send(commandBuffer, MetalNative.Selector("computeCommandEncoder"));
-                    MetalNative.SendVoid(encoder, _selWaitFence, _fence);
-                    MetalNative.SendVoid(encoder, MetalNative.Selector("setComputePipelineState:"), _compute);
-                    MetalNative.SendSetBuffer(encoder, MetalNative.Selector("setBuffer:offset:atIndex:"), Data, 0, 0);
-                    MetalNative.SendSetBytes(encoder, MetalNative.Selector("setBytes:length:atIndex:"), (nint)(&tokenBytes), 4, 1);
-                    MetalNative.SendDispatch(encoder, MetalNative.Selector("dispatchThreadgroups:threadsPerThreadgroup:"),
+                    var encoder = commandBuffer.ComputeEncoder();
+                    encoder.WaitForFence(_fence);
+                    encoder.SetComputePipelineState(_compute);
+                    encoder.SetBuffer(MetalStage.Compute, Data, 0, 0);
+                    encoder.SetBytes(MetalStage.Compute, (nint)(&tokenBytes), 4, 1);
+                    encoder.DispatchThreadgroups(
                         new MtlSize { Width = RaceWords / 256, Height = 1, Depth = 1 }, new MtlSize { Width = 256, Height = 1, Depth = 1 });
-                    MetalNative.SendVoid(encoder, _selUpdateFence, _fence);
-                    MetalNative.SendVoid(encoder, _selEnd);
+                    encoder.UpdateFence(_fence);
+                    encoder.EndEncoding();
                 }
 
                 if (withStore)
@@ -152,7 +148,7 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
                 }
 
                 Blit(commandBuffer, Staging, 0, Label, 0, 4);
-                MetalNative.SendVoid(commandBuffer, MetalNative.Selector("commit"));
+                commandBuffer.Commit();
                 var started = Stopwatch.GetTimestamp();
                 var seen = false;
                 while (Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(2))
@@ -185,8 +181,8 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
                     for (var index = 0; index < RaceWords; index += 16) Volatile.Write(ref data[index], ~token);
                 }
 
-                MetalNative.SendVoid(commandBuffer, MetalNative.Selector("waitUntilCompleted"));
-                Assert.Equal(4u, (uint)MetalNative.SendUInteger(commandBuffer, MetalNative.Selector("status")));
+                commandBuffer.WaitUntilCompleted();
+                Assert.Equal(4u, (uint)commandBuffer.Status());
                 var late = false;
                 if (seen)
                 {
@@ -197,8 +193,8 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
                 }
 
                 result.Tries++;
-                result.GpuMicroseconds += (MetalNative.SendDouble(commandBuffer, MetalNative.Selector("GPUEndTime")) -
-                    MetalNative.SendDouble(commandBuffer, MetalNative.Selector("GPUStartTime"))) * 1e6;
+                result.GpuMicroseconds += (commandBuffer.GpuEndTime() -
+                    commandBuffer.GpuStartTime()) * 1e6;
                 if (!seen) result.Timeouts++;
                 if (stale) result.Stale++;
                 if (late) result.Late++;
@@ -211,7 +207,7 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
             }
         }
 
-        private void Separate(nint commandBuffer, RaceSeparator separator, List<nint> events)
+        private void Separate(MetalCommandBuffer commandBuffer, RaceSeparator separator, List<nint> events)
         {
             if (separator == RaceSeparator.Fence) return;
             var shared = separator != RaceSeparator.DeviceEvent;
@@ -230,23 +226,23 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
                     SharpEmu.Gpu.Metal.V2.MetalRenderHost.EncodeCpuVisibleBarrier(commandBuffer, @event, 1, device, 1, waitOnDevice: true);
                     return;
                 case RaceSeparator.SharedSignalOnly:
-                    SharpEmu.Gpu.Metal.V2.MetalV2Native.SendEventValue(commandBuffer, _selSignal, @event, 1);
+                    commandBuffer.SignalEvent(@event, 1);
                     return;
                 default:
-                    SharpEmu.Gpu.Metal.V2.MetalV2Native.SendEventValue(commandBuffer, _selSignal, @event, 1);
-                    SharpEmu.Gpu.Metal.V2.MetalV2Native.SendEventValue(commandBuffer, _selWait, @event, 1);
+                    commandBuffer.SignalEvent(@event, 1);
+                    commandBuffer.WaitForEvent(@event, 1);
                     return;
             }
         }
 
-        private void Blit(nint commandBuffer, nint source, nuint sourceOffset, nint destination, nuint destinationOffset, nuint bytes)
+        private void Blit(MetalCommandBuffer commandBuffer, nint source, nuint sourceOffset, nint destination, nuint destinationOffset, nuint bytes)
         {
-            var blit = MetalNative.Send(commandBuffer, MetalNative.Selector("blitCommandEncoder"));
-            MetalNative.SendVoid(blit, _selWaitFence, _fence);
-            MetalNative.SendCopyBuffer(blit, MetalNative.Selector("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"),
+            var blit = commandBuffer.BlitEncoder();
+            blit.WaitForFence(_fence);
+            blit.CopyBuffer(
                 source, sourceOffset, destination, destinationOffset, bytes);
-            MetalNative.SendVoid(blit, _selUpdateFence, _fence);
-            MetalNative.SendVoid(blit, _selEnd);
+            blit.UpdateFence(_fence);
+            blit.EndEncoding();
         }
 
         private static nint RacePipeline(nint device)
@@ -286,10 +282,12 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
 
         public void Dispose()
         {
-            foreach (var handle in new[] { Data, Label, Staging, Slot, _fence, _target, _compute, _render, _queue })
+            foreach (var handle in new[] { Data, Label, Staging, Slot, _fence, _target, _compute, _render })
             {
                 MetalNative.SendVoid(handle, _selRelease);
             }
+
+            _queue.Release();
         }
     }
 
@@ -329,9 +327,10 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
     }
 
     // Tries until enough labels overtook (untilOvertaken), or all of them.
-    private static RaceResult RunRace(bool fragment, RaceSeparator separator, bool withStore, int tries, int untilOvertaken = int.MaxValue)
+    private static RaceResult RunRace(
+        bool fragment, RaceSeparator separator, bool withStore, int tries, int untilOvertaken = int.MaxValue, bool? metal4 = null)
     {
-        using var rig = new LabelRaceRig(Device.Value);
+        using var rig = new LabelRaceRig(Device.Value, metal4);
         var result = new RaceResult();
         for (var index = 0; index < tries && result.Stale + result.Late < untilOvertaken; index++)
         {
@@ -362,7 +361,8 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
     // The rig sees the hazard: with the shared signal taken away (a device-only event), or with the shared signal but
     // nothing waiting for it, the label overtakes the earlier stores. How often is up to the GPU's clock and to what else
     // the machine runs (most tries on an idle Mac, one in five thousand on a busy one), so it tries until it has seen it:
-    // the order cannot appear unless the hazard is real, so once is proof.
+    // the order cannot appear unless the hazard is real, so once is proof. A device-only event is taken to the classic
+    // API whatever the host uses: Metal 4 has events between command buffers only, and 20000 tries of that never showed it.
     [Theory]
     [InlineData(true, RaceSeparator.DeviceEvent)]
     [InlineData(false, RaceSeparator.DeviceEvent)]
@@ -371,7 +371,8 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
     public void WithoutTheSharedSignalAndAWaitOnItTheLabelOvertakesEarlierStores(bool fragment, RaceSeparator separator)
     {
         if (!RequireDevice()) return;
-        var result = RunRace(fragment, separator, withStore: false, tries: 20000, untilOvertaken: 1);
+        bool? metal4 = separator == RaceSeparator.DeviceEvent ? false : null;
+        var result = RunRace(fragment, separator, withStore: false, tries: 20000, untilOvertaken: 1, metal4);
         output.WriteLine(Describe(result));
         Assert.Equal(0, result.Timeouts);
         Assert.True(result.Stale + result.Late >= 1, Describe(result));

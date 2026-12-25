@@ -21,7 +21,6 @@ internal sealed partial class MetalRenderHost
     private const int MaxVertexBufferSlots = 29;
     private const int MaxColorAttachments = RenderingState.ColorAttachmentCapacity;
 
-    private static readonly nint SelRenderEncoder = MetalNative.Selector("renderCommandEncoderWithDescriptor:");
     private static readonly nint SelColorAttachments = MetalNative.Selector("colorAttachments");
     private static readonly nint SelDepthAttachment = MetalNative.Selector("depthAttachment");
     private static readonly nint SelStencilAttachment = MetalNative.Selector("stencilAttachment");
@@ -33,9 +32,6 @@ internal sealed partial class MetalRenderHost
     private static readonly nint SelTextureType = MetalNative.Selector("textureType");
     private static readonly nint SelSetLoadAction = MetalNative.Selector("setLoadAction:");
     private static readonly nint SelSetStoreAction = MetalNative.Selector("setStoreAction:");
-    private static readonly nint SelSetColorStoreAction = MetalNative.Selector("setColorStoreAction:atIndex:");
-    private static readonly nint SelSetDepthStoreAction = MetalNative.Selector("setDepthStoreAction:");
-    private static readonly nint SelSetStencilStoreAction = MetalNative.Selector("setStencilStoreAction:");
     private static readonly nint SelSetClearColor = MetalNative.Selector("setClearColor:");
     private static readonly nint SelSetClearDepth = MetalNative.Selector("setClearDepth:");
     private static readonly nint SelSetClearStencil = MetalNative.Selector("setClearStencil:");
@@ -43,69 +39,23 @@ internal sealed partial class MetalRenderHost
     private static readonly nint SelSetRenderTargetHeight = MetalNative.Selector("setRenderTargetHeight:");
     private static readonly nint SelSetRenderTargetArrayLength = MetalNative.Selector("setRenderTargetArrayLength:");
     private static readonly nint SelSetDefaultRasterSampleCount = MetalNative.Selector("setDefaultRasterSampleCount:");
-    private static readonly nint SelSetRenderPipelineState = MetalNative.Selector("setRenderPipelineState:");
-    private static readonly nint SelSetDepthStencilState = MetalNative.Selector("setDepthStencilState:");
-    private static readonly nint SelSetViewport = MetalNative.Selector("setViewport:");
-    private static readonly nint SelSetScissorRect = MetalNative.Selector("setScissorRect:");
-    private static readonly nint SelSetViewports = MetalNative.Selector("setViewports:count:");
-    private static readonly nint SelSetScissorRects = MetalNative.Selector("setScissorRects:count:");
 
     // The guest's viewport index is four bits wide, and Metal takes sixteen viewports.
     private const int ViewportSlotCount = 16;
-    private static readonly nint SelSetCullMode = MetalNative.Selector("setCullMode:");
-    private static readonly nint SelSetFrontFacingWinding = MetalNative.Selector("setFrontFacingWinding:");
-    private static readonly nint SelSetDepthClipMode = MetalNative.Selector("setDepthClipMode:");
-    private static readonly nint SelSetTriangleFillMode = MetalNative.Selector("setTriangleFillMode:");
-    private static readonly nint SelSetBlendColor = MetalNative.Selector("setBlendColorRed:green:blue:alpha:");
-    private static readonly nint SelSetDepthBias = MetalNative.Selector("setDepthBias:slopeScale:clamp:");
-    private static readonly nint SelSetDepthTestBounds = MetalNative.Selector("setDepthTestMinBound:maxBound:");
-    private static readonly nint SelSetStencilReferences =
-        MetalNative.Selector("setStencilFrontReferenceValue:backReferenceValue:");
-    private static readonly nint SelSetVertexBuffer = MetalNative.Selector("setVertexBuffer:offset:atIndex:");
-    private static readonly nint SelSetFragmentBuffer = MetalNative.Selector("setFragmentBuffer:offset:atIndex:");
-    private static readonly nint SelSetComputeBuffer = MetalNative.Selector("setBuffer:offset:atIndex:");
-    private static readonly nint SelSetComputePipelineState = MetalNative.Selector("setComputePipelineState:");
-    private static readonly nint SelUseResourceStages = MetalNative.Selector("useResource:usage:stages:");
-    private static readonly nint SelUseResourceUsage = MetalNative.Selector("useResource:usage:");
-    private static readonly nint SelDrawPrimitives =
-        MetalNative.Selector("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:");
-    private static readonly nint SelDrawIndexedPrimitives = MetalNative.Selector(
-        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:");
-    private static readonly nint SelDrawIndirect = MetalNative.Selector(
-        "drawPrimitives:indirectBuffer:indirectBufferOffset:");
-    private static readonly nint SelDrawIndexedIndirect = MetalNative.Selector(
-        "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:");
-    private static readonly nint SelDrawPatches = MetalNative.Selector(
-        "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:");
-    private static readonly nint SelDrawIndexedPatches = MetalNative.Selector(
-        "drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:" +
-        "controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:");
-    private static readonly nint SelSetTessellationFactorBuffer =
-        MetalNative.Selector("setTessellationFactorBuffer:offset:instanceStride:");
-    private static readonly nint SelSetVertexBytes = MetalNative.Selector("setVertexBytes:length:atIndex:");
-    private static readonly nint SelDrawMeshThreadgroups = MetalNative.Selector(
-        "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:");
-    private static readonly nint SelDispatchThreadgroups =
-        MetalNative.Selector("dispatchThreadgroups:threadsPerThreadgroup:");
-    private static readonly nint SelDispatchIndirect =
-        MetalNative.Selector("dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:");
-    private static readonly nint SelRenderMemoryBarrier =
-        MetalNative.Selector("memoryBarrierWithScope:afterStages:beforeStages:");
-    private static readonly nint SelComputeMemoryBarrier = MetalNative.Selector("memoryBarrierWithScope:");
 
     // The two encoders the host holds open across calls, and across worker passes when a
     // coalesced flush keeps the buffer open. The command buffer hands them back
     // autoreleased, so each is retained when opened and released once, right after
     // endEncoding (the command buffer keeps its own reference to what it recorded).
-    private nint _renderEncoder;
-    private nint _computeEncoder;
+    private MetalEncoder _renderEncoder;
+    private MetalEncoder _computeEncoder;
 
     /// <summary>Takes the host's own reference on an encoder it will hold in a field.</summary>
-    private static nint RetainEncoder(nint encoder)
+    private static MetalEncoder RetainEncoder(MetalEncoder encoder)
     {
-        if (encoder != 0)
+        if (!encoder.IsNull)
         {
-            MetalNative.SendVoid(encoder, SelRetain);
+            encoder.Retain();
         }
 
         return encoder;
@@ -135,10 +85,6 @@ internal sealed partial class MetalRenderHost
     internal EncoderOrderingMode EncoderOrdering { get; set; } =
         (EncoderOrderingMode)SharpEmu.HLE.Diagnostics.LiveSwitches.EncoderBarrier.Value;
 
-    private static readonly nint SelComputeWaitForFence = MetalNative.Selector("waitForFence:");
-    private static readonly nint SelComputeUpdateFence = MetalNative.Selector("updateFence:");
-    private static readonly nint SelRenderWaitForFence = MetalNative.Selector("waitForFence:beforeStages:");
-    private static readonly nint SelRenderUpdateFence = MetalNative.Selector("updateFence:afterStages:");
     private static readonly nint SelNewEncoderFence = MetalNative.Selector("newFence");
 
     private nint _encoderFence;
@@ -162,28 +108,28 @@ internal sealed partial class MetalRenderHost
     }
 
     // Right after a render or compute encoder is created, before anything is encoded into it.
-    private void WaitForPreviousEncoder(nint encoder, bool render)
+    private void WaitForPreviousEncoder(MetalEncoder encoder, bool render)
     {
-        if (EncoderOrdering != EncoderOrderingMode.Fence || encoder == 0)
+        if (EncoderOrdering != EncoderOrderingMode.Fence || encoder.IsNull)
         {
             return;
         }
 
         if (render)
         {
-            MetalV2Native.SendWaitForFence(encoder, SelRenderWaitForFence, EncoderFence(),
+            encoder.WaitForFence(EncoderFence(),
                 Mtl.RenderStageVertex | Mtl.RenderStageObject | Mtl.RenderStageMesh);
         }
         else
         {
-            MetalNative.SendVoid(encoder, SelComputeWaitForFence, EncoderFence());
+            encoder.WaitForFence(EncoderFence());
         }
     }
 
     // Right before a render, compute or blit encoder ends.
-    private void UpdateEncoderFence(nint encoder, bool render)
+    private void UpdateEncoderFence(MetalEncoder encoder, bool render)
     {
-        if (EncoderOrdering != EncoderOrderingMode.Fence || encoder == 0)
+        if (EncoderOrdering != EncoderOrderingMode.Fence || encoder.IsNull)
         {
             return;
         }
@@ -191,27 +137,27 @@ internal sealed partial class MetalRenderHost
         if (render)
         {
             // Same shape as waitForFence:beforeStages: (encoder, selector, fence, stages).
-            MetalV2Native.SendWaitForFence(encoder, SelRenderUpdateFence, EncoderFence(), Mtl.RenderStageFragment);
+            encoder.UpdateFence(EncoderFence(), Mtl.RenderStageFragment);
         }
         else
         {
             // Blit and compute encoders take the same updateFence: and waitForFence:.
-            MetalNative.SendVoid(encoder, SelComputeUpdateFence, EncoderFence());
+            encoder.UpdateFence(EncoderFence());
         }
 
         Interlocked.Increment(ref _encoderBarriers);
     }
 
-    void IMetalSubmissionContext.EncoderStarted(nint encoder, bool render) => WaitForPreviousEncoder(encoder, render);
+    void IMetalSubmissionContext.EncoderStarted(MetalEncoder encoder, bool render) => WaitForPreviousEncoder(encoder, render);
 
-    void IMetalSubmissionContext.EncoderEnding(nint encoder, bool render) => UpdateEncoderFence(encoder, render);
+    void IMetalSubmissionContext.EncoderEnding(MetalEncoder encoder, bool render) => UpdateEncoderFence(encoder, render);
 
-    private void EndAndReleaseEncoder(nint encoder, bool render)
+    private void EndAndReleaseEncoder(MetalEncoder encoder, bool render)
     {
         UpdateEncoderFence(encoder, render);
-        MetalNative.SendVoid(encoder, SelEndEncoding);
-        MetalNative.SendVoid(encoder, SelRelease);
-        if (EncoderOrdering == EncoderOrderingMode.Event && _commandBuffer != 0)
+        encoder.EndEncoding();
+        encoder.Release();
+        if (EncoderOrdering == EncoderOrderingMode.Event && !_commandBuffer.IsNull)
         {
             EncodeEventBarrier(_commandBuffer);
             Interlocked.Increment(ref _encoderBarriers);
@@ -539,7 +485,7 @@ internal sealed partial class MetalRenderHost
         bool depth,
         bool stencil)
     {
-        if (!_renderingActive || _renderEncoder == 0)
+        if (!_renderingActive || _renderEncoder.IsNull)
         {
             return;
         }
@@ -598,7 +544,7 @@ internal sealed partial class MetalRenderHost
     /// </summary>
     private bool CanContinuePass(in RenderingState state)
     {
-        if (!_renderingActive || _renderEncoder == 0 ||
+        if (!_renderingActive || _renderEncoder.IsNull ||
             state.ColorAttachmentCount != _renderingState.ColorAttachmentCount ||
             state.Width != _renderingState.Width || state.Height != _renderingState.Height ||
             state.Layers != _renderingState.Layers || state.Samples != _renderingState.Samples ||
@@ -672,9 +618,7 @@ internal sealed partial class MetalRenderHost
                     _passRealLayers[index],
                     _passWidths[index],
                     _passHeights[index]);
-            MetalV2Native.SendSetStoreActionAtIndex(
-                _renderEncoder,
-                SelSetColorStoreAction,
+            _renderEncoder.SetColorStoreAction(
                 discard ? Mtl.StoreActionDontCare : Mtl.StoreActionStore,
                 (nuint)index);
             if (discard)
@@ -692,9 +636,7 @@ internal sealed partial class MetalRenderHost
                 : _clearedDepth && NotedClearCoversAttachment(
                     _passDepthTexture, _passDepthRealLevel, _passDepthRealLayer,
                     _passDepthWidth, _passDepthHeight);
-            MetalV2Native.SendVoidValue(
-                _renderEncoder,
-                SelSetDepthStoreAction,
+            _renderEncoder.SetDepthStoreAction(
                 discard ? Mtl.StoreActionDontCare : Mtl.StoreActionStore);
             if (discard)
             {
@@ -709,9 +651,7 @@ internal sealed partial class MetalRenderHost
                 : _clearedStencil && NotedClearCoversAttachment(
                     _passDepthTexture, _passDepthRealLevel, _passDepthRealLayer,
                     _passDepthWidth, _passDepthHeight);
-            MetalV2Native.SendVoidValue(
-                _renderEncoder,
-                SelSetStencilStoreAction,
+            _renderEncoder.SetStencilStoreAction(
                 discard ? Mtl.StoreActionDontCare : Mtl.StoreActionStore);
             if (discard)
             {
@@ -867,7 +807,7 @@ internal sealed partial class MetalRenderHost
         var draw = new MetalPassLoads.Draw(
             positions,
             entry.PrimitiveType,
-            entry.RectangleStates is not null,
+            entry.RectangleList,
             vertexCount,
             firstVertex,
             entry.CullMode == Mtl.CullModeNone,
@@ -1031,10 +971,13 @@ internal sealed partial class MetalRenderHost
         _upcomingDraw = default;
         var launch = _requestedLaunch;
         _requestedLaunch = null;
+        // Metal 4's encoders have no tessellator: a pass that draws patches is encoded by the classic API, in the command
+        // buffer's order. The draws that follow stay in it, whatever they draw.
+        var classicPass = _queue.IsMetal4 && upcoming is { Tessellated: true };
         // An attachment still waiting for its upload was not the open pass's target when
         // that pass began, so the pass cannot be continued: it is resolved below instead.
         var keepsPass = !foldedClear && _pendingClears.Count == 0 && !_imageCache.HasDeferredRefreshes &&
-            !SamplesFoldedDepthClear(in state);
+            !SamplesFoldedDepthClear(in state) && !(classicPass && _renderEncoder.IsMetal4);
         var continues = keepsPass && scratchMask == _passScratchMask && CanContinuePass(in state);
         if (continues && _openUnion is not null)
         {
@@ -1096,7 +1039,7 @@ internal sealed partial class MetalRenderHost
 
             PassProfileNoteEnd(clears ? "clear" : "target");
         }
-        else if (_computeEncoder != 0)
+        else if (!_computeEncoder.IsNull)
         {
             PassProfileNoteEnd("render");
         }
@@ -1157,9 +1100,7 @@ internal sealed partial class MetalRenderHost
             BeginMixedColor(commandBuffer, in opening);
         }
 
-        var descriptor = MetalNative.Send(
-            MetalNative.Send(MetalNative.Class("MTLRenderPassDescriptor"), MetalNative.Selector("alloc")),
-            MetalNative.Selector("init"));
+        var descriptor = _queue.NewRenderPass(classicPass);
         if (descriptor == 0)
         {
             throw Fatal("A Metal render pass descriptor could not be created.");
@@ -1311,20 +1252,17 @@ internal sealed partial class MetalRenderHost
                 EncodeTinyPassProbe(commandBuffer);
             }
 
-            if (PassProfileEnabled)
-            {
-                PassProfileAttachRender(descriptor);
-            }
-
+            var times = PassProfileEnabled ? PassProfileRender(sampled: !classicPass) : default;
             NativeOcclusionAttach(descriptor);
             OcclusionAuditAttach(descriptor);
-            _renderEncoder = RetainEncoder(MetalNative.Send(commandBuffer, SelRenderEncoder, descriptor));
+            _renderEncoder = RetainEncoder(
+                (classicPass ? new MetalCommandBuffer(commandBuffer.ClassicHandle) : commandBuffer).RenderEncoder(descriptor, times));
             MetalMemoryTelemetry.RenderEncoders.Add();
             if (EncoderStatusEnabled)
             {
                 LabelEncoder(_renderEncoder, $"render {opening.Width}x{opening.Height}");
             }
-            if (_renderEncoder == 0)
+            if (_renderEncoder.IsNull)
             {
                 throw Fatal(
                     $"A Metal render command encoder could not be created: colors={opening.ColorAttachmentCount} " +
@@ -1464,7 +1402,7 @@ internal sealed partial class MetalRenderHost
         }
 
         var ending = _renderingState;
-        if (_renderEncoder != 0)
+        if (!_renderEncoder.IsNull)
         {
             if (MetalV2Diagnostics.DeferStoreActions)
             {
@@ -1473,7 +1411,7 @@ internal sealed partial class MetalRenderHost
 
             OcclusionAuditClose();
             EndAndReleaseEncoder(_renderEncoder, render: true);
-            _renderEncoder = 0;
+            _renderEncoder = default;
             _openPassAttachmentBytes = 0;
             _passScratchMask = 0;
             // The fills the pass held land right behind it (MetalRenderHost.DeferredFills.cs).
@@ -1532,28 +1470,28 @@ internal sealed partial class MetalRenderHost
 
     private void EndComputeEncoder()
     {
-        if (_computeEncoder == 0)
+        if (_computeEncoder.IsNull)
         {
             return;
         }
 
         _transferSharesCompute = false;
         EndAndReleaseEncoder(_computeEncoder, render: false);
-        _computeEncoder = 0;
+        _computeEncoder = default;
         _boundComputePipeline = 0;
         PassProfileClose();
         SnapshotComputeStorage();
     }
 
-    internal nint EnsureComputeEncoder() => EnsureComputeEncoder(materializeClears: true);
+    internal MetalEncoder EnsureComputeEncoder() => EnsureComputeEncoder(materializeClears: true);
 
     // materializeClears false: for a transfer that touches no texture, which leaves the clears still waiting for the
     // pass that absorbs them, as BeginTransfer does for one.
-    private nint EnsureComputeEncoder(bool materializeClears)
+    private MetalEncoder EnsureComputeEncoder(bool materializeClears)
     {
         NoteRecordedWork();
         var foldAtOpen = false;
-        if (_computeEncoder == 0)
+        if (_computeEncoder.IsNull)
         {
             if (_renderingActive)
             {
@@ -1584,20 +1522,20 @@ internal sealed partial class MetalRenderHost
             MaterializePendingClearsForCompute();
         }
 
-        if (_computeEncoder != 0)
+        if (!_computeEncoder.IsNull)
         {
             return _computeEncoder;
         }
 
         var computeBuffer = EnsureCommandBuffer();
-        _computeEncoder = PassProfileEnabled ? PassProfileComputeEncoder(computeBuffer) : 0;
+        _computeEncoder = PassProfileEnabled ? PassProfileComputeEncoder(computeBuffer) : default;
         _computeEncoderConcurrent = false;
-        if (_computeEncoder == 0)
+        if (_computeEncoder.IsNull)
         {
             _computeEncoderConcurrent = _concurrentDispatchSeen;
             _computeEncoder = _computeEncoderConcurrent
-                ? MetalNative.Send(computeBuffer, SelComputeEncoderWithDispatchType, DispatchTypeConcurrent)
-                : MetalNative.Send(computeBuffer, SelComputeEncoder);
+                ? computeBuffer.ComputeEncoderWithDispatchType(DispatchTypeConcurrent)
+                : computeBuffer.ComputeEncoder();
             MetalMemoryTelemetry.ComputeEncoders.Add();
         }
 
@@ -1606,7 +1544,7 @@ internal sealed partial class MetalRenderHost
         RetainEncoder(_computeEncoder);
         LabelEncoder(_computeEncoder, "compute");
 
-        if (_computeEncoder == 0)
+        if (_computeEncoder.IsNull)
         {
             throw Fatal("A Metal compute command encoder could not be created.");
         }
@@ -1638,7 +1576,7 @@ internal sealed partial class MetalRenderHost
     // An encoder opened again after the pipeline was bound has no pipeline state. The bound
     // dispatch's pipeline binds the state BindPipeline chose for its buffer words (the
     // variant, once built; MetalRenderHost.BufferWordVariants), any other its generic state.
-    private void EnsureComputePipelineState(nint encoder, MetalPipelineEntry entry)
+    private void EnsureComputePipelineState(MetalEncoder encoder, MetalPipelineEntry entry)
     {
         UsePipelineState(entry);
         if (_boundComputePipeline == 0)
@@ -1652,7 +1590,7 @@ internal sealed partial class MetalRenderHost
             : entry.State;
         if (_boundComputePipeline != state)
         {
-            MetalNative.SendVoid(encoder, SelSetComputePipelineState, state);
+            encoder.SetComputePipelineState(state);
             _boundComputePipeline = state;
             SignpostPipeline(encoder, entry);
         }
@@ -1756,7 +1694,7 @@ internal sealed partial class MetalRenderHost
     private void ApplyGraphicsState()
     {
         using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.GraphicsStateApply);
-        if (_renderEncoder == 0)
+        if (_renderEncoder.IsNull)
         {
             throw Fatal("A draw has no open Metal render encoder.");
         }
@@ -1766,8 +1704,7 @@ internal sealed partial class MetalRenderHost
         var entryChanged = !ReferenceEquals(_boundGraphicsPipeline, entry);
         if (entryChanged)
         {
-            // Every later draw of this encoder with the entry (its rectangle states too) is
-            // in the same command buffer.
+            // Every later draw of this encoder with the entry is in the same command buffer.
             UsePipelineState(entry);
         }
 
@@ -1775,20 +1712,19 @@ internal sealed partial class MetalRenderHost
         var renderState = GraphicsStateOf(entry);
         if (entryChanged)
         {
-            MetalNative.SendVoid(_renderEncoder, SelSetRenderPipelineState, renderState);
+            _renderEncoder.SetRenderPipelineState(renderState);
             _boundRenderState = renderState;
             SignpostPipeline(_renderEncoder, entry);
-            MetalV2Native.SendVoidValue(
-                _renderEncoder, SelSetCullMode, (nuint)(MetalV2Diagnostics.IgnoreCulling ? Mtl.CullModeNone : entry.CullMode));
-            MetalV2Native.SendVoidValue(_renderEncoder, SelSetFrontFacingWinding, (nuint)entry.Winding);
-            MetalV2Native.SendVoidValue(_renderEncoder, SelSetDepthClipMode, (nuint)entry.DepthClipMode);
-            MetalV2Native.SendVoidValue(_renderEncoder, SelSetTriangleFillMode, (nuint)entry.FillMode);
+            _renderEncoder.SetCullMode((nuint)(MetalV2Diagnostics.IgnoreCulling ? Mtl.CullModeNone : entry.CullMode));
+            _renderEncoder.SetFrontFacingWinding((nuint)entry.Winding);
+            _renderEncoder.SetDepthClipMode((nuint)entry.DepthClipMode);
+            _renderEncoder.SetTriangleFillMode((nuint)entry.FillMode);
             _boundGraphicsPipeline = entry;
         }
         else if (entry.BufferWordVariants is not null && _boundRenderState != renderState)
         {
             // The same entry, another layout: its variant (or the generic state) in place of the last.
-            MetalNative.SendVoid(_renderEncoder, SelSetRenderPipelineState, renderState);
+            _renderEncoder.SetRenderPipelineState(renderState);
             _boundRenderState = renderState;
         }
 
@@ -1808,7 +1744,7 @@ internal sealed partial class MetalRenderHost
 
         if (_boundDepthStencilState != depthStencilState)
         {
-            MetalNative.SendVoid(_renderEncoder, SelSetDepthStencilState, depthStencilState);
+            _renderEncoder.SetDepthStencilState(depthStencilState);
             _boundDepthStencilState = depthStencilState;
         }
 
@@ -1818,9 +1754,7 @@ internal sealed partial class MetalRenderHost
         if (_boundBlendRed != _dynamicState.BlendRed || _boundBlendGreen != _dynamicState.BlendGreen ||
             _boundBlendBlue != _dynamicState.BlendBlue || _boundBlendAlpha != _dynamicState.BlendAlpha)
         {
-            MetalNative.SendVoidBlendColor(
-                _renderEncoder,
-                SelSetBlendColor,
+            _renderEncoder.SetBlendColor(
                 _dynamicState.BlendRed,
                 _dynamicState.BlendGreen,
                 _dynamicState.BlendBlue,
@@ -1853,9 +1787,7 @@ internal sealed partial class MetalRenderHost
             (_boundStencilFront != _dynamicState.FrontStencil.Reference ||
                 _boundStencilBack != _dynamicState.BackStencil.Reference))
         {
-            MetalV2Native.SendStencilReferences(
-                _renderEncoder,
-                SelSetStencilReferences,
+            _renderEncoder.SetStencilReferences(
                 _dynamicState.FrontStencil.Reference,
                 _dynamicState.BackStencil.Reference);
             _boundStencilFront = _dynamicState.FrontStencil.Reference;
@@ -1870,10 +1802,7 @@ internal sealed partial class MetalRenderHost
                 continue;
             }
 
-            MetalNative.SendSetBuffer(
-                _renderEncoder,
-                SelSetVertexBuffer,
-                _vertexBuffers[index],
+            _renderEncoder.SetBuffer(MetalStage.Vertex, _vertexBuffers[index],
                 (nuint)_vertexOffsets[index],
                 (nuint)(VertexBufferSlotBase + index));
             _boundVertexBuffers[index] = _vertexBuffers[index];
@@ -1887,19 +1816,19 @@ internal sealed partial class MetalRenderHost
     {
         if (_boundBiasConstant != constant || _boundBiasSlope != slope || _boundBiasClamp != clamp)
         {
-            MetalV2Native.SendDepthBias(_renderEncoder, SelSetDepthBias, constant, slope, clamp);
+            _renderEncoder.SetDepthBias(constant, slope, clamp);
             _boundBiasConstant = constant;
             _boundBiasSlope = slope;
             _boundBiasClamp = clamp;
         }
     }
 
-    // Whether the pipeline's rasterizer sees triangles (a rectangle list's patches tessellate
-    // to triangles), the only primitives with a facing.
+    // Whether the pipeline's rasterizer sees triangles (a rectangle list is drawn as them), the
+    // only primitives with a facing.
     private static bool RasterizesTriangles(MetalPipelineEntry entry) =>
         entry.Mesh is { } mesh
             ? mesh.Topology == Gen5MslMeshTopology.Triangle
-            : entry.RectangleStates is not null ||
+            : entry.RectangleList ||
                 entry.PrimitiveType is Mtl.PrimitiveTriangle or Mtl.PrimitiveTriangleStrip;
 
     // How many times the draw is sent: twice when its front and back faces take different
@@ -1916,7 +1845,7 @@ internal sealed partial class MetalRenderHost
             return 1;
         }
 
-        if (entry.RectangleStates is not null)
+        if (entry.RectangleList)
         {
             throw Fatal(
                 "A rectangle list's front and back faces take different polygon offsets, and a rectangle's facing is not " +
@@ -1936,7 +1865,7 @@ internal sealed partial class MetalRenderHost
     // Sets the cull and the bias of one pass of a draw split by facing (pass 0: front faces).
     private void SelectFacePass(int pass)
     {
-        MetalV2Native.SendVoidValue(_renderEncoder, SelSetCullMode, (nuint)(pass == 0 ? Mtl.CullModeBack : Mtl.CullModeFront));
+        _renderEncoder.SetCullMode((nuint)(pass == 0 ? Mtl.CullModeBack : Mtl.CullModeFront));
         if (pass == 0)
         {
             SetDepthBias(_dynamicState.DepthBiasConstantFactor, _dynamicState.DepthBiasSlopeFactor, _dynamicState.DepthBiasClamp);
@@ -1952,7 +1881,7 @@ internal sealed partial class MetalRenderHost
     {
         if (passes > 1)
         {
-            MetalV2Native.SendVoidValue(_renderEncoder, SelSetCullMode, (nuint)entry.CullMode);
+            _renderEncoder.SetCullMode((nuint)entry.CullMode);
         }
     }
 
@@ -2022,8 +1951,8 @@ internal sealed partial class MetalRenderHost
         _boundScissor = scissorRect;
         if (!allSlots)
         {
-            MetalNative.SendVoidViewport(_renderEncoder, SelSetViewport, viewport);
-            MetalNative.SendVoidScissor(_renderEncoder, SelSetScissorRect, scissorRect);
+            _renderEncoder.SetViewport(viewport);
+            _renderEncoder.SetScissorRect(scissorRect);
             return;
         }
 
@@ -2041,8 +1970,8 @@ internal sealed partial class MetalRenderHost
                 scissors[index] = scissorRect;
             }
 
-            MetalV2Native.SendVoidArray(_renderEncoder, SelSetViewports, (nint)viewports, ViewportSlotCount);
-            MetalV2Native.SendVoidArray(_renderEncoder, SelSetScissorRects, (nint)scissors, ViewportSlotCount);
+            _renderEncoder.SetViewports((nint)viewports, ViewportSlotCount);
+            _renderEncoder.SetScissorRects((nint)scissors, ViewportSlotCount);
         }
     }
 
@@ -2063,9 +1992,9 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        if (entry.RectangleStates is not null)
+        if (entry.RectangleList)
         {
-            DrawRectangles(entry, vertexCount, instanceCount, firstInstance, indexed: false, firstVertex, 0, 0);
+            DrawRectangles(vertexCount, instanceCount, firstInstance, indexed: false, firstVertex, 0, 0);
             CountDraw(started);
             ProfileWork(entry, "draw-rectangles", WorkShape.Vertices(vertexCount, instanceCount));
             return;
@@ -2087,9 +2016,7 @@ internal sealed partial class MetalRenderHost
                 SelectFacePass(pass);
             }
 
-            MetalV2Native.SendDrawPrimitivesBaseInstance(
-                _renderEncoder,
-                SelDrawPrimitives,
+            _renderEncoder.DrawInstanced(
                 entry.PrimitiveType,
                 firstVertex,
                 vertexCount,
@@ -2097,8 +2024,7 @@ internal sealed partial class MetalRenderHost
                 firstInstance);
             for (var repeat = 1; _tinyPass && repeat < PpRepeat; repeat++)
             {
-                MetalV2Native.SendDrawPrimitivesBaseInstance(
-                    _renderEncoder, SelDrawPrimitives, entry.PrimitiveType, firstVertex, vertexCount,
+                _renderEncoder.DrawInstanced(entry.PrimitiveType, firstVertex, vertexCount,
                     Math.Max(instanceCount, 1), firstInstance);
             }
         }
@@ -2131,9 +2057,9 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        if (entry.RectangleStates is not null)
+        if (entry.RectangleList)
         {
-            DrawRectangles(entry, indexCount, instanceCount, firstInstance, indexed: true, 0, firstIndex, vertexOffset);
+            DrawRectangles(indexCount, instanceCount, firstInstance, indexed: true, 0, firstIndex, vertexOffset);
             CountDraw(started);
             ProfileWork(entry, "draw-indexed-rectangles", WorkShape.Indices(indexCount, instanceCount));
             return;
@@ -2156,9 +2082,7 @@ internal sealed partial class MetalRenderHost
                 SelectFacePass(pass);
             }
 
-            MetalV2Native.SendDrawIndexedBaseVertex(
-                _renderEncoder,
-                SelDrawIndexedPrimitives,
+            _renderEncoder.DrawIndexed(
                 entry.PrimitiveType,
                 indexCount,
                 _indexType,
@@ -2169,8 +2093,7 @@ internal sealed partial class MetalRenderHost
                 firstInstance);
             for (var repeat = 1; _tinyPass && repeat < PpRepeat; repeat++)
             {
-                MetalV2Native.SendDrawIndexedBaseVertex(
-                    _renderEncoder, SelDrawIndexedPrimitives, entry.PrimitiveType, indexCount, _indexType, _indexBuffer,
+                _renderEncoder.DrawIndexed(entry.PrimitiveType, indexCount, _indexType, _indexBuffer,
                     (nuint)(_indexOffset + (firstIndex * indexBytes)), Math.Max(instanceCount, 1), vertexOffset,
                     firstInstance);
             }
@@ -2201,7 +2124,7 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        if (entry.RectangleStates is not null)
+        if (entry.RectangleList)
         {
             DrawRectanglesIndirect(entry, UnguardedRecord(arguments));
             CountDraw(started);
@@ -2222,9 +2145,7 @@ internal sealed partial class MetalRenderHost
                 SelectFacePass(pass);
             }
 
-            MetalV2Native.SendDrawIndirect(
-                _renderEncoder,
-                SelDrawIndirect,
+            _renderEncoder.DrawIndirect(
                 entry.PrimitiveType,
                 (nint)arguments.Handle,
                 (nuint)arguments.Offset);
@@ -2250,8 +2171,7 @@ internal sealed partial class MetalRenderHost
         var firstIndex = BitConverter.ToUInt32(bytes, 8);
         var vertexOffset = BitConverter.ToInt32(bytes, 12);
         var indexBytes = _indexType == Mtl.IndexTypeUInt32 ? 4UL : 2UL;
-        MetalV2Native.SendDrawIndexedBaseVertex(
-            _renderEncoder, SelDrawIndexedPrimitives, entry.PrimitiveType, indexCount, _indexType, _indexBuffer,
+        _renderEncoder.DrawIndexed(entry.PrimitiveType, indexCount, _indexType, _indexBuffer,
             (nuint)(_indexOffset + (firstIndex * indexBytes)), instances, vertexOffset, 0);
         return true;
     }
@@ -2333,7 +2253,7 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        if (entry.RectangleStates is not null)
+        if (entry.RectangleList)
         {
             // TakesIndirectIndexedRectangleListArguments let it through: the pass builds its
             // patch draw from the record (MetalRenderHost.RectangleRebase.cs).
@@ -2363,9 +2283,7 @@ internal sealed partial class MetalRenderHost
                 SelectFacePass(pass);
             }
 
-            MetalV2Native.SendDrawIndexedIndirect(
-                _renderEncoder,
-                SelDrawIndexedIndirect,
+            _renderEncoder.DrawIndexedIndirect(
                 entry.PrimitiveType,
                 _indexType,
                 _indexBuffer,
@@ -2435,9 +2353,7 @@ internal sealed partial class MetalRenderHost
         ApplyStageBindings(graphics: false);
         ApplyHullLaunch(encoder);
         OrderGuestDispatch(encoder);
-        MetalNative.SendDispatch(
-            encoder,
-            SelDispatchThreadgroups,
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = Math.Max(groupsX, 1), Height = Math.Max(groupsY, 1), Depth = Math.Max(groupsZ, 1) },
             entry.ThreadsPerThreadgroup);
         CountDraw(started);
@@ -2587,9 +2503,7 @@ internal sealed partial class MetalRenderHost
         EnsureComputePipelineState(encoder, entry);
         ApplyStageBindings(graphics: false);
         OrderGuestDispatch(encoder);
-        MetalV2Native.SendDispatchIndirect(
-            encoder,
-            SelDispatchIndirect,
+        encoder.DispatchIndirect(
             groups.Buffer,
             (nuint)groups.Offset,
             entry.ThreadsPerThreadgroup);
@@ -2607,14 +2521,11 @@ internal sealed partial class MetalRenderHost
         CommitAfterWrittenGuestViews();
     }
 
-    // A rectangle list: one three-control-point patch per rectangle, through the vertex
-    // program's post-tessellation form (Gen5MslRectangleList), which returns the four
-    // corners with the fourth derived from the other three's outputs. Metal's patch draws
-    // take no base vertex, so the per-vertex buffers are rebound at the first vertex (or
-    // the indexed draw's vertex offset) and the program gets the same vertex indices
-    // through the draw block.
+    // A rectangle list: two triangles per rectangle, through the vertex program's rectangle-list
+    // form (Gen5MslRectangleList), which returns the four corners with the fourth derived from the
+    // other three's outputs. The form reads the guest's vertices itself, from the buffers bound for
+    // the draw: the draw block says which, so nothing is rebound at the first vertex or offset.
     private void DrawRectangles(
-        MetalPipelineEntry entry,
         uint count,
         uint instanceCount,
         uint firstInstance,
@@ -2623,58 +2534,24 @@ internal sealed partial class MetalRenderHost
         uint firstIndex,
         int vertexOffset)
     {
-        var patches = MetalV2Formats.RectanglePatchCount(count);
-        if (patches == 0)
+        var rectangles = MetalV2Formats.RectangleCount(count);
+        if (rectangles == 0)
         {
             return;
-        }
-
-        var index32 = _indexType == Mtl.IndexTypeUInt32;
-        var state = RectangleState(entry, indexed ? index32 ? 2 : 1 : 0);
-        if (_boundRenderState != state)
-        {
-            MetalNative.SendVoid(_renderEncoder, SelSetRenderPipelineState, state);
-            _boundRenderState = state;
-        }
-
-        var vertexBase = indexed ? vertexOffset : (long)firstVertex;
-        var strides = entry.RectangleVertexStrides!;
-        for (var binding = 0; vertexBase != 0 && binding < Math.Min(strides.Length, _vertexBufferCount); binding++)
-        {
-            if (strides[binding] == 0)
-            {
-                continue;
-            }
-
-            var offset = (long)_vertexOffsets[binding] + (vertexBase * strides[binding]);
-            if (offset < 0)
-            {
-                throw Fatal(
-                    $"A rectangle list's vertex offset reaches before its vertex buffer: binding={binding} " +
-                    $"offset={_vertexOffsets[binding]} stride={strides[binding]} base={vertexBase}.");
-            }
-
-            MetalNative.SendSetBuffer(
-                _renderEncoder, SelSetVertexBuffer, _vertexBuffers[binding], (nuint)offset, (nuint)(VertexBufferSlotBase + binding));
-            _boundVertexBuffers[binding] = _vertexBuffers[binding];
-            _boundVertexOffsets[binding] = (ulong)offset;
         }
 
         // vertex_base, vertex_offset, index_type, first_index, base_vertex; see Gen5RectDraw.
         Span<uint> block = stackalloc uint[(int)(Gen5MslRectangleList.DrawInfoByteSize / sizeof(uint))];
         block[0] = indexed ? 0 : firstVertex;
         block[1] = unchecked((uint)vertexOffset);
-        block[2] = indexed ? index32 ? 2u : 1u : 0u;
+        block[2] = indexed ? _indexType == Mtl.IndexTypeUInt32 ? 2u : 1u : 0u;
         block[3] = indexed ? firstIndex : 0;
         block[4] = indexed ? unchecked((uint)vertexOffset) : firstVertex;
         unsafe
         {
             fixed (uint* words = block)
             {
-                MetalV2Native.SendSetBytes(
-                    _renderEncoder,
-                    SelSetVertexBytes,
-                    (nint)words,
+                _renderEncoder.SetBytes(MetalStage.Vertex, (nint)words,
                     Gen5MslRectangleList.DrawInfoByteSize,
                     Gen5MslRectangleList.DrawInfoBufferIndex);
             }
@@ -2682,47 +2559,20 @@ internal sealed partial class MetalRenderHost
 
         // The index slot is read as a dword stream and must be bound even for an
         // automatic draw; the null buffer serves when the draw has no index buffer.
-        MetalNative.SendSetBuffer(
-            _renderEncoder,
-            SelSetVertexBuffer,
-            indexed ? _indexBuffer : _guestMemory.NullBuffer,
+        _renderEncoder.SetBuffer(MetalStage.Vertex, indexed ? _indexBuffer : _guestMemory.NullBuffer,
             indexed ? (nuint)_indexOffset : 0,
             Gen5MslRectangleList.IndexBufferIndex);
-        // Both slots are vertex-buffer slots another pipeline may use; forget them.
+        ForgetRectangleSlots();
+        _renderEncoder.DrawInstanced(
+            Mtl.PrimitiveTriangle, 0, (nuint)rectangles * Gen5MslRectangleList.DrawnVerticesPerRectangle,
+            Math.Max(instanceCount, 1), firstInstance);
+    }
+
+    // The draw block's and the index buffer's slots are vertex-buffer slots another pipeline may use.
+    private void ForgetRectangleSlots()
+    {
         _boundVertexBuffers[Gen5MslRectangleList.IndexBufferIndex - VertexBufferSlotBase] = -1;
         _boundVertexBuffers[Gen5MslRectangleList.DrawInfoBufferIndex - VertexBufferSlotBase] = -1;
-
-        // MTLQuadTessellationFactorsHalf: four edge and two inside factors, all 1.0.
-        var factors = _guestMemory.Allocate(6 * sizeof(ushort), 256, out var factorBytes);
-        System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(factorBytes).Fill(0x3C00);
-        MetalNative.SendSetBuffer(_renderEncoder, SelSetTessellationFactorBuffer, factors.Buffer, (nuint)factors.Offset, 0);
-        if (!indexed)
-        {
-            MetalV2Native.SendDrawPatches(
-                _renderEncoder,
-                SelDrawPatches,
-                Gen5MslRectangleList.VerticesPerRectangle,
-                0,
-                patches,
-                0,
-                0,
-                Math.Max(instanceCount, 1),
-                firstInstance);
-            return;
-        }
-
-        MetalV2Native.SendDrawIndexedPatches(
-            _renderEncoder,
-            SelDrawIndexedPatches,
-            Gen5MslRectangleList.VerticesPerRectangle,
-            0,
-            patches,
-            0,
-            0,
-            _indexBuffer,
-            (nuint)(_indexOffset + (firstIndex * (index32 ? 4UL : 2UL))),
-            Math.Max(instanceCount, 1),
-            firstInstance);
     }
 
     // One NGG subgroup per threadgroup, one instance per grid row. The counts the
@@ -2778,29 +2628,23 @@ internal sealed partial class MetalRenderHost
             words[18] = meshlets.PrimitiveBase;
         }
 
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetMeshBuffer, drawInfo.Buffer, (nuint)drawInfo.Offset, (nuint)mesh.DrawInfoBufferIndex);
+        _renderEncoder.SetBuffer(MetalStage.Mesh, drawInfo.Buffer, (nuint)drawInfo.Offset, (nuint)mesh.DrawInfoBufferIndex);
         // The index slot is read as a dword stream and must be bound even for an
         // automatic draw; the null buffer serves when the draw has no index buffer.
         var indexBuffer = indexed && _indexBuffer != 0 ? _indexBuffer : _guestMemory.NullBuffer;
         var indexOffset = indexed && _indexBuffer != 0 ? _indexOffset : 0;
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetMeshBuffer, indexBuffer, (nuint)indexOffset, (nuint)mesh.IndexBufferIndex);
+        _renderEncoder.SetBuffer(MetalStage.Mesh, indexBuffer, (nuint)indexOffset, (nuint)mesh.IndexBufferIndex);
         if (!mesh.HasGeometryHalf)
         {
             // Always bound, like the index slot: the null buffer when no meshlets are used.
-            MetalNative.SendSetBuffer(
-                _renderEncoder,
-                SelSetMeshBuffer,
-                useMeshlets ? meshlets.Buffer : _guestMemory.NullBuffer,
+            _renderEncoder.SetBuffer(MetalStage.Mesh, useMeshlets ? meshlets.Buffer : _guestMemory.NullBuffer,
                 0,
                 Gen5MslMeshInfo.MeshletBufferIndex);
         }
 
         if (mesh.DeviceLds)
         {
-            MetalNative.SendSetBuffer(
-                _renderEncoder, SelSetMeshBuffer, _guestMemory.MeshLdsPool, 0, Gen5MslMeshInfo.LdsPoolBufferIndex);
+            _renderEncoder.SetBuffer(MetalStage.Mesh, _guestMemory.MeshLdsPool, 0, Gen5MslMeshInfo.LdsPoolBufferIndex);
         }
 
         if (PassProfileEnabled)
@@ -2817,9 +2661,7 @@ internal sealed partial class MetalRenderHost
                 SelectFacePass(pass);
             }
 
-            MetalNative.SendDrawMesh(
-                _renderEncoder,
-                SelDrawMeshThreadgroups,
+            _renderEncoder.DrawMesh(
                 new MtlSize { Width = subgroups, Height = instanceCount, Depth = 1 },
                 new MtlSize { Width = 1, Height = 1, Depth = 1 },
                 new MtlSize { Width = Math.Max(mesh.ThreadsPerThreadgroup, 1), Height = 1, Depth = 1 });
@@ -2995,7 +2837,7 @@ internal sealed partial class MetalRenderHost
     public bool ReusesTargetsAcrossPrograms => DrawScopeEnabled;
 
     public DrawScopeToken DrawScope =>
-        DrawScopeEnabled && _renderingActive && _renderEncoder != 0 && !_imageCache.HasDeferredRefreshes
+        DrawScopeEnabled && _renderingActive && !_renderEncoder.IsNull && !_imageCache.HasDeferredRefreshes
             ? new DrawScopeToken(_renderPassScope, (ulong)_imageCache.Epochs.Binding, _imageCache.ImageSetVersion)
             : default;
 
@@ -3026,7 +2868,7 @@ internal sealed partial class MetalRenderHost
 
     private bool DeferComputeBarrier()
     {
-        if (!_computeEncoderConcurrent || _renderEncoder != 0 || _computeEncoder == 0)
+        if (!_computeEncoderConcurrent || !_renderEncoder.IsNull || _computeEncoder.IsNull)
         {
             return false;
         }
@@ -3035,7 +2877,7 @@ internal sealed partial class MetalRenderHost
         return true;
     }
 
-    private void OrderGuestDispatch(nint encoder)
+    private void OrderGuestDispatch(MetalEncoder encoder)
     {
         if (!_computeEncoderConcurrent || !_nextDispatchMayOverlap)
         {
@@ -3057,8 +2899,7 @@ internal sealed partial class MetalRenderHost
             else
             {
                 _concurrentComputeBarriers++;
-                MetalV2Native.SendMemoryBarrierScope(
-                    encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
+                encoder.MemoryBarrier(Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
             }
         }
 
@@ -3071,11 +2912,9 @@ internal sealed partial class MetalRenderHost
     private void RecordMemoryBarrier(nuint afterStages,
         nuint scope = Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures | Mtl.BarrierScopeRenderTargets)
     {
-        if (_renderEncoder != 0)
+        if (!_renderEncoder.IsNull)
         {
-            MetalV2Native.SendMemoryBarrierStages(
-                _renderEncoder,
-                SelRenderMemoryBarrier,
+            _renderEncoder.MemoryBarrier(
                 scope,
                 afterStages,
                 Mtl.RenderStageVertex | Mtl.RenderStageFragment);
@@ -3084,7 +2923,7 @@ internal sealed partial class MetalRenderHost
 
         // A serial compute encoder orders its dispatches already, and Metal ignores the barrier
         // there (MetalV2Diagnostics.SkipSerialComputeBarriers); a concurrent one needs it.
-        if (_computeEncoder != 0 && (_computeEncoderConcurrent || !MetalV2Diagnostics.SkipSerialComputeBarriers))
+        if (!_computeEncoder.IsNull && (_computeEncoderConcurrent || !MetalV2Diagnostics.SkipSerialComputeBarriers))
         {
             _computeBarrierPending = false;
             if (_computeEncoderConcurrent)
@@ -3095,8 +2934,7 @@ internal sealed partial class MetalRenderHost
             // A compute encoder has no render targets to order against, and Metal
             // rejects a scope that names them: validation fails the assertion rather
             // than ignoring the bit, which ends the process.
-            MetalV2Native.SendMemoryBarrierScope(
-                _computeEncoder, SelComputeMemoryBarrier, scope & ~Mtl.BarrierScopeRenderTargets);
+            _computeEncoder.MemoryBarrier(scope & ~Mtl.BarrierScopeRenderTargets);
         }
     }
 
@@ -3132,7 +2970,7 @@ internal sealed partial class MetalRenderHost
 
     private void EmitOrderedGlobalBarrier()
     {
-        if (_renderEncoder != 0 && MetalV2Diagnostics.ElideGlobalBarriers)
+        if (!_renderEncoder.IsNull && MetalV2Diagnostics.ElideGlobalBarriers)
         {
             // What the guest's flush or invalidate must make visible to later work in this pass
             // is shader stores; the executor has ordered every one but those it reports here.
@@ -3151,7 +2989,7 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        if (_renderEncoder != 0 || _computeEncoder != 0)
+        if (!_renderEncoder.IsNull || !_computeEncoder.IsNull)
         {
             RecordMemoryBarrier();
             return;
@@ -3300,9 +3138,7 @@ internal sealed partial class MetalRenderHost
         NoteClearAboutToBeEncoded(texture, in range, width, height, clearDepth, clearStencil);
         var context = ((IMetalImageCacheOwner)this).BeginTransfer(MetalTransferCause.DepthClear, texture);
         var commandBuffer = context.CommandBuffer;
-        var descriptor = MetalNative.Send(
-            MetalNative.Send(MetalNative.Class("MTLRenderPassDescriptor"), MetalNative.Selector("alloc")),
-            MetalNative.Selector("init"));
+        var descriptor = _queue.NewRenderPass();
         try
         {
             if (clearDepth && MetalV2Formats.IsDepthFormat(pixelFormat))
@@ -3326,13 +3162,13 @@ internal sealed partial class MetalRenderHost
                 MetalV2Native.SendVoidValue(descriptor, SelSetRenderTargetArrayLength, range.LayerCount);
             }
 
-            var encoder = MetalNative.Send(commandBuffer, SelRenderEncoder, descriptor);
+            var encoder = commandBuffer.RenderEncoder(descriptor);
             MetalMemoryTelemetry.RenderEncoders.Add();
-            if (encoder != 0)
+            if (!encoder.IsNull)
             {
                 WaitForPreviousEncoder(encoder, render: true);
                 UpdateEncoderFence(encoder, render: true);
-                MetalNative.SendVoid(encoder, SelEndEncoding);
+                encoder.EndEncoding();
             }
         }
         finally
@@ -3650,7 +3486,7 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        MetalV2Native.SendDepthTestBounds(_renderEncoder, SelSetDepthTestBounds, minBound, maxBound);
+        _renderEncoder.SetDepthTestBounds(minBound, maxBound);
         _boundDepthMinBound = minBound;
         _boundDepthMaxBound = maxBound;
     }
@@ -3824,9 +3660,7 @@ internal sealed partial class MetalRenderHost
         NoteClearAboutToBeEncoded(texture, in range, width, height, depth: false, stencil: false);
         var context = ((IMetalImageCacheOwner)this).BeginTransfer(MetalTransferCause.ColorClear, texture);
         var commandBuffer = context.CommandBuffer;
-        var descriptor = MetalNative.Send(
-            MetalNative.Send(MetalNative.Class("MTLRenderPassDescriptor"), MetalNative.Selector("alloc")),
-            MetalNative.Selector("init"));
+        var descriptor = _queue.NewRenderPass();
         try
         {
             var colors = MetalNative.Send(descriptor, SelColorAttachments);
@@ -3840,9 +3674,9 @@ internal sealed partial class MetalRenderHost
                 MetalV2Native.SendVoidValue(descriptor, SelSetRenderTargetArrayLength, range.LayerCount);
             }
 
-            var encoder = MetalNative.Send(commandBuffer, SelRenderEncoder, descriptor);
+            var encoder = commandBuffer.RenderEncoder(descriptor);
             MetalMemoryTelemetry.RenderEncoders.Add();
-            if (encoder == 0)
+            if (encoder.IsNull)
             {
                 MetalV2Diagnostics.WarnOnce("clear-encoder", "A Metal clear pass could not be encoded.");
                 return;
@@ -3850,7 +3684,7 @@ internal sealed partial class MetalRenderHost
 
             WaitForPreviousEncoder(encoder, render: true);
             UpdateEncoderFence(encoder, render: true);
-            MetalNative.SendVoid(encoder, SelEndEncoding);
+            encoder.EndEncoding();
         }
         finally
         {

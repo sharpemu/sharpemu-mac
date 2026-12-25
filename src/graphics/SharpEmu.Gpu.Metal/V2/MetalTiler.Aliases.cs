@@ -86,7 +86,7 @@ internal static partial class MetalTilerShaders
 
 internal sealed unsafe partial class MetalTiler
 {
-    public void EncodeAlias(nint encoder, nint sourceView, nint targetView,
+    public void EncodeAlias(MetalEncoder encoder, nint sourceView, nint targetView,
         MetalAliasSurface source, MetalAliasSurface target)
     {
         var key = $"alias:{source}:{target}";
@@ -97,10 +97,10 @@ internal sealed unsafe partial class MetalTiler
             finally { Release(library); }
             _conversionPipelines.Add(key, pipeline);
         }
-        MetalNative.SendVoid(encoder, SelSetPipeline, pipeline);
-        MetalV2Native.SendSetResourceAtIndex(encoder, SelSetTexture, sourceView, 0);
-        MetalV2Native.SendSetResourceAtIndex(encoder, SelSetTexture, targetView, 1);
-        MetalNative.SendDispatch(encoder, SelDispatch,
+        encoder.SetComputePipelineState(pipeline);
+        encoder.SetTexture(MetalStage.Compute, sourceView, 0);
+        encoder.SetTexture(MetalStage.Compute, targetView, 1);
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = (target.Width + 15) / 16, Height = (target.Height + 15) / 16, Depth = 1 },
             new MtlSize { Width = 16, Height = 16, Depth = 1 });
     }

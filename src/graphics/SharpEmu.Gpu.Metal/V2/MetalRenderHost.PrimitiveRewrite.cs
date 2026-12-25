@@ -164,7 +164,7 @@ internal sealed partial class MetalRenderHost
         block[1] = state.PointSizeMin;
         block[2] = state.PointSizeMax;
         block[3] = 0f;
-        MetalV2Native.SendSetBytes(_renderEncoder, SelSetVertexBytes, (nint)block, Gen5MslPointSize.PointStateByteSize,
+        _renderEncoder.SetBytes(MetalStage.Vertex, (nint)block, Gen5MslPointSize.PointStateByteSize,
             Gen5MslPointSize.PointStateBufferIndex);
         // Another pipeline's vertex stream 28 uses this slot (a point pipeline binds at most 28 streams), so forget it.
         _boundVertexBuffers[Gen5MslPointSize.PointStateBufferIndex - VertexBufferSlotBase] = -1;
@@ -264,8 +264,7 @@ internal sealed partial class MetalRenderHost
                     SelectFacePass(pass);
                 }
 
-                MetalV2Native.SendDrawIndexedBaseVertex(
-                    _renderEncoder, SelDrawIndexedPrimitives, primitive, (nuint)written, Mtl.IndexTypeUInt32,
+                _renderEncoder.DrawIndexed(primitive, (nuint)written, Mtl.IndexTypeUInt32,
                     (nint)binding.Handle, (nuint)binding.Offset, Math.Max(instanceCount, 1), indexed ? baseVertex : 0, firstInstance);
             }
 

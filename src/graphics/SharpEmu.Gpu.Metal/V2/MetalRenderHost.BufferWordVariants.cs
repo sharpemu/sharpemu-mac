@@ -848,7 +848,7 @@ internal sealed partial class MetalRenderHost
 
             // A mesh entry's variant is a mesh pipeline whose mesh function is the specialized one.
             state = CreateRenderPipelineState(
-                description, vertexModule, pixelModule, entry.Mesh, false, Mtl.ControlPointIndexTypeNone, out _,
+                description, vertexModule, pixelModule, entry.Mesh, false, out _,
                 new BufferWordPipeline(
                     vertexFunction, pixelFunction, variant.Values, vertexCount, variant.ArchiveKey,
                     vertexCount != 0 ? vertexFile : default, pixelFunction != 0 ? pixelFile : default, build));
@@ -938,7 +938,8 @@ internal sealed partial class MetalRenderHost
         {
             if (description.ColorRemap != 0)
             {
-                return module.RemappedFunctions?.ContainsKey((description.ColorRemap, counters)) == true;
+                // A rectangle list has no variants.
+                return module.RemappedFunctions?.ContainsKey((description.ColorRemap, counters, false)) == true;
             }
 
             return !counters || module.LodFunction != 0;

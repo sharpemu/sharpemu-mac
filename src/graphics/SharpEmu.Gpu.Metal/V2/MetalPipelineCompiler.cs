@@ -25,33 +25,20 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// </summary>
 internal sealed partial class MetalPipelineCompiler : IDisposable
 {
-    /// <summary>The states one compile made: the pipeline, a rectangle list's per index type,
-    /// and the vertex layout report.</summary>
-    internal sealed class Result(
-        nint state, nint[]? rectangleStates = null, string? vertexLayout = null, Action<nint>? release = null)
+    /// <summary>What one compile made: the pipeline's state and the vertex layout report.</summary>
+    internal sealed class Result(nint state, string? vertexLayout = null, Action<nint>? release = null)
     {
         public nint State { get; } = state;
 
-        // The first is State itself.
-        public nint[]? RectangleStates { get; } = rectangleStates;
-
         public string? VertexLayout { get; } = vertexLayout;
 
-        // A result nobody took, at teardown or abandoned: every state it holds goes, through
+        // A result nobody took, at teardown or abandoned: its state goes, through
         // the host's release when it has one (a state shared by pipeline entries is counted).
         public void Release()
         {
             if (State != 0)
             {
                 ReleaseOne(State);
-            }
-
-            for (var index = 1; index < (RectangleStates?.Length ?? 0); index++)
-            {
-                if (RectangleStates![index] != 0)
-                {
-                    ReleaseOne(RectangleStates[index]);
-                }
             }
         }
 

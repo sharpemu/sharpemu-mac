@@ -34,15 +34,6 @@ internal sealed unsafe class MetalStagedStorage(MetalGuestMemory memory, MetalSt
     private const ulong PageBytes = 4096;
     private const uint ThreadsPerGroup = 256;
 
-    private static readonly nint SelCopyBuffer =
-        MetalNative.Selector("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:");
-    private static readonly nint SelBlitEncoder = MetalNative.Selector("blitCommandEncoder");
-    private static readonly nint SelComputeEncoder = MetalNative.Selector("computeCommandEncoder");
-    private static readonly nint SelEndEncoding = MetalNative.Selector("endEncoding");
-    private static readonly nint SelSetPipeline = MetalNative.Selector("setComputePipelineState:");
-    private static readonly nint SelSetBuffer = MetalNative.Selector("setBuffer:offset:atIndex:");
-    private static readonly nint SelSetBytes = MetalNative.Selector("setBytes:length:atIndex:");
-    private static readonly nint SelDispatch = MetalNative.Selector("dispatchThreadgroups:threadsPerThreadgroup:");
     private static readonly nint SelAlloc = MetalNative.Selector("alloc");
     private static readonly nint SelInit = MetalNative.Selector("init");
     private static readonly nint SelRelease = MetalNative.Selector("release");
@@ -346,11 +337,11 @@ internal sealed unsafe class MetalStagedStorage(MetalGuestMemory memory, MetalSt
     /// with a compute encoder opened on the command buffer after the work that stored.
     /// </summary>
     /// <returns>The ranges written back, which the caller records as GPU writes.</returns>
-    public List<(ulong Address, ulong Size)> EncodeWritebacks(nint commandBuffer, ulong submissionSerial = 0,
+    public List<(ulong Address, ulong Size)> EncodeWritebacks(MetalCommandBuffer commandBuffer, ulong submissionSerial = 0,
         IMetalSubmissionContext? ordering = null)
     {
         var written = new List<(ulong, ulong)>();
-        nint encoder = 0;
+        MetalEncoder encoder = default;
         try
         {
             foreach (var copy in _copies)
@@ -367,20 +358,20 @@ internal sealed unsafe class MetalStagedStorage(MetalGuestMemory memory, MetalSt
                     cache?.MarkSelfWriteback(copy);
                 }
 
-                if (encoder == 0)
+                if (encoder.IsNull)
                 {
                     encoder = MetalRenderHost.PassProfileEnabled
                         ? MetalTiler.ProfiledEncoder(
                             ordering, commandBuffer, MetalProfiledEncoder.HostCompute, "staged-store-writeback", false)
-                        : MetalNative.Send(commandBuffer, SelComputeEncoder);
+                        : commandBuffer.ComputeEncoder();
                     MetalMemoryTelemetry.ComputeEncoders.Add();
-                    if (encoder == 0)
+                    if (encoder.IsNull)
                     {
                         throw GpuFatal.Fatal("A Metal compute encoder could not be created for staged storage stores.");
                     }
 
                     ordering?.EncoderStarted(encoder, render: false);
-                    MetalNative.SendVoid(encoder, SelSetPipeline, WritebackPipeline());
+                    encoder.SetComputePipelineState(WritebackPipeline());
                 }
 
                 var missed = EncodeWriteback(encoder, copy);
@@ -401,10 +392,10 @@ internal sealed unsafe class MetalStagedStorage(MetalGuestMemory memory, MetalSt
         }
         finally
         {
-            if (encoder != 0)
+            if (!encoder.IsNull)
             {
                 ordering?.EncoderEnding(encoder, render: false);
-                MetalNative.SendVoid(encoder, SelEndEncoding);
+                encoder.EndEncoding();
             }
         }
 
@@ -435,7 +426,7 @@ internal sealed unsafe class MetalStagedStorage(MetalGuestMemory memory, MetalSt
     /// write there, then its pristine copy from it, when it has one. Bytes no window covers keep what the
     /// CPU staged. Each step is an encoder of its own, which <paramref name="ordering"/> runs in order.
     /// </summary>
-    public void EncodeGather(nint commandBuffer, ulong address, in MetalGuestRange staging, in MetalGuestRange pristine,
+    public void EncodeGather(MetalCommandBuffer commandBuffer, ulong address, in MetalGuestRange staging, in MetalGuestRange pristine,
         IMetalSubmissionContext? ordering = null)
     {
         var size = staging.Size;
@@ -451,8 +442,7 @@ internal sealed unsafe class MetalStagedStorage(MetalGuestMemory memory, MetalSt
                     continue;
                 }
 
-                MetalNative.SendCopyBuffer(
-                    gather, SelCopyBuffer,
+                gather.CopyBuffer(
                     run.Buffer, (nuint)run.Offset,
                     staging.Buffer, (nuint)(staging.Offset + offset), (nuint)run.Size);
                 offset += run.Size;
@@ -461,7 +451,7 @@ internal sealed unsafe class MetalStagedStorage(MetalGuestMemory memory, MetalSt
         finally
         {
             ordering?.EncoderEnding(gather, render: false);
-            MetalNative.SendVoid(gather, SelEndEncoding);
+            gather.EndEncoding();
         }
 
         if (pristine.IsValid)
@@ -475,21 +465,20 @@ internal sealed unsafe class MetalStagedStorage(MetalGuestMemory memory, MetalSt
     /// <paramref name="ordering"/> runs before whatever is recorded after it: before the
     /// shader that stores into the staged copy, so the pristine bytes are what was staged.
     /// </summary>
-    public void EncodeSnapshot(nint commandBuffer, in MetalGuestRange staging, in MetalGuestRange pristine,
+    public void EncodeSnapshot(MetalCommandBuffer commandBuffer, in MetalGuestRange staging, in MetalGuestRange pristine,
         IMetalSubmissionContext? ordering = null)
     {
         var snapshot = BlitEncoder(commandBuffer, ordering);
         try
         {
-            MetalNative.SendCopyBuffer(
-                snapshot, SelCopyBuffer,
+            snapshot.CopyBuffer(
                 staging.Buffer, (nuint)staging.Offset,
                 pristine.Buffer, (nuint)pristine.Offset, (nuint)staging.Size);
         }
         finally
         {
             ordering?.EncoderEnding(snapshot, render: false);
-            MetalNative.SendVoid(snapshot, SelEndEncoding);
+            snapshot.EndEncoding();
         }
     }
 
@@ -501,7 +490,7 @@ internal sealed unsafe class MetalStagedStorage(MetalGuestMemory memory, MetalSt
     /// write there. False, encoding nothing, when a run of the range has no window, for the
     /// caller to stage on the CPU instead.
     /// </summary>
-    public bool TryEncodeWholeGather(nint commandBuffer, ulong address, in MetalGuestRange staging,
+    public bool TryEncodeWholeGather(MetalCommandBuffer commandBuffer, ulong address, in MetalGuestRange staging,
         in MetalGuestRange pristine, IMetalSubmissionContext? ordering = null)
     {
         var size = staging.Size;
@@ -523,12 +512,10 @@ internal sealed unsafe class MetalStagedStorage(MetalGuestMemory memory, MetalSt
         {
             foreach (var (offset, run) in _wholeRuns)
             {
-                MetalNative.SendCopyBuffer(
-                    gather, SelCopyBuffer,
+                gather.CopyBuffer(
                     run.Buffer, (nuint)run.Offset,
                     staging.Buffer, (nuint)(staging.Offset + offset), (nuint)run.Size);
-                MetalNative.SendCopyBuffer(
-                    gather, SelCopyBuffer,
+                gather.CopyBuffer(
                     run.Buffer, (nuint)run.Offset,
                     pristine.Buffer, (nuint)(pristine.Offset + offset), (nuint)run.Size);
             }
@@ -536,19 +523,19 @@ internal sealed unsafe class MetalStagedStorage(MetalGuestMemory memory, MetalSt
         finally
         {
             ordering?.EncoderEnding(gather, render: false);
-            MetalNative.SendVoid(gather, SelEndEncoding);
+            gather.EndEncoding();
         }
 
         return true;
     }
 
-    private static nint BlitEncoder(nint commandBuffer, IMetalSubmissionContext? ordering)
+    private static MetalEncoder BlitEncoder(MetalCommandBuffer commandBuffer, IMetalSubmissionContext? ordering)
     {
         var encoder = MetalRenderHost.PassProfileEnabled
             ? MetalTiler.ProfiledEncoder(ordering, commandBuffer, MetalProfiledEncoder.Blit, "staged-storage", false)
-            : MetalNative.Send(commandBuffer, SelBlitEncoder);
+            : commandBuffer.BlitEncoder();
         MetalMemoryTelemetry.BlitEncoders.Add();
-        if (encoder == 0)
+        if (encoder.IsNull)
         {
             throw GpuFatal.Fatal("A Metal blit encoder could not be created for a staged storage buffer.");
         }
@@ -559,12 +546,12 @@ internal sealed unsafe class MetalStagedStorage(MetalGuestMemory memory, MetalSt
     }
 
     // One dispatch per run of the range one window covers. Returns the bytes no window covers.
-    private ulong EncodeWriteback(nint encoder, MetalStagedRangeCache.Entry copy)
+    private ulong EncodeWriteback(MetalEncoder encoder, MetalStagedRangeCache.Entry copy)
     {
         var size = copy.Staging.Size;
         var missed = 0UL;
-        MetalNative.SendSetBuffer(encoder, SelSetBuffer, copy.Staging.Buffer, 0, 0);
-        MetalNative.SendSetBuffer(encoder, SelSetBuffer, copy.Pristine.Buffer, 0, 1);
+        encoder.SetBuffer(MetalStage.Compute, copy.Staging.Buffer, 0, 0);
+        encoder.SetBuffer(MetalStage.Compute, copy.Pristine.Buffer, 0, 1);
         for (var offset = 0UL; offset < size;)
         {
             var run = memory.ResolveWritablePrefix(copy.Address + offset, size - offset);
@@ -583,10 +570,10 @@ internal sealed unsafe class MetalStagedStorage(MetalGuestMemory memory, MetalSt
                 Guest = run.Offset,
                 Bytes = checked((uint)run.Size),
             };
-            MetalNative.SendSetBuffer(encoder, SelSetBuffer, run.Buffer, 0, 2);
-            MetalNative.SendSetBytes(encoder, SelSetBytes, (nint)(&arguments), (nuint)sizeof(WritebackArguments), 3);
+            encoder.SetBuffer(MetalStage.Compute, run.Buffer, 0, 2);
+            encoder.SetBytes(MetalStage.Compute, (nint)(&arguments), (nuint)sizeof(WritebackArguments), 3);
             var threads = (run.Size + 3) / 4;
-            MetalNative.SendDispatch(encoder, SelDispatch,
+            encoder.DispatchThreadgroups(
                 new MtlSize { Width = (nuint)((threads + ThreadsPerGroup - 1) / ThreadsPerGroup), Height = 1, Depth = 1 },
                 new MtlSize { Width = ThreadsPerGroup, Height = 1, Depth = 1 });
             offset += run.Size;

@@ -16,10 +16,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// with it. A plain indirect draw hands the guest record to Metal's indirect draws. A
 /// primitive shader runs here as a mesh pipeline, whose launch grid and draw-info block
 /// (<see cref="DrawMesh"/>) are sized from the counts, and a non-indexed rectangle list
-/// draws one patch per rectangle; for those a compute kernel (<see cref="Gen5MslMeshLaunch"/>)
+/// draws two triangles per rectangle; for those a compute kernel (<see cref="Gen5MslMeshLaunch"/>)
 /// reads the guest record and writes the block and the grid the CPU draw would have
 /// written, and the draw launches from them with drawMeshThreadgroupsWithIndirectBuffer or
-/// drawPatches:...indirectBuffer:.
+/// an indirect triangle draw.
 /// </para>
 /// <para>
 /// The kernel has to run where no pass is open, so the launches are encoded in
@@ -56,13 +56,7 @@ internal sealed partial class MetalRenderHost
     // wrote; they are dropped rather than handed to the GPU as a grid it could not finish.
     private const ulong MaxIndirectLaunchThreadgroups = 1UL << 26;
 
-    private static readonly nint SelDrawPatchesIndirect = MetalNative.Selector(
-        "drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:");
     private static readonly nint SelNewFence = MetalNative.Selector("newFence");
-    private static readonly nint SelUpdateFence = MetalNative.Selector("updateFence:");
-    private static readonly nint SelWaitForFenceBeforeStages = MetalNative.Selector("waitForFence:beforeStages:");
-    private static readonly nint SelDrawMeshIndirect = MetalNative.Selector(
-        "drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:");
 
     // One launch: the pipeline, the guest record (its address and the binding it resolved
     // to) and what the kernel needs besides. Two draws with equal keys get equal launches
@@ -211,22 +205,11 @@ internal sealed partial class MetalRenderHost
     }
 
     /// <summary>
-    /// Whether a non-indexed rectangle list with this vertex input can take its counts on
-    /// the GPU: its first vertex then reaches the program through a GPU-written draw block,
-    /// which is enough unless a per-vertex buffer has to be rebound at it.
+    /// Whether a non-indexed rectangle list can take its counts on the GPU: its first vertex
+    /// reaches the program, which fetches its attributes itself, through a GPU-written draw block.
     /// </summary>
-    public bool TakesIndirectAutoRectangleListArguments(VertexInputInfo vertexInput, ulong argumentsAddress, ulong argumentsSize)
-    {
-        foreach (var buffer in vertexInput.Buffers)
-        {
-            if (buffer.Stride != 0 && !buffer.PerInstance)
-            {
-                return false;
-            }
-        }
-
-        return TakesLaunchArguments(argumentsAddress, argumentsSize);
-    }
+    public bool TakesIndirectAutoRectangleListArguments(VertexInputInfo vertexInput, ulong argumentsAddress, ulong argumentsSize) =>
+        TakesLaunchArguments(argumentsAddress, argumentsSize);
 
     public bool TryReadFinalIndirectRecord(ulong address, Span<byte> record)
     {
@@ -262,14 +245,14 @@ internal sealed partial class MetalRenderHost
             indexLimit = Math.Min(indexLimit, _drawGuard.Bound);
         }
 
-        if (entry.RectangleStates is not null && indexed)
+        if (entry.RectangleList && indexed)
         {
             // Built in the pass from the record; only the bound index count is needed.
             _rectangleRebaseLimit = indexLimit;
             return;
         }
 
-        var rectangles = entry.RectangleStates is not null && !indexed;
+        var rectangles = entry.RectangleList && !indexed;
         if (entry.Mesh is null && !rectangles)
         {
             return;
@@ -398,29 +381,27 @@ internal sealed partial class MetalRenderHost
 
         var encoder = PassProfileEnabled
             ? PassProfileOpenEncoder(EnsureCommandBuffer(), MetalProfiledEncoder.HostCompute, "indirect-launch")
-            : MetalNative.Send(EnsureCommandBuffer(), SelComputeEncoder);
+            : EnsureCommandBuffer().ComputeEncoder();
         MetalMemoryTelemetry.ComputeEncoders.Add();
-        if (encoder == 0)
+        if (encoder.IsNull)
         {
             throw Fatal("A Metal compute encoder could not be created for an indirect launch.");
         }
 
         WaitForPreviousEncoder(encoder, render: false);
 
-        MetalNative.SendVoid(encoder, SelSetComputePipelineState, IndirectLaunchPipeline());
+        encoder.SetComputePipelineState(IndirectLaunchPipeline());
         // Every record of the batch is in this buffer (CanWriteLaunchAhead), at its own offset.
-        MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, (nint)key.Buffer, 0, 0);
-        MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, slots.Buffer, (nuint)slots.Offset, 1);
-        MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, ObservedLaunchRanges(), 0, 2);
-        MetalNative.SendDispatch(
-            encoder,
-            SelDispatchThreadgroups,
+        encoder.SetBuffer(MetalStage.Compute, (nint)key.Buffer, 0, 0);
+        encoder.SetBuffer(MetalStage.Compute, slots.Buffer, (nuint)slots.Offset, 1);
+        encoder.SetBuffer(MetalStage.Compute, ObservedLaunchRanges(), 0, 2);
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = 1, Height = 1, Depth = 1 },
             new MtlSize { Width = (nuint)batch.Count, Height = 1, Depth = 1 });
         // The slots live in an untracked ring: the pass that draws from them waits on this.
-        MetalNative.SendVoid(encoder, SelUpdateFence, IndirectLaunchFence());
+        encoder.UpdateFence(IndirectLaunchFence());
         UpdateEncoderFence(encoder, render: false);
-        MetalNative.SendVoid(encoder, SelEndEncoding);
+        encoder.EndEncoding();
         NoteRecordedWork();
         if (PassProfileEnabled)
         {
@@ -452,9 +433,7 @@ internal sealed partial class MetalRenderHost
 
     /// <summary>Called by <see cref="BeginRendering"/> once the pass that draws from fresh launches exists.</summary>
     private void WaitForIndirectLaunches() =>
-        MetalV2Native.SendWaitForFence(
-            _renderEncoder,
-            SelWaitForFenceBeforeStages,
+        _renderEncoder.WaitForFence(
             IndirectLaunchFence(),
             Mtl.RenderStageVertex | Mtl.RenderStageObject | Mtl.RenderStageMesh);
 
@@ -473,44 +452,15 @@ internal sealed partial class MetalRenderHost
     }
 
     // The draw half of a non-indexed rectangle list; see DrawRectangles, whose block and
-    // patch count the kernel wrote instead.
+    // vertex count the kernel wrote instead.
     private void DrawRectanglesIndirect(MetalPipelineEntry entry, BufferBinding arguments)
     {
         var slot = TakeLaunchForDraw(entry, arguments, "rectangle list").Slot;
-        foreach (var stride in entry.RectangleVertexStrides!)
-        {
-            if (stride != 0)
-            {
-                throw Fatal(
-                    "An indirect rectangle list has a per-vertex buffer to rebind at its first vertex: " +
-                    $"pipeline={entry.Id} {entry.Profile}.");
-            }
-        }
-
-        var state = entry.RectangleStates![0];
-        if (_boundRenderState != state)
-        {
-            MetalNative.SendVoid(_renderEncoder, SelSetRenderPipelineState, state);
-            _boundRenderState = state;
-        }
-
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetVertexBuffer, slot.Buffer, (nuint)slot.Offset, Gen5MslRectangleList.DrawInfoBufferIndex);
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetVertexBuffer, _guestMemory.NullBuffer, 0, Gen5MslRectangleList.IndexBufferIndex);
-        _boundVertexBuffers[Gen5MslRectangleList.IndexBufferIndex - VertexBufferSlotBase] = -1;
-        _boundVertexBuffers[Gen5MslRectangleList.DrawInfoBufferIndex - VertexBufferSlotBase] = -1;
-        var factors = _guestMemory.Allocate(6 * sizeof(ushort), 256, out var factorBytes);
-        System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(factorBytes).Fill(0x3C00);
-        MetalNative.SendSetBuffer(_renderEncoder, SelSetTessellationFactorBuffer, factors.Buffer, (nuint)factors.Offset, 0);
-        MetalV2Native.SendDrawPatchesIndirect(
-            _renderEncoder,
-            SelDrawPatchesIndirect,
-            Gen5MslRectangleList.VerticesPerRectangle,
-            0,
-            0,
-            slot.Buffer,
-            (nuint)(slot.Offset + Gen5MslMeshLaunch.GridByteOffset));
+        _renderEncoder.SetBuffer(MetalStage.Vertex, slot.Buffer, (nuint)slot.Offset, Gen5MslRectangleList.DrawInfoBufferIndex);
+        _renderEncoder.SetBuffer(MetalStage.Vertex, _guestMemory.NullBuffer, 0, Gen5MslRectangleList.IndexBufferIndex);
+        ForgetRectangleSlots();
+        _renderEncoder.DrawIndirect(
+            Mtl.PrimitiveTriangle, slot.Buffer, (nuint)(slot.Offset + Gen5MslMeshLaunch.GridByteOffset));
         Interlocked.Increment(ref _indirectGpuDraws);
     }
 
@@ -521,23 +471,19 @@ internal sealed partial class MetalRenderHost
     {
         var launch = TakeLaunchForDraw(entry, arguments, "mesh draw");
         var slot = launch.Slot;
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetMeshBuffer, slot.Buffer, (nuint)slot.Offset, (nuint)mesh.DrawInfoBufferIndex);
+        _renderEncoder.SetBuffer(MetalStage.Mesh, slot.Buffer, (nuint)slot.Offset, (nuint)mesh.DrawInfoBufferIndex);
         var indexBuffer = indexed && _indexBuffer != 0 ? _indexBuffer : _guestMemory.NullBuffer;
         var indexOffset = indexed && _indexBuffer != 0 ? _indexOffset : 0;
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetMeshBuffer, indexBuffer, (nuint)indexOffset, (nuint)mesh.IndexBufferIndex);
+        _renderEncoder.SetBuffer(MetalStage.Mesh, indexBuffer, (nuint)indexOffset, (nuint)mesh.IndexBufferIndex);
         if (!mesh.HasGeometryHalf)
         {
-            MetalNative.SendSetBuffer(
-                _renderEncoder, SelSetMeshBuffer, launch.Meshlets != 0 ? launch.Meshlets : _guestMemory.NullBuffer, 0,
+            _renderEncoder.SetBuffer(MetalStage.Mesh, launch.Meshlets != 0 ? launch.Meshlets : _guestMemory.NullBuffer, 0,
                 Gen5MslMeshInfo.MeshletBufferIndex);
         }
 
         if (mesh.DeviceLds)
         {
-            MetalNative.SendSetBuffer(
-                _renderEncoder, SelSetMeshBuffer, _guestMemory.MeshLdsPool, 0, Gen5MslMeshInfo.LdsPoolBufferIndex);
+            _renderEncoder.SetBuffer(MetalStage.Mesh, _guestMemory.MeshLdsPool, 0, Gen5MslMeshInfo.LdsPoolBufferIndex);
         }
 
         var passes = FacePassCount(entry);
@@ -548,9 +494,7 @@ internal sealed partial class MetalRenderHost
                 SelectFacePass(pass);
             }
 
-            MetalV2Native.SendDrawMeshIndirect(
-                _renderEncoder,
-                SelDrawMeshIndirect,
+            _renderEncoder.DrawMeshIndirect(
                 slot.Buffer,
                 (nuint)(slot.Offset + Gen5MslMeshLaunch.GridByteOffset),
                 new MtlSize { Width = 1, Height = 1, Depth = 1 },

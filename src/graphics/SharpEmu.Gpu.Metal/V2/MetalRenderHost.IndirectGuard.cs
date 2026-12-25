@@ -297,7 +297,7 @@ internal sealed partial class MetalRenderHost
     // Before ApplyGraphicsState of the draw, which puts back the pipeline and vertex buffer the guard draw replaces.
     private void EncodeDrawGuard(BufferBinding arguments, bool indexed)
     {
-        if (_pendingGraphicsPipeline is { } entry && (entry.Mesh is not null || (entry.RectangleStates is not null && !indexed)))
+        if (_pendingGraphicsPipeline is { } entry && (entry.Mesh is not null || (entry.RectangleList && !indexed)))
         {
             return;
         }
@@ -323,11 +323,10 @@ internal sealed partial class MetalRenderHost
             batch.SetHeader(1, 0);
             batch.Scope = _renderPassSerial;
             batch.Stores = guard.VertexStores;
-            MetalNative.SendVoid(_renderEncoder, SelSetRenderPipelineState, DrawGuardPipeline());
-            MetalNative.SendSetBuffer(_renderEncoder, SelSetVertexBuffer, list.Buffer, (nuint)list.Offset, DrawGuardSlot);
-            MetalV2Native.SendDrawIndirect(_renderEncoder, SelDrawIndirect, Mtl.PrimitivePoint, list.Buffer, (nuint)list.Offset);
-            MetalV2Native.SendMemoryBarrierStages(
-                _renderEncoder, SelRenderMemoryBarrier, Mtl.BarrierScopeBuffers, Mtl.RenderStageVertex, Mtl.RenderStageVertex);
+            _renderEncoder.SetRenderPipelineState(DrawGuardPipeline());
+            _renderEncoder.SetBuffer(MetalStage.Vertex, list.Buffer, (nuint)list.Offset, DrawGuardSlot);
+            _renderEncoder.DrawIndirect(Mtl.PrimitivePoint, list.Buffer, (nuint)list.Offset);
+            _renderEncoder.MemoryBarrier(Mtl.BarrierScopeBuffers, Mtl.RenderStageVertex, Mtl.RenderStageVertex);
             _boundGraphicsPipeline = null;
             _boundRenderState = _drawGuardPipeline;
             _boundVertexBuffers[DrawGuardSlot - VertexBufferSlotBase] = -1;
@@ -360,7 +359,7 @@ internal sealed partial class MetalRenderHost
 
     // The slot DispatchIndirect takes its group counts from. Called with the encoder the dispatch goes into, before its
     // pipeline and bindings are set and before OrderGuestDispatch.
-    internal MetalGuestRange EncodeDispatchGuard(nint encoder, in MetalGuestRange record, ReadOnlySpan<int> physicalAxisOfLogical)
+    internal MetalGuestRange EncodeDispatchGuard(MetalEncoder encoder, in MetalGuestRange record, ReadOnlySpan<int> physicalAxisOfLogical)
     {
         if ((record.GpuAddress & 3) != 0)
         {
@@ -378,8 +377,7 @@ internal sealed partial class MetalRenderHost
         {
             if (_computeEncoderConcurrent && _computeBarrierPending && !overlaps)
             {
-                MetalV2Native.SendMemoryBarrierScope(
-                    encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
+                encoder.MemoryBarrier(Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
                 _computeBarrierPending = false;
             }
 
@@ -388,16 +386,15 @@ internal sealed partial class MetalRenderHost
             batch.SetHeader(1, 1);
             // OrderGuestDispatch starts a group with a dispatch that may not overlap.
             batch.Scope = overlaps ? _dispatchGroup : _dispatchGroup + 1;
-            MetalNative.SendVoid(encoder, SelSetComputePipelineState, DispatchGuardPipeline());
+            encoder.SetComputePipelineState(DispatchGuardPipeline());
             _boundComputePipeline = _dispatchGuardPipeline;
             // The stage bindings set slots 0 and 1 again.
-            MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, list.Buffer, (nuint)list.Offset, 0);
+            encoder.SetBuffer(MetalStage.Compute, list.Buffer, (nuint)list.Offset, 0);
             BindRefusedGroups(encoder, 1);
-            MetalV2Native.SendDispatchIndirect(
-                encoder, SelDispatchIndirect, list.Buffer, (nuint)list.Offset, new MtlSize { Width = 1, Height = 1, Depth = 1 });
+            encoder.DispatchIndirect(list.Buffer, (nuint)list.Offset, new MtlSize { Width = 1, Height = 1, Depth = 1 });
             if (_computeEncoderConcurrent)
             {
-                MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers);
+                encoder.MemoryBarrier(Mtl.BarrierScopeBuffers);
             }
 
             Interlocked.Increment(ref _dispatchGuardsRecorded);
