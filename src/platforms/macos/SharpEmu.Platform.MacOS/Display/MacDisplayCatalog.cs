@@ -45,6 +45,12 @@ internal static partial class MacDisplayCatalog
     private static partial nuint CGDisplayModeGetHeight(nint mode);
 
     [LibraryImport(MacObjC.CoreGraphicsFramework)]
+    private static partial nuint CGDisplayModeGetPixelWidth(nint mode);
+
+    [LibraryImport(MacObjC.CoreGraphicsFramework)]
+    private static partial nuint CGDisplayModeGetPixelHeight(nint mode);
+
+    [LibraryImport(MacObjC.CoreGraphicsFramework)]
     private static partial double CGDisplayModeGetRefreshRate(nint mode);
 
     [LibraryImport(MacObjC.CoreGraphicsFramework)]
@@ -80,7 +86,10 @@ internal static partial class MacDisplayCatalog
                     names.TryGetValue(display, out var name) && !string.IsNullOrWhiteSpace(name)
                         ? name
                         : $"Display {index + 1}",
-                    ReadModes(display)));
+                    ReadModes(display))
+                {
+                    DesktopMode = ReadDesktopMode(display),
+                });
             }
 
             return result;
@@ -89,6 +98,28 @@ internal static partial class MacDisplayCatalog
         {
             Console.Error.WriteLine($"[GUI][WARN] CoreGraphics display query failed: {exception.Message}");
             return null;
+        }
+    }
+
+    // In pixels, not points: the game's drawable covers the display's backing store.
+    private static HostDisplayMode? ReadDesktopMode(uint display)
+    {
+        var current = CGDisplayCopyDisplayMode(display);
+        if (current == 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            return Convert(
+                (int)CGDisplayModeGetPixelWidth(current),
+                (int)CGDisplayModeGetPixelHeight(current),
+                CGDisplayModeGetRefreshRate(current));
+        }
+        finally
+        {
+            CGDisplayModeRelease(current);
         }
     }
 

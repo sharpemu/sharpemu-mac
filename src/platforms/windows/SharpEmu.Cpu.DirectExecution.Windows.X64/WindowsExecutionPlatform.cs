@@ -82,6 +82,8 @@ public sealed unsafe class WindowsExecutionPlatform : IDirectExecutionPlatform
             HostRuntimeFunction.WriteFile => "WriteFile",
             HostRuntimeFunction.FlushFileBuffers => "FlushFileBuffers",
             HostRuntimeFunction.GetSystemTimePreciseAsFileTime => "GetSystemTimePreciseAsFileTime",
+            HostRuntimeFunction.CreateWaitableTimer => "CreateWaitableTimerExW",
+            HostRuntimeFunction.SetWaitableTimer => "SetWaitableTimerEx",
             _ => throw new ArgumentOutOfRangeException(nameof(routine), routine, null),
         });
     }
@@ -102,6 +104,8 @@ public sealed unsafe class WindowsExecutionPlatform : IDirectExecutionPlatform
     /// this platform creates no separate worker event.
     /// </remarks>
     public nint OpenThreadForContext(uint threadId) => WindowsExecutionStubs.OpenThread(0x0008 | 0x0002 | 0x0800, false, threadId);
+    public bool TryReadThreadCycles(nint threadHandle, out ulong cycles) =>
+        WindowsExecutionStubs.QueryThreadCycleTime(threadHandle, out cycles);
     public uint GetThreadId(nint threadHandle) => WindowsExecutionStubs.GetThreadId(threadHandle);
     public bool CloseThreadHandle(nint threadHandle) => WindowsExecutionStubs.CloseHandle(threadHandle);
     public nint CreateNativeWorker(nuint stackReservation, nint entry, out uint threadId) =>

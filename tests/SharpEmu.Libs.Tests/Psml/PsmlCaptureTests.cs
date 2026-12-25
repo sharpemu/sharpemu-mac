@@ -4,6 +4,7 @@
 using SharpEmu.HLE;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Psml;
+using SharpEmu.Libs.VideoOut.Upscaling;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Psml;
@@ -18,6 +19,8 @@ public sealed class PsmlCaptureTests : IDisposable
     private const ulong MemoryBase = 0x1000;
     private readonly bool _previousPro = ConsoleHardware.IsPro;
     private readonly string? _previousCapture = Environment.GetEnvironmentVariable(CaptureVariable);
+    private readonly string? _previousQuality = Environment.GetEnvironmentVariable(SuperResolutionSettings.QualityVariable);
+    private readonly string? _previousUpscaler = Environment.GetEnvironmentVariable(SuperResolutionSettings.UpscalerVariable);
     private readonly CpuContext _cpu = new(new FakeCpuMemory(MemoryBase, 0x1000), Generation.Gen5);
 
     public PsmlCaptureTests()
@@ -30,6 +33,9 @@ public sealed class PsmlCaptureTests : IDisposable
     {
         ConsoleHardware.Configure(_previousPro);
         Environment.SetEnvironmentVariable(CaptureVariable, _previousCapture);
+        Environment.SetEnvironmentVariable(SuperResolutionSettings.QualityVariable, _previousQuality);
+        Environment.SetEnvironmentVariable(SuperResolutionSettings.UpscalerVariable, _previousUpscaler);
+        SuperResolutionSettings.Adopt(null, null);
     }
 
     [Fact]
@@ -93,6 +99,55 @@ public sealed class PsmlCaptureTests : IDisposable
         {
             Release(handle);
         }
+    }
+
+    [Fact]
+    public void Ps5ModeUpscalingCapturesWithoutAProConsole()
+    {
+        ConsoleHardware.Configure(pro: false);
+        Assert.False(PsmlExports.CaptureEnabled);
+        SuperResolutionSettings.Adopt(SuperResolutionQuality.Quality, new SuperResolutionPlan(1280, 720, 1920, 1080));
+        Assert.True(SuperResolutionSettings.Enabled);
+        Assert.True(PsmlExports.CaptureEnabled);
+        var (handle, id) = CreateContext();
+        try
+        {
+            Assert.Equal(0, Request(handle, 1));
+            Assert.Equal(1, InProgress(handle));
+            PsmlExports.BeginCaptureFrame(id)!.Value.Complete();
+            Assert.Equal(0, InProgress(handle));
+        }
+        finally
+        {
+            Release(handle);
+        }
+    }
+
+    // macOS needs no runtime files: the quality holds for a supported game unless the basic upscaler is chosen.
+    [Theory]
+    [InlineData("quality", null, false, true, SuperResolutionQuality.Quality)]
+    [InlineData("dlaa", "metalfx-spatial", false, true, SuperResolutionQuality.Dlaa)]
+    [InlineData("dlaa", "basic", false, true, null)]
+    [InlineData("quality", null, false, false, null)]
+    [InlineData("quality", null, true, true, null)]
+    [InlineData("ultra", null, false, true, null)]
+    [InlineData(null, null, false, true, null)]
+    public void OnMacOSTheQualityHoldsForASupportedGameWithMetalFx(
+        string? quality, string? upscaler, bool pro, bool supported, SuperResolutionQuality? expected)
+    {
+        if (!OperatingSystem.IsMacOS() || Environment.GetEnvironmentVariable(SuperResolutionSettings.MetalFxVariable) is not null)
+        {
+            return;
+        }
+
+        ConsoleHardware.Configure(pro);
+        Environment.SetEnvironmentVariable(SuperResolutionSettings.QualityVariable, quality);
+        Environment.SetEnvironmentVariable(SuperResolutionSettings.UpscalerVariable, upscaler);
+        SuperResolutionSettings.Adopt(SuperResolutionQuality.Dlaa, new SuperResolutionPlan(1, 1, 1, 1)); // an earlier game's
+        SuperResolutionSettings.SelectQuality(() => supported);
+        Assert.Equal(expected, SuperResolutionSettings.Quality);
+        Assert.Null(SuperResolutionSettings.Plan);
+        Assert.Equal(pro || expected is not null, SuperResolutionSettings.Enabled);
     }
 
     private (ulong Handle, uint Id) CreateContext()

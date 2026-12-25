@@ -3434,7 +3434,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 
 	private unsafe void* TryAllocateNearEntry(nuint size) => TryAllocateNear(_entryPoint, size);
 
-	private unsafe void* TryAllocateNear(ulong near, nuint size)
+	internal unsafe static void* TryAllocateNear(ulong near, nuint size)
 	{
 		ulong baseAddress = near & 0xFFFFFFFFFFFF0000uL;
 		for (long num = 0L; num <= (long)NearEntryReach; num += 16777216)
@@ -3942,11 +3942,12 @@ public sealed unsafe partial class DirectExecutionBackend :
     private nint[] _tlsRegisterLoadHelpers = new nint[16];
     private readonly List<nint> _tlsLoadSlabs = [];
     private int _tlsLoadSlabUsed;
+    private const int TlsLoadSlabBytes = 0x10000;
 
     // Room for one stub, for HostMemory.WriteCode: other stubs of its page may be running.
     private unsafe nint AllocateTlsLoadStub(nint site, int size)
     {
-        const int slabSize = 0x10000;
+        const int slabSize = TlsLoadSlabBytes;
         nint slab = _tlsLoadSlabs.Count == 0 ? 0 : _tlsLoadSlabs[^1];
         if (slab == 0 || _tlsLoadSlabUsed + size > slabSize || Math.Abs((long)(slab - site)) > (long)NearEntryReach)
         {
@@ -8052,6 +8053,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 			_mainExecutionThreadId = unchecked((int)GetCurrentThreadId());
 			StartStallWatchdog();
 			StartReadyThreadDispatcher();
+			StartIdleThreadMonitor();
 			ulong num6 = ulong.MaxValue;
 			var nativeReturned = false;
 			try
@@ -8096,6 +8098,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 		finally
 		{
 			Interlocked.Exchange(ref _mainExecutionThreadHandle, null)?.Dispose();
+			StopIdleThreadMonitor();
 			StopReadyThreadDispatcher();
 			StopStallWatchdog();
 			ActiveEntryReturnSentinelRip = 0uL;
@@ -8847,7 +8850,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 	// Native TLS and raw thread primitives come from the registered execution
 	// platform (W10): kernel32 on Windows, pthread keys on POSIX. The engine
 	// itself holds no OS declaration for them.
-	private static uint TlsAlloc() => ExecutionPlatform.AllocateTlsSlot();
+	private static uint TlsAlloc() => ReservedTlsSlots.Take();
 
 	private static bool TlsFree(uint dwTlsIndex) => ExecutionPlatform.FreeTlsSlot(dwTlsIndex);
 

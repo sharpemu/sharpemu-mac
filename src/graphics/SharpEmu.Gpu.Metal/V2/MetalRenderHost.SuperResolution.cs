@@ -12,9 +12,10 @@ using SharpEmu.Libs.VideoOut.Upscaling;
 namespace SharpEmu.Gpu.Metal.V2;
 
 /// <summary>
-/// PSSR (Pro-mode super resolution) dispatches: the guest's in-stream request to upscale its colour
-/// image into its output image at this point in the command stream, before it draws the UI over the
-/// output and flips it. Upstream runs it in the Vulkan presenter (VulkanVideoPresenter.SuperResolution.cs)
+/// PSSR (super resolution) dispatches of Pro-mode games, and of PS5-mode games with an upscaling patch
+/// entry: the guest's in-stream request to upscale its colour image into its output image at this point
+/// in the command stream, before it draws the UI over the output and flips it. Upstream runs it in the
+/// Vulkan presenter (VulkanVideoPresenter.SuperResolution.cs)
 /// with DLSS, FSR or XeSS; here <see cref="MetalSuperResolution"/> runs MetalFX or the basic paths.
 /// </summary>
 internal sealed partial class MetalRenderHost
@@ -44,6 +45,9 @@ internal sealed partial class MetalRenderHost
     /// <see cref="SuperResolutionSettings.Backend"/> (the GPU process inherits the guest process's environment).
     /// </summary>
     internal SuperResolutionBackend SuperResolutionBackendChoice { get; set; } = SuperResolutionSettings.Backend;
+
+    /// <summary>The PS5-mode upscaling plan each dispatch is held against; the guest process's in the GPU process.</summary>
+    internal Func<SuperResolutionPlan?> SuperResolutionPlanSource { get; set; } = static () => SuperResolutionSettings.Plan;
 
     /// <summary>The PSSR upscaler, created by the first dispatch (null before it).</summary>
     internal MetalSuperResolution? SuperResolution => _superResolution;
@@ -150,7 +154,8 @@ internal sealed partial class MetalRenderHost
             ViewWidth(color.View), ViewHeight(color.View), ViewWidth(output.View), ViewHeight(output.View),
             motion is { } m ? ViewWidth(m.View) : 0, motion is { } m2 ? ViewHeight(m2.View) : 0,
             exposure is { } e ? ViewWidth(e.View) : 0, exposure is { } e2 ? ViewHeight(e2.View) : 0,
-            MetalV2Native.SendValue(color.View, SelSrPixelFormat), MetalV2Native.SendValue(output.View, SelSrPixelFormat));
+            MetalV2Native.SendValue(color.View, SelSrPixelFormat), MetalV2Native.SendValue(output.View, SelSrPixelFormat),
+            SuperResolutionPlanSource());
         var depthFormat = depth is { } d ? (ulong)MetalV2Native.SendValue(d.View, SelSrPixelFormat) : 0;
         var frame = new MetalSuperResolutionFrame
         {
@@ -176,6 +181,8 @@ internal sealed partial class MetalRenderHost
             RenderHeight = described.RenderHeight,
             OutputWidth = described.OutputWidth,
             OutputHeight = described.OutputHeight,
+            ScaledWidth = described.ScaledWidth,
+            ScaledHeight = described.ScaledHeight,
             JitterX = described.JitterX,
             JitterY = described.JitterY,
             MotionScaleX = described.MotionScaleX,
@@ -236,7 +243,7 @@ internal sealed partial class MetalRenderHost
             dump.Dispose();
             finished.Complete();
             Console.Error.WriteLine(FormattableString.Invariant(
-                $"[PSSR][INFO] Capture context={dispatch.ContextId} backend={path} render={frame.RenderWidth}x{frame.RenderHeight}+{frame.RenderX},{frame.RenderY} output={frame.OutputWidth}x{frame.OutputHeight} jitter={dispatch.JitterX},{dispatch.JitterY} path={finished.Path}"));
+                $"[PSSR][INFO] Capture context={dispatch.ContextId} backend={path} render={frame.RenderWidth}x{frame.RenderHeight}+{frame.RenderX},{frame.RenderY} output={frame.OutputWidth}x{frame.OutputHeight} scaled={frame.ScaledWidth}x{frame.ScaledHeight} jitter={dispatch.JitterX},{dispatch.JitterY} path={finished.Path}"));
         }
     }
 

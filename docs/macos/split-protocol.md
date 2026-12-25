@@ -31,7 +31,7 @@ page watches 100-2600/s (batch); submissions 30 and 200-350/s; SubmitDone/flips 
 
 All records are little-endian blittable structs (`GpuSplitMessages.cs`) on the transport rings; synchronous calls use
 `SyncCallTable` both ways: A → B (`SyncCalls`, signal-safe on the A side) and B → A (`ReverseSyncCalls`, ordinary B
-threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 24; the history is in its
+threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 25; the history is in its
 remarks).
 
 Revision 7 combines frame-boundary messages, input-change/display reservations and
@@ -113,11 +113,15 @@ Revision 24 names who makes a guest write in `CpuWriteRequest` (the kind of writ
 write waits long for a GPU write-back) and lets B answer `Again`: the write must be announced once more before it lands. A
 revision-23 peer is refused; both processes must use revision 24.
 
+Revision 25 carries PS5-mode upscaling (upstream #1267) in `SplitStart`: the quality in effect, in the former reserved
+field, and the plan's render and output size at the end of the record. A decides both when it loads the game, before B
+starts. A revision-24 peer is refused; both processes must use revision 25.
+
 ### Start
 
 | Record | Fields | Semantics |
 |---|---|---|
-| `SplitStart` (A → B) | view log sequence, window options, HDR flag, console flags, service name, title id | B connects the guest memory (`SplitGuestMemory.Connect`), builds its address space and `GuestGpuMemory`, installs the seams, composes the backend. The title id is fixed before guest code runs and is answered locally in B from then on. Console flags bit 0 (`GpuSplitConsoleFlags.Pro`) is A's `ConsoleHardware.IsPro` (the launcher's console model): B configures its own `ConsoleHardware` with it before it composes the backend, so what B decides by the model (PSSR, `PsmlExports.CaptureEnabled`) matches A. |
+| `SplitStart` (A → B) | view log sequence, window options, HDR flag, console flags, service name, title id, upscaling quality, planned render and output size | B connects the guest memory (`SplitGuestMemory.Connect`), builds its address space and `GuestGpuMemory`, installs the seams, composes the backend. The title id is fixed before guest code runs and is answered locally in B from then on. Console flags bit 0 (`GpuSplitConsoleFlags.Pro`) is A's `ConsoleHardware.IsPro` (the launcher's console model): B configures its own `ConsoleHardware` with it before it composes the backend, so what B decides by the model (PSSR, `PsmlExports.CaptureEnabled`) matches A. The upscaling quality is 0 for off, else `SuperResolutionQuality` + 1; B adopts it with the plan (`SuperResolutionSettings.Adopt`) and fails the start on a quality it does not know. |
 | `SplitReady` (B → A) | status, replica base, error text | A attaches its proxies only after this. A throws `GpuProcessException` with B's error text otherwise. |
 
 On attach A replays every span registered so far (`GuestGpuMemory.AttachSpanObserver`), every shader header and every

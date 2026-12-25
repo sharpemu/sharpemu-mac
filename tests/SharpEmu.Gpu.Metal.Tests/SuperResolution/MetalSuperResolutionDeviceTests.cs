@@ -469,4 +469,79 @@ public sealed class MetalSuperResolutionDeviceTests(ITestOutputHelper output)
         Assert.InRange(result[0], 10.0f, 10.2f);
         Assert.Equal(0f, result[5 * 4]);
     }
+
+    // Upstream's JitterCompensatedBlitTests.ExpandingKeepsEverySourcePixelSharp on the Metal kernel: a source pixel
+    // stays sharp, a seam is shared by the area on each side, and nothing past the source is read.
+    [Theory]
+    [InlineData(2u, 4u, new[] { 8f, 8f, 16f, 16f })]
+    [InlineData(4u, 6u, new[] { 8f, 12f, 16f, 32f, 48f, 64f })]
+    public void ExpandingKeepsEverySourcePixelSharp(uint sourceSize, uint outputSize, float[] expected)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new SuperResolutionRig(Device.Value);
+        var source = rig.Texture(SuperResolutionRig.Rgba16Float, 8, 8);
+        var outputTexture = rig.Texture(SuperResolutionRig.Rgba16Float, outputSize + 1, outputSize + 1);
+        rig.UploadGray(source, 8, 8, (x, y) => x < sourceSize && y < sourceSize ? 8 << x : 1000);
+        rig.Fill(outputTexture, SuperResolutionRig.Rgba16Float, outputSize + 1, outputSize + 1, Sentinel);
+        using var kernels = new MetalSuperResolutionKernels(rig.Device);
+        rig.Compute(encoder => kernels.Expand(encoder, source, outputTexture,
+            MetalBlitParameters.Expand(sourceSize, sourceSize, outputSize, outputSize)));
+        var result = rig.ReadRgba16(outputTexture, outputSize + 1, outputSize + 1);
+        for (var y = 0; y <= outputSize; y++)
+        {
+            for (var x = 0; x <= outputSize; x++)
+            {
+                Assert.Equal(x < outputSize && y < outputSize ? expected[x] : Sentinel, result[(y * ((int)outputSize + 1) + x) * 4], 0.05f);
+            }
+        }
+    }
+
+    // A PS5-mode plan on every path: a game that keeps full-size images and renders into their corner. MetalFX takes the
+    // render rectangle to the plan's output and the expansion fills the game's; the basic path fills it directly.
+    [Theory]
+    [InlineData("MetalFxTemporal", "Temporal", 64u, 96u)]
+    [InlineData("MetalFxTemporal", "Temporal", 96u, 96u)] // DLAA: the scaler's 1x
+    [InlineData("MetalFxSpatial", "Spatial", 64u, 96u)]
+    [InlineData("Basic", "JitterCompensated", 64u, 96u)]
+    public void APlannedRequestFillsTheGamesWholeOutput(string backendName, string expectedName, uint render, uint planned)
+    {
+        if (!RequireDevice()) return;
+        const uint full = 192;
+        using var rig = new SuperResolutionRig(Device.Value);
+        var color = rig.Texture(SuperResolutionRig.Rgba16Float, full, full);
+        var depth = rig.Texture(SuperResolutionRig.R32Float, full, full);
+        var motion = rig.Texture(SuperResolutionRig.Rg16Float, full, full);
+        var outputTexture = rig.Texture(SuperResolutionRig.Rgba16Float, full, full);
+        rig.UploadGray(color, full, full, (x, y) => x < render && y < render ? (x + 0.5f) / render : 1000);
+        rig.Fill(depth, SuperResolutionRig.R32Float, full, full, 0.5f);
+        rig.Fill(motion, SuperResolutionRig.Rg16Float, full, full, 0);
+        rig.Fill(outputTexture, SuperResolutionRig.Rgba16Float, full, full, Sentinel);
+        using var upscaler = new MetalSuperResolution(rig.Device, Enum.Parse<SuperResolutionBackend>(backendName));
+        var path = Enum.Parse<MetalSuperResolutionPath>(expectedName);
+        Assert.Equal(path, rig.Run(upscaler, new MetalSuperResolutionFrame
+        {
+            ContextId = 1, Output = outputTexture, Color = color, Depth = depth, Motion = motion,
+            ColorWidth = full, ColorHeight = full, MotionWidth = full, MotionHeight = full,
+            ColorFormat = SuperResolutionRig.Rgba16Float, OutputFormat = SuperResolutionRig.Rgba16Float,
+            RenderWidth = render, RenderHeight = render, OutputWidth = full, OutputHeight = full,
+            ScaledWidth = planned, ScaledHeight = planned, JitterX = 0.125f, JitterY = -0.125f, MotionScaleX = render, MotionScaleY = render,
+        }));
+        var texels = rig.ReadRgba16(outputTexture, full, full);
+        double worst = 0;
+        for (var y = 0; y < full; y++)
+        {
+            for (var x = 0; x < full; x++)
+            {
+                var red = texels[(y * full + x) * 4];
+                Assert.InRange(red, -0.05f, 1.05f); // written, and nothing from outside the render rectangle
+                if (x >= 8 && x < full - 8)
+                {
+                    worst = Math.Max(worst, Math.Abs(red - (x + 0.5) / full));
+                }
+            }
+        }
+
+        output.WriteLine($"{backendName} {render}->{planned}->{full}: worst gradient error {worst:F4}; {upscaler.Report()}");
+        Assert.True(worst < 0.03, $"worst gradient error {worst:F4}");
+    }
 }

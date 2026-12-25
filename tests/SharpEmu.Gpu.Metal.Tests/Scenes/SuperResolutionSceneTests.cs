@@ -33,11 +33,15 @@ public sealed class SuperResolutionSceneTests(ITestOutputHelper output) : SceneT
     [Theory]
     [InlineData("MetalFxTemporal", "Temporal")]
     [InlineData("Basic", "JitterCompensated")]
-    public void APssrPacketInTheStreamUpscalesTheColourIntoTheOutputImage(string backendName, string expectedName)
+    // A PS5-mode plan: the scaler outputs 96x96, which is expanded to the guest's 128x128.
+    [InlineData("MetalFxTemporal", "Temporal", 96u)]
+    [InlineData("MetalFxSpatial", "Spatial", 96u)]
+    public void APssrPacketInTheStreamUpscalesTheColourIntoTheOutputImage(string backendName, string expectedName, uint planned = 0)
     {
         using var rig = CreateRig();
         if (rig is null) return;
         rig.Host.SuperResolutionBackendChoice = Enum.Parse<SuperResolutionBackend>(backendName);
+        rig.Host.SuperResolutionPlanSource = () => planned == 0 ? null : new SuperResolutionPlan(Render, Render, planned, planned);
 
         // Colour: red = u, green = v of the render image; depth 0.5; zero motion.
         var color = new byte[Render * Render * 8];

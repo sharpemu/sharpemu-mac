@@ -42,7 +42,7 @@ public static class MacPlatform
     /// </summary>
     public static void RegisterLauncher()
     {
-        HostDisplayCatalog.RegisterProvider("CoreGraphics", MacDisplayCatalog.TryQuery);
+        HostDisplayCatalog.RegisterProvider("CoreGraphics", MacDisplayCatalog.TryQuery, exclusiveFullscreenSetsMode: false);
         LauncherGamepad.RegisterProvider(MacLauncherGamepadProvider.Instance);
         HostImageCodec.RegisterProvider("ImageIO", MacImageIOCodec.Instance);
     }
