@@ -130,6 +130,26 @@ public unsafe interface IDirectExecutionPlatform
         return false;
     }
 
+    /// <summary>
+    /// CPU time a thread opened with <see cref="OpenThreadForContext"/> has used so far, on a host that keeps no
+    /// <see cref="TryReadThreadCycles"/>; false where it keeps neither.
+    /// </summary>
+    bool TryReadThreadCpuTime(nint threadHandle, out long nanoseconds)
+    {
+        nanoseconds = 0;
+        return false;
+    }
+
+    /// <summary>
+    /// Reads the registers of a running thread opened with <see cref="OpenThreadForContext"/> into a Win64 CONTEXT
+    /// record (general registers, RIP, EFLAGS and XMM0-15), on a host that has a way other than suspending the thread;
+    /// false where it has none, or where the thread did not answer.
+    /// </summary>
+    bool TryCaptureThreadContext(nint threadHandle, void* win64Context) => false;
+
+    /// <summary>Whether the host runs AVX instructions, which its CPUID need not report.</summary>
+    bool ExecutesAvx => System.Runtime.Intrinsics.X86.Avx.IsSupported;
+
     uint GetThreadId(nint threadHandle);
     bool CloseThreadHandle(nint threadHandle);
 

@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
-using Microsoft.Win32.SafeHandles;
+using SharpEmu.Core.Cpu.Native.Platform;
+using SharpEmu.Libs.Kernel;
 
 namespace SharpEmu.Core.Cpu.Native;
 
 public sealed unsafe partial class DirectExecutionBackend
 {
+    /// <summary>SHARPEMU_IDLE_THREADS=0 lets guest threads that wait in a loop keep spinning.</summary>
+    internal const string IdleThreadsEnvironmentVariable = "SHARPEMU_IDLE_THREADS";
+
     private const uint ContextAmd64ControlIntegerFloatingPoint = 0x0010000Bu;
     private const int ContextVectorsOffset = 0x1A0;
     private const int IdleCodeRangeSeconds = 5;
@@ -21,20 +25,53 @@ public sealed unsafe partial class DirectExecutionBackend
 
     private void StartIdleThreadMonitor()
     {
-        if (!IdleWaitHooks.IsSupported || _idleThreadMonitor is not null)
+        if (_idleThreadMonitor is not null)
         {
             return;
         }
 
-        if (_guestTlsBaseTlsIndex >= WindowsTebTlsSlotCount)
+        if (Environment.GetEnvironmentVariable(IdleThreadsEnvironmentVariable) == "0")
+        {
+            Console.Error.WriteLine($"[LOADER][INFO] Idle guest loops keep spinning: {IdleThreadsEnvironmentVariable}=0.");
+            return;
+        }
+
+        if (!IdleWaitHooks.IsSupported)
+        {
+            return;
+        }
+
+        if (!TryGetThreadSlotOffset(_guestTlsBaseTlsIndex, out var threadPointerSlot))
         {
             Console.Error.WriteLine("[LOADER][WARN] Idle guest loops keep spinning: no inline TLS slot for the guest thread pointer.");
             return;
         }
 
-        _idleThreadMonitor = new IdleThreadMonitor(
-            SnapshotRunningGuestThreads, SnapshotGuestCodeRanges, WindowsTebTlsSlotsOffset + sizeof(ulong) * _guestTlsBaseTlsIndex);
+        _idleThreadMonitor = new IdleThreadMonitor(SnapshotRunningGuestThreads, SnapshotGuestCodeRanges, threadPointerSlot, ChangeGuestCode);
         _idleThreadMonitor.Start();
+    }
+
+    /// <summary>
+    /// Where a slot from <see cref="IDirectExecutionPlatform.AllocateTlsSlot"/> is, from gs: in the first slots of the
+    /// Windows thread block, or in the key array gs points at. False for a slot that one load cannot reach.
+    /// </summary>
+    internal static bool TryGetThreadSlotOffset(uint slot, out uint offset)
+    {
+        offset = 0;
+        var capabilities = DirectExecutionPlatform.Current.Capabilities;
+        if (slot == uint.MaxValue)
+        {
+            return false;
+        }
+
+        if ((capabilities & DirectExecutionCapabilities.EmittedThreadBlockTlsSlots) != 0)
+        {
+            offset = WindowsTebTlsSlotsOffset + slot * sizeof(ulong);
+            return slot < WindowsTebTlsSlotCount;
+        }
+
+        offset = slot * sizeof(ulong);
+        return (capabilities & DirectExecutionCapabilities.EmittedTlsFastPath) != 0;
     }
 
     private void StopIdleThreadMonitor() => Interlocked.Exchange(ref _idleThreadMonitor, null)?.Stop();
@@ -99,22 +136,29 @@ public sealed unsafe partial class DirectExecutionBackend
         }
     }
 
-    internal static bool TryReadThreadCycles(SafeWaitHandle thread, out ulong cycles) =>
-        ExecutionPlatform.TryReadThreadCycles(thread.DangerousGetHandle(), out cycles);
-
-    internal static bool TryCaptureGuestState(SafeWaitHandle thread, GuestMachineState state)
+    internal static bool TryReadThreadCycles(HostThreadHandle thread, out ulong cycles)
     {
-        var captureCode = ThreadCaptureCode.Value;
-        if (captureCode.IsInvalid)
+        if (ExecutionPlatform.TryReadThreadCycles(thread.DangerousGetHandle(), out cycles))
+        {
+            return true;
+        }
+
+        if (!ExecutionPlatform.TryReadThreadCpuTime(thread.DangerousGetHandle(), out var nanoseconds))
         {
             return false;
         }
 
+        cycles = (ulong)((UInt128)nanoseconds * KernelRuntimeCompatExports.HostTscFrequency / 1_000_000_000);
+        return true;
+    }
+
+    internal static bool TryCaptureGuestState(HostThreadHandle thread, GuestMachineState state)
+    {
         var storage = stackalloc byte[Win64ContextSize + 15];
         var record = (void*)(((nuint)storage + 15) & ~(nuint)15);
         new Span<byte>(record, Win64ContextSize).Clear();
         WriteCtxU32(record, Win64ContextFlagsOffset, ContextAmd64ControlIntegerFloatingPoint);
-        if (((delegate* unmanaged<nint, void*, int>)captureCode.DangerousGetHandle())(thread.DangerousGetHandle(), record) == 0)
+        if (!TryReadThreadContext(thread.DangerousGetHandle(), record))
         {
             return false;
         }
@@ -132,7 +176,11 @@ public sealed unsafe partial class DirectExecutionBackend
         return true;
     }
 
-    internal static bool TryRedirectCall(ulong call, ulong target, ulong newTarget)
+    /// <summary>
+    /// Aims a call that threads may be running at another target. IdleLoopProver.CanRedirect keeps its displacement in one
+    /// cache line, so whoever reads the instruction sees the old target or the new one.
+    /// </summary>
+    internal static bool TryRedirectCall(ulong call, ulong target, ulong newTarget, Action<ulong, Action?>? changeGuestCode)
     {
         var expected = (long)(target - (call + 5));
         var displacement = (long)(newTarget - (call + 5));
@@ -143,16 +191,15 @@ public sealed unsafe partial class DirectExecutionBackend
 
         lock (ImportStubPatchGate)
         {
-            uint protection = 0;
-            if (!VirtualProtect((void*)(call + 1), sizeof(int), 64u, &protection))
+            if (*(byte*)call != 0xE8 || *(int*)(call + 1) != expected)
             {
                 return false;
             }
 
-            var redirected = *(byte*)call == 0xE8 &&
-                Interlocked.CompareExchange(ref *(int*)(call + 1), (int)displacement, (int)expected) == expected;
-            VirtualProtect((void*)(call + 1), sizeof(int), protection, &protection);
-            FlushInstructionCache(GetCurrentProcess(), (void*)call, 5);
+            var redirected = false;
+            void Redirect() => redirected = WriteTlsInstructionLocked((nint)(call + 1), BitConverter.GetBytes((int)displacement));
+            if (changeGuestCode is null) Redirect();
+            else changeGuestCode(call, Redirect);
             return redirected;
         }
     }

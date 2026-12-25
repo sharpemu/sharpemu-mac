@@ -3853,15 +3853,15 @@ public sealed unsafe partial class DirectExecutionBackend :
     {
         Span<byte> fieldLoad = stackalloc byte[8];
         var fieldLoadLength = EncodeTlsFieldLoad(fieldLoad, destinationRegister, displacement);
-        // The first 64 Win64 TLS slots live directly in the TEB. Preserve the MOV, its
-        // destination, flags and stack, including the 128 bytes below a guest leaf's RSP.
-        if ((ExecutionPlatform.Capabilities & DirectExecutionCapabilities.EmittedThreadBlockTlsSlots) != 0 &&
-            _guestTlsBaseTlsIndex < 64)
+        // One load from gs reaches the slot (the first 64 Win64 TLS slots live directly in the TEB, a Darwin key in the
+        // array gs points at). Preserve the MOV, its destination, flags and stack, including the 128 bytes below a guest
+        // leaf's RSP.
+        if (TryGetThreadSlotOffset(_guestTlsBaseTlsIndex, out var slotOffset))
         {
             Span<byte> load = stackalloc byte[instructionLength];
             new ReadOnlySpan<byte>((void*)address, instructionLength).CopyTo(load);
             load[0] = 0x65;
-            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(load[5..], 0x1480 + 8 * _guestTlsBaseTlsIndex);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(load[5..], slotOffset);
             if (fieldLoadLength == 0)
                 return WriteTlsInstruction(address, load);
 

@@ -1,10 +1,12 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Runtime.InteropServices;
+using System.Diagnostics;
 using Iced.Intel;
 using SharpEmu.Core.Cpu.Native;
+using SharpEmu.Core.Cpu.Native.Platform;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Kernel;
 using SharpEmu.Tests.Shared;
 using Xunit;
 using static Iced.Intel.AssemblerRegisters;
@@ -41,10 +43,9 @@ public sealed unsafe class IdleLoopTests : IDisposable
 
     public void Dispose() => HostMemory.Free(_code, 0, HostMemory.MEM_RELEASE);
 
-    [Fact]
+    [NativeX64Fact]
     public void FindsTheCallOfAPollingLoopAndTheCallThatRunsWork()
     {
-        if (!IsSupportedHost) return;
         var loop = Prove(static (a, poll, work) =>
         {
             var again = a.CreateLabel();
@@ -61,10 +62,9 @@ public sealed unsafe class IdleLoopTests : IDisposable
         Assert.Equal([labels.Start + 9], loop.WorkCalls);
     }
 
-    [Fact]
+    [NativeX64Fact]
     public void WaitsOnlyWhereTheLoopHoldsNoLock()
     {
-        if (!IsSupportedHost) return;
         var loop = Prove(static (a, poll, work) =>
         {
             var again = a.CreateLabel();
@@ -85,10 +85,9 @@ public sealed unsafe class IdleLoopTests : IDisposable
         Assert.Equal(labels.Second, loop.WaitCalls[0]);
     }
 
-    [Fact]
+    [NativeX64Fact]
     public void RefusesALoopThatCallsOnlyWhileItHoldsALock()
     {
-        if (!IsSupportedHost) return;
         Assert.Null(Prove(static (a, poll, _) =>
         {
             var again = a.CreateLabel();
@@ -105,10 +104,9 @@ public sealed unsafe class IdleLoopTests : IDisposable
         Assert.Contains("holds a lock", reason);
     }
 
-    [Fact]
+    [NativeX64Fact]
     public void RefusesALoopThatMakesProgress()
     {
-        if (!IsSupportedHost) return;
         Assert.Null(Prove(static (a, poll, _) =>
         {
             var again = a.CreateLabel();
@@ -120,10 +118,9 @@ public sealed unsafe class IdleLoopTests : IDisposable
         Assert.Equal("no repetition", reason);
     }
 
-    [Fact]
+    [NativeX64Fact]
     public void RefusesALoopThatWaitsOnlyForTime()
     {
-        if (!IsSupportedHost) return;
         Assert.Null(Prove(static (a, poll, _) =>
         {
             var again = a.CreateLabel();
@@ -136,10 +133,9 @@ public sealed unsafe class IdleLoopTests : IDisposable
         Assert.Contains("only for time", reason);
     }
 
-    [Fact]
+    [NativeX64Fact]
     public void RefusesALoopThatLeavesGuestCode()
     {
-        if (!IsSupportedHost) return;
         Assert.Null(Prove(static (a, poll, _) =>
         {
             var again = a.CreateLabel();
@@ -150,13 +146,12 @@ public sealed unsafe class IdleLoopTests : IDisposable
         Assert.Contains("left guest code", reason);
     }
 
-    [Theory]
+    [NativeX64Theory]
     [InlineData(0, true)]
     [InlineData(1, false)]
     [InlineData(100_000, false)]
     public void SeesWorkThatTheCallRunsByItself(int pending, bool waits)
     {
-        if (!IsSupportedHost) return;
         var loop = Prove(static (a, poll, _) =>
         {
             var again = a.CreateLabel();
@@ -184,12 +179,12 @@ public sealed unsafe class IdleLoopTests : IDisposable
             CreateMachine(loop.WaitCalls[0]), loop.Instructions, (ulong)_stack, (ulong)_stack + StackBytes));
     }
 
-    [Theory]
+    [NativeX64Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void WaitingKeepsEveryRegister(bool worked)
     {
-        if (!IsSupportedHost || !IdleWaitHooks.IsSupported) return;
+        Assert.True(IdleWaitHooks.IsSupported);
         var calls = AssembleRegisterCheck(worked);
         var result = (ulong)_data + OutputOffset + ResultOffset;
         var run = (delegate* unmanaged<void>)_code;
@@ -209,10 +204,10 @@ public sealed unsafe class IdleLoopTests : IDisposable
         else Assert.InRange(sleeps, 1, 19);
     }
 
-    [Fact]
+    [NativeX64Fact]
     public void ASleepingThreadShowsItsRegistersAndCanBeKeptAwake()
     {
-        if (!IsSupportedHost || !IdleWaitHooks.IsSupported) return;
+        Assert.True(IdleWaitHooks.IsSupported);
         var call = AssembleRegisterCheck(false)[0];
         var code = (nint)_code;
         ((delegate* unmanaged<void>)code)();
@@ -266,8 +261,155 @@ public sealed unsafe class IdleLoopTests : IDisposable
         }
     }
 
-    private static bool IsSupportedHost =>
-        OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64;
+    // The whole way: a thread that polls for work takes up a core, is found, proven to wait and put to sleep, and still
+    // does every piece of work it is given.
+    [NativeX64Fact]
+    public void TheMonitorPutsAPollingThreadToSleepAndItStillTakesWork()
+    {
+        Assert.True(IdleWaitHooks.IsSupported);
+        const int stopOffset = 32;
+        const int slowestAnswerMilliseconds = 2000;
+        var code = Assemble(a =>
+        {
+            var again = a.CreateLabel();
+            var idle = a.CreateLabel();
+            var poll = a.CreateLabel();
+            var wait = a.CreateLabel();
+            a.push(rbx);
+            a.mov(rbx, (ulong)_data);
+            a.Label(ref again);
+            a.nop();
+            a.Label(ref wait);
+            a.call(poll);
+            a.test(al, al);
+            a.je(idle);
+            a.@lock.dec(__qword_ptr[rbx + WorkOffset]);
+            a.@lock.inc(__qword_ptr[rbx + DoneOffset]);
+            a.Label(ref idle);
+            a.cmp(__dword_ptr[rbx + stopOffset], 0);
+            a.je(again);
+            a.pop(rbx);
+            a.ret();
+            a.Label(ref poll);
+            a.xor(eax, eax);
+            a.cmp(__qword_ptr[rbx + WorkOffset], 0);
+            a.setg(al);
+            a.ret();
+            return [wait];
+        });
+        var threadId = 0;
+        var entry = (nint)_code;
+        var worker = new Thread(() =>
+        {
+            Volatile.Write(ref threadId, unchecked((int)DirectExecutionPlatform.Current.CurrentThreadId));
+            ((delegate* unmanaged<void>)entry)();
+        });
+        worker.Start();
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref threadId) != 0, 5000));
+        IReadOnlyList<(ulong, ulong)> ranges = [((ulong)_code, _codeEnd)];
+        IReadOnlyList<IdleThreadMonitor.GuestThread> threads = [new(threadId, 0, 0, 0, "test poller")];
+        var changes = 0;
+        var monitor = new IdleThreadMonitor(() => threads, () => ranges, uint.MaxValue, (_, change) =>
+        {
+            changes++;
+            change!();
+        })
+        {
+            // Next to other suites the thread gets much less than a core.
+            SuspiciousShare = 0.01,
+        };
+        using var handle = DirectExecutionBackend.OpenThreadForContext((uint)threadId);
+        try
+        {
+            Assert.NotNull(handle);
+            monitor.Start();
+            var sleeps = IdleWaitHooks.CountSleeps();
+            Assert.True(SpinWait.SpinUntil(() => IdleWaitHooks.CountSleeps() - sleeps > 100, 20_000), "the thread never slept");
+            Assert.Equal(1, changes);
+            Assert.InRange(MeasureShare(handle), 0, 0.5);
+
+            for (var piece = 1; piece <= 50; piece++)
+            {
+                Interlocked.Increment(ref *(long*)(_data + WorkOffset));
+                Assert.True(
+                    SpinWait.SpinUntil(() => Volatile.Read(ref *(long*)(_data + DoneOffset)) == piece, slowestAnswerMilliseconds),
+                    $"piece {piece} was not taken");
+                if (piece % 10 == 0) Thread.Sleep(20);
+            }
+
+            Assert.Equal(0, *(long*)(_data + WorkOffset));
+        }
+        finally
+        {
+            monitor.Stop();
+            Volatile.Write(ref *(int*)(_data + stopOffset), 1);
+            worker.Join();
+        }
+
+        static double MeasureShare(DirectExecutionBackend.HostThreadHandle thread)
+        {
+            Assert.True(DirectExecutionBackend.TryReadThreadCycles(thread, out var first));
+            var started = Stopwatch.GetTimestamp();
+            Thread.Sleep(400);
+            Assert.True(DirectExecutionBackend.TryReadThreadCycles(thread, out var last));
+            return (last - first) / (Stopwatch.GetElapsedTime(started).TotalSeconds * KernelRuntimeCompatExports.HostTscFrequency);
+        }
+    }
+
+    // The code of one wait call changes under threads that run it all the time.
+    [NativeX64Fact]
+    public void ACallChangesItsTargetUnderRunningThreads()
+    {
+        const int stopOffset = 32;
+        const int wrongOffset = 40;
+        var labels = Assemble(a =>
+        {
+            var again = a.CreateLabel();
+            var right = a.CreateLabel();
+            var call = a.CreateLabel();
+            var one = a.CreateLabel();
+            var two = a.CreateLabel();
+            a.mov(r9, (ulong)_data);
+            a.Label(ref again);
+            a.xor(eax, eax);
+            a.Label(ref call);
+            a.call(one);
+            a.dec(eax);
+            a.cmp(eax, 1);
+            a.jbe(right);
+            a.@lock.inc(__qword_ptr[r9 + wrongOffset]);
+            a.Label(ref right);
+            a.cmp(__dword_ptr[r9 + stopOffset], 0);
+            a.je(again);
+            a.ret();
+            a.Label(ref one);
+            a.mov(eax, 1);
+            a.ret();
+            a.Label(ref two);
+            a.mov(eax, 2);
+            a.ret();
+            return [call, one, two];
+        });
+        var entry = (nint)_code;
+        var threads = Enumerable.Range(0, 3).Select(_ => new Thread(() => ((delegate* unmanaged<void>)entry)())).ToArray();
+        foreach (var thread in threads) thread.Start();
+        try
+        {
+            for (var change = 0; change < 500; change++)
+            {
+                var (from, to) = change % 2 == 0 ? (labels[1], labels[2]) : (labels[2], labels[1]);
+                Assert.True(DirectExecutionBackend.TryRedirectCall(labels[0], from, to, null));
+                Assert.False(DirectExecutionBackend.TryRedirectCall(labels[0], from, to, null));
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref *(int*)(_data + stopOffset), 1);
+            foreach (var thread in threads) thread.Join();
+        }
+
+        Assert.Equal(0, *(long*)(_data + wrongOffset));
+    }
 
     private static ulong Pattern(int index) => 0x9E37_79B9_7F4A_7C15UL * (ulong)(index + 1);
 

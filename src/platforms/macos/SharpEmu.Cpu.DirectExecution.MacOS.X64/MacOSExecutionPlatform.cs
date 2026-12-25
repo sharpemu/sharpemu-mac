@@ -27,16 +27,17 @@ public sealed unsafe class MacOSExecutionPlatform : IDirectExecutionPlatform
     public string Name => "macos-x64";
 
     /// <remarks>
-    /// Only the emitted TLS fast path. Darwin has no swappable thread stack
-    /// bounds (gs addresses the pthread TSD, where the Windows TEB keeps its
-    /// stack limits), delivers faults as signals rather than as a Win64
-    /// exception record, has no suspended thread-context capture, and the
-    /// emitted native guest worker loop is not implemented here.
+    /// Darwin has no swappable thread stack bounds (gs addresses the pthread
+    /// TSD, where the Windows TEB keeps its stack limits), delivers faults as
+    /// signals rather than as a Win64 exception record, and the emitted native
+    /// guest worker loop is not implemented here. Another thread's registers come
+    /// from a signal it takes (<see cref="MacOSThreadCapture"/>).
     /// </remarks>
     // Guest signals: PosixFaultBridge copies the FXSAVE image and the upper YMM halves of the Darwin
     // mcontext (Rosetta 2 honours edits on sigreturn) and TryGetCurrentThreadHostStack tells the stacks apart.
     public DirectExecutionCapabilities Capabilities =>
         DirectExecutionCapabilities.EmittedTlsFastPath |
+        DirectExecutionCapabilities.ThreadContextCapture |
         DirectExecutionCapabilities.GuestSignalDelivery;
 
     /// <remarks>
@@ -62,6 +63,8 @@ public sealed unsafe class MacOSExecutionPlatform : IDirectExecutionPlatform
         HostRuntimeFunction.QueryPerformanceCounter => MacOSExecutionStubs.QueryPerformanceCounterStubAddress,
         HostRuntimeFunction.SwitchToThread => MacOSExecutionStubs.SwitchToThreadStubAddress,
         HostRuntimeFunction.Sleep => MacOSExecutionStubs.SleepStubAddress,
+        HostRuntimeFunction.GetCurrentThreadId => MacOSExecutionStubs.CurrentThreadIdStubAddress,
+        HostRuntimeFunction.SleepHundredNanoseconds => MacOSExecutionStubs.ShortSleepStubAddress,
         // The emitted native guest worker loop is Windows-only here (see
         // Capabilities), so its event and exit routines have no stub.
         HostRuntimeFunction.WaitForSingleObject => 0,
@@ -121,11 +124,22 @@ public sealed unsafe class MacOSExecutionPlatform : IDirectExecutionPlatform
     /// </remarks>
     public nuint TrySetThreadAffinity(nint threadHandle, nuint affinityMask) => 1;
 
-    public nint OpenThreadForContext(uint threadId) => 0;
+    /// <remarks>The handle is a send right to the thread's Mach port, which outlives the thread as a dead name.</remarks>
+    public nint OpenThreadForContext(uint threadId) => MacOSThreadPorts.Open(threadId);
+    public bool TryReadThreadCpuTime(nint threadHandle, out long nanoseconds) =>
+        MacOSThreadPorts.TryReadCpuTime((uint)threadHandle, out nanoseconds);
+    public bool TryCaptureThreadContext(nint threadHandle, void* win64Context) =>
+        MacOSThreadCapture.TryCapture((uint)threadHandle, (byte*)win64Context);
+
+    /// <remarks>
+    /// Rosetta 2 runs AVX and AVX2, but its CPUID says so only when the process asks for it. A guest is built for AVX,
+    /// so a Mac whose Rosetta lacks it runs none.
+    /// </remarks>
+    public bool ExecutesAvx => true;
     public bool TryReadThreadRegisters(uint threadId, Span<ulong> registers) =>
         MacOSThreadRegisters.TryRead(threadId, registers);
-    public uint GetThreadId(nint threadHandle) => 0;
-    public bool CloseThreadHandle(nint threadHandle) => false;
+    public uint GetThreadId(nint threadHandle) => MacOSThreadPorts.ReadThreadId((uint)threadHandle);
+    public bool CloseThreadHandle(nint threadHandle) => MacOSThreadPorts.Close((uint)threadHandle);
     public nint CreateNativeWorker(nuint stackReservation, nint entry, out uint threadId)
     {
         threadId = 0;
