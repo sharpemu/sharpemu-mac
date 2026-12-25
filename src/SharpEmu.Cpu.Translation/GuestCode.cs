@@ -20,7 +20,7 @@ public readonly record struct GuestRange(ulong Start, ulong End)
 /// <para>Any thread may translate, and does so without a lock. Two that need the same code at the same time both do
 /// the work, and the second result is thrown away.</para>
 /// <para>Nothing here waits for a thread that is inside translated code. That is why code memory is never reused:
-/// a translation that <see cref="Invalidate"/> drops stays where it is, and whoever still gets to one of its entries
+/// a translation that <see cref="Invalidate"/> drops stays where it is, and whoever still gets to one of its joints
 /// is sent back to the runner.</para>
 /// </remarks>
 public sealed unsafe partial class GuestCode : IDisposable
@@ -48,6 +48,12 @@ public sealed unsafe partial class GuestCode : IDisposable
     /// <summary>Guards everything below, and changes to the code memory and the table. Taken last, and only for short.</summary>
     private readonly Lock _gate = new();
     private readonly Dictionary<ulong, nint> _entries = [];
+
+    /// <summary>
+    /// Where the regions in use can be entered, many more places than anyone needs. One becomes one of the
+    /// <see cref="_entries"/> once someone does; see <see cref="EntryAt"/>. Translators read it without the gate.
+    /// </summary>
+    private readonly AddressSet _joints = new();
 
     /// <summary>The branches to a guest address in all regions, whether it has a translation or not.</summary>
     private readonly Dictionary<ulong, List<Link>> _links = [];
@@ -230,7 +236,7 @@ public sealed unsafe partial class GuestCode : IDisposable
     /// </summary>
     /// <remarks>
     /// As on x86, a thread that is running the old code may go on with it for a while: at most until it next
-    /// returns, calls, jumps out of a function or executes cpuid.
+    /// returns, calls, jumps or executes cpuid.
     /// </remarks>
     public void Invalidate(ulong address, ulong length)
     {
@@ -342,7 +348,7 @@ public sealed unsafe partial class GuestCode : IDisposable
 
                 var guest = GuestAddressOf(site);
                 _memory.Commit([first, second, HostCodeMemory.Branch(Arm64Emitter.BranchWord, last, site + sizeof(uint))]);
-                _regions.Add(new Region(detour, last + sizeof(uint), [], SiteMap.Encode([new GuestSite(0, guest)]), [], 0, 0) { Origin = region });
+                _regions.Add(new Region(detour, last + sizeof(uint), SiteMap.Encode([new GuestSite(0, guest)]), [], 0, 0) { Origin = region });
                 _detours[site] = detour;
                 _notes.Add(guest, SiteNeed.Barriers);
             }
@@ -375,11 +381,14 @@ public sealed unsafe partial class GuestCode : IDisposable
             FrozenSet<ulong> functions;
             lock (_gate)
             {
-                if (!_entries.TryGetValue(guest, out var host) && region is not null && changes == _changes)
+                var host = EntryAt(guest);
+                if (host == 0 && region is not null && changes == _changes)
                 {
                     Add(region);
                     host = _entries[guest];
                 }
+
+                ApplyPatches();
 
                 if (host != 0)
                 {
@@ -528,13 +537,19 @@ public sealed unsafe partial class GuestCode : IDisposable
         }
     }
 
-    /// <summary>Sends everyone who gets to one of a region's entries back to the runner. <see cref="ApplyPatches"/> has to follow.</summary>
+    /// <summary>Sends everyone who gets to one of a region's joints back to the runner. <see cref="ApplyPatches"/> has to follow.</summary>
     private void Drop(Region region)
     {
         region.IsStale = true;
-        foreach (var (guest, word) in region.Entries)
+        foreach (var (word, guest) in SiteMap.Decode(region.Sites))
         {
             var host = region.Start + (word * sizeof(uint));
+            if (!IsJoint(host))
+            {
+                continue;
+            }
+
+            _joints.Remove(guest);
             _patches.Add(new CodePatch(host, HostCodeMemory.Branch(BranchWithLink, host, region.Start + (region.StaleWord * sizeof(uint)))));
             if (_entries.TryGetValue(guest, out var current) && current == host)
             {
@@ -545,7 +560,43 @@ public sealed unsafe partial class GuestCode : IDisposable
 
     private const uint BranchWithLink = 0x9400_0000;
 
-    private RegionTranslator NewTranslator() => new(_reader, _ordering, _stops, AlternateFloat, Moved, _notes);
+    private RegionTranslator NewTranslator() => new(_reader, _ordering, _stops, AlternateFloat, Moved, _notes, _joints);
+
+    /// <summary>
+    /// Whether a region that is in use can be entered at the first host instruction of a guest instruction: only there
+    /// is it a nop. A guest instruction that needs no code shares the one behind it, which is as good.
+    /// </summary>
+    private static bool IsJoint(nint host) => *(uint*)host == Arm64Emitter.NopWord;
+
+    /// <summary>
+    /// Where the translation of a guest address can be entered, 0 if there is none. <see cref="ApplyPatches"/> has to
+    /// follow, because this may be the first time that anyone enters it there.
+    /// </summary>
+    private nint EntryAt(ulong guest)
+    {
+        if (_entries.TryGetValue(guest, out var host) || !_joints.Contains(guest))
+        {
+            return host;
+        }
+
+        foreach (var region in _regionsOnPage.GetValueOrDefault(guest >> PageShift, []))
+        {
+            if (region.IsStale || !region.Covers(guest, guest) || !SiteMap.TryFind(region.Sites, guest, out var word))
+            {
+                continue;
+            }
+
+            host = region.Start + (word * sizeof(uint));
+            if (IsJoint(host))
+            {
+                _entries[guest] = host;
+                PatchLinks(guest, host);
+                return host;
+            }
+        }
+
+        return 0;
+    }
 
     /// <summary>Makes a region executable and connects it with the others in both directions.</summary>
     private void Add(TranslatedRegion region)
@@ -554,16 +605,25 @@ public sealed unsafe partial class GuestCode : IDisposable
         foreach (var link in region.Links)
         {
             var site = start + (link.Word * sizeof(uint));
-            if (_entries.TryGetValue(link.Target, out var target) && HostCodeMemory.CanReach(site, target))
+            var target = EntryAt(link.Target);
+            if (target != 0 && HostCodeMemory.CanReach(site, target))
             {
                 region.Code[link.Word] = HostCodeMemory.Branch(region.Code[link.Word], site, target);
             }
         }
 
         _memory.Commit(region.Code);
-        var added = new Region(start, start + (region.Code.Length * sizeof(uint)), region.Entries, region.Sites, region.Spans,
+        var added = new Region(start, start + (region.Code.Length * sizeof(uint)), region.Sites, region.Spans,
             region.StaleWord, region.NotesSeen);
         _regions.Add(added);
+        foreach (var (word, guest) in SiteMap.Decode(region.Sites))
+        {
+            if (IsJoint(start + (word * sizeof(uint))))
+            {
+                _joints.Add(guest);
+            }
+        }
+
         var next = 0ul;
         foreach (var (first, end) in region.Spans)
         {
@@ -680,7 +740,7 @@ public sealed unsafe partial class GuestCode : IDisposable
     /// <summary>A branch in a region, and where it goes while its target has no translation.</summary>
     private readonly record struct Link(nint Site, nint Stub);
 
-    private sealed record Region(nint Start, nint End, (ulong Guest, int Word)[] Entries, byte[] Sites,
+    private sealed record Region(nint Start, nint End, byte[] Sites,
         (ulong Start, ulong End)[] Spans, int StaleWord, int NotesSeen)
     {
         public bool IsStale { get; set; }

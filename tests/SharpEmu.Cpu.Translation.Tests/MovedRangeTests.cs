@@ -350,9 +350,49 @@ public sealed unsafe partial class MovedRangeTests
         }
     }
 
+    /// <summary>Once that many instructions have met the range, new code does not wait to find out for itself.</summary>
+    [NativeFact]
+    public void CodeLooksFromTheStartOnceManyInstructionsHaveMetTheRange()
+    {
+        const int functions = RegionTranslator.ManyLookUps + 300;
+        const int size = 16;
+        lock (GuestMemory.Gate)
+        {
+            GuestMemory.CodeBytes.Clear();
+            for (var n = 0; n < functions; n++)
+            {
+                var number = n;
+                var address = GuestMemory.Code + (ulong)(n * size);
+                var assembler = new Assembler(64);
+                assembler.mov(__byte_ptr[rdi + number], (byte)(number * 7));
+                assembler.ret();
+                ControlFlowTests.AssembleAt(assembler, address).CopyTo(GuestMemory.CodeBytes[(n * size)..]);
+            }
+
+            Write(Start, new byte[functions]);
+            using var runner = new SoleRunner(new GuestCode(GuestMemory.Read, MemoryOrdering.Barriers, GuestProgram.Stops, Range));
+            for (var round = 0; round < 2; round++)
+            {
+                for (var n = 0; n < functions; n++)
+                {
+                    *(ulong*)GuestMemory.Data = GuestProgram.Stop;
+                    runner.State->Gpr[4] = GuestMemory.Data;
+                    runner.State->Gpr[7] = Start;
+                    runner.State->Rip = GuestMemory.Code + (ulong)(n * size);
+                    Assert.Equal(GuestExit.StopAddress, runner.Run());
+                }
+            }
+
+            Assert.Equal(Enumerable.Range(0, functions).Select(static n => (byte)(n * 7)), Read(Start, functions));
+            Assert.Equal(RegionTranslator.ManyLookUps, runner.Code.MovedSiteCount);
+            Assert.Equal(functions + RegionTranslator.ManyLookUps, runner.Code.RegionCount);
+        }
+    }
+
     /// <summary>
     /// The stack hardly ever lies in the range, so its accesses do not look because others do. When it does after all,
-    /// each of them finds out.
+    /// each of them finds out. An access through rbp may have looked before, if its region begins behind the instruction
+    /// that makes rbp the frame pointer.
     /// </summary>
     [NativeFact]
     public void TheStackIsLookedForOnlyWhereItMeetsTheRange()
@@ -364,6 +404,7 @@ public sealed unsafe partial class MovedRangeTests
                 a.mov(rbp, rsp);
                 a.mov(rax, __qword_ptr[rdi]);
                 a.mov(__qword_ptr[rsp + 8], rax);
+                a.add(rax, __qword_ptr[rsp + 8]);
                 a.add(rax, __qword_ptr[rbp + 8]);
                 a.nop();
             }).CopyTo(GuestMemory.CodeBytes);
@@ -379,7 +420,7 @@ public sealed unsafe partial class MovedRangeTests
                     state->Gpr[7] = Start;
                     state->Rip = GuestMemory.Code;
                     Assert.Equal(GuestExit.StopAddress, runner.Run());
-                    Assert.Equal(0x2468ul, state->Gpr[0]);
+                    Assert.Equal(0x369Cul, state->Gpr[0]);
                     Assert.Equal(0x1234ul, BitConverter.ToUInt64(Read(stack + 8, 8)));
                 }
 

@@ -17,8 +17,11 @@ build still runs under Rosetta.
 ## How it works
 
 A region is everything reachable from an entry point through direct jumps and past calls, up to the start of another
-known function. It becomes one piece of ARM64 code. It can be entered at its first instruction and at every return
-address behind a call, so a function is translated once however many calls it makes.
+known function. It becomes one piece of ARM64 code. It can be entered at its first instruction, at every return address
+behind a call and at every target of a direct jump: its joints. So a function is translated once however many calls it
+makes. A region ends where another one already has the code that follows, and links to it. Without that, each case of a
+switch came with a copy of the rest of its function, because only an indirect jump leads to a case: a game with 143 MB
+of code filled the 1 GiB for translations in ten minutes.
 
 | Guest | Host |
 | --- | --- |
@@ -79,10 +82,10 @@ Souls program take 1.2 to 2.4 s on eight threads of an M4 and 2.9 s on one, and 
 with `MemoryOrdering.Barriers`). So there is no cache on disk.
 
 `GuestCode.Invalidate` drops the translations of code that was changed or unmapped. It never waits for a guest thread,
-because that thread may itself wait for something the caller holds. Every entry of a region begins with a `nop`, one of
+because that thread may itself wait for something the caller holds. Every joint of a region begins with a `nop`, one of
 the few instructions that may be replaced while another thread runs it. `Invalidate` turns it into a branch that
 leaves for the runner, points the links from other regions back at the dispatcher, and clears the dispatch table. A
-thread inside the old code notices when it next calls, returns or leaves the region, which is no later than x86
+thread inside the old code notices when it next calls, returns, jumps or leaves the region, which is no later than x86
 promises. Old code is not freed: a thread or a return stack may still refer to it.
 
 The emulator reports changed code through `HostMemory.CodeChanged`: when a page is given an executable protection, when
@@ -141,7 +144,9 @@ gives each memory access six more instructions, which move an address inside the
 alone. It is the whole region because code that works on an object there does so in many places: a game whose heap is
 in the window would otherwise have each function translated once per access, and fill the code memory with what it
 drops. Accesses through the stack or frame pointer, to the program's own data and to thread-local storage are left out
-until one of them faults too. No guest code is changed, and regions that never meet such an address stay as they are.
+until one of them faults too. Once 512 instructions have met the window, it is clear that the game keeps its objects
+there, and all new regions look from the start, which saves each of them the fault and the second translation. No guest
+code is changed, and regions that never meet such an address stay as they are.
 Implicit stack accesses and an access across one of the window's ends are refused. Guest stacks are at their twin from
 the start. This works only because every such access faults: nothing of the host may ever be mapped inside the window.
 

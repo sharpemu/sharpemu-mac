@@ -10,14 +10,19 @@ namespace SharpEmu.Cpu.Translation;
 /// <remarks>
 /// Most code never does, so nothing looks at first. Once an instruction has met the range, everything else in its
 /// region looks as well: code that works on an object there does so in more than one place, and if each of them had to
-/// fault first, a function would be translated as often as it has such places.
+/// fault first, a function would be translated as often as it has such places. And once many instructions have met it,
+/// the program keeps its objects there: then all new code looks from the start, which saves a fault and a second
+/// translation for almost every region.
 /// </remarks>
 internal sealed partial class RegionTranslator
 {
+    /// <summary>How many instructions have to meet the moved range before all new code looks for it.</summary>
+    internal const int ManyLookUps = 512;
+
     /// <summary>Set while an instruction is emitted whose addresses may lie in the moved range.</summary>
     private bool _looks;
 
-    /// <summary>Whether an instruction of this region has met the moved range.</summary>
+    /// <summary>Whether an instruction of this region has met the moved range, or is likely to.</summary>
     private bool _regionLooks;
 
     /// <summary>Whether this region makes rbp its frame pointer.</summary>
@@ -25,9 +30,10 @@ internal sealed partial class RegionTranslator
 
     private void FindMovedAccesses()
     {
-        _regionLooks = false;
+        var known = notes.CountOf(SiteNeed.LookUp);
+        _regionLooks = known >= ManyLookUps;
         _hasFrame = false;
-        if (notes.CountOf(SiteNeed.LookUp) == 0)
+        if (known == 0)
         {
             return;
         }

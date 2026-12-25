@@ -369,7 +369,9 @@ internal sealed partial class Arm64Emitter
 
     private const uint DmbIshWord = 0xD503_3BBF;
 
-    public void Nop() => Word(0xD503_201F);
+    public const uint NopWord = 0xD503_201F;
+
+    public void Nop() => Word(NopWord);
 
     // Atomics (FEAT_LSE) with acquire and release. rn is the address. The old value is zero-extended.
 
