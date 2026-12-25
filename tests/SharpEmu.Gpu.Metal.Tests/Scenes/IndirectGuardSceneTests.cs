@@ -4,6 +4,7 @@
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using SharpEmu.Gpu.Metal.V2;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Rendering;
 using Xunit;
 using Xunit.Abstractions;
@@ -321,6 +322,46 @@ public sealed class IndirectGuardSceneTests(ITestOutputHelper output) : SceneTes
         Assert.Equal((1, 3), (counts.Dispatches, counts.DispatchRecords));
     }
 
+    /// <summary>Dispatches the stream orders share a guard too while nothing writes their records behind it.</summary>
+    [Theory]
+    [InlineData(true, true, 1)]
+    [InlineData(false, true, 1)]
+    [InlineData(true, false, 3)]
+    public void OrderedDispatchesShareAGuardNothingWroteBehind(bool concurrentEncoder, bool kept, int guards)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var saved = LiveSwitches.DispatchGuardsKept.Value;
+        try
+        {
+            LiveSwitches.DispatchGuardsKept.SetNow(kept ? 1 : 0);
+            ulong[] records = [Record(rig), Record(rig), Record(rig)];
+            ulong[] outputs = [GroupOutput(rig), GroupOutput(rig), GroupOutput(rig)];
+            rig.Host.NextDispatchMayOverlap = concurrentEncoder;
+            var pm4 = new ScenePm4();
+            for (var index = 0u; index < 3; index++)
+            {
+                IndirectArgumentSceneTests.WriteRecordOnTheGpu(rig, pm4, records[index], index + 1, 1, 1);
+            }
+
+            for (var index = 0; index < 3; index++)
+            {
+                pm4.Event(ScenePm4.EventCsPartialFlush);
+                Consumer(rig, pm4, outputs[index]).DispatchIndirect(records[index]);
+            }
+
+            rig.Submit(pm4);
+            Assert.Empty(rig.Fatals);
+            Assert.Equal([1, 2, 3], outputs.Select(address => GroupsRun(rig, address)));
+            var counts = rig.Host.IndirectGuardCounts;
+            Assert.Equal((guards, 3), (counts.Dispatches, counts.DispatchRecords));
+        }
+        finally
+        {
+            LiveSwitches.DispatchGuardsKept.SetNow(saved);
+        }
+    }
+
     /// <summary>One record written twice, each time before the dispatch that takes it: the second is guarded again.</summary>
     [Theory]
     [InlineData(false)]
@@ -364,7 +405,7 @@ public sealed class IndirectGuardSceneTests(ITestOutputHelper output) : SceneTes
             // A window is resident for the command buffer that was open when it was resolved.
             var encoder = rig.Host.EnsureComputeEncoder();
             var range = rig.Host.GuestMemory.Resolve(address, 12);
-            var slot = rig.Host.EncodeDispatchGuard(encoder, in range, physicalAxisOfLogical);
+            var slot = rig.Host.EncodeDispatchGuard(encoder, in range, address, physicalAxisOfLogical);
             rig.Host.FlushAndWaitForGpu();
             Assert.Equal(expected, MemoryMarshal.Cast<byte, uint>(rig.Host.GuestMemory.RingSpanAt(slot.GpuAddress, 12)).ToArray());
         }

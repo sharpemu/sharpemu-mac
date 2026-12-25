@@ -658,6 +658,9 @@ public interface IRenderHost
     BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
         ReadOnlySpan<int> physicalAxisOfLogical) => default;
 
+    // Before GuardIndirectDispatch, for a host that records one guard for several dispatches.
+    void NoteGuardedArguments(IGuardedArguments arguments) { }
+
     internal BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
         ReadOnlySpan<int> physicalAxisOfLogical, DispatchChain chain) => GuardIndirectDispatch(arguments, argumentsAddress, physicalAxisOfLogical);
 

@@ -263,6 +263,28 @@ public sealed class DispatchChainTests : IDisposable
         Assert.Equal(held, chain.HoldsGuardedArguments(BufferA + offset, 12));
     }
 
+    // Reads of unknown places write nothing: the guard still holds behind a program that reads the bindless heap and pointers.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void AGuardPassHoldsArgumentsBehindUnknownReadsButNotUnknownWrites(bool writes, bool held)
+    {
+        var chain = new DispatchChain();
+        chain.NoteGuardPass();
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Hash = 5, UsesDeviceAddresses = true, WritesDeviceAddresses = writes,
+        };
+        var stage = new ShaderStageResources(program, new ResourceSnapshot
+        {
+            DeviceAddressRanges = [new DeviceAddressRange(0, 0, 0, Planned: false, Written: writes)],
+        });
+        chain.NeedsHazardBarrier(new ResolvedDispatch { HasStorageWrites = true }, in stage, promotions: 0);
+        chain.Commit(deferred: false, promotions: 0);
+
+        Assert.Equal(held, chain.HoldsGuardedArguments(BufferA, 12));
+    }
+
     // A write of unknown extent may reach anything, indirect arguments included.
     [Fact]
     public void AnUnplannedWriteKeepsTheBarrier()

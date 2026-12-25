@@ -1647,6 +1647,7 @@ internal sealed partial class MetalRenderHost
         {
             // A new encoder, or host work in this one: nothing later joins a guard recorded before it.
             _dispatchGroup++;
+            _computeHostWork++;
         }
 
         var state = _pendingComputeState != 0 && ReferenceEquals(entry, _pendingComputePipeline)
@@ -2519,6 +2520,8 @@ internal sealed partial class MetalRenderHost
     private FetchedDispatchArguments? _indirectDispatchFetched;
     private readonly int[] _indirectDispatchAxes = new int[3];
 
+    public void NoteGuardedArguments(IGuardedArguments arguments) => _guardedArguments = arguments;
+
     // Names the counts DispatchIndirect takes. The recorder asks before it commits the bindings; the guard's kernel goes
     // where the dispatch goes and is ordered against earlier writers there (EncodeDispatchGuard).
     public BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
@@ -2594,7 +2597,7 @@ internal sealed partial class MetalRenderHost
         }
 
         RefuseSpilledIndirectDispatch(entry);
-        var groups = EncodeDispatchGuard(encoder, in range, _indirectDispatchAxes);
+        var groups = EncodeDispatchGuard(encoder, in range, argumentsAddress, _indirectDispatchAxes);
         EnsureComputePipelineState(encoder, entry);
         ApplyStageBindings(graphics: false);
         OrderGuestDispatch(encoder);

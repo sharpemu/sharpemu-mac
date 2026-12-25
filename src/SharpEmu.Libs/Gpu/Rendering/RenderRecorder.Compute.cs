@@ -405,6 +405,7 @@ internal sealed partial class RenderRecorder
             {
                 Span<int> groupAxisOrder = stackalloc int[3];
                 GroupAxisOrder(input, groupAxisOrder);
+                _host.NoteGuardedArguments(chain);
                 guardedDispatch = _host.GuardIndirectDispatch(arguments, record.IndirectArgumentsAddress, groupAxisOrder, chain);
                 if (guardedDispatch.Handle == 0)
                 {

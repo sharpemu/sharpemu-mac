@@ -320,6 +320,9 @@ public static class LiveSwitches
     // Dispatches with no wait between them share a buffer without an order (DispatchChain.KeepsOverlap).
     public static readonly LiveSwitch OverlapBuffersApart = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_BUFFERS_APART"));
 
+    // A marked dispatch is ordered after the ones before it where they meet or may meet (DispatchChain.KeepsOverlap); off trusts the mark.
+    public static readonly LiveSwitch OverlapHazards = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_HAZARDS"));
+
     // Under OverlapBuffersApart, dispatches of different programs that meet as writer and reader keep their order.
     public static readonly LiveSwitch OverlapProgramOrder = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_PROGRAM_ORDER"));
 
@@ -337,6 +340,15 @@ public static class LiveSwitches
     // Under OverlapHeap, dispatches that write one and the same set of images and buffers run beside each other, whatever they
     // may read (DispatchChain.OutputsHash).
     public static readonly LiveSwitch OverlapSameOutputs = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_SAME_OUTPUTS", unset: 0));
+
+    // Indirect dispatches that take their counts from one table and write one and the same set of arrays and images are
+    // alternatives of one step (one program per material) and run beside each other, whatever they may read
+    // (DispatchChain.StepOutputs).
+    public static readonly LiveSwitch OverlapIndirectStep = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_INDIRECT_STEP"));
+
+    // An indirect dispatch the stream orders shares the guard recorded before it while nothing wrote its counts since
+    // (MetalRenderHost.EncodeDispatchGuard).
+    public static readonly LiveSwitch DispatchGuardsKept = Add(Flag("SHARPEMU_METAL_V2_DISPATCH_GUARDS_KEPT"));
 
     // Dispatches that read and write one and the same large buffer span run beside each other (DispatchChain.ArenaBytes).
     public static readonly LiveSwitch OverlapSharedArena = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_SHARED_ARENA", unset: 0));

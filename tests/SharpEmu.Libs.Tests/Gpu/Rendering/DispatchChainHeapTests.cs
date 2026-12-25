@@ -23,6 +23,7 @@ public sealed class DispatchChainHeapTests : IDisposable
 {
     private const ulong BufferA = RecordingRenderHost.MemoryBase + 0x70_0000;
     private const ulong BufferB = RecordingRenderHost.MemoryBase + 0x71_0000;
+    private const ulong CountTable = RecordingRenderHost.MemoryBase + 0x72_0000;
     // 256x256 texels of 4 bytes in 64 KiB blocks.
     private const ulong ImageA = 0x1_7000_0000;
     private const ulong ImageB = 0x1_7100_0000;
@@ -39,7 +40,7 @@ public sealed class DispatchChainHeapTests : IDisposable
         [.. new[]
         {
             LiveSwitches.OverlapBuffersApart, LiveSwitches.OverlapSameProgram, LiveSwitches.OverlapHeap,
-            LiveSwitches.OverlapSameOutputs, LiveSwitches.OverlapSharedArena,
+            LiveSwitches.OverlapSameOutputs, LiveSwitches.OverlapSharedArena, LiveSwitches.OverlapIndirectStep,
         }.Select(static live => (live, live.Value))];
     private ulong _submit;
 
@@ -52,6 +53,7 @@ public sealed class DispatchChainHeapTests : IDisposable
         LiveSwitches.OverlapHeap.SetNow(1);
         LiveSwitches.OverlapSameOutputs.SetNow(0);
         LiveSwitches.OverlapSharedArena.SetNow(0);
+        LiveSwitches.OverlapIndirectStep.SetNow(0);
     }
 
     public void Dispose()
@@ -404,6 +406,109 @@ public sealed class DispatchChainHeapTests : IDisposable
         AssertOverlaps(true, false);
     }
 
+    // SHARPEMU_DISPATCH_OVERLAP_INDIRECT_STEP: one program per material, each with its counts in one table, all filling the
+    // same array; their pointers may point anywhere.
+    private static Use Material(ulong hash, ulong counts, ulong output = BufferA, uint stride = 4, BufferResourceInfo? access = null, ulong image = 0) =>
+        new(access ?? Written, BufferDescriptor(output, stride, 16), Store: image) { ReadsHeap = true, OwnDescriptors = true, Hash = hash, Arguments = counts };
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheProgramsOfOneIndirectStepRunBesideEachOther(bool enabled)
+    {
+        LiveSwitches.OverlapIndirectStep.SetNow(enabled ? 1 : 0);
+        Dispatch(Material(1, CountTable));
+        Dispatch(Material(2, CountTable + 0x60));
+        Dispatch(Material(3, CountTable + 0x100));
+        // Without a buffer, an image is enough.
+        Dispatch(new Use(Store: ImageA) { ReadsHeap = true, OwnDescriptors = true, Hash = 4, Arguments = CountTable + 0x120 });
+        // The next guest barrier ends the row.
+        Dispatch(Material(5, CountTable), marked: false);
+        Dispatch(Material(6, CountTable + 0x60));
+
+        AssertOverlaps(true, enabled, enabled, false, false, enabled);
+    }
+
+    [Fact]
+    public void AnImageAmongTheOutputsOfAStepIsOneOfThem()
+    {
+        LiveSwitches.OverlapIndirectStep.SetNow(1);
+        var texture = 0;
+        _heap.Set(ref texture, Flat, new GuestSpan(ImageA, ImageBytes), inPlace: false);
+        Dispatch(Material(1, CountTable, image: ImageA));
+        Dispatch(Material(2, CountTable + 0x20, image: ImageA));
+        Dispatch(Material(3, CountTable + 0x40, image: ImageB));
+
+        AssertOverlaps(true, true, false);
+    }
+
+    // The report counts the pairs of the rule, and those of them that rest on no program of the step sampling its own output.
+    [Theory]
+    [InlineData(Flat, 1)]
+    [InlineData(Volume, 0)]
+    public void TheReportCountsAStepsPairsAndThoseWithAnOutputInTheHeap(int array, int inHeap)
+    {
+        LiveSwitches.OverlapIndirectStep.SetNow(1);
+        var texture = 0;
+        _heap.Set(ref texture, array, new GuestSpan(ImageA, ImageBytes), inPlace: false);
+        DispatchChainTally.TakeOverlapReport();
+        Dispatch(Material(1, CountTable));
+        Dispatch(Material(2, CountTable + 0x60));
+        Dispatch(new Use(Store: ImageA, Heap: [1u << Flat]) { ReadsHeap = true, OwnDescriptors = true, Hash = 3, Arguments = CountTable }, marked: false);
+        Dispatch(new Use(Store: ImageA, Heap: [1u << Flat]) { ReadsHeap = true, OwnDescriptors = true, Hash = 4, Arguments = CountTable + 0x60 });
+
+        AssertOverlaps(true, true, false, true);
+        Assert.Contains($"indirect_step:{1 + inHeap},indirect_step_heap:{inHeap}]", DispatchChainTally.TakeOverlapReport());
+    }
+
+    // What makes the second dispatch another step, or no step at all: each alone keeps the order.
+    public enum NoStep
+    {
+        AnotherTable,
+        CountsKnown,
+        AnotherOutput,
+        ReadsTheOutput,
+        RawBuffer,
+        CountsWrittenByTheRow,
+    }
+
+    [Theory]
+    [InlineData(NoStep.AnotherTable)]
+    [InlineData(NoStep.CountsKnown)]
+    [InlineData(NoStep.AnotherOutput)]
+    [InlineData(NoStep.ReadsTheOutput)]
+    [InlineData(NoStep.RawBuffer)]
+    [InlineData(NoStep.CountsWrittenByTheRow)]
+    public void ADispatchThatIsNoAlternativeIsStillOrdered(NoStep reason)
+    {
+        LiveSwitches.OverlapIndirectStep.SetNow(1);
+        var readWrite = new BufferResourceInfo(true, true, false, false, false, 4);
+        var (first, second) = reason switch
+        {
+            NoStep.AnotherTable => (Material(1, CountTable), Material(2, CountTable + DispatchChain.StepTableBytes + 0x20)),
+            NoStep.CountsKnown => (Material(1, 0), Material(2, 0)),
+            NoStep.AnotherOutput => (Material(1, CountTable), Material(2, CountTable + 0x20, output: BufferB)),
+            NoStep.ReadsTheOutput => (Material(1, CountTable, access: readWrite), Material(2, CountTable + 0x20, access: readWrite)),
+            NoStep.RawBuffer => (Material(1, CountTable, stride: 0), Material(2, CountTable + 0x20, stride: 0)),
+            _ => (Material(1, BufferA + 0x20), Material(2, BufferA)),
+        };
+        Dispatch(first);
+        Dispatch(second);
+
+        AssertOverlaps(true, false);
+    }
+
+    // A program of the row that also reads its output through a second descriptor, or as a texture, is compared as ever.
+    [Fact]
+    public void AStepDoesNotHideAKnownReadOfItsImage()
+    {
+        LiveSwitches.OverlapIndirectStep.SetNow(1);
+        Dispatch(new Use(Store: ImageA) { Arguments = CountTable, Hash = 1 });
+        Dispatch(new Use(Store: ImageA, Sample: ImageA) { Arguments = CountTable + 0x20, Hash = 2 });
+
+        AssertOverlaps(true, false);
+    }
+
     // A bound read of the shared output is a known access, compared as ever.
     [Fact]
     public void AKnownReadOfTheOutputsIsStillOrdered()
@@ -467,7 +572,7 @@ public sealed class DispatchChainHeapTests : IDisposable
             var pairs = DispatchChainTally.TakeTrace();
             var report = DispatchChainTally.TakeOverlapReport();
 
-            Assert.Contains("heap_raw:1,heap_war:1,heap_apart:1,reads_apart:0,same_outputs:0,arena:0,hidden_reads:0]", report);
+            Assert.Contains("heap_raw:1,heap_war:1,heap_apart:1,reads_apart:0,same_outputs:0,arena:0,hidden_reads:0,indirect_step:0,indirect_step_heap:0]", report);
             Assert.Contains("overlap_ordered=[hazard:2,unknown:0]", report);
             Assert.Contains($"[GPU][OVERLAP] 1 cause=HeapReadAfterWrite before=0x{0x12:X16} after=0x{0x13:X16} span=0x0+0x0 other=0x{ImageA:X}+0x{ImageBytes:X}", pairs);
         }
