@@ -369,7 +369,7 @@ public partial class MainWindow : Window
             }
         };
         LaunchProButton.Click += (_, _) => LaunchSelected(proMode: true);
-        ClearLogButton.Click += (_, _) => _console.Clear();
+        ClearLogButton.Click += (_, _) => ClearConsole();
         CopyLogButton.Click += async (_, _) => await CopyConsoleAsync();
         DetachConsoleButton.Click += (_, _) => ShowConsoleWindow();
         CloseConsoleButton.Click += (_, _) => ConsoleToggle.IsChecked = false;
@@ -3432,6 +3432,17 @@ public partial class MainWindow : Window
         _autoScrollTicks = 3;
     }
 
+    /// <summary>
+    /// Empties the console. A line that keeps coming back shows again: the runs of repeated lines end with it, and what
+    /// they still held back goes to the log file.
+    /// </summary>
+    private void ClearConsole()
+    {
+        _logFolder.EndAllRuns(WriteFileLog);
+        FlushFileLog();
+        _console.Clear();
+    }
+
     // ---- Console-to-file mirroring ----
 
     /// <summary>Everything the game has printed, with the runs of repeated lines ended: it exited.</summary>
@@ -3682,7 +3693,7 @@ public partial class MainWindow : Window
         UpdateEmbeddedConsoleVisibility();
         _consoleWindow = new ConsoleWindow(
             _console.Visible,
-            _console.Clear,
+            ClearConsole,
             AutoScrollCheck.IsChecked == true,
             _settings);
         _consoleWindow.Closed += (_, _) =>
