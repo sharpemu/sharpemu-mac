@@ -222,6 +222,9 @@ public sealed class GraphicsPrewarmList : IDisposable
     {
         byte[] body;
         ulong identity;
+        // The start that replays the list says whether it has the bindless heap (ShaderPrewarmCompiler). In the record it
+        // would change every identity, and each title would record all its programs a second time.
+        record = record with { Host = record.Host with { BindlessHeap = null } };
         try
         {
             // The values of the user data are the draw's; the translation reads their count.
@@ -448,6 +451,8 @@ public sealed class GraphicsPrewarmList : IDisposable
                 or nameof(StableImageDescriptorLimits.NonUniformStorageImageIndexing)) ||
         (type == typeof(BindlessHeapDescriptor) &&
             property is nameof(BindlessHeapDescriptor.PointeeOffset) or nameof(BindlessHeapDescriptor.FieldBytes)) ||
+        // Never written here (Record).
+        (type == typeof(ShaderCorpusHostFlags) && property == nameof(ShaderCorpusHostFlags.BindlessHeap)) ||
         // A draw's own value, set after the program is found; and what only compute programs have.
         (type == typeof(ShaderStageResources) && property == nameof(ShaderStageResources.ObjectId)) ||
         (type == typeof(ShaderProgramInfo) && property == nameof(ShaderProgramInfo.HtileMaskedFill)) ||
@@ -455,8 +460,6 @@ public sealed class GraphicsPrewarmList : IDisposable
         (type == typeof(ShaderProgramInfo) &&
             property is nameof(ShaderProgramInfo.HeapImageArrays) or nameof(ShaderProgramInfo.RecordTableSources)
                 or nameof(ShaderProgramInfo.DeviceAddressHandleCount) or nameof(ShaderProgramInfo.DeviceWritesOnlyThroughTables)) ||
-        // Null in a record from before it was kept, which is then planned without the heap, as it was.
-        (type == typeof(ShaderCorpusHostFlags) && property == nameof(ShaderCorpusHostFlags.BindlessHeap)) ||
         // A frontend's own counter of the textures it prepared; no translation reads it.
         (type == typeof(IShaderFrontend) && property == nameof(IShaderFrontend.PreparedTextureVersion));
 
