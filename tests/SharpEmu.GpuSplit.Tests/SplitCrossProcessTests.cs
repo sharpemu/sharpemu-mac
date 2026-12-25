@@ -8,6 +8,7 @@ using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Host.MacOS;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.VideoOut;
+using SharpEmu.Libs.VideoOut.Upscaling;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -28,8 +29,10 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
     private const ulong ProbeStallRelease = 0x8000;
     private const ulong Marker = 0x5052_4F42_4553_504C;
 
-    [MacOSFact]
-    public void EveryMessageKindCrossesToTheNativeGpuHostAndBack()
+    [MacOSTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void EveryMessageKindCrossesToTheNativeGpuHostAndBack(bool pro)
     {
         using var guest = new SharedGuestMemory(chunked: true);
         var server = MacOSHost.ServeGuestMemory(guest.Export, guest.Table.Region, out var service);
@@ -42,7 +45,7 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
         try
         {
             Environment.SetEnvironmentVariable("SHARPEMU_GPU_HOST_BACKEND", "probe");
-            // The GPU process inherits it; it captures only as a Pro, which the start record tells it.
+            // The GPU process inherits it; it captures only as a Pro or with PS5-mode upscaling, which the start record tells it.
             Environment.SetEnvironmentVariable("SHARPEMU_PSSR_CAPTURE", "1");
             process = GpuProcessHost.Start(new GpuProcessHostOptions { Layout = SplitSharedState.Layout });
         }
@@ -56,7 +59,12 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
         var wasPro = SharpEmu.Libs.Kernel.ConsoleHardware.IsPro;
         try
         {
-            SharpEmu.Libs.Kernel.ConsoleHardware.Configure(true);
+            SharpEmu.Libs.Kernel.ConsoleHardware.Configure(pro);
+            if (!pro)
+            {
+                SuperResolutionSettings.Adopt(SuperResolutionQuality.Dlaa, new SuperResolutionPlan(1280, 720, 1920, 1080));
+            }
+
             session.Begin(service, new HostVideoOptions(), "PPSA09999", installGlobals: false);
             output.WriteLine($"GPU host {process.Peer} up in {process.StartupTime.TotalMilliseconds:F0} ms");
 
@@ -79,7 +87,8 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
 
             // Protocol 12: the console model reached the GPU process (and with it PSSR capture), the screen's refresh
             // rate came back as a notice, and the probe's compile wait is in the shared block until it ends.
-            Assert.Contains("pro=True capture=True", report);
+            // Protocol 25: so did the PS5-mode upscaling quality and plan, which turn capture on without a Pro.
+            Assert.Contains(pro ? "pro=True capture=True upscaling=:x->x" : "pro=False capture=True upscaling=Dlaa:1280x720->1920x1080", report);
             Assert.True(session.SharedState.Read().Active > 0, "the probe's compile wait is published while it lasts");
             // Protocol 23: the same compile is the native process's progress, on this process's clock, for the stall
             // watchdog here; once it is over, the date of its end stands.
@@ -156,6 +165,7 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
         finally
         {
             SharpEmu.Libs.Kernel.ConsoleHardware.Configure(wasPro);
+            SuperResolutionSettings.Adopt(null, null);
             session.Dispose();
         }
 
