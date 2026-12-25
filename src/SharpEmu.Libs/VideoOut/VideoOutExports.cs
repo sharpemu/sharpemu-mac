@@ -296,9 +296,12 @@ public static partial class VideoOutExports
     {
         if (Interlocked.Exchange(ref _presentationWindowCloseNotified, 1) != 0)
         {
+            // The launcher's Stop signals both processes, and this one takes longer to end.
+            Console.Error.WriteLine("[GPU-SPLIT][INFO] The GPU process ended while the game was stopping.");
             return;
         }
 
+        Console.Error.WriteLine($"[GPU-SPLIT][ERROR] {reason} The guest is stopped.");
         HostSessionControl.ReportFailure(reason);
         RequestHostShutdown("gpu-process-lost");
     }
