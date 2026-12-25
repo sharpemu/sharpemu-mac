@@ -514,6 +514,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         lock (_windowLock)
         {
             _pinnedWindows.Clear();
+            _beginningSubmission = true;
             foreach (var (start, end) in _pendingPlacements)
             {
                 if (_partition.Place(start, end, _pinnedWindows, _retiredScratch, out _) == MetalWindowPartition.Placement.Moved)
@@ -537,6 +538,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
             // for the rest of the run.
             ReleaseRetired();
             RetireReplaced();
+            _beginningSubmission = false;
         }
 
         DropSingleCopyGuestViews();
@@ -783,6 +785,13 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         {
             if (window.Buffer != 0)
             {
+                _windowsReplaced++;
+                if (window.LastUsedSerial > _completedSerial && window.LastUsedSerial < _submissionSerial)
+                {
+                    _windowsReplacedInFlight++;
+                    _replacedSerial = Math.Max(_replacedSerial, window.LastUsedSerial);
+                }
+
                 _retired.Add((window, _submissionSerial));
                 Interlocked.Add(ref _retiredBytes, (long)window.Size);
             }
@@ -1355,6 +1364,75 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         return ok;
     }
 
+    // SHARPEMU_METAL_V2_ALIAS_ORDER (MetalRenderHost.AliasOrder.cs): a window an earlier submission still uses is only
+    // replaced as a submission begins, where the host has the new one wait for it.
+    internal bool OrdersReplacedWindows { get; set; }
+
+    /// <summary>The worker waits until this earlier submission has completed.</summary>
+    internal Action<ulong>? WaitForSubmission { get; set; }
+
+    // From this size on a range that would cross into a window still in use waits for the GPU rather than being staged once.
+    private const ulong WindowMoveWaitBytes = 4UL * 1024 * 1024;
+
+    private bool _beginningSubmission;
+    private ulong _replacedSerial;
+    private long _windowsReplaced;
+    private long _windowsReplacedInFlight;
+    private long _windowMovesHeld;
+
+    /// <summary>Windows with a buffer that were replaced, those of them an earlier submission still used, and moves that waited.</summary>
+    internal long WindowsReplaced => Volatile.Read(ref _windowsReplaced);
+
+    internal long WindowsReplacedInFlight => Volatile.Read(ref _windowsReplacedInFlight);
+
+    internal long WindowMovesHeld => Volatile.Read(ref _windowMovesHeld);
+
+    /// <summary>The newest earlier submission that uses a window replaced since the last call; 0 when none does.</summary>
+    internal ulong TakeReplacedSerial()
+    {
+        lock (_windowLock)
+        {
+            var serial = _replacedSerial;
+            _replacedSerial = 0;
+            return serial;
+        }
+    }
+
+    // True when the range has no window until the next submission: it crosses a cut of windows an earlier one still uses, as if
+    // this one had (Placement.Pinned). A large one waits for that submission here instead, and then its cut may move.
+    private bool HoldsWindowMove(ulong offset, ulong size)
+    {
+        ulong used;
+        lock (_windowLock)
+        {
+            used = size > _maxWindowBytes ? 0 : _partition.NewestUseAcrossCut(offset, offset + size);
+            if (used <= _completedSerial || used >= _submissionSerial)
+            {
+                return false;
+            }
+
+            if (size < WindowMoveWaitBytes || WaitForSubmission is null)
+            {
+                _windowMovesHeld++;
+                if (_pendingSet.Add((offset, offset + size)))
+                {
+                    _pendingPlacements.Add((offset, offset + size));
+                }
+
+                return true;
+            }
+        }
+
+        WaitForSubmission(used);
+        return false;
+    }
+
+    // Caller holds _windowLock. Whether a window may be replaced now by one over the same bytes: this submission has not used
+    // it, and no earlier one still does unless this one is only beginning.
+    private bool MayRenewLocked(MetalWindowPartition.Window window) =>
+        !_pinnedWindows.Contains(window.Id) &&
+        (!OrdersReplacedWindows || _beginningSubmission || window.Buffer == 0 || window.LastUsedSerial <= _completedSerial);
+
     // Caller holds _windowLock: the window is used by the submission being recorded. Its buffer exists, it counts as
     // used now (idle cut-back), and it is pinned: no cut that would replace it moves before the next submission.
     private void UseWindowLocked(MetalWindowPartition.Window window)
@@ -1458,6 +1536,11 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
             }
 
             Interlocked.Increment(ref _windowMemoMisses);
+        }
+
+        if (OrdersReplacedWindows && HoldsWindowMove(offset, size))
+        {
+            return false;
         }
 
         // A released chunk gets its bytes back before any window names it (single-copy textures).

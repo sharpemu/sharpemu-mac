@@ -469,7 +469,7 @@ internal sealed partial class MetalGuestMemory
                 continue;
             }
 
-            if (!_pinnedWindows.Contains(window.Id))
+            if (MayRenewLocked(window))
             {
                 RenewLocked(window);
                 continue;
@@ -500,8 +500,8 @@ internal sealed partial class MetalGuestMemory
         return _partition.Renew(window, _retiredScratch);
     }
 
-    // Caller holds _windowLock. False when the window is pinned and its buffer still maps the
-    // dummy over part of the range; a window that is not pinned yet is renewed instead.
+    // Caller holds _windowLock. False when the window is in use and its buffer still maps the
+    // dummy over part of the range; a window that may be replaced (MayRenewLocked) is renewed instead.
     private bool TryUseSingleCopyWindowLocked(ref MetalWindowPartition.Window window, ulong offset, ulong size)
     {
         if (_staleWindows.Count == 0 || !_staleWindows.TryGetValue(window, out var ranges))
@@ -509,7 +509,7 @@ internal sealed partial class MetalGuestMemory
             return true;
         }
 
-        if (!_pinnedWindows.Contains(window.Id))
+        if (MayRenewLocked(window))
         {
             window = RenewLocked(window);
             RetireReplaced();

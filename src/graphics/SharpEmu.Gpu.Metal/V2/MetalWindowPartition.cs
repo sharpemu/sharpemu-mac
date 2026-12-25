@@ -10,17 +10,21 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// uses lies inside one window.
 ///
 /// <para>
-/// Disjoint because Metal does not keep two buffers over the same pages coherent inside a
-/// command buffer. Measured on an M4 (MetalGuestWindowGranuleTests): a blit or a kernel that
-/// writes bytes through one no-copy buffer and a later blit or kernel in the same command
-/// buffer that reads them through another buffer over the same pages reads the old bytes -
-/// with a fence between them, with a buffer-scope memory barrier between them in one
-/// encoder, and in every blit/compute combination - while the same read through the same
-/// buffer, or through the other buffer from the next command buffer, sees the write. The GPU
+/// Disjoint because Metal does not keep two buffers over the same pages coherent before the
+/// command buffer that stores through one of them has completed. Measured on an M4
+/// (MetalGuestWindowGranuleTests): a blit or a kernel that writes bytes through one no-copy
+/// buffer and a later blit or kernel in the same command buffer that reads them through another
+/// buffer over the same pages reads the old bytes - with a fence between them, with a
+/// buffer-scope memory barrier between them in one encoder, and in every blit/compute
+/// combination - while the same read through the same buffer sees the write. The next command
+/// buffer reads the old bytes too while the first has not completed, which this comment denied
+/// before: 24 command buffers in a row adding to the same words through two buffers in turn left
+/// each word with one buffer's half of the sums, every time, behind a fence or an MTLEvent; a
+/// wait for an MTLSharedEvent, or for the CPU, gave all of them (M5 Pro, macOS 27.3). The GPU
 /// caches by virtual address, and a buffer is a virtual address range. So a guest byte has to
 /// have one GPU address for the life of a command buffer, which overlapping windows (a seam
 /// shared by two windows, or a span window over granules that also have their own windows)
-/// cannot give.
+/// cannot give, and a new address only once the command buffers that used the old one are done.
 /// </para>
 ///
 /// <para>
@@ -37,7 +41,9 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// A move replaces the windows it changes with new buffers at new GPU addresses, so it may
 /// not touch a window the command buffer being recorded has already used (the caller's
 /// pinned set): <see cref="Place"/> says so, the caller stages that range for this command
-/// buffer and moves the cut at the start of the next one. Windows nothing has used for a
+/// buffer and moves the cut at the start of the next one. So it is with a window an earlier
+/// command buffer still uses, and the next one then waits for that one on the GPU
+/// (MetalRenderHost.AliasOrder.cs). Windows nothing has used for a
 /// while are cut back to one per granule (<see cref="Normalize"/>), so the layout follows
 /// what is in use rather than everything that ever was.
 /// </para>
@@ -284,6 +290,28 @@ internal sealed class MetalWindowPartition
         _pieces.Add(renewed);
         Replace(index, index, retired);
         return renewed;
+    }
+
+    /// <summary>
+    /// The newest submission that used one of the windows a range crosses, 0 when the range lies in one window: the windows
+    /// <see cref="Place"/> would replace for it.
+    /// </summary>
+    public ulong NewestUseAcrossCut(ulong start, ulong end)
+    {
+        var newest = 0UL;
+        if (end <= start || end > _total)
+        {
+            return newest;
+        }
+
+        var first = IndexOf(start);
+        var last = IndexOf(end - 1);
+        for (var index = first; index <= last && first != last; index++)
+        {
+            newest = _windows[index].Buffer == 0 ? newest : Math.Max(newest, _windows[index].LastUsedSerial);
+        }
+
+        return newest;
     }
 
     private static bool IsIdle(Window window, ulong idleSerial, MetalWindowSet pinned) =>

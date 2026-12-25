@@ -101,6 +101,7 @@ internal sealed partial class MetalRenderHost
     // ahead was waited for).
     private void NoteDispatchInputGroups(ulong hash, uint groupsX, uint groupsY, uint groupsZ, ulong indirectAddress = 0)
     {
+        NoteCapCaptureGroups(groupsX, groupsY, groupsZ, indirectAddress);
         if (!_dispatchInputDumpPending || hash != DispatchInputDumpHash || DispatchInputDumpDirectory is not { } directory)
         {
             return;
@@ -122,8 +123,11 @@ internal sealed partial class MetalRenderHost
     }
 
     // A step-cap report of the dumped program: keep the ring as it is.
-    private void NoteStepCapForDispatchInputs(ulong hash, uint hits) =>
+    private void NoteStepCapForDispatchInputs(ulong hash, uint hits)
+    {
         FreezeDispatchInputs(hash, $"step cap hit (invocations={hits})");
+        CaptureCap(hash, hits);
+    }
 
     // Something went wrong for the dumped program (a step cap, a buffer bound as null): keep the ring as it is, its newest
     // slot holding the dispatch it went wrong for.

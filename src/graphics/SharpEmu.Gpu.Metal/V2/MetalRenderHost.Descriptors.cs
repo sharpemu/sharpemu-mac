@@ -1435,6 +1435,13 @@ internal sealed partial class MetalRenderHost
 
         var written = info.Buffers[index].Written;
         var computeStage = stage.Program.Stage == ShaderStageKind.Compute;
+        _storageBindHash = stage.Program.Hash;
+        if (written && computeStage && RefusesAfterCap(requested))
+        {
+            BindAsNullAfterCap(stage, index, descriptor.Address, requested);
+            return;
+        }
+
         using var overlapTag = SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Tag(
             written ? SharpEmu.HLE.GpuMemory.OverlapTag.StorageWritten
             : info.Buffers[index].Scalar ? SharpEmu.HLE.GpuMemory.OverlapTag.Constant

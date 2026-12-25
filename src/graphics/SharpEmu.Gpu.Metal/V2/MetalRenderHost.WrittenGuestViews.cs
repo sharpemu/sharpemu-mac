@@ -11,8 +11,9 @@ namespace SharpEmu.Gpu.Metal.V2;
 ///
 /// A guest view is a second GPU address for those pages, and two buffers over the same pages are not coherent inside one
 /// command buffer (MetalGuestMemory.GuestViews.cs). So a view is bound only where the command buffer being recorded has
-/// not written the range yet (earlier command buffers are coherent with it), and the command buffer is committed right
-/// after the dispatch, so everything after it reads what it wrote through any address. Nothing commits in the middle of
+/// not written the range yet, behind the earlier ones that do, and the command buffer is committed right after the
+/// dispatch; the next one waits for it, so everything after it reads what it wrote through any address
+/// (MetalRenderHost.AliasOrder.cs). Nothing commits in the middle of
 /// a preparation: its images are already stamped with the open submission.
 /// SHARPEMU_METAL_V2_WRITTEN_GUEST_VIEWS=0 stages such ranges again.
 ///
@@ -20,7 +21,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// memory in the command buffer this commits, right behind the dispatch. They used to wait for the preparation to end,
 /// which is after the commit, so the next command buffer wrote them back - from ring memory that belonged to the one
 /// before it. Once that one had completed the ring could be recycled and filled again while the writeback was still
-/// queued, and the writeback then compared two pieces of unrelated data and stored them over the guest's range. one title refits a skinned BVH of more than 4 MiB this way every frame (0x1E40E10481BEB9B0): the nodes through a
+/// queued, and the writeback then compared two pieces of unrelated data and stored them over the guest's range. One
+/// title refits a skinned BVH of more than 4 MiB this way every frame (0x1E40E10481BEB9B0): the nodes through a
 /// view, their child counters, which must come out of each refit as they went in, through a ring copy when they cross a
 /// mapping. One bad writeback leaves the counters wrong for the rest of that BVH's life.
 /// SHARPEMU_METAL_V2_VIEW_COMMIT_STORES=0 leaves them to the next command buffer again.
@@ -60,6 +62,7 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
+        OrderViewBehindWrites(address, size);
         _writtenViewRanges.Add((address, size));
         Interlocked.Increment(ref _writtenViewBinds);
         Interlocked.Add(ref _writtenViewBindBytes, (long)size);
@@ -91,6 +94,7 @@ internal sealed partial class MetalRenderHost
             }
         }
 
+        _viewStoreSerial = _submissionSerial;
         FlushCommandBuffer(MetalFlushCause.Other);
     }
 

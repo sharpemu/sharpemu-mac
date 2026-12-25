@@ -3056,10 +3056,12 @@ internal sealed partial class MetalRenderHost
 
         if (!_computeEncoderConcurrent)
         {
+            NoteCapCaptureDispatch(encoder, 'S');
             _nextDispatchMayOverlap = false;
             return;
         }
 
+        NoteCapCaptureDispatch(encoder, !_computeBarrierPending ? 'F' : _nextDispatchMayOverlap ? '-' : 'B');
         if (_computeBarrierPending)
         {
             if (_nextDispatchMayOverlap)

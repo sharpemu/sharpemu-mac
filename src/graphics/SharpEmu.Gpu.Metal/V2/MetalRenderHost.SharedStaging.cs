@@ -165,6 +165,8 @@ internal sealed partial class MetalRenderHost
         {
             BindStageStorageBuffer(stage, index, info, snapshot);
         }
+
+        NoteCapCaptureStage(stage);
     }
 
     // Before a stage's storage buffers are bound: its spans. A stage that writes no buffer, nearly every draw's, has none.

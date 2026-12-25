@@ -20,12 +20,14 @@ namespace SharpEmu.Gpu.Metal.V2;
 ///
 /// <para>
 /// It is a second GPU address for bytes a window also maps, and two buffers over the same
-/// pages are not coherent inside one command buffer (a write through one is not seen by a
-/// read through the other, fence or not). Across command buffers they are. So a guest view is
-/// only ever read, and the host binds one only when no write to its bytes has been recorded
-/// in the command buffer being recorded (MetalRenderHost.StagedStorage.cs); a write recorded
-/// after the bind is ordered after the read, and a later bind of the same bytes in the same
-/// command buffer is staged instead. A written binding is never a guest view.
+/// pages are not coherent before the command buffer that writes through one has completed (a
+/// write through one is not seen by a read through the other, fence or not; see
+/// MetalWindowPartition). So the host binds one for a read only when no write to its bytes has
+/// been recorded in the command buffer being recorded (MetalRenderHost.StagedStorage.cs), and
+/// behind the earlier command buffers that still write them (MetalRenderHost.AliasOrder.cs); a
+/// write recorded after the bind is ordered after the read, and a later bind of the same bytes in
+/// the same command buffer is staged instead. A dispatch's large written range may be one too
+/// (MetalRenderHost.WrittenGuestViews.cs).
 /// </para>
 ///
 /// <para>

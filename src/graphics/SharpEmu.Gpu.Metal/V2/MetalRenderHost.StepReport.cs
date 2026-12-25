@@ -253,6 +253,61 @@ internal sealed partial class MetalRenderHost
         }
     }
 
+    // SHARPEMU_METAL_V2_CAP_GUARD_MB=<n> (unset or 0: off): from the first compute shader that hits the step cap on, a compute
+    // stage's written buffer of at least that many MiB binds as null. A capped invocation returns where it stands, so what
+    // it had yet to store never lands, and the kernels behind it take whatever is there for its result: a BVH header made of
+    // that gave the later passes of its builder, and the refit of every frame after, written buffers of 2.6 and 3.5 GiB over
+    // the guest's heap, where the largest of a healthy frame was 174 MiB. Off by default: other titles bind a whole heap to
+    // every shader, and some have a loop that always ends at the cap.
+    internal ulong CapGuardBytes { get; set; } =
+        ulong.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_CAP_GUARD_MB"), out var guard) ? guard << 20 : 0;
+
+    private bool _computeCapped;
+    private long _capGuardBinds;
+
+    /// <summary>Written buffers bound as null because a compute shader had hit the step cap (<see cref="CapGuardBytes"/>).</summary>
+    internal long CapGuardBinds => _capGuardBinds;
+
+    private bool RefusesAfterCap(ulong size) => CapGuardBytes != 0 && size >= CapGuardBytes && ComputeCapped();
+
+    // The words themselves too: the report of the work a CPU read just waited for is only taken at the next flush.
+    private bool ComputeCapped()
+    {
+        if (_computeCapped || _stepReportContents == 0)
+        {
+            return _computeCapped;
+        }
+
+        var words = StepReportWords;
+        for (var slot = 0; slot < _stepReportUsed && !_computeCapped; slot++)
+        {
+            _computeCapped = Volatile.Read(ref words[slot * StepReportStride]) != 0 && _stepReportStageBySlot[slot] == StepReportStageName(StageCompute);
+        }
+
+        return _computeCapped;
+    }
+
+    private void BindAsNullAfterCap(MetalStageBindings stage, int index, ulong address, ulong size)
+    {
+        stage.Buffers[index] = default;
+        stage.BufferLengths[index] = 0;
+        if (++_capGuardBinds <= 16)
+        {
+            Console.Error.WriteLine(string.Format(
+                CultureInfo.InvariantCulture,
+                "[METAL-V2][CAP-GUARD] A compute shader hit the step cap before, and this written buffer binds as null: " +
+                "address=0x{0:X16} size=0x{1:X} buffer={2} hash=0x{3:X16}{4}",
+                address, size, index, stage.Program.Hash, _capGuardBinds == 16 ? " (further ones suppressed)" : string.Empty));
+        }
+    }
+
+    /// <summary>Test seam: a compute invocation of the program runs out of steps.</summary>
+    internal unsafe void CapComputeForTest(ulong hash)
+    {
+        var offset = StepReportAddress(hash, StageCompute) - _stepReportGpuAddress;
+        ++*(uint*)(_stepReportContents + (nint)offset);
+    }
+
     /// <summary>
     /// Reads back and clears the step-report words. Called once per flush: the counts
     /// may belong to the submission before last, which is immaterial for a diagnostic
@@ -276,6 +331,7 @@ internal sealed partial class MetalRenderHost
             }
 
             words[slot * StepReportStride] = 0;
+            _computeCapped |= _stepReportStageBySlot[slot] == StepReportStageName(StageCompute);
             NoteStepCapForDispatchInputs(_stepReportHashBySlot[slot], hits);
             var probe = words.Slice(slot * StepReportStride + 1, StepReportStride - 1);
             var probeText = probe.IndexOfAnyExcept(0u) < 0

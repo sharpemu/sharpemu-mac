@@ -218,6 +218,7 @@ internal sealed partial class MetalRenderHost :
             // since a guest waiting on the failed submission's label never submits again.
             FailureRecorded = WakeForFailure,
         };
+        InitAliasOrder();
         if (GateHoistProbe)
         {
             InitGateHoist(device);
@@ -467,6 +468,7 @@ internal sealed partial class MetalRenderHost :
         _transferTexturesInBuffer.Clear();
         var completed = CompletedSerial;
         _guestMemory.BeginSubmission(_submissionSerial, completed);
+        OrderBehindReplacedWindows();
         // Staging slabs idle for a while are released or made purgeable here too, not only
         // when a transfer asks for one: a load that stops transferring keeps submitting.
         StagingTiler?.TrimStaging(completed);
@@ -825,6 +827,7 @@ internal sealed partial class MetalRenderHost :
         var discarded = SubmissionFailureInjection?.Invoke(serial) ?? 0;
         if (discarded == 0)
         {
+            SignalAliasOrder(_commandBuffer, serial);
             MetalV2Native.SendEventValue(_commandBuffer, SelEncodeSignalEvent, _openOnHoist ? _hoistEvent : _sharedEvent, serial);
         }
 
@@ -1706,6 +1709,7 @@ internal sealed partial class MetalRenderHost :
     // flag for it, in stream order with the labels of its batch.
     private void NoteHeldCopyWrite(ulong address, ulong size, MetalGpuWriteOrigin origin, bool exact = false)
     {
+        NoteCapCaptureWrite(address, size, origin);
         // Recorded after any pending command-processor bytes there, so it is what a read
         // of them has to see from now on, whenever it lands.
         using (var overlayScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.WriteNoteOverlays))
@@ -2726,6 +2730,7 @@ internal sealed partial class MetalRenderHost :
                 }
             }
 
+            ReportCapsAfterWait();
             if (haveBefore)
             {
                 NoteWaitChange(address, before, match);
@@ -3330,6 +3335,7 @@ internal sealed partial class MetalRenderHost :
         // large, up to the largest window.
         var inPlaceAlias = 0UL;
         MetalWindowPartition.Window? inPlaceWindow = null;
+        _storageBindHash = 0;
         var range = isWritten
             ? _guestMemory.Resolve(address, size, whole: true)
             : ResolveStorageBuffer(address, size, written: false, computeStage: false, out inPlaceAlias, out inPlaceWindow);
@@ -4107,6 +4113,7 @@ internal sealed partial class MetalRenderHost :
         else if (_sharedEvent != 0)
         {
             MetalNative.SendVoid(_sharedEvent, SelRelease);
+            DisposeAliasOrder();
         }
 
         KeptOnDispose = kept;

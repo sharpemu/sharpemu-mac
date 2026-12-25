@@ -462,6 +462,9 @@ internal sealed class MetalCompletionQueue : IDisposable
     public bool HasFailuresToTake => !_failures.IsEmpty;
 
 
+    /// <summary>Called for every submission the handler saw finish, completed or failed, on the handler's thread.</summary>
+    public Action<ulong>? SubmissionFinished { get; set; }
+
     /// <summary>
     /// A submission finished: errorCode zero when it completed, otherwise the NSError code
     /// (-1 when Metal gave none). A failed one never signals the shared event, so its serial
@@ -506,6 +509,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             ReleaseFailedThrough(serial);
         }
 
+        SubmissionFinished?.Invoke(serial);
         WakeWaiters();
         if (errorCode != 0)
         {

@@ -127,6 +127,13 @@ internal interface IMetalImageCacheOwner
     {
     }
 
+    // Whether an upload asks if the GPU still writes a range before the CPU stages it, not only afterwards
+    // (MetalRenderHost.PendingBeforeStaging).
+    bool AsksBeforeStaging => true;
+
+    // A range's last pending GPU write completed while the CPU was staging it; whether to gather it on the GPU.
+    bool StageOvertaken(ulong address, ulong size) => true;
+
     // HasPendingGpuWrite for each of pending.Length adjacent slices of sliceSize bytes from
     // address, marking the ones that are pending; true when any is.
     bool MarkPendingGpuWrites(ulong address, ulong sliceSize, Span<bool> pending)
@@ -4180,11 +4187,24 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     // A staged copy reads guest memory with the resident-backing policy (ImageRead, MetalImageCache.ResidentLevels.cs).
     private MetalGuestRange ResolveUploadSource(ulong address, ulong size, bool whole = false)
     {
+        // Asked before the CPU copies the range too: work that completes while it copies is not pending afterwards.
+        // A range a window covers, nearly every one, is not copied.
+        var pending = false;
+        if (UploadGatherEnabled && _owner.AsksBeforeStaging)
+        {
+            if (_guestMemory.TryResolveInPlace(address, size, out var window))
+            {
+                return window;
+            }
+
+            pending = _owner.HasPendingGpuWrite(address, size);
+        }
+
         var source = _guestMemory.Resolve(address, size, whole, ImageRead);
         if (UploadGatherEnabled && source.IsValid && !_guestMemory.IsInPlace(source))
         {
             var staged = Math.Min(size, source.Size);
-            if (_owner.HasPendingGpuWrite(address, staged))
+            if (_owner.HasPendingGpuWrite(address, staged) || (pending && _owner.StageOvertaken(address, staged)))
             {
                 _owner.GatherStagedRange(address, source with { Size = staged });
                 _uploadGathers++;
