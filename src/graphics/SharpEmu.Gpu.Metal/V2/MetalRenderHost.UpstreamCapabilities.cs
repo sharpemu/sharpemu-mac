@@ -24,4 +24,7 @@ internal sealed partial class MetalRenderHost
 
     /// <inheritdoc cref="SharpEmu.Libs.Gpu.Rendering.IRenderHost.SupportsShaderStencilExport"/>
     bool SharpEmu.Libs.Gpu.Pipelines.IShaderPipelineHost.ShaderStencilExportSupported => true;
+
+    // Every GPU this backend runs on has the Source1 blend factors, in passes of one color attachment.
+    bool SharpEmu.Libs.Gpu.Pipelines.IShaderPipelineHost.SupportsDualSourceBlend => true;
 }

@@ -106,11 +106,12 @@ public static partial class Gen5MslTranslator
             error = "the object id output and the layout's object id dword must come together";
             return false;
         }
-        // Synthetic dual-source alpha (an alpha copy at index one) has no Metal emission: the
-        // Metal path feeds dual-source blending from the program's own second export instead.
-        if (outputs.Any(output => output.DualSourceAlpha))
+        // The synthetic second source is a copy of the one output's alpha at index one.
+        if (outputs.Any(static output => output.DualSourceAlpha) &&
+            (outputs.Count != 1 || outputs[0].BlendSourceIndex != 0 || outputs[0].HostLocation != 0 ||
+             outputs[0].Kind != Gen5PixelOutputKind.Float))
         {
-            error = "synthetic dual-source alpha is not supported by the Metal backend";
+            error = "synthetic alpha requires one floating-point primary output at location zero";
             return false;
         }
         var dualSource = outputs.Any(output => output.BlendSourceIndex != 0);
@@ -1277,6 +1278,10 @@ public static partial class Gen5MslTranslator
                     };
                     source.AppendLine(
                         $"    {fieldType} mrt{binding.GuestSlot} [[color({binding.HostLocation}){(binding.BlendSourceIndex != 0 ? $", index({binding.BlendSourceIndex})" : string.Empty)}]];");
+                    if (binding.DualSourceAlpha)
+                    {
+                        source.AppendLine($"    float4 {DualSourceAlphaField} [[color({binding.HostLocation}), index(1)]];");
+                    }
                 }
 
                 if (_pixelDepthExport)

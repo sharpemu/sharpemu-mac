@@ -111,9 +111,13 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
     public bool TryResolveColorOutput(uint dataFormat, uint numberType, uint componentSwap, out Gen5PixelOutputKind outputKind, out Gen5ColorComponentMapping componentMapping)
     {
         outputKind = Gen5PixelOutputKind.Float;
-        componentMapping = default;
+        componentMapping = ColorComponentMapping;
         return true;
     }
+
+    public Gen5ColorComponentMapping ColorComponentMapping { get; set; }
+
+    public bool SupportsDualSourceBlend { get; set; }
 
     public bool TryReadGuestWord(ulong address, out uint word)
     {

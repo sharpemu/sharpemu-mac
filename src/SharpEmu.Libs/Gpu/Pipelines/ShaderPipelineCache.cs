@@ -2140,6 +2140,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     {
         var outputs = _boundOutputs;
         outputs.Clear();
+        var movedAlpha = false;
         var objectIdSlot = ObjectIdOutput.SlotFor(context);
         var objectId = ObjectIdOutput.AddsPrimitiveId(context) ? Gen5PixelObjectId.ObjectIdAndPrimitiveId : Gen5PixelObjectId.ObjectId;
         var location = 0u;
@@ -2169,6 +2170,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             // The high nibble keys the compiled program by the export that feeds the slot.
             outputModes[(int)slot] = (byte)(((uint)kind + 1) | (uint)((exportTarget + 1) << 4));
             outputMappings[(int)slot] = new ColorComponentMap(mapping.Packed);
+            movedAlpha |= NeedsDualSourceAlpha(context, slot, outputMappings[(int)slot]);
             // No EXP target reaches 8 and above, so an unfed slot is declared but never written.
             // The ObjPrimID slot has no export: the program stores its value at entry.
             var isObjectId = slot == objectIdSlot;
@@ -2200,6 +2202,22 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             });
             outputModes[0] = (byte)(((uint)outputs[0].Kind + 1) | 0x10u);
             outputModes[1] = DualSourceOutputMode;
+        }
+
+        // The component swap moved the alpha this blend reads: the program hands it over as the second source.
+        // Dual-source blending allows a single attachment.
+        if (movedAlpha && outputs.Count == 1 && _host.SupportsDualSourceBlend &&
+            outputs[0] is { Kind: Gen5PixelOutputKind.Float, ObjectId: Gen5PixelObjectId.None } single)
+        {
+            outputs[0] = single with { DualSourceAlpha = true };
+            outputModes[(int)single.GuestSlot] |= DualSourceAlphaOutputMode;
+        }
+        else if (movedAlpha && !ShaderCompilerWarnings.WasReported("blend-moved-alpha"))
+        {
+            ShaderCompilerWarnings.WarnOnce(
+                "blend-moved-alpha",
+                $"A draw blends with a source alpha that the target's component order keeps in another channel, and cannot take it " +
+                $"from a second source: outputs={outputs.Count}. It blends with the wrong alpha.");
         }
 
         // Alpha to mask takes MRT0's alpha, which the host's alpha to coverage reads from location 0: a draw without a
@@ -3910,12 +3928,15 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         {
             var slot = colors[index].Slot;
             var blend = context.BlendControls[slot];
-            parameters.SetColorSourceBlend(index, (byte)blend.ColorSourceFactor);
+            var dualSourceAlpha = colors.Length == 1 && pixelActive &&
+                (pixelInput!.TargetOutputModes[(int)slot] & DualSourceAlphaOutputMode) != 0;
+            byte Factor(byte factor) => dualSourceAlpha ? ToDualSourceFactor(factor) : factor;
+            parameters.SetColorSourceBlend(index, Factor(blend.ColorSourceFactor));
             parameters.SetColorBlendFunction(index, (byte)blend.ColorFunction);
-            parameters.SetColorDestinationBlend(index, (byte)blend.ColorDestinationFactor);
-            parameters.SetAlphaSourceBlend(index, (byte)blend.AlphaSourceFactor);
+            parameters.SetColorDestinationBlend(index, Factor(blend.ColorDestinationFactor));
+            parameters.SetAlphaSourceBlend(index, Factor(blend.AlphaSourceFactor));
             parameters.SetAlphaBlendFunction(index, (byte)blend.AlphaFunction);
-            parameters.SetAlphaDestinationBlend(index, (byte)blend.AlphaDestinationFactor);
+            parameters.SetAlphaDestinationBlend(index, Factor(blend.AlphaDestinationFactor));
             parameters.SetSeparateAlphaBlend(index, blend.SeparateAlpha);
             parameters.SetBlendEnable(index, blend.Enable && !disableBlending);
             parameters.SetBlendBypass(index, ((context.ColorTargets[slot].Info >> 16) & 0x1) != 0);
