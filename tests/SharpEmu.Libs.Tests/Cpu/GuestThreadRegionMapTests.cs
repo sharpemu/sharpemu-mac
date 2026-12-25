@@ -10,7 +10,7 @@ namespace SharpEmu.Libs.Tests.Cpu;
 
 public sealed class GuestThreadRegionMapTests
 {
-    private const ulong BaseAddress = 0x6FFF_E000_0000UL;
+    private const ulong BaseAddress = SharpEmu.HLE.GuestMemoryLayout.GuestThreadStackSlot;
     private const ulong RegionSize = 0x0020_0000UL;
 
     [Fact]

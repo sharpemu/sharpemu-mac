@@ -194,11 +194,27 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
         MetalNative.CreateTexelTexture(format, MetalNative.TextureType2DArray, 2, [.. Enumerable.Repeat(0xDEADu, 4), .. texel]);
 
     // Runs the program over five passes of keys with the given element table and class words; returns per pass the
-    // lanes' four result words and the feedback words after the pass.
+    // lanes' four result words and the feedback words after the pass. The code in place and the code in functions
+    // (HeapHelperThreshold) have to give the same words.
     private List<(int[] Keys, uint[] Result, uint[] Feedback)> Run(ShaderCompileRequest request, ResourceSnapshot snapshot, byte[] elements,
         IReadOnlyList<nint> residents, uint[] classes, nint texture = 0, Func<DescriptorBindingKind, nint>? textureOfClass = null)
     {
-        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var inPlace = Run(request, snapshot, elements, residents, classes, new Gen5MslCodegenOptions { HeapHelperThreshold = 0 }, texture, textureOfClass);
+        var called = Run(request, snapshot, elements, residents, classes, new Gen5MslCodegenOptions { HeapHelperThreshold = 1 }, texture, textureOfClass);
+        for (var pass = 0; pass < inPlace.Count; pass++)
+        {
+            Assert.Equal(inPlace[pass].Result, called[pass].Result);
+            Assert.Equal(inPlace[pass].Feedback, called[pass].Feedback);
+        }
+
+        return called;
+    }
+
+    private static List<(int[] Keys, uint[] Result, uint[] Feedback)> Run(ShaderCompileRequest request, ResourceSnapshot snapshot, byte[] elements,
+        IReadOnlyList<nint> residents, uint[] classes, Gen5MslCodegenOptions options, nint texture, Func<DescriptorBindingKind, nint>? textureOfClass)
+    {
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, options), error);
+        Assert.Equal(options.HeapHelperThreshold != 0, shader!.Source.Contains(" sharpemu_heap_record(", StringComparison.Ordinal));
         Assert.True(MetalNative.TryCompileLibrary(shader!.Source, out var library, out error), error);
         var layout = request.Bindings;
         var shaderData = new uint[Math.Max(layout.ShaderDataDwordCount, 1)];
@@ -336,38 +352,137 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
         var request = Request(Load(), bindlessHeap: true, out var snapshot);
         var slot = BindlessHeap.ImageSlot(ImageDescriptorBinding.ForImage(request.Resources.Info.Images[0])!.Value);
         Assert.True(BindlessHeap.HoldsIntegers(slot));
-        const nuint Rgba32Sint = 124;
-        (ImageNumericClass Class, nuint Format)[] kinds =
-            [(ImageNumericClass.Float, MetalNative.PixelFormatRgba32Float), (ImageNumericClass.Uint, MetalNative.PixelFormatRgba32Uint), (ImageNumericClass.Sint, Rgba32Sint)];
-        uint TexelOf(int record, int component) => 0x4000_0000u + (uint)(record * 4 + component);
-        ImageNumericClass? ClassOf(int record) => record % 5 == 4 ? null : kinds[record % 3].Class;
-        var elements = new byte[BindlessHeap.ArrayCount * Gen5MslArgumentLayout.HeapElementsPerArray * 8];
-        var classes = new uint[BindlessHeap.ClassWords];
-        var textures = new List<nint>();
-        for (var record = 0; record < Entries; record++)
-        {
-            var element = First + (uint)record;
-            if (ClassOf(record) is not { } numericClass)
-                continue;
-            var texture = LayeredTexture(kinds[record % 3].Format, [.. Enumerable.Range(0, 4).Select(component => TexelOf(record, component))]);
-            textures.Add(texture);
-            SetElement(elements, slot, element, texture);
-            classes[element >> (int)BindlessHeap.ClassWordShift] |=
-                BindlessHeap.ClassCode(numericClass) << (int)((element & (BindlessHeap.ClassesPerWord - 1)) * BindlessHeap.ClassBits);
-        }
-
+        var (elements, classes, textures) = MixedClassHeap(slot);
         var nullArray = LayeredTexture(MetalNative.PixelFormatRgba32Float, new uint[4]);
         foreach (var (pass, (keys, result, feedback)) in Run(request, snapshot, elements, textures, classes, nullArray).Index())
         {
             for (var lane = 0; lane < Lanes; lane++)
             {
                 var key = keys[lane];
-                var present = key < Entries && ClassOf(key) is not null;
-                AssertLane(result, pass, lane, key, present ? [.. Enumerable.Range(0, 4).Select(component => TexelOf(key, component))] : new uint[4]);
+                var present = key < Entries && MixedClassOf(key) is not null;
+                AssertLane(result, pass, lane, key, present ? [.. Enumerable.Range(0, 4).Select(component => MixedClassTexel(key, component))] : new uint[4]);
             }
 
             AssertMarks(feedback, slot, keys.Select(ElementOf), pass);
         }
+    }
+
+    // A heap of float, uint and sint textures by turns, every fifth record null.
+    private static readonly (ImageNumericClass Class, nuint Format)[] MixedClasses =
+    [
+        (ImageNumericClass.Float, MetalNative.PixelFormatRgba32Float),
+        (ImageNumericClass.Uint, MetalNative.PixelFormatRgba32Uint),
+        (ImageNumericClass.Sint, 124 /* MTLPixelFormatRGBA32Sint */),
+    ];
+
+    private static uint MixedClassTexel(int record, int component) => 0x4000_0000u + (uint)(record * 4 + component);
+
+    private static ImageNumericClass? MixedClassOf(int record) => record % 5 == 4 ? null : MixedClasses[record % 3].Class;
+
+    private static (byte[] Elements, uint[] Classes, List<nint> Textures) MixedClassHeap(int slot)
+    {
+        var elements = new byte[BindlessHeap.ArrayCount * Gen5MslArgumentLayout.HeapElementsPerArray * 8];
+        var classes = new uint[BindlessHeap.ClassWords];
+        var textures = new List<nint>();
+        for (var record = 0; record < Entries; record++)
+        {
+            var element = First + (uint)record;
+            if (MixedClassOf(record) is not { } numericClass)
+                continue;
+            var texture = LayeredTexture(MixedClasses[record % 3].Format, [.. Enumerable.Range(0, 4).Select(component => MixedClassTexel(record, component))]);
+            textures.Add(texture);
+            SetElement(elements, slot, element, texture);
+            classes[element >> (int)BindlessHeap.ClassWordShift] |=
+                BindlessHeap.ClassCode(numericClass) << (int)((element & (BindlessHeap.ClassesPerWord - 1)) * BindlessHeap.ClassBits);
+        }
+
+        return (elements, classes, textures);
+    }
+
+    // The forms a load of a heap record takes: some components, half-sized components, a mip operand, half-sized
+    // addresses and the size query. Run compares each one's code in place with the function it calls instead.
+    [Theory]
+    [InlineData("dmask 1101", 0xF0001D28u, 0x00031404u)]
+    [InlineData("dmask 0100", 0xF0001428u, 0x00031404u)]
+    [InlineData("d16", 0xF0001F28u, 0x80031404u)]
+    [InlineData("d16 dmask 0111", 0xF0001728u, 0x80031404u)]
+    [InlineData("mip", 0xF0041F28u, 0x00031404u)]
+    [InlineData("a16", 0xF0001F28u, 0x40031404u)]
+    [InlineData("size", 0xF0381F28u, 0x00031404u)]
+    [InlineData("size dmask 1001", 0xF0380928u, 0x00031404u)]
+    public void EveryLoadFormReadsTheSameInAFunction(string form, uint first, uint second)
+    {
+        if (!DeviceGate()) return;
+
+        // The four result registers start as zero, since a form may leave some of them alone.
+        var words = Load();
+        words = [.. words[..13], 0x7E280280, 0x7E2A0280, 0x7E2C0280, 0x7E2E0280, .. Patch(words, (29, first), (30, second))[13..]];
+        var request = Request(words, bindlessHeap: true, out var snapshot);
+        var slot = BindlessHeap.ImageSlot(ImageDescriptorBinding.ForImage(request.Resources.Info.Images[0])!.Value);
+        var (elements, classes, textures) = MixedClassHeap(slot);
+        var nullArray = LayeredTexture(MetalNative.PixelFormatRgba32Float, new uint[4]);
+        var runs = Run(request, snapshot, elements, textures, classes, nullArray);
+        Assert.True(runs[0].Result.Any(static word => word != 0), form);
+    }
+
+    // The waterfall of a program (from the save of EXEC to its restore) over and over, each time with the last result
+    // folded into v24, whose value the program stores in the end.
+    private static uint[] Repeat(uint[] words, int times)
+    {
+        var first = Array.IndexOf(words, 0xBE86047Eu);
+        var last = Array.IndexOf(words, 0xBEFE0406u);
+        var repeated = new List<uint>(words[..first]) { 0x7E300280 };        // v_mov_b32 v24, 0
+        for (var time = 0; time < times; time++)
+        {
+            repeated.AddRange(words[first..(last + 1)]);
+            repeated.Add(0x3A303114);                                         // v_xor_b32 v24, v20, v24
+        }
+
+        repeated.Add(0x7E280318);                                             // v_mov_b32 v20, v24
+        repeated.AddRange(words[(last + 1)..]);
+        return [.. repeated];
+    }
+
+    // A program with many heap accesses holds their code once: Metal compiles every copy, and 200 loads in place took it
+    // seconds. One with few keeps it in place, as before. The budgets include the guest's loop around the access, which is
+    // most of what is left (measured: 2,653 a load and 3,868 a sample).
+    [Fact]
+    public void ManyHeapAccessesShareTheirCode()
+    {
+        static string Source(uint[] words, Gen5MslCodegenOptions? options = null)
+        {
+            Assert.True(Gen5MslTranslator.TryCompileProgram(Request(words, bindlessHeap: true, out _), out var shader, out var error, options), error);
+            return shader!.Source;
+        }
+
+        var never = new Gen5MslCodegenOptions { HeapHelperThreshold = 0 };
+        foreach (var (words, perAccess) in new[] { (Load(), 3200), (Sample, 4400) })
+        {
+            Assert.Equal(Source(words, never), Source(words));
+
+            var few = Source(Repeat(words, 40));
+            var many = Source(Repeat(words, 120));
+            var added = (many.Length - few.Length) / 80;
+            var addedInPlace = (Source(Repeat(words, 120), never).Length - Source(Repeat(words, 40), never).Length) / 80;
+            output.WriteLine($"{added} characters an access with its loop, {addedInPlace} in place");
+            Assert.InRange(added, 1, perAccess);
+            Assert.True(added < addedInPlace);
+            Assert.True(System.Text.RegularExpressions.Regex.Matches(many, @"static uint4 sharpemu_heap_load_\d+\(").Count <= 1);
+        }
+    }
+
+    // Many accesses one after another give the same results and marks from the functions as in place.
+    [Fact]
+    public void ManyHeapLoadsReadTheSameInAFunction()
+    {
+        if (!DeviceGate()) return;
+
+        var request = Request(Repeat(Load(), 33), bindlessHeap: true, out var snapshot);
+        var slot = BindlessHeap.ImageSlot(ImageDescriptorBinding.ForImage(request.Resources.Info.Images[0])!.Value);
+        var (elements, classes, textures) = MixedClassHeap(slot);
+        var nullArray = LayeredTexture(MetalNative.PixelFormatRgba32Float, new uint[4]);
+        foreach (var (pass, (keys, _, feedback)) in Run(request, snapshot, elements, textures, classes, nullArray).Index())
+            AssertMarks(feedback, slot, keys.Select(ElementOf), pass);
     }
 
     // A heap record's format is only known when the shader runs (the materializer leaves the image's PackedFormat

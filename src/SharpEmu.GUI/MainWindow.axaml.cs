@@ -4,7 +4,6 @@
 using Avalonia;
 using Avalonia.Animation.Easings;
 using Avalonia.Automation;
-using Avalonia.Collections;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
@@ -39,8 +38,8 @@ namespace SharpEmu.GUI;
 
 public partial class MainWindow : Window
 {
-    private const int MaxConsoleLines = 4000;
     private const int MaxConsoleLinesPerFlush = 500;
+    private const int MaxFoldedLinesPerFlush = 20_000;
     private static readonly TimeSpan NavigationIndicatorAnimationDuration =
         TimeSpan.FromMilliseconds(180);
 
@@ -157,8 +156,8 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<GameEntry> _visibleGames = new();
     private readonly LibraryTileCollection _libraryTiles;
     private readonly GameLibraryWatcher _libraryWatcher = new();
-    private readonly AvaloniaList<LogLine> _consoleLines = new();
-    private readonly List<LogLine> _allConsoleLines = new();
+    private readonly ConsoleLog _console = new(static () => WarningLineBrush);
+    private readonly LogLineFolder _logFolder = new();
     private readonly ConcurrentQueue<(string Line, bool IsError)> _pendingLines = new();
     private readonly DispatcherTimer _consoleFlushTimer;
     private readonly DispatcherTimer _libraryLayoutTimer;
@@ -268,7 +267,7 @@ public partial class MainWindow : Window
 
         GameList.ItemsSource = _libraryTiles;
         _libraryWatcher.RefreshRequested += OnLibraryRefreshRequested;
-        ConsoleList.ItemsSource = _consoleLines;
+        ConsoleList.ItemsSource = _console.Visible;
         _consoleMirror = GuiConsoleMirror.Install((line, isError) =>
             _pendingLines.Enqueue((line, isError)));
         _consoleFlushTimer = new DispatcherTimer
@@ -356,7 +355,7 @@ public partial class MainWindow : Window
             },
             RoutingStrategies.Tunnel);
         SearchBox.TextChanged += (_, _) => RefreshVisibleGames();
-        ConsoleSearchBox.TextChanged += (_, _) => RefreshVisibleConsoleLines();
+        ConsoleSearchBox.TextChanged += (_, _) => _console.SetFilter(ConsoleSearchBox.Text);
         InitializeLibraryToolbar();
         LaunchButton.Click += (_, _) =>
         {
@@ -370,7 +369,7 @@ public partial class MainWindow : Window
             }
         };
         LaunchProButton.Click += (_, _) => LaunchSelected(proMode: true);
-        ClearLogButton.Click += (_, _) => { _consoleLines.Clear(); _allConsoleLines.Clear(); };
+        ClearLogButton.Click += (_, _) => ClearConsole();
         CopyLogButton.Click += async (_, _) => await CopyConsoleAsync();
         DetachConsoleButton.Click += (_, _) => ShowConsoleWindow();
         CloseConsoleButton.Click += (_, _) => ConsoleToggle.IsChecked = false;
@@ -3072,8 +3071,8 @@ public partial class MainWindow : Window
         _launchOneOffCount = oneOffVariables?.Count ?? 0;
 
         _sndPreview.Stop();
-        _consoleLines.Clear();
-        _allConsoleLines.Clear();
+        _console.Clear();
+        _logFolder.Clear();
 
         DropFileLog();
         if (effective.LogToFile)
@@ -3332,7 +3331,8 @@ public partial class MainWindow : Window
                 Directory.CreateDirectory(directory);
             }
 
-            _fileLog = new StreamWriter(filePath, append: false) { AutoFlush = true };
+            // Flushed after every batch of lines (ShowConsoleLines), not after every write.
+            _fileLog = new StreamWriter(filePath, append: false);
             AppendConsoleLine(Localization.Instance.Format("Launch.LogFile", filePath), DimLineBrush);
         }
         catch (Exception exception)
@@ -3402,113 +3402,100 @@ public partial class MainWindow : Window
 
     private void FlushPendingConsoleLines()
     {
-        if (_pendingLines.IsEmpty)
+        if (_pendingLines.IsEmpty && !_logFolder.HasHeldLines)
         {
             return;
         }
 
         var incoming = new List<LogLine>();
         DrainPendingLogLines(_pendingLines, WriteFileLog,
-            line => incoming.Add(new LogLine(line, BrushForLine(line))), MaxConsoleLinesPerFlush);
-
-        FlushFileLog();
-
-        _allConsoleLines.AddRange(incoming);
-
-        string query = ConsoleSearchBox.Text ?? string.Empty;
-
-        IEnumerable<LogLine> linesToAdd = incoming;
-        if (!string.IsNullOrWhiteSpace(query))
-        {
-            linesToAdd = incoming.Where(line =>
-                line.Text != null &&
-                line.Text.Contains(query, StringComparison.OrdinalIgnoreCase));
-        }
-        _consoleLines.AddRange(linesToAdd);
-
-        var overflow = _consoleLines.Count - MaxConsoleLines;
-        while (_allConsoleLines.Count > MaxConsoleLines)
-        {
-            var droppedLine = _allConsoleLines[0];
-            _allConsoleLines.RemoveAt(0);
-            if (_consoleLines.Count > 0 && _consoleLines[0] == droppedLine)
-            {
-                _consoleLines.RemoveAt(0);
-            }
-        }
-
-        _autoScrollTicks = 3;
+            line => incoming.Add(new LogLine(line, BrushForLine(line))), MaxConsoleLinesPerFlush, _logFolder);
+        ShowConsoleLines(incoming);
     }
 
     private void AppendConsoleLine(string text, IBrush brush)
     {
         WriteFileLog(text);
-        FlushFileLog();
-
-        var line = new LogLine(text, brush);
-        _allConsoleLines.Add(line);
-
-        string query = ConsoleSearchBox.Text ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(query) || (text != null && text.Contains(query, StringComparison.OrdinalIgnoreCase)))
-        {
-            _consoleLines.Add(line);
-        }
-
-        while (_allConsoleLines.Count > MaxConsoleLines)
-        {
-            var droppedLine = _allConsoleLines[0];
-            _allConsoleLines.RemoveAt(0);
-            if (_consoleLines.Count > 0 && _consoleLines[0] == droppedLine)
-            {
-                _consoleLines.RemoveAt(0);
-            }
-        }
-
-        _autoScrollTicks = 3;
+        ShowConsoleLines([new LogLine(text, brush)]);
         MaybeAutoScroll();
     }
 
-    private void RefreshVisibleConsoleLines()
+    private void ShowConsoleLines(IReadOnlyList<LogLine> lines)
     {
-        string query = ConsoleSearchBox.Text ?? string.Empty;
-
-        _consoleLines.Clear();
-
-        if (string.IsNullOrWhiteSpace(query))
+        if (lines.Count == 0)
         {
-            _consoleLines.AddRange(_allConsoleLines);
+            return;
         }
-        else
-        {
-            var filtered = _allConsoleLines.Where(line =>
-                line.Text != null &&
-                line.Text.Contains(query, StringComparison.OrdinalIgnoreCase));
 
-            _consoleLines.AddRange(filtered);
-        }
+        FlushFileLog();
+        _console.AddRange(lines);
+        _autoScrollTicks = 3;
+    }
+
+    /// <summary>
+    /// Empties the console. A line that keeps coming back shows again: the runs of repeated lines end with it, and what
+    /// they still held back goes to the log file.
+    /// </summary>
+    private void ClearConsole()
+    {
+        _logFolder.EndAllRuns(WriteFileLog);
+        FlushFileLog();
+        _console.Clear();
     }
 
     // ---- Console-to-file mirroring ----
 
+    /// <summary>Everything the game has printed, with the runs of repeated lines ended: it exited.</summary>
     private void FlushAllPendingConsoleLines()
     {
         while (!_pendingLines.IsEmpty)
         {
             FlushPendingConsoleLines();
         }
+
+        var ended = new List<LogLine>();
+        _logFolder.EndAllRuns(line =>
+        {
+            WriteFileLog(line);
+            ended.Add(new LogLine(line, BrushForLine(line)));
+        });
+        ShowConsoleLines(ended);
     }
 
+    /// <summary>
+    /// Passes the waiting lines on, at most <paramref name="maxLines"/> of them. Lines the folder holds back cost next to
+    /// nothing, so far more of those are taken in one go: a game that floods the console must not fill the queue faster
+    /// than it empties.
+    /// </summary>
     internal static void DrainPendingLogLines(
         ConcurrentQueue<(string Line, bool IsError)> pendingLines,
         Action<string> writeLine,
         Action<string> displayLine,
-        int maxLines = int.MaxValue)
+        int maxLines = int.MaxValue,
+        LogLineFolder? folder = null)
     {
-        for (var count = 0; count < maxLines && pendingLines.TryDequeue(out var pending); count++)
+        var passed = 0;
+        void Pass(string line)
         {
-            writeLine(pending.Line);
-            displayLine(pending.Line);
+            passed++;
+            writeLine(line);
+            displayLine(line);
         }
+
+        var now = Environment.TickCount64;
+        for (var read = 0; passed < maxLines && (folder is null || read < MaxFoldedLinesPerFlush) && pendingLines.TryDequeue(out var pending); read++)
+        {
+            if (folder is null)
+            {
+                Pass(pending.Line);
+            }
+            else
+            {
+                folder.Add(pending.Line, now, Pass);
+            }
+        }
+
+        folder?.EndQuietRuns(now, Pass);
     }
 
     private void WriteFileLog(string text)
@@ -3622,12 +3609,12 @@ public partial class MainWindow : Window
 
     private async Task CopyConsoleAsync()
     {
-        if (_consoleLines.Count == 0 || Clipboard is null)
+        if (_console.Visible.Count == 0 || Clipboard is null)
         {
             return;
         }
 
-        var text = string.Join(Environment.NewLine, _consoleLines.Select(line => line.Text));
+        var text = string.Join(Environment.NewLine, _console.Visible.Select(line => line.Text));
         await Clipboard.SetTextAsync(text);
     }
 
@@ -3705,8 +3692,8 @@ public partial class MainWindow : Window
         ConsoleToggle.IsChecked = false;
         UpdateEmbeddedConsoleVisibility();
         _consoleWindow = new ConsoleWindow(
-            _consoleLines,
-            () => { _consoleLines.Clear(); _allConsoleLines.Clear(); },
+            _console.Visible,
+            ClearConsole,
             AutoScrollCheck.IsChecked == true,
             _settings);
         _consoleWindow.Closed += (_, _) =>

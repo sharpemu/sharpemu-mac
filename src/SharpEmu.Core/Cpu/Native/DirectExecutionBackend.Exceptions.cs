@@ -108,7 +108,8 @@ public sealed partial class DirectExecutionBackend
 				Console.Error.Flush();
 				return 0;
 			}
-			if (MayBeGuestInt41(exceptionRecord) && TryRecoverGuestInt41(exceptionCode, contextRecord, rip))
+			var softwareInterrupt = MayBeSoftwareInterrupt(exceptionRecord) ? ReadSoftwareInterrupt(rip) : -1;
+			if (softwareInterrupt == GuestBreakVector && TrySkipGuestBreak(contextRecord, rip))
 			{
 				return -1;
 			}
@@ -141,7 +142,8 @@ public sealed partial class DirectExecutionBackend
 			{
 				return -1;
 			}
-			if (TryDeliverGuestSignal(exceptionRecord, contextRecord, rip, rsp))
+			// A PS5 raises SIGBUS for a software interrupt, so a guest SIGSEGV handler does not see it.
+			if (softwareInterrupt < 0 && TryDeliverGuestSignal(exceptionRecord, contextRecord, rip, rsp))
 			{
 				return -1;
 			}
@@ -269,7 +271,11 @@ public sealed partial class DirectExecutionBackend
 
 			ulong accessType = 0;
 			ulong target = 0;
-			if (exceptionCode == 3221225477u && exceptionRecord->NumberParameters >= 2)
+			if (softwareInterrupt >= 0)
+			{
+				Console.Error.WriteLine($"[LOADER][INFO]   Instruction: int 0x{softwareInterrupt:X2} (no memory access)");
+			}
+			else if (exceptionCode == 3221225477u && exceptionRecord->NumberParameters >= 2)
 			{
 				accessType = *exceptionRecord->ExceptionInformation;
 				target = exceptionRecord->ExceptionInformation[1];
@@ -403,11 +409,20 @@ public sealed partial class DirectExecutionBackend
 			switch (exceptionCode)
 			{
 				case 3221225477u:
-					Console.Error.WriteLine("[LOADER][ERROR]   Type: Access Violation");
-					Console.Error.WriteLine("[LOADER][ERROR]   This usually means:");
-					Console.Error.WriteLine("[LOADER][ERROR]     - Guest code called an unmapped import");
-					Console.Error.WriteLine("[LOADER][ERROR]     - Guest code accessed unmapped memory");
-					Console.Error.WriteLine("[LOADER][ERROR]     - Need to implement HLE for this NID");
+					if (softwareInterrupt >= 0)
+					{
+						Console.Error.WriteLine($"[LOADER][ERROR]   Type: Software interrupt (int 0x{softwareInterrupt:X2})");
+						Console.Error.WriteLine("[LOADER][ERROR]   The game stopped itself: one of its own checks failed (assert or abort).");
+						Console.Error.WriteLine("[LOADER][ERROR]   Look at the game's last message and at the imports that failed before it.");
+					}
+					else
+					{
+						Console.Error.WriteLine("[LOADER][ERROR]   Type: Access Violation");
+						Console.Error.WriteLine("[LOADER][ERROR]   This usually means:");
+						Console.Error.WriteLine("[LOADER][ERROR]     - Guest code called an unmapped import");
+						Console.Error.WriteLine("[LOADER][ERROR]     - Guest code accessed unmapped memory");
+						Console.Error.WriteLine("[LOADER][ERROR]     - Need to implement HLE for this NID");
+					}
 					byte[] code = new byte[16];
 					DumpHostRegion("RIP", rip);
 					// Guest code can be mapped execute-only, which makes every
@@ -669,40 +684,6 @@ public sealed partial class DirectExecutionBackend
 
 		// Grow-down stack: hand out near the top with alignment headroom.
 		return (ulong)(_workerAbortStack + (nint)WorkerAbortStackSize - 0x100) & ~0xFUL;
-	}
-
-	// On Windows an INT n the guest may not execute raises a general-protection fault,
-	// reported as an access violation whose fault address is all ones; a page fault
-	// carries the data address instead. GPU-tracked and lazily committed pages fault
-	// thousands of times per frame, so skip the opcode probe (a VirtualQuery and a
-	// read of the faulting instruction) for them.
-	private static unsafe bool MayBeGuestInt41(EXCEPTION_RECORD* exceptionRecord) =>
-		(ExecutionPlatform.Capabilities & DirectExecutionCapabilities.GeneralProtectionFaultsReportAllOnesAddress) == 0 ||
-		exceptionRecord->NumberParameters < 2 ||
-		exceptionRecord->ExceptionInformation[1] == ulong.MaxValue;
-
-	private unsafe bool TryRecoverGuestInt41(uint exceptionCode, void* contextRecord, ulong rip)
-	{
-		if (!_ignoreGuestInt41 || exceptionCode != 3221225477u || rip < 0x10000)
-		{
-			return false;
-		}
-
-		byte[] opcode = new byte[2];
-		if (!TryReadExecutableBytes(rip, opcode) || opcode[0] != 0xCD || opcode[1] != 0x41)
-		{
-			return false;
-		}
-
-		var count = Interlocked.Increment(ref _ignoredGuestInt41Count);
-		WriteCtxU64(contextRecord, 248, rip + 2);
-		if (count <= 16 || count % 65536 == 0)
-		{
-			Console.Error.WriteLine(
-				$"[LOADER][WARN] Ignored guest int 0x41 trap #{count} at 0x{rip:X16} (default-on; set SHARPEMU_IGNORE_INT41=0 to disable)");
-			Console.Error.Flush();
-		}
-		return true;
 	}
 
 	// Runs after the lazy-commit branch. That branch commits the page first.

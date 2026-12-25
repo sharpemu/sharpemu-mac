@@ -6,9 +6,9 @@ using SharpEmu.HLE;
 
 namespace SharpEmu.Libs.Network;
 
-// SceNetMemoryPoolStats, SceSslMemoryPoolStats and SceHttp2MemoryPoolStats share one 32-byte layout: the pool
-// size, the peak and current bytes in use, a reserved word and padding. These libraries take nothing from the
-// guest's pool, so both in-use sizes are zero.
+// The memory pool statistics of libSceNet, libSceSsl, libSceHttp, libSceHttp2 and libSceNpWebApi2 share one 32-byte
+// layout: the pool size, the peak and current bytes in use, a reserved word and padding. These libraries take nothing
+// from the guest's pool, so both in-use sizes are zero.
 internal static class MemoryPoolStats
 {
     public const int Size = 32;

@@ -133,6 +133,7 @@ internal sealed partial class MetalRenderHost
                 MetalNative.SendVoid(shadow, SelAddCompletedHandler, MetalCompletionSignal.Block);
             }
 
+            _commandBufferSlots.Track(shadow, serial, MetalCommandBufferKind.HoistStandIn);
             MetalNative.SendVoid(shadow, SelCommit);
             _hoistPhaseLine?.Append(CultureInfo.InvariantCulture, $" {serial}:{_drawsInBuffer}");
             string? end = present ? "present"

@@ -91,10 +91,22 @@ public static class GuestGpuMemoryHook
             {
                 memory.RegisterLazyRange(address, size);
             }
+
+            KeyValuePair<ulong, ulong>[] stacks;
+            lock (_threadStacks)
+            {
+                stacks = _threadStacks.ToArray();
+            }
+
+            foreach (var (address, size) in stacks)
+            {
+                memory.NoteStack(address, address, size);
+            }
         }
     }
 
     private static readonly Dictionary<int, (ulong Address, ulong Size)> _lazyRanges = new();
+    private static readonly Dictionary<ulong, ulong> _threadStacks = new();
 
     // A lazily backed aperture; size zero forgets the aperture again.
     public static void NoteLazyRange(int id, ulong address, ulong size)
@@ -148,6 +160,43 @@ public static class GuestGpuMemoryHook
         {
             _current.NoteStack(owner, address, size);
         }
+    }
+
+    // A thread's stack is mapped at the address until it is released. The first ones are there before a manager is.
+    public static void NoteThreadStack(ulong address, ulong size)
+    {
+        if (!IsWithinGpuAddressSpace(address, size))
+        {
+            return;
+        }
+
+        lock (_threadStacks)
+        {
+            _threadStacks[address] = size;
+        }
+
+        _current?.NoteStack(address, address, size);
+    }
+
+    internal static bool IsThreadStack(ulong address)
+    {
+        lock (_threadStacks)
+        {
+            return _threadStacks.ContainsKey(address);
+        }
+    }
+
+    public static void NoteThreadStackReleased(ulong address)
+    {
+        lock (_threadStacks)
+        {
+            if (!_threadStacks.Remove(address))
+            {
+                return;
+            }
+        }
+
+        _current?.NoteStackReleased(address);
     }
 
     public static void NoteStackReleased(ulong owner) => _current?.NoteStackReleased(owner);

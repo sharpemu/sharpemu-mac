@@ -46,11 +46,4 @@ public sealed class LibcRoutingPolicyTests
         // FILE objects come from the module under LLE-first, so fputs must too.
         Assert.False(LibcRoutingPolicy.IsHleDeviation("QrZZdJ8XsX0", lleFirst: true));
     }
-
-    [Fact]
-    public void UnresolvedImportLogNamesTheSymbol()
-    {
-        Assert.Equal("access", DirectExecutionBackend.DescribeUnresolvedImport("8vE6Z6VEYyk"));
-        Assert.Equal("?", DirectExecutionBackend.DescribeUnresolvedImport("AAAAAAAAAAA"));
-    }
 }

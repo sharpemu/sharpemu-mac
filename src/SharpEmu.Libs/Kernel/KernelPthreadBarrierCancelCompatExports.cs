@@ -321,6 +321,13 @@ public static class KernelPthreadBarrierCancelCompatExports
         RunExitDestructors(ctx);
     }
 
+    /// <summary>
+    /// abort and _exit leave without any destructor: the entry-return hook that follows the unwind of the calling
+    /// thread finds them run already.
+    /// </summary>
+    internal static void SkipThreadExitDestructors() =>
+        _exitDestructorsRan[KernelPthreadState.GetCurrentThreadHandle()] = 0;
+
     // A start routine that returns exits the thread exactly like pthread_exit.
     private static void OnGuestThreadEntryReturned(CpuContext ctx)
     {

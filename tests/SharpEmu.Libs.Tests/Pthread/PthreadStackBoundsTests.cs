@@ -45,9 +45,7 @@ public sealed class PthreadStackBoundsTests : IDisposable
     public void CurrentPrimaryThreadRetainsBoundedStackPointerFallback()
     {
         const ulong primaryThreadHandle = ThreadHandle + 1;
-        var stackBase = OperatingSystem.IsWindows()
-            ? 0x0000_7FFF_F000_0000UL
-            : 0x0000_6FFF_F000_0000UL;
+        var stackBase = SharpEmu.Core.Cpu.CpuDispatcher.StackBaseAddress;
         GuestThreadExecution.Scheduler = CreateScheduler();
         var previousThread = GuestThreadExecution.EnterGuestThread(primaryThreadHandle);
         try

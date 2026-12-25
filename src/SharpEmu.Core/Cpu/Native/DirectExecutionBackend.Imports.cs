@@ -43,14 +43,6 @@ public sealed partial class DirectExecutionBackend
 	private const ulong StackCheckGuardValue = 0xC0DEC0DECAFEBA00UL;
 	private static long _canaryReturnRecoveries;
 
-	/// <summary>
-	/// The symbol name of an import NID from the aerolib catalog
-	/// (scripts/ps5_names.txt), for the unresolved-import log; "?" when the
-	/// catalog does not know it.
-	/// </summary>
-	internal static string DescribeUnresolvedImport(string nid) =>
-		Aerolib.Instance.TryGetName(nid, out var name) ? name : "?";
-
 	/// <summary>The guest's rsp at the import, which is the address of the return address.</summary>
 	private static unsafe ulong ImportStackPointer(nint argPackPtr) =>
 		RuntimeInformation.ProcessArchitecture == Architecture.X64
@@ -59,8 +51,7 @@ public sealed partial class DirectExecutionBackend
 
 	private readonly object _importResultLogSampleGate = new();
 	private readonly Dictionary<string, int> _importResultLogSamples = new(StringComparer.Ordinal);
-	// Unresolved imports share the result sampler under the OK value, which no logged result uses.
-	private const int UnresolvedImportSampleKey = 0;
+	private readonly UnresolvedImportLog _unresolvedImports = new();
 	private int _il2CppExceptionDiagnosticCount;
 
 	private static unsafe ulong ImportDispatchGatewayManaged(nint backendHandle, int importIndex, nint argPackPtr, nint transferStubAddress)
@@ -1092,18 +1083,19 @@ public sealed partial class DirectExecutionBackend
 			}
 			if (!dispatchResolved)
 			{
-				LastError = "Missing HLE export for NID: " + importStubEntry.Nid;
+				var logUnresolvedCall = _unresolvedImports.Record(importStubEntry.Nid, out var unresolvedOccurrence, out var unresolvedError);
+				LastError = unresolvedError;
+				_failedImports.Record(importStubEntry.Nid, (int)orbisGen2Result, num7, value, value2, num3, num4, num5, num6);
 				if ((importStubEntry.Traits & ImportTraits.Il2CppExceptionDiagnostic) != 0 &&
 					_logIl2CppException &&
 					Interlocked.Increment(ref _il2CppExceptionDiagnosticCount) <= 4)
 				{
 					DumpIl2CppExceptionDiagnostic(cpuContext, value, num7);
 				}
-				// A title that polls an export we lack would otherwise write a warning on every call.
-				if (ShouldSampleImportResult(importStubEntry.Nid, UnresolvedImportSampleKey, out var unresolvedOccurrence))
+				if (logUnresolvedCall)
 				{
 					Console.Error.WriteLine(
-						$"[LOADER][WARN] Import#{num} unresolved occurrence={unresolvedOccurrence}: nid={importStubEntry.Nid} name={DescribeUnresolvedImport(importStubEntry.Nid)} ret=0x{num7:X16} " +
+						$"[LOADER][WARN] Import#{num} unresolved occurrence={unresolvedOccurrence}: nid={importStubEntry.Nid} name={UnresolvedImportLog.Describe(importStubEntry.Nid)} ret=0x{num7:X16} " +
 						$"rdi=0x{value:X16} rsi=0x{value2:X16} rdx=0x{num3:X16} rcx=0x{num4:X16} r8=0x{num5:X16} r9=0x{num6:X16}");
 				}
 				if ((importStubEntry.Traits & ImportTraits.MapDirectDiagnostic) != 0)
@@ -1124,6 +1116,10 @@ public sealed partial class DirectExecutionBackend
 			}
 			else if (orbisGen2Result != OrbisGen2Result.ORBIS_GEN2_OK)
 			{
+				if ((int)orbisGen2Result < 0 && (int)orbisGen2Result != importStubEntry.ExpectedBenignResult)
+				{
+					_failedImports.Record(importStubEntry.Nid, (int)orbisGen2Result, num7, value, value2, num3, num4, num5, num6);
+				}
                 if (ShouldLogImportResult(in importStubEntry, orbisGen2Result, out var mutexOccurrence))
 				{
 					Console.Error.WriteLine(
@@ -1939,8 +1935,8 @@ public sealed partial class DirectExecutionBackend
 		var leafStackPointer = ImportStackPointer(argPackPtr);
 		var probeLeafReturn = _logAllImports &&
 			string.Equals(importStubEntry.Nid, "2Z+PpY6CaJg", StringComparison.Ordinal) &&
-			leafStackPointer >= 0x00006FFFAC1FF000UL &&
-			leafStackPointer < 0x00006FFFAC200000UL;
+			leafStackPointer >= FocusedTraceStackBase + GuestThreadStackSize - 0x1000UL &&
+			leafStackPointer < FocusedTraceStackBase + GuestThreadStackSize;
 		if (probeLeafReturn)
 		{
 			Console.Error.WriteLine(

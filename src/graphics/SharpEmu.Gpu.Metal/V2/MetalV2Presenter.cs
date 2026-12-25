@@ -283,7 +283,7 @@ internal static partial class MetalV2Presenter
             throw GpuFatal.Fatal("No Metal device is available.");
         }
 
-        _queue = MetalNative.Send(_device, MetalNative.Selector("newCommandQueue"));
+        _queue = MetalCommandBufferSlots.NewQueue(_device);
         _presentQueue = MetalNative.Send(_device, MetalNative.Selector("newCommandQueue"));
         if (_queue == 0 || _presentQueue == 0)
         {

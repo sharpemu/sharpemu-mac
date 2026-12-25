@@ -129,30 +129,13 @@ public static class GameServiceStubs
             : ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
     }
 
+    [SysAbiExport(Nid = "M3OkENHcyiU", ExportName = "sceSigninDialogClose",
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSigninDialog")]
+    public static int SigninDialogClose(CpuContext ctx) => Ok(ctx);
+
     [SysAbiExport(Nid = "LXlmS6PvJdU", ExportName = "sceSigninDialogTerminate",
         Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSigninDialog")]
     public static int SigninDialogTerminate(CpuContext ctx) => Ok(ctx);
-
-    [SysAbiExport(Nid = "UOjiprYwVNw", ExportName = "sceTextToSpeech2Initialize",
-        Target = Generation.Gen5, LibraryName = "libSceTextToSpeech2")]
-    public static int TextToSpeech2Initialize(CpuContext ctx) => Ok(ctx);
-
-    [SysAbiExport(Nid = "SoWHuVW0gpU", ExportName = "sceTextToSpeech2Terminate",
-        Target = Generation.Gen5, LibraryName = "libSceTextToSpeech2")]
-    public static int TextToSpeech2Terminate(CpuContext ctx) => Ok(ctx);
-
-    [SysAbiExport(Nid = "X0HZNbSiqyg", ExportName = "sceTextToSpeech2Open",
-        Target = Generation.Gen5, LibraryName = "libSceTextToSpeech2")]
-    public static int TextToSpeech2Open(CpuContext ctx) =>
-        ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_IMPLEMENTED);
-
-    [SysAbiExport(Nid = "2jiIxUmcsGo", ExportName = "sceTextToSpeech2Cancel",
-        Target = Generation.Gen5, LibraryName = "libSceTextToSpeech2")]
-    public static int TextToSpeech2Cancel(CpuContext ctx) => Ok(ctx);
-
-    [SysAbiExport(Nid = "08JSg9p6bgQ", ExportName = "sceTextToSpeech2GetSpeechStatus",
-        Target = Generation.Gen5, LibraryName = "libSceTextToSpeech2")]
-    public static int TextToSpeech2GetSpeechStatus(CpuContext ctx) => Ok(ctx);
 
     [SysAbiExport(Nid = "kvYEw2lBndk", ExportName = "sceGameLiveStreamingInitialize",
         Target = Generation.Gen5, LibraryName = "libSceGameLiveStreaming")]

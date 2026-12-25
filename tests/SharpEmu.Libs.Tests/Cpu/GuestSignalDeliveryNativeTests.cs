@@ -88,6 +88,7 @@ public sealed class GuestSignalDeliveryNativeTests
         Assert.Equal((ulong)guest.Context.Mxcsr, guest.Read(ResultMxcsrAfterResume) & 0xFFFF_FFFF);
         var handlerRsp = guest.Read(ResultHandlerRsp);
         Assert.Equal(8UL, handlerRsp & 0xF); // a call frame: 16-byte aligned before the return address
+        Assert.True(GuestMemoryLayout.IsInStackArea(handlerRsp, 8), $"0x{handlerRsp:X}");
         Assert.Equal(7UL, guest.Read(ResultXstateBv) & 7); // x87, SSE and AVX state present
         Assert.Equal(HandlerUpperYmm0, guest.Read(ResultUpperYmm0));
         Assert.Equal(1, guest.Backend.GuestSignalDeliveryCount);
@@ -246,7 +247,7 @@ public sealed class GuestSignalDeliveryNativeTests
         return code.ToArray();
     }
 
-    private sealed class SyntheticGuest : IDisposable
+    internal sealed class SyntheticGuest : IDisposable
     {
         private readonly PhysicalVirtualMemory _memory;
         private readonly CpuDispatcher _dispatcher;

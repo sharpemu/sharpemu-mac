@@ -280,13 +280,12 @@ public sealed class RegisterBanks
     private bool _shaderInterfaceShared;
     private bool _blendControlsShared;
     private bool _colorTargetsShared;
-    private bool _colorClearWord1Shared;
     private bool _userClipPlanesShared;
     private bool _unmodeledShared;
 
     private void SetContextPartsShared(bool shared) =>
         _screenViewportShared = _secondaryViewportsShared = _sampleLocationsShared = _shaderInterfaceShared =
-            _blendControlsShared = _colorTargetsShared = _colorClearWord1Shared = _userClipPlanesShared = _unmodeledShared = shared;
+            _blendControlsShared = _colorTargetsShared = _userClipPlanesShared = _unmodeledShared = shared;
 
     private void OwnContext(ContextRegisters context)
     {
@@ -391,22 +390,6 @@ public sealed class RegisterBanks
             }
 
             return Context.ColorTargets;
-        }
-    }
-
-    public uint[] ColorClearWord1ForWrite
-    {
-        get
-        {
-            PrepareContextWrite();
-            if (_colorClearWord1Shared)
-            {
-                Context.ColorClearWord1 = (uint[])Context.ColorClearWord1.Clone();
-                _colorClearWord1Shared = false;
-                SharpEmu.Libs.Diagnostics.RegisterCopyTally.NoteContextPart();
-            }
-
-            return Context.ColorClearWord1;
         }
     }
 

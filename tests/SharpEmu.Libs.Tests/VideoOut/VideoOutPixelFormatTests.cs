@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.VideoOut;
 using Xunit;
 
@@ -89,12 +90,22 @@ public sealed class VideoOutPixelFormatTests
     }
 
     [Fact]
-    public void MapPixelFormat_Unknown_Returns56()
+    public void MapPixelFormat_HalfFloat_Returns71()
     {
-        // Unknown formats now fall back to 56 (8-bit RGBA) so games display
-        // something instead of silently failing the flip.
-        Assert.Equal(56u, InvokeMapPixelFormat(0x00000000UL));
-        Assert.Equal(56u, InvokeMapPixelFormat(0xDEADBEEFUL));
+        Assert.Equal(71u, InvokeMapPixelFormat(0xC001000622000000UL));
+        Assert.Equal(71u, InvokeMapPixelFormat(0xC001000600000000UL));
+    }
+
+    // Every format a flip can show has a tag, so none of them is reported as unknown.
+    [Fact]
+    public void MapPixelFormat_KnowsEveryDisplayFormat() =>
+        Assert.All(DisplayFormatRule.Table, format => Assert.NotEqual(0u, InvokeMapPixelFormat(format.PixelFormat)));
+
+    [Fact]
+    public void MapPixelFormat_Unknown_IsNotGuessed()
+    {
+        Assert.Equal(0u, InvokeMapPixelFormat(0x00000000UL));
+        Assert.Equal(0u, InvokeMapPixelFormat(0xDEADBEEFUL));
     }
 
     [Theory]

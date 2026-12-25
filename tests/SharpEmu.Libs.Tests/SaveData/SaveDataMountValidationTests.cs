@@ -29,6 +29,7 @@ public sealed class SaveDataMountValidationTests : IDisposable
     private const ulong ConvertParam = Base + 0xA00;
     private const ulong ProgressOut = Base + 0xA40;
     private const ulong BackupParam = Base + 0xA80;
+    private const ulong PrepareParam = Base + 0xB00;
 
     private const int ParameterError = unchecked((int)0x809F0000);
     private const int Busy = unchecked((int)0x809F0003);
@@ -219,6 +220,45 @@ public sealed class SaveDataMountValidationTests : IDisposable
         Assert.Equal(0, Umount("/savedata0"));
         Assert.False(KernelMemoryCompatExports.IsReadOnlyGuestMutationPath("/savedata0/data.bin"));
     }
+
+    [Fact]
+    public void PreparedReadOnlyMount_TakesTheWritesOfItsTransaction()
+    {
+        // How a title updates a save it finds: RDONLY mount with a transaction resource, prepare, set the params, write
+        // the files, commit, unmount.
+        Assert.Equal(0, Mount(ModeCreate2));
+        Assert.Equal(0, Umount(MountedPoint()));
+
+        var resource = SaveDataExports.SaveDataCreateTransactionResource(Reg(rdi: 0x10000));
+        Assert.True(resource > 0);
+        Assert.Equal(0, Mount(ModeReadOnly));
+        var point = MountedPoint();
+        WriteAscii(MountPointStr, point);
+        Assert.True(KernelMemoryCompatExports.IsReadOnlyGuestMutationPath($"{point}/data.bin"));
+        Assert.Equal(BadMounted, SetWholeParam());
+
+        Span<byte> prepare = stackalloc byte[0x28];
+        prepare.Clear();
+        BinaryPrimitives.WriteInt32LittleEndian(prepare, resource);
+        Assert.True(_memory.TryWrite(PrepareParam, prepare));
+        Assert.Equal(0, SaveDataExports.SaveDataPrepare(Reg(rdi: MountPointStr, rsi: PrepareParam)));
+
+        Assert.False(KernelMemoryCompatExports.IsReadOnlyGuestMutationPath($"{point}/data.bin"));
+        Assert.Equal(0, SetWholeParam());
+
+        Assert.Equal(0, SaveDataExports.SaveDataCommit(Reg(rdi: PrepareParam)));
+        Assert.Equal(0, Umount(point));
+        Assert.Equal(0, SaveDataExports.SaveDataDeleteTransactionResource(Reg(rdi: (ulong)resource)));
+
+        // The next read-only mount is read-only again.
+        Assert.Equal(0, Mount(ModeReadOnly));
+        Assert.True(KernelMemoryCompatExports.IsReadOnlyGuestMutationPath($"{MountedPoint()}/data.bin"));
+        Assert.Equal(BadMounted, SetWholeParam());
+        Assert.Equal(0, Umount(MountedPoint()));
+    }
+
+    private int SetWholeParam() =>
+        SaveDataExports.SaveDataSetParam(Reg(rdi: MountPointStr, rdx: ParamStruct, rcx: 0x530));
 
     [Fact]
     public void ReadWriteMount_AllowsWritesThroughTheMountPoint()

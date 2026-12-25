@@ -50,6 +50,26 @@ Only calls that reach the sampler increase these counters. Expected results
 hidden by the switch do not increase them. The sampler does not retain skipped
 messages for later output. It does not provide a complete error count in the log.
 
+## Calls to imports that no library exports
+
+A call to a function that the emulator does not have returns
+`ORBIS_GEN2_ERROR_NOT_FOUND` to the guest and has its own line:
+
+```text
+[LOADER][WARN] Import#... unresolved occurrence=N: nid=... name=... ret=... rdi=...
+```
+
+The first three calls of each NID are shown, then the 10th, 100th, 1,000th and so on.
+`occurrence=N` is the number of the call. When execution ends, one more line gives
+the total for each NID, the most called first:
+
+```text
+[LOADER][WARN] Unresolved imports called in this run: 2. sceExample (...) x4210; sceOther (...) x1
+```
+
+`scripts/export_gaps.py --logs game.log` lists these functions together with the
+ones that games import and the emulator lacks.
+
 ## Mutex errors sampled without an extra switch
 
 | Function | NID | Result |
@@ -140,6 +160,7 @@ shader dumps or crash dumps are suitable for public distribution.
 
 - Import filtering: `DirectExecutionBackend.Imports.cs`, methods
   `ShouldLogImportResult` and `ShouldSampleImportResult`.
+- Calls to missing exports: `UnresolvedImportLog.cs`.
 - Pthread tracing: `KernelPthreadCompatExports.cs`.
 - [Environment variable reference](sharpemu-gui-undocumented-env-vars.md).
 - [Guest ownership trace guide](guest-ownership-trace.md).
