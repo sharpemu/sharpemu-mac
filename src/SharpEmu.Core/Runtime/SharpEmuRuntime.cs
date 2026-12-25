@@ -23,6 +23,7 @@ using SharpEmu.Libs.Fiber;
 using SharpEmu.Libs.SystemService;
 using SharpEmu.Libs.Network;
 using SharpEmu.Libs.Np;
+using SharpEmu.Libs.Stubs;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
@@ -229,6 +230,9 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         FiberExports.ResetRuntimeState();
         Http2Exports.ResetRuntimeState();
         NpAuthExports.ResetRuntimeState();
+        NpWebApi2Exports.ResetRuntimeState();
+        NpSessionSignalingExports.ResetRuntimeState();
+        TextToSpeech2Exports.ResetRuntimeState();
         AppContentExports.ResetRuntimeState();
         NpUniversalDataSystemExports.ResetRuntimeState();
         KernelModuleRegistry.Reset();

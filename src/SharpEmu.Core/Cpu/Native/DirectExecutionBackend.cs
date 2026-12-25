@@ -64,7 +64,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 			var entry = entries[index];
 			return entry.Export is { } export
 				? $"{export.LibraryName}:{export.Name}"
-				: DescribeUnresolvedImport(entry.Nid) is var name && name != "?" ? name : entry.Nid;
+				: UnresolvedImportLog.Describe(entry.Nid) is var name && name != "?" ? name : entry.Nid;
 		});
 
 		if (!ImportProfile.Enabled)
@@ -1564,6 +1564,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 		{
 			_importResultLogSamples.Clear();
 		}
+		_unresolvedImports.Clear();
 		lock (_lazyCommitRangeGate)
 		{
 			_prtLazyCommitRanges.Clear();
@@ -1640,6 +1641,11 @@ public sealed unsafe partial class DirectExecutionBackend :
 			{
 				GuestThreadExecution.Scheduler = _schedulerBeforeProcess;
 				_schedulerBeforeProcess = null;
+			}
+			// Next to the result, because the lines of the single calls are lost when a log is cut to its end.
+			if (_unresolvedImports.Summarize() is { } unresolvedImports)
+			{
+				Console.Error.WriteLine("[LOADER][WARN] " + unresolvedImports);
 			}
 			Console.Error.WriteLine("[LOADER][INFO] === Execute END (LastError: " + (LastError ?? "null") + ") ===");
 		}

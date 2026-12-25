@@ -10,6 +10,11 @@ namespace SharpEmu.Libs.Tests.Network;
 public sealed class Http2ExportsTests
 {
     private const ulong MemoryBase = 0x1_0000_0000;
+    private const int BeforeSend = unchecked((int)0x817B1065);
+    private const int Aborted = unchecked((int)0x817B1080);
+    private const int InvalidId = unchecked((int)0x817B1100);
+    private const int InvalidValue = unchecked((int)0x817B11FE);
+    private const int NullPointer = unchecked((int)0x817B1225);
 
     [Fact]
     public void RequestLifecycle_RemainsLocalAndBlocksTransmission()
@@ -331,6 +336,112 @@ public sealed class Http2ExportsTests
         Assert.Equal(unchecked((int)0x817B1100), Http2Exports.Http2SetRequestContentLength(ctx));
     }
 
+    // Every send is refused, so a live request never has a response: the queries say so and clear their outputs.
+    [Fact]
+    public void ResponseQueries_ReportThatNothingWasSentAndClearTheOutputs()
+    {
+        var (memory, ctx, templateId) = CreateTemplate();
+        var requestId = CreateRequest(memory, ctx, templateId);
+        (Func<CpuContext, int> Query, int FirstSize, int SecondSize)[] queries =
+        [
+            (Http2Exports.Http2GetStatusCode, 4, 0),
+            (Http2Exports.Http2GetResponseContentLength, 4, 8),
+            (Http2Exports.Http2GetAllResponseHeaders, 8, 8),
+        ];
+        const ulong first = MemoryBase + 0x400;
+        const ulong second = MemoryBase + 0x410;
+        foreach (var (query, firstSize, secondSize) in queries)
+        {
+            Assert.True(memory.TryWrite(first, Enumerable.Repeat((byte)0xCC, 32).ToArray()));
+            Assert.Equal(BeforeSend, Call(ctx, query, requestId, first, second));
+            var output = new byte[32];
+            Assert.True(memory.TryRead(first, output));
+            Assert.Equal(
+                Enumerable.Range(0, 32).Select(index =>
+                    index < firstSize || (index >= 16 && index < 16 + secondSize) ? (byte)0 : (byte)0xCC),
+                output);
+
+            Assert.Equal(NullPointer, Call(ctx, query, requestId, 0, second));
+            Assert.Equal(InvalidId, Call(ctx, query, 0x7FFF_FFFF, first, second));
+        }
+
+        Assert.Equal(NullPointer, Call(ctx, Http2Exports.Http2GetAllResponseHeaders, requestId, first, 0));
+        Assert.Equal(BeforeSend, Call(ctx, Http2Exports.Http2ReadData, requestId, first, 16));
+        Assert.Equal(BeforeSend, Call(ctx, Http2Exports.Http2ReadDataAsync, requestId, first, 16));
+        Assert.Equal(NullPointer, Call(ctx, Http2Exports.Http2ReadData, requestId, 0, 16));
+        Assert.Equal(InvalidId, Call(ctx, Http2Exports.Http2ReadData, 0x7FFF_FFFF, first, 16));
+        Assert.Equal(BeforeSend, Call(ctx, Http2Exports.Http2WaitAsync, requestId, first));
+        Assert.Equal(InvalidId, Call(ctx, Http2Exports.Http2WaitAsync, 0x7FFF_FFFF, first));
+    }
+
+    [Fact]
+    public void AbortRequest_MakesLaterCallsReportTheAbortUntilTheRequestIsDeleted()
+    {
+        var (memory, ctx, templateId) = CreateTemplate();
+        var requestId = CreateRequest(memory, ctx, templateId);
+
+        Assert.Equal(0, Call(ctx, Http2Exports.Http2AbortRequest, requestId));
+        Assert.Equal(Aborted, Call(ctx, Http2Exports.Http2SendRequest, requestId));
+        Assert.Equal(Aborted, Call(ctx, Http2Exports.Http2SendRequestAsync, requestId));
+        Assert.Equal(Aborted, Call(ctx, Http2Exports.Http2WaitAsync, requestId));
+        Assert.Equal(Aborted, Call(ctx, Http2Exports.Http2ReadData, requestId, MemoryBase + 0x400, 16));
+
+        Assert.Equal(0, Call(ctx, Http2Exports.Http2DeleteRequest, requestId));
+        Assert.Equal(InvalidId, Call(ctx, Http2Exports.Http2AbortRequest, requestId));
+        Assert.Equal(InvalidId, Call(ctx, Http2Exports.Http2AbortRequest, templateId));
+    }
+
+    [Fact]
+    public void RemoveRequestHeader_DropsEveryHeaderOfThatName()
+    {
+        var (memory, ctx, templateId) = CreateTemplate();
+        var requestId = CreateRequest(memory, ctx, templateId);
+        var accept = memory.WriteCString(MemoryBase + 0x500, "Accept");
+        var acceptLowerCase = memory.WriteCString(MemoryBase + 0x520, "accept");
+        var other = memory.WriteCString(MemoryBase + 0x540, "X-Other");
+        foreach (var name in new[] { accept, other, acceptLowerCase })
+        {
+            Assert.Equal(0, Call(ctx, Http2Exports.Http2AddRequestHeader, requestId, name, name));
+        }
+
+        Assert.Equal(0, Call(ctx, Http2Exports.Http2RemoveRequestHeader, requestId, accept));
+        Assert.Equal("X-Other", Assert.Single(Http2Exports.GetRequestHeadersForTests(requestId)).Name);
+        Assert.Equal(NullPointer, Call(ctx, Http2Exports.Http2RemoveRequestHeader, requestId, 0));
+        Assert.Equal(InvalidId, Call(ctx, Http2Exports.Http2RemoveRequestHeader, 0x7FFF_FFFF, accept));
+    }
+
+    [Fact]
+    public void DeleteCookieBox_DetachesItsUsersAndForgetsTheId()
+    {
+        var (memory, ctx, templateId) = CreateTemplate();
+        var cookieBoxId = Http2Exports.Http2CreateCookieBox(ctx);
+        Assert.Equal(0, Call(ctx, Http2Exports.Http2SetCookieBox, templateId, (ulong)cookieBoxId));
+        var requestId = CreateRequest(memory, ctx, templateId);
+        Assert.Equal(0, Call(ctx, Http2Exports.Http2CookieFlush, cookieBoxId));
+
+        Assert.Equal(0, Call(ctx, Http2Exports.Http2DeleteCookieBox, cookieBoxId));
+        foreach (var id in new[] { templateId, requestId })
+        {
+            Assert.True(Http2Exports.TryGetOptionsForTests(id, out var options));
+            Assert.Equal(0, options.CookieBoxId);
+        }
+
+        Assert.Equal(InvalidId, Call(ctx, Http2Exports.Http2DeleteCookieBox, cookieBoxId));
+        Assert.Equal(InvalidId, Call(ctx, Http2Exports.Http2CookieFlush, cookieBoxId));
+        Assert.Equal(InvalidId, Call(ctx, Http2Exports.Http2SetCookieBox, templateId, (ulong)cookieBoxId));
+    }
+
+    [Fact]
+    public void SetResolveRetry_AcceptsTemplatesAndRequestsOnly()
+    {
+        var (memory, ctx, templateId) = CreateTemplate();
+        var requestId = CreateRequest(memory, ctx, templateId);
+        Assert.Equal(0, Call(ctx, Http2Exports.Http2SetResolveRetry, templateId, 4));
+        Assert.Equal(0, Call(ctx, Http2Exports.Http2SetResolveRetry, requestId, 0));
+        Assert.Equal(InvalidValue, Call(ctx, Http2Exports.Http2SetResolveRetry, requestId, uint.MaxValue));
+        Assert.Equal(InvalidId, Call(ctx, Http2Exports.Http2SetResolveRetry, 0x7FFF_FFFF, 4));
+    }
+
     [Theory]
     [InlineData("B37SruheQ5Y", "sceHttp2SslDisableOption")]
     [InlineData("EWcwMpbr5F8", "sceHttp2SslEnableOption")]
@@ -348,6 +459,17 @@ public sealed class Http2ExportsTests
     [InlineData("jjFahkBPCYs", "sceHttp2SetAuthEnabled")]
     [InlineData("nrPfOE8TQu0", "sceHttp2AddRequestHeader")]
     [InlineData("YrWX+DhPHQY", "sceHttp2SetSslCallback")]
+    [InlineData("IZ-qjhRqvjk", "sceHttp2AbortRequest")]
+    [InlineData("9XYJwCf3lEA", "sceHttp2GetStatusCode")]
+    [InlineData("o0DBQpFE13o", "sceHttp2GetResponseContentLength")]
+    [InlineData("-rdXUi2XW90", "sceHttp2GetAllResponseHeaders")]
+    [InlineData("QygCNNmbGss", "sceHttp2ReadData")]
+    [InlineData("bGN-6zbo7ms", "sceHttp2ReadDataAsync")]
+    [InlineData("MOp-AUhdfi8", "sceHttp2WaitAsync")]
+    [InlineData("jHdP0CS4ZlA", "sceHttp2RemoveRequestHeader")]
+    [InlineData("O9ync3F-JVI", "sceHttp2DeleteCookieBox")]
+    [InlineData("5VlQSzXW-SQ", "sceHttp2CookieFlush")]
+    [InlineData("Gcjh+CisAZM", "sceHttp2SetResolveRetry")]
     public void CompatibilityExports_RegisterPs5Nids(string nid, string name)
     {
         var manager = new ModuleManager();
@@ -356,6 +478,15 @@ public sealed class Http2ExportsTests
         Assert.True(manager.TryGetExport(nid, out var export));
         Assert.Equal(name, export.Name);
         Assert.Equal("libSceHttp2", export.LibraryName);
+    }
+
+    private static int Call(CpuContext ctx, Func<CpuContext, int> export, int id, ulong second = 0, ulong third = 0)
+    {
+        ctx[CpuRegister.Rdi] = unchecked((uint)id);
+        ctx[CpuRegister.Rsi] = second;
+        ctx[CpuRegister.Rdx] = third;
+        ctx[CpuRegister.Rcx] = 0;
+        return export(ctx);
     }
 
     private static (FakeCpuMemory Memory, CpuContext Context, int TemplateId) CreateTemplate()

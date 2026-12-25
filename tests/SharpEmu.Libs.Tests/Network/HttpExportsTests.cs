@@ -55,6 +55,22 @@ public sealed class HttpExportsTests
         Assert.Equal(0, Call(HttpExports.HttpTerm, (ulong)context));
     }
 
+    [Fact]
+    public void MemoryPoolStatsReportTheContextPool()
+    {
+        var context = Call(HttpExports.HttpInit, 1, 0, 0x10000);
+        Assert.Equal(0, Call(HttpExports.HttpGetMemoryPoolStats, (ulong)context, MemoryBase));
+        Assert.True(_ctx.TryReadUInt64(MemoryBase, out var poolSize));
+        Assert.Equal(0x10000UL, poolSize);
+        Assert.Equal(unchecked((int)0x804311FE), Call(HttpExports.HttpGetMemoryPoolStats, (ulong)context, 0));
+
+        // A second context keeps the library initialized, so the first one's id is unknown rather than too early.
+        var other = Call(HttpExports.HttpInit, 1, 0, 0x4000);
+        Assert.Equal(0, Call(HttpExports.HttpTerm, (ulong)context));
+        Assert.Equal(InvalidId, Call(HttpExports.HttpGetMemoryPoolStats, (ulong)context, MemoryBase));
+        Assert.Equal(0, Call(HttpExports.HttpTerm, (ulong)other));
+    }
+
     private int Call(Func<CpuContext, int> export, params ulong[] arguments)
     {
         CpuRegister[] registers = [CpuRegister.Rdi, CpuRegister.Rsi, CpuRegister.Rdx, CpuRegister.Rcx, CpuRegister.R8];

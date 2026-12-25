@@ -472,6 +472,13 @@ public static class SystemServiceExports
         LibraryName = "libSceSystemService")]
     public static int SystemServiceDisableMediaPlay(CpuContext ctx) => ctx.SetReturn(0);
 
+    [SysAbiExport(
+        Nid = "uInYhy7xa+U",
+        ExportName = "sceSystemServiceReenableMediaPlay",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceSystemService")]
+    public static int SystemServiceReenableMediaPlay(CpuContext ctx) => ctx.SetReturn(0);
+
     // Host-sourced settings. kyty hardcodes UTC+3 / DD.MM.YYYY / 24h and anyps5 UTC / DD.MM.YYYY /
     // 24h; deriving them from the host is the more sensible default.
     internal static int GetHostTimeZoneMinutes()
