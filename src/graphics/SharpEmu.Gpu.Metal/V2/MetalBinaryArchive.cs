@@ -290,6 +290,10 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     /// <summary>How long a disposed archive's writer still writes queued captures; for tests.</summary>
     internal TimeSpan DrainLimit { get; set; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>How long new pipelines wait before a segment is written without being asked for; tests that count writes
+    /// turn it off, as a slow machine takes longer than <see cref="FlushInterval"/> between two captures.</summary>
+    internal TimeSpan PeriodicFlush { get; set; } = FlushInterval;
+
     /// <summary>Called with the target path on the serializing thread before each serialization, for tests.</summary>
     internal Action<string>? BeforeSerialize { get; set; }
 
@@ -998,7 +1002,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
 
                 if (_segmentDirty != 0 &&
                     (_segmentDirty >= FlushThreshold() ||
-                     Stopwatch.GetElapsedTime(_lastFlushTicks) >= FlushInterval))
+                     Stopwatch.GetElapsedTime(_lastFlushTicks) >= PeriodicFlush))
                 {
                     using (MetalAutoreleasePool.Enter())
                     {
