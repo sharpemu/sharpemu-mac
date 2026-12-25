@@ -414,6 +414,11 @@ internal sealed partial class MetalRenderHost
             return "coverage";
         }
 
+        if (BlendsWithSecondSource(description.StaticParameters))
+        {
+            return "dual-source";
+        }
+
         if (JoinExcludedPixelPrograms.Count != 0 && description.PixelStage is { } pixelStage &&
             JoinExcludedPixelPrograms.Contains(pixelStage.Hash))
         {

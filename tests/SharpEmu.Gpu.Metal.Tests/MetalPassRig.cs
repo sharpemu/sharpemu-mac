@@ -109,11 +109,12 @@ internal sealed unsafe class MetalPassRig : IDisposable
     /// With <paramref name="layer"/> the vertex program writes that render target array index.
     /// <paramref name="fetchedPosition"/> marks both programs as a full-screen pass whose positions the
     /// host reads itself from what <see cref="Draw"/> says the draw fetches.
+    /// <paramref name="secondSourceAlpha"/>, an MSL float, is the alpha of a second blend source that output 0 blends with.
     public PipelineHandle Pipeline(
         GpuFormat[] formats, string[] outputs, float left = -1f, float right = 1f, bool knownPositions = false, bool mesh = false,
-        string? discardWhen = null, uint? layer = null, Gen5MslVertexPosition? fetchedPosition = null) =>
+        string? discardWhen = null, uint? layer = null, Gen5MslVertexPosition? fetchedPosition = null, string? secondSourceAlpha = null) =>
         Host.CreateGraphicsPipeline(PipelineDescription(formats, outputs, left, right, knownPositions, mesh, discardWhen, layer,
-            fetchedPosition: fetchedPosition));
+            fetchedPosition: fetchedPosition, secondSourceAlpha: secondSourceAlpha));
 
     /// <summary>The description <see cref="Pipeline"/> creates, with its programs' modules made;
     /// <paramref name="meshProgram"/> is a mesh function gen5_ms to draw with instead of the quad's. With
@@ -122,7 +123,7 @@ internal sealed unsafe class MetalPassRig : IDisposable
         GpuFormat[] formats, string[] outputs, float left = -1f, float right = 1f, bool knownPositions = false, bool mesh = false,
         string? discardWhen = null, uint? layer = null, (string Source, Gen5MslMeshInfo Info)? meshProgram = null,
         Gen5MslVertexPosition? fetchedPosition = null, PixelInputInfo? pixelInfo = null, bool readsPrimitiveId = false,
-        GraphicsPipelineDescription? vertexOf = null)
+        GraphicsPipelineDescription? vertexOf = null, string? secondSourceAlpha = null)
     {
         var overwrites = knownPositions || fetchedPosition is not null;
         mesh |= meshProgram is not null;
@@ -193,6 +194,12 @@ internal sealed unsafe class MetalPassRig : IDisposable
             assigns.Append(CultureInfo.InvariantCulture, $"    o.c{index} = {type}({outputs[index]});\n");
         }
 
+        if (secondSourceAlpha is not null)
+        {
+            fields.Append("    float4 second [[color(0), index(1)]];\n");
+            assigns.Append(CultureInfo.InvariantCulture, $"    o.second = float4({secondSourceAlpha});\n");
+        }
+
         var pixelSource = $$"""
             #include <metal_stdlib>
             using namespace metal;
@@ -252,6 +259,14 @@ internal sealed unsafe class MetalPassRig : IDisposable
         {
             parameters.SetColorMask(index, 0xF);
             rendering.ColorFormats[index] = formats[index];
+        }
+
+        if (secondSourceAlpha is not null)
+        {
+            // CB_BLEND SRC1_ALPHA and ONE_MINUS_SRC1_ALPHA.
+            parameters.SetBlendEnable(0, true);
+            parameters.SetColorSourceBlend(0, 17);
+            parameters.SetColorDestinationBlend(0, 18);
         }
 
         var description = new GraphicsPipelineDescription
