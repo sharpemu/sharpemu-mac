@@ -182,7 +182,8 @@ Details are in [Performance display](../performance-overlay.md).
 - A game that fails one of its own checks runs `int 0x41`, which ends it on a
   PS5. SharpEmu skips the break and logs the call chain and the last imports that
   returned an error; 4096 breaks at one place within 10 seconds end the game with
-  the full report. `SHARPEMU_IGNORE_INT41=0` ends it at the first one.
+  the full report. `SHARPEMU_IGNORE_INT41=0` ends it at the first one,
+  `SHARPEMU_IGNORE_INT41=always` never does.
 - Everything diagnostic goes under `user/logs/` in the data root
   (`~/Library/Application Support/SharpEmu/user/logs` for the app bundle):
   run logs, `gui-crash.log`, and the subfolders `videoout`, `shader-dumps`,

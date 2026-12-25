@@ -1515,6 +1515,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 		var ignoreGuestInt41Env = Environment.GetEnvironmentVariable("SHARPEMU_IGNORE_INT41");
 		_ignoreGuestInt41 = !string.Equals(ignoreGuestInt41Env, "0", StringComparison.Ordinal) &&
 			!string.Equals(ignoreGuestInt41Env, "false", StringComparison.OrdinalIgnoreCase);
+		_ignoreGuestInt41WithoutLimit = string.Equals(ignoreGuestInt41Env, "always", StringComparison.OrdinalIgnoreCase);
 		_guestBreaks.Clear();
 		_failedImports.Clear();
 		_logGuestThreads = string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_LOG_GUEST_THREADS"), "1", StringComparison.Ordinal);

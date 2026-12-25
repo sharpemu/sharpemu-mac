@@ -23,6 +23,7 @@ public sealed partial class DirectExecutionBackend
 	private readonly GuestBreakSites _guestBreaks = new();
 	private readonly FailedImportLog _failedImports = new();
 	private bool _ignoreGuestInt41;
+	private bool _ignoreGuestInt41WithoutLimit;
 
 	// A general-protection fault carries no address. Windows reports one as an access to all ones and the POSIX fault
 	// bridges do the same for a software interrupt; a page fault carries the data address instead. Where the platform
@@ -52,11 +53,11 @@ public sealed partial class DirectExecutionBackend
 
 		var rbp = ReadCtxU64(contextRecord, 160);
 		var trap = _guestBreaks.Record(rip, ReadGuestReturnAddress(rbp), Stopwatch.GetTimestamp());
-		if (trap.Stuck)
+		if (trap.Stuck && !_ignoreGuestInt41WithoutLimit)
 		{
 			Console.Error.WriteLine(
 				$"[LOADER][FATAL] The game ran int 0x41 at {FormatGuestCodeAddress(rip)} {trap.Count} times, the last ones within " +
-				$"{trap.Elapsed.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture)} s. It is stuck on its own failed check, where a PS5 would have ended it the first time. It ends here.");
+				$"{trap.Elapsed.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture)} s. It is stuck on its own failed check, where a PS5 would have ended it the first time. It ends here (SHARPEMU_IGNORE_INT41=always goes on).");
 			Console.Error.Flush();
 			return false;
 		}

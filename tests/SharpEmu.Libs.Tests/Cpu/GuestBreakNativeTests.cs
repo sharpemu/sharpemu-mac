@@ -80,6 +80,22 @@ public sealed class GuestBreakNativeTests
     }
 
     [Fact]
+    public async Task WithoutALimitTheGameGoesOn()
+    {
+        if (!IsSupportedHost) return;
+        if (!IsWorker)
+        {
+            var (exitCode, outcome, output) = await RunWorker(nameof(WithoutALimitTheGameGoesOn));
+            Assert.True(exitCode == 0 && outcome == $"{Returned}: ", output);
+            Assert.Single(Matches(output, " again, 4096 times so far."));
+            return;
+        }
+
+        Environment.SetEnvironmentVariable("SHARPEMU_IGNORE_INT41", "always");
+        CallInWorker(0x41, GuestBreakSites.MaxTrapsPerWindow + 100);
+    }
+
+    [Fact]
     public async Task WithTheSkipOffTheFirstBreakEndsTheGame()
     {
         if (!IsSupportedHost) return;
