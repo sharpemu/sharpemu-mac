@@ -25,6 +25,9 @@ internal interface IMetalImageCacheOwner
     // The newest submission the GPU has finished.
     ulong CompletedSerial { get; }
 
+    // The guest is about to unmap the range: what the host still owes its bytes lands first (MetalRenderHost.GuestUnmap.cs).
+    void BeforeGuestUnmap(ulong address, ulong size) { }
+
     // Ends any open encoder and hands over the command buffer being recorded.
     IMetalSubmissionContext BeginTransfer(MetalTransferCause cause);
 

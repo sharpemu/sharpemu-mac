@@ -1257,6 +1257,43 @@ internal sealed class MetalGpuWriteRanges
     }
 
     /// <summary>
+    /// The newest write with a known range (a record or a label, not a store that could land anywhere) over the bytes that
+    /// the GPU has not finished; serial 0 when there is none.
+    /// </summary>
+    public (ulong Serial, ulong Start, ulong End, MetalGpuWriteOrigin Origin) PendingKnownWrite(ulong address, ulong size, ulong completed)
+    {
+        Retire(completed);
+        (ulong Serial, ulong Start, ulong End, MetalGpuWriteOrigin Origin) newest = default;
+        if (size == 0 || address > ulong.MaxValue - size)
+        {
+            return newest;
+        }
+
+        var end = address + size;
+        var records = RecordsMayCover(address, end) ? _count : 0;
+        for (var index = 0; index < records; index++)
+        {
+            ref var record = ref _records[index];
+            if (record.Serial > completed && record.Serial > newest.Serial && record.End > address && record.Start < end)
+            {
+                newest = (record.Serial, record.Start, record.End, record.Origin);
+            }
+        }
+
+        var labels = LabelPagesMayCover(address, end) ? _labelCount : 0;
+        for (var index = 0; index < labels; index++)
+        {
+            ref var label = ref _labels[index];
+            if (label.Serial > completed && label.Serial > newest.Serial && label.End > address && label.Start < end)
+            {
+                newest = (label.Serial, label.Start, label.End, label.Origin);
+            }
+        }
+
+        return newest;
+    }
+
+    /// <summary>
     /// A write fence with this value is encoded after every write recorded so far in
     /// <paramref name="serial"/>: each of its records without a fence takes this one. Labels and
     /// unbounded writes keep waiting for the serial, and so does a record over bytes a write the caller still

@@ -1831,7 +1831,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             using (SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(
                 SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.CommandCpBookkeeping))
             {
+                _ringValue = sourceIsFinal ? RingValueOf(in copy) : null;
                 NoteHeldCopyWrite(copy.GuestAddress, (ulong)copy.Bytes, origin);
+                _ringValue = null;
             }
 
             _pendingLabelWrites++;

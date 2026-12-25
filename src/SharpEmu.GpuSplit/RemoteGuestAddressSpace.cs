@@ -139,6 +139,11 @@ internal sealed unsafe class RemoteGuestAddressSpace :
             return false;
         }
 
+        if (GpuWriteRing.KeepsHostStores)
+        {
+            GpuWriteRing.RecordHostStore(virtualAddress, source);
+        }
+
         GuestGpuMemoryHook.MarkCpuWrite(virtualAddress, size);
         bool written;
         fixed (byte* bytes = source)

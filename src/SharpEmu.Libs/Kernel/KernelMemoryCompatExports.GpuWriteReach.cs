@@ -25,6 +25,77 @@ public static partial class KernelMemoryCompatExports
     }
 
     /// <summary>
+    /// For a fault report: the mapping an address lies in, its protection, its direct memory and whether a GPU store may reach
+    /// it under the guest's own protections. The faulting thread may hold up the lock's owner, so it is only tried for.
+    /// </summary>
+    public static string DescribeMappingForFault(ulong address)
+    {
+        if (!Monitor.TryEnter(_memoryGate, 200))
+        {
+            return "mapping table busy";
+        }
+
+        try
+        {
+            foreach (var region in _mappedRegions.FromAddress(address))
+            {
+                if (region.Address > address)
+                {
+                    break;
+                }
+
+                if (address - region.Address >= region.Length)
+                {
+                    continue;
+                }
+
+                var kind = region.IsReserved ? "reserved" : region.IsPooled ? "pooled" : region.IsDirect ? "direct"
+                    : region.IsFlexible ? "flexible" : "other";
+                return $"mapping=[0x{region.Address:X}, 0x{region.Address + region.Length:X}) kind={kind} prot=0x{region.Protection:X} " +
+                    $"direct=0x{(region.IsDirect ? region.DirectStart + (address - region.Address) : 0):X} type={region.MemoryType} " +
+                    $"name={region.Name ?? "-"} gpu_may_write={MayGpuWriteLocked(address, 1)}";
+            }
+
+            return "no mapping";
+        }
+        finally
+        {
+            Monitor.Exit(_memoryGate);
+        }
+    }
+
+    /// <summary>For a fault report: whether the guest may execute the address, i.e. it is code rather than data.</summary>
+    public static bool IsExecutableForFault(ulong address)
+    {
+        if (!Monitor.TryEnter(_memoryGate, 200))
+        {
+            return false;
+        }
+
+        try
+        {
+            foreach (var region in _mappedRegions.FromAddress(address))
+            {
+                if (region.Address > address)
+                {
+                    break;
+                }
+
+                if (address - region.Address < region.Length)
+                {
+                    return (region.Protection & OrbisProtCpuExec) != 0;
+                }
+            }
+
+            return false;
+        }
+        finally
+        {
+            Monitor.Exit(_memoryGate);
+        }
+    }
+
+    /// <summary>
     /// <see cref="RegionVersion"/> now: pass it to <see cref="MayGpuWriteSince"/> later to ask about every moment from
     /// here on.
     /// </summary>

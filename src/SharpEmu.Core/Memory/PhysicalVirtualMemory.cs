@@ -2889,6 +2889,11 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
     public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source)
     {
         virtualAddress = GuestAddressWindow.ToGuest(virtualAddress);
+        if (GpuWriteRing.KeepsHostStores)
+        {
+            GpuWriteRing.RecordHostStore(virtualAddress, source);
+        }
+
         OrdinaryWriteFailure failure = default;
         GuestSpaceOwner? diagnosticSpace = null;
         try

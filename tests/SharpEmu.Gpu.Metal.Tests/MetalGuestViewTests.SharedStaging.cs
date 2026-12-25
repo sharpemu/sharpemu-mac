@@ -18,7 +18,7 @@ public sealed unsafe partial class MetalGuestViewTests
     private const ulong NodeBytes = 64;
     private const uint FinishedChild = 0x1E;
 
-    // one title's BVH refit (0xFB51A489D861EB4A): a node's word 3 holds its parent link over the count of
+    // One title's BVH refit (0xFB51A489D861EB4A): a node's word 3 holds its parent link over the count of
     // children not done yet. One buffer, 12 bytes into the nodes, counts it down; the last child stores the node's
     // children over it through the nodes' own buffer.
     private const string FinishNodes = """
@@ -243,6 +243,40 @@ public sealed unsafe partial class MetalGuestViewTests
         {
             Assert.True(Link(node) == CountOf(backing, counts, node), $"count {node}: 0x{CountOf(backing, counts, node):X8}");
         }
+    }
+
+    // The guest unmaps memory a copy the GPU has not run yet writes: the copy lands before the views go. Left alone (the
+    // switch off) it is still owed, and would land in whatever the backing bytes hold by then. Memory beside it waits for nothing.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnUnmapWaitsForWritesStillOwedToItsBytes(bool waits)
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var backing = new ShmScatteredBacking(BackingBytes, ViewBytes);
+        backing.FillAliasPattern(0x9E3779B1u);
+        using var rig = new HostRig(Device.Value, backing);
+        var host = rig.Host;
+        host.UnmapWait = waits;
+        const ulong piece = ShmScatteredBacking.Piece;
+        var address = backing.Base + (20 * piece);
+        var before = host.UnmapCounts;
+        host.CopyGuestMemory(address + 256, backing.Base + (70 * piece), 4096, allowHost: false);
+        var serial = host.SubmissionSerial;
+        var owner = (IMetalImageCacheOwner)host;
+
+        owner.BeforeGuestUnmap(address + (4 * piece), piece);
+        Assert.Equal((before.Seen + 1, before.Owed, before.Waited), host.UnmapCounts);
+        Assert.Equal(serial, host.SubmissionSerial);
+
+        owner.BeforeGuestUnmap(address, piece);
+        Assert.Equal((before.Seen + 2, before.Owed + 1, before.Waited + (waits ? 1 : 0)), host.UnmapCounts);
+        Assert.Equal(waits, host.CompletedSerial >= serial);
+        host.FlushAndWaitForGpu();
     }
 
     // name: bindings (start, size, w or r) -> the spans.

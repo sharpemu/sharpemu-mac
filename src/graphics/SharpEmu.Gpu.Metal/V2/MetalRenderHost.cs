@@ -791,6 +791,12 @@ internal sealed partial class MetalRenderHost :
             SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.CommandFlush);
         // An upload left for a pass is made before the buffer it belongs in is committed.
         _imageCache.DrainDeferredRefreshes();
+        if (SharpEmu.HLE.GpuWriteRing.Enabled && _commandBuffer != 0)
+        {
+            var landing = _submissionSerial;
+            _completions.Enqueue(landing, () => SharpEmu.HLE.GpuWriteRing.NoteCompleted(landing));
+        }
+
         var reason = why == MetalFlushCause.Stream && _streamCommitReason is { } streamReason
             ? streamReason
             : FlushReasonName(why);
@@ -1734,9 +1740,18 @@ internal sealed partial class MetalRenderHost :
         {
             // Producer strings by reference: the transfer's label, or the draw/dispatch's kind and label.
             var transfer = origin is MetalGpuWriteOrigin.Fill or MetalGpuWriteOrigin.Copy or MetalGpuWriteOrigin.ImageWriteback;
-            SharpEmu.HLE.GpuWriteRing.Record(
-                address, size, SubmissionSerial, MetalGpuWriteOrigins.RingKinds[(int)origin],
-                transfer ? _lastTransferLabel : _lastWorkKind, transfer ? null : _lastWorkLabel);
+            if (_ringValue is { } value && size <= sizeof(ulong))
+            {
+                SharpEmu.HLE.GpuWriteRing.RecordValue(
+                    address, size, SubmissionSerial, MetalGpuWriteOrigins.RingKinds[(int)origin],
+                    transfer ? _lastTransferLabel : _lastWorkKind, transfer ? null : _lastWorkLabel, value);
+            }
+            else
+            {
+                SharpEmu.HLE.GpuWriteRing.Record(
+                    address, size, SubmissionSerial, MetalGpuWriteOrigins.RingKinds[(int)origin],
+                    transfer ? _lastTransferLabel : _lastWorkKind, transfer ? null : _lastWorkLabel);
+            }
         }
 
         if (_guard is not null && size != 0)

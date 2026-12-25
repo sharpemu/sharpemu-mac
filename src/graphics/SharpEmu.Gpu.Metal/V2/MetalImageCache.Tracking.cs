@@ -670,6 +670,7 @@ internal sealed partial class MetalImageCache
             return;
         }
 
+        _owner.BeforeGuestUnmap(address, size);
         StagedRanges?.OnUnmap(address, size);
         HeapRecords?.OnGuestStore(address, size);
         _guestMemory.OnGuestUnmap(address, size);
