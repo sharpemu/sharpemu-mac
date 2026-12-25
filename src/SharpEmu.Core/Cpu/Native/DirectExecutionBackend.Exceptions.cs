@@ -926,8 +926,8 @@ public sealed partial class DirectExecutionBackend
 			return;
 		}
 
-		const ulong scanBase = 0x0000000800000000UL;
-		const ulong scanEnd = 0x0000000810000000UL;
+		var scanBase = SharpEmu.HLE.GuestMemoryLayout.ImageBase;
+		var scanEnd = scanBase + 0x10000000UL;
 		const int maxHitsPerTarget = 24;
 
 		Console.Error.WriteLine(

@@ -24,13 +24,24 @@ internal static class RandomPrograms
     private static readonly string[] OtherExceptions =
         ["cmpp", "cmps", "vcmp", "addsub", "vaddsub", "vfmaddsub", "vfmsubadd", "dpp", "vdpp", "rcp", "vrcp", "rsqrt", "vrsqrt", "round", "vround"];
 
+    /// <summary>These look at elements they do not use as well, where the CPU has no alternate floating-point mode.</summary>
+    private static readonly string[] OtherExceptionsWithoutAlternateFloat = ["min", "vmin", "max", "vmax"];
+
+    private const uint InvalidFlag = 0x0001;
+    private const uint DenormalFlag = 0x0002;
+    private const uint UnderflowFlag = 0x0010;
+    private const uint InexactFlag = 0x0020;
+    private const uint FlushOperands = 0x0040;
+    private const uint FlushResults = 0x8000;
+
     public sealed record Case(byte[] Code, Machine Before, RflagsBits Undefined, List<Instruction> Listing);
 
     /// <param name="output">Where the counts go.</param>
     /// <param name="source">The programs.</param>
     /// <param name="ordering">The memory ordering to translate for.</param>
     /// <param name="alternateFloat">
-    /// False translates for a CPU without FEAT_AFP. NaNs then only have to be NaNs in the same places.
+    /// False translates for a CPU without FEAT_AFP, which is also what happens on one. NaNs then only have to be NaNs in
+    /// the same places, and what docs/macos/arm64-execution.md says of those CPUs may be different.
     /// </param>
     public static void Compare(ITestOutputHelper output, IEnumerable<Case> source, MemoryOrdering ordering, bool alternateFloat = true)
     {
@@ -58,6 +69,7 @@ internal static class RandomPrograms
     /// <summary>The programs whose results are not Rosetta's, and what is different.</summary>
     public static List<(int Index, string Difference)> Differences(IReadOnlyList<Case> cases, MemoryOrdering ordering, bool alternateFloat)
     {
+        alternateFloat &= GuestProgram.AlternateFloat;
         var expected = RosettaOracle.Run([.. cases.Select(c => (c.Code, c.Before))]);
         var differences = new List<(int, string)>();
         lock (GuestMemory.Gate)
@@ -65,7 +77,7 @@ internal static class RandomPrograms
             for (var i = 0; i < cases.Count; i++)
             {
                 var (after, exit) = GuestProgram.Translate(cases[i].Code, cases[i].Before, ordering, alternateFloat);
-                var difference = exit != GuestExit.StopAddress ? $"stopped with {exit}" : Difference(cases[i], expected[i], after, !alternateFloat);
+                var difference = exit != GuestExit.StopAddress ? $"stopped with {exit}" : Difference(cases[i], expected[i], after, alternateFloat);
                 if (difference is not null)
                 {
                     differences.Add((i, difference));
@@ -76,7 +88,7 @@ internal static class RandomPrograms
         return differences;
     }
 
-    private static string? Difference(Case program, Machine expected, Machine actual, bool anyNaN)
+    private static string? Difference(Case program, Machine expected, Machine actual, bool alternateFloat)
     {
         var text = new StringBuilder();
         for (var r = 0; r < 16; r++)
@@ -93,10 +105,32 @@ internal static class RandomPrograms
             text.Append($"flags: before {program.Before.Flags:X}, want {expected.Flags & mask:X}, got {actual.Flags & mask:X}. ");
         }
 
-        // Without FEAT_AFP a denormal operand leaves no flag, and min and max look at elements they do not use.
-        if (!anyNaN && expected.Mxcsr != actual.Mxcsr && !program.Listing.Any(HasOtherExceptions))
+        var wanted = expected.Mxcsr;
+        if (!alternateFloat)
         {
-            text.Append($"mxcsr: before {program.Before.Mxcsr:X}, want {expected.Mxcsr:X}, got {actual.Mxcsr:X}. ");
+            // A denormal operand leaves no flag while nothing is flushed.
+            if ((program.Before.Mxcsr & (FlushOperands | FlushResults)) == 0 && (actual.Mxcsr & DenormalFlag) == 0)
+            {
+                wanted &= ~DenormalFlag;
+            }
+
+            // A result that rounds up to the smallest normal number was already too small.
+            if ((wanted & InexactFlag) != 0)
+            {
+                wanted |= actual.Mxcsr & UnderflowFlag;
+            }
+
+            // Zero times infinity is invalid even when a NaN is added to it.
+            if (program.Listing.Any(instruction => Is(instruction, ["vfm", "vfnm"])))
+            {
+                wanted |= actual.Mxcsr & InvalidFlag;
+            }
+        }
+
+        if (wanted != actual.Mxcsr && !program.Listing.Any(HasOtherExceptions) &&
+            (alternateFloat || !program.Listing.Any(HasOtherExceptionsWithoutAlternateFloat)))
+        {
+            text.Append($"mxcsr: before {program.Before.Mxcsr:X}, want {wanted:X}, got {actual.Mxcsr:X}. ");
         }
 
         var at = expected.Data.AsSpan().CommonPrefixLength(actual.Data);
@@ -109,7 +143,7 @@ internal static class RandomPrograms
         {
             var want = expected.Ymm.AsSpan(r * 32, 32);
             var got = actual.Ymm.AsSpan(r * 32, 32);
-            if (!want.SequenceEqual(got) && !(anyNaN && SameButForNaNs(want, got)))
+            if (!want.SequenceEqual(got) && !(!alternateFloat && SameWithoutAlternateFloat(want, got)))
             {
                 text.Append($"ymm{r}: before {Words(program.Before.Ymm.AsSpan(r * 32, 32))}\n      want {Words(want)}\n      got  {Words(got)}. ");
             }
@@ -118,8 +152,13 @@ internal static class RandomPrograms
         return text.Length == 0 ? null : text + SourcesOf(program);
     }
 
-    private static bool HasOtherExceptions(Instruction instruction) => !instruction.IsStringInstruction &&
-        Array.Exists(OtherExceptions, name => instruction.Mnemonic.ToString().StartsWith(name, StringComparison.OrdinalIgnoreCase));
+    private static bool HasOtherExceptions(Instruction instruction) => Is(instruction, OtherExceptions);
+
+    private static bool HasOtherExceptionsWithoutAlternateFloat(Instruction instruction) =>
+        Is(instruction, OtherExceptionsWithoutAlternateFloat);
+
+    private static bool Is(Instruction instruction, string[] names) => !instruction.IsStringInstruction &&
+        Array.Exists(names, name => instruction.Mnemonic.ToString().StartsWith(name, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>For a single instruction, the vector registers and memory it read.</summary>
     private static string SourcesOf(Case program)
@@ -162,23 +201,27 @@ internal static class RandomPrograms
     }
 
     /// <summary>Equal, taken as singles or as doubles, except that any NaN equals any other.</summary>
-    private static bool SameButForNaNs(ReadOnlySpan<byte> want, ReadOnlySpan<byte> got)
+    private static bool SameWithoutAlternateFloat(ReadOnlySpan<byte> want, ReadOnlySpan<byte> got)
     {
         var singles = true;
         for (var n = 0; n < want.Length; n += 4)
         {
             singles &= want.Slice(n, 4).SequenceEqual(got.Slice(n, 4)) ||
-                (float.IsNaN(BitConverter.ToSingle(want[n..])) && float.IsNaN(BitConverter.ToSingle(got[n..])));
+                Same(BitConverter.ToSingle(want[n..]), BitConverter.ToSingle(got[n..]), 1.17549435E-38f);
         }
 
         var doubles = true;
         for (var n = 0; n < want.Length; n += 8)
         {
             doubles &= want.Slice(n, 8).SequenceEqual(got.Slice(n, 8)) ||
-                (double.IsNaN(BitConverter.ToDouble(want[n..])) && double.IsNaN(BitConverter.ToDouble(got[n..])));
+                Same(BitConverter.ToDouble(want[n..]), BitConverter.ToDouble(got[n..]), 2.2250738585072014E-308);
         }
 
         return singles || doubles;
+
+        // Flushed is what was too small before it was rounded, on x86 after.
+        static bool Same<T>(T want, T got, T smallest) where T : System.Numerics.IFloatingPointIeee754<T> =>
+            (T.IsNaN(want) && T.IsNaN(got)) || (T.IsZero(got) && T.Abs(want) == smallest && T.IsNegative(got) == T.IsNegative(want));
     }
 
     private static uint Rflags(RflagsBits bits) =>

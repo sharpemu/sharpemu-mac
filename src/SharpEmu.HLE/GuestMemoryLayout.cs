@@ -18,6 +18,25 @@ public static class GuestMemoryLayout
     public const ulong AllocatorArenaAddress = 0x00006000_0000_0000;
     public const ulong AllocatorArenaBytes = 0x2000_0000;
 
+    // Where the console loads a PS5 program; its modules follow, all within one 4 GiB area.
+    public const ulong ConsoleImageBase = 0x8_0000_0000;
+    public const ulong ImageAreaBytes = 0x1_0000_0000;
+
+    /// <summary>
+    /// Where this process loads a PS5 program. PS5 programs are position independent, so a host that needs the
+    /// console's addresses for itself gives them others (<see cref="MoveImages"/>).
+    /// </summary>
+    public static ulong ImageBase { get; private set; } = ConsoleImageBase;
+
+    /// <summary>
+    /// Whether the addresses below the application area are the guest's. They are not on a host that has its own memory
+    /// among them; the kernel then places a title's mappings above the host's instead of between them.
+    /// </summary>
+    public static bool LowAddressesAreGuests => ImageBase == ConsoleImageBase;
+
+    /// <summary>Called by the host at start-up, before a program is loaded, when it keeps the low addresses.</summary>
+    public static void MoveImages(ulong imageBase) => ImageBase = imageBase;
+
     // The PS5 application area, where a title's mappings and reservations live.
     public const ulong UserAreaStart = 0x10_0000_0000;
     public const ulong UserAreaEnd = 0xFC_0000_0000;

@@ -851,7 +851,7 @@ public sealed partial class BlockedWindowExecutionTests
             // something else.
             const int LeastPages = 100;
             var budget = TimeSpan.FromSeconds(45);
-            const ulong Code = 0xA_0000_0000;
+            var Code = ProgramAddresses.Beside(0xA_0000_0000);
             var window = guest.MapFixed(0x12_0000_0000, 0x10000);
             var image = new byte[(Pages + 1) * PageBytes];
             for (var page = 1; page <= Pages; page++)
@@ -972,7 +972,9 @@ public sealed partial class BlockedWindowExecutionTests
             })).ToArray();
             Array.ForEach(runners, static runner => runner.Start());
             var choices = new System.Random(99);
-            for (var write = 0; write < Writes; write++)
+            // On a loaded machine the runners may hardly be scheduled during the first writes: it goes on until they have run.
+            var limit = System.Diagnostics.Stopwatch.StartNew();
+            for (var write = 0; write < Writes || (Volatile.Read(ref checkedRuns) <= Writes && limit.Elapsed < TimeSpan.FromSeconds(60)); write++)
             {
                 var index = choices.Next(Functions);
                 var value = choices.Next(256);
@@ -1599,7 +1601,7 @@ public sealed partial class BlockedWindowExecutionTests
     public Task GuestMemoryWritesCodeToAPageThatIsClosedBehindItsRecordedProtection() =>
         InWorker(nameof(GuestMemoryWritesCodeToAPageThatIsClosedBehindItsRecordedProtection), guest =>
         {
-            const ulong Code = 0xB_0000_0000;
+            var Code = ProgramAddresses.Beside(0xB_0000_0000);
             const int ReadAndExecute = 5, Bytes = 0x5000;
             foreach (var (address, flags) in new[]
             {
@@ -1663,7 +1665,9 @@ public sealed partial class BlockedWindowExecutionTests
             Console.SetError(report);
             Array.ForEach(runners, static runner => runner.Start());
             var choices = new System.Random(99);
-            for (var write = 0; write < Writes; write++)
+            // On a loaded machine the runners may hardly be scheduled during the first writes: it goes on until they have run.
+            var limit = System.Diagnostics.Stopwatch.StartNew();
+            for (var write = 0; write < Writes || (Volatile.Read(ref runs) <= Writes && limit.Elapsed < TimeSpan.FromSeconds(60)); write++)
             {
                 var index = choices.Next(Functions);
                 var value = choices.Next(256);
@@ -2319,7 +2323,7 @@ public sealed partial class BlockedWindowExecutionTests
                 }));
             _context = new CpuContext(new TrackedCpuMemory(_kernel.Memory), Generation.Gen5);
             // One allocation: the code and, out of its pages, the state it reaches relative to RIP.
-            _code = (ulong)HostMemory.Alloc((void*)0x9_0000_0000, CodeBytes, HostMemory.MEM_RESERVE | HostMemory.MEM_COMMIT, HostMemory.PAGE_EXECUTE_READWRITE);
+            _code = (ulong)HostMemory.Alloc((void*)ProgramAddresses.Beside(0x9_0000_0000), CodeBytes, HostMemory.MEM_RESERVE | HostMemory.MEM_COMMIT, HostMemory.PAGE_EXECUTE_READWRITE);
             Assert.NotEqual(0UL, _code);
             _state = _code + CodeBytes - 0x10000;
             Assert.True(HostMemory.Protect((void*)_code, CodeBytes - 0x10000, HostMemory.PAGE_EXECUTE_READ, out _));

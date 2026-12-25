@@ -21,6 +21,17 @@ public sealed class VectorDifferentialTests(ITestOutputHelper output)
 
     private static Code[] Exact() => [.. Forms(true).Where(f => !IsEstimate(f))];
 
+    /// <summary>
+    /// The instructions whose NaN results ARM64 gives another sign or payload without its alternate floating-point mode
+    /// (M1 to M3). Compared alone that is one register; in a sequence every later instruction carries it on.
+    /// </summary>
+    private static bool MakesNaNs(Code code)
+    {
+        var name = code.Mnemonic().ToString().ToLowerInvariant();
+        name = name.StartsWith('v') ? name[1..] : name;
+        return Array.Exists(["add", "sub", "mul", "div", "sqrt", "min", "max", "hadd", "hsub", "dpp", "fm", "fnm", "round"], name.StartsWith);
+    }
+
     [Fact]
     public void TheTestedFormsAreTheExpectedOnes()
     {
@@ -41,7 +52,10 @@ public sealed class VectorDifferentialTests(ITestOutputHelper output)
     public void EachFormAloneMatchesRosettaWithoutAlternateFloat() =>
         Compare(output, Exact().SelectMany(code => Build(code, 20, 1, vectors: true)), MemoryOrdering.Hardware, false);
 
-    /// <summary>Vector and integer instructions mixed, so flags, masks and moves meet their users.</summary>
+    /// <summary>
+    /// Vector and integer instructions mixed, so flags, masks and moves meet their users. Without arithmetic where its NaNs
+    /// are different: <see cref="EachFormAloneMatchesRosetta"/> covers that.
+    /// </summary>
     [OracleFact]
     public void SequencesMatchRosetta() => Compare(output, Sequences(3000, 7), MemoryOrdering.Hardware);
 
@@ -51,7 +65,7 @@ public sealed class VectorDifferentialTests(ITestOutputHelper output)
     private static IEnumerable<Case> Sequences(int count, int seed)
     {
         var random = new Random(seed);
-        var vectors = Exact();
+        var vectors = GuestProgram.AlternateFloat ? Exact() : [.. Exact().Where(form => !MakesNaNs(form))];
         var integers = Forms(false).ToArray();
         var pool = vectors.Concat(Enumerable.Range(0, vectors.Length / 3).Select(_ => integers[random.Next(integers.Length)])).ToArray();
         return Enumerable.Range(0, count)
@@ -358,6 +372,69 @@ public sealed class VectorDifferentialTests(ITestOutputHelper output)
                 Assert.Equal(0x5FA0u, BitConverter.ToUInt32(after.Data, 8));
                 Assert.Equal(0x5FA4u, BitConverter.ToUInt32(after.Data, 12));
                 Assert.Equal(0x5FA4u, after.Mxcsr);
+            }
+        }
+    }
+
+    /// <summary>x86 reports a result that FTZ makes zero as underflow and as inexact, ARM64 as underflow alone.</summary>
+    [NativeFact]
+    public void AFlushedResultIsInexact()
+    {
+        var code = ControlFlowTests.Assemble(a =>
+        {
+            a.ldmxcsr(__dword_ptr[r15]);
+            a.mulss(xmm0, xmm0);
+            a.stmxcsr(__dword_ptr[r15 + 4]);
+        });
+        var before = new Machine();
+        before.Gpr[15] = GuestMemory.Data;
+        foreach (var alternateFloat in new[] { true, false })
+        {
+            // The second time underflow is there from before, which says nothing about the first result.
+            foreach (var (mxcsr, factor, expected) in new[] { (0x9FC0u, 1e-30f, 0x9FF0u), (0x9FD0u, 1f, 0x9FD0u) })
+            {
+                BitConverter.TryWriteBytes(before.Data, mxcsr);
+                BitConverter.TryWriteBytes(before.Ymm, factor);
+                lock (GuestMemory.Gate)
+                {
+                    var (after, exit) = GuestProgram.Translate(code, before, MemoryOrdering.Hardware, alternateFloat);
+                    Assert.Equal(GuestExit.StopAddress, exit);
+                    Assert.Equal(expected, BitConverter.ToUInt32(after.Data, 4));
+                    Assert.Equal(expected, after.Mxcsr);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// x86 reports no denormal operand that DAZ makes zero, and ARM64 has a flag for just that. A flag that was set before
+    /// stays set.
+    /// </summary>
+    [NativeTheory]
+    [InlineData(0x1FC0u, 0x1FC0u)] // DAZ: none.
+    [InlineData(0x1FC2u, 0x1FC2u)] // DAZ, and the flag from before.
+    [InlineData(0x9FC0u, 0x9FC0u)] // DAZ and FTZ, as games run.
+    [InlineData(0x9F80u, 0x9F82u)] // FTZ alone: the operand counts.
+    public void AFlushedOperandIsNotReported(uint mxcsr, uint expected)
+    {
+        var code = ControlFlowTests.Assemble(a =>
+        {
+            a.ldmxcsr(__dword_ptr[r15]);
+            a.ucomiss(xmm0, xmm1);
+            a.stmxcsr(__dword_ptr[r15 + 4]);
+        });
+        var before = new Machine();
+        before.Gpr[15] = GuestMemory.Data;
+        BitConverter.TryWriteBytes(before.Data, mxcsr);
+        BitConverter.TryWriteBytes(before.Ymm, 1u); // The smallest denormal.
+        foreach (var alternateFloat in new[] { true, false })
+        {
+            lock (GuestMemory.Gate)
+            {
+                var (after, exit) = GuestProgram.Translate(code, before, MemoryOrdering.Hardware, alternateFloat);
+                Assert.Equal(GuestExit.StopAddress, exit);
+                Assert.Equal(expected, BitConverter.ToUInt32(after.Data, 4));
+                Assert.Equal(expected, after.Mxcsr);
             }
         }
     }

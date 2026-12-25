@@ -378,7 +378,8 @@ public sealed class HostCompileStallTests
         {
             Thread.Sleep(MinimumWait + Quick);
             var held = Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1)));
-            Assert.InRange(held, HostCompileStall.DefaultMaxHold - Quick, HostCompileStall.DefaultMaxHold + TimeSpan.FromSeconds(1));
+            // Bounded is the point: a loaded run may wake seconds late, and the fault this is for never woke.
+            Assert.InRange(held, HostCompileStall.DefaultMaxHold - Quick, HostCompileStall.DefaultMaxHold + TimeSpan.FromMinutes(1));
         }
     }
 

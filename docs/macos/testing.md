@@ -75,6 +75,7 @@ Variables for the conformance suite, the throughput tests and the ARM64 translat
 
 | Variable | Effect |
 | --- | --- |
+| `SHARPEMU_TEST_ALTERNATE_FLOAT=0` | Runs the translator's tests as on a CPU without FEAT_AFP (M1 to M3). |
 | `SHARPEMU_TEST_GUEST_ELF=<path>` | Compares the translator with Rosetta on the code of this decrypted ELF. |
 | `SHARPEMU_TEST_GUEST_RANGE=<start>-<end>` | Only the code between these two hexadecimal addresses. |
 | `SHARPEMU_CONFORMANCE_REPORT=<dir>` | Writes the per-opcode table and failures of the ALU conformance run. |

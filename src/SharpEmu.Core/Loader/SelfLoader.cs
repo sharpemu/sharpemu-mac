@@ -108,10 +108,8 @@ public sealed class SelfLoader : ISelfLoader
     private const uint RelocationTypeSize32 = 32;
     private const uint RelocationTypeSize64 = 33;
     private const uint RelocationTypeRelative64 = 38;
-    private const ulong Ps5MainImageBase = 0x0000000800000000UL;
     private const ulong Ps4MainImageBase = 0x0000000000400000UL;
-    private const ulong Ps5ModuleSearchStart = 0x0000000804000000UL;
-    private const ulong Ps5ModuleSearchEnd = 0x0000000900000000UL;
+    private const ulong Ps5ModuleSearchOffset = 0x0000000004000000UL;
     private const ulong Ps4ModuleSearchStart = 0x0000000002000000UL;
     private const ulong Ps4ModuleSearchEnd = 0x0000000040000000UL;
     private const ulong ModulePlacementStep = 0x00200000UL;
@@ -2533,7 +2531,7 @@ public sealed class SelfLoader : ISelfLoader
     {
         if (clearVirtualMemory)
         {
-            return isNextGen ? Ps5MainImageBase : Ps4MainImageBase;
+            return isNextGen ? GuestMemoryLayout.ImageBase : Ps4MainImageBase;
         }
 
         var (searchStart, searchEnd) = GetModuleSearchRange(isNextGen);
@@ -2657,7 +2655,7 @@ public sealed class SelfLoader : ISelfLoader
         }
 
         return isNextGen
-            ? (Ps5ModuleSearchStart, Ps5ModuleSearchEnd)
+            ? (GuestMemoryLayout.ImageBase + Ps5ModuleSearchOffset, GuestMemoryLayout.ImageBase + GuestMemoryLayout.ImageAreaBytes)
             : (Ps4ModuleSearchStart, Ps4ModuleSearchEnd);
     }
 

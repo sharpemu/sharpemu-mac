@@ -162,7 +162,9 @@ The exception flags that MXCSR collects are those of x86, except after these:
 - `addsubps`, `vfmaddsub...ps`, `dpps` and scalar comparisons, which also look at elements that do not count;
 - `rcpps` and `rsqrtps`, which set none on x86;
 - `roundps` with a rounding mode of its own, which does not report an inexact result;
-- without FEAT_AFP also `minps` and `maxps`, and denormal operands, which leave no flag.
+- without FEAT_AFP also `minps` and `maxps`; denormal operands, which leave no flag while nothing is flushed; results
+  that round up to the smallest normal number, which report an underflow; and fused multiply-adds of zero, infinity and
+  a NaN, which report an invalid operation.
 
 Without FEAT_AFP (M1 to M3) two more things are not possible at full speed. MXCSR can flush only denormal operands (DAZ)
 or only denormal results (FTZ), and ARM64 then flushes both. With both set, a result that rounds up to the smallest
@@ -265,12 +267,18 @@ scripts/macos/build-app.sh` makes an app bundle of it, in `artifacts/macos-arm64
   the garbage collector's server mode with four heaps, as the GPU process does. With the workstation mode, collections
   stopped the guest twice as often and nearly three times as long. Full collections run in the background. The Rosetta
   build cannot do that; here, doing them all at once stopped Demon's Souls for 140 to 160 ms every 40 s.
-- **The address space is another one.** An arm64 process has 0x1_8000_0000 to 0xF_C000_0000 reserved for the system's
-  libraries, and PS5 programs are loaded at 0x8_0000_0000. `MacSharedRegion` gives the unused part back at start-up and
-  refuses to run if something is there. The .NET heaps and malloc start at random addresses from 0x70_0000_0000 up,
-  right behind the window of moved addresses. So the kernel places nothing there by itself; its own choices start at
-  0x80_0000_0000 (`GuestMemoryLayout.HostPlacementStart`). A title that insists on an address in between gets it if the
-  process has nothing there, and is refused otherwise.
+- **The address space is another one,** and `MacSharedRegion` settles it at start-up. On macOS 27 an arm64 process has
+  0x1_8000_0000 to 0xF_C000_0000 reserved for the system's libraries, while the console loads programs at 0x8_0000_0000.
+  The unused part is given back, and guest memory then lies as in the x64 process. The .NET heaps and malloc start at
+  random addresses from 0x70_0000_0000 up, right behind the window of moved addresses. So the kernel places nothing
+  there by itself; its choices above the window start at 0x80_0000_0000 (`GuestMemoryLayout.HostPlacementStart`). A
+  title that insists on an address in between gets it if the process has nothing there, and is refused otherwise.
+- **On macOS 26 programs are loaded somewhere else.** The reservation ends at 0x3_0000_0000 there, and malloc takes
+  24 GiB behind it at a random address before any of our code runs. In about 70% of all starts that covers
+  0x8_0000_0000. PS5 programs are position independent, so they always go to 0x7E_0000_0000 instead
+  (`GuestMemoryLayout.ImageBase`), and the kernel's choices start at 0x80_0000_0000. A title that insists on an address
+  below 0xF_C000_0000 gets it only if macOS has nothing there. `SHARPEMU_GUEST_LOW_ADDRESSES=0` gives a process on macOS
+  27 this layout.
 
 MMX instructions are not implemented.
 
@@ -278,7 +286,8 @@ MMX instructions are not implemented.
 
 `tests/SharpEmu.Cpu.Translation.Tests` runs random programs through the translator and through Rosetta
 (`x86-oracle.c`) and compares registers, defined flags and memory. The tests skip where there is no Rosetta or no
-arm64 process; `SHARPEMU_TEST_REQUIRE_ORACLE=1` makes that a failure.
+arm64 process; `SHARPEMU_TEST_REQUIRE_ORACLE=1` makes that a failure. `SHARPEMU_TEST_ALTERNATE_FLOAT=0` runs them as on
+an M1 to M3, without FEAT_AFP. GitHub's runners are M1.
 
 Rosetta is a reference, not the definition. Where it differs from the manuals and real CPUs, the tests follow those:
 

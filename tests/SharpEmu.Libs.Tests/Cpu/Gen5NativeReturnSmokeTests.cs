@@ -484,7 +484,7 @@ public sealed class Gen5NativeReturnSmokeTests
         using var memory = new PhysicalVirtualMemory();
         var image = new SelfLoader().Load(BuildSyntheticElf(callbackInstructions), memory);
         Assert.Equal((byte)2, image.ElfHeader.AbiVersion);
-        Assert.Equal(0x0000_0008_0000_1000UL, image.EntryPoint);
+        Assert.Equal(GuestMemoryLayout.ImageBase + 0x1000, image.EntryPoint);
 
         var moduleManager = new ModuleManager();
         moduleManager.Freeze();

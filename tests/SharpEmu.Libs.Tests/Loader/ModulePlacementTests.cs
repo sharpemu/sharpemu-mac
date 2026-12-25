@@ -4,6 +4,7 @@
 using SharpEmu.Core.Loader;
 using SharpEmu.Core.Memory;
 using SharpEmu.HLE.Host;
+using SharpEmu.HLE;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Loader;
@@ -17,14 +18,14 @@ namespace SharpEmu.Libs.Tests.Loader;
 /// </summary>
 public sealed class ModulePlacementTests
 {
-    private const ulong ModuleRangeStart = 0x0000_0008_0400_0000UL;
-    private const ulong ModuleRangeEnd = 0x0000_0009_0000_0000UL;
+    private static readonly ulong ModuleRangeStart = GuestMemoryLayout.ImageBase + 0x0400_0000;
+    private static readonly ulong ModuleRangeEnd = GuestMemoryLayout.ImageBase + 0x1_0000_0000;
     private const ulong ModuleSize = 0xC950;
 
     [Fact]
     public void AModuleIsPlacedPastAHostMappingLongerThanHalfAGigabyte()
     {
-        const ulong preferred = 0x0000_0008_412B_2000UL;
+        var preferred = GuestMemoryLayout.ImageBase + 0x412B_2000;
         var occupiedEnd = preferred + 0x2600_0000UL;
         using var memory = new PhysicalVirtualMemory(new BandedHostMemory((preferred, occupiedEnd)));
 
@@ -37,8 +38,8 @@ public sealed class ModulePlacementTests
     [Fact]
     public void AModuleTakesAGapBelowItsPreferredBaseWhenNothingAboveIsFree()
     {
-        const ulong preferred = 0x0000_0008_8000_0000UL;
-        const ulong gap = 0x0000_0008_1000_0000UL;
+        var preferred = GuestMemoryLayout.ImageBase + 0x8000_0000;
+        var gap = GuestMemoryLayout.ImageBase + 0x1000_0000;
         using var memory = new PhysicalVirtualMemory(new BandedHostMemory(
             (ModuleRangeStart, gap),
             (gap + 0x0020_0000UL, ModuleRangeEnd)));
@@ -54,7 +55,7 @@ public sealed class ModulePlacementTests
         using var memory = new PhysicalVirtualMemory(new BandedHostMemory((ModuleRangeStart, ModuleRangeEnd)));
 
         Assert.False(SelfLoader.TryAllocateAdditionalImageAtExact(
-            memory, 0x0000_0008_412B_2000UL, ModuleSize, isNextGen: true, out _));
+            memory, GuestMemoryLayout.ImageBase + 0x412B_2000, ModuleSize, isNextGen: true, out _));
     }
 
     /// <summary>A host that maps fixed requests anywhere but the given bands; a request in a
