@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.GpuCommands;
 
@@ -125,7 +126,7 @@ internal sealed partial class MetalRenderHost
         return $"runs={runs} run_wait_ms={runWaitMs.ToString("F1", culture)} space_wait_ms={spaceWaitMs.ToString("F1", culture)} items={items} " +
             $"slices=[begun:{slices},prologues:{prologues},empty:{prologuesSkipped}] ordering=[posted:{ordering},elided:{orderingElided}] " +
             $"parks=[{parks},timeouts_with_work:{lostWakes}] " +
-            $"sites=({TakeSyncSites()}) fill_reads={Interlocked.Exchange(ref _queuedFillReads, 0)} fill_image_refusals={Interlocked.Exchange(ref _queuedFillImageRefusals, 0)} indirect_settle_waits={TakeIndirectSettleWaits()}{thread.TakeItemSites()}";
+            $"sites=({TakeSyncSites()}) {TakeCallReadCounters()} fill_reads={Interlocked.Exchange(ref _queuedFillReads, 0)} fill_image_refusals={Interlocked.Exchange(ref _queuedFillImageRefusals, 0)} indirect_settle_waits={TakeIndirectSettleWaits()}{thread.TakeItemSites()}";
     }
 
     private int _idleCommitQueued;
@@ -389,6 +390,117 @@ internal sealed partial class MetalRenderHost
         RunTagged(() => result = read(address, buffer), member, line);
         buffer.CopyTo(destination);
         return result;
+    }
+
+    // What the called buffers waited for (the command thread's alone, taken by the PERF line).
+    private long _callReads;
+    private long _callReadQueued;
+    private long _callReadLead;
+    private long _callReadWaits;
+    private long _callReadNamed;
+    private long _callReadImages;
+    private readonly long[] _callReadHeldBy = new long[4];
+    private long _callReadVerified;
+    private long _callReadDiffered;
+    private int _callReadReports;
+    private const int MaxCallReadReports = 8;
+
+    // The first read of a called buffer (SHARPEMU_METAL_V2_CALL_READ_POSITION). The packets are read one by one after it, and
+    // each such read finds what the GPU still has to write of its bytes (ReadOnCommandThread), but only once the work that
+    // writes them is recorded: a store still in the queue shows nowhere, and the stream would execute what the buffer held
+    // before it. So everything queued runs first; it left the worker and the resolving threads without work while this
+    // thread read the buffer, and nearly all of it are draws that store nothing.
+    //
+    // With the switch on, the queue runs up to the last item that may store at an address it does not name (a dispatch, a draw
+    // not known to store nothing, a host call; DeferredCommandThread.StorePosition), and as far as before when an item that
+    // names its range (a fill, a copy, a command-processor write, a label) touches the buffer, or an image owns its pages,
+    // which a queued draw may draw into. What stays queued then can have written none of the buffer, whatever order the
+    // stream's own packets ask for. =verify reads the buffer at that point, runs the rest as before and compares.
+    bool SharpEmu.Libs.Gpu.GpuCommands.ICommandStreamHost.TryReadCalledCommands(ulong address, Span<byte> destination, ulong spanBytes, ulong bufferBytes)
+    {
+        if (!OnCommandThread)
+        {
+            return ((SharpEmu.Libs.Gpu.GpuCommands.ICommandStreamHost)this).TryReadGuestOperand(address, destination);
+        }
+
+        // Counted with the switch off too: how much would have stayed queued.
+        var position = _commandThread!.StorePosition;
+        var (queued, behind) = _commandThread.Queued(position);
+        var named = _commandThread.HoldsNamedStore(address, bufferBytes);
+        var image = !named && _imageCache.MayOwn(address, bufferBytes);
+        _callReads++;
+        _callReadQueued += queued;
+        if (named) _callReadNamed++;
+        else if (image) _callReadImages++;
+        else
+        {
+            _callReadLead += behind;
+            if (behind != queued)
+            {
+                _callReadWaits++;
+                _callReadHeldBy[(int)_commandThread.LastStoreSource]++;
+            }
+        }
+
+        var mode = LiveSwitches.CallReadPosition.Value;
+        if (mode == 0 || named || image)
+        {
+            return ((SharpEmu.Libs.Gpu.GpuCommands.ICommandStreamHost)this).TryReadGuestOperand(address, destination);
+        }
+
+        using (SharpEmu.HLE.HostCompileStall.Shared.BeginWorkerWait())
+        {
+            _commandThread.WaitForPosition(position);
+        }
+
+        return mode == 2
+            ? VerifyCalledCommands(address, destination, bufferBytes, behind)
+            : ReadOnCommandThread(address, destination, wait: true);
+    }
+
+    private bool VerifyCalledCommands(ulong address, Span<byte> destination, ulong bufferBytes, long behind)
+    {
+        // Bytes the recorded work still owes are waited for either way, so only those it does not are compared.
+        var early = GC.AllocateUninitializedArray<byte>(checked((int)bufferBytes));
+        var readable = !IsOwnedConcurrent(ConcurrentQuery.Word, address, bufferBytes) && _memory.TryRead(address, early);
+        var result = ((SharpEmu.Libs.Gpu.GpuCommands.ICommandStreamHost)this).TryReadGuestOperand(address, destination);
+        if (!readable)
+        {
+            return result;
+        }
+
+        _callReadVerified++;
+        var owned = IsOwnedConcurrent(ConcurrentQuery.Word, address, bufferBytes);
+        var late = GC.AllocateUninitializedArray<byte>(early.Length);
+        var at = owned || !_memory.TryRead(address, late) ? -1 : early.AsSpan().CommonPrefixLength(late);
+        if (!owned && at == early.Length)
+        {
+            return result;
+        }
+
+        // Owned now and not before: a queued item stored into the buffer. Other bytes: it did and is done, or the guest's
+        // CPU wrote them in between, which the report cannot tell apart.
+        _callReadDiffered++;
+        if (_callReadReports++ < MaxCallReadReports)
+        {
+            Console.Error.WriteLine(FormattableString.Invariant(
+                $"[METAL-V2][CALL-READ-DIFFERED] buffer=0x{address:X}+0x{bufferBytes:X} owned_now={(owned ? 1 : 0)} first_difference={at} left_queued={behind}"));
+        }
+
+        return result;
+    }
+
+    // behind: called buffers read behind earlier work. queued: the items not run then, all of which the old rule runs first.
+    // left: those of them the new rule leaves queued. waits: reads that still wait, by the item they wait for. named, images:
+    // reads that run everything because of an item's range or an image's pages.
+    internal string TakeCallReadCounters()
+    {
+        var held = _callReadHeldBy;
+        return $"call_reads=[behind:{Interlocked.Exchange(ref _callReads, 0)},queued:{Interlocked.Exchange(ref _callReadQueued, 0)}," +
+            $"left:{Interlocked.Exchange(ref _callReadLead, 0)},waits:{Interlocked.Exchange(ref _callReadWaits, 0)}" +
+            $"(dispatch:{Interlocked.Exchange(ref held[1], 0)},draw:{Interlocked.Exchange(ref held[2], 0)},call:{Interlocked.Exchange(ref held[3], 0)})," +
+            $"named:{Interlocked.Exchange(ref _callReadNamed, 0)},images:{Interlocked.Exchange(ref _callReadImages, 0)}," +
+            $"verified:{Interlocked.Exchange(ref _callReadVerified, 0)},differed:{Interlocked.Read(ref _callReadDiffered)}]";
     }
 
     // Where the command thread waited for the worker, by caller, for the PERF line.

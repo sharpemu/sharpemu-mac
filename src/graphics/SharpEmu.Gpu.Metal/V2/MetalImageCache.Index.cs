@@ -215,6 +215,15 @@ internal sealed class MetalImagePageOwners
             ? bucket[page & (BucketEntries - 1)]
             : null;
 
+    private long _additions;
+
+    /// <summary>
+    /// Moves with every image added, once its pages are counted. A range <see cref="MayHaveOwners"/> found free after this
+    /// was read stays free until it moves: an image that leaves only frees pages. (The cache's image-set version moves before
+    /// a new image is counted, so it cannot vouch for that.)
+    /// </summary>
+    public long Additions => Volatile.Read(ref _additions);
+
     /// <summary>
     /// Registers an image over <c>[address, address + size)</c>: counts first, then the
     /// owner lists. Caller holds the image cache lock.
@@ -228,6 +237,7 @@ internal sealed class MetalImagePageOwners
         }
 
         AdjustLiveOwners(address, size, 1);
+        Interlocked.Increment(ref _additions);
         if (IsFine(size))
         {
             AddFine(address, size, imageIdentifier, 1);

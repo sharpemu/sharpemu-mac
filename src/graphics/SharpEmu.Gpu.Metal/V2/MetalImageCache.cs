@@ -2901,6 +2901,10 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     public bool MayOwn(ulong address, ulong size) =>
         IsValidRange(address, size) && (_pageOwners.MayHaveOwners(address, size) || MayHaveStencilPlane(address, size));
 
+    /// <summary>The page index's <see cref="MetalImagePageOwners.Additions"/>: no image has come over a range
+    /// <see cref="MayOwn"/> refused since, while it stands. A stencil plane may have: it is not in the page index.</summary>
+    public long OwnerAdditions => _pageOwners.Additions;
+
     // A depth image that owes guest memory the stencil a pass wrote owns its plane's bytes too (the page index holds the
     // depth plane only): a host store or fill there must not land before that stencil is published.
     /// <summary>True while a GPU-modified image owns bytes in the range.</summary>

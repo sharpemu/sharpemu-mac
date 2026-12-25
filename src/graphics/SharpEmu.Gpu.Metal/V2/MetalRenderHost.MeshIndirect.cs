@@ -153,9 +153,7 @@ internal sealed partial class MetalRenderHost
     {
         if (OnCommandThread)
         {
-            var pending = false;
-            RunTagged(() => pending = HasPendingGpuWrite(address, size));
-            return pending;
+            return HasPendingGpuWriteOnWorker(address, size);
         }
 
         // A deferred draw may be what writes the bytes.
@@ -168,6 +166,14 @@ internal sealed partial class MetalRenderHost
 
         return _imageCache.HasGpuModifiedImageBytes(address, size) ||
             PendingSerialHinted(address, size) != 0;
+    }
+
+    // Apart from the method above, which would make this one's closure at every call, the worker's thousands a frame included.
+    private bool HasPendingGpuWriteOnWorker(ulong address, ulong size)
+    {
+        var pending = false;
+        RunTagged(() => pending = HasPendingGpuWrite(address, size), nameof(HasPendingGpuWrite));
+        return pending;
     }
 
     /// <summary>
@@ -232,9 +238,7 @@ internal sealed partial class MetalRenderHost
 
     public bool TryReadFinalIndirectRecord(ulong address, Span<byte> record)
     {
-        // Reading HTile bytes of rendered depth would commit the command buffer to generate them (WaitForGuestBytes).
-        if ((address & 0x3) != 0 || HasPendingGpuWrite(address, (ulong)record.Length) ||
-            _imageCache.HasStaleHtile(address, (ulong)record.Length) || !TryReadGuest(address, record))
+        if (!TryReadFinalDrawCounts(address, record))
         {
             return false;
         }
@@ -242,6 +246,17 @@ internal sealed partial class MetalRenderHost
         Interlocked.Increment(ref _indirectDirectDraws);
         return true;
     }
+
+    public bool TryReadFinalDrawCounts(ulong address, Span<byte> record) =>
+        // Reading HTile bytes of rendered depth would commit the command buffer to generate them (WaitForGuestBytes).
+        (address & 0x3) == 0 && !HasPendingGpuWrite(address, (ulong)record.Length) &&
+        !_imageCache.HasStaleHtile(address, (ulong)record.Length) && TryReadGuest(address, record);
+
+    // The same from a resolving thread, which may neither wait nor bring anything up to date: any owner of the bytes, GPU
+    // work or a write still held for them, answers no.
+    bool IConcurrentResolveHost.TryReadFinalDrawCounts(ulong address, Span<byte> record) =>
+        (address & 0x3) == 0 && !IsOwnedConcurrent(ConcurrentQuery.Word, address, (ulong)record.Length) &&
+        !_imageCache.HasStaleHtile(address, (ulong)record.Length) && _backing.TryReadBacking(address, record);
 
     // The kernel reads the record as dwords.
     private bool TakesLaunchArguments(ulong address, ulong size) =>

@@ -382,6 +382,16 @@ public sealed class LiveAbTests
         Assert.Equal(expected, LiveSwitches.ParseVerifiedEnvironment("SHARPEMU_TAKE_OWNED_SHORTCUT", value, verifiesByDefault));
 
     [Theory]
+    [InlineData(null, false, 0)]
+    [InlineData("  ", false, 0)]
+    [InlineData(null, true, 2)]
+    [InlineData("1", false, 1)]
+    [InlineData("verify", false, 2)]
+    [InlineData("0", true, 0)]
+    public void AVerifiedSwitchThatIsOffUnlessAskedForDiffersOnlyWhereNothingIsSaid(string? value, bool verifiesByDefault, int expected) =>
+        Assert.Equal(expected, LiveSwitches.ParseVerifiedEnvironment("SHARPEMU_METAL_V2_CALL_READ_POSITION", value, verifiesByDefault, unset: 0));
+
+    [Theory]
     [InlineData("2")]
     [InlineData("check")]
     public void AVerifiedSwitchRefusesAValueItDoesNotKnow(string value) =>

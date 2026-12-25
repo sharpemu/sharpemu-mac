@@ -602,6 +602,10 @@ public interface IRenderHost
     // counts (RenderRecorder.TakeFinalRecord). False keeps the draw indirect.
     bool TryReadFinalIndirectRecord(ulong address, Span<byte> record) => false;
 
+    // The same words for a draw that is only asked whether it draws anything (RenderExecutor.TrySkipEmptyAutoDraw). False
+    // when GPU work may still write them, or reading them would first have to bring them up to date.
+    bool TryReadFinalDrawCounts(ulong address, Span<byte> record) => false;
+
     // True when a targetless indirect draw that cannot be retained for replay may keep its
     // counts on the GPU; otherwise every targetless indirect draw is resolved first.
     bool TakesTargetlessIndirectDrawArguments => false;

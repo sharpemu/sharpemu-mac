@@ -465,6 +465,7 @@ internal sealed partial class MetalRenderHost
                 AuditCopyRead("line", copy, at, assumptions.CopyLineBytes.AsSpan((int)(at - line), (int)runBytes));
                 var first = (int)((at - line) / sizeof(uint));
                 words |= (runWords >= 64 ? ulong.MaxValue : (1UL << (int)runWords) - 1) << first;
+                assumptions.NoteCleanPagesRead(ConcurrentQuery.Word, source, runBytes);
             }
 
             at += runBytes;

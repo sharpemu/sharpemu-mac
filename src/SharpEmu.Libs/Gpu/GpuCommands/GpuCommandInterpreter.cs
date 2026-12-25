@@ -586,7 +586,10 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
 
         _callReadsBehindWork = false;
         Span<byte> first = stackalloc byte[sizeof(uint)];
-        _ = _host.TryReadCommandSpan(address, first, CommandSpan(address, BufferEnd(address, dwordCount)), operand: true);
+        var span = CommandSpan(address, BufferEnd(address, dwordCount));
+        _ = CallsReadBehindAllWork
+            ? _host.TryReadCommandSpan(address, first, span, operand: true)
+            : _host.TryReadCalledCommands(address, first, span, (ulong)dwordCount * sizeof(uint));
     }
 
     // The most of a command buffer one read names to the host (ICommandStreamHost.TryReadCommandSpan).

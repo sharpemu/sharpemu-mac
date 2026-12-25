@@ -182,7 +182,19 @@ public static partial class ResourceMaterializer
         ref ResourceSnapshot snapshot,
         ref ResourceSpecialization specialization,
         out ResourceMaterializationFailure failure,
-        Action<IndirectImageFailure>? captureIndirectImageFailure = null)
+        Action<IndirectImageFailure>? captureIndirectImageFailure = null) =>
+        Materialize(plan, inputs, ref snapshot, ref specialization, out failure, captureIndirectImageFailure, remembers: false);
+
+    // remembers: the specialization may come from, and be kept for, other materializations of the plan with the same words
+    // (ResourceMaterializer.Unkept.cs).
+    private static bool Materialize(
+        ShaderResourcePlan plan,
+        ResourceRuntimeInputs inputs,
+        ref ResourceSnapshot snapshot,
+        ref ResourceSpecialization specialization,
+        out ResourceMaterializationFailure failure,
+        Action<IndirectImageFailure>? captureIndirectImageFailure,
+        bool remembers)
     {
         using var independent = new IndependentReads();
         using var totalProfile = ResourceMaterializationProfile.Measure(ResourceMaterializationProfile.Phase.Total);
@@ -216,7 +228,7 @@ public static partial class ResourceMaterializer
             materialized.FlattenedTable[offset + 2] = (uint)Math.Min(range.Size, uint.MaxValue);
         }
 
-        var guard = SpecializationGuards && plan.NormalizeImageDescriptor is null ? Volatile.Read(ref plan.SpecializationGuard) : null;
+        var guard = !remembers && SpecializationGuards && plan.NormalizeImageDescriptor is null ? Volatile.Read(ref plan.SpecializationGuard) : null;
         MaterializedSnapshot nextSnapshot;
         ResourceSpecialization nextSpecialization;
         if (guard is not null && MatchesGuard(plan, materialized, guard))
@@ -225,6 +237,15 @@ public static partial class ResourceMaterializer
             ApplyGuard(materialized, guard);
             nextSnapshot = materialized;
             nextSpecialization = guard.Specialization.Clone();
+        }
+        else if (remembers)
+        {
+            if (!SpecializeThroughMemo(plan, materialized, out nextSpecialization, out failure))
+            {
+                return Fail();
+            }
+
+            nextSnapshot = materialized;
         }
         else
         {
@@ -260,6 +281,7 @@ public static partial class ResourceMaterializer
             Heaps = nextSnapshot.Heaps,
             CompactImageSpecialization = nextSnapshot.CompactImageSpecialization,
         };
+        ReturnMaterialized(nextSnapshot);
         specialization = nextSpecialization;
         failure = ResourceMaterializationFailure.None;
         MaterializedCheck?.Invoke(plan, inputs, snapshot, specialization);
@@ -509,6 +531,7 @@ public static partial class ResourceMaterializer
     private static readonly ThreadCounter _proofVerifySuperseded = new();
     private static readonly ThreadCounter _proofBackoffs = new();
     private static readonly ThreadCounter _proofBackedOff = new();
+    private static readonly ThreadCounter _proofNotWanted = new();
     private static long _proofVerifyFailed;
 
     // The read_proof=(...) part of the prefetch counters: revalidations proved current (hits); revalidations evaluated in
@@ -524,7 +547,8 @@ public static partial class ResourceMaterializer
         FormattableString.Invariant($"no_comparer={_proofNoComparer.Take()},normalized={_proofNormalized.Take()},refused={_proofRefusedCurrent.Take()},changed={_proofChanged.Take()},") +
         FormattableString.Invariant($"recorded={_proofRecorded.Take()},torn={_proofTorn.Take()},unmatched={_proofUnmatched.Take()},verified={_proofVerified.Take()},") +
         FormattableString.Invariant($"verify_raced={_proofVerifyRaced.Take()},verify_superseded={_proofVerifySuperseded.Take()},verify_failed={Interlocked.Read(ref _proofVerifyFailed)},") +
-        FormattableString.Invariant($"backoff={(ReadProofBackoff ? "on" : "off")},backoffs={_proofBackoffs.Take()},backed_off={_proofBackedOff.Take()})");
+        FormattableString.Invariant($"backoff={(ReadProofBackoff ? "on" : "off")},backoffs={_proofBackoffs.Take()},backed_off={_proofBackedOff.Take()},") +
+        FormattableString.Invariant($"not_wanted={_proofNotWanted.Take()}) {TakeUnkeptReport()}");
 
     // The proof a fast snapshot's origin holds (tests).
     internal static MaterializationProgram.ReadProof? ReadProofOf(ResourceSnapshot snapshot) => (snapshot.Origin as FastOrigin)?.Proof;
@@ -864,6 +888,7 @@ public static partial class ResourceMaterializer
             return ProofPath.NoComparer;
         }
 
+        plan.ReadProofDemand = ReadProofDemand;
         if (ReadProofBackoff && origin.ProofSkips > 0)
         {
             origin.ProofSkips--;
@@ -1396,7 +1421,8 @@ public static partial class ResourceMaterializer
         var output = TakeOutput();
         try
         {
-            var record = ReadProofs != ReadProofMode.Off && plan.NormalizeImageDescriptor is null && inputs.CompareGuestWords is not null;
+            var record = ReadProofs != ReadProofMode.Off && plan.NormalizeImageDescriptor is null && inputs.CompareGuestWords is not null &&
+                WantsReadProof(plan);
             bool evaluated;
             MaterializationProgram.ReadProof? proof;
             if (allowReadRefusal)
@@ -1886,7 +1912,7 @@ public static partial class ResourceMaterializer
     {
         using var snapshotProfile = ResourceMaterializationProfile.Measure(ResourceMaterializationProfile.Phase.Snapshot);
         failure = ResourceMaterializationFailure.Other;
-        snapshot = new MaterializedSnapshot();
+        snapshot = TakeMaterialized();
         ranges = null;
         if (plan.RequiresSpecializationMemory && inputs.ReadCleanMemory is null)
         {
@@ -1898,7 +1924,8 @@ public static partial class ResourceMaterializer
         uint[] table;
         bool[] activeSources = [];
         var program = inputs.TablePhase is null && !captureSelectorDiagnostic ? plan.MaterializationProgram : null;
-        if (program is not null && program.TryRun(plan, inputs, additionalTableWords, out values, out table, out var programRanges, out activeSources))
+        var spareValues = program is not null ? TakeSourceList() : null;
+        if (program is not null && program.TryRun(plan, inputs, additionalTableWords, out values, out table, out var programRanges, out activeSources, spareValues))
         {
             _programRuns.Increment();
             ranges = ExtendsPlannedRanges(plan) ? DeviceAddressRangePlanner.Evaluate(plan, inputs) : programRanges;
@@ -2121,6 +2148,12 @@ public static partial class ResourceMaterializer
         // can hold the array it was given; a copy only matters once the snapshot is cached,
         // and a cached one is handed out carrying the user data of the draw that reuses it.
         snapshot.UserData = inputs.UserData as uint[] ?? inputs.UserData.ToArray();
+        // The snapshot holds the words' arrays; the list that carried them is done with.
+        if (ReferenceEquals(values, spareValues))
+        {
+            ReturnSourceList(values);
+        }
+
         return true;
     }
 

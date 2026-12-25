@@ -231,6 +231,45 @@ public static class LiveSwitches
 
     public static readonly LiveSwitch PrefetchExactClears = Add(Verified("SHARPEMU_PREFETCH_EXACT_CLEARS"));
 
+    // A non-indexed indirect draw that starts again with its counts read on the CPU keeps the programs resolved for it
+    // (RenderExecutor.ProgramCarry).
+    public static readonly LiveSwitch CarryAutoDrawPrograms = Add(Verified("SHARPEMU_CARRY_AUTO_DRAW_PROGRAMS"));
+
+    // Such a draw whose counts are final and zero resolves no programs (RenderExecutor.EmptyDraws). Read by the GPU worker
+    // and by the resolving threads: either may still see the old value for a draw the other one treats by the new one.
+    public static readonly LiveSwitch SkipEmptyDraws = Add(Verified("SHARPEMU_SKIP_EMPTY_DRAWS"));
+
+    // A read-only binding answered from an earlier one does not ask again whether an image owns its pages while no image was
+    // added (MetalRenderHost.ReadBindingMemoRanges.cs).
+    public static readonly LiveSwitch ReadBindingOwnerStamp = Add(Flag("SHARPEMU_METAL_V2_READ_BINDING_OWNER_STAMP"));
+
+    // A materialization no cache keeps takes its specialization from an earlier one of the same descriptor words
+    // (ResourceMaterializer.MaterializeUnkept). This switch and the next two are read by the resolving threads too; each
+    // materialization reads its own value and leaves nothing that depends on it.
+    public static readonly LiveSwitch SpecializationMemoUnkept = Add(Verified("SHARPEMU_SPECIALIZATION_MEMO_UNKEPT"));
+
+    // A materialization records what it read (ResourceMaterializer.ReadProofs) only for a plan whose snapshots are asked
+    // whether they are still current.
+    public static readonly LiveSwitch ReadProofOnDemand = Add(Flag("SHARPEMU_RESOURCE_READ_PROOF_ON_DEMAND"));
+
+    // The objects a materialization is done with when it returns are used again by the next one of its thread.
+    public static readonly LiveSwitch MaterializationScratch = Add(Flag("SHARPEMU_MATERIALIZATION_SCRATCH"));
+
+    // The binding packet pool holds what a full command queue has in flight, not 512 (MetalRenderHost.BindingPackets.cs).
+    public static readonly LiveSwitch DeepPacketPool = Add(Flag("SHARPEMU_METAL_V2_PACKET_POOL_DEEP"));
+
+    // A called command buffer waits for the queued work that may have stored into it, not for all that is queued
+    // (MetalRenderHost.CommandThread.cs, TryReadCalledCommands). Read by the command thread. Off unless asked for: what it
+    // saves is not measured yet (call_reads on the PERF line tells it with the switch off).
+    public static readonly LiveSwitch CallReadPosition = Add(Verified("SHARPEMU_METAL_V2_CALL_READ_POSITION", unset: 0));
+
+    // A program resolved ahead is taken when the GPU writes recorded since touch only parts of a page (or line) it did not
+    // read (MetalRenderHost.TakeReads.cs). What was read is noted whatever the switch says.
+    public static readonly LiveSwitch TakeExactReads = Add(Verified("SHARPEMU_TAKE_EXACT_READS"));
+
+    // Reports which programs were resolved again after a refused take, and what refused it (MetalRenderHost.TakeReads.cs).
+    public static readonly LiveSwitch TakeRefusals = Add(Flag("SHARPEMU_METAL_V2_TAKE_REFUSALS", unset: 0));
+
     // The open command buffer is committed once the GPU has run dry (MetalRenderHost.CommitIfGpuDry).
     public static readonly LiveSwitch CommitWhenGpuDry = Add(Flag("SHARPEMU_METAL_V2_COMMIT_WHEN_GPU_DRY"));
 
@@ -428,14 +467,14 @@ public static class LiveSwitches
     /// The start value of a switch that is on, off or checks itself: on when unset, or verify under SHARPEMU_PERF_VERIFY=1;
     /// refused when none of them.
     /// </summary>
-    internal static int ParseVerifiedEnvironment(string name, string? value, bool verifiesByDefault) =>
-        string.IsNullOrWhiteSpace(value) ? (verifiesByDefault ? 2 : 1)
+    internal static int ParseVerifiedEnvironment(string name, string? value, bool verifiesByDefault, int unset = 1) =>
+        string.IsNullOrWhiteSpace(value) ? (verifiesByDefault ? 2 : unset)
         : ParseVerified(value.Trim()) ?? throw new InvalidOperationException($"{name}={value} is not 0, 1 or verify.");
 
     private static int? ParseVerified(string text) => text.ToLowerInvariant() is "verify" ? 2 : ParseFlag(text);
 
-    private static LiveSwitch Verified(string name) => new(name, LiveOwner.Worker, "0|1|verify",
-        ParseVerifiedEnvironment(name, Environment.GetEnvironmentVariable(name), Environment.GetEnvironmentVariable("SHARPEMU_PERF_VERIFY") == "1"),
+    private static LiveSwitch Verified(string name, int unset = 1) => new(name, LiveOwner.Worker, "0|1|verify",
+        ParseVerifiedEnvironment(name, Environment.GetEnvironmentVariable(name), Environment.GetEnvironmentVariable("SHARPEMU_PERF_VERIFY") == "1", unset),
         ParseVerified,
         static value => value switch { 0 => "0", 2 => "verify", _ => "1" });
 

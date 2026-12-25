@@ -251,6 +251,12 @@ public interface ICommandStreamHost
     bool TryReadCommandSpan(ulong address, Span<byte> destination, ulong spanBytes, bool operand) =>
         operand ? TryReadGuestOperand(address, destination) : TryReadGuest(address, destination);
 
+    // TryReadCommandSpan for a called buffer of bufferBytes, which earlier work may have built (GpuCommandInterpreter.
+    // ReadBehindEarlierWork): that work comes first. A host that can tell which of the work it holds may have stored into the
+    // buffer need not run the rest first.
+    bool TryReadCalledCommands(ulong address, Span<byte> destination, ulong spanBytes, ulong bufferBytes) =>
+        TryReadCommandSpan(address, destination, spanBytes, operand: true);
+
     // Reads the label a wait polls. A stale value only suspends the wait until a retry, so a host
     // that runs work behind the stream need not complete it first.
     bool TryReadGuestWaitOperand(ulong address, Span<byte> destination) => TryReadGuestOperand(address, destination);

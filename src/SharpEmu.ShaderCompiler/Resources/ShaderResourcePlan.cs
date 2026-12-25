@@ -114,6 +114,10 @@ public sealed partial class ShaderResourcePlan
     // ResourceMaterializer.SpecializationMemoTable.
     internal object? SpecializationMemos;
     internal int NextSpecializationMemo;
+    // ResourceMaterializer.Unkept.cs: the key hashes seen once, by their low bits; a key is remembered the second time.
+    internal ulong[]? SeenSpecializationKeys;
+    // How many of the plan's next materializations record a read proof (ResourceMaterializer.WantsReadProof).
+    internal int ReadProofDemand;
 
     internal CompiledResourceEvaluator? CompiledEvaluator
     {

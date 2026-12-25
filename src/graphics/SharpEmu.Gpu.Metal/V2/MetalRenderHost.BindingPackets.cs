@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.ShaderCompiler;
@@ -72,6 +73,15 @@ internal sealed class MetalBindingPacket
         Shared = false;
     }
 
+    // Back to the pool: it names nothing until its next use. Thousands of pooled packets would otherwise keep the last
+    // snapshot of each alive, and every collection would trace them.
+    public void ReleaseReferences()
+    {
+        Program = null!;
+        Layout = null!;
+        Snapshot = null!;
+    }
+
     public bool HasMemoKey(int index) => index < MaximumEntries && (MemoKeyMask & (1UL << index)) != 0;
 
     public bool HasResolution(int index) => index < MaximumEntries && (ResolutionMask & (1UL << index)) != 0;
@@ -110,7 +120,14 @@ internal sealed partial class MetalRenderHost
     internal bool DispatchPacketsEnabled = DispatchBindingPackets;
     internal bool PacketPoolEnabled = PacketPool;
 
-    private const int PacketPoolLimit = 512;
+    // The pool has to cover what is in flight: the resolving thread works thousands of draws ahead of the worker (a full
+    // command queue holds DeferredCommandThread.MaxOutstanding items, two stages each), so it empties a pool of 512 in one run
+    // ahead, allocates the rest of the run, and the worker then has nowhere to return them to. At most this many packets of
+    // the largest stages seen are kept (some KB each). SHARPEMU_METAL_V2_PACKET_POOL_DEEP=0 keeps 512.
+    private static int PacketPoolLimit => LiveSwitches.DeepPacketPool.Value != 0 ? DeepPacketPoolLimit : ShallowPacketPoolLimit;
+
+    private const int ShallowPacketPoolLimit = 512;
+    internal const int DeepPacketPoolLimit = 8192;
     // Lock-free: the worker returns a packet per stage of every draw while the resolving threads rent them, and a
     // lock both take contends. The queue reuses its ring, so a pool under its limit allocates nothing.
     private readonly System.Collections.Concurrent.ConcurrentQueue<MetalBindingPacket> _packetPool = new();
@@ -301,10 +318,16 @@ internal sealed partial class MetalRenderHost
         return packet;
     }
 
+    // Packets the pool had none for, since the last report.
+    private long _packetsAllocated;
+
+    internal long PacketsAllocated => Interlocked.Read(ref _packetsAllocated);
+
     private MetalBindingPacket? RentPacket()
     {
         if (!_packetPool.TryDequeue(out var packet))
         {
+            Interlocked.Increment(ref _packetsAllocated);
             return null;
         }
 
@@ -315,7 +338,7 @@ internal sealed partial class MetalRenderHost
     // On the worker, once PrepareBindings is done with a packet it took. The snapshot stops naming it first, so no later
     // take finds it while the resolving thread fills it again; the worker is the only thread that takes packets. One a
     // later job reused stays where it is for that job's draw.
-    private void RecyclePacket(MetalBindingPacket packet)
+    internal void RecyclePacket(MetalBindingPacket packet)
     {
         if (!PacketPoolEnabled || packet.Shared)
         {
@@ -325,6 +348,7 @@ internal sealed partial class MetalRenderHost
         // Reused between the check and the unlink, the later draw finds no packet and decodes itself. The resolving thread
         // checks for reuse and rents on one thread, so it never reads a packet it is refilling.
         Interlocked.CompareExchange(ref packet.Snapshot.BindingPacket, null, packet);
+        packet.ReleaseReferences();
 
         if (CheapPacketHandOff)
         {
@@ -404,6 +428,6 @@ internal sealed partial class MetalRenderHost
             $"program={Interlocked.Exchange(ref _packetRefusals[kind, (int)PacketRefusal.Program], 0)}," +
             $"base={Interlocked.Exchange(ref _packetRefusals[kind, (int)PacketRefusal.ShaderBase], 0)})," +
             $"saved_ms={(Interlocked.Exchange(ref _packetSavedTicks[kind], 0) * 1000.0 / Stopwatch.Frequency).ToString("F1", culture)})";
-        return $" {Kind(PacketDraw, "draw")} {Kind(PacketDispatch, "dispatch")}";
+        return $" {Kind(PacketDraw, "draw")} {Kind(PacketDispatch, "dispatch")} packets_allocated={Interlocked.Exchange(ref _packetsAllocated, 0)}";
     }
 }

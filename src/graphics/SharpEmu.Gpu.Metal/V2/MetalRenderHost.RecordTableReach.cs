@@ -42,6 +42,10 @@ internal sealed partial class MetalRenderHost
     private MetalWriteReach[] _lastReachParts = [];
     private MetalWriteReach? _lastCombinedReach;
     private long _reachHits, _reachUnread, _reachBuilds, _reachRefused, _reachWrites;
+    private int _reachReports;
+
+    // The buffers of the table a build reads, tens of thousands of them, used again by the next build (worker only).
+    private readonly List<(ulong Start, ulong End)> _describedScratch = [];
 
     // Dispatches whose device-descriptor tables all evaluated to empty V#s (BindDeviceAddressRanges): no write to note.
     private long _nullTableWriteDispatches;
@@ -138,7 +142,8 @@ internal sealed partial class MetalRenderHost
         }
 
         // Every record's V#, sized as DeviceAddressRangePlanner.AddDescriptorRange sizes a table's buffers.
-        var described = new List<(ulong Start, ulong End)>();
+        var described = _describedScratch;
+        described.Clear();
         var count = (size - fieldEnd) / source.RecordStride + 1;
         for (var record = 0UL; record < count; record++)
         {
@@ -182,13 +187,19 @@ internal sealed partial class MetalRenderHost
         }
 
         var reach = new MetalWriteReach(coarse);
+        // The bytes of the entry this one replaces are the same size (the key names it) and nothing else holds them: a table of
+        // some MB is not allocated again each time its records change.
+        var held = cached?.Bytes is { } old && old.Length == bytes.Length ? old : new byte[bytes.Length];
+        bytes.CopyTo(held);
         _recordTableReaches[key] = new RecordTableReachEntry
         {
-            Bytes = bytes.ToArray(), Reach = reach, Submission = submission, WriteLogVersion = _gpuWrites.WriteLogVersion,
+            Bytes = held, Reach = reach, Submission = submission, WriteLogVersion = _gpuWrites.WriteLogVersion,
         };
         _reachBuilds++;
-        if (_reachBuilds <= 4)
+        // The first of the run, not of every counter line: describing the walks sorts every buffer of the table three times.
+        if (_reachReports < 4)
         {
+            _reachReports++;
             Console.Error.WriteLine(
                 $"[METAL-V2][RECORD-TABLE-REACH] table=0x{address:X}+0x{size:X} records={count} buffers={described.Count} " +
                 $"ranges={reach.Count} reach_mb={reach.Bytes >> 20}");

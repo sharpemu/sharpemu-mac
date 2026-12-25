@@ -589,6 +589,11 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public bool TakesTargetlessIndirectDrawArguments { get; set; }
 
+    /// <summary>Whether no GPU work can still write a draw record (IRenderHost.TryReadFinalDrawCounts).</summary>
+    public bool DrawCountsAreFinal { get; set; } = true;
+
+    public bool TryReadFinalDrawCounts(ulong address, Span<byte> record) => DrawCountsAreFinal && GuestMemory.TryRead(address, record);
+
     public void NoteIndirectArgumentsReadOnCpu(ulong address, ulong size) => Calls.Add($"indirect_cpu {address:X} {size}");
 
     // A host that rewrites the vertex order of last-provoking draws on the CPU (Metal), and what NoteVertexOrderRead answers

@@ -3208,6 +3208,15 @@ internal sealed partial class ShaderProgramCache
                 plan.DeviceRecordCounts?.Contains(index) != true)).All(static planned => planned) &&
         !plan.Graph.Program.Instructions.Any(static instruction => instruction.Control is SharpEmu.ShaderCompiler.ShaderCallFaultControl);
 
+    // ShaderProgramInfo.StoresNoGuestMemory: no instruction of the code stores or updates memory but in its own scratch and
+    // the group's shared memory, and no call reaches code the plan does not have. Taken from the decoded accesses, so it
+    // holds for every permutation, whatever branches one of them leaves out.
+    internal static bool StoresNoGuestMemory(ShaderResourcePlan plan) =>
+        plan.CallRecordCallees.Count == 0 && plan.CallRecords.Count == 0 && plan.Graph.Program.FunctionBufferAccesses.Count == 0 &&
+        plan.Memory.Entries.All(static memory => memory.Access is MemoryAccess.None or MemoryAccess.Read ||
+            memory.Kind is MemoryResourceKind.LocalDataShare or MemoryResourceKind.Scratch) &&
+        !plan.Graph.Program.Instructions.Any(static instruction => instruction.Control is SharpEmu.ShaderCompiler.ShaderCallFaultControl);
+
     // Table blocks are for graphics stages: compute programs that read their buffers through them gave wrong results
     // or stalled, so compute programs keep descriptor buffer bindings.
     private bool UsesTableBlocks(ShaderStage stage) => UsesTableBlocks(_host, stage);
@@ -4476,6 +4485,7 @@ internal sealed partial class ShaderProgramCache
             RecordTableSources = FindRecordTableSources(entry.Plan),
             DeviceAddressHandleCount = entry.Plan.DeviceAddressRanges.Count,
             DeviceWritesOnlyThroughTables = DeviceWritesOnlyThroughTables(entry.Plan),
+            StoresNoGuestMemory = StoresNoGuestMemory(entry.Plan),
             ConstantStoreValue = FindConstantStoreValue(entry.Program),
             HasBitwiseExclusiveOr = entry.HasBitwiseExclusiveOr,
             ConstantFill = entry.ConstantFill,

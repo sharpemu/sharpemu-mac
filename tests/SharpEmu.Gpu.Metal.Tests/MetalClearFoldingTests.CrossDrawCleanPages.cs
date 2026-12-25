@@ -225,13 +225,19 @@ public sealed unsafe partial class MetalClearFoldingTests
     }
 
     [Theory]
-    [InlineData(OwnedPage + 0x14, false)]
-    [InlineData(OwnedPage + 0x10, false)]
+    [InlineData(OwnedPage + 0x14, 0, false)]
+    [InlineData(OwnedPage + 0x10, 0, false)]
     // The same page, another line: the line answer the resolution relied on still holds.
-    [InlineData(OwnedPage + 0x900, true)]
-    public void AWriteLandingBetweenTheResolutionAndTheTakeRefusesItWhereItCoversALineItRead(ulong written, bool stands)
+    [InlineData(OwnedPage + 0x900, 0, true)]
+    // With the parts read noted (SHARPEMU_TAKE_EXACT_READS), a word of the line nothing read leaves the take too.
+    [InlineData(OwnedPage + 0x14, 1, true)]
+    [InlineData(OwnedPage + 0x10, 1, false)]
+    [InlineData(OwnedPage + 0x40, 1, false)]
+    [InlineData(OwnedPage + 0x900, 1, true)]
+    public void AWriteLandingBetweenTheResolutionAndTheTakeRefusesItWhereItCoversALineItRead(ulong written, int exactReads, bool stands)
     {
         if (!RequireDevice()) return;
+        using var scope = new TakeReadsScope(exactReads);
         using var rig = new Rig(Device.Value);
         var host = rig.Host;
         host.ConcurrentOwnedLines = true;

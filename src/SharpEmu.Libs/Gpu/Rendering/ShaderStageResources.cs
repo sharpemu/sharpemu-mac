@@ -126,6 +126,10 @@ public class ShaderProgramInfo
     /// </summary>
     public bool DeviceWritesOnlyThroughTables { get; init; }
 
+    // Whether no permutation of the program can store in guest memory (ShaderProgramCache.StoresNoGuestMemory); false when
+    // unknown. Internal, so not a part of the permutation's name (GraphicsPrewarmList).
+    internal bool StoresNoGuestMemory { get; init; }
+
     // Whether any buffer is written (BufferResourceInfo.Written), found once: the executor asks
     // several times a draw, and most programs write none.
     public bool WritesAnyBuffer

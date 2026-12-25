@@ -839,7 +839,7 @@ internal sealed partial class MetalRenderHost
         prepared.Requests[index] = request;
         prepared.IsStorage[index] = storage;
         prepared.Textures[index] = 0;
-        TraceImageBinding(prepared, index, words, in request, found.Description);
+        TraceImageBinding(prepared, index, words, in request);
     }
 
     // SHARPEMU_TRACE_IMAGE_BINDINGS=<hash>[,...]: what each image of those programs resolves to, once per
@@ -850,7 +850,7 @@ internal sealed partial class MetalRenderHost
     private static readonly int _traceImageBindingsMax =
         int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_TRACE_IMAGE_BINDINGS_MAX"), out var max) && max > 0 ? max : 256;
 
-    private void TraceImageBinding(MetalStageBindings prepared, int index, uint[] words, in ImageRequest request, object description)
+    private void TraceImageBinding(MetalStageBindings prepared, int index, uint[] words, in ImageRequest request)
     {
         if (_traceImageBindingHashes.Count == 0 || !_traceImageBindingHashes.Contains(prepared.Program.Hash) ||
             _tracedImageBindings.Count >= _traceImageBindingsMax || !_tracedImageBindings.Add((prepared.Program.Hash, index, request.Description.Data.Address)))

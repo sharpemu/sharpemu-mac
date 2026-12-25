@@ -28,6 +28,9 @@ public static partial class AgcExports
     {
         public virtual bool IsDispatch => false;
 
+        // Known, where it is handed over, to store in no guest memory but the images it draws into (StorelessPrograms).
+        public virtual bool StoresNoGuestMemory => false;
+
         public virtual int CostKind => IsDispatch ? Diagnostics.ItemCostTally.Dispatch : Diagnostics.ItemCostTally.ResolvedDraw;
     }
 
@@ -320,6 +323,9 @@ public static partial class AgcExports
             public RenderExecutor.DeferredArgumentWindow Arguments;
             // The recipe its resolved record completes (DirectDraws.Complete), or null.
             public Gpu.Direct.DirectCandidate? Candidate;
+            public bool Storeless;
+
+            public override bool StoresNoGuestMemory => Storeless;
         }
 
         // Only the interpreter/render thread's local queue owns reusable wrappers. A sink
@@ -456,6 +462,7 @@ public static partial class AgcExports
             public void Record(ResolvedDraw record)
             {
                 owner.LearnDrawWrites(record);
+                if (owner._defersWholeWork) owner._storeless.Learn(record, owner._learningBanks);
                 owner.CompleteDirect(ref owner._directCandidate, record, owner._executor!);
                 if (owner.Producing)
                 {
@@ -989,13 +996,15 @@ public static partial class AgcExports
             var job = producing && ExpectsRepeat(submitId, state, snapshot, indexed, in indexedArguments, offsets, gate)
                 ? null
                 : _parallel?.SubmitDrawAhead(snapshot, producing && _drawsCrossDispatches ? Sink!.DispatchGate : gate, gate, indexed,
-                    indexed ? indexedArguments.StartInstanceUserData : autoArguments.StartInstanceUserData);
+                    indexed ? indexedArguments.StartInstanceUserData : autoArguments.StartInstanceUserData,
+                    indexed ? 0 : autoArguments.IndirectArgumentsAddress);
             var pending = TakePendingDraw(producing, submitId, state, snapshot, indexed, in indexedArguments, in autoArguments, job);
             pending.IndirectOffsets = offsets;
             pending.Candidate = candidate;
             // An indirect draw's packet fetched its record for itself (IndirectArgumentWindow.Executing): the draw's own
             // writes over it keep the operand that packet fetched, as an indirect dispatch's do.
             pending.Arguments = CaptureArgumentWindow(0, mayKeep: offsets is null);
+            pending.Storeless = producing && _storeless.Knows(banks);
             if (producing)
             {
                 Sink!.EnqueueDeferred(pending, isDraw: true);

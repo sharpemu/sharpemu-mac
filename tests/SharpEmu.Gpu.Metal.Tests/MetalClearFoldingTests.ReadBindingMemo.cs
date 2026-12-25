@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Gpu.Metal.V2;
+using SharpEmu.HLE.Diagnostics;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu;
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using Xunit;
@@ -235,6 +238,94 @@ public sealed unsafe partial class MetalClearFoldingTests
         host.ImageCache.FindImage(ref over);
         AssertMissesBy(host, static memo => memo.MissImagePages, () => BindRead(host));
         AssertHits(host, () => BindRead(host), before);
+    }
+
+    // I1 without the walk (SHARPEMU_METAL_V2_READ_BINDING_OWNER_STAMP): the pages are asked again once per image added
+    // anywhere, not per binding, and an image over the range is seen at the next binding. Off, every binding asks. MemoRig
+    // checks each hit against the pages.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(0)]
+    public void AReadOnlyBindingAsksForOwnersAgainOnlyOnceAnImageWasAdded(int stamp)
+    {
+        if (!RequireDevice()) return;
+        var previous = LiveSwitches.ReadBindingOwnerStamp.Value;
+        LiveSwitches.ReadBindingOwnerStamp.SetNow(stamp);
+        try
+        {
+            using var rig = MemoRig();
+            var host = rig.Host;
+            var memo = host.ReadBindingMemoV2;
+            var before = BindTwiceAndHit(host);
+            AssertHits(host, () => BindRead(host), before);
+            Assert.Equal(stamp == 0 ? (2, 0) : (0, 2), (memo.OwnersAsked, memo.OwnersStand));
+
+            var elsewhere = Rig.Request(OtherAddress, ImageRole.Texture);
+            host.ImageCache.FindImage(ref elsewhere);
+            AssertHits(host, () => BindRead(host), before);
+            AssertHits(host, () => BindRead(host), before);
+            Assert.Equal(stamp == 0 ? (4, 0) : (1, 3), (memo.OwnersAsked, memo.OwnersStand));
+
+            var over = Rig.Request(MemoBuffer, ImageRole.Texture);
+            host.ImageCache.FindImage(ref over);
+            AssertMissesBy(host, static memo => memo.MissImagePages, () => BindRead(host));
+        }
+        finally
+        {
+            LiveSwitches.ReadBindingOwnerStamp.SetNow(previous);
+        }
+    }
+
+    // A depth image bound again with its stencil plane over the range: no image is added, and the plane is not in the page
+    // index, so nothing but asking for it shows that the depth image owns these bytes now.
+    [Fact]
+    public void AReadOnlyBindingMissesOnceADepthImageMovesItsStencilPlaneOverIt()
+    {
+        if (!RequireDevice()) return;
+        using var rig = MemoRig();
+        var host = rig.Host;
+        var request = DepthStencilRequest(GuestBase + 0x280000, GuestBase + 0x2C0000);
+        var depth = host.ImageCache.FindImage(ref request);
+        host.ImageCache.AcquireDepthTargetView(depth, in request);
+        var before = BindTwiceAndHit(host);
+        AssertHits(host, () => BindRead(host), before);
+
+        var additions = host.ImageCache.OwnerAdditions;
+        var moved = DepthStencilRequest(GuestBase + 0x280000, MemoBuffer);
+        Assert.Equal(depth, host.ImageCache.FindImage(ref moved));
+        host.ImageCache.AcquireDepthTargetView(depth, in moved);
+        Assert.Equal(additions, host.ImageCache.OwnerAdditions);
+        AssertMissesBy(host, static memo => memo.MissImagePages, () => BindRead(host));
+    }
+
+    private static ImageRequest DepthStencilRequest(ulong address, ulong stencilAddress)
+    {
+        const uint side = 64;
+        Assert.True(TileGeometry.TryGetDepthSize(side, side, 0, GuestDepthFormat.Z32Float, GuestStencilFormat.Stencil8UInt, false,
+            out var stencilSize, out _, out var depthSize));
+        var pitch = TileGeometry.DepthPitch(side, 4);
+        var description = ImageDescription.Create();
+        description.Data = new GuestSpan(address, depthSize.Size);
+        description.Stencil = new GuestSpan(stencilAddress, stencilSize.Size);
+        description.PixelFormat = GpuFormat.D32SfloatS8Uint;
+        description.GuestFormat = GuestPixelFormat.Bits32Float;
+        description.Type = GuestImageType.Color2D;
+        description.Extent = new GpuExtent3D(side, side, 1);
+        description.Resources = new SubresourceCount(1, 1);
+        description.Pitch = pitch;
+        description.BytesPerBlock = 4;
+        description.Samples = 1;
+        description.TileMode = GuestTileMode.Depth;
+        description.MipLayout[0] = new MipLevelLayout { Offset = 0, Size = depthSize.Size, Pitch = pitch, Height = side };
+        var view = ImageViewDescription.Default with
+        {
+            Format = GpuFormat.D32SfloatS8Uint,
+            Type = GpuImageViewType.Type2D,
+            Aspect = GpuImageAspect.DepthBit,
+            LayerCount = 1,
+            Usage = GpuImageUsage.DepthStencilAttachmentBit,
+        };
+        return new ImageRequest(description, view, ImageRole.DepthTarget);
     }
 
     // I3: a range on an image's pages that no image overlaps: an image added on far pages is checked off against the
