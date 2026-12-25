@@ -76,8 +76,8 @@ public sealed class DeviceAddressOpenBufferSceneTests(ITestOutputHelper output) 
         };
         try
         {
-            rig.Enqueue(first);
-            rig.Enqueue(second);
+            // One submission: between two, the command thread can find nothing to do and commit the first one's buffer.
+            rig.Enqueue([.. first, .. second]);
             rig.RecordPending();
         }
         finally
