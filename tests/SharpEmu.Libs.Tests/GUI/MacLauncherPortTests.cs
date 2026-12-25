@@ -69,6 +69,23 @@ public sealed class MacLauncherPortTests
         Assert.Equal(PssrUpscalerChoices.Variable, SuperResolutionSettings.UpscalerVariable);
     }
 
+    [Theory]
+    [InlineData("Off", null, null)]
+    [InlineData("Quality", "quality", SuperResolutionQuality.Quality)]
+    [InlineData("dlaa", "dlaa", SuperResolutionQuality.Dlaa)]
+    [InlineData("Ultra", null, null)]
+    public void UpscalingQualityComesFromTheLauncherSettings(string saved, string? expected, SuperResolutionQuality? parsed)
+    {
+        foreach (var macOS in new[] { true, false })
+        {
+            var variables = EmulatorLaunchVariables.Build(new ApplicationSettings { PssrQuality = saved }, macOS);
+            Assert.Equal(expected, variables[SuperResolutionSettings.QualityVariable]);
+        }
+
+        Assert.Equal(parsed, SuperResolutionSettings.ParseQuality(expected));
+        Assert.Equal(PssrQualityChoices.Variable, SuperResolutionSettings.QualityVariable);
+    }
+
     [Fact]
     public void TheGameWindowIsTheLargestNormalWindowOfTheEmulatorOrItsGpuHost()
     {

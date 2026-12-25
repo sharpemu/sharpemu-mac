@@ -27,6 +27,7 @@ public static class EmulatorLaunchVariables
             [OverlayText.LanguageVariable] = EmulatorOverlayText.Language(settings),
             [OverlayText.StringsVariable] = EmulatorOverlayText.Strings(settings),
             [SuperResolutionSettings.UpscalerVariable] = PssrUpscalerChoices.VariableValue(settings.PssrUpscaler, macOS),
+            [SuperResolutionSettings.QualityVariable] = PssrQualityChoices.VariableValue(settings.PssrQuality),
             [InputSettings.EnvironmentVariable] = settings.Input.ToEnvironment(),
         };
 }

@@ -8,7 +8,14 @@ public sealed record HostDisplayMode(int Width, int Height, int RefreshRate);
 public sealed record HostDisplayInfo(
     int Index,
     string Name,
-    IReadOnlyList<HostDisplayMode> Modes);
+    IReadOnlyList<HostDisplayMode> Modes)
+{
+    /// <summary>
+    /// The mode the display runs in now, in the pixels a full-size window presents (null when the provider cannot tell).
+    /// On a scaled macOS display that is the backing size, which is larger than the listed modes, given in points.
+    /// </summary>
+    public HostDisplayMode? DesktopMode { get; init; }
+}
 
 /// <summary>
 /// Enumerates the host's displays through the provider the application composed in:
@@ -24,15 +31,23 @@ public static class HostDisplayCatalog
     private static string _providerName = "none";
 
     /// <summary>
+    /// Whether exclusive fullscreen switches the display to the window's own mode (Windows and Linux). macOS keeps the
+    /// desktop mode: its fullscreen is a full-size window.
+    /// </summary>
+    public static bool ExclusiveFullscreenSetsMode { get; private set; } = true;
+
+    /// <summary>
     /// Installs the display enumerator. The provider returns null or an empty list when it
     /// cannot enumerate; the caller then gets <see cref="CreateFallback"/> and one warning.
     /// </summary>
-    public static void RegisterProvider(string name, Func<IReadOnlyList<HostDisplayInfo>?> provider)
+    public static void RegisterProvider(
+        string name, Func<IReadOnlyList<HostDisplayInfo>?> provider, bool exclusiveFullscreenSetsMode = true)
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
         ArgumentNullException.ThrowIfNull(provider);
         _providerName = name;
         _provider = provider;
+        ExclusiveFullscreenSetsMode = exclusiveFullscreenSetsMode;
     }
 
     public static IReadOnlyList<HostDisplayInfo> Query()
@@ -62,7 +77,7 @@ public static class HostDisplayCatalog
         // A display whose mode list came back empty still has to offer something selectable.
         return displays
             .Select(display => display.Modes.Count == 0
-                ? new HostDisplayInfo(display.Index, display.Name, CreateFallbackModes())
+                ? display with { Modes = CreateFallbackModes() }
                 : display)
             .ToArray();
     }

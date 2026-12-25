@@ -273,6 +273,22 @@ public static class HostVideoHost
 
     internal static bool IsVideoConfigured => Volatile.Read(ref _videoConfigured);
 
+    internal static (int Width, int Height)? QueryDisplaySize() =>
+        DisplaySize(CurrentOptions, HostDisplayCatalog.Query(), HostDisplayCatalog.ExclusiveFullscreenSetsMode);
+
+    internal static (int Width, int Height)? DisplaySize(
+        HostVideoOptions options, IReadOnlyList<HostDisplayInfo> displays, bool exclusiveFullscreenSetsMode)
+    {
+        if (exclusiveFullscreenSetsMode && options.WindowMode == HostWindowMode.ExclusiveFullscreen)
+        {
+            return (options.Width, options.Height);
+        }
+
+        return displays[Math.Clamp(options.DisplayIndex, 0, displays.Count - 1)].DesktopMode is { } mode
+            ? (mode.Width, mode.Height)
+            : null;
+    }
+
     // Public for the two-process split's GPU process, which answers the guest process's question with it.
     public static bool IsHdrOutputSupported =>
         Volatile.Read(ref _videoConfigured) && CurrentOptions.HdrMode != HostHdrMode.Off &&
