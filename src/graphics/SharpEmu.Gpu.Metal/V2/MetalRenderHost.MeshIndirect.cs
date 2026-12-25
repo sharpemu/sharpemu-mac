@@ -69,6 +69,7 @@ internal sealed partial class MetalRenderHost
         bool Indexed,
         uint IndexType,
         uint IndexLimit,
+        uint IndexStart,
         ulong IndexAddress,
         ulong IndexSize);
 
@@ -272,6 +273,7 @@ internal sealed partial class MetalRenderHost
             indexed,
             indexed ? _indexType == Mtl.IndexTypeUInt32 ? 2u : 1u : 0u,
             indexed ? indexLimit : 0,
+            indexed ? IndexStream().Start : 0,
             indexed ? _indexGuestAddress : 0,
             indexed ? _indexGuestSize : 0);
         if (_lastLaunch is { } last && last != key)
@@ -364,7 +366,8 @@ internal sealed partial class MetalRenderHost
                     launch.IndexLimit,
                     MaxIndirectLaunchThreadgroups,
                     IndirectArgumentGuard.MaxInstanceCount,
-                    IndirectArgumentGuard.MaxAutoVertexCount);
+                    IndirectArgumentGuard.MaxAutoVertexCount,
+                    launch.IndexStart);
                 (meshlets, meshletIndices, meshletFirstIndex) = OfferMeshlets(parameters, launch, mesh, ahead: index != 0);
             }
             else
@@ -473,8 +476,8 @@ internal sealed partial class MetalRenderHost
         var slot = launch.Slot;
         _renderEncoder.SetBuffer(MetalStage.Mesh, slot.Buffer, (nuint)slot.Offset, (nuint)mesh.DrawInfoBufferIndex);
         var indexBuffer = indexed && _indexBuffer != 0 ? _indexBuffer : _guestMemory.NullBuffer;
-        var indexOffset = indexed && _indexBuffer != 0 ? _indexOffset : 0;
-        _renderEncoder.SetBuffer(MetalStage.Mesh, indexBuffer, (nuint)indexOffset, (nuint)mesh.IndexBufferIndex);
+        var indexOffset = indexed && _indexBuffer != 0 ? IndexStream().Offset : 0;
+        _renderEncoder.SetBuffer(MetalStage.Mesh, indexBuffer, indexOffset, (nuint)mesh.IndexBufferIndex);
         if (!mesh.HasGeometryHalf)
         {
             _renderEncoder.SetBuffer(MetalStage.Mesh, launch.Meshlets != 0 ? launch.Meshlets : _guestMemory.NullBuffer, 0,

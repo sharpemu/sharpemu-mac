@@ -120,6 +120,7 @@ public static class Gen5MslMeshLaunch
     /// <paramref name="indexLimit"/> indices of the bound index range, and a first index past it draws nothing. More than
     /// <paramref name="maxInstances"/> instances, more than <paramref name="maxVertices"/> vertices of a draw without
     /// indices, or more than <paramref name="maxThreadgroups"/> threadgroups are not a real draw: the grid is empty.
+    /// The guest's first index is index <paramref name="indexStart"/> of the buffer the program reads.
     /// </summary>
     public static void WriteMeshParameters(
         Span<uint> parameters,
@@ -131,7 +132,8 @@ public static class Gen5MslMeshLaunch
         uint indexLimit,
         ulong maxThreadgroups,
         uint maxInstances,
-        uint maxVertices)
+        uint maxVertices,
+        uint indexStart = 0)
     {
         parameters[..ParameterDwords].Clear();
         parameters[0] = unchecked((uint)argumentsOffset);
@@ -151,6 +153,7 @@ public static class Gen5MslMeshLaunch
         parameters[14] = mesh.Amplified ? 1u : 0u;
         parameters[21] = maxInstances;
         parameters[22] = maxVertices;
+        parameters[23] = indexStart;
     }
 
     /// <summary>
@@ -227,6 +230,7 @@ public static class Gen5MslMeshLaunch
             uint observed_slot;
             uint max_instances;
             uint max_vertices;
+            uint index_start;
         };
 
         kernel void {{KernelFunction}}(
@@ -320,7 +324,7 @@ public static class Gen5MslMeshLaunch
             block[1] = p.primitives_per_subgroup;
             block[2] = p.indexed != 0u ? count : 0u;
             block[3] = p.indexed != 0u ? p.index_type : 0u;
-            block[4] = first_index;
+            block[4] = first_index + p.index_start;
             block[5] = p.indexed != 0u ? base_vertex : arguments[2];
             block[6] = instances;
             block[7] = first_instance;

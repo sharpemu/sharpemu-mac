@@ -74,6 +74,7 @@ internal sealed partial class MetalRenderHost
         {
             uint index_limit;
             uint index_type;
+            uint index_start;
         };
 
         vertex void sharpemu_rect_rebase(
@@ -98,9 +99,10 @@ internal sealed partial class MetalRenderHost
                 return;
             }
 
+            const uint at = vertex_id + draw.index_start;
             const uint index = draw.index_type == 1u
-                ? (indices[vertex_id >> 1u] >> ((vertex_id & 1u) * 16u)) & 0xFFFFu
-                : indices[vertex_id];
+                ? (indices[at >> 1u] >> ((at & 1u) * 16u)) & 0xFFFFu
+                : indices[at];
             rebased_indices[local] = index + base_instance;
             if (local == 0u)
             {
@@ -155,10 +157,11 @@ internal sealed partial class MetalRenderHost
         _renderEncoder.SetRenderPipelineState(rebase);
         _boundRenderState = rebase;
         _renderEncoder.SetBuffer(MetalStage.Vertex, (nint)arguments.Handle, (nuint)arguments.Offset, RebaseRecordSlot);
-        _renderEncoder.SetBuffer(MetalStage.Vertex, _indexBuffer, (nuint)_indexOffset, RebaseIndexSlot);
+        var stream = IndexStream();
+        _renderEncoder.SetBuffer(MetalStage.Vertex, _indexBuffer, stream.Offset, RebaseIndexSlot);
         _renderEncoder.SetBuffer(MetalStage.Vertex, rebasedIndices.Buffer, (nuint)rebasedIndices.Offset, RebaseIndicesOutSlot);
         _renderEncoder.SetBuffer(MetalStage.Vertex, drawArguments.Buffer, (nuint)drawArguments.Offset, RebaseArgumentsSlot);
-        Span<uint> block = [limit, _indexType == Mtl.IndexTypeUInt32 ? 2u : 1u];
+        Span<uint> block = [limit, _indexType == Mtl.IndexTypeUInt32 ? 2u : 1u, stream.Start];
         unsafe
         {
             fixed (uint* words = block)

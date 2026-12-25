@@ -73,6 +73,35 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
         AssertHalf(pixels, 1, right);
     }
 
+    // The program reads the index buffer as dwords; a guest's 16-bit one may start two bytes into one.
+    [Theory]
+    [InlineData(false, 0u, false, true)]
+    [InlineData(false, 3u, true, false)]
+    [InlineData(true, 0u, false, true)]
+    [InlineData(true, 3u, true, false)]
+    public void ShortIndicesThatStartInsideADwordNameTheirOwnVertices(bool indirect, uint firstIndex, bool left, bool right)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value, fetched: true);
+        var pixels = rig.Render(host =>
+        {
+            rig.BindIndices(host, [3, 4, 5, 0, 1, 2], skipped: 1);
+            if (!indirect)
+            {
+                ((IRenderHost)host).DrawIndexed(3, 1, firstIndex, 0, 0);
+                return;
+            }
+
+            var record = rig.Record([3, 1, firstIndex, 0, 0]);
+            var pipeline = rig.Pipeline;
+            var guarded = host.GuardIndirectIndexedDraw(record, 6, []);
+            host.PrepareIndirectDraw(in pipeline, 0x1000, guarded, indexed: true, 6);
+            ((IRenderHost)host).DrawIndexedIndirect(guarded);
+        });
+        AssertHalf(pixels, 0, left);
+        AssertHalf(pixels, 1, right);
+    }
+
     [Fact]
     public void FetchedCornersFollowTheFirstVertexAndTheVertexOffset()
     {
@@ -443,12 +472,12 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
             return Host.ObtainBuffer(RecordAddress, (ulong)bytes.Length, isWritten: false);
         }
 
-        public void BindIndices(MetalRenderHost host, ushort[] indices)
+        public void BindIndices(MetalRenderHost host, ushort[] indices, int skipped = 0)
         {
-            var padded = new ushort[(indices.Length + 1) & ~1];
-            indices.CopyTo(padded, 0);
+            var padded = new ushort[(skipped + indices.Length + 1) & ~1];
+            indices.CopyTo(padded, skipped);
             var buffer = Buffer(MemoryMarshal.AsBytes(padded.AsSpan()));
-            host.BindIndexBuffer(new BufferBinding((ulong)buffer, 0), GpuIndexType.Uint16);
+            host.BindIndexBuffer(new BufferBinding((ulong)buffer, (ulong)skipped * sizeof(ushort)), GpuIndexType.Uint16);
         }
 
         private nint Buffer(ReadOnlySpan<byte> contents)

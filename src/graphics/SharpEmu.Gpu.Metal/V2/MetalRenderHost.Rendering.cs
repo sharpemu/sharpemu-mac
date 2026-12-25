@@ -1635,6 +1635,13 @@ internal sealed partial class MetalRenderHost
         _indexType = MetalV2Formats.IndexType(type);
     }
 
+    // The bound index buffer for a shader that fetches the indices itself: it reads dwords, so a 16-bit buffer that starts
+    // two bytes into one is bound from the dword on, and Start is the index of it the guest's first one is.
+    private (nuint Offset, uint Start) IndexStream() =>
+        _indexType != Mtl.IndexTypeUInt32 && (_indexOffset & 2) != 0
+            ? ((nuint)(_indexOffset - 2), 1u)
+            : ((nuint)_indexOffset, 0u);
+
     public void SetDynamicState(in DynamicDrawState state)
     {
         _dynamicState = state;
@@ -2540,12 +2547,13 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
+        var stream = IndexStream();
         // vertex_base, vertex_offset, index_type, first_index, base_vertex; see Gen5RectDraw.
         Span<uint> block = stackalloc uint[(int)(Gen5MslRectangleList.DrawInfoByteSize / sizeof(uint))];
         block[0] = indexed ? 0 : firstVertex;
         block[1] = unchecked((uint)vertexOffset);
         block[2] = indexed ? _indexType == Mtl.IndexTypeUInt32 ? 2u : 1u : 0u;
-        block[3] = indexed ? firstIndex : 0;
+        block[3] = indexed ? firstIndex + stream.Start : 0;
         block[4] = indexed ? unchecked((uint)vertexOffset) : firstVertex;
         unsafe
         {
@@ -2560,7 +2568,7 @@ internal sealed partial class MetalRenderHost
         // The index slot is read as a dword stream and must be bound even for an
         // automatic draw; the null buffer serves when the draw has no index buffer.
         _renderEncoder.SetBuffer(MetalStage.Vertex, indexed ? _indexBuffer : _guestMemory.NullBuffer,
-            indexed ? (nuint)_indexOffset : 0,
+            indexed ? stream.Offset : 0,
             Gen5MslRectangleList.IndexBufferIndex);
         ForgetRectangleSlots();
         _renderEncoder.DrawInstanced(
@@ -2610,6 +2618,7 @@ internal sealed partial class MetalRenderHost
         var drawInfo = _guestMemory.Allocate(Gen5MslMeshInfo.DrawInfoByteSize, 256, out var span);
         span.Clear();
         var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(span);
+        var stream = indexed && _indexBuffer != 0 ? IndexStream() : default;
         Gen5MslMeshLaunch.FillDrawInfo(
             mesh,
             input,
@@ -2618,7 +2627,7 @@ internal sealed partial class MetalRenderHost
             instanceCount,
             indexed,
             _indexType == Mtl.IndexTypeUInt32 ? 2u : 1u,
-            firstIndexOrVertex,
+            firstIndexOrVertex + stream.Start,
             baseVertex,
             firstInstance);
         if (useMeshlets)
@@ -2632,8 +2641,7 @@ internal sealed partial class MetalRenderHost
         // The index slot is read as a dword stream and must be bound even for an
         // automatic draw; the null buffer serves when the draw has no index buffer.
         var indexBuffer = indexed && _indexBuffer != 0 ? _indexBuffer : _guestMemory.NullBuffer;
-        var indexOffset = indexed && _indexBuffer != 0 ? _indexOffset : 0;
-        _renderEncoder.SetBuffer(MetalStage.Mesh, indexBuffer, (nuint)indexOffset, (nuint)mesh.IndexBufferIndex);
+        _renderEncoder.SetBuffer(MetalStage.Mesh, indexBuffer, stream.Offset, (nuint)mesh.IndexBufferIndex);
         if (!mesh.HasGeometryHalf)
         {
             // Always bound, like the index slot: the null buffer when no meshlets are used.

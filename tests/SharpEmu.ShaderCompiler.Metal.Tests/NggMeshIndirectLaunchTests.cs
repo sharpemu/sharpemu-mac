@@ -162,7 +162,8 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
     }
 
     // The kernel stores the range a drawing record names, clamped, at the launch's own entry; one that draws nothing, or
-    // more than is launched, leaves the entry as it was, and a launch without an entry stores nothing.
+    // more than is launched, leaves the entry as it was, and a launch without an entry stores nothing. Where in the bound
+    // buffer the guest's indices start is the program's business alone.
     [Fact]
     public void TheLaunchKernelStoresTheRangeADrawingRecordNames()
     {
@@ -187,13 +188,14 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
             WriteRecord(records.AsSpan(index * RecordBytes), cases[index]);
             Gen5MslMeshLaunch.WriteMeshParameters(
                 Parameters(slots, index), mesh, list, (ulong)(index * RecordBytes), true, IndexType32, cases[index].IndexLimit,
-                MaxThreadgroups, MaxInstances, MaxVertices);
+                MaxThreadgroups, MaxInstances, MaxVertices, indexStart: 1);
             Gen5MslMeshLaunch.WriteObservedSlot(Parameters(slots, index), entries[index]);
         }
 
         var observed = Bytes([.. Enumerable.Repeat(9u, 6 * Gen5MslMeshLaunch.ObservedDwords)]);
         Assert.True(
-            MetalNative.TryRunMeshLaunchKernel(records, slots, observed, (uint)cases.Length, out _, out var error), error);
+            MetalNative.TryRunMeshLaunchKernel(records, slots, observed, (uint)cases.Length, out var written, out var error), error);
+        Assert.Equal(LaunchCase.FirstIndexOrVertex + 1, System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(written)[4]);
         Assert.Equal(
             [9u, 9u, 36u, LaunchCase.FirstIndexOrVertex, 31u - LaunchCase.FirstIndexOrVertex, LaunchCase.FirstIndexOrVertex,
                 9u, 9u, 9u, 9u, 9u, 9u],
