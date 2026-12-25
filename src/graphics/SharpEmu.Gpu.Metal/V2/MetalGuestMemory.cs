@@ -1368,8 +1368,12 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     // replaced as a submission begins, where the host has the new one wait for it.
     internal bool OrdersReplacedWindows { get; set; }
 
-    /// <summary>The worker waits until this earlier submission has completed.</summary>
-    internal Action<ulong>? WaitForSubmission { get; set; }
+    /// <summary>
+    /// The worker waits until the GPU has finished this earlier submission; false when it gave up. For the signal alone, never
+    /// for the submission's completion work: a range is resolved with the image cache's lock held too, and that work takes it.
+    /// The address and size are the range it waits for, for the report.
+    /// </summary>
+    internal Func<ulong, ulong, ulong, bool>? WaitForSubmission { get; set; }
 
     // From this size on a range that would cross into a window still in use waits for the GPU rather than being staged once.
     private const ulong WindowMoveWaitBytes = 4UL * 1024 * 1024;
@@ -1400,7 +1404,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
 
     // True when the range has no window until the next submission: it crosses a cut of windows an earlier one still uses, as if
     // this one had (Placement.Pinned). A large one waits for that submission here instead, and then its cut may move.
-    private bool HoldsWindowMove(ulong offset, ulong size)
+    private bool HoldsWindowMove(ulong gpuVa, ulong offset, ulong size)
     {
         ulong used;
         lock (_windowLock)
@@ -1413,18 +1417,32 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
 
             if (size < WindowMoveWaitBytes || WaitForSubmission is null)
             {
-                _windowMovesHeld++;
-                if (_pendingSet.Add((offset, offset + size)))
-                {
-                    _pendingPlacements.Add((offset, offset + size));
-                }
-
+                HoldPlacementLocked(offset, size);
                 return true;
             }
         }
 
-        WaitForSubmission(used);
-        return false;
+        if (WaitForSubmission(used, gpuVa, size))
+        {
+            return false;
+        }
+
+        lock (_windowLock)
+        {
+            HoldPlacementLocked(offset, size);
+        }
+
+        return true;
+    }
+
+    // Caller holds _windowLock: the cut moves as the next submission begins.
+    private void HoldPlacementLocked(ulong offset, ulong size)
+    {
+        _windowMovesHeld++;
+        if (_pendingSet.Add((offset, offset + size)))
+        {
+            _pendingPlacements.Add((offset, offset + size));
+        }
     }
 
     // Caller holds _windowLock. Whether a window may be replaced now by one over the same bytes: this submission has not used
@@ -1538,7 +1556,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
             Interlocked.Increment(ref _windowMemoMisses);
         }
 
-        if (OrdersReplacedWindows && HoldsWindowMove(offset, size))
+        if (OrdersReplacedWindows && HoldsWindowMove(gpuVa, offset, size))
         {
             return false;
         }

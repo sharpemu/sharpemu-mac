@@ -517,10 +517,42 @@ internal sealed partial class MetalCachedImage : IDisposable
     /// </summary>
     public bool IsWindowLinearView => _windowLinearView;
 
+    // The window a window view lies in.
+    private MetalWindowPartition.Window? _viewWindow;
+
+    /// <summary>
+    /// Whether this is a window view whose window was replaced: the texture keeps the old buffer, another GPU address for the
+    /// bytes than everything else has from now on (MetalRenderHost.AliasOrder.cs).
+    /// </summary>
+    public bool WindowReplaced => _windowLinearView && _viewWindow is { } window && Volatile.Read(ref window.Retired);
+
+    /// <summary>
+    /// Gives a window view a texture over the window its bytes lie in now. The old texture and its views move to the
+    /// returned image, which the cache retires once the GPU is done with it.
+    /// </summary>
+    public MetalCachedImage RenewWindowView(nint texture, in MetalTextureShape shape, MetalWindowPartition.Window? window)
+    {
+        var retired = new MetalCachedImage(in Description, Shape, Texture) { LastUseSerial = LastUseSerial };
+        lock (_viewGate)
+        {
+            retired._views.AddRange(_views);
+            _views.Clear();
+        }
+
+        Texture = texture;
+        Shape = shape;
+        _viewWindow = window;
+        NoteContentChanged();
+        BumpBindingVersion();
+        Epochs?.NoteShapeChanged();
+        return retired;
+    }
+
     /// <summary>Marks the texture the image was made with as a window view: never dirty, never uploaded.</summary>
-    public void MarkWindowLinearView()
+    public void MarkWindowLinearView(MetalWindowPartition.Window? window)
     {
         _windowLinearView = true;
+        _viewWindow = window;
         _cpuDirty = false;
         _staleCount = 0;
         DirtyLayers?.Clear();

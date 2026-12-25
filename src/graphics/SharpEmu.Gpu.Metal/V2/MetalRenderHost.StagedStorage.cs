@@ -359,10 +359,28 @@ internal sealed partial class MetalRenderHost
         return true;
     }
 
+    // The view ranges this command buffer has asked about: what earlier ones write is settled when it opens, so a range they do
+    // not write, or that it already waits for, needs no second look. A frame binds a few views thousands of times, and each
+    // look walks every write record.
+    private readonly HashSet<(ulong Address, ulong Size)> _viewsOrdered = new();
+    private ulong _viewsOrderedSerial;
+
     // A guest view was resolved over a range: what is recorded next runs behind the earlier submissions that write it.
     private void OrderViewBehindWrites(ulong address, ulong size)
     {
-        if (AliasOrder && _gpuWrites.MayCover(address, size))
+        // Nothing earlier runs beside this command buffer any more: it waits for the one right before it.
+        if (!AliasOrder || _aliasOrderedThrough + 1 >= _submissionSerial)
+        {
+            return;
+        }
+
+        if (_viewsOrderedSerial != _submissionSerial)
+        {
+            _viewsOrderedSerial = _submissionSerial;
+            _viewsOrdered.Clear();
+        }
+
+        if (_viewsOrdered.Add((address, size)) && _gpuWrites.MayCover(address, size))
         {
             OrderBehindSubmission(PendingSerialHinted(address, size));
         }
