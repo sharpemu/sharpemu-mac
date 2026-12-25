@@ -397,7 +397,6 @@ public sealed class ContextRegisters
     public BlendRegisters[] BlendControls = NewBlendControls();
     public BlendColorRegisters BlendColor;
     public ColorTargetWords[] ColorTargets = new ColorTargetWords[ColorTargetCount];
-    public uint[] ColorClearWord1 = new uint[ColorTargetCount];
     // PA_CL_UCP_n_{X,Y,Z,W}, four floats per plane.
     public float[] UserClipPlanes = new float[UserClipPlaneCount * 4];
     public uint RenderTargetMask;
@@ -447,7 +446,6 @@ public sealed class ContextRegisters
         var copy = (ContextRegisters)MemberwiseClone();
         copy.BlendControls = (BlendRegisters[])BlendControls.Clone();
         copy.ColorTargets = (ColorTargetWords[])ColorTargets.Clone();
-        copy.ColorClearWord1 = (uint[])ColorClearWord1.Clone();
         copy.UserClipPlanes = (float[])UserClipPlanes.Clone();
         copy.ScreenViewport = ScreenViewport.Copy();
         copy.SampleLocations = SampleLocations.Copy();
