@@ -242,6 +242,7 @@ internal sealed partial class MetalRenderHost
         // were taken in (MetalRenderHost.PreparationCommits.cs), when that submission alone holds every counter batch.
         NativeOcclusionMakeRoom();
         _ = EnsureCommandBuffer();
+        RenewReplacedWindowViews();
         // The handle holds only the host, and a draw disposes it before the next one begins:
         // one serves them all instead of a new object per draw.
         _preparation ??= SharpEmu.ShaderCompiler.WorkerScratch.Enabled
@@ -1565,7 +1566,9 @@ internal sealed partial class MetalRenderHost
                     SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.SetWriter(stage.Program.Hash);
                 }
 
+                _gpuWrites.Writer = stage.Program.Hash;
                 NoteGuestMemoryWrite(descriptor.Address, size, MetalGpuWriteOrigin.StorageBuffer);
+                _gpuWrites.Writer = 0;
                 NoteWriteProvenance(descriptor.Address, size, stage.Program.Hash, 0);
             }
         }
@@ -2175,6 +2178,11 @@ internal sealed partial class MetalRenderHost
             }
 
             WriteArgumentBuffer(stage, stageIndex);
+            if (stageIndex == StageCompute)
+            {
+                NoteConstantReader(stage.Program);
+            }
+
             var layout = stage.Program.Bindings!;
             if (layout.UsesPushData)
             {

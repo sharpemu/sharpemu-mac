@@ -77,6 +77,27 @@ public sealed partial class RenderExecutor
 
     public void Dispatch(ulong submitId, RegisterBanks banks, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator, ulong indirectArgumentsAddress = 0)
     {
+        if (!_recorder.RecordsAtOnce)
+        {
+            // Recorded later: the host is not asked to keep anything between the resolution and the recording.
+            ResolveAndRecordDispatch(submitId, banks, groupsX, groupsY, groupsZ, dispatchInitiator, indirectArgumentsAddress);
+            return;
+        }
+
+        _host.BeginDispatchResolution();
+        try
+        {
+            ResolveAndRecordDispatch(submitId, banks, groupsX, groupsY, groupsZ, dispatchInitiator, indirectArgumentsAddress);
+        }
+        finally
+        {
+            _host.EndDispatchResolution();
+        }
+    }
+
+    private void ResolveAndRecordDispatch(ulong submitId, RegisterBanks banks, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator,
+        ulong indirectArgumentsAddress)
+    {
         if (SharpEmu.HLE.Diagnostics.DiagDelay.WorkerDispatch)
         {
             SharpEmu.HLE.Diagnostics.DiagDelay.Hit(SharpEmu.HLE.Diagnostics.DelaySite.WorkerDispatch);

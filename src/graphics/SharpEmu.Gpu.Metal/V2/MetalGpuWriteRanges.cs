@@ -115,6 +115,101 @@ internal sealed class MetalGpuWriteRanges
 
         // One write alone, by its own range (Note's exact): no other write is taken into it.
         public bool Exact;
+
+        // The program whose storage binding the record is, and whether it is only that: whole bindings of at least
+        // WholeBindingBytes, no other write taken in (TryListWholeBindings).
+        public ulong Writer;
+        public bool WholeBinding;
+    }
+
+    /// <summary>
+    /// A storage binding this large is an arena many dispatches share: the record says what the program could reach, not
+    /// what it stores.
+    /// </summary>
+    internal const ulong WholeBindingBytes = 1 << 20;
+
+    /// <summary>The program whose storage binding is being noted; zero for any other write.</summary>
+    public ulong Writer { get; set; }
+
+    // One range somebody keeps an answer about, and how often a write that could change it was recorded: over the range, or
+    // anywhere. Retiring changes nothing: it leaves fewer writes pending.
+    private ulong _watchStart = ulong.MaxValue;
+    private ulong _watchEnd;
+
+    /// <summary>Moves whenever a write is recorded over the watched range, or one that may be, or another range is watched.</summary>
+    public long WatchStamp { get; private set; }
+
+    public void Watch(ulong start, ulong end)
+    {
+        (_watchStart, _watchEnd) = (start, end);
+        WatchStamp++;
+    }
+
+    /// <summary>The newest serial <see cref="TryListWholeBindings"/> listed last.</summary>
+    public ulong ListedSerial { get; private set; }
+
+    /// <summary>The order of the newest write <see cref="TryListWholeBindings"/> listed last.</summary>
+    public ulong ListedSequence { get; private set; }
+
+    /// <summary>The order of the newest write recorded.</summary>
+    public ulong LastSequence => _sequence;
+
+    /// <summary>
+    /// Keeps the records of whole bindings apart from every other write, and by program. A small store that touches an
+    /// arena's record is otherwise taken into it, and nothing tells any more that it was made.
+    /// </summary>
+    public bool KeepsWholeBindingsApart { get; set; }
+
+    /// <summary>
+    /// Lists the pending writes over the range when every one of them is a whole binding of a known program, and the range is
+    /// all that is known of what it stores there. False when any other write is pending over it: a store with its own
+    /// range, a copy, a fill, a label, a writeback, or one without a known destination.
+    /// </summary>
+    public bool TryListWholeBindings(ulong address, ulong size, ulong completed, List<(ulong Writer, ulong Bytes, ulong Serial)> writes)
+    {
+        writes.Clear();
+        ListedSequence = 0;
+        ListedSerial = 0;
+        if (size == 0 || address > ulong.MaxValue - size)
+        {
+            return false;
+        }
+
+        var end = address + size;
+        if ((_unboundedSerial > completed || ReachPending(_reaches, address, end, completed) != 0) && !UnboundedCannotReach(address, size, completed))
+        {
+            return false;
+        }
+
+        var labels = LabelPagesMayCover(address, end) ? _labelCount : 0;
+        for (var index = 0; index < labels; index++)
+        {
+            ref var label = ref _labels[index];
+            if (label.Serial > completed && label.End > address && label.Start < end)
+            {
+                return false;
+            }
+        }
+
+        for (var index = 0; index < _count; index++)
+        {
+            ref var record = ref _records[index];
+            if (record.Serial <= completed || record.End <= address || record.Start >= end)
+            {
+                continue;
+            }
+
+            if (!record.WholeBinding || record.Writer == 0)
+            {
+                return false;
+            }
+
+            ListedSequence = Math.Max(ListedSequence, record.Sequence);
+            ListedSerial = Math.Max(ListedSerial, record.Serial);
+            writes.Add((record.Writer, record.End - record.Start, record.Serial));
+        }
+
+        return writes.Count != 0;
     }
 
     private Record[] _records = new Record[64];
@@ -370,6 +465,11 @@ internal sealed class MetalGpuWriteRanges
             MutationProbeForTest?.Invoke();
             var sequence = ++_sequence;
             var end = address + size;
+            if (address < _watchEnd && end > _watchStart)
+            {
+                WatchStamp++;
+            }
+
             InvalidateClean(address, end);
             NoteNewest(address, end, serial);
             if (origin == MetalGpuWriteOrigin.EndOfPipeLabel)
@@ -378,6 +478,8 @@ internal sealed class MetalGpuWriteRanges
                 return sequence;
             }
 
+            var writer = origin == MetalGpuWriteOrigin.StorageBuffer ? Writer : 0;
+            var whole = origin == MetalGpuWriteOrigin.StorageBuffer && !exact && size >= WholeBindingBytes;
             // Draws and dispatches bind the same storage range over and over inside one
             // submission, so the newest record almost always absorbs the next one.
             for (var index = _count - 1; index >= 0 && index >= _count - 8; index--)
@@ -387,6 +489,16 @@ internal sealed class MetalGpuWriteRanges
                     ((exact || candidate.Exact) && !(exact && candidate.Exact && candidate.Start == address && candidate.End == end)))
                 {
                     continue;
+                }
+
+                if (whole != candidate.WholeBinding || writer != candidate.Writer)
+                {
+                    if (KeepsWholeBindingsApart && (whole || candidate.WholeBinding))
+                    {
+                        continue;
+                    }
+
+                    candidate.WholeBinding = false;
                 }
 
                 if (address < candidate.Start || end > candidate.End)
@@ -417,7 +529,10 @@ internal sealed class MetalGpuWriteRanges
                 }
             }
 
-            _records[_count++] = new Record { Start = address, End = end, Serial = serial, Sequence = sequence, Origin = origin, Exact = exact };
+            _records[_count++] = new Record
+            {
+                Start = address, End = end, Serial = serial, Sequence = sequence, Origin = origin, Exact = exact, Writer = writer, WholeBinding = whole,
+            };
             CountRecordBuckets(address, end, 1);
             _recordsByOrigin[(int)origin]++;
             WidenBounds(address, end);
@@ -722,6 +837,7 @@ internal sealed class MetalGpuWriteRanges
         {
             MutationProbeForTest?.Invoke();
             Version++;
+            WatchStamp++;
             LogWrite(0, ulong.MaxValue);
             NoteUnboundedRegionVersion(serial, regionVersion);
             if (serial != 0 && serial > _retiredSerial && serial >= _unboundedSerial)
@@ -761,6 +877,7 @@ internal sealed class MetalGpuWriteRanges
         try
         {
             Version++;
+            WatchStamp++;
             LogWrite(0, ulong.MaxValue, reach);
             MutationProbeForTest?.Invoke();
             NoteUnboundedRegionVersion(serial, regionVersion);
@@ -1737,6 +1854,7 @@ internal sealed class MetalGpuWriteRanges
     private void FoldOldest()
     {
         _folds++;
+        WatchStamp++;
         var half = _count / 2;
         var old = _records.AsSpan(0, half);
         old.Sort(static (a, b) => a.Start.CompareTo(b.Start));
@@ -1771,6 +1889,7 @@ internal sealed class MetalGpuWriteRanges
                 last.Sequence = Math.Max(last.Sequence, current.Sequence);
                 last.Fence = 0;
                 last.Exact = false;
+                last.WholeBinding = false;
 
                 last.End = Math.Max(last.End, current.End);
                 folded[^1] = last;

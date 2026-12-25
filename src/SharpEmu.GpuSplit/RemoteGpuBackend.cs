@@ -160,7 +160,7 @@ public sealed class RemoteGpuBackend : IGuestGpuBackend
         lock (writer.Gate)
         {
             // The pieces and the submission go back to back: another writer cannot put a record between them.
-            if (queue == 0 && dwordCount != 0 && SubmitCapture.Enabled)
+            if ((queue == 0 || SubmitCapture.CopiesCompute) && dwordCount != 0 && SubmitCapture.Enabled)
             {
                 message.CopiedBytes = SendCommandBytes(writer, memory, address, dwordCount * sizeof(uint), submissionId);
             }

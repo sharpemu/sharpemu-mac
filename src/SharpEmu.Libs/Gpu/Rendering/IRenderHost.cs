@@ -646,6 +646,16 @@ public interface IRenderHost
     // stream put no barrier, wait or other ordering between them. Consumed by that dispatch.
     bool NextDispatchMayOverlap { get => false; set { } }
 
+    // A dispatch is about to be resolved and recorded; it was, or was given up. Between the two the host may answer a read of
+    // the dispatch's constants before the GPU is done with everything that could write them: ReadsConstantsAhead. It then
+    // checks them on the GPU in front of the dispatch, which runs nothing if they were not final - so the dispatch has to be
+    // recorded as one, and at once: no host stand-in may take its place.
+    void BeginDispatchResolution() { }
+
+    void EndDispatchResolution() { }
+
+    bool ReadsConstantsAhead => false;
+
     // The textures shaders reach through the bindless heap, by the bytes they lie over, for the check that decides whether a
     // dispatch that reads the heap may overlap. Null from a host that does not say: such a dispatch is then ordered.
     IHeapTextures? HeapTextures => null;

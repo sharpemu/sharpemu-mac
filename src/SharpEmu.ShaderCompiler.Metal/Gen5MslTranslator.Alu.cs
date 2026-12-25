@@ -903,8 +903,7 @@ public static partial class Gen5MslTranslator
 
             if (_options.BoundedRelativeMoves)
             {
-                _moveRelativeOffsets ??= Ir.Gen5MoveRelativeOffsets.Analyze(_request.Program, VectorWriteCoversRead);
-                if (_moveRelativeOffsets.TryGetValue(instruction.Pc, out var offsets) &&
+                if (MoveRelativeOffsets().TryGetValue(instruction.Pc, out var offsets) &&
                     offsets.Length != 0)
                 {
                     return TryEmitBoundedMoveRelative(instruction, offsets, out error);
@@ -976,6 +975,10 @@ public static partial class Gen5MslTranslator
 
         private IReadOnlyDictionary<uint, uint[]>? _moveRelativeOffsets;
 
+        private IReadOnlyDictionary<uint, uint[]> MoveRelativeOffsets() =>
+            _moveRelativeOffsets ??= Ir.Gen5MoveRelativeOffsets.Analyze(
+                _request.Program, VectorWriteCoversRead, _options.SelectedRelativeMoves);
+
         private IReadOnlySet<uint>? _writeCoverExecFullPcs;
         private bool? _canExpandLaunchMask;
 
@@ -1019,14 +1022,16 @@ public static partial class Gen5MslTranslator
                     _request.Program,
                     wave32: _waveLaneCount == 32,
                     trackLaneSpills: _options.ExecLaneSpills,
-                    trackWholeWave: _options.ExecWholeWave);
+                    trackWholeWave: _options.ExecWholeWave,
+                    singleMasks: _options.SelectedRelativeMoves && MasksAreSingleWrites);
                 if (_writeCoverExecFullPcs.Contains(writePc))
                 {
                     return true;
                 }
             }
 
-            _execSubsets ??= new Ir.Gen5ExecSubsetAnalysis(_request.Program, wave32: _waveLaneCount == 32);
+            _execSubsets ??= new Ir.Gen5ExecSubsetAnalysis(
+                _request.Program, wave32: _waveLaneCount == 32, singleMasks: _options.SelectedRelativeMoves && MasksAreSingleWrites);
             return _execSubsets.Covers(writePc, readPc);
         }
 
@@ -1068,12 +1073,14 @@ public static partial class Gen5MslTranslator
                     return false;
                 }
 
-                var selected = VectorExpression(source.Value + sourceOffsets[0]);
+                // Modulo the register file, like the unbounded form's index.
+                string Selected(uint offset) => VectorExpression(unchecked(source.Value + offset) & (VectorRegisterFileCount - 1));
+                var selected = Selected(sourceOffsets[0]);
                 for (var index = 1; index < sourceOffsets.Length; index++)
                 {
                     selected =
                         $"({sourceSelector} == {FormatUInt(sourceOffsets[index])} " +
-                        $"? {VectorExpression(source.Value + sourceOffsets[index])} : {selected})";
+                        $"? {Selected(sourceOffsets[index])} : {selected})";
                 }
 
                 value = Temp("uint", selected);

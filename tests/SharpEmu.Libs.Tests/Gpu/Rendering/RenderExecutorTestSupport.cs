@@ -623,6 +623,16 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public bool NextDispatchMayOverlap { get; set; }
 
+    /// <summary>The dispatch being resolved was given constants the host has yet to check.</summary>
+    public bool ReadsConstantsAhead { get; set; }
+
+    /// <summary>Dispatch resolutions begun and not ended, and all begun.</summary>
+    public (int Open, int Begun) DispatchResolutions { get; private set; }
+
+    public void BeginDispatchResolution() => DispatchResolutions = (DispatchResolutions.Open + 1, DispatchResolutions.Begun + 1);
+
+    public void EndDispatchResolution() => DispatchResolutions = (DispatchResolutions.Open - 1, DispatchResolutions.Begun);
+
     /// <summary>What the bindless heap holds, for a dispatch that reads it; null: this host does not say.</summary>
     public HeapTextureSpans? Heap { get; init; }
 

@@ -3,6 +3,11 @@
 
 using System.Runtime.InteropServices;
 using SharpEmu.Gpu.Metal.V2;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Rendering;
 using Xunit;
 
 namespace SharpEmu.Gpu.Metal.Tests;
@@ -119,6 +124,98 @@ public sealed unsafe partial class MetalGuestViewTests
         host.FlushAndWaitForGpu();
     }
 
+    // A texture over a window keeps the window's buffer: when that one is replaced the image gets a texture over the new one, and
+    // the next bind of it finds the new texture. The switch off, it keeps the old. The window is replaced as a command buffer
+    // opens: by itself, or for the writeback of another image, which opens one with the image cache's lock held.
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void ATextureOverAWindowFollowsIt(bool ordered, bool insideAWriteback)
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var backing = RunBacking();
+        using var rig = new HostRig(Device.Value, backing);
+        var host = rig.Host;
+        host.AliasOrder = ordered;
+        var sampled = LinearImage(RunAddress(4), ImageRole.Texture);
+        nint Bind()
+        {
+            using var preparation = host.BeginPreparation();
+            var image = host.ImageCache.FindImage(ref sampled);
+            _ = host.ImageCache.AcquireTextureView(image, in sampled);
+            Assert.True(host.ImageCache.GetImage(image).IsWindowLinearView);
+            return host.ImageCache.GetImage(image).Texture;
+        }
+
+        var before = Bind();
+        Assert.Equal(before, Bind());
+        if (insideAWriteback)
+        {
+            // A storage image elsewhere, written by the GPU as far as the cache knows.
+            var storage = LinearImage(backing.Base + (300 * ShmScatteredBacking.Piece), ImageRole.StorageImage);
+            using var preparation = host.BeginPreparation();
+            _ = host.ImageCache.AcquireTextureView(host.ImageCache.FindImage(ref storage), in storage);
+        }
+
+        Assert.False(host.GuestMemory.IsInPlace(host.ResolveStorageBuffer(RunAddress(15), 2 * ShmScatteredBacking.Piece, written: false)));
+        host.FlushCommandBuffer();
+        var (epoch, replaced) = (host.ImageCache.Epochs.Binding, host.GuestMemory.WindowsReplaced);
+        if (insideAWriteback)
+        {
+            Assert.True(host.ImageCache.FlushGpuWrites(backing.Base + (300 * ShmScatteredBacking.Piece), 64, MetalWritebackCause.HostRead));
+        }
+        else
+        {
+            Assert.True(host.IsRecording);
+        }
+
+        // The new command buffer replaced the window; the texture waits for the next draw or dispatch.
+        Assert.True(host.GuestMemory.WindowsReplaced > replaced);
+        Assert.Equal(0L, host.ImageCache.WindowViewsRenewed);
+        host.BeginPreparation().Dispose();
+        Assert.Equal(ordered ? 1L : 0L, host.ImageCache.WindowViewsRenewed);
+        if (ordered)
+        {
+            Assert.True(host.ImageCache.Epochs.Binding > epoch, "memos and tables of the old texture still stand");
+        }
+
+        var after = Bind();
+        Assert.Equal(ordered, after != before);
+        Assert.Equal(after, Bind());
+        Assert.Equal(ordered ? 1L : 0L, host.ImageCache.WindowViewsRenewed);
+        host.FlushAndWaitForGpu();
+    }
+
+    private static ImageRequest LinearImage(ulong address, ImageRole role)
+    {
+        const uint side = 64;
+        var description = ImageDescription.Create();
+        description.Data = new GuestSpan(address, side * side * 4);
+        description.PixelFormat = GpuFormat.R8G8B8A8Unorm;
+        description.GuestFormat = GuestPixelFormat.Bits8_8_8_8UNorm;
+        description.Type = GuestImageType.Color2D;
+        description.Extent = new GpuExtent3D(side, side, 1);
+        description.Resources = new SubresourceCount(1, 1);
+        description.Pitch = side;
+        description.BytesPerBlock = 4;
+        description.Samples = 1;
+        description.TileMode = GuestTileMode.Linear;
+        description.MipLayout[0] = new MipLevelLayout { Offset = 0, Size = side * side * 4, Pitch = side, Height = side };
+        return new ImageRequest(description, ImageViewDescription.Default with
+        {
+            Format = GpuFormat.R8G8B8A8Unorm,
+            Type = GpuImageViewType.Type2D,
+            Aspect = GpuImageAspect.ColorBit,
+            LayerCount = 1,
+            Usage = role == ImageRole.StorageImage ? GpuImageUsage.StorageBit : GpuImageUsage.SampledBit,
+        }, role);
+    }
+
     // A view of bytes an earlier command buffer still writes through a window is bound behind it, once per command buffer.
     [Theory]
     [InlineData(true)]
@@ -170,6 +267,160 @@ public sealed unsafe partial class MetalGuestViewTests
         _ = ((IMetalImageCacheOwner)host).BeginTransfer(MetalTransferCause.GuestCopy);
 
         Assert.Equal(before + 1, host.AliasOrderCounts.AtStart);
+        OpenGate(gate);
+        host.FlushAndWaitForGpu();
+    }
+
+    // Thousands of ordered command buffers, a window replaced for every other one and a view dispatch in between: each label is
+    // seen by the CPU and each submission's completion work runs. A label or a wake that is lost is a guest that waits for good.
+    [Fact]
+    public void LabelsAndCompletionsOfOrderedCommandBuffersAllArrive()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        const int rounds = 3000;
+        const ulong half = ShmScatteredBacking.Piece / 2;
+        using var backing = RunBacking();
+        using var rig = new HostRig(Device.Value, backing);
+        var host = rig.Host;
+        host.AliasOrder = true;
+        var pipeline = Kernel(BumpWords, "bump");
+        var label = backing.Base + 0x100;
+        var completed = 0;
+        for (var round = 1; round <= rounds; round++)
+        {
+            Assert.True(host.IsRecording);
+            var stage = BindStorage(host, (RunAddress(0) + 0x1CF60, 16 * 1024, true));
+            DispatchBump(host, pipeline, stage.Buffers[0], (round & 7) == 0 ? 4096 : 64);
+            if ((round & 1) == 0)
+            {
+                // The edge goes to and fro over the last pages before it and the first behind.
+                var edge = RunAddress(16) + ((ulong)((round / 2) % 100) * half);
+                _ = host.ResolveStorageBuffer(edge - half, 2 * half, written: false);
+            }
+
+            if (round % 5 == 0)
+            {
+                stage = BindStorage(host, (backing.Base + (200 * ShmScatteredBacking.Piece), 5 * Mib, true));
+                DispatchBump(host, pipeline, stage.Buffers[0], 64);
+                host.CommitAfterWrittenGuestViews();
+                Assert.True(host.IsRecording);
+            }
+
+            host.Completions.Enqueue(host.SubmissionSerial, () => Interlocked.Increment(ref completed));
+            host.RecordEndOfPipe(new EndOfPipeWrite(EndOfPipeWriteKind.Write64, 1, label, (ulong)round));
+            host.FlushCommandBuffer();
+            if (round % 16 == 0 || round == rounds)
+            {
+                var want = (ulong)round;
+                Assert.True(
+                    SpinWait.SpinUntil(() => BackingWord(backing, label) >= want && Volatile.Read(ref completed) >= (int)want, 5_000),
+                    $"round {round}: label={BackingWord(backing, label)} completions={Volatile.Read(ref completed)} " +
+                    $"serial={host.CompletedSerial} orders={host.AliasOrderCounts}");
+            }
+        }
+
+        host.FlushAndWaitForGpu();
+        MetalNative.SendVoid(pipeline, SelRelease);
+        output.WriteLine($"{rounds} rounds, orders={host.AliasOrderCounts}, windows replaced={host.GuestMemory.WindowsReplaced}, " +
+            $"in flight={host.GuestMemory.WindowsReplacedInFlight}, held={host.GuestMemory.WindowMovesHeld}");
+    }
+
+    private static ulong BackingWord(ShmScatteredBacking backing, ulong address)
+    {
+        Span<byte> bytes = stackalloc byte[8];
+        Assert.True(backing.TryRead(address, bytes));
+        return BitConverter.ToUInt64(bytes);
+    }
+
+    // A large range waits for the submission that still uses the windows it would replace. It may be asked for with the image
+    // cache's lock held, and the submission's completion work may be waiting for that lock: the wait is for the GPU alone. A wait
+    // for the completion work as well (signalOnly off, as it was) never ends.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AWaitForAWindowDoesNotWaitForWorkThatNeedsTheCacheLock(bool signalOnly)
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var backing = RunBacking();
+        using var rig = new HostRig(Device.Value, backing);
+        var host = rig.Host;
+        host.AliasOrder = true;
+        if (!signalOnly)
+        {
+            host.GuestMemory.WaitForSubmission = (serial, _, _) =>
+            {
+                _ = host.Completions.WaitFor(serial);
+                return true;
+            };
+        }
+
+        var gate = CommitBehindAGate(host, () => _ = BindStorage(host, (RunAddress(2), 4096, true)));
+        var ran = false;
+        host.Completions.Enqueue(host.SubmissionSerial - 1, () =>
+        {
+            using var held = host.ImageCache.HoldForReacquire();
+            Volatile.Write(ref ran, true);
+        });
+        Assert.True(host.IsRecording);
+
+        var resolve = Task.Run(() =>
+        {
+            using var held = host.ImageCache.HoldForReacquire();
+            return host.GuestMemory.TryResolveInPlace(RunAddress(15), 5 * Mib, out _);
+        });
+        Assert.False(resolve.Wait(200), "it did not wait for the submission that uses the window");
+        OpenGate(gate);
+
+        if (!signalOnly)
+        {
+            Assert.False(resolve.Wait(1_000), "the wait for completion work that needs the held lock ended");
+            Assert.False(Volatile.Read(ref ran));
+            host.Completions.CancelWaits();
+            Assert.True(resolve.Wait(5_000));
+            host.Completions.ResumeWaits();
+            return;
+        }
+
+        Assert.True(resolve.Wait(5_000), "the wait for the GPU never ended");
+        Assert.True(resolve.Result);
+        Assert.Equal((1L, 0L), (host.AliasOrderCounts.OnHost, host.AliasHostWaitsGivenUp));
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref ran), 5_000), "the completion work did not run");
+        host.FlushAndWaitForGpu();
+    }
+
+    // A GPU that does not get there in time: the range is staged for this command buffer, as a small one is, and a line says so.
+    [Fact]
+    public void AWaitForAWindowGivesUp()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var backing = RunBacking();
+        using var rig = new HostRig(Device.Value, backing);
+        var host = rig.Host;
+        host.AliasOrder = true;
+        host.AliasHostWaitMilliseconds = 50;
+        var gate = CommitBehindAGate(host, () => _ = BindStorage(host, (RunAddress(2), 4096, true)));
+        Assert.True(host.IsRecording);
+
+        Assert.False(host.GuestMemory.TryResolveInPlace(RunAddress(15), 5 * Mib, out _));
+
+        Assert.Equal((1L, 1L), (host.AliasOrderCounts.OnHost, host.AliasHostWaitsGivenUp));
+        Assert.Equal(1L, host.GuestMemory.WindowMovesHeld);
+        _ = ((IMetalImageCacheOwner)host).BeginTransfer(MetalTransferCause.GuestCopy);
+        host.FlushCommandBuffer();
+        Assert.True(host.IsRecording);
+        Assert.True(host.GuestMemory.TryResolveInPlace(RunAddress(15), 5 * Mib, out _));
         OpenGate(gate);
         host.FlushAndWaitForGpu();
     }

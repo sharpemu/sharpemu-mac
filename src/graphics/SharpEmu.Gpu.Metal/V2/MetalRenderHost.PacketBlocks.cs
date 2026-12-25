@@ -36,7 +36,8 @@ internal sealed partial class MetalRenderHost
         {
             // The hinted pending query is the worker's; off it, the ownership test that only reads.
             return PacketBlockReads.Enabled && !block.IsEmpty &&
-                !IsOwnedConcurrent(ConcurrentQuery.Word, address, (ulong)block.Length) && _memory.TryRead(address, block);
+                !IsOwnedConcurrent(ConcurrentQuery.Word, address, (ulong)block.Length) &&
+                _memory.TryRead(address, block);
         }
 
         return PacketBlockReads.Enabled && !block.IsEmpty && TryReadUnownedBytes(address, (ulong)block.Length, block);

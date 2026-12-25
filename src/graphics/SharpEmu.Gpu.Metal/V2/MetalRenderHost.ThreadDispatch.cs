@@ -174,6 +174,7 @@ internal sealed partial class MetalRenderHost
             MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers);
         }
 
+        CheckGuardedDispatch(encoder, in groups);
         EnsureComputePipelineState(encoder, entry);
         ApplyStageBindings(graphics: false);
         MetalV2Native.SendDispatchIndirect(

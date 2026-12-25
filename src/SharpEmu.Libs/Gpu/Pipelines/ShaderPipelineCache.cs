@@ -4248,7 +4248,15 @@ internal sealed class KeptComputeProgram
     public ComputeStageRegisters? Registers;
     public ShaderSource? Source;
     public Gen5ComputeSystemRegisters SystemRegisters;
-    public ProgramSourceEntry? Entry;
+    private ProgramSourceEntry? _entry;
+
+    // Its program as it is planned now: an entry planned again since it was kept is let go (ProgramSourceEntry.Newest).
+    public ProgramSourceEntry? Entry
+    {
+        get => ShaderProgramCache.KeepsReplannedPrograms && _entry is { } entry ? _entry = entry.Newest : _entry;
+        set => _entry = value;
+    }
+
     public ShaderPipelineCache.KernelDemand? Kernel;
     public long Rebinds;
     // The identity recheck turn came while one of the program's dispatches was deferred: its next dispatch on the command

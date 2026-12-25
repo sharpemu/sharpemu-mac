@@ -316,4 +316,58 @@ public sealed class HeapRecordReplanTests : IDisposable
         Assert.NotEmpty(request.HeapImageByMemoryIndex);
         Assert.Equal(1u, stage.Program!.Bindings!.HeapViewCount);
     }
+
+    // The graphics prewarm plans a recorded program with what the host answers for the heap, as its session did. Planned
+    // without, it is another program than the draw asks for, as here, or, where the images that are left fit the budget, one of
+    // another image binding policy than the recorded one: that record was skipped as stale, and its program was first compiled
+    // by the draw that needed it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheGraphicsPrewarmPlansARecordWithTheHostsHeap(bool heap)
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "SharpEmuTests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            var limits = MetalStableImagePrewarmTests.MetalLimits;
+            _guest.Host.SupportsBindlessHeap = true;
+            _guest.Host.GraphicsImageDescriptorLimits = limits;
+            _guest.Host.ComputeImageDescriptorLimits = limits;
+            for (uint key = 0; key < 4; key++)
+            {
+                _guest.WriteWords(Heap + key * 32, 0x2000 + key, Format32Float << 20, 0, 0xFAC | (8u << 28), 0, 0, 0, 0);
+            }
+
+            // The T# at a lane's offset in the V# of s[0:3]: a heap record from the first plan on.
+            _guest.RegisterProgram(Code, Header,
+            [
+                0x7E280500,             // v_readfirstlane_b32 s20, v0
+                0x8F148514,             // s_lshl_b32 s20, s20, 5
+                0xF42C0100, 0x28000000, // s_buffer_load_dwordx8 s[4:11], s[0:3], s20
+                0xF0000100, 0x00010000, // image_load v0, v0, s[4:11] dmask:0x1 dim:1D
+                0xBF8C3F70,             // s_waitcnt vmcnt(0)
+                0xF800180F, 0x00000000, // exp mrt0 v0, v0, v0, v0 done vm
+                0xBF810000,             // s_endpgm
+            ]);
+            using (var list = GraphicsPrewarmList.Open(directory))
+            {
+                _guest.Host.GraphicsPrewarm = list;
+                var cursor = 0u;
+                Assert.True(_guest.Programs.TryGetProgram(_guest.Source(Code, ShaderStage.Pixel, [Low(Heap), High(Heap) | (32u << 16), 4, 0x00FFF000]), PixelOptions(),
+                    strictShaders: true, ref cursor, out _, out _, out var rejection), rejection);
+                Assert.True(Assert.Single(_guest.Compiler.Requests).Resources.Info.UsesBindlessHeap);
+            }
+
+            using var recorded = GraphicsPrewarmList.Open(directory);
+            var item = Assert.Single(recorded!.Loaded());
+            var compiler = new FakeShaderCompiler();
+            Assert.True(ShaderPrewarmCompiler.TryCompileGraphicsPrewarm(item, compiler, limits, out _, out var error, out var stale,
+                bindlessHeap: heap), $"stale={stale} {error}");
+            Assert.Equal(heap, Assert.Single(compiler.Requests).Resources.Info.UsesBindlessHeap);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
 }

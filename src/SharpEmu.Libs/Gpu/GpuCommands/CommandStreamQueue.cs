@@ -1888,6 +1888,7 @@ public sealed class CommandStreamQueue
 
             _processingThread = Thread.CurrentThread;
             _activePreparation = submission?.Preparation;
+            RunningCommands = submission is null ? default : (submission.Address, submission.DwordCount);
             // A submission whose guest is waiting to learn whether its prefix ran keeps running to its
             // own end or wait: its completion capture spans one slice.
             _yieldRequestedLocked = false;
@@ -2558,6 +2559,12 @@ public sealed class CommandStreamQueue
 
         return heads;
     }
+
+    /// <summary>
+    /// The packets of the submission whose slice runs, as the guest submitted them (its root buffer). Only the thread that
+    /// runs the slice reads it: the host learns there where the submission's command memory is.
+    /// </summary>
+    public (ulong Address, uint DwordCount) RunningCommands { get; private set; }
 
     // Diagnostics: where a queued submission's packets are, so a stall report can list them.
     public bool TryGetSubmissionRange(int queueId, ulong submissionId, out ulong address, out uint dwordCount)

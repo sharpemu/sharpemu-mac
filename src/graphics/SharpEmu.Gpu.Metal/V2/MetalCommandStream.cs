@@ -70,6 +70,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     public void BeginSubmission(int queueId, ulong submissionId, object? geometrySnapshots)
     {
+        NoteCommandMemory(queueId, submissionId);
         if (OnCommandThread)
         {
             // The translation state belongs to the interpreting thread; the command buffer to the worker.
@@ -114,6 +115,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         NoteLabelStagedReadsSubmission();
         NativeOcclusionBeginQueue(queueId);
         NoteStreamSubmission(queueId, submissionId);
+        EnterCommandMemory(queueId, submissionId);
         CommitCoalescedIfOverdue();
         _ = EnsureCommandBuffer();
     }
@@ -829,10 +831,12 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     /// <summary>Whether the worker commits the open buffer for a GPU that has run dry.</summary>
     internal bool CommitWhenGpuDry { get; set; } = SharpEmu.HLE.Diagnostics.LiveSwitches.CommitWhenGpuDry.Value != 0;
 
-    internal long GpuDryMinCommands { get; set; } = MetalV2Diagnostics.GpuDryMinCommands;
+    internal long GpuDryMinCommands { get; set; } = SharpEmu.HLE.Diagnostics.LiveSwitches.GpuDryMinCommands.Value;
 
     internal long GpuDryMinTicks { get; set; } =
-        MetalV2Diagnostics.GpuDryMinMicroseconds * System.Diagnostics.Stopwatch.Frequency / 1_000_000L;
+        GpuDryTicks(SharpEmu.HLE.Diagnostics.LiveSwitches.GpuDryMinMicroseconds.Value);
+
+    private static long GpuDryTicks(int microseconds) => microseconds * System.Diagnostics.Stopwatch.Frequency / 1_000_000L;
 
     internal long GpuDrySplitTicksPerMb { get; set; } =
         MetalV2Diagnostics.GpuDrySplitMicrosecondsPerMb * System.Diagnostics.Stopwatch.Frequency / 1_000_000L;
@@ -2276,10 +2280,11 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             }
 
             var headSerial = _inFlightSerials[_inFlightHead];
+            var idleTimes = _inFlightIdleTimes[_inFlightHead];
             _inFlightBuffers[_inFlightHead] = 0;
             _inFlightHead = (_inFlightHead + 1) % MaxInFlightSubmissions;
             _inFlightCount--;
-            SampleSubmission(head, headSerial);
+            SampleSubmission(head, headSerial, in idleTimes);
             MetalNative.SendVoid(head, SelRelease);
         }
     }

@@ -486,6 +486,7 @@ internal sealed partial class MetalRenderHost :
         // The CPU trap releases a page to let a faulting store land; this is the steady
         // point at which it is taken back.
         SharpEmu.HLE.GpuMemory.GuestSlotTrap.Rearm();
+        _commandBufferOpened = CACurrentMediaTime();
         return _commandBuffer;
     }
 
@@ -810,6 +811,7 @@ internal sealed partial class MetalRenderHost :
         }
 
         _flushCauses[(int)why]++;
+        _commitCause = why;
         NotePreparationCommit(why);
         RequestLabelLanding(LabelLandCause.Commit);
         _passEndFlushReason = reason;
@@ -1023,6 +1025,7 @@ internal sealed partial class MetalRenderHost :
         _inFlightBuffers[slot] = buffer;
         _inFlightSerials[slot] = serial;
         _inFlightCommitTimes[slot] = _previousCommitTime;
+        _inFlightIdleTimes[slot] = TakeGpuIdleTimes();
         if (WaitBacklog)
         {
             _inFlightDescs[slot] = $"{_flushCauses[(int)MetalFlushCause.Stream]}/{LastWorkDescription}";
@@ -1106,15 +1109,16 @@ internal sealed partial class MetalRenderHost :
         {
             var buffer = _inFlightBuffers[_inFlightHead];
             var serial = _inFlightSerials[_inFlightHead];
+            var idleTimes = _inFlightIdleTimes[_inFlightHead];
             _inFlightBuffers[_inFlightHead] = 0;
             _inFlightHead = (_inFlightHead + 1) % MaxInFlightSubmissions;
             _inFlightCount--;
-            SampleSubmission(buffer, serial);
+            SampleSubmission(buffer, serial, in idleTimes);
             MetalNative.SendVoid(buffer, SelRelease);
         }
     }
 
-    private void SampleSubmission(nint buffer, ulong serial)
+    private void SampleSubmission(nint buffer, ulong serial, in GpuIdleTimes idleTimes)
     {
         if (DsTrace.Gpu && _dsLateCount != 0)
         {
@@ -1179,6 +1183,7 @@ internal sealed partial class MetalRenderHost :
         var gpuStart = MetalNative.SendDouble(buffer, SelGpuStartTime);
         var gpuEnd = MetalNative.SendDouble(buffer, SelGpuEndTime);
         var gpuSeconds = ExecutionSeconds(gpuStart, gpuEnd);
+        NoteGpuIdle(in idleTimes, gpuStart, gpuEnd);
         if (gpuSeconds > 0)
         {
             _gpuBusySeconds += gpuSeconds;
@@ -1488,6 +1493,7 @@ internal sealed partial class MetalRenderHost :
         bool partial)
     {
         var finished = System.Diagnostics.Stopwatch.GetTimestamp();
+        _hostWaitEnded = CACurrentMediaTime();
         Interlocked.Increment(ref _gpuWaits);
         Interlocked.Add(ref _gpuWaitTicks, finished - started);
         _waitsByReason[(int)reason]++;
@@ -1511,7 +1517,7 @@ internal sealed partial class MetalRenderHost :
             var key = match.Origin == MetalGpuWriteOrigin.Unbounded
                 ? $"Unbounded(0x{_unboundedProducer:X16})"
                 : match.Origin.ToString();
-            key += $"<-0x{SharpEmu.ShaderCompiler.Resources.MaterializingShader.Hash:X16}";
+            key += $"<-0x{SharpEmu.ShaderCompiler.Resources.MaterializingShader.Hash:X16}@q{_streamQueue}";
             _waitOrigins[key] = _waitOrigins.GetValueOrDefault(key) + 1;
             if (WaitStacks)
             {
@@ -1530,7 +1536,7 @@ internal sealed partial class MetalRenderHost :
         _slowWaitReports++;
         var now = CACurrentMediaTime();
         var line = new System.Text.StringBuilder(512);
-        line.Append($"[METAL-V2][SLOW-WAIT] serial={serial} reason={reason} partial={(partial ? 1 : 0)} ");
+        line.Append($"[METAL-V2][SLOW-WAIT] serial={serial} reason={reason} partial={(partial ? 1 : 0)} ring={StreamRingName} queue={_streamQueue} ");
         if (reason == MetalWaitReason.ReadRange)
         {
             // What was read, and the write it waited for. Another wait reason has no read of
@@ -2642,6 +2648,11 @@ internal sealed partial class MetalRenderHost :
             return false;
         }
 
+        if (SharpEmu.HLE.Diagnostics.LiveSwitches.ConstantReads.Value == ConstantReadsAheadMode && TryReadConstantsAhead(address, destination))
+        {
+            return true;
+        }
+
         WaitForGuestBytes(address, size);
         return _memory.TryRead(address, destination);
     }
@@ -2729,6 +2740,7 @@ internal sealed partial class MetalRenderHost :
             Span<byte> before = WaitStacks && size is > 0 and <= 256 ? stackalloc byte[(int)size] : default;
             var haveBefore = !before.IsEmpty && _memory.TryRead(address, before);
             var match = _gpuWrites.LastMatch;
+            var constants = !wholeSubmission && BeginConstantReadAudit(address, size);
             if (wholeSubmission || !TryWaitForWriteFence(address, size, pending))
             {
                 var landed = _commandBuffer != 0 && pending >= _submissionSerial
@@ -2738,6 +2750,11 @@ internal sealed partial class MetalRenderHost :
                 {
                     throw RefuseUnlandedRead(address, size, pending, "a recorded write");
                 }
+            }
+
+            if (constants)
+            {
+                AuditConstantRead(address, size);
             }
 
             ReportCapsAfterWait();
@@ -3629,6 +3646,7 @@ internal sealed partial class MetalRenderHost :
 
         _slowWaitReports = 0;
         ResetSlowCompletionReports();
+        PrintConstantReads();
         if (WaitOrigins && _waitOrigins.Count != 0)
         {
             Console.Error.WriteLine("[METAL-V2][WAIT-ORIGINS] " + string.Join(' ',
@@ -3813,7 +3831,7 @@ internal sealed partial class MetalRenderHost :
             $"clears_encoded={encodedClears} depth_joins={depthJoins} depth_join_sampled={depthJoinsSampled} depth_join_copies={depthJoinsCopies} " +
             $"subset_joins={subsetJoins} subset_join_sampled={subsetJoinsSampled}{TakeSubsetRefusals()} " +
             $"join_device_ranges=[{FormatDeviceRangeJoinChecks()}] " +
-            $"{TakeUnionPassText()} flush_hold=[{FormatHeldCommits()}] {FormatGpuDryCommits()} {FormatDeferredFills()} " +
+            $"{TakeUnionPassText()} flush_hold=[{FormatHeldCommits()}] {FormatGpuDryCommits()} {FormatGpuIdle()} {FormatDeferredFills()} " +
             $"transfers=[{TakeTransferCauses()}] {TakePreludeText()}" +
             (CopiesShareCompute ? $" copies_in_encoder={_copiesInEncoder}" : "") +
             $" alias_writes_discarded={_imageCache.TakeAliasWritesDiscarded()} " +
@@ -4112,6 +4130,7 @@ internal sealed partial class MetalRenderHost :
         DisposeFillWords();
         DisposeOcclusionAudit();
         DisposeWriteFences();
+        DisposeConstantReads();
         DisposeHostMovie();
         DisposeBindlessHeap();
         DisposeBindlessImages();

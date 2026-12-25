@@ -2441,15 +2441,27 @@ internal sealed partial class MetalRenderHost
             groupsX = PersistentThreadGroups;
         }
 
+        // Resolved with constants read ahead of the writes over them, or behind one that was: its counts are zeroed on the GPU
+        // if they were not final (MetalRenderHost.ConstantReads.cs).
+        var checkedGroups = CheckDispatch(encoder, Math.Max(groupsX, 1), Math.Max(groupsY, 1), Math.Max(groupsZ, 1));
         EnsureComputePipelineState(encoder, entry);
         ApplyStageBindings(graphics: false);
         ApplyHullLaunch(encoder);
         OrderGuestDispatch(encoder);
-        MetalNative.SendDispatch(
-            encoder,
-            SelDispatchThreadgroups,
-            new MtlSize { Width = Math.Max(groupsX, 1), Height = Math.Max(groupsY, 1), Depth = Math.Max(groupsZ, 1) },
-            entry.ThreadsPerThreadgroup);
+        if (checkedGroups.IsValid)
+        {
+            MetalV2Native.SendDispatchIndirect(
+                encoder, SelDispatchIndirect, checkedGroups.Buffer, (nuint)checkedGroups.Offset, entry.ThreadsPerThreadgroup);
+        }
+        else
+        {
+            MetalNative.SendDispatch(
+                encoder,
+                SelDispatchThreadgroups,
+                new MtlSize { Width = Math.Max(groupsX, 1), Height = Math.Max(groupsY, 1), Depth = Math.Max(groupsZ, 1) },
+                entry.ThreadsPerThreadgroup);
+        }
+
         CountDraw(started);
         SharpEmu.Libs.VideoOut.Overlay.OverlayTelemetry.RecordDispatch();
         ProfileWork(
@@ -2602,6 +2614,7 @@ internal sealed partial class MetalRenderHost
 
         RefuseSpilledIndirectDispatch(entry);
         var groups = EncodeDispatchGuard(encoder, in range, argumentsAddress, _indirectDispatchAxes);
+        CheckGuardedDispatch(encoder, in groups);
         EnsureComputePipelineState(encoder, entry);
         ApplyStageBindings(graphics: false);
         OrderGuestDispatch(encoder);

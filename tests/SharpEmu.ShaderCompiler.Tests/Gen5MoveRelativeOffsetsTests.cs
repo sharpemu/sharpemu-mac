@@ -33,8 +33,8 @@ public sealed class Gen5MoveRelativeOffsetsTests
     private uint Branch(string opcode, uint targetPc) =>
         Add(opcode, Gen5ShaderEncoding.Sopp, [], [], 0xBF820000u | (ushort)(short)((int)(targetPc - _pc - 4) / 4));
 
-    private IReadOnlyDictionary<uint, uint[]> Analyze(Func<uint, uint, bool>? writeCoversRead = null) =>
-        Gen5MoveRelativeOffsets.Analyze(new Gen5ShaderProgram(0x1000, _program), writeCoversRead);
+    private IReadOnlyDictionary<uint, uint[]> Analyze(Func<uint, uint, bool>? writeCoversRead = null, bool selects = false) =>
+        Gen5MoveRelativeOffsets.Analyze(new Gen5ShaderProgram(0x1000, _program), writeCoversRead, selects);
 
     private static Gen5Operand Constant(uint encoded) => new(Gen5OperandKind.EncodedConstant, encoded);
 
@@ -51,6 +51,11 @@ public sealed class Gen5MoveRelativeOffsetsTests
     {
         Vector("VBfeU32", 10, Gen5Operand.Vector(5), Constant(Four), Constant(Two));
         Vector("VMulU32U24", 11, Constant(Three), Gen5Operand.Vector(10));
+        return Waterfall(body);
+    }
+
+    private uint Waterfall(Action? body = null)
+    {
         Scalar("SMovB64", 2, Gen5Operand.Scalar(126));
         var head = Add("VReadfirstlaneB32", Gen5ShaderEncoding.Vop1, [Gen5Operand.Scalar(4)], [Gen5Operand.Vector(11)]);
         Add("VCmpxEqU32", Gen5ShaderEncoding.Vopc, [], [Gen5Operand.Scalar(4), Gen5Operand.Vector(11)]);
@@ -70,6 +75,131 @@ public sealed class Gen5MoveRelativeOffsetsTests
         var move = WaterfallOverAPerLaneIndex();
 
         Assert.Equal(new uint[] { 0, 3, 6, 9 }, Analyze((_, _) => true)[move]);
+    }
+
+    // The cascade idiom: one bit per candidate, 8 always set and 1, 2 and 4 by three compares, the lowest set bit,
+    // times three. v12 = vcc ? 9 : low, v13 = vcc ? 11 : 10, v12 = vcc ? v13 : v12, v14 = 4 | v12, v12 = vcc ? v14 : v12.
+    private uint WaterfallOverASelectedIndex(Gen5Operand? low = null, uint select = 6, bool clamp = false, Action? between = null)
+    {
+        var sdwa = new Gen5SdwaControl(6, 0, 6, select, false, false, 0, 0, 0, clamp, null);
+        void Pick(uint destination, Gen5Operand off, Gen5Operand on)
+        {
+            Add("VCmpNeU32", Gen5ShaderEncoding.Vopc, [], [Constant(128), Gen5Operand.Vector(5)]);
+            _program.Add(new Gen5ShaderInstruction(_pc, Gen5ShaderEncoding.Vop2, "VCndmaskB32", [0u], [off, on], [Gen5Operand.Vector(destination)],
+                off.Kind == Gen5OperandKind.VectorRegister ? null : sdwa));
+            _pc += 4;
+        }
+
+        Pick(12, low ?? Constant(136), Constant(137));
+        Pick(13, Constant(138), Constant(139));
+        Pick(12, Gen5Operand.Vector(12), Gen5Operand.Vector(13));
+        between?.Invoke();
+        Vector("VOrB32", 14, Constant(Four), Gen5Operand.Vector(12));
+        Pick(12, Gen5Operand.Vector(12), Gen5Operand.Vector(14));
+        Vector("VFfblB32", 10, Gen5Operand.Vector(12));
+        Vector("VLshlAddU32", 11, Gen5Operand.Vector(10), Constant(129), Gen5Operand.Vector(10));
+        return Waterfall();
+    }
+
+    [Fact]
+    public void ASelectedIndex_GivesItsValues_OnlyWithSelects()
+    {
+        var move = WaterfallOverASelectedIndex();
+
+        Assert.Equal(new uint[] { 0, 3, 6, 9 }, Analyze((_, _) => true, selects: true)[move]);
+        Assert.False(Analyze((_, _) => true).ContainsKey(move));
+        Assert.False(Analyze(selects: true).ContainsKey(move));
+    }
+
+    [Fact]
+    public void ASelectOfAnEmptyMask_CountsTheAllOnesResultToo()
+    {
+        // V_FFBL_B32 of 0 is -1, and -1 times three wraps. No mask has bit 3 alone, so there is no 9.
+        var move = WaterfallOverASelectedIndex(low: Constant(128));
+
+        Assert.Equal(new uint[] { 0, 3, 6, 0xFFFFFFFD }, Analyze((_, _) => true, selects: true)[move]);
+    }
+
+    [Theory]
+    [InlineData(true, 6u, false)]  // one candidate comes from a register nothing bounds
+    [InlineData(false, 5u, false)] // the select reads a half of its source
+    [InlineData(false, 6u, true)]  // and clamps
+    public void ASelectOfAnUnknownValue_StaysUnbounded(bool unknown, uint select, bool clamp)
+    {
+        var move = WaterfallOverASelectedIndex(low: unknown ? Gen5Operand.Vector(5) : null, select: select, clamp: clamp);
+
+        Assert.False(Analyze((_, _) => true, selects: true).ContainsKey(move));
+    }
+
+    [Fact]
+    public void ASelectWrittenWithAPartialExec_StaysUnbounded()
+    {
+        var move = WaterfallOverASelectedIndex();
+        foreach (var write in _program.Where(instruction => instruction.Destinations is [{ Kind: Gen5OperandKind.VectorRegister }] && instruction.Pc != move))
+        {
+            Assert.False(Analyze((pc, _) => pc != write.Pc, selects: true).ContainsKey(move), $"{write.Opcode} at {write.Pc}");
+        }
+    }
+
+    // if (scc) { body } between two of the selects.
+    private uint WaterfallOverAnIndexSelectedAcrossAnIf(Action body) => WaterfallOverASelectedIndex(between: () =>
+    {
+        var branch = _program.Count;
+        Branch("SCbranchScc0", _pc);
+        body();
+        var pc = _program[branch].Pc;
+        _program[branch] = _program[branch] with { Words = [0xBF820000u | (ushort)(short)((int)(_pc - pc - 4) / 4)] };
+    });
+
+    [Fact]
+    public void ASelectAcrossAnIfThatLeavesTheMaskAlone_GivesItsValues()
+    {
+        var move = WaterfallOverAnIndexSelectedAcrossAnIf(() => Vector("VAddU32", 30, Gen5Operand.Vector(5), Gen5Operand.Vector(30)));
+
+        Assert.Equal(new uint[] { 0, 3, 6, 9 }, Analyze((_, _) => true, selects: true)[move]);
+    }
+
+    [Fact]
+    public void ASelectAcrossAnIfThatReplacesTheMask_GivesTheValuesOfBothPaths()
+    {
+        // 16 in the if: the lowest bit is then the fifth, or the third the later select adds.
+        var move = WaterfallOverAnIndexSelectedAcrossAnIf(() => Vector("VMovB32", 12, Constant(144)));
+
+        Assert.Equal(new uint[] { 0, 3, 6, 9, 12 }, Analyze((_, _) => true, selects: true)[move]);
+    }
+
+    [Fact]
+    public void ASelectAcrossAnIfThatLoadsOrPartlyWritesTheMask_StaysUnbounded()
+    {
+        var write = 0u;
+        var move = WaterfallOverAnIndexSelectedAcrossAnIf(() => write = Vector("VMovB32", 12, Constant(144)));
+        Assert.False(Analyze((pc, _) => pc != write, selects: true).ContainsKey(move));
+
+        _program.Clear();
+        _pc = 0;
+        move = WaterfallOverAnIndexSelectedAcrossAnIf(() => Vector("VMovB32", 12, Gen5Operand.Vector(5)));
+        Assert.False(Analyze((_, _) => true, selects: true).ContainsKey(move));
+    }
+
+    [Fact]
+    public void ASelectThatDependsOnItselfThroughALoop_StaysUnbounded()
+    {
+        // do { v12 = v12 + 1 } while (scc): every path brings another value.
+        var move = WaterfallOverASelectedIndex(between: () =>
+        {
+            var head = Vector("VAddU32", 12, Constant(129), Gen5Operand.Vector(12));
+            Branch("SCbranchScc1", head);
+        });
+
+        Assert.False(Analyze((_, _) => true, selects: true).ContainsKey(move));
+    }
+
+    [Fact]
+    public void ASelectWhoseMaskIsRewrittenInBetween_StaysUnbounded()
+    {
+        var move = WaterfallOverASelectedIndex(between: () => Vector("VAddU32", 12, Gen5Operand.Vector(5), Gen5Operand.Vector(12)));
+
+        Assert.False(Analyze((_, _) => true, selects: true).ContainsKey(move));
     }
 
     [Fact]

@@ -244,6 +244,21 @@ public sealed class RenderExecutorCompilingDrawTests : IDisposable
         Assert.Equal(2, _executor.ComputeRetriesReused);
     }
 
+    // It would run again without the constants the host still has to check with it, so it waits for its pipeline instead.
+    [Fact]
+    public void ADispatchWithConstantsToCheckIsNotSuspended()
+    {
+        _host.SupportsPipelineSuspend = true;
+        _host.ReadsConstantsAhead = true;
+        _pipelines.ReuseRetries = true;
+        _pipelines.PendingComputeCompletion = Task.CompletedTask;
+
+        _executor.Dispatch(5, Banks(), 4, 1, 1, 0x41);
+
+        Assert.DoesNotContain("pipeline_not_ready", _host.Calls);
+        Assert.Contains("dispatch 4 1 1", _host.Calls);
+    }
+
     // A dispatch that may not suspend asks again and again, every millisecond when the host hands out no completion. That
     // is one wait: a scope for each ask would date the end of something finished each time, and the guest's stall watchdog
     // would never take a hung compile for one (GuestGpuProgressState.CompileLimit).

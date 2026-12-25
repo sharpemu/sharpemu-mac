@@ -3,6 +3,7 @@
 
 using System.Diagnostics;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using Xunit;
 using Xunit.Abstractions;
@@ -80,15 +81,44 @@ public sealed class SplitSubmitCopyTests(ITestOutputHelper output)
         Assert.Equal(expected, copied);
     }
 
-    [MacOSFact]
-    public void AComputeRootAndAnEmptyRootCrossWithoutACopy()
+    // A compute root crosses as the guest submitted it while constants are read ahead (SHARPEMU_METAL_V2_CONSTANT_READS=1),
+    // and without a copy otherwise. An empty root never brings one.
+    [MacOSTheory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void AComputeRootBringsACopyOnlyWhileConstantsAreReadAhead(int constantReads)
     {
-        using var split = new InProcessSplit();
-        var memory = new ByteMemory(Root, Words(16));
+        var before = LiveSwitches.ConstantReads.Value;
+        LiveSwitches.ConstantReads.SetNow(constantReads);
+        try
+        {
+            using var split = new InProcessSplit();
+            var bytes = Words(16);
+            var expected = (byte[])bytes.Clone();
+            var memory = new ByteMemory(Root, bytes);
 
-        Assert.Null(Submit(split, memory, 0x20, 16, 1));
-        Assert.Null(Submit(split, memory, 0, 0, 2));
-        Assert.Equal(0, memory.Reads);
+            var payload = Submit(split, memory, 0x20, 16, 1);
+            Array.Clear(bytes);
+            if (constantReads == 0)
+            {
+                Assert.Null(payload);
+                Assert.Equal(0, memory.Reads);
+            }
+            else
+            {
+                var (copied, packetsOnly) = Copy(payload);
+                Assert.True(packetsOnly);
+                Assert.Equal(expected, copied);
+            }
+
+            var reads = memory.Reads;
+            Assert.Null(Submit(split, memory, 0, 0, 2));
+            Assert.Equal(reads, memory.Reads);
+        }
+        finally
+        {
+            LiveSwitches.ConstantReads.SetNow(before);
+        }
     }
 
     // A root A cannot read crosses without a copy; the refusal is counted, and the next submission's copy still arrives.
