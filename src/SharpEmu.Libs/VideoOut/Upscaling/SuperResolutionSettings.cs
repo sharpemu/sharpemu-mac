@@ -117,6 +117,27 @@ public static class SuperResolutionSettings
 
     public static bool Enabled => ConsoleHardware.IsPro || Quality is not null;
 
+    /// <summary>
+    /// The GPU process of the two-process split: takes the quality and the plan the guest process chose, which cannot be
+    /// worked out here (the game's patch entry and the display query live there).
+    /// </summary>
+    public static void Adopt(SuperResolutionQuality? quality, SuperResolutionPlan? plan)
+    {
+        Quality = quality;
+        Plan = plan;
+    }
+
+    /// <summary>
+    /// Why PS5-mode upscaling cannot run with the basic path chosen: a plain stretch of the planned render size would
+    /// only blur the game.
+    /// </summary>
+    internal static string BasicRefusal(bool metal, bool metalFxAllowed) => (metal, metalFxAllowed) switch
+    {
+        (true, false) => $"it needs MetalFX, which {MetalFxVariable}=0 turns off.",
+        (true, true) => $"it needs MetalFX; {UpscalerVariable} selects the basic upscaler.",
+        _ => "it needs DLSS, FSR or XeSS.",
+    };
+
     internal static void SelectQuality(Func<bool> gameSupportsUpscaling)
     {
         Quality = null;
@@ -156,7 +177,7 @@ public static class SuperResolutionSettings
         if (Backend == SuperResolutionBackend.Basic || missing.Count != 0)
         {
             Console.Error.WriteLine($"[PSSR][WARN] {QualityVariable} is ignored: " + (missing.Count == 0
-                ? "it needs DLSS, FSR or XeSS."
+                ? BasicRefusal(OperatingSystem.IsMacOS(), MetalFxAllowed)
                 : $"{Backend} needs {string.Join(", ", missing)} in {directory}."));
             return;
         }

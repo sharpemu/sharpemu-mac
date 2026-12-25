@@ -45,4 +45,23 @@ public sealed class SuperResolutionPlanTests
     [InlineData(null, null)]
     public void QualityNamesAreParsed(string? value, SuperResolutionQuality? expected) =>
         Assert.Equal(expected, SuperResolutionSettings.ParseQuality(value));
+
+    [Theory]
+    [InlineData(1280, 720, 3840, 2160, true)]
+    [InlineData(1920, 1080, 3840, 2160, true)]
+    [InlineData(1921, 1080, 3840, 2160, false)]
+    [InlineData(1280, 720, 1920, 1080, false)]
+    [InlineData(1280, 720, 3840, 1080, false)]
+    public void ThePlanCoversTheRequestsItSized(uint renderWidth, uint renderHeight, uint outputWidth, uint outputHeight, bool covered)
+    {
+        Assert.Equal(covered, new SuperResolutionPlan(1280, 720, 1920, 1080).Covers(renderWidth, renderHeight, outputWidth, outputHeight));
+        Assert.False(default(SuperResolutionPlan).Covers(renderWidth, renderHeight, outputWidth, outputHeight));
+    }
+
+    [Theory]
+    [InlineData(true, true, "MetalFX")]
+    [InlineData(true, false, "SHARPEMU_METAL_V2_METALFX=0")]
+    [InlineData(false, true, "DLSS, FSR or XeSS")]
+    public void TheRefusalOfTheBasicUpscalerNamesWhatThisHostHas(bool metal, bool metalFxAllowed, string expected) =>
+        Assert.Contains(expected, SuperResolutionSettings.BasicRefusal(metal, metalFxAllowed), StringComparison.Ordinal);
 }

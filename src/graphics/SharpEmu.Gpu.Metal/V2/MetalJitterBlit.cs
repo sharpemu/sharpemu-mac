@@ -38,12 +38,24 @@ internal readonly record struct MetalBlitParameters(
             outputWidth,
             outputHeight);
     }
+
+    /// <summary>
+    /// Upstream's TryExpand (BlitShaders.CreateAreaUpscaleBlit): the whole source over a larger output, with the sample
+    /// positions in source texels. An output pixel inside one source texel takes it as it is, one across a seam takes
+    /// the share it covers of each side.
+    /// </summary>
+    public static MetalBlitParameters Expand(uint sourceWidth, uint sourceHeight, uint outputWidth, uint outputHeight)
+    {
+        var size = new Vector2(sourceWidth, sourceHeight);
+        var step = size / new Vector2(outputWidth, outputHeight);
+        return new MetalBlitParameters(step * 0.5f, step, new Vector2(0.5f), size - new Vector2(0.5f), outputWidth, outputHeight);
+    }
 }
 
 /// <summary>
 /// A copy of one rectangle of a guest texture into a scaler's own texture: destination pixel
 /// p reads the source at Origin + (p + 0.5) * Step + Offset (source pixels). Sampled = 0 reads
-/// the texel that position falls in; 1 samples bilinearly (a jitter offset or a resample).
+/// the texel that position falls in; 1 samples bilinearly (a jitter offset or a resample), never beyond the rectangle.
 /// Replicate = 1 fills the whole destination, repeating the rectangle's last row and column past
 /// its extent: a scaler filters past the content rectangle it is given, and must find the edge there.
 /// Bias is added to the value's first two channels (zero except for the motion vectors, where it
@@ -82,6 +94,19 @@ internal sealed unsafe class MetalSuperResolutionKernels : IDisposable
             destination.write(source.sample(linearClamp, uv, level(0.0)), pixel);
         }
 
+        kernel void sr_expand(texture2d<float, access::sample> source [[texture(0)]],
+                              texture2d<float, access::write> destination [[texture(1)]],
+                              constant BlitParameters& p [[buffer(0)]],
+                              uint2 pixel [[thread_position_in_grid]])
+        {
+            if (any(pixel >= p.outputSize)) return;
+            float2 position = p.firstSample + float2(pixel) * p.step;
+            float2 seam = floor(position + 0.5);
+            float2 texel = seam + clamp((position - seam) / p.step, -0.5, 0.5);
+            float2 uv = clamp(texel, p.minimum, p.maximum) / float2(source.get_width(), source.get_height());
+            destination.write(source.sample(linearClamp, uv, level(0.0)), pixel);
+        }
+
         kernel void sr_stage(texture2d<float, access::sample> source [[texture(0)]],
                              texture2d<float, access::write> destination [[texture(1)]],
                              constant StageParameters& p [[buffer(0)]],
@@ -90,8 +115,10 @@ internal sealed unsafe class MetalSuperResolutionKernels : IDisposable
             uint2 size = p.replicate != 0 ? uint2(destination.get_width(), destination.get_height()) : p.extent;
             if (any(pixel >= size)) return;
             float2 position = p.origin + (float2(min(pixel, p.extent - 1)) + 0.5) * p.step + p.offset;
+            // The filter stays half a texel inside the rectangle: a full-size target holds older pixels beside it.
+            float2 inside = clamp(position, p.origin + 0.5, max(p.origin + float2(p.extent) * p.step - 0.5, p.origin + 0.5));
             float4 value = p.sampled != 0
-                ? source.sample(linearClamp, position * p.inverseSize, level(0.0))
+                ? source.sample(linearClamp, inside * p.inverseSize, level(0.0))
                 : source.read(uint2(clamp(position, float2(0.0), float2(source.get_width() - 1, source.get_height() - 1))));
             value.xy += p.bias;
             destination.write(value, pixel);
@@ -117,6 +144,7 @@ internal sealed unsafe class MetalSuperResolutionKernels : IDisposable
     private static readonly nint SelRelease = MetalNative.Selector("release");
 
     private readonly nint _blit;
+    private readonly nint _expand;
     private readonly nint _stage;
     private readonly nint _stageDepth;
 
@@ -136,6 +164,7 @@ internal sealed unsafe class MetalSuperResolutionKernels : IDisposable
         try
         {
             _blit = Pipeline(device, library, "sr_blit");
+            _expand = Pipeline(device, library, "sr_expand");
             _stage = Pipeline(device, library, "sr_stage");
             _stageDepth = Pipeline(device, library, "sr_stage_depth");
         }
@@ -170,6 +199,13 @@ internal sealed unsafe class MetalSuperResolutionKernels : IDisposable
         Encode(encoder, _blit, source, destination, &copy, sizeof(MetalBlitParameters), parameters.OutputWidth, parameters.OutputHeight);
     }
 
+    /// <summary>The area upscale of the whole <paramref name="source"/> into <paramref name="destination"/> (<see cref="MetalBlitParameters.Expand"/>).</summary>
+    public void Expand(nint encoder, nint source, nint destination, in MetalBlitParameters parameters)
+    {
+        var copy = parameters;
+        Encode(encoder, _expand, source, destination, &copy, sizeof(MetalBlitParameters), parameters.OutputWidth, parameters.OutputHeight);
+    }
+
     /// <summary>A rectangle of a colour-class texture (or a depth image's colour twin) into a scaler texture.</summary>
     /// <remarks>With Replicate set, <paramref name="destinationWidth"/> x <paramref name="destinationHeight"/> is the destination's size.</remarks>
     public void Stage(nint encoder, nint source, nint destination, in MetalStageParameters parameters, bool depthTexture = false,
@@ -198,6 +234,7 @@ internal sealed unsafe class MetalSuperResolutionKernels : IDisposable
     public void Dispose()
     {
         MetalNative.SendVoid(_blit, SelRelease);
+        MetalNative.SendVoid(_expand, SelRelease);
         MetalNative.SendVoid(_stage, SelRelease);
         MetalNative.SendVoid(_stageDepth, SelRelease);
     }

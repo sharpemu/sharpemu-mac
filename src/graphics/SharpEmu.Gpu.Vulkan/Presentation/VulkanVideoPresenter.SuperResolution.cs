@@ -439,8 +439,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private static bool FollowsPlan(SuperResolutionFrame frame, out SuperResolutionPlan plan)
         {
             plan = SuperResolutionSettings.Plan.GetValueOrDefault();
-            return plan.OutputWidth != 0 && plan.OutputWidth < frame.OutputWidth && plan.OutputHeight < frame.OutputHeight &&
-                frame.RenderWidth <= plan.OutputWidth && frame.RenderHeight <= plan.OutputHeight;
+            return plan.Covers(frame.RenderWidth, frame.RenderHeight, frame.OutputWidth, frame.OutputHeight);
         }
 
         private Presenter.SuperResolutionStaging? StageSuperResolution(SuperResolutionService service, SuperResolutionFrame frame,

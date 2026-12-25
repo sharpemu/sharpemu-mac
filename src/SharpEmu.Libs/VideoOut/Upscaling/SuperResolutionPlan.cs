@@ -17,6 +17,14 @@ public readonly record struct SuperResolutionPlan(uint RenderWidth, uint RenderH
     private const double QualityScale = 2 / 3.0;
     private const double NativeJitterPhases = 8;
 
+    /// <summary>
+    /// Whether a request is one of the plan's: it renders inside the planned output and the game's own output is larger
+    /// on both axes. The upscaler then stops at the planned output, which is expanded to the game's output afterwards.
+    /// </summary>
+    public bool Covers(uint renderWidth, uint renderHeight, uint outputWidth, uint outputHeight) =>
+        OutputWidth != 0 && OutputWidth < outputWidth && OutputHeight < outputHeight &&
+        renderWidth <= OutputWidth && renderHeight <= OutputHeight;
+
     public uint JitterPhases =>
         (uint)Math.Ceiling(NativeJitterPhases * OutputWidth * OutputWidth / ((double)RenderWidth * RenderWidth));
 
