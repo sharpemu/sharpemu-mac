@@ -972,7 +972,9 @@ public sealed partial class BlockedWindowExecutionTests
             })).ToArray();
             Array.ForEach(runners, static runner => runner.Start());
             var choices = new System.Random(99);
-            for (var write = 0; write < Writes; write++)
+            // On a loaded machine the runners may hardly be scheduled during the first writes: it goes on until they have run.
+            var limit = System.Diagnostics.Stopwatch.StartNew();
+            for (var write = 0; write < Writes || (Volatile.Read(ref checkedRuns) <= Writes && limit.Elapsed < TimeSpan.FromSeconds(60)); write++)
             {
                 var index = choices.Next(Functions);
                 var value = choices.Next(256);
@@ -1663,7 +1665,9 @@ public sealed partial class BlockedWindowExecutionTests
             Console.SetError(report);
             Array.ForEach(runners, static runner => runner.Start());
             var choices = new System.Random(99);
-            for (var write = 0; write < Writes; write++)
+            // On a loaded machine the runners may hardly be scheduled during the first writes: it goes on until they have run.
+            var limit = System.Diagnostics.Stopwatch.StartNew();
+            for (var write = 0; write < Writes || (Volatile.Read(ref runs) <= Writes && limit.Elapsed < TimeSpan.FromSeconds(60)); write++)
             {
                 var index = choices.Next(Functions);
                 var value = choices.Next(256);
