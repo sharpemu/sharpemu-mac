@@ -599,7 +599,10 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
         if (!RequireDevice()) return;
         using var rig = new Rig(Device.Value);
         var host = rig.Host;
-        // What earlier tests in this process left with the device (freed as their GPU work ends).
+        // What earlier tests in this process left with the device, once their finalizers have had their turn: one that ran
+        // during this test would be taken for the host's.
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
         var baseline = host.TakeGpuMemoryAccount().Untracked;
         Assert.True(host.IsRecording);
         var memory = host.GuestMemory;

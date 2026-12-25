@@ -31,6 +31,8 @@ internal sealed unsafe class MetalTransferHarness : IMetalSubmissionContext, IDi
 
     public nint Device { get; }
 
+    public bool UsesMetal4 => _queue.IsMetal4;
+
     public MetalCommandBuffer CommandBuffer { get; private set; }
 
     public ulong SubmissionSerial { get; private set; } = 1;
@@ -130,6 +132,12 @@ internal sealed unsafe class MetalTransferHarness : IMetalSubmissionContext, IDi
 
     public void Dispose()
     {
+        // One left open keeps what it names, and the queue, until something collects it.
+        if (!CommandBuffer.IsNull)
+        {
+            Submit();
+        }
+
         Transfer.Dispose();
         foreach (var handle in _owned)
         {
