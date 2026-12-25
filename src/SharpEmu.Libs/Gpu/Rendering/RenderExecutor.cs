@@ -599,7 +599,7 @@ public sealed partial class RenderExecutor
 
         record.TargetsResolved = true;
 
-        ResolveShaderPrograms(banks, ref state, indexed: true);
+        ResolveShaderPrograms(banks, ref state, indexed: true, indirect: arguments.IndirectArgumentsAddress != 0);
         if (arguments.IndirectArgumentsAddress != 0 && _host.TakesTargetlessIndirectDrawArguments &&
             MayRetainTargetlessDraw(ref state))
         {
@@ -1800,8 +1800,8 @@ public sealed partial class RenderExecutor
             (ViewFormatRules.DepthAspects(state.Depth.Target.Target.Format) & GpuImageAspect.StencilBit) != 0;
         inputs.StartInstanceUserData = state.StartInstanceUserData;
         inputs.BaseVertexUserData = state.BaseVertexUserData;
-        // An automatic indirect mesh draw is launched by the task stage (MeshTaskLaunch) when the device has one.
-        inputs.TaskLaunch = indirect && !indexed && MeshTaskLaunch.Active && UsesMeshExecution(banks);
+        // An indirect mesh draw is launched by the task stage (MeshTaskLaunch) when the device has one.
+        inputs.TaskLaunch = indirect && MeshTaskLaunch.Launches(indexed) && UsesMeshExecution(banks);
         // How the pixel program reads its sample inputs (upstream's DrawSampleShading); part of the inputs a prefetched
         // resolution must match, and passed to IShaderPipelineProvider.GetGraphicsPrograms by ResolveGraphicsPrograms.
         inputs.SampleShading = SampleShadingOf(banks, ref state);

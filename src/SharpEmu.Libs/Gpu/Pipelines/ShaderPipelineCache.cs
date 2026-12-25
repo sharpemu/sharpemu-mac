@@ -1656,16 +1656,17 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         bool depthBound) =>
         GetMeshGraphicsPrograms(banks, userConfig, targetExportMapping, pixelActive, depthBound, taskLaunch: false);
 
-    // taskLaunch: an automatic indirect draw launched by the task stage (MeshTaskLaunch).
+    // taskLaunch: an indirect draw launched by the task stage (MeshTaskLaunch).
     public GraphicsPrograms GetMeshGraphicsPrograms(
         RegisterBanks banks,
         UserConfigRegisters userConfig,
         ReadOnlySpan<ColorComponentMap> targetExportMapping,
         bool pixelActive,
         bool depthBound,
-        bool taskLaunch) =>
+        bool taskLaunch,
+        bool taskIndexed = false) =>
         GetMeshGraphicsPrograms(banks.Shader.Vertex, banks.Shader.Pixel, banks.Context.ShaderInterface, banks.Context, userConfig,
-            targetExportMapping, pixelActive, depthBound, taskLaunch);
+            targetExportMapping, pixelActive, depthBound, taskLaunch, taskIndexed);
 
     public GraphicsPrograms GetMeshGraphicsPrograms(
         VertexStageRegisters vertex,
@@ -1676,9 +1677,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ReadOnlySpan<ColorComponentMap> targetExportMapping,
         bool pixelActive,
         bool depthBound,
-        bool taskLaunch = false)
+        bool taskLaunch = false,
+        bool taskIndexed = false)
     {
-        var mesh = PrepareMeshInput(vertex, shaderInterface, context, userConfig, taskLaunch);
+        var mesh = PrepareMeshInput(vertex, shaderInterface, context, userConfig, taskLaunch, taskIndexed);
         if (MeshDrawTrace.Active)
         {
             var group = userConfig.GeometryEngineControl;
@@ -1776,7 +1778,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 (mesh is null || RenderExecutor.IsNggExportPrimitiveShader(context.ShaderStages)),
             rawScratchDwords: RawScratchDwords(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize));
         if (mesh is { Geometry.TaskLaunched: true } && !MeshTaskPayloadFits(mesh.Geometry, vertexSource))
-            mesh = mesh with { Geometry = mesh.Geometry with { TaskLaunched = false } };
+            mesh = mesh with { Geometry = mesh.Geometry with { TaskLaunched = false, TaskIndexed = false } };
         var vertexInfo = tessellated ? new VertexInputInfo { PositionExportControl = shaderInterface.VertexOutputControl }
             : mesh is null ? PrepareVertexInput(vertexSource, shaderInterface, context) : new VertexInputInfo();
         vertexInfo.StartInstanceUserData = mesh is null && !tessellated ? startInstanceUserData : -1;
@@ -1980,8 +1982,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     // draw whose payload does not fit runs without the task launch.
     private bool MeshTaskPayloadFits(GuestGeometryConfiguration geometry, ShaderSource source)
     {
-        // Reserve the task payload's three words rounded up, as in the task launch plan.
-        const uint payloadBytes = 16;
+        var payloadBytes = geometry.TaskIndexed ? 32u : 16u;
         var limit = _host.MeshLimits.MaxPayloadAndSharedMemoryBytes;
         // At most the packed layer/viewport word needs staging (AuxiliaryPositionOutputs.SharedWordsPerVertex).
         var words = geometry.PositionExportControl == 0 ? 0u : 1u;
@@ -1995,7 +1996,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     private MeshDrawConfiguration? PrepareMeshInput(VertexStageRegisters vertex,
         ShaderInterfaceRegisters shaderInterface, ContextRegisters context,
-        UserConfigRegisters userConfig, bool taskLaunch = false)
+        UserConfigRegisters userConfig, bool taskLaunch = false, bool taskIndexed = false)
     {
         var planned = MeshDrawPlanner.Create(vertex, shaderInterface, context, userConfig,
             _host.MeshLimits, _host.MeshSubgroupSize);
@@ -2015,6 +2016,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 ClipSpace = HostViewport(context).ClipSpace,
                 // The payload's fit is checked once the program is read (MeshTaskPayloadFits).
                 TaskLaunched = taskLaunch,
+                TaskIndexed = taskIndexed,
             },
         };
     }
