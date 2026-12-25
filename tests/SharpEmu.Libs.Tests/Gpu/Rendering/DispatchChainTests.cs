@@ -436,6 +436,21 @@ public sealed class DispatchChainTests : IDisposable
         }
     }
 
+    // The stream orders a dispatch that turns out to run nothing: the next one is ordered in its place, whatever its own mark
+    // says, or it would run beside the dispatches from before the wait. One the stream did not order leaves no order behind.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void ADispatchThatRunsNothingLeavesItsOrderToTheNext(bool emptyIsMarked, bool overlaps)
+    {
+        DispatchMarked(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
+        _executor.Dispatch(2, Banks(), 0, 1, 1, 0x41 | (emptyIsMarked ? RenderExecutor.DispatchMayOverlapBit : 0));
+        DispatchMarked(3, [Written], [BufferDescriptor(BufferB, 4, 16)]);
+        DispatchMarked(4, [Written], [BufferDescriptor(BufferB + 0x100, 4, 16)]);
+
+        Assert.Equal([true, overlaps, true], _host.DispatchOverlaps);
+    }
+
     // What the guest left unordered (no wait or cache event) stays unordered when the shaders reach the shared bytes
     // through buffer descriptors, whichever side reads or writes. It can be switched while the game runs.
     [Fact]

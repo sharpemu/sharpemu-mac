@@ -823,7 +823,7 @@ public sealed class SplitGpuSession : IDisposable
                 {
                     var call = GpuSplitWire.Read<GpuWriteReachRequest>(request);
                     return Value(response,
-                        SharpEmu.Libs.Kernel.KernelMemoryCompatExports.MayGpuWriteSince(call.Address, call.Size, call.Version) ? 1 : 0);
+                        (long)SharpEmu.Libs.Kernel.KernelMemoryCompatExports.GpuWriteReachSince(call.Address, call.Size, call.Version));
                 }
 
                 case GpuRemoteReverseOpcode.AllocateFlipId:

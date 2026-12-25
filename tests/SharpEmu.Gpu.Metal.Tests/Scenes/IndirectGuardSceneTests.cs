@@ -362,6 +362,33 @@ public sealed class IndirectGuardSceneTests(ITestOutputHelper output) : SceneTes
         }
     }
 
+    /// <summary>
+    /// A guard that runs beside the dispatch writing another record may read that record too early, so the dispatch that takes
+    /// it, behind a flush, is guarded again.
+    /// </summary>
+    [Fact]
+    public void ARecordWrittenBesideAGuardIsGuardedAgainBehindTheFlush()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        ulong[] records = [Record(rig), Record(rig)];
+        ulong[] outputs = [GroupOutput(rig), GroupOutput(rig)];
+        rig.Host.NextDispatchMayOverlap = true;
+        var pm4 = new ScenePm4();
+        IndirectArgumentSceneTests.WriteRecordOnTheGpu(rig, pm4, records[0], 2, 1, 1);
+        pm4.Event(ScenePm4.EventCsPartialFlush);
+        IndirectArgumentSceneTests.WriteRecordOnTheGpu(rig, pm4, records[1], 5, 1, 1);
+        Consumer(rig, pm4, outputs[0]).DispatchIndirect(records[0]);
+        pm4.Event(ScenePm4.EventCsPartialFlush);
+        Consumer(rig, pm4, outputs[1]).DispatchIndirect(records[1]);
+
+        rig.Submit(pm4);
+        Assert.Empty(rig.Fatals);
+        Assert.Equal([2, 5], outputs.Select(address => GroupsRun(rig, address)));
+        var counts = rig.Host.IndirectGuardCounts;
+        Assert.Equal((2, 2), (counts.Dispatches, counts.DispatchRecords));
+    }
+
     /// <summary>One record written twice, each time before the dispatch that takes it: the second is guarded again.</summary>
     [Theory]
     [InlineData(false)]

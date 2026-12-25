@@ -1111,7 +1111,7 @@ internal sealed partial class MetalRenderHost
             // it, and its record may name memory the guest gave to other textures since: looked up again and again, such
             // records replaced each other's images (one title: 13,000 of them, 0.5 fps). A shader that reads the
             // record marks it, and it is then kept.
-            if (HeapScanOnlyOnce && IsScanOnly(entry))
+            if (HeapScanOnlyOnce && !IsEagerHeapEntry(entry) && IsScanOnly(entry))
             {
                 HeapScanStaleDropped++;
                 RemoveWrittenEntry(entry);
@@ -1248,14 +1248,18 @@ internal sealed partial class MetalRenderHost
     // a record with none in this period and the one before it is read by no shader. Its texture is kept while it holds, but
     // not looked up again when it does not: the record may name memory the guest has reused, and the textures of a scene
     // left behind replaced those of the next one over the same bytes on every pass (one title, between two
-    // scenes: 125,000 lookups in two seconds). A shader that reads the record again marks it, and it resolves as a new one.
+    // scenes: 125,000 lookups in two seconds). A shader that reads the record again marks it, and it resolves as a new one,
+    // but reads null until the mark is back: long enough a period that a camera that turns back finds its textures.
     private static readonly int HeapReadFrames =
-        int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_HEAP_READ_FRAMES"), out var readFrames) && readFrames >= 0 ? readFrames : 4;
+        int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_HEAP_READ_FRAMES"), out var readFrames) && readFrames >= 0 ? readFrames : 30;
 
     // The marks of the period before; those of this one are the feedback words themselves.
     private uint[] _heapReadBefore = [];
     private long _heapReadSince = -1;
     private int _heapReadPeriods;
+
+    /// <summary>Tests: every submission ends a period, however few frames it had.</summary>
+    internal bool HeapReadPeriodEndsForTest { get; set; }
 
     private void NoteHeapReads()
     {
@@ -1271,7 +1275,7 @@ internal sealed partial class MetalRenderHost
             _heapReadSince = frame;
         }
 
-        if (frame - _heapReadSince < HeapReadFrames)
+        if (frame - _heapReadSince < HeapReadFrames && !HeapReadPeriodEndsForTest)
         {
             return;
         }
@@ -1304,10 +1308,17 @@ internal sealed partial class MetalRenderHost
         return true;
     }
 
+    // An entry of a small view, whose records all have one before their first read (ResolveEagerHeapRecords): nothing would
+    // make it again before a shader reads null through it.
+    private static bool IsEagerHeapEntry(HeapEntry entry) =>
+        entry.Region is { ResolvedRecords: not 0 } region && (region.ResolvedSlots & (1u << entry.Slot)) != 0 &&
+        entry.Index - region.View.First < region.ResolvedRecords;
+
     private bool IsUnreadHeapEntry(HeapEntry entry)
     {
         // The first period holds marks from before it began.
-        if (HeapReadFrames == 0 || _heapReadPeriods < 2 || entry.Region is null || entry.MadeInPeriod >= _heapReadPeriods - 1)
+        if (HeapReadFrames == 0 || _heapReadPeriods < 2 || entry.Region is null || entry.MadeInPeriod >= _heapReadPeriods - 1 ||
+            IsEagerHeapEntry(entry))
         {
             return false;
         }
@@ -1871,6 +1882,10 @@ internal sealed partial class MetalRenderHost
     private readonly Dictionary<(int Slot, uint Index), (HeapEntry Entry, ulong ResourceId, ulong PublishAfter, nint Shown)> _heapPendingPublish = new();
     internal long HeapPublishesDeferred;
 
+    /// <summary>Tests: the submission an element's new handle waits for; null when none waits.</summary>
+    internal ulong? HeapPublishAfterForTest(int slot, uint index) =>
+        _heapPendingPublish.TryGetValue((slot, index), out var pending) ? pending.PublishAfter : null;
+
     // The element table is shared memory the GPU reads while command buffers run. One committed before a texture was
     // resolved had it neither in the residency it ran with nor declared to its encoders, so a handle written under it reads
     // a texture that is not mapped: a GPU page fault, and with it everything that command buffer would have written (one
@@ -1895,8 +1910,11 @@ internal sealed partial class MetalRenderHost
 
         if (_heapPendingPublish.Remove(key, out var waiting))
         {
-            // The element still shows what it showed before that one: the texture stays held.
-            _heapPendingPublish[key] = (entry, resourceId, lastReader, waiting.Shown);
+            // The element still shows what it showed before that one: the texture stays held. The same texture looked up again
+            // (a compressed one is, by every submission) waits no longer than it did: it is resident since the first time,
+            // and a wait that started over each time would last as long as the GPU stays behind.
+            var publishAfter = waiting.ResourceId == resourceId ? Math.Min(waiting.PublishAfter, lastReader) : lastReader;
+            _heapPendingPublish[key] = (entry, resourceId, publishAfter, waiting.Shown);
             KeepShownHeapSpan(waiting.Entry, entry);
             return;
         }
@@ -1922,7 +1940,7 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        var completed = CompletedSerial;
+        var completed = HeapCompletedSerialForTest ?? CompletedSerial;
         List<(int Slot, uint Index)>? ready = null;
         foreach (var (key, pending) in _heapPendingPublish)
         {

@@ -202,19 +202,28 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         Assert.Equal(2UL, rig.Backing.Read64(LaterLabel));
     }
 
-    // A CPU-visible label barrier signals its shared event and waits on it. SHARPEMU_METAL_V2_LABEL_BARRIER_DEVICE_WAIT=1
-    // waits on a device-only event signalled after it instead, which macOS 27.3 no longer orders for the CPU
+    // Unset, the device-only wait is used only where the CPU still sees every earlier store ahead of the label: before 27.3.
+    [Theory]
+    [InlineData(null, false, true)]
+    [InlineData(null, true, false)]
+    [InlineData("", true, false)]
+    [InlineData("1", true, true)]
+    [InlineData("0", false, false)]
+    public void TheDeviceWaitIsTheDefaultOnlyWhereItKeepsTheOrder(string? value, bool losesOrder, bool expected) =>
+        Assert.Equal(expected, MetalRenderHost.CpuBarrierWaitsOnDeviceBy(value, losesOrder));
+
+    // A CPU-visible label barrier signals its shared event and waits on it, or (SHARPEMU_METAL_V2_LABEL_BARRIER_DEVICE_WAIT)
+    // on a device-only event signalled after it instead, which macOS 27.3 no longer orders for the CPU
     // (TheCpuVisibleBarrierKeepsEveryEarlierStoreAheadOfTheLabel). Both land the same bytes and count the same label_barrier
     // kinds; label_barrier_wait says which wait each one took.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void ACpuVisibleBarrierWaitsOnTheDeviceEventOnlyWhenSwitchedOn(bool waitOnDevice)
+    public void ACpuVisibleBarrierWaitsOnTheEventItsSwitchNames(bool waitOnDevice)
     {
         if (!RequireDevice()) return;
         using var rig = new Rig(Device.Value);
         var host = rig.Host;
-        Assert.False(MetalRenderHost.DefaultCpuBarrierWaitsOnDevice);
         host.CpuBarrierWaitsOnDevice = waitOnDevice;
         _ = host.TakeLabelBarrierKinds();
         _ = host.TakeCpuBarrierWaits();

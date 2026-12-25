@@ -235,10 +235,11 @@ public static partial class Gen5MslTranslator
             $"sharpemu_note_step_cap({ResourcesName}.{Gen5MslArgumentLayout.StepReportName});";
 
         // The dispatch-wide half of the cap (sharpemu_step_capped): a loop whose counter has passed a multiple of 1024
-        // ends as soon as any invocation of the program has been capped. SHARPEMU_SHADER_STEP_CAP_SHARED=0 caps each
-        // invocation alone, as before.
+        // ends as soon as any invocation of the program has been capped. Only with SHARPEMU_SHADER_STEP_CAP_SHARED=1: it
+        // also ends healthy long loops of a program one invocation of which was capped, and each invocation reads the word
+        // at its own time, so one half of a bridged wave can leave a loop the other half then waits in.
         private static readonly bool SharedStepCap =
-            Environment.GetEnvironmentVariable("SHARPEMU_SHADER_STEP_CAP_SHARED") != "0";
+            Environment.GetEnvironmentVariable("SHARPEMU_SHADER_STEP_CAP_SHARED") == "1";
 
         private static string StepCapCondition(string counter, int maxSteps) => SharedStepCap
             ? $"++{counter} >= {maxSteps}u || (({counter} & 1023u) == 0u && " +
@@ -725,9 +726,11 @@ public static partial class Gen5MslTranslator
                 ? $"s[{ExecLoRegister}] == 0u"
                 : $"(s[{ExecLoRegister}] | s[{ExecHiRegister}]) == 0u";
 
-        /// <summary>The VCCZ status bit: the whole pair, or VCC_LO alone in wave32 and, as for EXECZ, in a wave64 compute
+        /// <summary>Whether VCCZ looks at VCC_LO alone and not at the pair: in wave32 and, as for EXECZ, in a wave64 compute
         /// program run as 32-lane simdgroups, where an S_NOT_B64 of a mask sets the high dword.</summary>
-        private string VccZeroCondition => VccIsLowHalfOnly || (RunsAsHalfWaves && _options.LaneMaskPairs)
+        private bool VccNamesLowHalfOnly => VccIsLowHalfOnly || (RunsAsHalfWaves && _options.LaneMaskPairs);
+
+        private string VccZeroCondition => VccNamesLowHalfOnly
             ? $"s[{VccLoRegister}] == 0u"
             : $"(s[{VccLoRegister}] | s[{VccHiRegister}]) == 0u";
 
@@ -2666,7 +2669,7 @@ public static partial class Gen5MslTranslator
                 // also covers programs that parked plain data in VCC; a wave32
                 // compute program's VCC is VCC_LO alone (see VccIsLowHalfOnly).
                 "SCbranchVccz" => VccZeroCondition,
-                "SCbranchVccnz" => VccIsLowHalfOnly
+                "SCbranchVccnz" => VccNamesLowHalfOnly
                     ? $"s[{VccLoRegister}] != 0u"
                     : $"(s[{VccLoRegister}] | s[{VccHiRegister}]) != 0u",
                 "SCbranchExecz" => IsSingleLaneStage ? "!exec" : $"{ExecZeroCondition}",

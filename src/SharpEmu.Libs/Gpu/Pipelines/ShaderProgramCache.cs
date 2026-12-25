@@ -472,6 +472,7 @@ internal sealed partial class ShaderProgramCache
     // area piece by piece (thousands of AllocatePaForPrt / UnmapToPrt while it loads) and keeps the tables its dispatches
     // read there; a cache hit validated through the resident-bytes reader handed back a table's previous contents
     // (a garbage storage buffer base and a fatal bind), which the full walk reads correctly.
+    // Only in a title that uses AMM: in another the addresses are its own (GuestVaHole moves whole arenas there).
     // SHARPEMU_RESOURCE_CACHE_AMM=1 caches them anyway, for A/B comparisons.
     private static readonly bool CacheAmmTables = Environment.GetEnvironmentVariable("SHARPEMU_RESOURCE_CACHE_AMM") == "1";
     private static long _ammTableBypasses;
@@ -479,9 +480,9 @@ internal sealed partial class ShaderProgramCache
     /// <summary>Materializations that skipped the cache for a pointer into the AMM area since the last take (the PERF line).</summary>
     internal static long TakeAmmTableBypasses() => Interlocked.Exchange(ref _ammTableBypasses, 0);
 
-    private static bool PointsIntoAmmArea(IReadOnlyList<uint> userData)
+    internal static bool PointsIntoAmmArea(IReadOnlyList<uint> userData)
     {
-        if (CacheAmmTables)
+        if (CacheAmmTables || !SharpEmu.Libs.Ampr.AmprExports.AmmAreaInUse)
         {
             return false;
         }

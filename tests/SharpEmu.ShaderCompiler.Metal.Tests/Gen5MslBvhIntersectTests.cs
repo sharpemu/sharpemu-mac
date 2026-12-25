@@ -218,7 +218,7 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
         }
     }
 
-    // Triangles 2 and 3 complete the five-vertex fan around v2, (v3, v4, v2) and (v4, v0, v2): a fan whose
+    // Triangles 2 and 3 complete the five-vertex fan around v2, (v2, v3, v4) and (v2, v4, v0): a fan whose
     // four triangles cover the four quadrants around the centre answers each ray with exactly its own
     // triangle (one title's BVHs: about 40% of the triangles are types 2 and 3, which used to miss).
     [Theory]
@@ -245,6 +245,34 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
                 if (type == quadrant)
                     Assert.Equal(2f, F(result[0]) / F(result[1]));
             }
+    }
+
+    // I and J of an unrotated triangle (selectors 1 and 2) weigh its second and third vertex. The rays hit at points whose
+    // weights all differ, so a triangle whose vertices are taken in another order gives another pair.
+    [Fact]
+    public void EachFanTrianglesBarycentricsWeighItsOwnVertices()
+    {
+        var guest = BuildGuest();
+        // v0 +x, v1 +y, v2 the centre, v3 -x, v4 -y, all in z = 0.
+        WriteTriangles(guest, Fan, [[1f, 0f, 0f], [0f, 1f, 0f], [0f, 0f, 0f], [-1f, 0f, 0f], [0f, -1f, 0f]], 0x0909_0909);
+        // 0.5 of the x vertex, 0.125 of the y one and 0.375 of the centre.
+        Ray At(uint type, float x, float y) => new(Pointer(Fan, type), 100f, [x, y, 2f], [0f, 0f, -1f]);
+        var results = Run(guest, new Variant(false, false, Descriptor(barycentrics: true)),
+            [At(0, 0.5f, 0.125f), At(1, -0.5f, 0.125f), At(2, -0.5f, -0.125f), At(3, 0.5f, -0.125f)]);
+        if (results is null) return;
+
+        (float I, float J)[] expected =
+        [
+            (0.125f, 0.375f),   // (v0, v1, v2)
+            (0.5f, 0.375f),     // (v1, v3, v2)
+            (0.5f, 0.125f),     // (v2, v3, v4)
+            (0.125f, 0.5f),     // (v2, v4, v0)
+        ];
+        for (var type = 0; type < 4; type++)
+        {
+            var determinant = F(results[type][1]);
+            Assert.Equal(expected[type], (F(results[type][2]) / determinant, F(results[type][3]) / determinant));
+        }
     }
 
     // User nodes (type 7), a node past the T#'s size and a float32 box whose second unit is past it

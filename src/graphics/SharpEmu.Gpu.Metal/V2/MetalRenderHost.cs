@@ -1887,7 +1887,10 @@ internal sealed partial class MetalRenderHost :
     {
         var reads = _gpuWrites.ProtectedReads;
         _gpuWrites.ProtectedReads = 0;
-        return reads.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        // reach_asks: questions sent to the guest process and those a kept answer served, over the run (split only).
+        return SharpEmu.Libs.Kernel.GpuWriteProtection.Kept is { } kept
+            ? $"{reads} reach_asks=({kept.Counts.Asked},{kept.Counts.Kept})"
+            : reads.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 
     private static string FormatBackingKept()

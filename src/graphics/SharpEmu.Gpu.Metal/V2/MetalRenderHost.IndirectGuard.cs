@@ -410,7 +410,11 @@ internal sealed partial class MetalRenderHost
             // OrderGuestDispatch starts a group with a dispatch that may not overlap.
             batch.Scope = overlaps ? _dispatchGroup : _dispatchGroup + 1;
             batch.HostWork = _computeHostWork;
-            arguments?.NoteGuardPass();
+            if (!overlaps)
+            {
+                arguments?.NoteGuardPass();
+            }
+
             MetalNative.SendVoid(encoder, SelSetComputePipelineState, DispatchGuardPipeline());
             _boundComputePipeline = _dispatchGuardPipeline;
             // The stage bindings set slots 0 and 1 again.

@@ -75,6 +75,21 @@ public sealed class BindlessHeapViewTableTests
         Assert.Single(table.Regions);
     }
 
+    // A command of an earlier submission may still read the elements of a view that found no room to grow: the submission
+    // that reads it now is not the only one that did (MetalRenderHost.PublishHeapImage).
+    [Fact]
+    public void AViewWithNoRoomToGrowKnowsTheSubmissionThatReadItBefore()
+    {
+        var table = new BindlessHeapViewTable(60);
+        var view = table.Acquire(Table(0x1000, 50, stride: 32), tick: 4, completedTick: 0, Unreleased, out _)!;
+        Assert.Equal(0ul, view.LastUseBefore(4));
+
+        Assert.Same(view, table.Acquire(Table(0x1000, 90, stride: 32), tick: 6, completedTick: 0, Unreleased, out _));
+
+        Assert.Equal((6ul, 4ul), (view.LastUsedTick, view.LastUseBefore(6)));
+        Assert.Equal(6ul, view.LastUseBefore(7));
+    }
+
     // A table the guest allocates for each frame is the same records at another address: the moved table takes over the run
     // of the old one once no pending command reads it, so its elements stay resolved (the caller compares them with the
     // records at the new address). While a command still reads the old one, the moved table gets free elements.
@@ -97,6 +112,7 @@ public sealed class BindlessHeapViewTableTests
         Assert.True(moved);
         Assert.Same(old, next);
         Assert.Equal((0x9000ul, 0u, 3ul), (next.Heap.Base, next.View.First, next.LastUsedTick));
+        Assert.Equal(1ul, next.LastUseBefore(3));
         Assert.Equal(2, table.Regions.Count);
         // The old address is a new view when a draw comes back to it.
         var back = table.Acquire(Table(0x1000, 23), tick: 3, completedTick: 1, Unreleased, out moved)!;

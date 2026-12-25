@@ -485,10 +485,9 @@ static inline bool sharpemu_bvh_vertex(float v0_x, float v1_x, float v2_x)
 // the node's triangle id picks I and J among them per triangle (GPURT
 // SwizzleBarycentrics: bits 1:0 and 3:2 of byte <type>; the unused selector 3 gives 0).
 // A node holds five vertices and up to four triangles, a closed fan around v2 (the PS5 RT library's
-// qbvh_fan): triangle 0 is (v0, v1, v2), triangle 1 is (v1, v3, v2) (GPURT CalcTriangleVertexOffsets),
-// triangle 2 is (v3, v4, v2) and triangle 3 is (v4, v0, v2): each shares an edge with the one before in
-// reverse order, and the fan's centre stays the third vertex as in the first two (the order only moves
-// which weight is I and which J). GPURT's builder only emits the first two; the PS5's builds use all
+// qbvh_fan): triangle 0 is (v0, v1, v2), triangle 1 is (v1, v3, v2), triangle 2 is (v2, v3, v4) and
+// triangle 3 is (v2, v4, v0) (GPURT Common.hlsl, the vertex order per node type). The order decides
+// which weight is I and which J. GPURT's builder only emits the first two; the PS5's builds use all
 // four (one title: about 40% of the triangles are types 2 and 3; a leaf's bounds are exactly
 // the box of its triangles' vertices under this mapping).
 // A miss is t_num = +inf over t_denom = 1. Return mode 0 gives the triangle id (dword 15)
@@ -503,9 +502,9 @@ static inline uint4 sharpemu_bvh_triangle(thread const uint4* node, uint type, b
     const float3 v2 = as_type<float3>(uint3(node[1].zw, node[2].x));
     const float3 v3 = as_type<float3>(node[2].yzw);
     const float3 v4 = as_type<float3>(node[3].xyz);
-    const float3 v_a = (type == 0u ? v0 : (type == 1u ? v1 : (type == 2u ? v3 : v4))) - origin;
-    const float3 v_b = (type == 0u ? v1 : (type == 1u ? v3 : (type == 2u ? v4 : v0))) - origin;
-    const float3 v_c = v2 - origin;
+    const float3 v_a = (type == 0u ? v0 : (type == 1u ? v1 : v2)) - origin;
+    const float3 v_b = (type == 0u ? v1 : (type == 3u ? v4 : v3)) - origin;
+    const float3 v_c = (type == 2u ? v4 : (type == 3u ? v0 : v2)) - origin;
 
     // z is the dominant axis of the direction; x and y follow it cyclically and swap when it points down it.
     const float3 abs_dir = abs(dir);
