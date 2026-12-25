@@ -541,7 +541,7 @@ public sealed unsafe partial class GuestCode : IDisposable
     private void Drop(Region region)
     {
         region.IsStale = true;
-        foreach (var (word, guest) in SiteMap.Decode(region.Sites))
+        foreach (var (word, guest) in SiteMap.Owners(region.Sites))
         {
             var host = region.Start + (word * sizeof(uint));
             if (!IsJoint(host))
@@ -563,8 +563,8 @@ public sealed unsafe partial class GuestCode : IDisposable
     private RegionTranslator NewTranslator() => new(_reader, _ordering, _stops, AlternateFloat, Moved, _notes, _joints);
 
     /// <summary>
-    /// Whether a region that is in use can be entered at the first host instruction of a guest instruction: only there
-    /// is it a nop. A guest instruction that needs no code shares the one behind it, which is as good.
+    /// Whether a region that is in use can be entered at the first host instruction of a guest instruction
+    /// (<see cref="SiteMap.Owners"/>): only there is it a nop.
     /// </summary>
     private static bool IsJoint(nint host) => *(uint*)host == Arm64Emitter.NopWord;
 
@@ -616,7 +616,7 @@ public sealed unsafe partial class GuestCode : IDisposable
         var added = new Region(start, start + (region.Code.Length * sizeof(uint)), region.Sites, region.Spans,
             region.StaleWord, region.NotesSeen);
         _regions.Add(added);
-        foreach (var (word, guest) in SiteMap.Decode(region.Sites))
+        foreach (var (word, guest) in SiteMap.Owners(region.Sites))
         {
             if (IsJoint(start + (word * sizeof(uint))))
             {

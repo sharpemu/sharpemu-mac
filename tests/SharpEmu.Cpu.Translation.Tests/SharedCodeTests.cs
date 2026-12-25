@@ -722,6 +722,92 @@ public sealed unsafe class SharedCodeTests
         Assert.False(SiteMap.TryFind(map, 1, out _));
     }
 
+    [Fact]
+    public void OnlyTheLastOfTheSitesAtAWordOwnsIt()
+    {
+        GuestSite[] sites = [new(0, 100), new(0, 103), new(4, 106), new(4, 109), new(4, 110), new(5, 90), new(9, 120), new(9, 121)];
+        var map = SiteMap.Encode([.. sites]);
+        var all = new List<GuestSite>();
+        foreach (var site in SiteMap.Decode(map))
+        {
+            all.Add(site);
+        }
+
+        var owners = new List<GuestSite>();
+        foreach (var site in SiteMap.Owners(map))
+        {
+            owners.Add(site);
+        }
+
+        Assert.Equal(sites, all);
+        Assert.Equal([new(0, 103), new(4, 110), new(5, 90), new(9, 121)], owners);
+        Assert.False(SiteMap.TryFind(map, 100, out _));
+        Assert.True(SiteMap.TryFind(map, 110, out var word));
+        Assert.Equal(4, word);
+    }
+
+    /// <summary>
+    /// The second of two instructions that clear upper halves needs no code after the first. Whoever jumps to it has not
+    /// run the first, and must not start behind it.
+    /// </summary>
+    [NativeTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnInstructionThatNeededNoCodeWhereItWasTranslatedIsNotSkipped(bool all)
+    {
+        const ulong main = 0x10_0000;
+        var second = main + (all ? 13u : 14u);
+        var pieces = new Pieces();
+        pieces.Put(main, a =>
+        {
+            var join = a.CreateLabel();
+            a.test(rdx, rdx);
+            a.je(join);
+            Clear(a);
+            a.mov(eax, 1);
+            Clear(a);
+            a.Label(ref join);
+            a.inc(rcx);
+            a.ret();
+        });
+        var bytes = new byte[2];
+        Assert.Equal(2, pieces.Read(second, bytes));
+        Assert.Equal(0xC5, bytes[0]);
+        lock (GuestMemory.Gate)
+        {
+            using var code = pieces.Translations();
+            using var runner = new GuestRunner(code);
+            foreach (var start in (ulong[])[main, second, second])
+            {
+                for (var n = 0; n < 32; n++)
+                {
+                    runner.State->Upper[n] = ulong.MaxValue;
+                }
+
+                runner.State->Gpr[1] = 0;
+                runner.State->Gpr[2] = 1;
+                Assert.Equal(GuestExit.StopAddress, RunAt(runner, start));
+                Assert.Equal(1ul, runner.State->Gpr[1]);
+                for (var n = 0; n < 32; n++)
+                {
+                    Assert.Equal(all || n is 2 or 3 ? 0 : ulong.MaxValue, runner.State->Upper[n]);
+                }
+            }
+        }
+
+        void Clear(Assembler a)
+        {
+            if (all)
+            {
+                a.vzeroupper();
+            }
+            else
+            {
+                a.vmovaps(xmm1, xmm1);
+            }
+        }
+    }
+
     /// <summary>Runs threads to their end and reports the first failure in any of them.</summary>
     private static void RunThreads(int count, Action<int> body)
     {

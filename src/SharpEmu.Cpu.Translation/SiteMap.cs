@@ -44,10 +44,10 @@ internal static class SiteMap
         return guest;
     }
 
-    /// <summary>The first host instruction of a guest instruction.</summary>
+    /// <summary>The first host instruction of a guest instruction that has any (<see cref="Owners"/>).</summary>
     public static bool TryFind(ReadOnlySpan<byte> map, ulong guest, out int word)
     {
-        foreach (var site in Decode(map))
+        foreach (var site in Owners(map))
         {
             if (site.Guest == guest)
             {
@@ -61,10 +61,17 @@ internal static class SiteMap
     }
 
     /// <summary>What <see cref="Encode"/> was given.</summary>
-    public static Sites Decode(ReadOnlySpan<byte> map) => new(map);
+    public static Sites Decode(ReadOnlySpan<byte> map) => new(map, false);
+
+    /// <summary>
+    /// The sites without those of instructions that needed no code, whose word is the next site's. An instruction may
+    /// need none only because of what ran before it (VZEROUPPER where the upper halves are zero already), so who comes
+    /// from elsewhere must not start at the code behind it.
+    /// </summary>
+    public static Sites Owners(ReadOnlySpan<byte> map) => new(map, true);
 
     /// <summary>For <c>foreach</c>.</summary>
-    public ref struct Sites(ReadOnlySpan<byte> map)
+    public ref struct Sites(ReadOnlySpan<byte> map, bool owners)
     {
         private readonly ReadOnlySpan<byte> _map = map;
         private int _next;
@@ -80,9 +87,13 @@ internal static class SiteMap
                 return false;
             }
 
-            var word = Current.Word + (int)Read(_map, ref _next);
-            var distance = Read(_map, ref _next);
-            Current = new GuestSite(word, Current.Guest + (distance >> 1 ^ (0 - (distance & 1))));
+            do
+            {
+                var word = Current.Word + (int)Read(_map, ref _next);
+                var distance = Read(_map, ref _next);
+                Current = new GuestSite(word, Current.Guest + (distance >> 1 ^ (0 - (distance & 1))));
+            }
+            while (owners && _next < _map.Length && _map[_next] == 0); // the next site has the same word
             return true;
         }
     }
