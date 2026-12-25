@@ -323,6 +323,9 @@ public sealed unsafe partial class DirectExecutionBackend :
 	private const ulong GuestThreadStackHeadroom = 0x0010_0000UL;
 	private const ulong GuestThreadStackSizeLimit = 0x0400_0000UL;
 
+	// The stack the focused continuation and leaf-return traces look at: the 53rd one mapped.
+	private static ulong FocusedTraceStackBase => GuestThreadStackBaseAddress - 52 * GuestThreadRegionStride;
+
 	private const ulong GuestThreadTlsSize = 0x0001_0000UL;
 
 	// Matches CpuDispatcher.TlsPrefixSize: static TLS blocks sit below the
@@ -7036,8 +7039,8 @@ public sealed unsafe partial class DirectExecutionBackend :
 		in GuestCpuContinuation continuation,
 		string detail)
 	{
-		if (continuation.Rsp < 0x00006FFFAC000000UL ||
-			continuation.Rsp >= 0x00006FFFAC200000UL ||
+		if (continuation.Rsp < FocusedTraceStackBase ||
+			continuation.Rsp >= FocusedTraceStackBase + GuestThreadStackSize ||
 			!string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_TRACE_FOCUSED_CONTINUATION"),
 				"1", StringComparison.Ordinal))
 		{
