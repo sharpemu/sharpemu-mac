@@ -250,6 +250,36 @@ internal static class RosettaOracle
         return results;
     }
 
+    /// <summary>
+    /// What at least two of three runs agree on, for programs that Rosetta does not always run the same way. An atomic
+    /// that crosses sixteen bytes traps and Rosetta completes it in its fault handler, and on a CI machine an xchg once came
+    /// back from there with PF and AF changed. A mistake of the translator still shows: no run agrees with it.
+    /// </summary>
+    public static List<Machine> RunAgreed(IReadOnlyList<(byte[] Code, Machine Before)> cases)
+    {
+        var runs = new List<Machine>[3];
+        Parallel.For(0, runs.Length, n => runs[n] = Run(cases));
+        return Agreed(runs[0], runs[1], runs[2]);
+    }
+
+    internal static List<Machine> Agreed(List<Machine> first, List<Machine> second, List<Machine> third)
+    {
+        var agreed = new List<Machine>(first.Count);
+        for (var n = 0; n < first.Count; n++)
+        {
+            agreed.Add(
+                Same(first[n], second[n]) || Same(first[n], third[n]) ? first[n] :
+                Same(second[n], third[n]) ? second[n] :
+                throw new InvalidOperationException($"Rosetta gave three different answers for case {n}."));
+        }
+
+        return agreed;
+    }
+
+    private static bool Same(Machine one, Machine other) =>
+        one.Flags == other.Flags && one.Mxcsr == other.Mxcsr && one.Gpr.AsSpan().SequenceEqual(other.Gpr) &&
+        one.Ymm.AsSpan().SequenceEqual(other.Ymm) && one.Data.AsSpan().SequenceEqual(other.Data);
+
     private static (string? Path, string? Reason) Build()
     {
         if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64)

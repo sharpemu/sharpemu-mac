@@ -421,6 +421,35 @@ public sealed unsafe partial class MemoryFaultTests
         ("cmpxchg8b", 8, a => a.@lock.cmpxchg8b(__qword_ptr[rdi])),
     ];
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void OneOddAnswerOfRosettaIsOutvoted(int odd)
+    {
+        var answers = new List<Machine>[3];
+        for (var n = 0; n < answers.Length; n++)
+        {
+            answers[n] = [new Machine { Flags = 0x810 }, new Machine { Flags = n == odd ? 0x804u : 0x810 }];
+        }
+
+        var agreed = RosettaOracle.Agreed(answers[0], answers[1], answers[2]);
+        Assert.Equal([0x810u, 0x810u], agreed.Select(machine => machine.Flags));
+    }
+
+    [Fact]
+    public void ThreeDifferentAnswersOfRosettaAreRefused()
+    {
+        List<Machine> Answer(byte value)
+        {
+            var machine = new Machine();
+            machine.Data[100] = value;
+            return [machine];
+        }
+
+        Assert.Throws<InvalidOperationException>(() => RosettaOracle.Agreed(Answer(1), Answer(2), Answer(3)));
+    }
+
     /// <summary>x86 allows an atomic at any address.</summary>
     [OracleFact]
     public void AtomicsAcrossSixteenBytesMatchRosetta()
@@ -457,7 +486,7 @@ public sealed unsafe partial class MemoryFaultTests
             }
         }
 
-        var expected = RosettaOracle.Run(cases);
+        var expected = RosettaOracle.RunAgreed(cases);
         lock (GuestMemory.Gate)
         {
             var already = GuestFaults.Current->SplitAtomics;
