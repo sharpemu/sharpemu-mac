@@ -486,6 +486,7 @@ internal sealed partial class MetalRenderHost :
         // The CPU trap releases a page to let a faulting store land; this is the steady
         // point at which it is taken back.
         SharpEmu.HLE.GpuMemory.GuestSlotTrap.Rearm();
+        _commandBufferOpened = CACurrentMediaTime();
         return _commandBuffer;
     }
 
@@ -810,6 +811,7 @@ internal sealed partial class MetalRenderHost :
         }
 
         _flushCauses[(int)why]++;
+        _commitCause = why;
         NotePreparationCommit(why);
         RequestLabelLanding(LabelLandCause.Commit);
         _passEndFlushReason = reason;
@@ -1023,6 +1025,7 @@ internal sealed partial class MetalRenderHost :
         _inFlightBuffers[slot] = buffer;
         _inFlightSerials[slot] = serial;
         _inFlightCommitTimes[slot] = _previousCommitTime;
+        _inFlightIdleTimes[slot] = TakeGpuIdleTimes();
         if (WaitBacklog)
         {
             _inFlightDescs[slot] = $"{_flushCauses[(int)MetalFlushCause.Stream]}/{LastWorkDescription}";
@@ -1106,15 +1109,16 @@ internal sealed partial class MetalRenderHost :
         {
             var buffer = _inFlightBuffers[_inFlightHead];
             var serial = _inFlightSerials[_inFlightHead];
+            var idleTimes = _inFlightIdleTimes[_inFlightHead];
             _inFlightBuffers[_inFlightHead] = 0;
             _inFlightHead = (_inFlightHead + 1) % MaxInFlightSubmissions;
             _inFlightCount--;
-            SampleSubmission(buffer, serial);
+            SampleSubmission(buffer, serial, in idleTimes);
             MetalNative.SendVoid(buffer, SelRelease);
         }
     }
 
-    private void SampleSubmission(nint buffer, ulong serial)
+    private void SampleSubmission(nint buffer, ulong serial, in GpuIdleTimes idleTimes)
     {
         if (DsTrace.Gpu && _dsLateCount != 0)
         {
@@ -1179,6 +1183,7 @@ internal sealed partial class MetalRenderHost :
         var gpuStart = MetalNative.SendDouble(buffer, SelGpuStartTime);
         var gpuEnd = MetalNative.SendDouble(buffer, SelGpuEndTime);
         var gpuSeconds = ExecutionSeconds(gpuStart, gpuEnd);
+        NoteGpuIdle(in idleTimes, gpuStart, gpuEnd);
         if (gpuSeconds > 0)
         {
             _gpuBusySeconds += gpuSeconds;
@@ -1488,6 +1493,7 @@ internal sealed partial class MetalRenderHost :
         bool partial)
     {
         var finished = System.Diagnostics.Stopwatch.GetTimestamp();
+        _hostWaitEnded = CACurrentMediaTime();
         Interlocked.Increment(ref _gpuWaits);
         Interlocked.Add(ref _gpuWaitTicks, finished - started);
         _waitsByReason[(int)reason]++;
@@ -3810,7 +3816,7 @@ internal sealed partial class MetalRenderHost :
             $"clears_encoded={encodedClears} depth_joins={depthJoins} depth_join_sampled={depthJoinsSampled} depth_join_copies={depthJoinsCopies} " +
             $"subset_joins={subsetJoins} subset_join_sampled={subsetJoinsSampled}{TakeSubsetRefusals()} " +
             $"join_device_ranges=[{FormatDeviceRangeJoinChecks()}] " +
-            $"{TakeUnionPassText()} flush_hold=[{FormatHeldCommits()}] {FormatGpuDryCommits()} {FormatDeferredFills()} " +
+            $"{TakeUnionPassText()} flush_hold=[{FormatHeldCommits()}] {FormatGpuDryCommits()} {FormatGpuIdle()} {FormatDeferredFills()} " +
             $"transfers=[{TakeTransferCauses()}] {TakePreludeText()}" +
             (CopiesShareCompute ? $" copies_in_encoder={_copiesInEncoder}" : "") +
             $" alias_writes_discarded={_imageCache.TakeAliasWritesDiscarded()} " +

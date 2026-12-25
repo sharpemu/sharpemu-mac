@@ -273,6 +273,11 @@ public static class LiveSwitches
     // The open command buffer is committed once the GPU has run dry (MetalRenderHost.CommitIfGpuDry).
     public static readonly LiveSwitch CommitWhenGpuDry = Add(Flag("SHARPEMU_METAL_V2_COMMIT_WHEN_GPU_DRY"));
 
+    // What the open command buffer must hold for that: draws and dispatches, and microseconds of recording
+    // (MetalRenderHost.GpuDryVerdictFor).
+    public static readonly LiveSwitch GpuDryMinCommands = Add(Bar("SHARPEMU_METAL_V2_GPU_DRY_MIN_COMMANDS", unset: 64));
+    public static readonly LiveSwitch GpuDryMinMicroseconds = Add(Bar("SHARPEMU_METAL_V2_GPU_DRY_MIN_US", unset: 500));
+
     // A GPU-written image publishes only what the loss of part of it needs (MetalImageCache.ReplacedRuns.cs).
     public static readonly LiveSwitch ReplacedRuns = Add(Flag("SHARPEMU_METAL_V2_REPLACED_RUNS"));
 
@@ -453,6 +458,16 @@ public static class LiveSwitches
 
     private static int? ParseOverlayHz(string text) =>
         int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value is >= 1 and <= 60 ? value : null;
+
+    /// <summary>The start value of a limit in whole numbers: <paramref name="unset"/> when unset or not 1 to 100000.</summary>
+    internal static int ParseBarEnvironment(string? value, int unset) => ParseBar(value?.Trim() ?? string.Empty) ?? unset;
+
+    private static int? ParseBar(string text) =>
+        int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value is >= 1 and <= 100_000 ? value : null;
+
+    private static LiveSwitch Bar(string name, int unset) => new(name, LiveOwner.Worker, "1..100000",
+        ParseBarEnvironment(Environment.GetEnvironmentVariable(name), unset),
+        ParseBar, static value => value.ToString(CultureInfo.InvariantCulture));
 
     private static LiveSwitch Microseconds(string name) => new(name, LiveOwner.Immediate, "0..100000",
         ParseMicrosecondsEnvironment(name, Environment.GetEnvironmentVariable(name)),
