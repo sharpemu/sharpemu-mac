@@ -1517,7 +1517,7 @@ internal sealed partial class MetalRenderHost :
             var key = match.Origin == MetalGpuWriteOrigin.Unbounded
                 ? $"Unbounded(0x{_unboundedProducer:X16})"
                 : match.Origin.ToString();
-            key += $"<-0x{SharpEmu.ShaderCompiler.Resources.MaterializingShader.Hash:X16}";
+            key += $"<-0x{SharpEmu.ShaderCompiler.Resources.MaterializingShader.Hash:X16}@q{_streamQueue}";
             _waitOrigins[key] = _waitOrigins.GetValueOrDefault(key) + 1;
             if (WaitStacks)
             {
@@ -1536,7 +1536,7 @@ internal sealed partial class MetalRenderHost :
         _slowWaitReports++;
         var now = CACurrentMediaTime();
         var line = new System.Text.StringBuilder(512);
-        line.Append($"[METAL-V2][SLOW-WAIT] serial={serial} reason={reason} partial={(partial ? 1 : 0)} ");
+        line.Append($"[METAL-V2][SLOW-WAIT] serial={serial} reason={reason} partial={(partial ? 1 : 0)} ring={StreamRingName} queue={_streamQueue} ");
         if (reason == MetalWaitReason.ReadRange)
         {
             // What was read, and the write it waited for. Another wait reason has no read of
@@ -2645,6 +2645,11 @@ internal sealed partial class MetalRenderHost :
             return false;
         }
 
+        if (SharpEmu.HLE.Diagnostics.LiveSwitches.ConstantReads.Value == ConstantReadsAheadMode && TryReadConstantsAhead(address, destination))
+        {
+            return true;
+        }
+
         WaitForGuestBytes(address, size);
         return _memory.TryRead(address, destination);
     }
@@ -2732,6 +2737,7 @@ internal sealed partial class MetalRenderHost :
             Span<byte> before = WaitStacks && size is > 0 and <= 256 ? stackalloc byte[(int)size] : default;
             var haveBefore = !before.IsEmpty && _memory.TryRead(address, before);
             var match = _gpuWrites.LastMatch;
+            var constants = !wholeSubmission && BeginConstantReadAudit(address, size);
             if (wholeSubmission || !TryWaitForWriteFence(address, size, pending))
             {
                 var landed = _commandBuffer != 0 && pending >= _submissionSerial
@@ -2741,6 +2747,11 @@ internal sealed partial class MetalRenderHost :
                 {
                     throw RefuseUnlandedRead(address, size, pending, "a recorded write");
                 }
+            }
+
+            if (constants)
+            {
+                AuditConstantRead(address, size);
             }
 
             ReportCapsAfterWait();
@@ -3632,6 +3643,7 @@ internal sealed partial class MetalRenderHost :
 
         _slowWaitReports = 0;
         ResetSlowCompletionReports();
+        PrintConstantReads();
         if (WaitOrigins && _waitOrigins.Count != 0)
         {
             Console.Error.WriteLine("[METAL-V2][WAIT-ORIGINS] " + string.Join(' ',
@@ -4115,6 +4127,7 @@ internal sealed partial class MetalRenderHost :
         DisposeFillWords();
         DisposeOcclusionAudit();
         DisposeWriteFences();
+        DisposeConstantReads();
         DisposeHostMovie();
         DisposeBindlessHeap();
         DisposeBindlessImages();

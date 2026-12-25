@@ -659,6 +659,11 @@ public static partial class AgcExports
             SplitCrossingStats.Count(SplitCrossing.SubmitCommandStream);
             SharpEmu.HLE.GuestMemory.SplitPrivateAccess.CheckGpuRead(memory, address, (ulong)dwordCount * sizeof(uint), "command-stream");
             var backend = GuestGpu.Current;
+            if (queue != 0 && dwordCount != 0 && geometrySnapshots is null && SubmitCapture.CopiesCompute && backend.ConsumesSubmittedCommandBytes)
+            {
+                geometrySnapshots = SubmitCapture.CopyCompute(memory, address, dwordCount, submissionId);
+            }
+
             if (backend is IGuestSubmissionPreparationBackend preparing)
                 preparation = preparing.SubmitCommandStreamWithPreparation(memory, queue, address, dwordCount, submissionId, geometrySnapshots);
             else backend.SubmitCommandStream(memory, queue, address, dwordCount, submissionId, geometrySnapshots);

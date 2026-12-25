@@ -70,6 +70,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     public void BeginSubmission(int queueId, ulong submissionId, object? geometrySnapshots)
     {
+        NoteCommandMemory(queueId, submissionId);
         if (OnCommandThread)
         {
             // The translation state belongs to the interpreting thread; the command buffer to the worker.
@@ -114,6 +115,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         NoteLabelStagedReadsSubmission();
         NativeOcclusionBeginQueue(queueId);
         NoteStreamSubmission(queueId, submissionId);
+        EnterCommandMemory(queueId, submissionId);
         CommitCoalescedIfOverdue();
         _ = EnsureCommandBuffer();
     }

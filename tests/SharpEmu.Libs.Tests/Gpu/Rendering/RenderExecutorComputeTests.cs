@@ -893,6 +893,29 @@ public sealed class RenderExecutorComputeTests : IDisposable
         Assert.Contains("reset_bindings", _host.Calls);
     }
 
+    // The host answered a read of its constants before the writes over them were done and checks them in front of the
+    // dispatch: a stand-in that acts on them at once is not offered it.
+    [Fact]
+    public void AFillWhoseConstantsAreStillToBeCheckedIsDispatched()
+    {
+        _host.RegisteredDcc.Add(MetadataAddress + 0x40);
+        _host.ReadsConstantsAhead = true;
+        ConfigureBoundedFill(start: 0x10, count: 0x300, records: 0x400);
+        _executor.Dispatch(1, Banks(), 16, 1, 1, 0x41);
+
+        Assert.DoesNotContain(_host.Calls, static call => call.StartsWith("fill_dcc", StringComparison.Ordinal));
+        Assert.Contains("dispatch 16 1 1", _host.Calls);
+        Assert.Equal((0, 1), _host.DispatchResolutions);
+    }
+
+    [Fact]
+    public void ADispatchThatFailsToResolveEndsItsResolution()
+    {
+        _pipelines.Compute = ComputeProgram(Stage(Program(ShaderStageKind.Compute, buffers: [new BufferResourceInfo(true, false, false, false, false, 4)]), buffers: [[1, 2]]));
+        Assert.Throws<RenderExecutorFatalException>(() => _executor.Dispatch(1, Banks(), 4, 1, 1, 0x41));
+        Assert.Equal((0, 1), _host.DispatchResolutions);
+    }
+
     [Fact]
     public void BoundedFill_IsClampedToTheThreadsAndTheRecords()
     {

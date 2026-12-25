@@ -182,7 +182,8 @@ internal sealed partial class RenderRecorder
         {
             // A dispatch that writes its fetched indirect arguments back is never consumed: the host stand-ins write
             // nothing there. A large linear copy is offered only to a host that takes those (TakesLargeWordCopies).
-            var offered = !record.WritesFetchedArguments && (!record.DeviceCopy || _host.TakesLargeWordCopies);
+            // Nor is one resolved with constants the host has yet to check: only a dispatch can be checked.
+            var offered = !record.WritesFetchedArguments && !_host.ReadsConstantsAhead && (!record.DeviceCopy || _host.TakesLargeWordCopies);
             if (_host.OwesStoresBeforePreparation && offered)
             {
                 LandOwedStoresBeforeConsume(record);
@@ -233,7 +234,8 @@ internal sealed partial class RenderRecorder
             return;
         }
 
-        var suspendable = record.Suspensions is not null && _host.SupportsPipelineSuspend;
+        // A suspended dispatch would run again without the constants the host has to check with it.
+        var suspendable = record.Suspensions is not null && _host.SupportsPipelineSuspend && !_host.ReadsConstantsAhead;
         if (!suspendable)
         {
             // The dispatch will wait for its pipeline below; its program's compile is waited

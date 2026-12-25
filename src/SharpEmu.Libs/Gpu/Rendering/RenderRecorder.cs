@@ -23,6 +23,8 @@ public static class RenderRecorderStatistics
 
 internal sealed partial class RenderRecorder : IResolvedCommandSink
 {
+    public bool RecordsAtOnce => true;
+
     private const uint TransientIndexAlignment = 16;
 
     private readonly IRenderHost _host;

@@ -379,6 +379,13 @@ public static class LiveSwitches
     // A host read of what a command-processor copy still has to write takes the copy's bytes (MetalRenderHost.CopyReads.cs).
     public static readonly LiveSwitch CaptureCopies = Add(Flag("SHARPEMU_METAL_V2_CAPTURE_COPIES"));
 
+    // Whether a dispatch waits for the GPU before the host reads its constants from its own command memory, when all that is
+    // pending over them is some program's arena-wide binding (MetalRenderHost.ConstantReads.cs): 0 waits, 1 reads them as they
+    // are and has the GPU check them before the dispatch, audit waits and counts how often the wait changed the bytes.
+    public static readonly LiveSwitch ConstantReads = Add(new LiveSwitch("SHARPEMU_METAL_V2_CONSTANT_READS", LiveOwner.Worker, "0|1|audit",
+        ParseConstantReadsEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_CONSTANT_READS")),
+        ParseConstantReads, static value => value switch { 0 => "0", 2 => "audit", _ => "1" }));
+
     // GPU time of every encoder, one line each (MetalRenderHost.PassProfile.cs): on for a few seconds of a long run.
     public static readonly LiveSwitch ProfilePasses = Add(Flag("SHARPEMU_METAL_V2_PROFILE_PASSES", unset: 0));
 
@@ -494,6 +501,18 @@ public static class LiveSwitches
     /// The start value of a switch that is on, off or checks itself: on when unset, or verify under SHARPEMU_PERF_VERIFY=1;
     /// refused when none of them.
     /// </summary>
+    internal static int ParseConstantReadsEnvironment(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? 1
+        : ParseConstantReads(value.Trim()) ?? throw new InvalidOperationException($"SHARPEMU_METAL_V2_CONSTANT_READS={value} is not 0, 1 or audit.");
+
+    internal static int? ParseConstantReads(string text) => text.ToLowerInvariant() switch
+    {
+        "0" => 0,
+        "1" => 1,
+        "audit" => 2,
+        _ => null,
+    };
+
     internal static int ParseVerifiedEnvironment(string name, string? value, bool verifiesByDefault, int unset = 1) =>
         string.IsNullOrWhiteSpace(value) ? (verifiesByDefault ? 2 : unset)
         : ParseVerified(value.Trim()) ?? throw new InvalidOperationException($"{name}={value} is not 0, 1 or verify.");

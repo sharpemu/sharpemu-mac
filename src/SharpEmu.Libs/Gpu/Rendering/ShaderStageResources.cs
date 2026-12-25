@@ -169,6 +169,14 @@ public class ShaderProgramInfo
 
     private int _writesAnyStorageImage;
 
+    /// <summary>
+    /// Whether the host knows a dispatch of the program by what it does and may do, or note, it without running it: a fill, a
+    /// copy, a clear. A method, so not a part of the permutation's name (GraphicsPrewarmList).
+    /// </summary>
+    public bool MayRunOnHost() =>
+        ConstantStoreValue is not null || ConstantFill is not null || BoundedFill is not null || ImageFill is not null ||
+        BoundedCopy is not null || HtileMaskShader is not null || HtileMaskedFill is not null;
+
     // Whether the program reads buffers through V#s it loads itself (MemoryAccess.DeviceDescriptor), which no snapshot names;
     // found once. Internal, so not a part of the permutation's name (GraphicsPrewarmList).
     internal bool LoadsThroughOwnDescriptors
