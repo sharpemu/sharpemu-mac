@@ -283,6 +283,98 @@ static inline uint2 sharpemu_bvh_slab(uint3 origin, uint3 inv_dir, uint3 box_min
     return uint2(sharpemu_bvh_max_bits(first, 0u), sharpemu_bvh_min_bits(last, extent));
 }
 
+// Four children through the bit-exact slab above: the general case of sharpemu_bvh_box_test, for a ray or
+// a bound the float path does not take. Out of line, since a traversal almost never needs it.
+__attribute__((noinline)) static void sharpemu_bvh_box_exact(thread uint* child, thread uint* key, thread const uint* bound, uint grow, uint extent, uint3 origin, uint3 inv_dir)
+{
+    for (uint index = 0u; index < 4u; index++)
+    {
+        thread const uint* box = bound + index * 6u;
+        uint2 span = sharpemu_bvh_slab(origin, inv_dir, uint3(box[0], box[1], box[2]), uint3(box[3], box[4], box[5]), extent);
+        uint grown = sharpemu_bvh_grow_bits(span.y, grow);
+        bool hit = !sharpemu_bvh_nan_bits(span.x) && !sharpemu_bvh_nan_bits(grown) && !sharpemu_bvh_less_bits(grown, span.x);
+        child[index] = hit ? child[index] : 0xFFFFFFFFu;
+        key[index] = span.x;
+    }
+}
+
+// Magnitudes the float path takes: a bound, an origin or an inverse direction in [2^-100, 2^100), a plane in
+// [2^-70, 2^127). Inside them no sum, product or rounding error below is subnormal or overflows.
+static inline bool3 sharpemu_bvh_within(uint3 magnitude, uint low, uint high)
+{
+    return (magnitude - low) < (high - low);
+}
+
+// (bound - origin) * inverse, each operation rounded toward zero, with the float unit: the nearest result, stepped one
+// unit toward zero when its exact rounding error (TwoDiff, and a fused multiply-add for the product) says it was
+// rounded away. The same bits as sharpemu_bvh_box_plane for the operands sharpemu_bvh_within takes; an infinite bound
+// (an absent child's) gives an infinite plane, its NaN errors stepping nothing.
+static inline float3 sharpemu_bvh_float_plane(float3 bound, float3 origin, float3 inverse, thread bool3& taken)
+{
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
+    float3 difference = bound - origin;
+    float3 origin_part = bound - difference;
+    float3 bound_part = difference + origin_part;
+    float3 lost = (bound - bound_part) + (origin_part - origin);
+    bool3 away = (lost < 0.0f && difference > 0.0f) || (lost > 0.0f && difference < 0.0f);
+    difference = as_type<float3>(as_type<uint3>(difference) - uint3(away));
+    float3 plane = difference * inverse;
+    lost = fma(difference, inverse, -plane);
+    away = (lost < 0.0f && plane > 0.0f) || (lost > 0.0f && plane < 0.0f);
+    uint3 magnitude = as_type<uint3>(bound) & 0x7FFFFFFFu;
+    bool3 infinite = magnitude == 0x7F800000u;
+    taken = taken && (magnitude == 0u || infinite || sharpemu_bvh_within(magnitude, 0x0D800000u, 0x71800000u)) &&
+        (difference == 0.0f || infinite || sharpemu_bvh_within(as_type<uint3>(plane) & 0x7FFFFFFFu, 0x1C800000u, 0x7F000000u));
+    return as_type<float3>(as_type<uint3>(plane) - uint3(away));
+}
+
+// The box test of a node with the float unit; false, with nothing written, when an operand is outside its range. The
+// exact path takes about 60 integer operations per plane, 24 planes a node: most of a traversal's time.
+static inline bool sharpemu_bvh_box_float(thread uint* child, thread uint* key, thread const uint* bound, uint grow, uint extent, uint3 origin, uint3 inv_dir)
+{
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
+    uint3 origin_magnitude = origin & 0x7FFFFFFFu;
+    uint extent_magnitude = extent & 0x7FFFFFFFu;
+    bool3 taken = (origin_magnitude == 0u || sharpemu_bvh_within(origin_magnitude, 0x0D800000u, 0x71800000u)) &&
+        sharpemu_bvh_within(inv_dir & 0x7FFFFFFFu, 0x0D800000u, 0x71800000u) &&
+        (extent_magnitude == 0u || (extent_magnitude >= 0x00800000u && extent_magnitude <= 0x7F800000u));
+    float factor = 1.0f + float(grow) * 0x1p-24f;
+    float3 ray_origin = as_type<float3>(origin);
+    float3 inverse = as_type<float3>(inv_dir);
+    bool3 positive = inverse > 0.0f;
+    float entry[4];
+    bool4 hit;
+    for (uint index = 0u; index < 4u; index++)
+    {
+        thread const uint* box = bound + index * 6u;
+        // An absent child stays absent whatever its bounds hold.
+        bool absent = child[index] == 0xFFFFFFFFu;
+        bool3 planes_taken = true;
+        float3 plane_min = sharpemu_bvh_float_plane(as_type<float3>(uint3(box[0], box[1], box[2])), ray_origin, inverse, planes_taken);
+        float3 plane_max = sharpemu_bvh_float_plane(as_type<float3>(uint3(box[3], box[4], box[5])), ray_origin, inverse, planes_taken);
+        taken = taken && (absent || planes_taken);
+        float3 enter = select(plane_max, plane_min, positive);
+        float3 leave = select(plane_min, plane_max, positive);
+        float first = max(max(enter.x, enter.y), enter.z);
+        float last = min(min(min(leave.x, leave.y), leave.z), as_type<float>(extent));
+        first = first > 0.0f ? first : 0.0f;
+        hit[index] = !absent && first <= last * factor;
+        entry[index] = first;
+    }
+    if (!all(taken))
+    {
+        return false;
+    }
+    for (uint index = 0u; index < 4u; index++)
+    {
+        child[index] = hit[index] ? child[index] : 0xFFFFFFFFu;
+        key[index] = as_type<uint>(entry[index]);
+    }
+    return true;
+}
+
 // GPURT IntersectNodeBvh4: a child is hit when its clipped entry is at most its exit
 // grown by box_grow_value 2^-24 steps, otherwise it returns 0xFFFFFFFF. With sorting on,
 // the hardware's five-compare network orders the children by entry time and sinks the
@@ -292,14 +384,9 @@ static inline uint4 sharpemu_bvh_box_test(thread uint* child, thread const uint*
 {
     // A clipped entry is +0 or positive, so the keys order as unsigned integers.
     uint key[4];
-    for (uint index = 0u; index < 4u; index++)
+    if (!sharpemu_bvh_box_float(child, key, bound, grow, extent, origin, inv_dir))
     {
-        thread const uint* box = bound + index * 6u;
-        uint2 span = sharpemu_bvh_slab(origin, inv_dir, uint3(box[0], box[1], box[2]), uint3(box[3], box[4], box[5]), extent);
-        uint grown = sharpemu_bvh_grow_bits(span.y, grow);
-        bool hit = !sharpemu_bvh_nan_bits(span.x) && !sharpemu_bvh_nan_bits(grown) && !sharpemu_bvh_less_bits(grown, span.x);
-        child[index] = hit ? child[index] : 0xFFFFFFFFu;
-        key[index] = span.x;
+        sharpemu_bvh_box_exact(child, key, bound, grow, extent, origin, inv_dir);
     }
     if (sort)
     {
@@ -361,17 +448,23 @@ static inline bool sharpemu_bvh_vertex(float v0_x, float v1_x, float v2_x)
 // t_denom the barycentrics. u, v, w weigh the triangle's first, second and third vertex;
 // the node's triangle id picks I and J among them per triangle (GPURT
 // SwizzleBarycentrics: bits 1:0 and 3:2 of byte <type>; the unused selector 3 gives 0).
-// Triangle 0 is (v0, v1, v2), triangle 1 is (v1, v3, v2) (GPURT CalcTriangleVertexOffsets).
+// A node holds five vertices and up to four triangles, a closed fan around v2 (the PS5 RT library's
+// qbvh_fan): triangle 0 is (v0, v1, v2), triangle 1 is (v1, v3, v2) (GPURT CalcTriangleVertexOffsets),
+// triangle 2 is (v3, v4, v2) and triangle 3 is (v4, v0, v2): each shares an edge with the one before in
+// reverse order, and the fan's centre stays the third vertex as in the first two (the order only moves
+// which weight is I and which J). GPURT's builder only emits the first two; the PS5's builds use all
+// four (one title: about 40% of the triangles are types 2 and 3; a leaf's bounds are exactly
+// the box of its triangles' vertices under this mapping).
 // A miss is t_num = +inf over t_denom = 1. Return mode 0 gives the triangle id (dword 15)
 // and a hit flag in place of I and J.
 static inline uint4 sharpemu_bvh_triangle(thread const uint* node, uint type, bool barycentrics, float3 origin, float3 dir, float3 inv_dir)
 {
 #pragma METAL fp contract(off)
-    uint first = type == 1u ? 3u : 0u;
-    uint second = type == 1u ? 9u : 3u;
-    float3 v_a = float3(as_type<float>(node[first]), as_type<float>(node[first + 1u]), as_type<float>(node[first + 2u])) - origin;
-    float3 v_b = float3(as_type<float>(node[second]), as_type<float>(node[second + 1u]), as_type<float>(node[second + 2u])) - origin;
-    float3 v_c = float3(as_type<float>(node[6]), as_type<float>(node[7]), as_type<float>(node[8])) - origin;
+    const uint3 offsets[4] = { uint3(0u, 3u, 6u), uint3(3u, 9u, 6u), uint3(9u, 12u, 6u), uint3(12u, 0u, 6u) };
+    uint3 at = offsets[type & 3u];
+    float3 v_a = float3(as_type<float>(node[at.x]), as_type<float>(node[at.x + 1u]), as_type<float>(node[at.x + 2u])) - origin;
+    float3 v_b = float3(as_type<float>(node[at.y]), as_type<float>(node[at.y + 1u]), as_type<float>(node[at.y + 2u])) - origin;
+    float3 v_c = float3(as_type<float>(node[at.z]), as_type<float>(node[at.z + 1u]), as_type<float>(node[at.z + 2u])) - origin;
 
     // kz is the dominant axis of the direction; kx and ky swap when it points down it.
     float3 abs_dir = abs(dir);
@@ -470,7 +563,7 @@ static inline uint4 sharpemu_bvh_intersect_ray(device const Gen5AddressRange* ra
     bool barycentrics = ((descriptor.w >> 24) & 1u) != 0u;
     uint type = (uint)node_pointer & 7u;
     ulong index = node_pointer >> 3;
-    if (type <= 1u && index <= last)
+    if (type <= 3u && index <= last)
     {
         uint node[16];
         // An unmapped triangle node returns no hit: t = +inf over 1, then zeros (upstream

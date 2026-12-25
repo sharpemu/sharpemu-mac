@@ -582,11 +582,12 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
         Assert.Equal(0.0f, Green(pixels, 1, 1), 3);
     }
 
-    // A mesh hands over at most 124 scalars: the position and the clip distances (5), its parameters, and what the
-    // primitive carries (three float4 and three W here). One parameter more fails the pipeline, which ends the process.
+    // A mesh hands over at most 124 scalars: the position (4; the mesh culls by its clip distances itself), its
+    // parameters, and what the primitive carries (three float4 and three W here). One parameter more fails the pipeline,
+    // which ends the process.
     [Theory]
-    [InlineData(29, 0u, 125)]
-    [InlineData(26, 1u, 128)]
+    [InlineData(30, 0u, 128)]
+    [InlineData(26, 1u, 127)]
     public void OutputsOverMetalsInterfaceLimitAreRefused(int parameters, uint perVertexMask, int refusedScalars)
     {
         ShaderCompileRequest Request(int count) => Gen5NggFixtures.Request(Gen5NggFixtures.CullingTriangle(),
@@ -1276,6 +1277,59 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
 
     // Stands in for the translated pixel program: it reads the same position/user(locn0)
     // interface the vertex path produces, which is the point of the shared payload struct.
+    [Fact]
+    public void AnAmplifiedSubgroupOverTheMeshBudgetBuildsAndRendersWithItsClipDistanceCulled()
+    {
+        if (SkipWithoutMetalDevice("the over-budget amplified mesh pipeline")) return;
+
+        // 128 x (position + a clip distance padded to 16 + 15 params) = 34816 bytes: Metal refuses that pipeline
+        // ("Total mesh size exceeds the maximum mesh size allowed (32768)"). With the distance moved to the
+        // epilogue's cull the pipeline builds, and the triangle in front of the plane still renders.
+        var request = Gen5ComputeFixtures.RequestOrThrow(
+            Gen5NggFixtures.AmplifiedWave64Triangle(),
+            ShaderStage.Vertex,
+            requiredVertexOutputCount: 15,
+            primitiveShader: Gen5NggFixtures.AmplifiedStageInfo,
+            userDataBase: Gen5NggFixtures.VertexUserDataBase,
+            clipSpace: default(ShaderClipSpaceTransform) with { DepthPlanes = ShaderDepthPlanes.NearAtZero },
+            meshOutputLocationMask: 0x7FFFu);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var mesh = shader.MeshInfo!;
+        Assert.Contains("sharpemu_clipped_away", shader.Source);
+        var source = shader.Source + FragmentSource;
+        if (!MetalNative.TryCompileLibrary(source, out var library, out var compileError))
+        {
+            throw new InvalidOperationException($"Metal rejected the mesh MSL: {compileError}\n{source}");
+        }
+
+        var words = new uint[Gen5MslMeshInfo.DrawInfoDwordCount];
+        Gen5MslMeshLaunch.FillDrawInfo(
+            mesh, Gen5MslMeshInputTopology.PointList, words, count: 2, instanceCount: 1, indexed: false,
+            indexType: 0, firstIndex: 0, baseVertex: 0, firstInstance: 0);
+        var drawInfo = new byte[words.Length * sizeof(uint)];
+        Buffer.BlockCopy(words, 0, drawInfo, 0, drawInfo.Length);
+        Assert.True(
+            MetalNative.TryRenderMesh(
+                library,
+                shader.EntryPoint,
+                "gen5_mesh_test_fs",
+                [
+                    (BuildArgumentBuffer(shader), 0u),
+                    (new byte[64], 1u),
+                    (drawInfo, mesh.DrawInfoBufferIndex),
+                    (new byte[16], mesh.IndexBufferIndex),
+                    (new byte[16], Gen5MslMeshInfo.MeshletBufferIndex),
+                ],
+                threadgroups: 2,
+                mesh.ThreadsPerThreadgroup,
+                TargetSize,
+                TargetSize,
+                out var pixels,
+                out var renderError),
+            $"the over-budget mesh draw failed: {renderError}");
+        Assert.Equal(1.0f, Green(pixels, TargetSize / 2, TargetSize / 2), 3);
+    }
+
     private const string FragmentSource = """
 
         struct Gen5MeshTestIn

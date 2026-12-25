@@ -378,7 +378,10 @@ public sealed class DirectImageTableTests
         var mapping = (int)images[0].IndirectMappingOffset;
         Assert.Equal(32u, snapshot.FlattenedResourceTable[mapping]);
         Assert.Equal(344u + 31 * 32, snapshot.FlattenedResourceTable[mapping + 63]);
-        Assert.Equal(2u, snapshot.FlattenedResourceTable[mapping + 64]);
+        // Record 31's key reads record 31's T#, wherever the candidates were laid out (records 1-30 are one null T#, which
+        // goes last: ResourceMaterializer.CanonicalizeCandidateOrder). The root is image 0, so candidate c is image c.
+        var lastCandidate = (int)snapshot.FlattenedResourceTable[mapping + 64];
+        Assert.Equal(arrayFirst ? 0x2000u : 0x1000u, snapshot.Images[lastCandidate][0]);
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out _, out var error), error);
 
         // The array instruction reads every candidate, the 2D T#s included, as a 2D array (upstream

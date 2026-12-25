@@ -142,6 +142,27 @@ public sealed class MetalRuntimeTests(ITestOutputHelper output)
         Assert.Equal(expected, ReadDword(result, 0));
     }
 
+    // A conditional tail both arms of a branch reach (one jumps into it, one falls in) is copied into the second arm as a
+    // region of its own instead of sending the shader to the dispatcher.
+    [Theory]
+    [InlineData(1u, 64u)]
+    [InlineData(2u, 97u)]
+    [InlineData(3u, 81u)]
+    [InlineData(4u, 64u)]
+    [InlineData(5u, 82u)]
+    [InlineData(6u, 98u)]
+    public void AConditionalTailSharedByBothArmsIsStructuredAndRunsEachPath(uint selector, uint expected)
+    {
+        var fixture = Gen5ComputeFixtures.SharedConditionalTail(selector);
+        var shader = Gen5ComputeFixtures.CompileRequestOrThrow(fixture);
+        Assert.DoesNotContain("switch (pc)", shader.Source, StringComparison.Ordinal);
+
+        if (SkipWithoutMetalDevice("the execution test")) return;
+
+        var result = ExecuteRequestOrThrow(fixture, new byte[16]);
+        Assert.Equal(expected, ReadDword(result, 0));
+    }
+
     // A branch whose arm can end the program has no post-dominator; the arms that go on
     // now rejoin where they meet instead of sending the shader to the dispatcher.
     [Theory]
@@ -338,6 +359,58 @@ public sealed class MetalRuntimeTests(ITestOutputHelper output)
                     }
                 }
             }
+        }
+    }
+
+    [Fact]
+    public void Wave64UpperLaneReadSeesItsOwnWaveWhenTheLdsTakesAllThreadgroupMemory()
+    {
+        if (SkipWithoutMetalDevice("the execution test")) return;
+
+        // Two wave64 waves with 32 KB of LDS: the bridge's slots and pair counters live in a slot of the device pool,
+        // so V_READLANE 63 reads each wave's last lane rather than its simdgroup's lane 31.
+        var result = ExecuteRequestOrThrow(Gen5ComputeFixtures.Wave64UpperLaneReadWithFullLds, new byte[512],
+            waveLaneCount: 64, localSizeX: 128, threadsPerThreadgroup: 128, localDataShareDwords: 8192);
+        for (var thread = 0; thread < 128; thread++)
+        {
+            Assert.Equal(thread < 64 ? 3u * 63u + 7u : 3u * 127u + 7u, ReadDword(result, thread * 4));
+        }
+    }
+
+    // The bridge of two waves whose LDS takes all threadgroup memory is in device memory: a wave that stores over the
+    // top of the LDS after its loop leaves the other wave's exchanges alone. Aliased into the LDS, wave 0's stores
+    // overwrote wave 1's slots and pair counter, and wave 1 looped on stale ballots until the step cap.
+    [Fact]
+    public void Wave64LoopExchangesSurviveAnotherWavesStoresOverTheTopOfTheLds()
+    {
+        var shader = Gen5ComputeFixtures.CompileRequestOrThrow(Gen5ComputeFixtures.Wave64LoopBesideTopOfLdsStores,
+            waveLaneCount: 64, localSizeX: 128, localDataShareDwords: 8192);
+        Assert.Contains("device atomic_uint* sharpemu_wave_pair", shader.Source, StringComparison.Ordinal);
+        Assert.DoesNotContain("(threadgroup atomic_uint*)&sharpemu_lds[", shader.Source, StringComparison.Ordinal);
+        Assert.Contains(Gen5MslArgumentLayout.PairLocksName, shader.Source, StringComparison.Ordinal);
+
+        if (SkipWithoutMetalDevice("the execution test")) return;
+
+        var result = ExecuteRequestOrThrow(Gen5ComputeFixtures.Wave64LoopBesideTopOfLdsStores, new byte[512],
+            waveLaneCount: 64, localSizeX: 128, threadsPerThreadgroup: 128, localDataShareDwords: 8192);
+        for (var lane = 0; lane < 128; lane++)
+        {
+            Assert.Equal((uint)lane, ReadDword(result, lane * 4));
+        }
+    }
+
+    [Fact]
+    public void Wave64ExecLoopEndsWhenEveryRealLaneRetiresAfterAFullExecWrite()
+    {
+        if (SkipWithoutMetalDevice("the execution test")) return;
+
+        // Two wave64 waves whose 32 KB of LDS leaves the bridge no room: each runs as 32-lane simdgroups,
+        // whose EXEC_HI names no lane. S_MOV_B64 EXEC, -1 still sets it, and the loop has to end on EXEC_LO.
+        var result = ExecuteRequestOrThrow(Gen5ComputeFixtures.Wave64ExecLoopAfterFullExecWrite, new byte[512],
+            waveLaneCount: 64, localSizeX: 128, threadsPerThreadgroup: 128, localDataShareDwords: 8192);
+        for (var lane = 0; lane < 128; lane++)
+        {
+            Assert.Equal((uint)lane, ReadDword(result, lane * 4));
         }
     }
 

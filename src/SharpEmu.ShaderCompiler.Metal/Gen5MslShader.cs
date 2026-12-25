@@ -176,6 +176,11 @@ public sealed partial record Gen5MslShader(
     /// <summary>The source declares per-vertex pixel inputs; see <see cref="PerVertexInputsLanguageVersion"/>.</summary>
     public bool UsesPerVertexInputs { get; init; }
 
+    /// <summary>A pixel program's <c>[[user(locnN)]]</c> inputs, bit N per param location (null for other stages): what a
+    /// paired amplified mesh stage must still output (ShaderCompileRequest.MeshOutputLocationMask). Not part of the
+    /// payload: the translation disk cache keeps it beside the payload (IGuestCompiledShader.InputLocationMask).</summary>
+    public uint? InputLocationMask { get; init; }
+
     /// <summary>The function constant that switches the GET_LOD_STATS counter sites on.</summary>
     public const string MipStatisticsFunctionConstantName = "sharpemu_fc_mip_stats";
 

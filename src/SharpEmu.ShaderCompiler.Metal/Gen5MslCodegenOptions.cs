@@ -331,6 +331,28 @@ public sealed record Gen5MslCodegenOptions(
     /// multi-wave compute group as simdgroup waves.</summary>
     public bool BridgeComputeWaves { get; init; } = true;
 
+    /// <summary>With <see cref="BridgeComputeWaves"/>, a multi-wave group whose LDS takes the whole threadgroup memory
+    /// is bridged anyway, its waves' slots and pair counters in the top dwords of the LDS allocation (as a one-wave
+    /// group's slots are). Kept as simdgroup waves instead, its halves cannot combine: one title's list builder
+    /// 0x9EDE70E7901E2979 (128 threads, 32 KB LDS) read its total from lane 31 instead of 63, and the passes walking
+    /// its lists ran to the step cap. SHARPEMU_MSL_ALIAS_BRIDGE_LDS=0 keeps such groups as simdgroup waves.</summary>
+    public bool AliasComputeBridgeIntoLds { get; init; } = true;
+
+    /// <summary>With <see cref="AliasComputeBridgeIntoLds"/>, the bridge of such a group lives in a slot of a device pool
+    /// (the pair_locks table) instead of the top dwords of its LDS: the guest owns all 32 KB, and a wave that stores
+    /// there while other waves still exchange overwrote their slots and pair counters. One title's 0xE23B9FE882B3462A
+    /// (1024 threads, 32 KB) stores 32 bytes per thread after a loop whose exit is a bridged ballot; its last wave's
+    /// stores landed on every wave's pair counter, and the waves still looping ran 20 s until the step cap, the GPU
+    /// watchdog killed the command buffers and macOS stopped taking the process's work. SHARPEMU_MSL_DEVICE_BRIDGE=0
+    /// aliases the LDS again.</summary>
+    public bool DeviceComputeBridge { get; init; } = true;
+
+    /// <summary>A returning DS_ADD/DS_SUB on shared LDS gives each lane what lane order on the hardware gives it (the
+    /// word plus the operands of the lanes below it on the same word), which a program may rank by: one title's radix-sort
+    /// scatter 0xE1AA279EB25996FA did, and Metal's own order within a simdgroup made the sort unstable.
+    /// SHARPEMU_MSL_LDS_ATOMIC_ORDER=0 issues the plain atomic per lane.</summary>
+    public bool LaneOrderedLdsAtomics { get; init; } = true;
+
     /// <summary>With <see cref="BridgeComputeWaves"/>, bridge every such group (GTA V's BVH-build
     /// radix sort needs its whole waves for row shifts, an EXEC of lanes 32..63 and LDS totals)
     /// rather than only a program that reads a lane 32..63 by number (Ghost of Tsushima's light
@@ -452,6 +474,9 @@ public sealed record Gen5MslCodegenOptions(
         DeviceFallbackCalls = Environment.GetEnvironmentVariable("SHARPEMU_MSL_DEVICE_FALLBACK_CALLS") != "0",
         AddressRegions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ADDRESS_REGIONS") != "0",
         BridgeComputeWaves = Environment.GetEnvironmentVariable("SHARPEMU_BRIDGE_COMPUTE_WAVES") != "0",
+        AliasComputeBridgeIntoLds = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ALIAS_BRIDGE_LDS") != "0",
+        DeviceComputeBridge = Environment.GetEnvironmentVariable("SHARPEMU_MSL_DEVICE_BRIDGE") != "0",
+        LaneOrderedLdsAtomics = Environment.GetEnvironmentVariable("SHARPEMU_MSL_LDS_ATOMIC_ORDER") != "0",
         MultiWaveCompute64 = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MULTIWAVE64") != "0",
         MultiWaveComputeByNeed = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MULTIWAVE64_BY_NEED") != "0",
         GroupUniformBarriers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GROUP_BARRIERS") != "0",

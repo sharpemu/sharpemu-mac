@@ -15,6 +15,71 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 public sealed class NggMeshTranslationTests
 {
     [Fact]
+    public void AnAmplifiedSubgroupDropsTheParamsItsPixelProgramDoesNotRead()
+    {
+        // An amplified subgroup keeps one output vertex per thread, so only its vertex can shrink to fit Metal's
+        // 32 KB mesh output budget (one title: 128 x 272 bytes was refused). A param the paired pixel
+        // program never reads goes, with its export; without the pixel program's mask every param stays.
+        var program = Gen5NggFixtures.AmplifiedWave64Triangle();
+        ShaderCompileRequest Request(uint? pixelReads) => Gen5ComputeFixtures.RequestOrThrow(
+            program,
+            ShaderStage.Vertex,
+            requiredVertexOutputCount: 4,
+            primitiveShader: Gen5NggFixtures.AmplifiedStageInfo,
+            userDataBase: Gen5NggFixtures.VertexUserDataBase,
+            meshOutputLocationMask: pixelReads);
+
+        Assert.True(Gen5MslTranslator.TryCompileProgram(Request(null), out var every, out var error), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(Request(0b0101u), out var read, out error), error);
+        Assert.Equal(Gen5MslStage.Mesh, read.Stage);
+        for (var location = 0; location < 4; location++)
+        {
+            Assert.Contains($"[[user(locn{location})]]", every.Source);
+        }
+
+        Assert.Contains("[[user(locn0)]]", read.Source);
+        Assert.DoesNotContain("[[user(locn1)]]", read.Source);
+        Assert.Contains("[[user(locn2)]]", read.Source);
+        Assert.DoesNotContain("[[user(locn3)]]", read.Source);
+        Assert.Equal(2u, read.AttributeCount);
+    }
+
+    [Fact]
+    public void AnAmplifiedSubgroupOverTheMeshBudgetCullsItsClipDistancesInTheEpilogue()
+    {
+        // 128 vertices x (position + one clip distance padded to 16 + 15 params the pixel program all reads) = 34816
+        // bytes, over Metal's 32768: the distance leaves the vertex for a lane array and the epilogue culls a primitive
+        // behind the plane at all three vertices. 128 x 256 = 32768 then fits. Within the budget nothing changes.
+        var program = Gen5NggFixtures.AmplifiedWave64Triangle();
+        var nearPlane = default(ShaderClipSpaceTransform) with { DepthPlanes = ShaderDepthPlanes.NearAtZero };
+        Gen5MslShader Compile(int outputs)
+        {
+            var request = Gen5ComputeFixtures.RequestOrThrow(
+                program,
+                ShaderStage.Vertex,
+                requiredVertexOutputCount: outputs,
+                primitiveShader: Gen5NggFixtures.AmplifiedStageInfo,
+                userDataBase: Gen5NggFixtures.VertexUserDataBase,
+                clipSpace: nearPlane,
+                meshOutputLocationMask: (1u << outputs) - 1u);
+            Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+            return shader;
+        }
+
+        var heavy = Compile(15);
+        Assert.Equal(128u, heavy.MeshInfo!.MaxVertices);
+        Assert.DoesNotContain("[[clip_distance]]", heavy.Source);
+        Assert.Contains("float sharpemu_mesh_clip[1]", heavy.Source);
+        Assert.Contains("sharpemu_mesh_clip[0] = sharpemu_out.sharpemu_position.z;", heavy.Source);
+        Assert.Contains("sharpemu_clipped_away", heavy.Source);
+        Assert.Contains("[[user(locn14)]]", heavy.Source);
+
+        var light = Compile(4);
+        Assert.Contains("[[clip_distance]]", light.Source);
+        Assert.DoesNotContain("sharpemu_mesh_clip", light.Source);
+    }
+
+    [Fact]
     public void PassthroughPrimitiveShaderKeepsThePerVertexPath()
     {
         var program = Gen5NggFixtures.Passthrough();
@@ -163,8 +228,9 @@ public sealed class NggMeshTranslationTests
         Assert.Contains(">> 20u) & 0x1FFu;", shader.Source, StringComparison.Ordinal);
         Assert.Contains(">> 31u) & 1u) != 0u;", shader.Source, StringComparison.Ordinal);
 
-        // A culled primitive becomes degenerate; Metal cannot drop one in place.
-        Assert.Contains("sharpemu_mesh_culled ? uint3(0u) : sharpemu_mesh_prim", shader.Source, StringComparison.Ordinal);
+        // A culled primitive, or one over a zero-position vertex, becomes degenerate; Metal cannot drop one in place.
+        Assert.Contains("sharpemu_mesh_culled || sharpemu_null_vertex ? uint3(0u) : sharpemu_mesh_prim", shader.Source,
+            StringComparison.Ordinal);
     }
 
     [Fact]

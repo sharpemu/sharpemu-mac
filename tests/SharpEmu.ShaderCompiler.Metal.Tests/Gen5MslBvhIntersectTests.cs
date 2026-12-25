@@ -32,6 +32,7 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
     private const uint SpecialBox16 = 6;
     private const uint Swizzled = 7;
     private const uint Ties = 8;           // two units
+    private const uint Fan = 10;           // five vertices, four triangles around v2
     private const uint Straddling = 255;   // a box32 node across the 16 KB page boundary
     private const uint LastNode = 511;
 
@@ -217,8 +218,37 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
         }
     }
 
-    // User nodes (type 7), the unused triangle slots 2 and 3, a node past the T#'s size and
-    // a float32 box whose second unit is past it all return four 0xFFFFFFFF.
+    // Triangles 2 and 3 complete the five-vertex fan around v2, (v3, v4, v2) and (v4, v0, v2): a fan whose
+    // four triangles cover the four quadrants around the centre answers each ray with exactly its own
+    // triangle (one title's BVHs: about 40% of the triangles are types 2 and 3, which used to miss).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FanTrianglesTwoAndThreeShareTheCentreVertex(bool barycentrics)
+    {
+        var guest = BuildGuest();
+        // v0 +x, v1 +y, v2 the centre, v3 -x, v4 -y, all in z = 0.
+        WriteTriangles(guest, Fan, [[1f, 0f, 0f], [0f, 1f, 0f], [0f, 0f, 0f], [-1f, 0f, 0f], [0f, -1f, 0f]], 0xA5A5_0009);
+        float[][] quadrants = [[0.25f, 0.25f, 2f], [-0.25f, 0.25f, 2f], [-0.25f, -0.25f, 2f], [0.25f, -0.25f, 2f]];
+        var rays = new List<Ray>();
+        for (var type = 0u; type < 4u; type++)
+            foreach (var origin in quadrants)
+                rays.Add(new Ray(Pointer(Fan, type), 100f, origin, [0f, 0f, -1f]));
+        var results = Run(guest, new Variant(false, false, Descriptor(barycentrics: barycentrics)), rays);
+        if (results is null) return;
+
+        for (var type = 0; type < 4; type++)
+            for (var quadrant = 0; quadrant < 4; quadrant++)
+            {
+                var result = results[type * 4 + quadrant];
+                Assert.Equal(type == quadrant, IsHit(result, barycentrics));
+                if (type == quadrant)
+                    Assert.Equal(2f, F(result[0]) / F(result[1]));
+            }
+    }
+
+    // User nodes (type 7), a node past the T#'s size and a float32 box whose second unit is past it
+    // all return four 0xFFFFFFFF.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -227,8 +257,6 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
         var guest = BuildGuest();
         var rays = new[]
         {
-            AlongX(Pointer(Triangles, 2)),
-            AlongX(Pointer(Triangles, 3)),
             AlongX(Pointer(LastNode + 1, TypeNull)),
             AlongX(Pointer(Triangles, 7)),
             AlongX(Pointer(LastNode + 1, TypeBox16)),
@@ -239,10 +267,10 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
         var results = Run(guest, new Variant(bvh64, false, Descriptor(sort: true)), rays);
         if (results is null) return;
 
-        for (var lane = 0; lane < 6; lane++)
+        for (var lane = 0; lane < 4; lane++)
             Assert.Equal([Invalid, Invalid, Invalid, Invalid], results[lane]);
-        Assert.Equal([0x30u, 0x10u, 0x20u, Invalid], results[6]);
-        Assert.Equal([0x30u, 0x10u, 0x20u, Invalid], results[7]);
+        Assert.Equal([0x30u, 0x10u, 0x20u, Invalid], results[4]);
+        Assert.Equal([0x30u, 0x10u, 0x20u, Invalid], results[5]);
     }
 
     // RADV's layout: a zero base and the whole size, with 64-bit pointers that carry the
@@ -342,8 +370,8 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
                     pointers.Add(Pointer(index, TypeBox16));
                     break;
                 default:
-                    WriteTriangles(guest, index, Enumerable.Range(0, 4).Select(_ => RandomPoint(random, 4f)).ToArray(), (uint)random.Next());
-                    pointers.Add(Pointer(index, (uint)random.Next(2)));
+                    WriteTriangles(guest, index, Enumerable.Range(0, 5).Select(_ => RandomPoint(random, 4f)).ToArray(), (uint)random.Next());
+                    pointers.Add(Pointer(index, (uint)random.Next(4)));
                     break;
             }
         }
@@ -444,6 +472,14 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
             cases.Add((Word((uint)random.Next(0x800000)), Word((uint)random.Next(0x800000) | 0x80000000u), Exponent(random.Next(0, 140))));
         }
 
+        // Scene-sized operands, which the float unit's planes take, with near-cancelling differences among them.
+        for (var i = 0; i < 40000; i++)
+        {
+            var bound = Exponent(random.Next(100, 145));
+            cases.Add((bound, (i & 3) == 0 ? Near(bound, random.Next(-9, 10)) : Exponent(random.Next(100, 145)), Exponent(random.Next(115, 150))));
+            cases.Add((Exponent(random.Next(20, 235)), Exponent(random.Next(20, 235)), Exponent(random.Next(20, 235))));
+        }
+
         var input = new byte[cases.Count * 16];
         for (var i = 0; i < cases.Count; i++)
         {
@@ -461,19 +497,40 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
                     data[i * 4u + 3u] = sharpemu_bvh_box_plane(data[i * 4u], data[i * 4u + 1u], data[i * 4u + 2u]);
                 }
             }
+
+            // The float unit's plane where it takes the operands, else the integer one.
+            kernel void float_planes(device uint* data [[buffer(0)]], uint lane [[thread_position_in_threadgroup]])
+            {
+                for (uint i = lane; i < {{cases.Count}}u; i += 256u)
+                {
+                    uint3 bits = uint3(data[i * 4u], data[i * 4u + 1u], data[i * 4u + 2u]);
+                    bool3 taken = (bits.y & 0x7FFFFFFFu) == 0u || sharpemu_bvh_within(uint3(bits.y & 0x7FFFFFFFu), 0x0D800000u, 0x71800000u);
+                    taken = taken && sharpemu_bvh_within(uint3(bits.z & 0x7FFFFFFFu), 0x0D800000u, 0x71800000u);
+                    float3 plane = sharpemu_bvh_float_plane(as_type<float3>(bits.xxx), as_type<float3>(bits.yyy), as_type<float3>(bits.zzz), taken);
+                    data[i * 4u] = all(taken) ? 1u : 0u;
+                    data[i * 4u + 3u] = all(taken) ? as_type<uint>(plane.x) : sharpemu_bvh_box_plane(bits.x, bits.y, bits.z);
+                }
+            }
             """;
         Assert.True(MetalNative.TryCompileLibrary("#include <metal_stdlib>\nusing namespace metal;\n" + source, out var library, out var error), error);
-        Assert.True(MetalNative.TryExecuteOnBuffer(library, "box_planes", input, 256, out var result, out error), error);
-        var failures = 0;
-        for (var i = 0; i < cases.Count; i++)
+        foreach (var kernel in new[] { "box_planes", "float_planes" })
         {
-            var actual = BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(i * 16 + 12));
-            var expected = Gen5BvhReference.PlaneTowardZero(cases[i].Bound, cases[i].Origin, cases[i].Inverse);
-            if (actual == Bits(expected) || (float.IsNaN(F(actual)) && float.IsNaN(expected))) continue;
-            if (failures++ < 8)
-                output.WriteLine($"bound=0x{Bits(cases[i].Bound):X8} origin=0x{Bits(cases[i].Origin):X8} inverse=0x{Bits(cases[i].Inverse):X8}: gpu 0x{actual:X8}, exact 0x{Bits(expected):X8}");
+            Assert.True(MetalNative.TryExecuteOnBuffer(library, kernel, input, 256, out var result, out error), error);
+            var failures = 0;
+            var taken = 0;
+            for (var i = 0; i < cases.Count; i++)
+            {
+                taken += BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(i * 16)) == 1 ? 1 : 0;
+                var actual = BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(i * 16 + 12));
+                var expected = Gen5BvhReference.PlaneTowardZero(cases[i].Bound, cases[i].Origin, cases[i].Inverse);
+                if (actual == Bits(expected) || (float.IsNaN(F(actual)) && float.IsNaN(expected))) continue;
+                if (failures++ < 8)
+                    output.WriteLine($"{kernel}: bound=0x{Bits(cases[i].Bound):X8} origin=0x{Bits(cases[i].Origin):X8} inverse=0x{Bits(cases[i].Inverse):X8}: gpu 0x{actual:X8}, exact 0x{Bits(expected):X8}");
+            }
+            output.WriteLine($"{kernel}: {cases.Count} cases, {taken} on the float path");
+            Assert.Equal(0, failures);
+            Assert.True(kernel == "box_planes" || taken > 1000, $"{taken} cases took the float path");
         }
-        Assert.Equal(0, failures);
     }
 
     // Upstream PointSlabRoundingControlsEntryToAnUnterminatedLeaf, the node half: a point box at
@@ -792,12 +849,17 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
     private static void WriteTriangles(byte[] guest, uint index, float[][] vertices, uint triangleId)
     {
         var node = guest.AsSpan((int)index * 64, 64);
-        for (var vertex = 0; vertex < 4; vertex++)
+        for (var vertex = 0; vertex < Math.Min(vertices.Length, 5); vertex++)
             for (var axis = 0; axis < 3; axis++)
                 BinaryPrimitives.WriteSingleLittleEndian(node[((vertex * 3 + axis) * 4)..], vertices[vertex][axis]);
-        BinaryPrimitives.WriteUInt32LittleEndian(node[48..], 0x8000_0003);
-        BinaryPrimitives.WriteUInt32LittleEndian(node[52..], 11);
-        BinaryPrimitives.WriteUInt32LittleEndian(node[56..], 12);
+        if (vertices.Length < 5)
+        {
+            // Without a fifth vertex, words 12-14 hold what a pair node's builder leaves there.
+            BinaryPrimitives.WriteUInt32LittleEndian(node[48..], 0x8000_0003);
+            BinaryPrimitives.WriteUInt32LittleEndian(node[52..], 11);
+            BinaryPrimitives.WriteUInt32LittleEndian(node[56..], 12);
+        }
+
         BinaryPrimitives.WriteUInt32LittleEndian(node[60..], triangleId);
     }
 

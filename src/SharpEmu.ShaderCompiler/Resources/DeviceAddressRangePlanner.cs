@@ -549,17 +549,26 @@ public static class DeviceAddressRangePlanner
     // Reads the V#s a table can select for this draw and adds the buffers they describe as
     // written ranges; false (the stores stay unbounded) when some value or word cannot be read,
     // a V# is swizzled, or a loop selects more than MaxDescriptorTableEntries.
-    private static int _tracedTableFailures;
+    // Each program's first failure for each kind of reason (up to 512 in all): one program failing every draw used to take
+    // all 32 lines, and the others' reasons never showed.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong, string), byte> _tracedTableFailures = new();
 
     private static bool TraceTableFailure(ulong hash, string reason)
     {
-        if (TraceDescriptorTables && Interlocked.Increment(ref _tracedTableFailures) <= 32)
+        if (TraceDescriptorTables && _tracedTableFailures.Count < 512 &&
+            _tracedTableFailures.TryAdd((hash, reason.Split(' ', 2)[0]), 0))
         {
             Console.Error.WriteLine($"[DD-TABLE] hash=0x{hash:X16} not bounded for this draw: {reason}");
         }
 
         return false;
     }
+
+    // A resource-table word is a slot of the plan's table reads: what that read loads, so a failure names the pointer.
+    private static string DescribeTableWord(RuntimeValueEvaluator evaluator, ScalarValue word) =>
+        word.Kind == ScalarValueKind.ResourceTableWord && (int)word.Payload < evaluator.Plan.TableReads.Count
+            ? $"table[{word.Payload}] {Describe(evaluator.Plan.TableReads[(int)word.Payload].Value, 0)}"
+            : Describe(word, 0);
 
     private static bool TryEvaluateDescriptorTable(
         ulong hash, RuntimeValueEvaluator evaluator, DeviceDescriptorTablePlan table, List<DeviceAddressRange> ranges)
@@ -571,11 +580,17 @@ public static class DeviceAddressRangePlanner
             {
                 if (!evaluator.EvaluateWide(table.Words[word], out words[word]))
                 {
-                    return TraceTableFailure(hash, $"descriptor word {word}");
+                    return TraceTableFailure(hash, TraceDescriptorTables ? $"descriptor word {word} = {DescribeTableWord(evaluator, table.Words[word])}" : string.Empty);
                 }
             }
 
+            var before = ranges.Count;
             AddDescriptorRange(words, ranges);
+            if (ranges.Count == before && TraceDescriptorTables)
+            {
+                TraceTableFailure(hash, $"empty direct V# [{words[0]:X8},{words[1]:X8},{words[2]:X8},{words[3]:X8}] (stores dropped)");
+            }
+
             return true;
         }
 

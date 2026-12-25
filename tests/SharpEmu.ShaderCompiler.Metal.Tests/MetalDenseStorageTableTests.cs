@@ -29,9 +29,16 @@ public sealed partial class MetalDenseStorageTableTests(ITestOutputHelper output
         0x00070405, 0x81178117, 0xBF048217, 0xBF85FFF9, 0xBF810000,
     ];
 
+    // The same with a trip count the compiler cannot know, so it keeps the loop instead of unrolling its two trips:
+    // s_bfe_u32 s13, s12, 0x100000 (the low half of the key's dword) after s_bfe_u32 s16, and s_cmp_lt_i32 s23, s13.
+    private static readonly uint[] LoopedWords =
+        [.. Words[..9], 0x938DFF0C, 0x00100000, .. Words[9..18], 0xBF040D17, .. Words[19..]];
+    private const uint LoopedTrips = 3;
+
     private const uint TableOffset = 0x830;
     private const uint ResourceBlock = 0x1000;
     private const int Entries = 32;
+    private const uint FirstAddress = 0x2000;
     private const int WaveLanes = 32;
     private const uint UserDataCount = 8;
     private const uint Format8Uint = 5;
@@ -53,7 +60,7 @@ public sealed partial class MetalDenseStorageTableTests(ITestOutputHelper output
         var entry = (int)(address - table) / 32;
         word = IsNull(entry) ? 0 : ((address - table) % 32 / 4) switch
         {
-            0 => 0x2000u + (uint)entry,
+            0 => FirstAddress + (uint)entry,
             1 => formatOf(entry) << 20,
             3 => 0xFACu | (9u << 28),
             _ => 0,
@@ -62,10 +69,11 @@ public sealed partial class MetalDenseStorageTableTests(ITestOutputHelper output
     }
 
     private static (ResourceSnapshot Snapshot, ShaderCompileRequest Request) Materialize(bool nonUniformIndexing,
-        Func<int, uint>? formatOf = null, Func<uint, uint>? firstKey = null)
+        Func<int, uint>? formatOf = null, Func<uint, uint>? firstKey = null, bool looped = false)
     {
-        var program = Gen5ComputeFixtures.DecodeOrThrow(new Gen5ComputeFixture("dense-storage-table", Words, 0, 0));
-        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0x4445_4E53_4554_424C, 0, UserDataCount,
+        var program = Gen5ComputeFixtures.DecodeOrThrow(
+            new Gen5ComputeFixture(looped ? "dense-storage-table-looped" : "dense-storage-table", looped ? LoopedWords : Words, 0, 0));
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, looped ? 0x4445_4E53_4C4F_4F50ul : 0x4445_4E53_4554_424Cul, 0, UserDataCount,
             bindlessNullDescriptors: true, bindlessHeap: true, scalarDataOnDevice: false, runtimeImageSwizzles: true,
             stableImageLimits: new(1_000_000, 1_000_000, 996, uint.MaxValue, 1_000_000)
             {
@@ -132,15 +140,19 @@ public sealed partial class MetalDenseStorageTableTests(ITestOutputHelper output
         }
     }
 
-    // Images of one class and different component widths share the store: each lane narrows to its own image's width.
-    [Fact]
-    public void AnIndexedIntegerStoreNarrowsToTheWidthOfItsOwnImage()
+    // Images of one class and different component widths share the store: each lane narrows to its own image's width,
+    // whether the compiler unrolls the loop around the store or keeps it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnIndexedIntegerStoreNarrowsToTheWidthOfItsOwnImage(bool looped)
     {
         static uint FormatOf(int entry) => (entry % 3) switch { 0 => Format32Uint, 1 => Format8Uint, _ => Format16Uint };
-        var materialized = Materialize(true, FormatOf);
+        var materialized = Materialize(true, FormatOf, looped: looped);
         Assert.True(Gen5MslTranslator.TryCompileProgram(materialized.Request, out var shader, out var error), error);
         Assert.Equal(1, Writes().Count(shader!.Source));
-        var stored = Dispatch(materialized, static entry => (entry % 3) switch { 0 => (53u, 4), 1 => (13u, 1), _ => (23u, 2) }, out var ran);
+        var stored = Dispatch(materialized, static entry => (entry % 3) switch { 0 => (53u, 4), 1 => (13u, 1), _ => (23u, 2) }, out var ran,
+            looped ? LoopedTrips : 0xFFFFu);
         if (!ran)
         {
             return;
@@ -181,7 +193,7 @@ public sealed partial class MetalDenseStorageTableTests(ITestOutputHelper output
     private static int KeyOf(int wave) => (wave * 7 + 3) % Entries;
 
     private uint[][] Dispatch((ResourceSnapshot Snapshot, ShaderCompileRequest Request) materialized,
-        Func<int, (uint PixelFormat, int Bytes)> viewOf, out bool ran)
+        Func<int, (uint PixelFormat, int Bytes)> viewOf, out bool ran, uint keyLowHalf = 0xFFFF)
     {
         ran = false;
         var (snapshot, request) = materialized;
@@ -209,24 +221,25 @@ public sealed partial class MetalDenseStorageTableTests(ITestOutputHelper output
             Buffer.BlockCopy(shaderData, 0, push, (int)layout.PushDataStartDword * 4, shaderData.Length * 4);
         }
 
-        // Each wave reads its key at its first lane's dword; the shader takes bits 16-20 of it.
+        // Each wave reads its key at its first lane's dword; the shader takes bits 16-20 of it, and LoopedWords bits 0-15.
         var data = new byte[Entries * WaveLanes * 4];
         for (var wave = 0; wave < Entries; wave++)
         {
-            BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(wave * WaveLanes * 4), (uint)KeyOf(wave) << 16 | 0xFFE0_FFFFu);
+            BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(wave * WaveLanes * 4), (uint)KeyOf(wave) << 16 | 0xFFE0_0000u | keyLowHalf);
         }
 
         var textures = Enumerable.Range(0, Entries)
             .Select(entry => MetalNative.CreateRawTexture(viewOf(entry).PixelFormat, WaveLanes, 1, (uint)viewOf(entry).Bytes,
                 new byte[WaveLanes * viewOf(entry).Bytes]))
             .ToArray();
-        // The element of an entry in its class array, as the host fills it: the canonical binding's rank.
+        // The texture of a class array element, as the host fills it: the one the T# of the element's image names, wherever
+        // the materializer placed that candidate.
         var info = request.Resources.Info;
         var binding = layout.Find(ImageDescriptorBinding.ForImage(info.Images[0])!.Value)!;
         nint TextureAt(int element)
         {
-            var entry = info.Images[0].IndirectResources.ToList().IndexOf(binding.Resources[element]);
-            return IsNull(entry) ? 0 : textures[entry];
+            var descriptor = snapshot.Images[(int)binding.Resources[element]];
+            return descriptor[0] == 0 ? 0 : textures[(int)(descriptor[0] - FirstAddress)];
         }
 
         Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, data, push, shader.ArgumentLayout!,

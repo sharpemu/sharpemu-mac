@@ -136,7 +136,9 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
         Assert.Contains("uint sharpemu_viewport [[viewport_array_index]];", shader.Source);
         Assert.Contains("mesh<Gen5MeshVertex, Gen5MeshPrimitive,", shader.Source);
         Assert.Contains("sharpemu_mesh.set_primitive(sharpemu_tg_index, primitive);", shader.Source);
-        Assert.Contains("float sharpemu_clip_distance [[clip_distance]] [1];", shader.Source);
+        // The zero-position cull is per primitive in a mesh, not a clip plane: no per-vertex budget for it.
+        Assert.DoesNotContain("[[clip_distance]]", shader.Source);
+        Assert.Contains("threadgroup bool sharpemu_mesh_vertex_null[", shader.Source);
         AssertCompiles(shader);
     }
 
@@ -312,7 +314,7 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
         Assert.Equal(PinnedVertexDigest, digest);
     }
 
-    private const string PinnedVertexDigest = "975BF335FFC3766D3C7D8B768493BCE28C000F35B1BA293102542C4A2F961232";
+    private const string PinnedVertexDigest = "A754D95B533B5EFA99016AC74AE7EA9DE14CA0EF5BFC3FFCE8139671D43CDE72";
 
     // ---- device ----
 

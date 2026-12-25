@@ -26,6 +26,9 @@ public static partial class Gen5MslTranslator
         // Slots that read another slot's declared input, keyed by slot.
         private readonly Dictionary<uint, uint> _sharedPixelInputs = [];
 
+        // Smooth slots that read their param's vertices only because a flat slot shares the param.
+        private readonly HashSet<uint> _smoothSharedOwners = [];
+
         // The [[barycentric_coord]] qualifiers, or null when the input is not declared.
         // MSL 3.2 allows only one barycentric input; the MSL 4.0 path accepts both.
         private string? _perspectiveBarycentric;
@@ -103,7 +106,9 @@ public static partial class Gen5MslTranslator
 
             foreach (var (attribute, _) in _perVertexSourcedAttributes)
             {
-                if (IsFlatShadedSlot(attribute))
+                // Beside a slot that only interpolates, vertex 0 is the provoking vertex as in a flat input: the host
+                // rotates each primitive's vertices together with their barycentrics.
+                if (IsFlatShadedSlot(attribute) && !_smoothSharedOwners.Contains(_sharedPixelInputs[attribute]))
                 {
                     return $"Flat attribute {attribute} shares a per-vertex input in last provoking vertex mode";
                 }
@@ -244,6 +249,13 @@ public static partial class Gen5MslTranslator
             {
                 if (!NeedsVertexValues(attribute))
                 {
+                    if (IsManuallyInterpolated(attribute))
+                    {
+                        // A smooth slot of a param a flat slot reads: the host interpolates a copy of the param for
+                        // it (Gen5ManualInterpolation), so the slot reads the flat slot's input.
+                        _flatParameterAttributes.Add(attribute);
+                    }
+
                     continue;
                 }
 
@@ -271,6 +283,22 @@ public static partial class Gen5MslTranslator
                          PixelInputControl(attribute) & 0x1Fu))
             {
                 var perVertexOwner = group.Where(_perVertexAttributes.Contains).Cast<uint?>().FirstOrDefault();
+                if (perVertexOwner is null && (_request.SupportsPerVertexPixelInputs || PerVertexInputsFromPrimitive) &&
+                    Gen5PixelInputMapping.SharesSmoothFlatParameters && group.Any(IsFlatSlot))
+                {
+                    // A smooth and a flat slot of one param (one title's hair strands: coverage beside the strand number;
+                    // its layered ground: a blend weight beside the material number). Metal gives a [[user]] name one
+                    // interpolation and one member, and the vertex stage writes the param under its one name, so an
+                    // input of its own for the second slot read zero: every strand dithered alike and shaded as the
+                    // first one. The smooth slot reads the vertices instead, and the flat one vertex 0.
+                    perVertexOwner = group.Where(attribute => !IsFlatSlot(attribute)).Cast<uint?>().FirstOrDefault();
+                    if (perVertexOwner is { } smooth)
+                    {
+                        _perVertexAttributes.Add(smooth);
+                        _smoothSharedOwners.Add(smooth);
+                    }
+                }
+
                 var owners = new Dictionary<bool, uint>();
                 foreach (var attribute in group)
                 {
@@ -384,6 +412,11 @@ public static partial class Gen5MslTranslator
                     }
 
                     continue;
+                }
+
+                if (locations[index] < 32)
+                {
+                    _pixelInputLocationMask |= 1u << (int)locations[index];
                 }
 
                 if (_perVertexAttributes.Contains(attribute))
@@ -711,22 +744,9 @@ public static partial class Gen5MslTranslator
                     continue;
                 }
 
-                var vgpr = instruction.Sources[0].Value;
-                var start = 0u;
-                for (var bit = 0; bit < 7; bit++)
+                if (Gen5PixelInputMapping.BarycentricOfRegister(_pixelInputAddress, instruction.Sources[0].Value) is { } bit)
                 {
-                    if ((_pixelInputAddress & (1u << bit)) == 0)
-                    {
-                        continue;
-                    }
-
-                    var count = bit == 3 ? 3u : 2u;
-                    if (vgpr >= start && vgpr < start + count)
-                    {
-                        return bit;
-                    }
-
-                    start += count;
+                    return bit;
                 }
             }
 

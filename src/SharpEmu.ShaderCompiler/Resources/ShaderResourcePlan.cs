@@ -40,6 +40,14 @@ public sealed partial class ShaderResourcePlan
     // them has needed so far (see ResourceMaterializer.FitSharedImageTables).
     internal int SharedImageCandidates;
     internal int SharedImageKeys;
+    // The candidates each indirect image table (by its root image) binds, past what any dispatch so far named: grown to
+    // powers of two and never shrunk (ResourceMaterializer.PadIndirectTable). Allocated on first use.
+    internal int[]? IndirectTableCandidates;
+
+    // Whether materializations pad its indirect image tables to a grow-only size (ResourceMaterializer.PadIndirectTable):
+    // the host's policy, which the program cache sets on the plans it materializes (ResourceMaterializer.PadIndirectTablesDefault).
+    // Off for a plan extracted for anything else, which keeps the tables the candidates named.
+    public bool PadsIndirectTables { get; set; }
     public uint UserDataBase => Graph.UserDataBase;
     public uint UserDataCount => Graph.UserDataCount;
     public MemoryAccessTable Memory => Graph.Memory;

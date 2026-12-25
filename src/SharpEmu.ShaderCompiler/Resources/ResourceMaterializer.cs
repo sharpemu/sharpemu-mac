@@ -22,7 +22,7 @@ public static partial class ResourceMaterializer
     public const int MaxBindlessImageVariants = 8;
     // The smallest and largest layouts of a table selected by a loop counter; see FitSharedImageTables.
     private const int MinSharedCandidates = 8;
-    private const int MaxSharedCandidates = 256;
+    internal const int MaxSharedCandidates = 256;
     private const int MinSharedKeyCapacity = 32;
     private const int MaxSharedKeyCapacity = 1024;
 
@@ -30,7 +30,7 @@ public static partial class ResourceMaterializer
     // into its fatal.
     public static Action<string> SpecializationFailed { get; set; } = message => Console.Error.WriteLine($"shader resource specialization failed: {message}");
 
-    private sealed class IndirectImageTable
+    internal sealed class IndirectImageTable
     {
         public uint Resource;
         public List<uint> Keys = [];
@@ -2005,7 +2005,7 @@ public static partial class ResourceMaterializer
                         directTable.Candidates.Add((uint)existing);
                     }
                     snapshot.Images[imageIndex] = directTable.Descriptors[(int)directTable.Candidates[0]].Dwords;
-                    if (directTable.Descriptors.Count > 1) snapshot.IndirectImages.Add(directTable);
+                    if (KeepsTable(plan, directTable, imageIndex)) snapshot.IndirectImages.Add(directTable);
                     continue;
                 }
                 if (indirect.WaveIndexed is { } waveIndexed)
@@ -2016,7 +2016,7 @@ public static partial class ResourceMaterializer
                     if (!MaterializeWaveIndexedImage(plan, indirect, waveIndexed, waveSources[0], image, image.R128, inputs, out var waveTable, out failure))
                         return Fail();
                     snapshot.Images[imageIndex] = waveTable.Descriptors[(int)waveTable.Candidates[0]].Dwords;
-                    if (waveTable.Descriptors.Count > 1)
+                    if (KeepsTable(plan, waveTable, imageIndex))
                     {
                         waveTable.Resource = (uint)imageIndex;
                         snapshot.IndirectImages.Add(waveTable);
@@ -2043,7 +2043,7 @@ public static partial class ResourceMaterializer
                         return false;
                     // The first descriptor is the root: the first probed entry, or the null one a V# table leads with.
                     snapshot.Images[imageIndex] = denseTable.Descriptors[0].Dwords;
-                    if (denseTable.Descriptors.Count > 1)
+                    if (KeepsTable(plan, denseTable, imageIndex))
                     {
                         denseTable.Resource = (uint)imageIndex;
                         snapshot.IndirectImages.Add(denseTable);
@@ -2066,7 +2066,7 @@ public static partial class ResourceMaterializer
                 }
 
                 snapshot.Images[imageIndex] = indirectTable.Descriptors[(int)indirectTable.Candidates[0]].Dwords;
-                if (indirectTable.Descriptors.Count > 1)
+                if (indirectTable.Descriptors.Count > 1 || (!indirect.SharedSelector && KeepsTable(plan, indirectTable, imageIndex)))
                 {
                     indirectTable.Resource = (uint)imageIndex;
                     indirectTable.Shared = indirect.SharedSelector;
@@ -3354,7 +3354,202 @@ public static partial class ResourceMaterializer
     // The words a table's key mapping reserves: a loop-selected table reserves its size class, so neither its search
     // depth nor the offsets of the tables after it move with each key.
     private static int MappingCapacity(IndirectImageTable table) =>
-        table.Shared ? Math.Max(table.KeyCapacity, table.Keys.Count) : table.Keys.Count;
+        Math.Max(table.Shared ? Math.Max(table.KeyCapacity, table.Keys.Count) : table.Keys.Count, MinimumMappingCapacity);
+
+    // A table's key mapping takes at least this many entries. Its capacity sets the search's unrolled steps
+    // (IndirectSearchIterations) and the flattened-table offsets of the tables after it (IndirectMappingOffset), both
+    // part of the program's specialization, while the search itself stops at the entry count the mapping's first word
+    // holds: a table that named 40 keys in one dispatch and 70 in the next keyed two programs (one title: a
+    // 20-30 s compile each). Unused entries are never read past that count. SHARPEMU_INDIRECT_MAPPING_MIN=<n> sets it
+    // (rounded up to a power of two; 1 keeps the key count, as before).
+    internal static readonly int MinimumMappingCapacity = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Clamp(
+        int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_INDIRECT_MAPPING_MIN"), out var minimum) ? minimum : 128, 1, 4096));
+
+    // The candidates after the first (the root's slot, which a key the table lacks reads) in the order of the properties
+    // their specialization takes from their descriptors (null or not, image type, format, mipmapping, select), not of the keys that
+    // named them first: the same textures named in another order specialize the program the same way (one title
+    // 's shadow tables, whose depth and colour candidates traded places from one dispatch to the next, each order a new
+    // 20-30 s pipeline). The mapping's candidate indices follow, so every key still reads its own texture. Candidates
+    // with equal properties keep their order. A loop-selected table is sorted too, after FitSharedImageTables kept its
+    // first records' candidates (its size and keys stay as fitted): the lights a loop names change from one dispatch to
+    // the next, and their shadow maps traded places as well. SHARPEMU_INDIRECT_CANDIDATE_ORDER=0 keeps the order the
+    // keys named them in.
+    private static readonly bool CanonicalCandidateOrder =
+        Environment.GetEnvironmentVariable("SHARPEMU_INDIRECT_CANDIDATE_ORDER") != "0";
+
+    // An indirect image table binds as many candidates as the most any dispatch of its program has named, rounded up to a
+    // power of two (at least MinIndirectTableCandidates, at most the candidate limit) and never shrinking, the rest null
+    // T#s: how many textures a table names varies from one dispatch to the next (one title's shadow tables, the
+    // lights in view), and every count was a program of its own, with the images of the tables after it moved along (a
+    // 20-30 s compile each). Null candidates go last (CanonicalizeCandidateOrder) and take the table's class, so a table
+    // naming fewer textures differs only in null slots, which ShaderProgramCache.ServesNullSlots lets the fuller program
+    // serve. A loop-selected table keeps its shared layout (FitSharedImageTables). The host turns it on per plan
+    // (ShaderResourcePlan.PadsIndirectTables); SHARPEMU_INDIRECT_TABLE_PAD=0 makes the default off, binding only the
+    // candidates named.
+    public static bool PadIndirectTablesDefault { get; } = Environment.GetEnvironmentVariable("SHARPEMU_INDIRECT_TABLE_PAD") != "0";
+
+    internal const int MinIndirectTableCandidates = 4;
+
+    // Gen5MslTranslator's IndexedCandidateMinimum: from this many candidates a table is one indexed access.
+    internal const int IndexedTableCandidates = 8;
+
+    internal const int LargeTableCandidates = 64;
+
+    // A table that names one texture stays a table when its plan pads tables and an earlier dispatch made it one (its size
+    // is set): it then lays out as before, its other candidates null, instead of collapsing to a plain image, which keyed
+    // a program of its own. The key mapping needs two keys to search.
+    private static bool KeepsTable(ShaderResourcePlan plan, IndirectImageTable table, int imageIndex)
+    {
+        if (table.Descriptors.Count > 1)
+        {
+            return true;
+        }
+
+        return plan.PadsIndirectTables && table.Keys.Count >= 2 && Volatile.Read(ref plan.IndirectTableCandidates) is { } capacities &&
+            (uint)imageIndex < (uint)capacities.Length && Volatile.Read(ref capacities[imageIndex]) > 0;
+    }
+
+    internal static void PadIndirectTable(ShaderResourcePlan plan, IndirectImageTable table)
+    {
+        var capacities = Volatile.Read(ref plan.IndirectTableCandidates);
+        if (capacities is null)
+        {
+            Interlocked.CompareExchange(ref plan.IndirectTableCandidates, new int[plan.Info.Images.Count], null);
+            capacities = Volatile.Read(ref plan.IndirectTableCandidates)!;
+        }
+
+        if (table.Resource >= capacities.Length || table.Descriptors.Count == 0)
+        {
+            return;
+        }
+
+        var limit = ShaderResourceInfo.IndirectImageCandidateLimit(plan.BindlessHeap);
+        // A table of IndexedTableCandidates or more is read through one indexed access (the MSL translator's
+        // ImageCandidateGroups), whose code does not grow with the table, so it starts at LargeTableCandidates instead of
+        // growing through every power of two, each size a program of its own (a 20-40 s compile for one title's
+        // lighting programs, five sizes on the way to 64). A smaller table keeps its short case chain.
+        var minimum = table.Descriptors.Count >= IndexedTableCandidates ? Math.Min(LargeTableCandidates, limit) : MinIndirectTableCandidates;
+        var capacity = Grow(ref capacities[table.Resource], SizeClass(table.Descriptors.Count, minimum, limit));
+        var width = table.Descriptors[0].Dwords.Length;
+        while (table.Descriptors.Count < capacity)
+        {
+            table.Descriptors.Add(DescriptorWords.Empty((uint)width));
+        }
+    }
+
+    // A depth-compare table emulates the compare for every candidate when any candidate needs it (a mipmapped or colour
+    // texture, MipmappedCompare and HasDepthEquivalent), as candidates of one table share the root's sampler: which of its
+    // textures needed it varied from dispatch to dispatch and moved between slots, each pattern a program of its own. The
+    // shader then compares texels itself for the table's depth textures too, on their colour views. Off by default
+    // (SHARPEMU_INDIRECT_UNIFORM_COMPARE=1 turns it on): one aerial shot showed dark tiled bands
+    // with it on, and whether a depth-rendered texture's colour view holds its depth there is not verified.
+    private static readonly bool UniformTableCompare =
+        Environment.GetEnvironmentVariable("SHARPEMU_INDIRECT_UNIFORM_COMPARE") == "1";
+
+    internal static void UniformTableCompareEmulation(ShaderResourceInfo info, List<ImageSpecialization> images)
+    {
+        for (var root = 0; root < images.Count && root < info.Images.Count; root++)
+        {
+            if (images[root].IndirectRoot != root || images[root].BindlessSlot != DescriptorConstants.NoIndex ||
+                !info.Images[root].DepthCompare)
+            {
+                continue;
+            }
+
+            var emulated = -1;
+            for (var index = 0; index < images.Count; index++)
+            {
+                if (images[index].IndirectRoot == root)
+                {
+                    emulated = Math.Max(emulated, images[index].EmulatedCompareFunction);
+                }
+            }
+
+            if (emulated < 0)
+            {
+                continue;
+            }
+
+            for (var index = 0; index < images.Count; index++)
+            {
+                if (images[index].IndirectRoot == root && images[index].EmulatedCompareFunction != emulated)
+                {
+                    images[index] = images[index] with { EmulatedCompareFunction = emulated };
+                }
+            }
+        }
+    }
+
+    internal static void CanonicalizeCandidateOrder(IndirectImageTable table)
+    {
+        var count = table.Descriptors.Count;
+        if (count < 3)
+        {
+            return;
+        }
+
+        // A null T# (a zero base address) specializes as no texture whatever type and format it carries, so null candidates go
+        // last: a table that names fewer textures differs from one that named more only in null slots, which the program
+        // cache serves with the program compiled for the fuller table (ShaderProgramCache.ServesNullSlots).
+        // Among real candidates, those a compare access would test in the shader (no depth equivalent, mipmapped, or not a
+        // 2D or 2D-array T#: the materializer's EmulatedCompareFunction rule) go after those it compares natively, so a
+        // table whose count of such textures varies differs from the fullest one only in trailing slots that are null.
+        static (bool Null, bool CompareInShader, uint Type, uint Format, bool Mipmapped, uint Select) KeyOf(DescriptorWords words)
+        {
+            if (words.Dwords.Length < 4)
+            {
+                return (true, false, 0, 0, false, 0);
+            }
+
+            var type = GuestImageFormat.ImageTypeOf(words.Dwords);
+            var format = GuestImageFormat.FormatOf(words.Dwords);
+            var mipmapped = GuestImageFormat.IsMipmapped(words.Dwords);
+            var compareInShader = !GuestImageFormat.HasDepthEquivalent(format) || mipmapped || type is not (GuestImageFormat.ImageType2D or GuestImageFormat.ImageType2DArray);
+            return (NullImageDescriptor(words.Dwords), compareInShader, type, format, mipmapped, words.Dwords[3] & 0xFFF);
+        }
+
+        var keys = new (bool Null, bool CompareInShader, uint Type, uint Format, bool Mipmapped, uint Select)[count];
+        for (var index = 0; index < count; index++)
+        {
+            keys[index] = KeyOf(table.Descriptors[index]);
+        }
+
+        var order = new int[count - 1];
+        for (var index = 0; index < order.Length; index++)
+        {
+            order[index] = index + 1;
+        }
+
+        Array.Sort(order, (left, right) =>
+        {
+            var compared = keys[left].CompareTo(keys[right]);
+            return compared != 0 ? compared : left.CompareTo(right);
+        });
+        var sorted = true;
+        for (var index = 0; index < order.Length && sorted; index++)
+        {
+            sorted = order[index] == index + 1;
+        }
+
+        if (sorted)
+        {
+            return;
+        }
+
+        var positionOf = new uint[count];
+        var descriptors = new List<DescriptorWords>(count) { table.Descriptors[0] };
+        for (var position = 0; position < order.Length; position++)
+        {
+            positionOf[order[position]] = (uint)(position + 1);
+            descriptors.Add(table.Descriptors[order[position]]);
+        }
+
+        table.Descriptors = descriptors;
+        for (var index = 0; index < table.Candidates.Count; index++)
+        {
+            table.Candidates[index] = positionOf[table.Candidates[index]];
+        }
+    }
 
     // ---- specialization ----
 
@@ -3525,6 +3720,26 @@ public static partial class ResourceMaterializer
         var info = plan.Info;
         var imageCount = info.Images.Count;
         var mappingWordCount = 0;
+        foreach (var table in snapshot.IndirectImages)
+        {
+            // A fixed dense table has no key mapping: the shader computes the entry from the key, so its candidates stay in entry
+            // order and at its own size.
+            if (table.FixedDense is not null)
+            {
+                continue;
+            }
+
+            if (plan.PadsIndirectTables && !table.Shared)
+            {
+                PadIndirectTable(plan, table);
+            }
+
+            if (CanonicalCandidateOrder)
+            {
+                CanonicalizeCandidateOrder(table);
+            }
+        }
+
         foreach (var table in snapshot.IndirectImages)
         {
             if (table.Resource >= info.Images.Count || table.Descriptors.Count < 2)
@@ -4073,6 +4288,11 @@ public static partial class ResourceMaterializer
         }
 
         IndirectImageLayout.Order(images, info.Images.Count, snapshot.Images, snapshot.FlattenedTable);
+        if (UniformTableCompare)
+        {
+            UniformTableCompareEmulation(info, images);
+        }
+
         if (!BuildSamplerPlan(info, images, out var samplerPlan))
         {
             return Fail("specialized sampler layout exceeds its resource limit");

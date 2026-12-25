@@ -221,8 +221,9 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
     [Fact]
     public void FlatAndSmoothSlotsOfOneParameter_KeepOneInputOfEachKind()
     {
+        // With neither per-vertex inputs nor a host copy of the param (SHARPEMU_METAL_V2_PERVERTEX=off).
         var shader = Compile([Interp(4, 2, 1, 0, 2), Interp(5, 1, 2, 0, 1), Interp(6, 1, 3, 0, 1), .. ExportAndEnd(4, 5, 6, 4)],
-            PerspCenter, cntl: [0, 1, 1, 1]);
+            PerspCenter, cntl: [0, 1, 1, 1], supportsPerVertex: false);
         Assert.Contains("float4 attr1 [[user(locn1), flat]];", shader.Source, StringComparison.Ordinal);
         Assert.Contains("float4 attr2 [[user(", shader.Source, StringComparison.Ordinal);
         Assert.DoesNotContain("attr3", shader.Source, StringComparison.Ordinal);

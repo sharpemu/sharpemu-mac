@@ -4,15 +4,17 @@
 // unswizzled byte offset (VGPR offset + instruction offset + the dword's distance into
 // the access). The SGPR offset is not part of it and is added after. On gfx10 the swizzle
 // element is fixed at four bytes, so every dword is placed on its own. A zero
-// index_stride is a linear V#, offset + index * stride.
+// index_stride is a linear V#, offset + index * stride. Neither form wraps
+// (index_offset_prelude.msl, always emitted ahead of this block).
 static inline uint sharpemu_buffer_offset(uint index, uint offset, uint stride, uint index_stride)
 {
     if (index_stride == 0u)
     {
-        return offset + index * stride;
+        return sharpemu_index_offset(offset, index, stride);
     }
-    return ((index / index_stride) * stride + (offset & ~3u)) * index_stride +
+    ulong placed = ((ulong)(index / index_stride) * stride + (offset & ~3u)) * index_stride +
         (index % index_stride) * 4u + (offset & 3u);
+    return placed > 0xFFFFFFFFul ? 0xFFFFFFFFu : (uint)placed;
 }
 
 // The bytes a swizzled V# reaches, where num_records counts records of stride bytes

@@ -39,7 +39,22 @@ public static partial class Gen5MslTranslator
         private uint _clipDistanceCount;
         private uint _cullDistanceCount;
         private uint _invalidPositionClipDistance = uint.MaxValue;
+
+        // A mesh stage culls a primitive with a zero-position vertex in its epilogue instead of through the
+        // zero-position clip plane (EmitMeshEpilogue): the plane would cost every vertex a padded 16 bytes of
+        // Metal's 32 KB mesh output budget, which an amplified subgroup of 128 vertices with 15 params exceeds.
+        private bool _meshCullsNullPositions;
         private uint _hostPlaneClipDistance = uint.MaxValue;
+
+        // An amplified mesh stage whose vertex, with its [[clip_distance]] array padded to 16 bytes, still exceeds
+        // Metal's 32 KB mesh output budget after the unread params are gone (FitAmplifiedMeshBudget): the distances go
+        // to a lane-local array instead, and the epilogue culls a primitive that one plane puts wholly behind it. A
+        // primitive across a plane is drawn whole - the one approximation, reported per program ([MSL][MESH-BUDGET]).
+        private bool _meshCullsClipDistances;
+
+        /// <summary>The array the clip and cull distances of <paramref name="output"/> are written to.</summary>
+        private string ClipDistances(string output) =>
+            _meshCullsClipDistances ? "sharpemu_mesh_clip" : $"{output}.sharpemu_clip_distance";
 
         /// <summary>The host clip-distance planes this program writes: guest clip planes,
         /// the zero-position plane, the fixed-function planes the host does not clip, then
@@ -167,8 +182,16 @@ public static partial class Gen5MslTranslator
                 _request.Program.Instructions.Any(static instruction =>
                     instruction.Control is Gen5ExportControl { Target: 12, EnableMask: not 0 }))
             {
-                // Use a separate plane so auxiliary position exports keep their own distances.
-                _invalidPositionClipDistance = clipCount++;
+                if (_stage == Gen5MslStage.Mesh)
+                {
+                    // The same cull, per primitive in the epilogue: no plane, no per-vertex bytes.
+                    _meshCullsNullPositions = true;
+                }
+                else
+                {
+                    // Use a separate plane so auxiliary position exports keep their own distances.
+                    _invalidPositionClipDistance = clipCount++;
+                }
             }
 
             var hostPlanes = (uint)HostPlaneDistances("p").Count;
@@ -237,7 +260,7 @@ public static partial class Gen5MslTranslator
             var distances = HostPlaneDistances(position);
             for (var index = 0; index < distances.Count; index++)
             {
-                yield return $"{output}.sharpemu_clip_distance[{_hostPlaneClipDistance + (uint)index}] = {distances[index]};";
+                yield return $"{ClipDistances(output)}[{_hostPlaneClipDistance + (uint)index}] = {distances[index]};";
             }
         }
 
@@ -261,7 +284,7 @@ public static partial class Gen5MslTranslator
                 source.AppendLine("    uint sharpemu_viewport [[viewport_array_index]];");
             }
 
-            if (HostClipDistanceCount != 0)
+            if (HostClipDistanceCount != 0 && !_meshCullsClipDistances)
             {
                 source.AppendLine(
                     $"    float sharpemu_clip_distance [[clip_distance]] [{HostClipDistanceCount}];");
@@ -409,7 +432,7 @@ public static partial class Gen5MslTranslator
             // A zero position has an undefined perspective divide. Collapse its primitive
             // to the remaining edge, as the guest's clipping-error cull does.
             Line(ExecGuarded(
-                $"sharpemu_out.sharpemu_clip_distance[{_invalidPositionClipDistance}] = " +
+                $"{ClipDistances("sharpemu_out")}[{_invalidPositionClipDistance}] = " +
                 "all(sharpemu_out.sharpemu_position == float4(0.0f)) ? -1.0f : 0.0f;"));
         }
 
@@ -469,13 +492,13 @@ public static partial class Gen5MslTranslator
 
                 if (clipIndex != uint.MaxValue)
                 {
-                    Line(ExecGuarded($"sharpemu_out.sharpemu_clip_distance[{clipIndex}] = {value};"));
+                    Line(ExecGuarded($"{ClipDistances("sharpemu_out")}[{clipIndex}] = {value};"));
                 }
 
                 if (cullIndex != uint.MaxValue)
                 {
                     Line(ExecGuarded(
-                        $"sharpemu_out.sharpemu_clip_distance[{cullIndex}] = " +
+                        $"{ClipDistances("sharpemu_out")}[{cullIndex}] = " +
                         $"{value} < 0.0f ? -1.0f : {CullPassDistance};"));
                 }
             }

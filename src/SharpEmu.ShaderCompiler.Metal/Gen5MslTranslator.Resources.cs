@@ -12,6 +12,16 @@ namespace SharpEmu.ShaderCompiler.Metal;
 // argument buffer, every descriptor index from the memory table, user data from push data.
 public static partial class Gen5MslTranslator
 {
+    // SHARPEMU_MSL_UNOBSERVED_PREVIOUS=<hash>[,<hash>...]: these programs take the unobserved-write analysis from before
+    // SHARPEMU_MSL_UNOBSERVED_EXACT and _NESTED, to tell whether a wrong result of one program comes from them without
+    // changing the text of every other one.
+    private static readonly HashSet<ulong> PreviousUnobservedWrites =
+        (Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_PREVIOUS") ?? string.Empty)
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(static text => ulong.TryParse(text.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? text[2..] : text,
+                System.Globalization.NumberStyles.HexNumber, null, out var hash) ? hash : 0)
+            .Where(static hash => hash != 0).ToHashSet();
+
     // The range table holds at most 65536 entries; the resolver's binary search needs
     // 2^AddressRangeSearchSteps > MaxAddressRangeCount, so 17 steps cover 65536. Raise both together.
     // Demon's Souls maps 1834 spans in play and splits them into more than 4096 runs over
@@ -100,6 +110,11 @@ public static partial class Gen5MslTranslator
         }
 
         options ??= Gen5MslCodegenOptions.FromEnvironment;
+        if (PreviousUnobservedWrites.Contains(request.Hash))
+        {
+            options = options with { ExactLaneUnobservedWrites = false, NestedMaskUnobservedWrites = false };
+        }
+
         SharedCallBodies? sharedCalls = null;
         if (options.SharedCallBodies)
         {

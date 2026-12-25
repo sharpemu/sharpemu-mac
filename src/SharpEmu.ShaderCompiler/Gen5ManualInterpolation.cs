@@ -119,7 +119,12 @@ public static class Gen5ManualInterpolation
             }
         }
 
-        if (attributes == 0)
+        // A smooth slot of a param a flat slot reads as well (the slots of this plan become flat): the host interpolates a
+        // copy of the param for it, which replaces what its V_INTERP_P2 gives, and the slot itself shares the flat input.
+        var shared = Gen5PixelInputMapping.ReadSlots(program) is var (read, provokingOnly)
+            ? Gen5PixelInputMapping.SmoothSlotsSharingFlatParameter(read, provokingOnly | attributes, controls) & ~attributes
+            : 0;
+        if (attributes == 0 && shared == 0)
         {
             reason = "no per-vertex input";
             return null;
@@ -133,12 +138,22 @@ public static class Gen5ManualInterpolation
 
         try
         {
-            var analysis = new Analysis(program, locations, attributes, customInterpolationMask, inputAddress);
-            var rewrites = analysis.Run();
-            var interpolants = new SortedDictionary<uint, Gen5Interpolant>();
-            foreach (var rewrite in rewrites)
+            var sharedRewrites = SharedSmoothRewrites(program, locations, shared, inputAddress);
+            List<Gen5InterpolationRewrite> rewrites = [];
+            Analysis? analysis = null;
+            if (attributes != 0)
             {
-                var interpolant = new Gen5Interpolant(rewrite.Location, rewrite.Kind, analysis.BarycentricOf(rewrite));
+                analysis = new Analysis(program, locations, attributes, customInterpolationMask, inputAddress);
+                rewrites = analysis.Run();
+            }
+
+            var barycentrics = rewrites.Select(rewrite => (Rewrite: rewrite, Barycentric: analysis!.BarycentricOf(rewrite)))
+                .Concat(sharedRewrites).ToArray();
+            rewrites.AddRange(sharedRewrites.Select(static shared => shared.Rewrite));
+            var interpolants = new SortedDictionary<uint, Gen5Interpolant>();
+            foreach (var (rewrite, barycentric) in barycentrics)
+            {
+                var interpolant = new Gen5Interpolant(rewrite.Location, rewrite.Kind, barycentric);
                 if (interpolants.TryGetValue(interpolant.Encoded, out var existing) && existing != interpolant)
                 {
                     throw new PlanFailure($"param {rewrite.Location} {rewrite.Kind} interpolated two ways");
@@ -150,7 +165,7 @@ public static class Gen5ManualInterpolation
             reason = $"{rewrites.Count} interpolations";
             return new Gen5ManualInterpolationPlan
             {
-                Attributes = attributes,
+                Attributes = attributes | shared,
                 Interpolants = [.. interpolants.Values],
                 Rewrites = rewrites,
             };
@@ -160,6 +175,54 @@ public static class Gen5ManualInterpolation
             reason = failure.Message;
             return null;
         }
+    }
+
+    // What replaces the smooth slots' interpolations (Gen5PixelInputMapping.SmoothSlotsSharingFlatParameter): after each
+    // V_INTERP_P2_F32, the same channel of the host's interpolation of the param. A P1 result no P2 completes, or modified
+    // I/J, has no such value.
+    private static List<(Gen5InterpolationRewrite Rewrite, uint Barycentric)> SharedSmoothRewrites(
+        Gen5ShaderProgram program, uint[] locations, uint slots, uint inputAddress)
+    {
+        var rewrites = new List<(Gen5InterpolationRewrite, uint)>();
+        if (slots == 0)
+        {
+            return rewrites;
+        }
+
+        var open = new HashSet<(uint Slot, uint Channel, uint Register)>();
+        var completed = new HashSet<(uint Slot, uint Channel, uint Register)>();
+        foreach (var instruction in program.Instructions)
+        {
+            if (instruction.Control is not Gen5InterpolationControl control || control.Attribute >= 32u ||
+                (slots & (1u << (int)control.Attribute)) == 0)
+            {
+                continue;
+            }
+
+            if (control.Modifiers is not null || instruction.Opcode is not ("VInterpP1F32" or "VInterpP2F32") ||
+                instruction.Destinations is not [{ Kind: Gen5OperandKind.VectorRegister } destination, ..] ||
+                instruction.Sources is not [{ Kind: Gen5OperandKind.VectorRegister } weight, ..])
+            {
+                throw new PlanFailure($"{instruction.Opcode} at 0x{instruction.Pc:X} of a param a flat slot shares");
+            }
+
+            var pair = (control.Attribute, control.Channel, destination.Value);
+            if (instruction.Opcode == "VInterpP1F32")
+            {
+                open.Add(pair);
+                continue;
+            }
+
+            completed.Add(pair);
+            var barycentric = Gen5PixelInputMapping.BarycentricOfRegister(inputAddress, weight.Value) ??
+                throw new PlanFailure($"computed barycentric at 0x{instruction.Pc:X} of a param a flat slot shares");
+            rewrites.Add((new Gen5InterpolationRewrite(instruction.Pc, destination.Value, locations[control.Attribute],
+                control.Channel, Gen5InterpolantKind.Float, 1f, 0f, false), (uint)barycentric));
+        }
+
+        return open.IsSubsetOf(completed)
+            ? rewrites
+            : throw new PlanFailure("a V_INTERP_P1 result read alone, of a param a flat slot shares");
     }
 
     // The slots read per vertex: as Gen5PixelInputMapping.PerVertexParameterMask decides,

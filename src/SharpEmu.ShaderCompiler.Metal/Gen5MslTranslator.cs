@@ -26,7 +26,9 @@ internal enum Gen5MslPreludes
     FormatFetch = 1 << 10,
     // The exact normalized conversions (norm_prelude.msl) without the format tables; the format prelude carries them.
     NormalizedConversions = 1 << 11,
-    All = (1 << 12) - 1,
+    // Saturating buffer offsets (index_offset_prelude.msl); BufferOffset always carries it.
+    IndexOffset = 1 << 12,
+    All = (1 << 13) - 1,
 }
 
 // Compiles shader requests into Metal source with argument-buffer bindings.
@@ -232,6 +234,22 @@ public static partial class Gen5MslTranslator
         private const string StepCapReportCall =
             $"sharpemu_note_step_cap({ResourcesName}.{Gen5MslArgumentLayout.StepReportName});";
 
+        // The dispatch-wide half of the cap (sharpemu_step_capped): a loop whose counter has passed a multiple of 1024
+        // ends as soon as any invocation of the program has been capped. SHARPEMU_SHADER_STEP_CAP_SHARED=0 caps each
+        // invocation alone, as before.
+        private static readonly bool SharedStepCap =
+            Environment.GetEnvironmentVariable("SHARPEMU_SHADER_STEP_CAP_SHARED") != "0";
+
+        private static string StepCapCondition(string counter, int maxSteps) => SharedStepCap
+            ? $"++{counter} >= {maxSteps}u || (({counter} & 1023u) == 0u && " +
+              $"sharpemu_step_capped({ResourcesName}.{Gen5MslArgumentLayout.StepReportName}))"
+            : $"++{counter} >= {maxSteps}u";
+
+        // The report of a capped invocation, made only by one that ran the whole cap (not one that left because another did).
+        private string StepCapReportFor(string counter, int maxSteps) => SharedStepCap
+            ? $"if ({counter} >= {maxSteps}u) {{ {StepCapReportCode} }}"
+            : StepCapReportCode;
+
         // SHARPEMU_MSL_STEPCAP_PROBE=s40,v41,...: a capped invocation also stores up to seven
         // named registers (or `exec`) into the words after its step-report counter, so a loop
         // that never exits says which value kept it going. SHARPEMU_MSL_STEPCAP_PROBE_HASH
@@ -242,6 +260,11 @@ public static partial class Gen5MslTranslator
                 .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 .Take(7)
                 .ToArray();
+
+        // SHARPEMU_MSL_STEPCAP_PROBE_IF=<MSL expression over register names>: only a capped invocation that meets it
+        // stores the probe registers (say "exec", so a lane still running is the one reported rather than whichever
+        // lane of the wave stored last).
+        private static readonly string? StepCapProbeCondition = Environment.GetEnvironmentVariable("SHARPEMU_MSL_STEPCAP_PROBE_IF");
 
         private static readonly ulong StepCapProbeHash =
             ulong.TryParse(
@@ -322,6 +345,9 @@ public static partial class Gen5MslTranslator
             return text.ToString();
         }
 
+        private bool StepCapProbesThisProgram =>
+            StepCapProbeRegisters.Length != 0 && (StepCapProbeHash == 0 || StepCapProbeHash == _request.Hash);
+
         private string StepCapReportCode
         {
             get
@@ -332,7 +358,7 @@ public static partial class Gen5MslTranslator
                 }
 
                 var text = new StringBuilder(StepCapReportCall);
-                text.Append($" if ({ResourcesName}.{Gen5MslArgumentLayout.StepReportName} != nullptr) {{");
+                text.Append($" if ({ResourcesName}.{Gen5MslArgumentLayout.StepReportName} != nullptr{(StepCapProbeCondition is { Length: > 0 } condition ? $" && ({condition})" : string.Empty)}) {{");
                 for (var index = 0; index < StepCapProbeRegisters.Length; index++)
                 {
                     var name = StepCapProbeRegisters[index];
@@ -408,6 +434,8 @@ public static partial class Gen5MslTranslator
         // Slots that read only their DEFAULT_VAL: no host input.
         private readonly SortedSet<uint> _defaultPixelAttributes = [];
         private readonly SortedSet<uint> _vertexOutputs = [];
+        // The pixel stage's [[user(locnN)]] inputs, bit N (Gen5MslShader.InputLocationMask), set as they are declared.
+        private uint _pixelInputLocationMask;
         private readonly Dictionary<uint, ShaderVertexInput> _vertexInputsByPc = [];
         private readonly int _requiredVertexOutputCount;
         private readonly StringBuilder _body = new();
@@ -422,6 +450,7 @@ public static partial class Gen5MslTranslator
         // A formatted access through a split (GCN) runtime V#: the program carries sharpemu_gcn_split_formats.
         private bool _usesGcnSplitFormats;
         private bool _usesBufferOffset;
+        private bool _usesIndexOffset;
         // A GLC load or store: the program carries coherent_load_prelude.
         private bool _usesCoherentLoads;
         private bool _usesDeviceFallbackCalls;
@@ -516,10 +545,18 @@ public static partial class Gen5MslTranslator
         private bool IsBridgedComputeWaves =>
             _options.BridgeComputeWaves && _waveLaneCount == 64 && _stage == Gen5MslStage.Compute &&
             _request.Tessellation is null && ComputeThreads is > 64 and <= 1024 && ComputeThreads % 64 == 0 &&
-            (ProgramUsesLds && !SpillsLds ? _computeLdsDwords : 0u) + (WaveScratchDwords + 1) * (ComputeThreads / 64) <= LdsDwordCount &&
+            ((ProgramUsesLds && !SpillsLds ? _computeLdsDwords : 0u) + ComputeBridgeDwords <= LdsDwordCount || BridgeFitsInsideLds) &&
             !ComputeGroupCanBePartial &&
             ((_options.MultiWaveCompute64 && (!_options.MultiWaveComputeByNeed || NeedsWholeWaves)) ||
              ReadsUpperLaneByNumber);
+
+        /// <summary>A bridged group's slots (both sets per wave) and pair counters (one per wave), in dwords.</summary>
+        private uint ComputeBridgeDwords => (WaveScratchDwords + 1) * (uint)(ComputeThreads / 64);
+
+        /// <summary>Whether the bridge can live in the top of the group's own LDS allocation when there is no room
+        /// beside it (<see cref="Gen5MslCodegenOptions.AliasComputeBridgeIntoLds"/>).</summary>
+        private bool BridgeFitsInsideLds =>
+            _options.AliasComputeBridgeIntoLds && ProgramUsesLds && _computeLdsDwords >= 4 * ComputeBridgeDwords;
 
         private bool? _readsUpperLaneByNumber;
 
@@ -586,13 +623,38 @@ public static partial class Gen5MslTranslator
         /// waiting half reads a device word: a poll of threadgroup memory alone comes straight
         /// back, and halves polling that tightly kept the core's issue slots from the partners
         /// they waited for (Gen5MslTranslator.GroupWaves.cs).</summary>
-        private string Wave64Barrier => UsesWavePairBarrier
+        private string Wave64Barrier => UsesDeviceComputeBridge
+            ? DeviceBridgeWave64Barrier
+            : UsesWavePairBarrier
             ? $"{{ simdgroup_barrier({GroupMemoryFlags}); {PairFence}sharpemu_wave_gen += 2u; " +
               "if ((sharpemu_lane & 31u) == 0u) { atomic_fetch_add_explicit(&sharpemu_wave_pair[sharpemu_tg_index >> 6u], 1u, memory_order_relaxed); } " +
               "for (uint sharpemu_pair_spins = 0u; atomic_load_explicit(&sharpemu_wave_pair[sharpemu_tg_index >> 6u], memory_order_relaxed) < sharpemu_wave_gen;) " +
               $"{{ if (++sharpemu_pair_spins == {PairBarrierSpinLimit}u) {{ {StepCapReportCall} break; }} {PairBarrierBackoff} }} " +
               $"{PairFence}simdgroup_barrier({GroupMemoryFlags}); }}"
             : $"threadgroup_barrier({GroupMemoryFlags});";
+
+        /// <summary><see cref="Wave64Barrier"/> for a bridge in device memory (<see cref="UsesDeviceComputeBridge"/>): the
+        /// half's exchange stores reach the device pool before it counts in, and the partner's are read only after it
+        /// has.</summary>
+        private string DeviceBridgeWave64Barrier =>
+            "{ simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); " +
+              "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_threadgroup); sharpemu_wave_gen += 2u; " +
+              "if ((sharpemu_lane & 31u) == 0u) { atomic_fetch_add_explicit(&sharpemu_wave_pair[sharpemu_tg_index >> 6u], 1u, memory_order_relaxed); } " +
+              "for (uint sharpemu_pair_spins = 0u; atomic_load_explicit(&sharpemu_wave_pair[sharpemu_tg_index >> 6u], memory_order_relaxed) < sharpemu_wave_gen;) " +
+              $"{{ if (++sharpemu_pair_spins == {PairBarrierSpinLimit}u) {{ {StepCapReportCall} break; }} {PairBarrierBackoff} }} " +
+              "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_threadgroup); " +
+              "simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); }";
+
+        /// <summary>Whether the wave64 bridge of this compute group lives in a slot of the device bridge pool (the
+        /// pair_locks table past its locks, Gen5MslArgumentLayout.ComputeBridgeBaseWord) rather than aliasing the top of
+        /// a guest LDS allocation that leaves no threadgroup memory beside it (<see cref="AliasesWaveScratchIntoLds"/>,
+        /// <see cref="Gen5MslCodegenOptions.DeviceComputeBridge"/>). Decided from what is known before the body is
+        /// emitted, so its barriers and declarations agree.
+        /// A one-wave group keeps the aliased slots: its two halves meet at threadgroup barriers, so no other wave can
+        /// be storing into the LDS between an exchange's stores and its reads.</summary>
+        private bool UsesDeviceComputeBridge =>
+            _options.DeviceComputeBridge && IsBridgedComputeWaves && AliasesWaveScratchIntoLds &&
+            ComputeWaveScratchDwords + BridgedWavesPerThreadgroup <= (uint)Gen5MslArgumentLayout.ComputeBridgeSlotWords;
 
         private const string PairBarrierBackoff =
             $"if ({ResourcesName}.{Gen5MslArgumentLayout.StepReportName} != nullptr) " +
@@ -618,6 +680,20 @@ public static partial class Gen5MslTranslator
             Gen5MslStage.Pixel => _request.PixelGuestWave32,
             _ => false,
         };
+
+        /// <summary>The EXECZ status bit: EXEC_LO alone in wave32 and in a wave64 compute program run as
+        /// independent 32-lane simdgroups (neither one wave of 64 threads nor bridged: one title's 128-thread
+        /// list builder 0x9EDE70E7901E2979 fills all 32 KB of threadgroup memory with its LDS, which leaves the
+        /// bridge no room). Such a simdgroup holds only the low 32 lanes of its mask registers: its compares and
+        /// V_CMPX write the low dword and clear the high one (<see cref="EmitBallotStore"/>), and the per-lane
+        /// exec view reads the low dword. A scalar write can still set the high dword (S_MOV_B64 EXEC, -1),
+        /// and the S_ANDN2_B64 EXEC, EXEC, VCC that retires finished lanes keeps it, since VCC_HI is zero: a
+        /// loop that waits for EXECZ over the whole pair then never sees it and runs to the step cap on every
+        /// dispatch. Here the high dword names no lane, so it takes no part in the test.</summary>
+        private string ExecZeroCondition =>
+            VccIsLowHalfOnly || (_stage == Gen5MslStage.Compute && _waveLaneCount == 64 && !IsWave64)
+                ? $"s[{ExecLoRegister}] == 0u"
+                : $"(s[{ExecLoRegister}] | s[{ExecHiRegister}]) == 0u";
 
         /// <summary>The VCCZ status bit: the whole pair, or VCC_LO alone in wave32.</summary>
         private string VccZeroCondition => VccIsLowHalfOnly
@@ -764,6 +840,8 @@ public static partial class Gen5MslTranslator
                     }
                 }
 
+                // The device bridge pool is the pair_locks table's tail: the field has to be declared.
+                _usesPairLocks |= UsesDeviceComputeBridge;
                 _staticScratchSlots = CanUseStaticScratchSlots();
                 AssignLaneSlotLds(blocks);
 
@@ -796,6 +874,32 @@ public static partial class Gen5MslTranslator
                     {
                         _vertexOutputs.Add(location);
                     }
+
+                    // An amplified subgroup keeps one output vertex per thread, so its extents cannot shrink to fit
+                    // Metal's 32 KB mesh output budget the way BuildMeshInfo shrinks a plain subgroup's: its vertex
+                    // has to. A param the paired pixel program never reads (MeshOutputLocationMask, its
+                    // [[user(locnN)]] inputs) is dropped from the vertex - Metal links a fragment to any superset of
+                    // its inputs - and so is its export. One title: 128 vertices x (position + guest clip
+                    // distance + 15 params) = 34816 bytes refused the pipeline (fatal) though the pixel program reads
+                    // fewer params. Kept: what the pixel program reads per vertex from the primitive and the params
+                    // its host interpolants unpack.
+                    if (_request.MeshOutputLocationMask is { } pixelReads &&
+                        _request.PrimitiveShader is { AmplifiedVerticesOut: > 0 })
+                    {
+                        var keep = pixelReads | _request.MeshPerVertexParameterMask;
+                        foreach (var encoded in _request.VertexInterpolants)
+                        {
+                            var (interpolantLocation, _) = Gen5Interpolant.Decode(encoded);
+                            if (interpolantLocation < 32)
+                            {
+                                keep |= 1u << (int)interpolantLocation;
+                            }
+                        }
+
+                        _vertexOutputs.RemoveWhere(location => location >= 32 || (keep & (1u << (int)location)) == 0);
+                    }
+
+                    FitAmplifiedMeshBudget();
 
                     // The mesh entry has no [[stage_in]]: a primitive shader fetches its
                     // own attributes through buffer loads, which the resource path
@@ -892,6 +996,7 @@ public static partial class Gen5MslTranslator
                     WritesViewportIndex: _writesViewportIndex)
                 {
                     UsesPerVertexInputs = UsesVertexValueInputs,
+                    InputLocationMask = _stage == Gen5MslStage.Pixel ? _pixelInputLocationMask : null,
                     UsesMipStatisticsConstant = UsesMipStatisticsConstant,
                     BufferWordConstants = BufferWordConstants(),
                     ConstantPositions = _stage == Gen5MslStage.Vertex && !DebugVertexPosition && _request.Tessellation is null
@@ -1281,13 +1386,17 @@ public static partial class Gen5MslTranslator
                 {
                     // Each wave's pair-barrier counter, zeroed before any wave counts in.
                     // Every thread of the group exists (the group cannot be partial), so
-                    // the one threadgroup barrier is met.
+                    // the one threadgroup barrier is met. Aliased into the LDS, the counters
+                    // are declared with it below.
                     var waves = BridgedWavesPerThreadgroup;
-                    source.AppendLine($"    threadgroup atomic_uint sharpemu_wave_pair[{waves}];");
                     source.AppendLine("    uint sharpemu_wave_gen = 0u;");
-                    source.AppendLine(
-                        $"    if (sharpemu_tg_index < {waves}u) {{ atomic_store_explicit(&sharpemu_wave_pair[sharpemu_tg_index], 0u, memory_order_relaxed); }}");
-                    source.AppendLine("    threadgroup_barrier(mem_flags::mem_threadgroup);");
+                    if (!AliasesWaveScratchIntoLds)
+                    {
+                        source.AppendLine($"    threadgroup atomic_uint sharpemu_wave_pair[{waves}];");
+                        source.AppendLine(
+                            $"    if (sharpemu_tg_index < {waves}u) {{ atomic_store_explicit(&sharpemu_wave_pair[sharpemu_tg_index], 0u, memory_order_relaxed); }}");
+                        source.AppendLine("    threadgroup_barrier(mem_flags::mem_threadgroup);");
+                    }
                 }
             }
             else if (IsBridgedMeshWave64)
@@ -1374,16 +1483,62 @@ public static partial class Gen5MslTranslator
                 source.AppendLine($"    thread uint sharpemu_scratch[{_scratchDwordCount}];");
             }
 
-            if (DeclaresWaveScratch && AliasesWaveScratchIntoLds)
+            if (UsesDeviceComputeBridge)
+            {
+                // The bridge in a slot of the device pool (UsesDeviceComputeBridge). Thread 0 takes the next slot and
+                // hands its index over in LDS dword 0 before any guest code runs: the guest LDS has no defined contents
+                // yet, and the group has no threadgroup memory left for one more word. Each wave's pair counter is zeroed
+                // before any wave counts in; every thread of the group exists, so the barriers are met.
+                var pairDwords = IsBridgedComputeWaves ? BridgedWavesPerThreadgroup : 0u;
+                var pool = $"(device uint*){ResourcesName}.{Gen5MslArgumentLayout.PairLocksName}";
+                source.AppendLine(
+                    $"    if (sharpemu_tg_index == 0u) {{ sharpemu_lds[0] = atomic_fetch_add_explicit(" +
+                    $"{ResourcesName}.{Gen5MslArgumentLayout.PairLocksName} + {Gen5MslArgumentLayout.ComputeBridgeCounterWord}u, 1u, " +
+                    $"memory_order_relaxed) % {Gen5MslArgumentLayout.ComputeBridgeSlots}u; }}");
+                source.AppendLine("    threadgroup_barrier(mem_flags::mem_threadgroup);");
+                source.AppendLine(
+                    $"    device uint* sharpemu_bridge = {pool} + {Gen5MslArgumentLayout.ComputeBridgeBaseWord}u + " +
+                    $"sharpemu_lds[0] * {Gen5MslArgumentLayout.ComputeBridgeSlotWords}u;");
+                source.AppendLine("    threadgroup_barrier(mem_flags::mem_threadgroup);");
+                if (DeclaresWaveScratch)
+                {
+                    source.AppendLine("    device uint* sharpemu_wave_scratch = sharpemu_bridge;");
+                }
+
+                if (pairDwords != 0)
+                {
+                    source.AppendLine(
+                        $"    device atomic_uint* sharpemu_wave_pair = (device atomic_uint*)(sharpemu_bridge + {ComputeWaveScratchDwords}u);");
+                    source.AppendLine(
+                        $"    if (sharpemu_tg_index < {pairDwords}u) {{ atomic_store_explicit(&sharpemu_wave_pair[sharpemu_tg_index], 0u, memory_order_relaxed); }}");
+                }
+
+                source.AppendLine("    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);");
+            }
+            else if (AliasesWaveScratchIntoLds && (DeclaresWaveScratch || IsBridgedComputeWaves))
             {
                 // Only a dispatch that asked for the whole 32 KB has no room left for
                 // the bridge, and then it aliases the top dwords of the LDS
                 // allocation: a separate array would push total threadgroup memory
                 // past Metal's limit and the pipeline would not compile. Guest LDS
                 // accesses are bounds-masked into the same allocation, so this trades
-                // a rare top-of-LDS collision for a compilable pipeline.
-                source.AppendLine(
-                    $"    threadgroup uint* sharpemu_wave_scratch = &sharpemu_lds[{_computeLdsDwords - ComputeWaveScratchDwords}u];");
+                // a rare top-of-LDS collision for a compilable pipeline. A bridged
+                // multi-wave group keeps its pair counters above its slots, in the last dwords.
+                var pairDwords = IsBridgedComputeWaves ? BridgedWavesPerThreadgroup : 0u;
+                if (DeclaresWaveScratch)
+                {
+                    source.AppendLine(
+                        $"    threadgroup uint* sharpemu_wave_scratch = &sharpemu_lds[{_computeLdsDwords - ComputeWaveScratchDwords - pairDwords}u];");
+                }
+
+                if (pairDwords != 0)
+                {
+                    source.AppendLine(
+                        $"    threadgroup atomic_uint* sharpemu_wave_pair = (threadgroup atomic_uint*)&sharpemu_lds[{_computeLdsDwords - pairDwords}u];");
+                    source.AppendLine(
+                        $"    if (sharpemu_tg_index < {pairDwords}u) {{ atomic_store_explicit(&sharpemu_wave_pair[sharpemu_tg_index], 0u, memory_order_relaxed); }}");
+                    source.AppendLine("    threadgroup_barrier(mem_flags::mem_threadgroup);");
+                }
             }
 
             if (_stage == Gen5MslStage.Mesh)
@@ -1460,10 +1615,10 @@ public static partial class Gen5MslTranslator
                     // shrink with its block count, and cut off persistent-thread kernels
                     // (UE5's Nanite culling needs over a million block moves) that wait
                     // on other workgroups for longer than a single loop takes.
-                    body.AppendLine($"        if (pc <= from_pc && ++steps >= {MaxDispatcherSteps}u)");
+                    body.AppendLine($"        if (pc <= from_pc && ({StepCapCondition("steps", MaxDispatcherSteps)}))");
                     body.AppendLine("        {");
                     body.AppendLine("            active = false;");
-                    body.AppendLine($"            {StepCapReportCode}");
+                    body.AppendLine($"            {StepCapReportFor("steps", MaxDispatcherSteps)}");
                     body.AppendLine("        }");
                 }
 
@@ -1620,6 +1775,11 @@ public static partial class Gen5MslTranslator
                 preludes |= Gen5MslPreludes.BufferOffset;
             }
 
+            if (_usesIndexOffset)
+            {
+                preludes |= Gen5MslPreludes.IndexOffset;
+            }
+
             if (_usesDecodedFormatLoads)
             {
                 preludes |= Gen5MslPreludes.DecodedFormatLoads;
@@ -1711,6 +1871,11 @@ public static partial class Gen5MslTranslator
                 source.Append(MslTemplates.Render(
                     "scalar_constant_prelude",
                     ("dword_loads_constant", MslTemplates.Render(dwordLoads, ("space", "constant")))));
+            }
+
+            if ((preludes & (Gen5MslPreludes.IndexOffset | Gen5MslPreludes.BufferOffset)) != 0)
+            {
+                source.Append(MslTemplates.Render("index_offset_prelude"));
             }
 
             if ((preludes & Gen5MslPreludes.BufferOffset) != 0)
@@ -2431,12 +2596,8 @@ public static partial class Gen5MslTranslator
                 "SCbranchVccnz" => VccIsLowHalfOnly
                     ? $"s[{VccLoRegister}] != 0u"
                     : $"(s[{VccLoRegister}] | s[{VccHiRegister}]) != 0u",
-                "SCbranchExecz" => IsSingleLaneStage ? "!exec"
-                    : VccIsLowHalfOnly ? $"s[{ExecLoRegister}] == 0u"
-                    : $"(s[{ExecLoRegister}] | s[{ExecHiRegister}]) == 0u",
-                "SCbranchExecnz" => IsSingleLaneStage ? "exec"
-                    : VccIsLowHalfOnly ? $"s[{ExecLoRegister}] != 0u"
-                    : $"(s[{ExecLoRegister}] | s[{ExecHiRegister}]) != 0u",
+                "SCbranchExecz" => IsSingleLaneStage ? "!exec" : $"{ExecZeroCondition}",
+                "SCbranchExecnz" => IsSingleLaneStage ? "exec" : $"!({ExecZeroCondition})",
                 // The emulator does not expose a shader debug session.
                 "SCbranchCdbgsys" or
                 "SCbranchCdbguser" or
@@ -3019,17 +3180,17 @@ public static partial class Gen5MslTranslator
                     $"(0x{unchecked((uint)control.OffsetBytes):X}u + {vectorOffset})",
                     stride,
                     FormatUInt(indexStride),
-                    placed => ApplyByteBias(bindingIndex, placed));
+                    placed => ApplySaturatingByteBias(bindingIndex, placed));
             }
             else
             {
-                address = new BufferAddress(
-                    Temp(
-                        "uint",
-                        ApplyByteBias(
-                            bindingIndex,
-                            $"(0x{unchecked((uint)control.OffsetBytes):X}u + {scalarOffset} + {vectorOffset} + ({vectorIndex} * {stride}))")),
-                    null);
+                // An indexed access's index * stride saturates instead of wrapping back into the buffer
+                // (sharpemu_index_offset); an unindexed one's offsets add as the 32-bit sum they are.
+                var offsets = $"0x{unchecked((uint)control.OffsetBytes):X}u + {scalarOffset} + {vectorOffset}";
+                var linear = vectorIndex == "0u" || stride == "0u"
+                    ? ApplyByteBias(bindingIndex, $"({offsets} + ({vectorIndex} * {stride}))")
+                    : ApplySaturatingByteBias(bindingIndex, IndexOffset($"({offsets})", vectorIndex, stride));
+                address = new BufferAddress(Temp("uint", linear), null);
             }
 
             var components = FormatComponentCount(instruction.Opcode, control, out var d16);
@@ -3166,7 +3327,7 @@ public static partial class Gen5MslTranslator
                 placedOffset,
                 distance => Temp(
                     "uint",
-                    finish($"({scalar} + sharpemu_buffer_offset({placedIndex}, {placedOffset} + {distance}, {stride}, {indexStride}))")));
+                    finish($"sharpemu_offset_add({scalar}, sharpemu_buffer_offset({placedIndex}, {placedOffset} + {distance}, {stride}, {indexStride}))")));
         }
 
         // Whether all bytes of an access are in range: one check over a linear access; for
@@ -4327,6 +4488,15 @@ public static partial class Gen5MslTranslator
                 return EmitDataShareAtomicInLaneOrder(instruction, name, inRange, index, first, second);
             }
 
+            if (RanksDataShareAtomic(instruction, name))
+            {
+                var ranked = EmitDataShareAddInLaneOrder(name, inRange, index, first);
+                BeginExecGuard();
+                Line($"v[{instruction.Destinations[0].Value}] = {ranked};");
+                EndExecGuard();
+                return true;
+            }
+
             BeginExecGuard();
             var original = EmitBoundedDataShareAtomicWord(name, inRange, index, first, second);
             if (instruction.Destinations.Count > 0)
@@ -4351,14 +4521,23 @@ public static partial class Gen5MslTranslator
             Gen5ShaderInstruction instruction, string name, string? inRange, string index, string first, string second)
         {
             var original = Temp("uint", "0u");
+            var ranks = RanksDataShareAtomic(instruction, name);
             foreach (var half in new[] { "sharpemu_lane < 32u", "sharpemu_lane >= 32u" })
             {
                 Line($"if ({half})");
                 Line("{");
                 _indent++;
-                BeginExecGuard();
-                Line($"{original} = {EmitBoundedDataShareAtomicWord(name, inRange, index, first, second)};");
-                EndExecGuard();
+                if (ranks)
+                {
+                    Line($"{original} = {EmitDataShareAddInLaneOrder(name, inRange, index, first)};");
+                }
+                else
+                {
+                    BeginExecGuard();
+                    Line($"{original} = {EmitBoundedDataShareAtomicWord(name, inRange, index, first, second)};");
+                    EndExecGuard();
+                }
+
                 _indent--;
                 Line("}");
                 Line(Wave64Barrier);
@@ -4368,6 +4547,58 @@ public static partial class Gen5MslTranslator
             Line($"v[{instruction.Destinations[0].Value}] = {original};");
             EndExecGuard();
             return true;
+        }
+
+        /// <summary>A returning DS_ADD/DS_SUB on shared LDS, whose result a program may use as a rank: the hardware
+        /// applies a wave's lanes to one word in lane order, so each lane gets the word plus the operands of the lanes
+        /// below it. Metal orders a simdgroup's atomics on one word as it likes (on an M5 Pro lane 16 got 4 after lane
+        /// 15 got 27), so one title's radix-sort scatter 0xE1AA279EB25996FA, which ranks equal digits with
+        /// DS_ADD_RTN_U32, came out unstable: unsorted keys, a cyclic BVH, its walks at the step cap
+        /// (<see cref="Gen5MslCodegenOptions.LaneOrderedLdsAtomics"/>).</summary>
+        private bool RanksDataShareAtomic(Gen5ShaderInstruction instruction, string name) =>
+            _options.LaneOrderedLdsAtomics && HasSharedLds && HasRealWaveLanes && !UsesLdsQwordLocks &&
+            instruction.Destinations.Count > 0 && name is "Add" or "Sub";
+
+        /// <summary>
+        /// DS_ADD/SUB_RTN_U32 over one simdgroup in lane order, as statement-level code every lane of the simdgroup
+        /// reaches (EXEC only selects which lanes take part): the lanes that hit one word add up their operands, the
+        /// lowest of them applies the sum with one atomic, and each takes the old word plus (or minus) the operands of
+        /// the lanes of its word below it. The value every lane of the word's group would have read had they gone one
+        /// after another in lane order, which is what the hardware gives a wave.
+        /// </summary>
+        private string EmitDataShareAddInLaneOrder(string name, string? inRange, string index, string first)
+        {
+            var subtract = name == "Sub";
+            // A lane whose word is past the allocation takes no part and reads zero.
+            var takesPart = inRange is null ? "exec" : Temp("bool", $"exec && ({inRange})");
+            var mask = Temp("uint", $"sharpemu_ballot({takesPart})");
+            var lane = Temp("uint", "sharpemu_lane & 31u");
+            var key = Temp("uint", index);
+            var value = Temp("uint", first);
+            var below = Temp("uint", "0u");
+            var total = Temp("uint", "0u");
+            var leader = Temp("uint", "32u");
+            var other = $"{lane}_other";
+            Line($"for (ushort {other} = 0; {other} < 32; {other}++)");
+            Line("{");
+            _indent++;
+            var otherKey = Temp("uint", $"simd_shuffle({key}, {other})");
+            var otherValue = Temp("uint", $"simd_shuffle({value}, {other})");
+            Line($"if ((({mask} >> {other}) & 1u) != 0u && {otherKey} == {key})");
+            Line("{");
+            _indent++;
+            Line($"{leader} = min({leader}, (uint){other});");
+            Line($"{total} += {otherValue};");
+            Line($"{below} += (uint){other} < {lane} ? {otherValue} : 0u;");
+            _indent--;
+            Line("}");
+            _indent--;
+            Line("}");
+            var old = Temp("uint", "0u");
+            var operation = subtract ? "sub" : "add";
+            Line($"if ({takesPart} && {leader} == {lane}) {{ {old} = atomic_fetch_{operation}_explicit(({LdsAddressSpace} atomic_uint*)&sharpemu_lds[{key}], {total}, memory_order_relaxed); }}");
+            var ranked = Temp("uint", $"simd_shuffle({old}, (ushort)({leader} & 31u)) {(subtract ? "-" : "+")} {below}");
+            return inRange is null ? ranked : $"({takesPart} ? {ranked} : 0u)";
         }
 
         // EmitDataShareAtomicWord inside the lock of the word's qword when the program
@@ -5060,6 +5291,20 @@ public static partial class Gen5MslTranslator
         private string ApplyByteBias(int bindingIndex, string byteAddress) =>
             _options.ElideByteBias ? byteAddress : $"({byteAddress} + bias[{bindingIndex}])";
 
+        // The byte bias of an offset that saturates (sharpemu_index_offset): a saturated offset stays past the buffer.
+        private string ApplySaturatingByteBias(int bindingIndex, string byteAddress)
+        {
+            _usesIndexOffset = true;
+            return _options.ElideByteBias ? byteAddress : $"sharpemu_offset_add({byteAddress}, bias[{bindingIndex}])";
+        }
+
+        // offset + index * stride without wrapping (index_offset_prelude.msl).
+        private string IndexOffset(string offset, string index, string stride)
+        {
+            _usesIndexOffset = true;
+            return $"sharpemu_index_offset({offset}, {index}, {stride})";
+        }
+
         // ---- writer helpers ----
 
         private void Line(string text)
@@ -5265,7 +5510,7 @@ public static partial class Gen5MslTranslator
 
                     if (operand.Value == 252)
                     {
-                        return $"((s[{ExecLoRegister}] | s[{ExecHiRegister}]) == 0u ? 1u : 0u)";
+                        return $"({ExecZeroCondition} ? 1u : 0u)";
                     }
 
                     if (operand.Value == 253)
