@@ -173,11 +173,9 @@ public sealed class ConsoleWindow : Window
 
     private void RefreshVisibleLines()
     {
-        var query = _searchBox.Text ?? string.Empty;
+        var query = string.IsNullOrWhiteSpace(_searchBox.Text) ? string.Empty : _searchBox.Text;
         _visibleLines.Clear();
-        _visibleLines.AddRange(string.IsNullOrWhiteSpace(query)
-            ? _sourceLines
-            : _sourceLines.Where(line => line.Text.Contains(query, StringComparison.OrdinalIgnoreCase)));
+        _visibleLines.AddRange(_sourceLines.Where(line => line.Matches(query)));
     }
 
     private async Task CopyAsync()
