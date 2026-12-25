@@ -120,6 +120,7 @@ internal sealed partial class RegionTranslator(
 
         _entries.Add(entry);
         _entries.IntersectWith(_leaders);
+        FindMovedAccesses();
         SolveFlagLiveness();
         foreach (var leader in _leaders)
         {
@@ -507,7 +508,7 @@ internal sealed partial class RegionTranslator(
         for (var i = 0; i < block.Count; i++)
         {
             var instruction = block[i];
-            _looks = notes.Has(instruction.IP, SiteNeed.LookUp);
+            _looks = HasToLook(instruction);
             _splits = notes.Has(instruction.IP, SiteNeed.Barriers) || instruction.IsIPRelativeMemoryOperand &&
                 Crosses(instruction.IPRelativeMemoryAddress, instruction.MemorySize.GetSize());
             _sites.Add(new GuestSite(_code.Count, instruction.IP));

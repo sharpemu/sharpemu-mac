@@ -276,7 +276,7 @@ public sealed unsafe partial class MovedRangeTests
     }
 
     [NativeFact]
-    public void ALoopFaultsOnceForEachInstructionThatMeetsTheRange()
+    public void ALoopFaultsOnceForAllItsInstructionsThatMeetTheRange()
     {
         lock (GuestMemory.Gate)
         {
@@ -313,10 +313,78 @@ public sealed unsafe partial class MovedRangeTests
                 Assert.Equal(2000ul, BitConverter.ToUInt64(Read(Start + 8, 8)));
             }
 
-            Assert.Equal(2, runner.Code.MovedSiteCount);
+            // The first one was enough for the others.
+            Assert.Equal(1, runner.Code.MovedSiteCount);
+            Assert.Equal(1, faults);
+        }
+    }
 
-            // The function's own translation, and the one that began behind the first fault.
-            Assert.InRange(faults, 2, 4);
+    /// <summary>A game that has its heap there would otherwise fill the code memory with dropped translations.</summary>
+    [NativeFact]
+    public void AFunctionFullOfAccessesToTheRangeIsNotTranslatedForEachOfThem()
+    {
+        const int sites = 900;
+        lock (GuestMemory.Gate)
+        {
+            ControlFlowTests.Assemble(a =>
+            {
+                for (var n = 0; n < sites; n++)
+                {
+                    a.mov(__byte_ptr[rdi + n], (byte)(n * 7));
+                }
+
+                a.nop();
+            }).CopyTo(GuestMemory.CodeBytes);
+            Write(Start, new byte[sites]);
+            using var runner = new SoleRunner(new GuestCode(GuestMemory.Read, MemoryOrdering.Barriers, GuestProgram.Stops, Range));
+            for (var round = 0; round < 3; round++)
+            {
+                runner.State->Gpr[7] = Start;
+                runner.State->Rip = GuestMemory.Code;
+                Assert.Equal(GuestExit.StopAddress, runner.Run());
+            }
+
+            Assert.Equal(Enumerable.Range(0, sites).Select(static n => (byte)(n * 7)), Read(Start, sites));
+            Assert.Equal(1, runner.Code.MovedSiteCount);
+            Assert.InRange(runner.Code.RegionCount, 1, 3);
+        }
+    }
+
+    /// <summary>
+    /// The stack hardly ever lies in the range, so its accesses do not look because others do. When it does after all,
+    /// each of them finds out.
+    /// </summary>
+    [NativeFact]
+    public void TheStackIsLookedForOnlyWhereItMeetsTheRange()
+    {
+        lock (GuestMemory.Gate)
+        {
+            ControlFlowTests.Assemble(a =>
+            {
+                a.mov(rbp, rsp);
+                a.mov(rax, __qword_ptr[rdi]);
+                a.mov(__qword_ptr[rsp + 8], rax);
+                a.add(rax, __qword_ptr[rbp + 8]);
+                a.nop();
+            }).CopyTo(GuestMemory.CodeBytes);
+            using var runner = new SoleRunner(new GuestCode(GuestMemory.Read, MemoryOrdering.Barriers, GuestProgram.Stops, Range));
+            Write(Start, BitConverter.GetBytes(0x1234ul));
+            foreach (var (stack, sites) in new[] { (Ordinary + 0x100, 1), (Start + 0x100, 3), (Ordinary + 0x100, 3) })
+            {
+                for (var round = 0; round < 2; round++)
+                {
+                    Write(stack + 8, new byte[8]);
+                    var state = runner.State;
+                    state->Gpr[4] = stack;
+                    state->Gpr[7] = Start;
+                    state->Rip = GuestMemory.Code;
+                    Assert.Equal(GuestExit.StopAddress, runner.Run());
+                    Assert.Equal(0x2468ul, state->Gpr[0]);
+                    Assert.Equal(0x1234ul, BitConverter.ToUInt64(Read(stack + 8, 8)));
+                }
+
+                Assert.Equal(sites, runner.Code.MovedSiteCount);
+            }
         }
     }
 
@@ -392,7 +460,7 @@ public sealed unsafe partial class MovedRangeTests
                 Array.ForEach(workers, static worker => worker.Start());
                 Array.ForEach(workers, static worker => worker.Join());
                 Assert.All(exits, static exit => Assert.Equal(GuestExit.StopAddress, exit));
-                Assert.Equal(sites, code.MovedSiteCount);
+                Assert.InRange(code.MovedSiteCount, 1, threads);
             }
 
             Assert.All(MemoryMarshal.Cast<byte, int>(Read(Start, sites * 4)).ToArray(), static count => Assert.Equal(threads * rounds, count));

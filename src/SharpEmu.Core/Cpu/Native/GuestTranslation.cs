@@ -27,6 +27,7 @@ internal sealed unsafe class GuestTranslation : IDisposable
         HostMemory.PAGE_EXECUTE_READWRITE;
 
     private static readonly TimeSpan CostInterval = TimeSpan.FromSeconds(2);
+    private const int LoggedPlaces = 12;
 
     private readonly ulong _slots;
     private readonly Timer? _costLog;
@@ -152,7 +153,7 @@ internal sealed unsafe class GuestTranslation : IDisposable
             $"instructions=+{cost.Instructions - _loggedCost.Instructions} ({cost.Instructions}) " +
             $"ms=+{(cost.Time - _loggedCost.Time).TotalMilliseconds:F1} ({cost.Time.TotalMilliseconds:F0}) " +
             $"longest_ms={cost.Longest.TotalMilliseconds:F1} allocated_mb={cost.AllocatedBytes >> 20} code_mb={Code.CodeBytes >> 20} " +
-            $"moved_sites={Code.MovedSiteCount} split_sites={Code.SplitSiteCount} crossings={Code.CrossingCount} naps={SpinNapRuntime.TranslatedNapCount}");
+            $"moved_sites={Code.MovedSiteCount} split_sites={Code.SplitSiteCount} crossings={Code.CrossingCount} naps={SpinNapRuntime.TranslatedNapCount} {Code.DescribeUse(LoggedPlaces)}");
         _loggedCost = cost;
     }
 

@@ -65,6 +65,9 @@ public sealed unsafe partial class GuestCode : IDisposable
     private uint _changes;
     private uint _nextWay;
     private long _crossings;
+    private int _droppedForChanges;
+    private int _droppedForNotes;
+    private int _droppedForCrossings;
 
     private readonly ConcurrentBag<RegionTranslator> _translators = [];
 
@@ -130,7 +133,7 @@ public sealed unsafe partial class GuestCode : IDisposable
     /// <summary>Guest memory that is not where its addresses say. Empty unless the constructor was given one.</summary>
     public MovedRange Moved { get; }
 
-    /// <summary>How many instructions have met <see cref="Moved"/> and look at their addresses since.</summary>
+    /// <summary>How many instructions have met <see cref="Moved"/> without having looked where it is. The rest of their code looks since.</summary>
     public int MovedSiteCount => _notes.CountOf(SiteNeed.LookUp);
 
     /// <summary>How many instructions order their accesses with barriers because one crossed a 16-byte boundary.</summary>
@@ -152,6 +155,40 @@ public sealed unsafe partial class GuestCode : IDisposable
 
     /// <summary>The size of all translated code, dropped code included.</summary>
     public nuint CodeBytes => _memory.BytesUsed;
+
+    /// <summary>What the translated code consists of: how much of it was dropped and why, and what takes the most room.</summary>
+    /// <param name="places">How many pieces of guest code to name, by the address they start at.</param>
+    public string DescribeUse(int places)
+    {
+        lock (_gate)
+        {
+            var (live, dropped) = (0L, 0L);
+            var byStart = new Dictionary<ulong, (int Count, long Bytes)>();
+            foreach (var region in _regions)
+            {
+                var bytes = (long)(region.End - region.Start);
+                if (region.IsStale)
+                {
+                    dropped += bytes;
+                }
+                else
+                {
+                    live += bytes;
+                }
+
+                if (region.Spans.Length != 0)
+                {
+                    var seen = byStart.GetValueOrDefault(region.Spans[0].Start);
+                    byStart[region.Spans[0].Start] = (seen.Count + 1, seen.Bytes + bytes);
+                }
+            }
+
+            var largest = byStart.OrderByDescending(static place => place.Value.Bytes).Take(places)
+                .Select(static place => $"0x{place.Key:X}:{place.Value.Count}x={place.Value.Bytes >> 10}k");
+            return $"live_mb={live >> 20} dropped_mb={dropped >> 20} dropped_for=[changes:{_droppedForChanges},notes:{_droppedForNotes}," +
+                $"crossings:{_droppedForCrossings}] starts={byStart.Count} detours={_detours.Count} largest=[{string.Join(',', largest)}]";
+        }
+    }
 
     internal nint EnterStub { get; }
 
@@ -263,6 +300,7 @@ public sealed unsafe partial class GuestCode : IDisposable
             }
 
             Drop(region);
+            _droppedForNotes++;
             ApplyPatches();
             return true;
         }
@@ -313,6 +351,7 @@ public sealed unsafe partial class GuestCode : IDisposable
             if (!region.IsStale && ++region.Crossings > MaxCrossings)
             {
                 Drop(region);
+                _droppedForCrossings++;
                 ApplyPatches();
             }
 
@@ -478,6 +517,7 @@ public sealed unsafe partial class GuestCode : IDisposable
             if (!region.IsStale && region.Covers(first, last))
             {
                 Drop(region);
+                _droppedForChanges++;
             }
         }
 

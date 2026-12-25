@@ -137,10 +137,13 @@ the low half alone, leaves its own change of the low half behind.
 macOS lets no process map a part of the address space that the console has (`GuestAddressWindow`). What the guest maps
 there is really at a twin address. An access through the guest's address faults, and translated code then handles it by
 itself: `GuestCode.Note` notes the instruction and drops the region it is in, and the next translation of the region
-gives this one instruction six more, which move an address inside the window to its twin and leave the flags alone. No
-guest code is changed, and instructions that never meet such an address stay as they are. Implicit stack accesses and
-an access across one of the window's ends are refused. Guest stacks are at their twin from the start. This works only
-because every such access faults: nothing of the host may ever be mapped inside the window.
+gives each memory access six more instructions, which move an address inside the window to its twin and leave the flags
+alone. It is the whole region because code that works on an object there does so in many places: a game whose heap is
+in the window would otherwise have each function translated once per access, and fill the code memory with what it
+drops. Accesses through the stack or frame pointer, to the program's own data and to thread-local storage are left out
+until one of them faults too. No guest code is changed, and regions that never meet such an address stay as they are.
+Implicit stack accesses and an access across one of the window's ends are refused. Guest stacks are at their twin from
+the start. This works only because every such access faults: nothing of the host may ever be mapped inside the window.
 
 Code inside the window is read from its twin and translated under its own address (`GuestTranslation.Read`). Its return
 addresses and its constants are where the guest expects them, and going there costs nothing extra. A change of code
