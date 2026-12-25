@@ -139,6 +139,7 @@
   "Options.Pssr.Quality.FilesMissing": "{0} faylları quraşdırılmayıb. Aşağıdan quraşdırana qədər miqyaslama sönülü qalır.",
   "Options.Pssr.Quality.NeedsUpscaler": "Sadə rejim PS5 rejimində istifadə edilə bilməz. Başqa miqyaslayıcı seçin.",
   "Options.Pssr.Quality.MetalFxOff": "MetalFX söndürülüb (SHARPEMU_METAL_V2_METALFX=0). PS5 rejimində MetalFX-i yenidən yandırana qədər miqyaslama sönülü qalır.",
+  "Options.Pssr.Quality.SpatialFull": "MetalFX məkan əvvəlki kadrlardan istifadə etmir, ona görə tam ayırdetmədə kənarları hamarlamır. Bunun üçün MetalFX (zaman) seçin.",
   "Options.Pssr.Quality.ProNotice": "Konsol modeli PS5 Pro olaraq təyin edilib, ona görə bu seçim istifadə olunmur.",
   "Options.Pssr.Upscaler.Label": "Miqyaslayıcı",
   "Options.Pssr.Upscaler.Desc": "Avtomatik rejim videokarta görə seçir: NVIDIA-da DLSS, AMD və Intel-də FSR. Sadə rejim şəkli yalnız böyüdür və ancaq PS5 Pro rejimində işləyir.",

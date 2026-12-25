@@ -167,7 +167,7 @@ public partial class MainWindow
         var localization = Localization.Instance;
         var pro = _settings.ConsoleModel == "PS5Pro";
         PssrQualityBox.IsEnabled = !pro;
-        var requested = SuperResolutionSettings.Parse(_settings.PssrUpscaler);
+        var requested = RequestedUpscaler(_settings.PssrUpscaler, OperatingSystem.IsMacOS());
         var backend = SuperResolutionSettings.Choose(requested, SharpEmu.Logging.HostSystemInfo.GpuVendor);
         var filesFound = backend switch
         {
@@ -187,6 +187,10 @@ public partial class MainWindow
         PssrQualityNotice.IsVisible = notice is not null;
     }
 
+    /// <summary>What a launch asks for with this saved choice: the file keeps the launcher's name, the backend reads the variable's.</summary>
+    internal static SuperResolutionUpscaler RequestedUpscaler(string? saved, bool macOS) =>
+        SuperResolutionSettings.Parse(PssrUpscalerChoices.VariableValue(saved, macOS));
+
     /// <summary>
     /// The text under the quality row: why the saved quality has no effect, or null when nothing stands in its way.
     /// Basic without having been asked for means MetalFX is switched off (macOS).
@@ -197,8 +201,10 @@ public partial class MainWindow
         : PssrQualityChoices.VariableValue(quality) is null ? null
         : backend == SuperResolutionBackend.Basic
             ? requested == SuperResolutionUpscaler.Basic ? "Options.Pssr.Quality.NeedsUpscaler" : "Options.Pssr.Quality.MetalFxOff"
-        : filesFound ? null
-        : "Options.Pssr.Quality.FilesMissing";
+        : !filesFound ? "Options.Pssr.Quality.FilesMissing"
+        : SuperResolutionSettings.HasNoEffect(SuperResolutionSettings.ParseQuality(PssrQualityChoices.VariableValue(quality)), backend)
+            ? "Options.Pssr.Quality.SpatialFull"
+        : null;
 
     private string UpscalerExecutableDirectory() =>
         _emulatorExePath is { } executable && Path.GetDirectoryName(executable) is { Length: > 0 } directory

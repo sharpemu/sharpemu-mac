@@ -180,6 +180,7 @@
   "Options.Pssr.Quality.FilesMissing": "{0} dosyaları kurulu değil. Aşağıdan kurana kadar ölçeklendirme kapalı kalır.",
   "Options.Pssr.Quality.NeedsUpscaler": "Temel, PS5 modunda kullanılamaz. Başka bir ölçekleyici seç.",
   "Options.Pssr.Quality.MetalFxOff": "MetalFX kapalı (SHARPEMU_METAL_V2_METALFX=0). PS5 modunda, MetalFX'i yeniden açana kadar ölçeklendirme kapalı kalır.",
+  "Options.Pssr.Quality.SpatialFull": "MetalFX uzamsal önceki kareleri kullanmaz, bu yüzden tam çözünürlükte kenarları yumuşatmaz. Bunun için MetalFX (zamansal) seçin.",
   "Options.Pssr.Quality.ProNotice": "Konsol modeli PS5 Pro olarak ayarlı, bu yüzden bu seçim kullanılmıyor.",
   "Options.Pssr.Upscaler.Label": "Ölçekleyici",
   "Options.Pssr.Upscaler.Desc": "Otomatik, ekran kartına göre seçer: NVIDIA'da DLSS, AMD ve Intel'de FSR. Temel, görüntüyü yalnızca büyütür ve sadece PS5 Pro modunda çalışır.",

@@ -230,6 +230,7 @@
   "Options.Pssr.Quality.FilesMissing": "未安装 {0} 文件。在下方安装之前，超分辨率将保持关闭。",
   "Options.Pssr.Quality.NeedsUpscaler": "基础方案无法在 PS5 模式下使用。请选择其他方案。",
   "Options.Pssr.Quality.MetalFxOff": "MetalFX 已关闭（SHARPEMU_METAL_V2_METALFX=0）。在 PS5 模式下，重新开启 MetalFX 之前，超分辨率将保持关闭。",
+  "Options.Pssr.Quality.SpatialFull": "MetalFX 空间 不使用之前的帧，因此在全分辨率下不会平滑边缘。如需平滑边缘，请选择 MetalFX（时间性）。",
   "Options.Pssr.Quality.ProNotice": "主机型号已设为 PS5 Pro，因此不会使用此选项。",
   "Options.Pssr.Upscaler.Label": "超分辨率方案",
   "Options.Pssr.Upscaler.Desc": "自动会按显卡选择：NVIDIA 使用 DLSS，AMD 和 Intel 使用 FSR。基础仅拉伸画面，且只在 PS5 Pro 模式下可用。",

@@ -359,6 +359,7 @@
   "Options.Pssr.Quality.FilesMissing": "{0} 파일이 설치되어 있지 않습니다. 아래에서 설치할 때까지 업스케일링은 꺼진 상태로 유지됩니다.",
   "Options.Pssr.Quality.NeedsUpscaler": "기본은 PS5 모드에서 사용할 수 없습니다. 다른 업스케일러를 선택하세요.",
   "Options.Pssr.Quality.MetalFxOff": "MetalFX가 꺼져 있습니다(SHARPEMU_METAL_V2_METALFX=0). PS5 모드에서는 MetalFX를 다시 켤 때까지 업스케일링이 꺼진 상태로 유지됩니다.",
+  "Options.Pssr.Quality.SpatialFull": "MetalFX 공간은 이전 프레임을 사용하지 않으므로 전체 해상도에서 가장자리를 매끄럽게 하지 않습니다. 이를 원하면 MetalFX (시간적)를 선택하세요.",
   "Options.Pssr.Quality.ProNotice": "콘솔 모델이 PS5 Pro로 설정되어 있어 이 선택은 사용되지 않습니다.",
   "Options.Pssr.Upscaler.Label": "업스케일러",
   "Options.Pssr.Upscaler.Desc": "자동은 그래픽 카드에 따라 선택합니다: NVIDIA는 DLSS, AMD와 Intel은 FSR. 기본은 이미지를 늘리기만 하며 PS5 Pro 모드에서만 작동합니다.",

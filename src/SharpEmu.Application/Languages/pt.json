@@ -359,6 +359,7 @@
   "Options.Pssr.Quality.FilesMissing": "Os ficheiros de {0} não estão instalados. A ampliação de imagem fica desligada até os instalar abaixo.",
   "Options.Pssr.Quality.NeedsUpscaler": "O básico não pode ser usado no modo PS5. Escolha outro upscaler.",
   "Options.Pssr.Quality.MetalFxOff": "O MetalFX está desativado (SHARPEMU_METAL_V2_METALFX=0). No modo PS5, a ampliação de imagem fica desligada até reativar o MetalFX.",
+  "Options.Pssr.Quality.SpatialFull": "O MetalFX espacial não usa imagens anteriores, por isso não suaviza os contornos na resolução total. Para isso, escolha MetalFX (temporal).",
   "Options.Pssr.Quality.ProNotice": "O modelo de consola está definido como PS5 Pro, por isso esta escolha não é usada.",
   "Options.Pssr.Upscaler.Label": "Upscaler",
   "Options.Pssr.Upscaler.Desc": "O automático escolhe pela placa gráfica: DLSS na NVIDIA, FSR na AMD e Intel. O básico só estica a imagem e funciona apenas no modo PS5 Pro.",

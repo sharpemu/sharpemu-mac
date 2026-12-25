@@ -64,4 +64,12 @@ public sealed class SuperResolutionPlanTests
     [InlineData(false, true, "DLSS, FSR or XeSS")]
     public void TheRefusalOfTheBasicUpscalerNamesWhatThisHostHas(bool metal, bool metalFxAllowed, string expected) =>
         Assert.Contains(expected, SuperResolutionSettings.BasicRefusal(metal, metalFxAllowed), StringComparison.Ordinal);
+
+    [Theory]
+    [InlineData(SuperResolutionQuality.Dlaa, SuperResolutionBackend.MetalFxSpatial, true)]
+    [InlineData(SuperResolutionQuality.Dlaa, SuperResolutionBackend.MetalFxTemporal, false)]
+    [InlineData(SuperResolutionQuality.Quality, SuperResolutionBackend.MetalFxSpatial, false)]
+    [InlineData(null, SuperResolutionBackend.MetalFxSpatial, false)]
+    public void TheSpatialScalerHasNothingToDoAtTheFullResolution(SuperResolutionQuality? quality, SuperResolutionBackend backend, bool expected) =>
+        Assert.Equal(expected, SuperResolutionSettings.HasNoEffect(quality, backend));
 }

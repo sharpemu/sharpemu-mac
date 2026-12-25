@@ -359,6 +359,7 @@
   "Options.Pssr.Quality.FilesMissing": "Los archivos de {0} no están instalados. El escalado seguirá desactivado hasta que los instales más abajo.",
   "Options.Pssr.Quality.NeedsUpscaler": "Básico no se puede usar en modo PS5. Elige otro escalador.",
   "Options.Pssr.Quality.MetalFxOff": "MetalFX está desactivado (SHARPEMU_METAL_V2_METALFX=0). En modo PS5, el escalado seguirá desactivado hasta que vuelvas a activar MetalFX.",
+  "Options.Pssr.Quality.SpatialFull": "MetalFX espacial no usa fotogramas anteriores, así que no suaviza los bordes a resolución completa. Para eso, elige MetalFX (temporal).",
   "Options.Pssr.Quality.ProNotice": "El modelo de consola es PS5 Pro, así que esta opción no se usa.",
   "Options.Pssr.Upscaler.Label": "Escalador",
   "Options.Pssr.Upscaler.Desc": "Automático elige según la tarjeta gráfica: DLSS en NVIDIA, FSR en AMD e Intel. Básico solo estira la imagen y funciona únicamente en modo PS5 Pro.",

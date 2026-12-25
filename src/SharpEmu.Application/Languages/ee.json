@@ -206,6 +206,7 @@
   "Options.Pssr.Quality.FilesMissing": "{0} failid pole paigaldatud. Skaleerimine jääb väljalülitatuks, kuni paigaldad need allpool.",
   "Options.Pssr.Quality.NeedsUpscaler": "Lihtsat ei saa PS5 režiimis kasutada. Vali teine skaleerija.",
   "Options.Pssr.Quality.MetalFxOff": "MetalFX on välja lülitatud (SHARPEMU_METAL_V2_METALFX=0). PS5 režiimis jääb skaleerimine väljalülitatuks, kuni lülitad MetalFX-i uuesti sisse.",
+  "Options.Pssr.Quality.SpatialFull": "MetalFX ruumiline ei kasuta varasemaid kaadreid ega silu seetõttu täisresolutsioonil servi. Vali selleks MetalFX (ajaline).",
   "Options.Pssr.Quality.ProNotice": "Konsooli mudeliks on määratud PS5 Pro, seega seda valikut ei kasutata.",
   "Options.Pssr.Upscaler.Label": "Skaleerija",
   "Options.Pssr.Upscaler.Desc": "Automaatne valib graafikakaardi järgi: NVIDIA puhul DLSS, AMD ja Inteli puhul FSR. Lihtne ainult venitab pilti ja töötab üksnes PS5 Pro režiimis.",

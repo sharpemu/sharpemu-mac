@@ -359,6 +359,7 @@
   "Options.Pssr.Quality.FilesMissing": "{0}のファイルがインストールされていません。下でインストールするまで、アップスケーリングはオフのままです。",
   "Options.Pssr.Quality.NeedsUpscaler": "基本はPS5モードでは使えません。別のアップスケーラーを選んでください。",
   "Options.Pssr.Quality.MetalFxOff": "MetalFXはオフです（SHARPEMU_METAL_V2_METALFX=0）。MetalFXをオンに戻すまで、PS5モードのアップスケーリングはオフのままです。",
+  "Options.Pssr.Quality.SpatialFull": "MetalFX 空間は前のフレームを使わないため、フル解像度では輪郭が滑らかになりません。滑らかにするにはMetalFX（テンポラル）を選んでください。",
   "Options.Pssr.Quality.ProNotice": "本体モデルがPS5 Proに設定されているため、この選択は使われません。",
   "Options.Pssr.Upscaler.Label": "アップスケーラー",
   "Options.Pssr.Upscaler.Desc": "自動はグラフィックカードで選びます：NVIDIAではDLSS、AMDとIntelではFSR。基本は画像を引き伸ばすだけで、PS5 Proモードでのみ動作します。",

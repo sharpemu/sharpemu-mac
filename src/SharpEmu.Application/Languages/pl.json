@@ -206,6 +206,7 @@
   "Options.Pssr.Quality.FilesMissing": "Pliki {0} nie są zainstalowane. Skalowanie pozostanie wyłączone, dopóki nie zainstalujesz ich poniżej.",
   "Options.Pssr.Quality.NeedsUpscaler": "Podstawowego nie można używać w trybie PS5. Wybierz inną metodę skalowania.",
   "Options.Pssr.Quality.MetalFxOff": "MetalFX jest wyłączone (SHARPEMU_METAL_V2_METALFX=0). W trybie PS5 skalowanie pozostanie wyłączone, dopóki nie włączysz MetalFX z powrotem.",
+  "Options.Pssr.Quality.SpatialFull": "MetalFX przestrzenne nie korzysta z poprzednich klatek, więc w pełnej rozdzielczości nie wygładza krawędzi. Aby to uzyskać, wybierz MetalFX (czasowe).",
   "Options.Pssr.Quality.ProNotice": "Model konsoli jest ustawiony na PS5 Pro, więc ten wybór nie jest używany.",
   "Options.Pssr.Upscaler.Label": "Metoda skalowania",
   "Options.Pssr.Upscaler.Desc": "Automatyczny wybiera według karty graficznej: DLSS na NVIDIA, FSR na AMD i Intel. Podstawowy tylko rozciąga obraz i działa wyłącznie w trybie PS5 Pro.",

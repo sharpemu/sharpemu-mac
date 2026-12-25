@@ -202,6 +202,7 @@
   "Options.Pssr.Quality.FilesMissing": "Файлы {0} не установлены. Масштабирование останется выключенным, пока вы не установите их ниже.",
   "Options.Pssr.Quality.NeedsUpscaler": "Простой апскейлер нельзя использовать в режиме PS5. Выберите другой.",
   "Options.Pssr.Quality.MetalFxOff": "MetalFX выключен (SHARPEMU_METAL_V2_METALFX=0). В режиме PS5 масштабирование останется выключенным, пока вы снова не включите MetalFX.",
+  "Options.Pssr.Quality.SpatialFull": "MetalFX пространственное не использует предыдущие кадры, поэтому в полном разрешении не сглаживает края. Для этого выберите MetalFX (временное).",
   "Options.Pssr.Quality.ProNotice": "Выбрана модель консоли PS5 Pro, поэтому этот выбор не используется.",
   "Options.Pssr.Upscaler.Label": "Апскейлер",
   "Options.Pssr.Upscaler.Desc": "Автоматический режим выбирает по видеокарте: DLSS на NVIDIA, FSR на AMD и Intel. Простой только растягивает изображение и работает лишь в режиме PS5 Pro.",

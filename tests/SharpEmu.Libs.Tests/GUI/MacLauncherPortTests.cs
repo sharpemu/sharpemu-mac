@@ -88,7 +88,10 @@ public sealed class MacLauncherPortTests
 
     [Theory]
     [InlineData(false, "Quality", "Auto", true, null)]
-    [InlineData(false, "Dlaa", "MetalFxSpatial", true, null)]
+    [InlineData(false, "Dlaa", "Auto", true, null)]
+    [InlineData(false, "Quality", "MetalFxSpatial", true, null)]
+    [InlineData(false, "Dlaa", "MetalFxSpatial", true, "Options.Pssr.Quality.SpatialFull")]
+    [InlineData(false, "Off", "MetalFxSpatial", true, null)]
     [InlineData(false, "Off", "Basic", true, null)]
     [InlineData(false, "Off", "Auto", false, null)]
     [InlineData(false, "Quality", "Basic", true, "Options.Pssr.Quality.NeedsUpscaler")]
@@ -96,10 +99,10 @@ public sealed class MacLauncherPortTests
     [InlineData(false, "Quality", "Auto", false, "Options.Pssr.Quality.MetalFxOff")]
     [InlineData(false, "Dlaa", "Dlss", false, "Options.Pssr.Quality.MetalFxOff")]
     [InlineData(true, "Quality", "Auto", true, "Options.Pssr.Quality.ProNotice")]
-    public void TheQualityNoticeOnMacOSSaysWhatKeepsUpscalingOff(
+    public void TheQualityNoticeOnMacOSSaysWhatKeepsTheQualityFromWorking(
         bool pro, string quality, string upscaler, bool metalFxAllowed, string? expected)
     {
-        var requested = SuperResolutionSettings.Parse(upscaler);
+        var requested = MainWindow.RequestedUpscaler(upscaler, macOS: true);
         var backend = SuperResolutionSettings.Choose(requested, SharpEmu.Logging.HostGpuVendor.Apple, metal: true, metalFxAllowed);
 
         Assert.Equal(expected, MainWindow.PssrQualityNoticeKey(pro, quality, requested, backend, filesFound: true));

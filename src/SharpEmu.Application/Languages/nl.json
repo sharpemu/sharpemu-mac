@@ -359,6 +359,7 @@
   "Options.Pssr.Quality.FilesMissing": "De {0}-bestanden zijn niet geïnstalleerd. Opschaling blijft uit totdat je ze hieronder installeert.",
   "Options.Pssr.Quality.NeedsUpscaler": "Eenvoudig kan niet in PS5-modus worden gebruikt. Kies een andere upscaler.",
   "Options.Pssr.Quality.MetalFxOff": "MetalFX staat uit (SHARPEMU_METAL_V2_METALFX=0). In PS5-modus blijft opschaling uit totdat je MetalFX weer aanzet.",
+  "Options.Pssr.Quality.SpatialFull": "MetalFX ruimtelijk gebruikt geen eerdere beelden en maakt randen op volledige resolutie dus niet vloeiender. Kies daarvoor MetalFX (temporeel).",
   "Options.Pssr.Quality.ProNotice": "Het consolemodel staat op PS5 Pro, dus deze keuze wordt niet gebruikt.",
   "Options.Pssr.Upscaler.Label": "Upscaler",
   "Options.Pssr.Upscaler.Desc": "Automatisch kiest op basis van de videokaart: DLSS op NVIDIA, FSR op AMD en Intel. Eenvoudig rekt het beeld alleen op en werkt alleen in PS5 Pro-modus.",

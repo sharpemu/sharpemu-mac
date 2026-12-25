@@ -359,6 +359,7 @@
   "Options.Pssr.Quality.FilesMissing": "I file di {0} non sono installati. L'upscaling resta disattivato finché non li installi qui sotto.",
   "Options.Pssr.Quality.NeedsUpscaler": "Di base non è utilizzabile in modalità PS5. Scegli un altro upscaler.",
   "Options.Pssr.Quality.MetalFxOff": "MetalFX è disattivato (SHARPEMU_METAL_V2_METALFX=0). In modalità PS5 l'upscaling resta disattivato finché non riattivi MetalFX.",
+  "Options.Pssr.Quality.SpatialFull": "MetalFX spaziale non usa i fotogrammi precedenti, quindi a piena risoluzione non smussa i bordi. Per questo scegli MetalFX (temporale).",
   "Options.Pssr.Quality.ProNotice": "Il modello di console è impostato su PS5 Pro, quindi questa scelta non viene usata.",
   "Options.Pssr.Upscaler.Label": "Upscaler",
   "Options.Pssr.Upscaler.Desc": "Automatico sceglie in base alla scheda video: DLSS su NVIDIA, FSR su AMD e Intel. Di base si limita ad allungare l'immagine e funziona solo in modalità PS5 Pro.",

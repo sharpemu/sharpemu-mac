@@ -359,6 +359,7 @@
   "Options.Pssr.Quality.FilesMissing": "Die {0}-Dateien sind nicht installiert. Die Hochskalierung bleibt aus, bis du sie unten installierst.",
   "Options.Pssr.Quality.NeedsUpscaler": "Einfach kann im PS5-Modus nicht verwendet werden. Wähle einen anderen Upscaler.",
   "Options.Pssr.Quality.MetalFxOff": "MetalFX ist ausgeschaltet (SHARPEMU_METAL_V2_METALFX=0). Im PS5-Modus bleibt die Hochskalierung aus, bis du MetalFX wieder einschaltest.",
+  "Options.Pssr.Quality.SpatialFull": "MetalFX räumlich nutzt keine früheren Bilder und glättet daher bei voller Auflösung keine Kanten. Wähle dafür MetalFX (zeitlich).",
   "Options.Pssr.Quality.ProNotice": "Als Konsolenmodell ist PS5 Pro eingestellt, daher wird diese Auswahl nicht verwendet.",
   "Options.Pssr.Upscaler.Label": "Upscaler",
   "Options.Pssr.Upscaler.Desc": "Automatisch wählt nach Grafikkarte: DLSS auf NVIDIA, FSR auf AMD und Intel. Einfach streckt das Bild nur und funktioniert nur im PS5-Pro-Modus.",

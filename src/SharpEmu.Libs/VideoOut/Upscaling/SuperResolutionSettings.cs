@@ -138,6 +138,13 @@ public static class SuperResolutionSettings
         _ => "it needs DLSS, FSR or XeSS.",
     };
 
+    /// <summary>
+    /// Whether the scaler has nothing to do at this quality: at the full resolution there is nothing to enlarge, and MetalFX's
+    /// spatial scaler reads no earlier frames that would smooth edges.
+    /// </summary>
+    public static bool HasNoEffect(SuperResolutionQuality? quality, SuperResolutionBackend backend) =>
+        quality == SuperResolutionQuality.Dlaa && backend == SuperResolutionBackend.MetalFxSpatial;
+
     internal static void SelectQuality(Func<bool> gameSupportsUpscaling)
     {
         Quality = null;
@@ -182,12 +189,22 @@ public static class SuperResolutionSettings
             return;
         }
 
+        if (HasNoEffect(quality, Backend))
+        {
+            Console.Error.WriteLine($"[PSSR][WARN] {QualityVariable}=dlaa smooths no edges with {UpscalerVariable}=metalfx-spatial, which reads no earlier frames; use metalfx.");
+        }
+
         Quality = quality;
     }
 
     public static SuperResolutionPlan CreatePlan(SuperResolutionQuality quality, uint gameWidth, uint gameHeight)
     {
-        var (displayWidth, displayHeight) = HostVideoHost.QueryDisplaySize() ?? ((int)gameWidth, (int)gameHeight);
+        if (HostVideoHost.QueryDisplaySize() is not var (displayWidth, displayHeight))
+        {
+            (displayWidth, displayHeight) = ((int)gameWidth, (int)gameHeight);
+            Console.Error.WriteLine($"[PSSR][WARN] The display's size is unknown; upscaling is planned for the game's own {gameWidth}x{gameHeight}.");
+        }
+
         var plan = SuperResolutionPlan.Create(quality, (uint)displayWidth, (uint)displayHeight, gameWidth, gameHeight);
         Plan = plan;
         Console.Error.WriteLine(

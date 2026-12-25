@@ -359,6 +359,7 @@
   "Options.Pssr.Quality.FilesMissing": "ملفات {0} غير مثبتة. يبقى رفع الدقة متوقفًا حتى تثبّتها في الأسفل.",
   "Options.Pssr.Quality.NeedsUpscaler": "لا يمكن استخدام الأساسي في وضع PS5. اختر مُكبِّرًا آخر.",
   "Options.Pssr.Quality.MetalFxOff": "MetalFX متوقف (SHARPEMU_METAL_V2_METALFX=0). في وضع PS5 يبقى رفع الدقة متوقفًا حتى تعيد تشغيل MetalFX.",
+  "Options.Pssr.Quality.SpatialFull": "لا يستخدم MetalFX مكاني إطارات سابقة، لذلك لا ينعّم الحواف عند الدقة الكاملة. اختر MetalFX (زمني) لذلك.",
   "Options.Pssr.Quality.ProNotice": "طراز الجهاز مضبوط على PS5 Pro، لذلك لا يُستخدم هذا الاختيار.",
   "Options.Pssr.Upscaler.Label": "المُكبِّر",
   "Options.Pssr.Upscaler.Desc": "يختار الوضع التلقائي حسب بطاقة الرسومات: DLSS على NVIDIA، وFSR على AMD وIntel. الأساسي يمدّ الصورة فقط ويعمل في وضع PS5 Pro وحده.",

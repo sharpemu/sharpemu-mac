@@ -359,6 +359,7 @@
   "Options.Pssr.Quality.FilesMissing": "{0}-filerne er ikke installeret. Opskalering er slået fra, indtil du installerer dem nedenfor.",
   "Options.Pssr.Quality.NeedsUpscaler": "Simpel kan ikke bruges i PS5-tilstand. Vælg en anden opskalering.",
   "Options.Pssr.Quality.MetalFxOff": "MetalFX er slået fra (SHARPEMU_METAL_V2_METALFX=0). I PS5-tilstand er opskalering slået fra, indtil du slår MetalFX til igen.",
+  "Options.Pssr.Quality.SpatialFull": "MetalFX rumlig bruger ikke tidligere billeder og udglatter derfor ikke kanter ved fuld opløsning. Vælg MetalFX (tidsmæssig) til det.",
   "Options.Pssr.Quality.ProNotice": "Konsolmodellen er sat til PS5 Pro, så dette valg bruges ikke.",
   "Options.Pssr.Upscaler.Label": "Opskalering med",
   "Options.Pssr.Upscaler.Desc": "Automatisk vælger efter grafikkort: DLSS på NVIDIA, FSR på AMD og Intel. Simpel strækker kun billedet og virker kun i PS5 Pro-tilstand.",

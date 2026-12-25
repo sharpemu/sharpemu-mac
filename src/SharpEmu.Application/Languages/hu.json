@@ -359,6 +359,7 @@
   "Options.Pssr.Quality.FilesMissing": "A(z) {0} fájljai nincsenek telepítve. A felskálázás kikapcsolva marad, amíg lent nem telepíted őket.",
   "Options.Pssr.Quality.NeedsUpscaler": "Az egyszerű nem használható PS5 módban. Válassz másik felskálázót.",
   "Options.Pssr.Quality.MetalFxOff": "A MetalFX ki van kapcsolva (SHARPEMU_METAL_V2_METALFX=0). PS5 módban a felskálázás kikapcsolva marad, amíg vissza nem kapcsolod a MetalFX-et.",
+  "Options.Pssr.Quality.SpatialFull": "A MetalFX térbeli nem használ korábbi képkockákat, ezért teljes felbontáson nem simítja az éleket. Ehhez válaszd a MetalFX (időbeli) lehetőséget.",
   "Options.Pssr.Quality.ProNotice": "A konzol modellje PS5 Pro, ezért ez a választás nem érvényesül.",
   "Options.Pssr.Upscaler.Label": "Felskálázó",
   "Options.Pssr.Upscaler.Desc": "Az automatikus a videokártya szerint választ: NVIDIA-n DLSS, AMD-n és Intelen FSR. Az egyszerű csak nyújtja a képet, és csak PS5 Pro módban működik.",
