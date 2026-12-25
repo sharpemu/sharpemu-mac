@@ -192,6 +192,15 @@ internal sealed partial class MetalRenderHost
             Console.Error.WriteLine(
                 $"[METAL-V2][RECORD-TABLE-REACH] table=0x{address:X}+0x{size:X} records={count} buffers={described.Count} " +
                 $"ranges={reach.Count} reach_mb={reach.Bytes >> 20}");
+            // The shaders look these buffers up in the device-address table: what one lookup walks there now, and what it
+            // would with a finer index (SHARPEMU_METAL_V2_DA_INDEX_GRANULES).
+            var pages = described.Select(static range => range.Start >> DeviceAddressPaging.PageBits).ToArray();
+            foreach (var granules in (ReadOnlySpan<int>)[MetalDeviceAddressIndex.MaxGranules, 1 << 16, 1 << 18])
+            {
+                Console.Error.WriteLine(
+                    $"[METAL-V2][DA-WALK] entries={_deviceAddressTableBuilder.Count} buffers={pages.Length} max_granules={granules} " +
+                    MetalDeviceAddressIndex.DescribeWalks(_deviceAddressTableBuilder.Entries, pages, granules));
+            }
         }
 
         return reach;

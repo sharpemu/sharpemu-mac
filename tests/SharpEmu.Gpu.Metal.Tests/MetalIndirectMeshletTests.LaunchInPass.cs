@@ -92,6 +92,33 @@ public sealed partial class MetalIndirectMeshletTests
         Assert.True(columns is [0, not 0, not 0, 0, 0, not 0, 0, 0], string.Join(",", columns));
     }
 
+    // The draw right behind the point draw reads the launch it wrote. One that reads it early finds the slot the host cleared,
+    // which launches nothing.
+    [Fact]
+    public void ADrawRightBehindItsLaunchReadsIt()
+    {
+        if (!RequireDevice()) return;
+        using var scene = new Scene(Device.Value);
+        for (var record = 0; record < Columns; record++)
+        {
+            scene.Name(first: record, columns: 1, record: record);
+        }
+
+        var missing = 0;
+        for (var round = 0; round < 300; round++)
+        {
+            scene.Clear();
+            for (var record = 0; record < Columns; record++)
+            {
+                scene.Record((round + record) % Columns);
+            }
+
+            missing += scene.ReadColumns().Count(column => column == 0);
+        }
+
+        Assert.Equal(0, missing);
+    }
+
     // The point draw replaces the pipeline and two vertex buffer slots of the pass: the draws around it keep theirs.
     [Fact]
     public void DrawsWithCpuCountsAroundALaunchAreUnchanged()

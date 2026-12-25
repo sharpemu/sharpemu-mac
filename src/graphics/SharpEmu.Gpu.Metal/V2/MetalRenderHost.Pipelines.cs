@@ -2548,11 +2548,24 @@ internal sealed partial class MetalRenderHost
         // the newest pending writer of each such byte is a command-processor write or a label whose
         // bytes an overlay holds (PendingGpuWriteBytesAnsweredByOverlays), read below as written.
         var size = (ulong)destination.Length;
-        if (_imageCache.HasGpuModifiedImageBytes(address, size) ||
-            (_gpuWrites.MayCover(address, size) && _gpuWrites.PendingSerial(address, size, CompletedSerial) != 0 &&
-             !PendingGpuWriteBytesAnsweredByOverlays(address, size, clean)))
+        if (_imageCache.HasGpuModifiedImageBytes(address, size))
         {
             return false;
+        }
+
+        if (_gpuWrites.MayCover(address, size) && _gpuWrites.PendingSerial(address, size, CompletedSerial) != 0 &&
+            !PendingGpuWriteBytesAnsweredByOverlays(address, size, clean))
+        {
+            // A run of a table a pending copy writes: its words read one by one (TryReadGuestWord, TryReadCleanGuestWord) are
+            // each answered through that copy, after a walk of the write records for each. The run asks once.
+            if (!CapturesCopies || _pendingCopies.Count == 0 || (clean && !CleanReadsLanded) ||
+                !TryReadThroughPendingCopy(address, destination))
+            {
+                return false;
+            }
+
+            NotePendingAnswer(address, destination.Length);
+            return true;
         }
 
         if (!_backing.TryReadBacking(address, destination))
@@ -2817,14 +2830,16 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
+        // A word a command-processor copy still has to write is one the CPU knows (CapturesCopies): its reads never wait, so
+        // the shader keeps it in its table and is not translated again.
         if (_relay.IsGpuQueueThread)
         {
             return _gpuWrites.PendingSerial(address, sizeof(uint), CompletedSerial) != 0 &&
-                _gpuWrites.LastMatch.Origin != MetalGpuWriteOrigin.Unbounded;
+                _gpuWrites.LastMatch.Origin != MetalGpuWriteOrigin.Unbounded && !IsCapturedCopyWord(address);
         }
 
         return _gpuWrites.TryPendingSerialSnapshot(address, sizeof(uint), SignaledSerial(), out var pending, includeUnbounded: false) &&
-            pending != 0;
+            pending != 0 && !IsCapturedCopyWordConcurrent(address);
     }
 
     // Resource tables are read straight from the backing, so a WRITE_DATA that patched one

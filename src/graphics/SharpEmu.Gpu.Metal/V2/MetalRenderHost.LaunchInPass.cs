@@ -112,17 +112,19 @@ internal sealed partial class MetalRenderHost
         public readonly bool Takes(long scope, long stores) =>
             _contents != null && Scope == scope && Stores == stores && Count < InPassLaunchSlots;
 
-        // The next slot, cleared, and its parameters.
-        public MetalGuestRange Add(out Span<uint> parameters)
+        // The next slot, cleared, and its parameters. The point draw does not run it before Commit: a slot without parameters
+        // names a record at address 0.
+        public readonly MetalGuestRange Next(out Span<uint> parameters)
         {
             var offset = (ulong)Count * Gen5MslMeshLaunch.SlotBytes;
             var slot = new Span<byte>(_contents + Gen5MslMeshLaunch.SlotBytes + offset, (int)Gen5MslMeshLaunch.SlotBytes);
             slot.Clear();
             parameters = MemoryMarshal.Cast<byte, uint>(slot.Slice(
                 (int)Gen5MslMeshLaunch.ParametersByteOffset, Gen5MslMeshLaunch.ParameterDwords * sizeof(uint)));
-            *(uint*)_contents = (uint)++Count;
             return new MetalGuestRange(Slots.Buffer, Slots.Offset + offset, Gen5MslMeshLaunch.SlotBytes, Slots.GpuAddress + offset);
         }
+
+        public void Commit() => *(uint*)_contents = (uint)++Count;
     }
 
     private nint _inPassLaunchPipeline;
@@ -172,6 +174,11 @@ internal sealed partial class MetalRenderHost
 
         var key = first with { Entry = entry, Offset = record.Offset, Address = first.Address + (record.Offset - first.Offset) };
         NameSubmissionResidents(_renderEncoder, DrawGuardStages, ResidentMarkGraphics);
+        if (_preparation is not null && _submissionSerial != _preparationSerial)
+        {
+            KeepRecordForThisSubmission((nint)record.Handle);
+        }
+
         ref var batch = ref _inPassLaunches;
         // The stores counted when the guard was asked for: the draw's own come after its record is read. A draw without a
         // guard cannot tell them apart and shares nothing.
@@ -201,11 +208,27 @@ internal sealed partial class MetalRenderHost
             Interlocked.Increment(ref _inPassLaunchDraws);
         }
 
-        var slot = batch.Add(out var parameters);
+        var slot = batch.Next(out var parameters);
         var address = MetalNative.SendGpuAddress((nint)record.Handle, SelBufferGpuAddress) + record.Offset;
         _launchForDraw = WriteLaunchParameters(parameters, in key, address, slot, ahead: false);
+        batch.Commit();
         _launchForDrawKey = key;
         Interlocked.Increment(ref _inPassLaunchRecords);
+    }
+
+    // The record is read through its address, which Metal does not see. A commit since the draw was prepared
+    // (MetalRenderHost.PreparationCommits.cs) left its buffer to the submission before: named and kept for this one as well.
+    private void KeepRecordForThisSubmission(nint buffer)
+    {
+        _guestMemory.NoteRingBound(buffer);
+        if (_guestMemory.NamesWindowsPerCommandBuffer)
+        {
+            _guestMemory.NameForCommandBuffer([buffer]);
+        }
+        else
+        {
+            _ = NameResidentBuffers(_renderEncoder, [buffer], DrawGuardStages);
+        }
     }
 
     private nint InPassLaunchPipeline() =>

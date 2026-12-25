@@ -46,6 +46,37 @@ public sealed class MetalGpuWriteRangesTests
         Assert.Equal(0UL, ranges.PendingSerial(0x1100, 4, completed: 1));
     }
 
+    // Writes of one submission that touch share a record, and with it the newest one's sequence. A copy whose bytes the host
+    // answers reads from (MetalRenderHost.CopyReads.cs) keeps its own, before and after the writes next to it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnExactWriteKeepsItsOwnRecordBesideTheWritesItTouches(bool exact)
+    {
+        var ranges = new MetalGpuWriteRanges();
+        ranges.Note(0x1000, 0x100, serial: 2);
+        var copy = ranges.Note(0x1100, 0x40, serial: 2, MetalGpuWriteOrigin.Copy, exact);
+        var after = ranges.Note(0x1140, 0x100, serial: 2);
+
+        Assert.Equal(exact ? copy : after, ranges.LatestSequence(0x1100, 0x40));
+        Assert.Equal(after, ranges.LatestSequence(0x1140, 4));
+        Assert.Equal(2UL, ranges.PendingSerial(0x1000, 4, completed: 1));
+        Assert.Equal(2UL, ranges.PendingSerial(0x113C, 4, completed: 1));
+        Assert.Equal(2UL, ranges.PendingSerial(0x1140, 4, completed: 1));
+
+        // A store over a part of it is newer there, and the same copy made again is newer than that.
+        var store = ranges.Note(0x1120, 4, serial: 2);
+        Assert.Equal(store, ranges.LatestSequence(0x1100, 0x40));
+        Assert.Equal(exact ? copy : store, ranges.LatestSequence(0x1100, 0x20));
+        var count = ranges.Count;
+        var again = ranges.Note(0x1100, 0x40, serial: 2, MetalGpuWriteOrigin.Copy, exact);
+        Assert.Equal(again, ranges.LatestSequence(0x1100, 0x40));
+        Assert.Equal(count, ranges.Count);
+
+        ranges.Retire(2);
+        Assert.Equal(0UL, ranges.LatestSequence(0x1000, 0x1000));
+    }
+
     // The log a dispatch's prefetched resolution is checked against (MetalRenderHost.IsConcurrentResolveStillCurrentAcrossDispatches).
     [Fact]
     public void TheWriteLogKeepsAWriteAfterItsRecordRetires()

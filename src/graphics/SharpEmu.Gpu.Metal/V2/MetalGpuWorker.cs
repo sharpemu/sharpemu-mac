@@ -281,7 +281,8 @@ internal sealed class MetalCompletionQueue : IDisposable
             {
                 var error = MetalNative.Send(commandBuffer, SelError);
                 var code = error == 0 ? 0 : (long)MetalNative.Send(error, SelCode);
-                RecordFinished(serial, code == 0 ? -1 : code, MetalNative.DescribeError(error));
+                RecordFinished(serial, code == 0 ? -1 : code,
+                    $"{MetalNative.DescribeError(error)}{MetalRenderHost.DescribeEncoderStatus(error)}");
             }
             else
             {

@@ -374,6 +374,8 @@ public sealed partial class NativeOcclusionSceneTests(ITestOutputHelper output) 
         var totals = rig.Host.NativeOcclusionTotals;
         Assert.Equal(2, totals.Buffers);
         Assert.True(totals.BudgetWaits > 0, $"The tiny budget did not exercise backpressure: {totals}.");
+        // Room is made before a draw takes its resources: the wait can commit the submission it would have taken them in.
+        Assert.Equal(0, rig.Host.EncodedAfterCommit);
         foreach (var target in targets)
             Assert.Equal(0xFF0000FFu, SceneDraws.Pixel(rig.ReadImage(target, Size, Size), Size, Size / 2, Size / 2));
     }

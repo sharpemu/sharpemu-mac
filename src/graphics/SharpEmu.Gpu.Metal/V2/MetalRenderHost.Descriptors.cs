@@ -238,6 +238,9 @@ internal sealed partial class MetalRenderHost
             CommitIfGpuDry();
         }
 
+        // Room for the pass this draw may open: made once the draw has taken its resources, it can commit the submission they
+        // were taken in (MetalRenderHost.PreparationCommits.cs), when that submission alone holds every counter batch.
+        NativeOcclusionMakeRoom();
         _ = EnsureCommandBuffer();
         // The handle holds only the host, and a draw disposes it before the next one begins:
         // one serves them all instead of a new object per draw.

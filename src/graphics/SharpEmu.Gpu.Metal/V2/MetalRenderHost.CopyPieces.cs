@@ -119,8 +119,9 @@ internal sealed partial class MetalRenderHost
         _stagedRanges?.OnHostWrite(destination, size);
     }
 
-    // The copy's runs are recorded: it is one write of the whole range.
-    private void NoteCopyRecorded(ulong destination, ulong size)
+    // The copy's runs are recorded: it is one write of the whole range. captured: what it writes, where that is known
+    // (MetalRenderHost.CopyReads.cs).
+    private void NoteCopyRecorded(ulong destination, ulong size, in PendingCopy? captured)
     {
         if (_copyPieces.Count > 1)
         {
@@ -128,7 +129,11 @@ internal sealed partial class MetalRenderHost
         }
 
         _imageCache.InvalidateMemoryFromGpu(destination, size);
-        NoteGuestMemoryWrite(destination, size, MetalGpuWriteOrigin.Copy);
+        NoteGuestMemoryWrite(destination, size, MetalGpuWriteOrigin.Copy, exact: captured is not null);
+        if (captured is { } copy)
+        {
+            NoteCapturedCopy(copy);
+        }
     }
 
     // Records the copy's runs into the open compute encoder; false leaves them to a blit encoder of their own. Not for

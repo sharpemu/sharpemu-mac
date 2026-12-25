@@ -76,7 +76,7 @@ internal sealed partial class MetalRenderHost
     }
 
     // The encoders of a failed submission that did not complete, with their last signposts.
-    private static string DescribeEncoderStatus(nint error)
+    internal static string DescribeEncoderStatus(nint error)
     {
         if (!EncoderStatusEnabled || error == 0)
         {

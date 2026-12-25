@@ -605,7 +605,7 @@ internal sealed class MetalDeviceAddressTable
             Windows.Add(window);
         }
 
-        _index = MetalDeviceAddressIndex.Build(_cut.Entries);
+        _index = MetalDeviceAddressIndex.Build(_cut.Entries, MetalDeviceAddressIndex.ConfiguredGranules);
     }
 
     // Builds the table whole and compares what both translate. The guest may change a mapping between the two (the GPU

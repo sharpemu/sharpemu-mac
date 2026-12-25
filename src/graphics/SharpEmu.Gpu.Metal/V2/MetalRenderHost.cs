@@ -1676,8 +1676,11 @@ internal sealed partial class MetalRenderHost :
         _keepWarmSubmissions++;
     }
 
-    /// <summary>Recorded work stores into this guest range.</summary>
-    public void NoteGuestMemoryWrite(ulong address, ulong size, MetalGpuWriteOrigin origin)
+    /// <summary>
+    /// Recorded work stores into this guest range; <paramref name="exact"/> keeps the write apart from those that touch it
+    /// (<see cref="MetalGpuWriteRanges.Note"/>).
+    /// </summary>
+    public void NoteGuestMemoryWrite(ulong address, ulong size, MetalGpuWriteOrigin origin, bool exact = false)
     {
         // A command-processor transfer encoded now (COPY_DATA, DMA_DATA, a fill, a GDS or statistics copy into guest
         // memory) is a store a later label must not reach the CPU ahead of (CpuOrderedLabels). Shader stores keep the
@@ -1687,12 +1690,12 @@ internal sealed partial class MetalRenderHost :
             _storesAwaitCpuBarrier = true;
         }
 
-        NoteHeldCopyWrite(address, size, origin);
+        NoteHeldCopyWrite(address, size, origin, exact);
     }
 
     // NoteGuestMemoryWrite for a copy recorded into the held list (or landed with it): the landing sets the CPU-order
     // flag for it, in stream order with the labels of its batch.
-    private void NoteHeldCopyWrite(ulong address, ulong size, MetalGpuWriteOrigin origin)
+    private void NoteHeldCopyWrite(ulong address, ulong size, MetalGpuWriteOrigin origin, bool exact = false)
     {
         // Recorded after any pending command-processor bytes there, so it is what a read
         // of them has to see from now on, whenever it lands.
@@ -1702,14 +1705,14 @@ internal sealed partial class MetalRenderHost :
             _labelOverlay.ForgetRecordedWrite(address, size);
         }
 
-        NoteGuestMemoryWriteBeyondOverlays(address, size, origin);
+        NoteGuestMemoryWriteBeyondOverlays(address, size, origin, exact);
     }
 
     /// <summary>
     /// <see cref="NoteGuestMemoryWrite"/> without the two overlays, for a caller that has forgotten the
     /// bytes it wrote itself and notes a run that also spans bytes it did not write.
     /// </summary>
-    public void NoteGuestMemoryWriteBeyondOverlays(ulong address, ulong size, MetalGpuWriteOrigin origin)
+    public void NoteGuestMemoryWriteBeyondOverlays(ulong address, ulong size, MetalGpuWriteOrigin origin, bool exact = false)
     {
         using (var stagedScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.WriteNoteStaged))
         {
@@ -1760,7 +1763,7 @@ internal sealed partial class MetalRenderHost :
             _recentWriterNext = (_recentWriterNext + 1) % _recentWriters.Length;
         }
 
-        var sequence = _gpuWrites.Note(address, size, serial, origin);
+        var sequence = _gpuWrites.Note(address, size, serial, origin, exact);
         if (ReadTraced(address, Math.Max(size, 1)))
         {
             TraceRecordedWrite(address, size, origin, serial);
@@ -2308,9 +2311,11 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
+        // Whatever writes the source is recorded by now, so its bytes are the ones the copy will read, or are not known yet.
+        var captured = CaptureCopySource(destination, source, size);
         if (TryCopyInComputeEncoder(destination, source, size))
         {
-            NoteCopyRecorded(destination, size);
+            NoteCopyRecorded(destination, size, in captured);
             return;
         }
 
@@ -2357,7 +2362,7 @@ internal sealed partial class MetalRenderHost :
             context.ProfileEncoded($"copy bytes=0x{size:X}");
         }
 
-        NoteCopyRecorded(destination, size);
+        NoteCopyRecorded(destination, size, in captured);
     }
 
     // SHARPEMU_METAL_V2_HOST_COPY_PENDING_SOURCE=1 copies on the host even when recorded work

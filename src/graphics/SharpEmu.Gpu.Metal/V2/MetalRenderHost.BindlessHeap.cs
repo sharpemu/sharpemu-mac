@@ -1609,6 +1609,15 @@ internal sealed partial class MetalRenderHost
     private static readonly bool DeferredHeapPublish =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_HEAP_DEFERRED_PUBLISH") != "0";
 
+    // SHARPEMU_METAL_V2_HEAP_DECLARED_RESIDENT=0 leaves the heap textures some pass writes to their encoders' declarations
+    // alone, as before (CountHeapEntry).
+    private static readonly bool HeapDeclaredResident =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_HEAP_DECLARED_RESIDENT") != "0";
+
+    /// <summary>Tests: how many textures the heap declares to its encoders, and how many of those are not resident.</summary>
+    internal (int Declared, int NotResident) HeapDeclaredResidencyForTest =>
+        (_heapDeclaredRefs.Count, _heapDeclaredRefs.Keys.Count(texture => BindlessResidency?.Holds(texture) != true));
+
     // Elements whose new handle waits for the command buffers committed before it was resolved, with the texture whose
     // handle the element still shows (0 for a null element).
     private readonly Dictionary<(int Slot, uint Index), (HeapEntry Entry, ulong ResourceId, ulong PublishAfter, nint Shown)> _heapPendingPublish = new();
@@ -1709,6 +1718,11 @@ internal sealed partial class MetalRenderHost
         _heapDeclaredRefs[texture] = count + 1;
         if (count == 0)
         {
+            if (HeapDeclaredResident)
+            {
+                BindlessResidency?.Add(texture);
+            }
+
             MetalNative.Send(texture, SelRetain);
             _heapDeclaredSetChanged = true;
             _heapTextureSetChanged = true;
@@ -1995,9 +2009,14 @@ internal sealed partial class MetalRenderHost
                 MetalNative.Send(texture, SelRetain);
                 _heapDeclaredSetChanged = true;
             }
-            else
+
+            // Declared textures are resident as well. An encoder is only told of the textures the heap names when it is
+            // recorded, while a handle can reach the element table later, under an earlier encoder of the same command
+            // buffer (PublishHeapImage waits for the command buffers before this one, not for the encoders in it): read
+            // there, a texture that was only declared to the encoders after it is a GPU page fault.
+            if (!declared || HeapDeclaredResident)
             {
-                residency!.Add(texture);
+                residency?.Add(texture);
             }
         }
     }

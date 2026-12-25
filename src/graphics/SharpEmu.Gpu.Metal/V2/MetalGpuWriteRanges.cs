@@ -112,6 +112,9 @@ internal sealed class MetalGpuWriteRanges
         // The write-fence value signalled after every write this record covers, or zero when
         // only the end of its command buffer says it landed (MetalRenderHost.WriteFences).
         public ulong Fence;
+
+        // One write alone, by its own range (Note's exact): no other write is taken into it.
+        public bool Exact;
     }
 
     private Record[] _records = new Record[64];
@@ -336,11 +339,16 @@ internal sealed class MetalGpuWriteRanges
     /// Recorded work in <paramref name="serial"/> stores into this range. Returns the
     /// write's sequence (see <see cref="LatestSequence"/>), or zero when nothing was recorded.
     /// </summary>
+    /// <param name="exact">Keeps the write in a record of its own. Writes that touch share one record otherwise, and with
+    /// it the newest one's sequence: a copy into a constant table that ends where a buffer some dispatch writes begins would
+    /// no longer read as the table's last write, which is what lets a read of it be answered without waiting
+    /// (MetalRenderHost.CopyReads.cs).</param>
     public ulong Note(
         ulong address,
         ulong size,
         ulong serial,
-        MetalGpuWriteOrigin origin = MetalGpuWriteOrigin.StorageBuffer)
+        MetalGpuWriteOrigin origin = MetalGpuWriteOrigin.StorageBuffer,
+        bool exact = false)
     {
         // Every write as recorded, before any folding (SHARPEMU_DIAG_FRAME_OVERLAP=1).
         if (SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled)
@@ -375,7 +383,8 @@ internal sealed class MetalGpuWriteRanges
             for (var index = _count - 1; index >= 0 && index >= _count - 8; index--)
             {
                 ref var candidate = ref _records[index];
-                if (candidate.Serial != serial || candidate.End < address || candidate.Start > end)
+                if (candidate.Serial != serial || candidate.End < address || candidate.Start > end ||
+                    ((exact || candidate.Exact) && !(exact && candidate.Exact && candidate.Start == address && candidate.End == end)))
                 {
                     continue;
                 }
@@ -408,7 +417,7 @@ internal sealed class MetalGpuWriteRanges
                 }
             }
 
-            _records[_count++] = new Record { Start = address, End = end, Serial = serial, Sequence = sequence, Origin = origin };
+            _records[_count++] = new Record { Start = address, End = end, Serial = serial, Sequence = sequence, Origin = origin, Exact = exact };
             CountRecordBuckets(address, end, 1);
             _recordsByOrigin[(int)origin]++;
             WidenBounds(address, end);
@@ -1720,6 +1729,7 @@ internal sealed class MetalGpuWriteRanges
 
                 last.Sequence = Math.Max(last.Sequence, current.Sequence);
                 last.Fence = 0;
+                last.Exact = false;
 
                 last.End = Math.Max(last.End, current.End);
                 folded[^1] = last;

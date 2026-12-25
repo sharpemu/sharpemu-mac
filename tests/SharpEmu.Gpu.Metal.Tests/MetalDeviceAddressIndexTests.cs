@@ -49,6 +49,41 @@ public sealed class MetalDeviceAddressIndexTests
         }
     }
 
+    // SHARPEMU_METAL_V2_DA_INDEX_GRANULES: a finer index names the same entry for every page and leaves less to search.
+    [Theory]
+    [InlineData(1 << 16)]
+    [InlineData(1 << 18)]
+    public void AFinerIndexFindsTheSameEntriesInFewerSteps(int granules)
+    {
+        var entries = Table(new Random(7), 20000, 60_000_000UL);
+        var coarse = MetalDeviceAddressIndex.Build(entries);
+        var fine = MetalDeviceAddressIndex.Build(entries, granules);
+        Assert.True(fine[1] <= granules && fine[1] > coarse[1]);
+        long coarseWidth = 0, fineWidth = 0;
+        foreach (var (first, pages, _) in entries)
+        {
+            foreach (var page in new[] { first - 1, first, first + pages - 1, first + pages })
+            {
+                var expected = MetalDeviceAddressIndex.UpperBound(entries, [], page);
+                Assert.Equal(expected, MetalDeviceAddressIndex.UpperBound(entries, coarse, page));
+                Assert.Equal(expected, MetalDeviceAddressIndex.UpperBound(entries, fine, page));
+            }
+
+            coarseWidth += Width(coarse, first);
+            fineWidth += Width(fine, first);
+        }
+
+        Assert.True(fineWidth < coarseWidth, $"fine={fineWidth} coarse={coarseWidth}");
+        Assert.Contains("steps_mean=", MetalDeviceAddressIndex.DescribeWalks(entries, [.. entries.Select(static entry => entry.FirstPage)], granules));
+        Assert.Equal("none", MetalDeviceAddressIndex.DescribeWalks([], [1UL], granules));
+
+        static long Width(uint[] index, ulong page)
+        {
+            var granule = (int)((page >> (int)index[0]) - (((ulong)index[3] << 32) | index[2]));
+            return index[MetalDeviceAddressIndex.HeaderDwords + (granule * 2) + 1] - index[MetalDeviceAddressIndex.HeaderDwords + (granule * 2)];
+        }
+    }
+
     [Fact]
     public void ADuplicateFirstPageResolvesLikeTheFullSearch()
     {

@@ -636,6 +636,8 @@ internal sealed partial class MetalRenderHost
 
         public int Count => _members.Count;
 
+        public bool Holds(nint texture) => _members.Contains(texture);
+
         /// <summary>The next <see cref="PruneIfDue"/> prunes (its interval has passed).</summary>
         public bool PruneDue => Stopwatch.GetTimestamp() - _lastPrune >= PruneIntervalTicks;
 
