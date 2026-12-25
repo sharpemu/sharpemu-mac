@@ -109,6 +109,17 @@ internal static partial class CorpusCommand
                 return false;
             }
 
+            // SHARPEMU_CORPUS_LIST_OUT=<dir>: each record's instructions by pc, translated or not, for aiming
+            // SHARPEMU_MSL_PC_PROBE.
+            if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_LIST_OUT") is { Length: > 0 } listDirectory)
+            {
+                Directory.CreateDirectory(listDirectory);
+                File.WriteAllLines(Path.Combine(listDirectory, Path.GetFileNameWithoutExtension(file) + ".txt"),
+                    request.Program.Instructions.Select(instruction =>
+                        $"{instruction.Pc:X5} [{string.Join(" ", instruction.Words.Select(word => word.ToString("X8")))}] {instruction.Opcode} {string.Join(",", instruction.Destinations)} <- " +
+                        $"{string.Join(",", instruction.Sources)}{(instruction.Control is { } control ? " " + control : string.Empty)}"));
+            }
+
             if (request is null)
             {
                 return true;
@@ -179,16 +190,6 @@ internal static partial class CorpusCommand
             {
                 Directory.CreateDirectory(mslDirectory);
                 File.WriteAllText(Path.Combine(mslDirectory, Path.GetFileNameWithoutExtension(file) + ".metal"), shader.Source);
-            }
-
-            // SHARPEMU_CORPUS_LIST_OUT=<dir>: each record's instructions by pc, for aiming SHARPEMU_MSL_PC_PROBE.
-            if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_LIST_OUT") is { Length: > 0 } listDirectory)
-            {
-                Directory.CreateDirectory(listDirectory);
-                File.WriteAllLines(Path.Combine(listDirectory, Path.GetFileNameWithoutExtension(file) + ".txt"),
-                    request.Program.Instructions.Select(instruction =>
-                        $"{instruction.Pc:X5} [{string.Join(" ", instruction.Words.Select(word => word.ToString("X8")))}] {instruction.Opcode} {string.Join(",", instruction.Destinations)} <- " +
-                        $"{string.Join(",", instruction.Sources)}{(instruction.Control is { } control ? " " + control : string.Empty)}"));
             }
 
             // SHARPEMU_CORPUS_PLAN_OUT=<dir>: each record's image plan - class, first use and descriptor source - for

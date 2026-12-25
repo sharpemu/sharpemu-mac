@@ -615,6 +615,7 @@ public sealed class Gen5ManualInterpolationTests
     {
         Same,
         Opposite,
+        BeforeAnotherWrite,
         AfterAnotherWrite,
         InALoopWithTheWrite,
     }
@@ -623,6 +624,8 @@ public sealed class Gen5ManualInterpolationTests
     // if (s8 >= 0) v20 = 0; ... if (s8 >= 0) read v20: v20 held a first phase, which only the other way leaves there.
     [InlineData(SecondTest.Same, true)]
     [InlineData(SecondTest.Opposite, false)]
+    // s8 is reused only after both, and tested again.
+    [InlineData(SecondTest.BeforeAnotherWrite, true)]
     // s8 is another number by then.
     [InlineData(SecondTest.AfterAnotherWrite, false)]
     [InlineData(SecondTest.InALoopWithTheWrite, false)]
@@ -642,6 +645,8 @@ public sealed class Gen5ManualInterpolationTests
             ReadHalf(0x2C, 21, 20, high: false),
             Branch(0x34, "SCbranchVccz", second == SecondTest.InALoopWithTheWrite ? 0x10u : 0x38u),
             ReadHalf(0x38, 24, 22, high: false),
+            Sop1(0x40, "SMovB32", second == SecondTest.BeforeAnotherWrite ? 8u : 11u, 10),
+            CompareScalar(0x44),
             Export(21), Export(24) with { Pc = 0xFF08 },
         ];
         var plan = AnalyzeSmooth(instructions, out var reason);
@@ -651,6 +656,117 @@ public sealed class Gen5ManualInterpolationTests
         {
             Assert.Equal(0x08u, Assert.Single(plan!.Rewrites).Pc);
         }
+    }
+
+    [Theory]
+    [InlineData(9u, true)]
+    // v21 is read where s8 >= 0, and was only written where s9 >= 0.
+    [InlineData(8u, false)]
+    public void TwoConditionsTestedTwice_AreTakenApartOneInTheOther(uint lastTested, bool expectPlan)
+    {
+        var plan = AnalyzeSmooth(
+        [
+            HalfPhase(0x00, "VInterpP1llF16", 20, 0, high: false),
+            HalfPhase(0x08, "VInterpP1llF16", 21, 0, high: false),
+            HalfPhase(0x10, "VInterpP2F16", 22, 1, high: false, V(20)),
+            HalfPhase(0x18, "VInterpP2F16", 23, 1, high: false, V(21)),
+            CompareScalar(0x20),
+            Branch(0x24, "SCbranchScc0", 0x2C),
+            Vop1(0x28, "VMovB32", 20, Inline(128)),
+            CompareScalar(0x2C, 9),
+            Branch(0x30, "SCbranchScc0", 0x38),
+            Vop1(0x34, "VMovB32", 21, Inline(128)),
+            CompareScalar(0x38),
+            Branch(0x3C, "SCbranchScc0", 0x48),
+            ReadHalf(0x40, 24, 20, high: false),
+            CompareScalar(0x48, lastTested),
+            Branch(0x4C, "SCbranchScc0", 0x58),
+            ReadHalf(0x50, 25, 21, high: false),
+            ReadHalf(0x58, 26, 22, high: false),
+            ReadHalf(0x60, 27, 23, high: false),
+            Export(24), Export(25) with { Pc = 0xFF08 }, Export(26) with { Pc = 0xFF10 }, Export(27) with { Pc = 0xFF18 },
+        ], out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+        if (expectPlan)
+        {
+            Assert.Equal([0x10u, 0x18u], plan!.Rewrites.Select(static rewrite => rewrite.Pc));
+            Assert.Equal(1u, plan.UnreadAttributes);
+        }
+    }
+
+    [Theory]
+    // The f16 result is v20's low half; the high one keeps the first phase's.
+    [InlineData("VCmpGeF16", 6u, true)]
+    [InlineData("VCmpGeF16", 4u, true)]
+    [InlineData("VCmpGeF16", 5u, false)]
+    [InlineData("VCmpGeF32", 6u, false)]
+    public void AnF16OperandOfAnSdwaDword_IsItsLowHalf(string opcode, uint select, bool expectPlan)
+    {
+        var plan = AnalyzeSmooth(
+        [
+            HalfPhase(0x00, "VInterpP1llF16", 20, 0, high: false),
+            HalfPhase(0x08, "VInterpP2F16", 20, 1, high: false, V(20)),
+            new(0x10, Gen5ShaderEncoding.Vopc, opcode, [0], [Gen5Operand.Scalar(8), V(20)], [],
+                new Gen5SdwaControl(6, 0, 6, select, false, false, 0, 0, 0, false, 6)),
+            ReadHalf(0x18, 21, 20, high: false),
+            Export(21),
+        ], out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+    }
+
+    [Theory]
+    // Whole quads hold the lanes of s2, saved just before them; not all of s0, saved before the if.
+    [InlineData(2u, true)]
+    [InlineData(0u, false)]
+    public void AMaskSavedBeforeWholeQuads_IsInsideThem(uint restored, bool expectPlan)
+    {
+        var plan = AnalyzeSmooth(
+        [
+            HalfPhase(0x00, "VInterpP1llF16", 20, 0, high: false),
+            HalfPhase(0x08, "VInterpP2F16", 22, 1, high: false, V(20)),
+            SaveExec(0x10),
+            Sop1(0x14, "SMovB64", 2, 126),
+            Sop1(0x18, "SWqmB64", 126, 126),
+            Vop1(0x1C, "VMovB32", 20, Inline(128)),
+            Sop1(0x20, "SMovB64", 126, restored),
+            ReadHalf(0x24, 21, 20, high: false),
+            ReadHalf(0x2C, 24, 22, high: false),
+            Export(21), Export(24) with { Pc = 0xFF08 },
+        ], out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+    }
+
+    [Theory]
+    [InlineData("VCosF32", true)]
+    // Writes EXEC only, though its SDWA encoding names VCC.
+    [InlineData("VCmpxNltF32", true)]
+    [InlineData("VCmpNltF32", false)]
+    [InlineData("VAddCoU32", false)]
+    [InlineData("VSubCoCiU32", false)]
+    public void ExecSavedInVcc_LastsUntilVccIsWritten(string opcode, bool expectPlan)
+    {
+        Gen5ShaderInstruction between = opcode.StartsWith("VCmp", StringComparison.Ordinal)
+            ? new(0x1C, Gen5ShaderEncoding.Vopc, opcode, [0], [V(30), Gen5Operand.Scalar(8)], [],
+                new Gen5SdwaControl(6, 0, 6, 6, false, false, 0, 0, 0, false, 106))
+            : opcode == "VCosF32" ? Vop1(0x1C, opcode, 31, V(30)) : Vop2(0x1C, opcode, 31, V(30), V(30));
+        var plan = AnalyzeSmooth(
+        [
+            HalfPhase(0x00, "VInterpP1llF16", 20, 0, high: false),
+            HalfPhase(0x08, "VInterpP2F16", 22, 1, high: false, V(20)),
+            SaveExec(0x10),
+            Sop1(0x14, "SMovB64", 106, 126),
+            Vop1(0x18, "VMovB32", 20, Inline(128)),
+            between,
+            Sop1(0x24, "SMovB64", 126, 106),
+            ReadHalf(0x28, 21, 20, high: false),
+            ReadHalf(0x30, 24, 22, high: false),
+            Export(21), Export(24) with { Pc = 0xFF08 },
+        ], out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
     }
 
     [Theory]
@@ -1003,9 +1119,9 @@ public sealed class Gen5ManualInterpolationTests
     private static Gen5ShaderInstruction Compare(uint pc) =>
         new(pc, Gen5ShaderEncoding.Vopc, "VCmpxLtF32", [0], [Inline(128), V(20)], [], null);
 
-    // s_cmp_ge_i32 s8, 0.
-    private static Gen5ShaderInstruction CompareScalar(uint pc) =>
-        new(pc, Gen5ShaderEncoding.Sopc, "SCmpGeI32", [0], [Gen5Operand.Scalar(8), Inline(128)], [], null);
+    // s_cmp_ge_i32 s[register], 0.
+    private static Gen5ShaderInstruction CompareScalar(uint pc, uint register = 8) =>
+        new(pc, Gen5ShaderEncoding.Sopc, "SCmpGeI32", [0], [Gen5Operand.Scalar(register), Inline(128)], [], null);
 
     private static Gen5ShaderInstruction Branch(uint pc, string opcode, uint target) =>
         new(pc, Gen5ShaderEncoding.Sopp, opcode, [(ushort)((int)(target - pc - 4) / 4)], [], [], null);

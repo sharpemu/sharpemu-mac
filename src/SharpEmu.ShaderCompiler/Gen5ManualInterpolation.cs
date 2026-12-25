@@ -127,7 +127,11 @@ public static class Gen5ManualInterpolation
     /// <summary>The perspective (SAMPLE, CENTER, CENTROID and the pull model) and the linear bits of SPI_PS_INPUT_ADDR.</summary>
     public const uint PerspectiveInputs = 0x0F, LinearInputs = 0x70;
 
-    private sealed class PlanFailure(string reason) : Exception(reason);
+    private sealed class PlanFailure(string reason, uint? pc = null) : Exception(reason)
+    {
+        // The instruction that has no plan, where it is one.
+        public uint? Pc => pc;
+    }
 
     /// <summary>The plan for a pixel program, or null with the reason it reads per-vertex values.</summary>
     /// <param name="controls">SPI_PS_INPUT_CNTL per input slot (OFFSET is the param).</param>
@@ -184,11 +188,11 @@ public static class Gen5ManualInterpolation
             var unread = 0u;
             if (attributes != 0)
             {
-                Analysis Create(uint[] locations, (ScalarCondition, bool)? condition) =>
-                    new(program, locations, attributes, customInterpolationMask, inputAddress, wave32, condition);
-                analysis = AnalyzeByCondition(program, condition => Create(locations, condition), out var split);
+                Analysis Create(uint[] locations, (ScalarCondition, bool)[] conditions) =>
+                    new(program, locations, attributes, customInterpolationMask, inputAddress, wave32, conditions);
+                analysis = AnalyzeByConditions(program, conditions => Create(locations, conditions), out var split);
                 rewrites = [.. analysis.Rewrites];
-                unread = UnreadAttributes(program, locations, attributes, unfed => AnalyzeSplit(condition => Create(unfed, condition), split));
+                unread = UnreadAttributes(program, locations, attributes, unfed => AnalyzeSplit(conditions => Create(unfed, conditions), split, []));
             }
 
             var barycentrics = rewrites.Select(rewrite => (Rewrite: rewrite, Barycentric: analysis!.BarycentricOf(rewrite)))
@@ -230,43 +234,72 @@ public static class Gen5ManualInterpolation
         }
     }
 
-    // The analysis of the program, or where that has no plan, of the two programs it is by one condition that holds or not for
-    // the whole wave: code that writes a register where the condition holds, and reads it later where it holds, looks to the
-    // joins between like a mixture of the register's values.
-    private static Analysis AnalyzeByCondition(Gen5ShaderProgram program, Func<(ScalarCondition, bool)?, Analysis> create,
-        out ScalarCondition? split)
-    {
-        split = null;
-        PlanFailure failure;
-        try
-        {
-            return AnalyzeSplit(create, null);
-        }
-        catch (PlanFailure exception)
-        {
-            failure = exception;
-        }
+    // A program taken apart by a condition that holds or not for the whole wave, and each half by another where it has to be.
+    private sealed record ConditionSplit(ScalarCondition Condition, ConditionSplit? Holds, ConditionSplit? Fails);
 
-        foreach (var condition in RepeatedConditions(program))
+    // The runs of the analysis one program may take (each a few tens of ms on the largest).
+    private const int MaxConditionRuns = 32;
+
+    // The analysis of the program, or where that has no plan, of the two programs it is by one condition: code that writes a
+    // register where the condition holds, and reads it later where it holds, looks to the joins between like a mixture of the
+    // register's values. The conditions around the read without a plan come first; a half without a plan is split again.
+    private static Analysis AnalyzeByConditions(Gen5ShaderProgram program, Func<(ScalarCondition, bool)[], Analysis> create,
+        out ConditionSplit? split)
+    {
+        var runs = 0;
+        List<(ScalarCondition Condition, List<(uint First, uint End)> Guarded)>? repeated = null;
+
+        (Analysis Analysis, ConditionSplit? Split) Resolve((ScalarCondition Condition, bool Holds)[] assumed)
         {
+            PlanFailure failure;
             try
             {
-                var analysis = AnalyzeSplit(create, condition);
-                split = condition;
-                return analysis;
+                runs++;
+                return (create(assumed).Run(), null);
             }
-            catch (PlanFailure)
+            catch (PlanFailure exception)
             {
-                // The next one; the first failure names the program's own.
+                failure = exception;
             }
+
+            repeated ??= RepeatedConditions(program);
+            // The tightest region around the read first. Without one around it, whatever the program tests most.
+            var around = repeated.Select(entry => (entry.Condition, Size: entry.Guarded
+                    .Where(region => failure.Pc > region.First && failure.Pc < region.End)
+                    .Select(static region => region.End - region.First).DefaultIfEmpty(uint.MaxValue).Min()))
+                .Where(entry => assumed.All(taken => taken.Condition != entry.Condition))
+                .OrderBy(static entry => entry.Size).ToArray();
+            foreach (var (condition, size) in around)
+            {
+                if (runs + 2 > MaxConditionRuns || size == uint.MaxValue && assumed.Length != 0)
+                {
+                    break;
+                }
+
+                try
+                {
+                    var holds = Resolve([.. assumed, (condition, true)]);
+                    var fails = Resolve([.. assumed, (condition, false)]);
+                    return (holds.Analysis.Join(fails.Analysis), new ConditionSplit(condition, holds.Split, fails.Split));
+                }
+                catch (PlanFailure)
+                {
+                    // The next one; the first failure names the program's own.
+                }
+            }
+
+            throw failure;
         }
 
-        throw failure;
+        (var analysis, split) = Resolve([]);
+        return analysis;
     }
 
-    private static Analysis AnalyzeSplit(Func<(ScalarCondition, bool)?, Analysis> create, ScalarCondition? split) => split is { } condition
-        ? create((condition, true)).Run().Join(create((condition, false)).Run())
-        : create(null).Run();
+    private static Analysis AnalyzeSplit(
+        Func<(ScalarCondition, bool)[], Analysis> create, ConditionSplit? split, (ScalarCondition, bool)[] assumed) => split is null
+        ? create(assumed).Run()
+        : AnalyzeSplit(create, split.Holds, [.. assumed, (split.Condition, true)])
+            .Join(AnalyzeSplit(create, split.Fails, [.. assumed, (split.Condition, false)]));
 
     // The slots of the plan whose param nothing reads but the interpolations it replaces: the same analysis still has a plan
     // when vertex 0's value counts as a vertex value too (Unfed), so none of it reaches anything else. All of them together
@@ -326,31 +359,50 @@ public static class Gen5ManualInterpolation
             .Aggregate(0u, static (mask, attribute) => mask | (1u << attribute));
     }
 
-    // A scalar compare: the opcode and its operands.
-    private readonly record struct ScalarCondition(string Opcode, Gen5Operand Left, Gen5Operand Right)
+    // A scalar compare, at the instructions First to Last: all of its kind there have the same result.
+    private readonly record struct ScalarCondition(string Opcode, Gen5Operand Left, Gen5Operand Right, uint First, uint Last)
     {
         public static ScalarCondition? Of(Gen5ShaderInstruction instruction) =>
             instruction.Encoding == Gen5ShaderEncoding.Sopc && instruction.Opcode.StartsWith("SCmp", StringComparison.Ordinal) &&
             instruction.Opcode.EndsWith("32", StringComparison.Ordinal) && instruction.Sources is [var left, var right]
-                ? new ScalarCondition(instruction.Opcode, left, right)
+                ? new ScalarCondition(instruction.Opcode, left, right, instruction.Pc, instruction.Pc)
                 : null;
+
+        public bool Includes(ScalarCondition other) =>
+            other.First >= First && other.Last <= Last && this with { First = other.First, Last = other.Last } == other;
     }
 
-    // The conditions the program computes more than once, always with the same result: their registers have one write at
-    // most, which every path to a later instruction runs, and runs once.
-    private static IEnumerable<ScalarCondition> RepeatedConditions(Gen5ShaderProgram program)
+    // The conditions the program computes more than once, always with the same result, most often tested first, with the
+    // code that only runs when the condition holds, or only when it does not. All compares of one find the same write of
+    // each of its registers (or none), which runs once.
+    private static List<(ScalarCondition Condition, List<(uint First, uint End)> Guarded)> RepeatedConditions(Gen5ShaderProgram program)
     {
         var instructions = program.Instructions;
         var branches = new List<(uint Pc, uint Target)>();
+        var writes = new Dictionary<uint, List<uint>>();
         foreach (var instruction in instructions)
         {
             if (Gen5IrBranchResolver.Instance.TryGetBranchTarget(instruction, out var target))
             {
                 branches.Add((instruction.Pc, target));
             }
+
+            foreach (var (register, count) in ScalarWrites(instruction, maskRegisters: 2))
+            {
+                for (var offset = 0u; offset < count; offset++)
+                {
+                    if (!writes.TryGetValue(register + offset, out var of))
+                    {
+                        writes.Add(register + offset, of = []);
+                    }
+
+                    of.Add(instruction.Pc);
+                }
+            }
         }
 
-        bool IsFixed(Gen5Operand operand, uint firstRead)
+        // Whether the compares from first to last find one value of the operand, however often they run.
+        bool IsFixed(Gen5Operand operand, uint first, uint last)
         {
             if (operand.Kind is Gen5OperandKind.EncodedConstant or Gen5OperandKind.LiteralConstant)
             {
@@ -362,19 +414,81 @@ public static class Gen5ManualInterpolation
                 return false;
             }
 
-            var writes = instructions.Where(instruction => ScalarWrites(instruction, maskRegisters: 2)
-                .Any(write => operand.Value >= write.Register && operand.Value < write.Register + write.Count)).Take(2).ToArray();
-            return writes.Length == 0 || writes.Length == 1 && writes[0].Pc < firstRead && !branches.Any(branch =>
-                branch.Pc < writes[0].Pc ? branch.Target > writes[0].Pc : branch.Target <= writes[0].Pc);
+            if (!writes.TryGetValue(operand.Value, out var of))
+            {
+                return true;
+            }
+
+            if (of.Any(pc => pc >= first && pc <= last))
+            {
+                return false;
+            }
+
+            // The only ways to the compares lead through the write (or the start of the program), which no loop repeats.
+            var before = of.Where(pc => pc < first).Select(static pc => (uint?)pc).Max();
+            return !branches.Any(branch =>
+                branch.Target <= last && (before is null || branch.Target > before) && (branch.Pc > last || branch.Pc < (before ?? 0)) ||
+                before is not null && branch.Pc >= before && branch.Target <= before);
         }
 
-        return instructions.Select(static instruction => (Condition: ScalarCondition.Of(instruction), instruction.Pc))
+        var found = new List<(ScalarCondition Condition, int Count, List<(uint, uint)> Guarded)>();
+        foreach (var group in instructions.Select(static (instruction, index) => (Condition: ScalarCondition.Of(instruction), Index: index))
             .Where(static compare => compare.Condition is not null)
-            .GroupBy(static compare => compare.Condition!.Value, static compare => compare.Pc)
-            .Where(group => group.Count() > 1 && IsFixed(group.Key.Left, group.Min()) && IsFixed(group.Key.Right, group.Min()))
-            .OrderByDescending(static group => group.Count())
-            .Take(8)
-            .Select(static group => group.Key);
+            .GroupBy(static compare => compare.Condition!.Value with { First = 0, Last = 0 }))
+        {
+            var compares = group.Select(static compare => compare.Index).ToArray();
+            for (var start = 0; start < compares.Length;)
+            {
+                var first = instructions[compares[start]].Pc;
+                var end = start + 1;
+                while (end < compares.Length && IsFixed(group.Key.Left, first, instructions[compares[end]].Pc) &&
+                    IsFixed(group.Key.Right, first, instructions[compares[end]].Pc))
+                {
+                    end++;
+                }
+
+                if (end - start > 1)
+                {
+                    found.Add((group.Key with { First = first, Last = instructions[compares[end - 1]].Pc }, end - start,
+                        [.. compares[start..end].SelectMany(index => GuardedBy(instructions, index))]));
+                }
+
+                start = end;
+            }
+        }
+
+        return [.. found.OrderByDescending(static entry => entry.Count).Take(8).Select(static entry => (entry.Condition, entry.Guarded))];
+    }
+
+    // The code a branch on the compare's SCC jumps over, and that of its else: from the instruction before it to its end.
+    private static IEnumerable<(uint First, uint End)> GuardedBy(IReadOnlyList<Gen5ShaderInstruction> instructions, int compare)
+    {
+        for (var index = compare + 1; index < instructions.Count; index++)
+        {
+            var instruction = instructions[index];
+            if (Gen5IrBranchResolver.Instance.TryGetBranchTarget(instruction, out var target))
+            {
+                if (instruction.Opcode is not ("SCbranchScc0" or "SCbranchScc1") || target <= instruction.Pc)
+                {
+                    yield break;
+                }
+
+                yield return (instruction.Pc, target);
+                var last = instructions.LastOrDefault(before => before.Pc < target);
+                if (last is not null && last.Pc > instruction.Pc && Gen5IrBranchResolver.IsUnconditionalBranch(last) &&
+                    Gen5IrBranchResolver.Instance.TryGetBranchTarget(last, out var end) && end > target)
+                {
+                    yield return (last.Pc, end);
+                }
+
+                yield break;
+            }
+
+            if (Gen5ReadOrderAnalysis.WritesScc(instruction) || Gen5IrBranchResolver.IsTerminator(instruction))
+            {
+                yield break;
+            }
+        }
     }
 
     // The SGPR ranges an instruction may write, but for EXEC. Every listed register is written; a 64-bit scalar result also
@@ -382,7 +496,9 @@ public static class Gen5ManualInterpolation
     private static IEnumerable<(uint Register, uint Count)> ScalarWrites(Gen5ShaderInstruction instruction, uint maskRegisters)
     {
         var opcode = instruction.Opcode;
-        var scalarDestination = instruction.Control switch
+        // A V_CMPX writes EXEC only, whatever SGPR its encoding names.
+        var exchanges = opcode.StartsWith("VCmpx", StringComparison.Ordinal);
+        var scalarDestination = exchanges ? null : instruction.Control switch
         {
             Gen5Vop3Control control => control.ScalarDestination,
             Gen5SdwaControl control => control.ScalarDestination,
@@ -393,10 +509,10 @@ public static class Gen5ManualInterpolation
             yield return (mask, maskRegisters);
         }
         else if (opcode.StartsWith('V') &&
-            (opcode.StartsWith("VCmp", StringComparison.Ordinal) && !opcode.StartsWith("VCmpx", StringComparison.Ordinal) ||
-             opcode.Contains("Co", StringComparison.Ordinal)))
+            (opcode.StartsWith("VCmp", StringComparison.Ordinal) && !exchanges ||
+             opcode.EndsWith("CoU32", StringComparison.Ordinal) || opcode.EndsWith("CoCiU32", StringComparison.Ordinal)))
         {
-            // VOPC compares and the VOP2 carry forms write VCC without listing it.
+            // VOPC compares and the VOP2 carry forms write VCC without listing it (V_COS_F32 is none).
             yield return (106, maskRegisters);
         }
 
@@ -774,15 +890,15 @@ public static class Gen5ManualInterpolation
         private readonly uint _custom;
         private readonly uint _inputAddress;
         private readonly bool _wave32;
-        // A condition of the program and what it is taken to be.
-        private readonly (ScalarCondition Condition, bool Holds)? _assumed;
+        // Conditions of the program and what they are taken to be.
+        private readonly (ScalarCondition Condition, bool Holds)[] _assumed;
         private readonly IReadOnlySet<uint> _execFullPcs;
         private readonly Dictionary<(uint Pc, uint Register), int> _barycentrics = [];
         private readonly HashSet<uint> _reached = [];
         private List<Gen5InterpolationRewrite>? _rewrites;
 
         public Analysis(Gen5ShaderProgram program, uint[] locations, uint attributes, uint custom, uint inputAddress, bool wave32,
-            (ScalarCondition Condition, bool Holds)? assumed)
+            (ScalarCondition Condition, bool Holds)[] assumed)
         {
             _assumed = assumed;
             _program = program;
@@ -1209,9 +1325,11 @@ public static class Gen5ManualInterpolation
             {
                 TransferCore(instruction, state);
             }
-            catch (PlanFailure failure) when (!failure.Message.Contains(" at 0x", StringComparison.Ordinal))
+            catch (PlanFailure failure)
             {
-                throw new PlanFailure($"{failure.Message} at 0x{instruction.Pc:X} {instruction.Opcode}");
+                throw new PlanFailure(failure.Message.Contains(" at 0x", StringComparison.Ordinal)
+                    ? failure.Message
+                    : $"{failure.Message} at 0x{instruction.Pc:X} {instruction.Opcode}", instruction.Pc);
             }
         }
 
@@ -1246,13 +1364,19 @@ public static class Gen5ManualInterpolation
                 TransferOther(instruction, state);
             }
 
-            if (_assumed is { } assumed && ScalarCondition.Of(instruction) == assumed.Condition)
-            {
-                state.Condition = assumed.Holds;
-            }
-            else if (Gen5ReadOrderAnalysis.WritesScc(instruction))
+            if (Gen5ReadOrderAnalysis.WritesScc(instruction))
             {
                 state.Condition = null;
+                if (_assumed.Length != 0 && ScalarCondition.Of(instruction) is { } compared)
+                {
+                    foreach (var (condition, holds) in _assumed)
+                    {
+                        if (condition.Includes(compared))
+                        {
+                            state.Condition = holds;
+                        }
+                    }
+                }
             }
 
             TransferScalars(instruction, state);
@@ -2083,12 +2207,16 @@ public static class Gen5ManualInterpolation
             switch (instruction.Control)
             {
                 case Gen5SdwaControl sdwa:
-                    return index switch
+                {
+                    var selected = index switch
                     {
                         0 => SelectBytes(sdwa.Source0Select),
                         1 => SelectBytes(sdwa.Source1Select),
                         _ => 0xFu,
                     };
+                    // A 16-bit operand takes the low half of the DWORD select.
+                    return selected == 0xFu && index < 2 && SourceIs16Bit(instruction, index) ? 0x3u : selected;
+                }
                 case Gen5Vop3pControl packed when index < 3:
                 {
                     var low = (packed.OpSelMask & (1u << index)) != 0;
@@ -2350,9 +2478,22 @@ public static class Gen5ManualInterpolation
                     case "SAnd":
                         within = Union(Containing(0), Containing(1));
                         break;
-                    case "SWqm" when instruction.Sources[0] is { Kind: Gen5OperandKind.ScalarRegister, Value: < 126 } quad:
-                        var known = Fact(0) ?? new ExecFact(-1, []);
-                        state.Facts[quad.Value] = known with { Within = Union(known.Within, [epoch]) };
+                    case "SWqm" when instruction.Sources[0] is { Kind: Gen5OperandKind.ScalarRegister, Value: <= 126 } quad:
+                        // Whole quads hold the source and every mask inside it, such as the copy of EXEC taken just before.
+                        if (quad.Value != 126)
+                        {
+                            state.Facts[quad.Value] ??= new ExecFact(-1, []);
+                        }
+
+                        for (var register = 0; register < ScalarCount; register++)
+                        {
+                            if (state.Facts[register] is { } known &&
+                                (register == quad.Value || Fact(0) is { Exact: >= 0 } source && known.Containing.Contains(source.Exact)))
+                            {
+                                state.Facts[register] = known with { Within = Union(known.Within, [epoch]) };
+                            }
+                        }
+
                         break;
                 }
             }
