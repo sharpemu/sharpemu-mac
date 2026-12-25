@@ -59,7 +59,20 @@ public sealed class RemoteGpuBackend : IGuestGpuBackend
     public IGuestCompiledShader GetDepthOnlyFragmentShader() =>
         throw new NotSupportedException("Shaders live in the GPU process.");
 
-    public void HideSplashScreen() => SendControl(GpuSplitControl.HideSplashScreen);
+    // The GPU process holds the splash screen while its shader prewarm runs. In one process the guest's call waits for it
+    // there (sceSystemServiceHideSplashScreen, which the stall watchdog knows as an expected wait); the control message
+    // alone returned at once, so the guest ran on into GPU work the held process could not take and spun without an
+    // import until the watchdog ended the run. So the call also waits here, asking the GPU process whether it still holds.
+    public void HideSplashScreen()
+    {
+        SendControl(GpuSplitControl.HideSplashScreen);
+        while (_session.IsAlive && !HostSessionControl.IsShutdownRequested &&
+            _session.Call(GpuRemoteSyncOpcode.Query, new QueryRequest { Which = (uint)GpuSplitQuery.SplashHold },
+                out QueryResponse response, SplitGpuSession.CallNanoseconds) && response.A != 0)
+        {
+            Thread.Sleep(100);
+        }
+    }
 
     public void Submit(byte[] bgraFrame, uint width, uint height)
     {
@@ -141,6 +154,7 @@ public sealed class RemoteGpuBackend : IGuestGpuBackend
             SubmissionId = submissionId,
             ViewLogSequence = _session.ViewLogSequence,
             SentClockLow = TransportStats.Enabled ? TransportStats.ClockLow | 1 : 0,
+            RegionVersion = SharpEmu.Libs.Kernel.KernelMemoryCompatExports.RegionVersion,
         };
         var writer = _session.Writer;
         lock (writer.Gate)

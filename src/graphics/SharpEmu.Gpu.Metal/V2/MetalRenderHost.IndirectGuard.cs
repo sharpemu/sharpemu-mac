@@ -421,14 +421,14 @@ internal sealed partial class MetalRenderHost
     private static readonly nint SelBufferGpuAddress = MetalNative.Selector("gpuAddress");
 
     private nint DrawGuardPipeline() =>
-        _drawGuardPipeline != 0 ? _drawGuardPipeline : _drawGuardPipeline = BuildGuardPipeline(DrawGuardFunction, render: true);
+        _drawGuardPipeline != 0 ? _drawGuardPipeline : _drawGuardPipeline = BuildGuardPipeline(IndirectGuardSource, DrawGuardFunction, render: true);
 
     private nint DispatchGuardPipeline() =>
         _dispatchGuardPipeline != 0
             ? _dispatchGuardPipeline
-            : _dispatchGuardPipeline = BuildGuardPipeline(DispatchGuardFunction, render: false);
+            : _dispatchGuardPipeline = BuildGuardPipeline(IndirectGuardSource, DispatchGuardFunction, render: false);
 
-    private nint BuildGuardPipeline(string functionName, bool render)
+    private nint BuildGuardPipeline(string source, string functionName, bool render)
     {
         var pool = MetalNative.objc_autoreleasePoolPush();
         try
@@ -438,7 +438,7 @@ internal sealed partial class MetalRenderHost
             MetalNative.ApplyMslCompileOptions(options);
             nint error = 0;
             var library = MetalNative.Send(
-                _device, MetalNative.Selector("newLibraryWithSource:options:error:"), MetalNative.NsString(IndirectGuardSource), options, ref error);
+                _device, MetalNative.Selector("newLibraryWithSource:options:error:"), MetalNative.NsString(source), options, ref error);
             MetalNative.SendVoid(options, SelRelease);
             if (library == 0)
             {

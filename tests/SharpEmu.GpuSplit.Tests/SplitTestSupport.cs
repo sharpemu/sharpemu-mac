@@ -367,6 +367,11 @@ internal sealed class RecordingBackend : IGuestGpuBackend
 
     public void HideSplashScreen() => Calls.Enqueue("hide-splash");
 
+    // What HoldsAtSplashScreen answers: a test sets it to stand for a shader prewarm holding the guest.
+    public volatile bool Holding;
+
+    public bool HoldsAtSplashScreen => Holding;
+
     public void Submit(byte[] bgraFrame, uint width, uint height)
     {
         Calls.Enqueue($"frame {width}x{height} {bgraFrame.Length}");

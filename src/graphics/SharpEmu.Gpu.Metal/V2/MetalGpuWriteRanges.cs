@@ -133,6 +133,52 @@ internal sealed class MetalGpuWriteRanges
     // A write whose destination range is not known: every read waits for it.
     private ulong _unboundedSerial;
     private ulong _unboundedSequence;
+
+    // Stores with no evaluated range that can still only land inside a known reach (MetalWriteReach): each entry the
+    // newest serial writing through that reach. Replaced whole on change (never written in place), so a reader off the
+    // worker that took the array keeps a consistent one. Past MaxReaches they fold into the plain unbounded serial.
+    private (ulong Serial, MetalWriteReach Reach)[] _reaches = [];
+    private const int MaxReaches = 16;
+
+    private static ulong ReachPending((ulong Serial, MetalWriteReach Reach)[] reaches, ulong start, ulong end, ulong completed)
+    {
+        var found = 0UL;
+        foreach (var (serial, reach) in reaches)
+        {
+            if (serial > completed && serial > found && reach.Overlaps(start, end))
+            {
+                found = serial;
+            }
+        }
+
+        return found;
+    }
+
+    private static bool ReachSince((ulong Serial, MetalWriteReach Reach)[] reaches, ulong start, ulong end, ulong serial)
+    {
+        foreach (var entry in reaches)
+        {
+            if (entry.Serial >= serial && entry.Reach.Overlaps(start, end))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ReachCovers((ulong Serial, MetalWriteReach Reach)[] reaches, ulong start, ulong end)
+    {
+        foreach (var entry in reaches)
+        {
+            if (entry.Reach.Overlaps(start, end))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
     private ulong _retiredSerial;
     private ulong _sequence;
     private long _recorded;
@@ -144,7 +190,7 @@ internal sealed class MetalGpuWriteRanges
 
     public long Folds => _folds;
 
-    public bool IsEmpty => _count == 0 && _labelCount == 0 && _unboundedSerial == 0;
+    public bool IsEmpty => _count == 0 && _labelCount == 0 && _unboundedSerial == 0 && _reaches.Length == 0;
 
     /// <summary>
     /// Changes whenever a write is recorded or the records are cleared; retiring completed
@@ -170,6 +216,8 @@ internal sealed class MetalGpuWriteRanges
     // before the write as current (MetalRenderHost.IsConcurrentResolveStillCurrent); the log still has it (LoggedWriteSince).
     private const int WriteLogLength = 4096;
     private readonly (ulong Version, ulong Start, ulong End)[] _writeLog = new (ulong, ulong, ulong)[WriteLogLength];
+    // A slot's reach when it logs a reach-bounded write (its range is then all of memory, narrowed by the reach).
+    private readonly MetalWriteReach?[] _writeLogReach = new MetalWriteReach?[WriteLogLength];
     private long _writeLogCount;
 
     // Every write logged at a version above this one is still in the log.
@@ -184,8 +232,9 @@ internal sealed class MetalGpuWriteRanges
         private set => Volatile.Write(ref _writeLogVersion, value);
     }
 
-    private void LogWrite(ulong start, ulong end)
+    private void LogWrite(ulong start, ulong end, MetalWriteReach? reach = null)
     {
+        _writeLogReach[(int)(_writeLogCount % WriteLogLength)] = reach;
         ref var slot = ref _writeLog[(int)(_writeLogCount % WriteLogLength)];
         if (_writeLogCount >= WriteLogLength)
         {
@@ -246,7 +295,8 @@ internal sealed class MetalGpuWriteRanges
                 break;
             }
 
-            if (entry.Start < end && address < entry.End)
+            if (entry.Start < end && address < entry.End &&
+                (_writeLogReach[(int)(index % WriteLogLength)] is not { } reach || reach.Overlaps(address, end)))
             {
                 return true;
             }
@@ -446,7 +496,7 @@ internal sealed class MetalGpuWriteRanges
             return false;
         }
 
-        if (_unboundedSerial >= serial)
+        if (_unboundedSerial >= serial || ReachSince(_reaches, address, address + size, serial))
         {
             return true;
         }
@@ -546,6 +596,98 @@ internal sealed class MetalGpuWriteRanges
     /// <summary>How many records each host path contributed since startup.</summary>
     public long RecordsFrom(MetalGpuWriteOrigin origin) => _recordsByOrigin[(int)origin];
 
+    // SHARPEMU_METAL_V2_PROTECTED_READS=0 turns off answering reads of bytes no shader may store to (UnboundedCannotReach).
+    private static readonly bool ProtectedReadsEnabled =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_PROTECTED_READS") != "0";
+
+    private const int MaxUnboundedRegionVersions = 64;
+
+    // The guest mapping table's version when each pending store without a known destination was submitted (the oldest
+    // of a serial's), by serial in recording order. Replaced, never changed, and only inside a mutation, so the snapshot
+    // readers see one consistent array under the mutation stamp.
+    private (ulong Serial, long Version)[] _unboundedRegionVersions = [];
+
+    /// <summary>Reads <see cref="PendingSerial"/> answered past a pending unbounded write (UnboundedCannotReach).</summary>
+    public long ProtectedReads { get; set; }
+
+    // Inside a mutation.
+    private void NoteUnboundedRegionVersion(ulong serial, long version)
+    {
+        var versions = _unboundedRegionVersions;
+        if (serial == 0 || serial <= _retiredSerial)
+        {
+            return;
+        }
+
+        if (versions.Length != 0 && versions[^1].Serial >= serial)
+        {
+            if (version < versions[^1].Version)
+            {
+                var updated = ((ulong Serial, long Version)[])versions.Clone();
+                updated[^1] = (versions[^1].Serial, version);
+                _unboundedRegionVersions = updated;
+            }
+
+            return;
+        }
+
+        if (versions.Length == MaxUnboundedRegionVersions)
+        {
+            // The two oldest become one: retired with the newer serial, asked about with the older version.
+            var merged = new (ulong Serial, long Version)[versions.Length];
+            merged[0] = (versions[1].Serial, Math.Min(versions[0].Version, versions[1].Version));
+            Array.Copy(versions, 2, merged, 1, versions.Length - 2);
+            merged[^1] = (serial, version);
+            _unboundedRegionVersions = merged;
+            return;
+        }
+
+        _unboundedRegionVersions = [.. versions, (serial, version)];
+    }
+
+    // Inside a mutation: the versions of retired serials go.
+    private void RetireUnboundedRegionVersions(ulong completed)
+    {
+        var versions = _unboundedRegionVersions;
+        var retired = 0;
+        while (retired < versions.Length && versions[retired].Serial <= completed)
+        {
+            retired++;
+        }
+
+        if (retired != 0)
+        {
+            _unboundedRegionVersions = versions[retired..];
+        }
+    }
+
+    /// <summary>
+    /// Whether every pending store without a known destination (unbounded or within a reach) cannot have reached
+    /// [address, address + size): the guest's protections keep every shader store out of those bytes and have since the
+    /// oldest of those stores was submitted (KernelMemoryCompatExports.MayGpuWriteSince); on hardware such a store would
+    /// have faulted, not landed. A pending store with no submission version recorded (version 0) is asked about from the
+    /// start of the journal. Safe on any thread (the array is immutable; the snapshot readers check the stamp after).
+    /// </summary>
+    private bool UnboundedCannotReach(ulong address, ulong size, ulong completed)
+    {
+        if (!ProtectedReadsEnabled)
+        {
+            return false;
+        }
+
+        var oldest = long.MaxValue;
+        foreach (var entry in _unboundedRegionVersions)
+        {
+            if (entry.Serial > completed)
+            {
+                oldest = Math.Min(oldest, entry.Version);
+            }
+        }
+
+        return oldest != long.MaxValue &&
+            !SharpEmu.Libs.Kernel.GpuWriteProtection.MayGpuWriteSince(address, size, oldest);
+    }
+
     /// <summary>The record the last <see cref="PendingSerial"/> call matched.</summary>
     public (ulong Start, ulong End, ulong Serial, MetalGpuWriteOrigin Origin) LastMatch { get; private set; }
 
@@ -554,7 +696,7 @@ internal sealed class MetalGpuWriteRanges
     /// Every later read waits for it, so this is the shape of the old global flag and
     /// is only recorded when a write really has no known destination.
     /// </summary>
-    public void NoteUnbounded(ulong serial)
+    public void NoteUnbounded(ulong serial, long regionVersion = 0)
     {
         if (SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled)
         {
@@ -570,6 +712,9 @@ internal sealed class MetalGpuWriteRanges
         try
         {
             MutationProbeForTest?.Invoke();
+            Version++;
+            LogWrite(0, ulong.MaxValue);
+            NoteUnboundedRegionVersion(serial, regionVersion);
             if (serial != 0 && serial > _retiredSerial && serial >= _unboundedSerial)
             {
                 _unboundedSequence = ++_sequence;
@@ -589,6 +734,72 @@ internal sealed class MetalGpuWriteRanges
             EndMutation();
         }
     }
+
+    /// <summary>
+    /// <see cref="NoteUnbounded"/> for a store that can only land inside <paramref name="reach"/>: a read of bytes
+    /// outside it does not wait for <paramref name="serial"/>. Everything else treats it as unbounded would - the
+    /// sequence it takes, the bounded writes it does not hide (a bounded record is kept, unlike under a plain unbounded
+    /// write) - except that the reads it answers are only those it can reach.
+    /// </summary>
+    public void NoteReachUnbounded(ulong serial, MetalWriteReach reach, long regionVersion = 0)
+    {
+        if (serial == 0)
+        {
+            return;
+        }
+
+        BeginMutation();
+        try
+        {
+            Version++;
+            LogWrite(0, ulong.MaxValue, reach);
+            NoteUnboundedRegionVersion(serial, regionVersion);
+            if (serial > _retiredSerial)
+            {
+                _unboundedSequence = ++_sequence;
+            }
+
+            _recordsByOrigin[(int)MetalGpuWriteOrigin.Unbounded]++;
+            for (var index = 0; index < _reaches.Length; index++)
+            {
+                if (ReferenceEquals(_reaches[index].Reach, reach))
+                {
+                    if (serial > _reaches[index].Serial)
+                    {
+                        var updated = (((ulong Serial, MetalWriteReach Reach)[])_reaches.Clone());
+                        updated[index] = (serial, reach);
+                        _reaches = updated;
+                    }
+
+                    return;
+                }
+            }
+
+            if (_reaches.Length == MaxReaches)
+            {
+                // Too many distinct reaches pending: they all become one plain unbounded write.
+                var newest = serial;
+                foreach (var entry in _reaches)
+                {
+                    newest = Math.Max(newest, entry.Serial);
+                }
+
+                _unboundedSerial = Math.Max(_unboundedSerial, newest);
+                _reaches = [];
+                ReachesFolded++;
+                return;
+            }
+
+            _reaches = [.. _reaches, (serial, reach)];
+        }
+        finally
+        {
+            EndMutation();
+        }
+    }
+
+    /// <summary>Times the pending reaches outnumbered <see cref="MaxReaches"/> and became a plain unbounded write.</summary>
+    public long ReachesFolded { get; private set; }
 
     /// <summary>
     /// The serial a read of this range must wait for, or zero when the bytes are not
@@ -662,6 +873,15 @@ internal sealed class MetalGpuWriteRanges
         {
             var end = address + size;
             var found = includeUnbounded && _unboundedSerial > completed ? _unboundedSerial : 0;
+            if (includeUnbounded)
+            {
+                found = Math.Max(found, ReachPending(_reaches, address, end, completed));
+                if (found != 0 && UnboundedCannotReach(address, size, completed))
+                {
+                    found = 0;
+                }
+            }
+
             var records = _records;
             // The hashed counts let a query no record or label can reach skip the walks; they
             // change only inside a mutation, which the check below rejects the read over.
@@ -724,7 +944,8 @@ internal sealed class MetalGpuWriteRanges
         try
         {
             var end = line + LineBytes;
-            if (_unboundedSerial > completed)
+            if ((_unboundedSerial > completed || ReachPending(_reaches, line, end, completed) != 0) &&
+                !UnboundedCannotReach(line, LineBytes, completed))
             {
                 mask = ulong.MaxValue;
             }
@@ -792,7 +1013,7 @@ internal sealed class MetalGpuWriteRanges
         try
         {
             var end = address + size;
-            var found = _unboundedSerial != 0 ? _unboundedSequence : 0;
+            var found = _unboundedSerial != 0 || ReachCovers(_reaches, address, end) ? _unboundedSequence : 0;
             var records = _records;
             var count = Volatile.Read(ref _wideRecordCount) == 0 &&
                 !HashedMayCover(_bucketHashCounts, address >> RecordBucketShift, (end - 1) >> RecordBucketShift, MaxRecordBucketLookups)
@@ -841,7 +1062,7 @@ internal sealed class MetalGpuWriteRanges
         }
 
         var end = address + size;
-        var found = _unboundedSerial > completed ? _unboundedSerial : 0;
+        var found = Math.Max(_unboundedSerial > completed ? _unboundedSerial : 0, ReachPending(_reaches, address, end, completed));
         for (var index = 0; index < _count; index++)
         {
             ref var record = ref _records[index];
@@ -970,6 +1191,7 @@ internal sealed class MetalGpuWriteRanges
 
     public bool MayCover(ulong address, ulong size) =>
         _unboundedSerial != 0 ||
+        (_reaches.Length != 0 && size != 0 && address <= ulong.MaxValue - size && ReachCovers(_reaches, address, address + size)) ||
         ((_count != 0 || _labelCount != 0) && size != 0 && address < _boundsEnd && _boundsStart < address + size);
 
     public ulong PendingSerial(ulong address, ulong size, ulong completed)
@@ -981,12 +1203,20 @@ internal sealed class MetalGpuWriteRanges
         }
 
         var end = address + size;
-        var pending = _unboundedSerial > completed ? _unboundedSerial : 0;
+        var pending = Math.Max(_unboundedSerial > completed ? _unboundedSerial : 0, ReachPending(_reaches, address, end, completed));
+        var protectedRead = pending != 0 && UnboundedCannotReach(address, size, completed);
+        if (protectedRead)
+        {
+            // No store without a known destination can have reached these bytes: only the bounded records answer.
+            pending = 0;
+            ProtectedReads++;
+        }
+
         if (pending != 0)
         {
             LastMatch = (0, ulong.MaxValue, pending, MetalGpuWriteOrigin.Unbounded);
         }
-        else if (CleanMemoEnabled && TryAnswerCleanGranules(address, end))
+        else if (!protectedRead && CleanMemoEnabled && TryAnswerCleanGranules(address, end))
         {
             return 0;
         }
@@ -1051,7 +1281,8 @@ internal sealed class MetalGpuWriteRanges
     /// </summary>
     public ulong WriteFence(ulong address, ulong size, ulong serial)
     {
-        if (size == 0 || serial == 0 || address > ulong.MaxValue - size || _unboundedSerial >= serial)
+        if (size == 0 || serial == 0 || address > ulong.MaxValue - size || _unboundedSerial >= serial ||
+            ReachSince(_reaches, address, address + size, serial))
         {
             return 0;
         }
@@ -1103,7 +1334,7 @@ internal sealed class MetalGpuWriteRanges
             return false;
         }
 
-        if (_unboundedSerial > completed)
+        if (_unboundedSerial > completed || ReachPending(_reaches, address, address + sliceSize * count, completed) != 0)
         {
             pending.Fill(true);
             return true;
@@ -1160,7 +1391,7 @@ internal sealed class MetalGpuWriteRanges
         }
 
         var end = address + size;
-        var latest = _unboundedSerial != 0 ? _unboundedSequence : 0;
+        var latest = _unboundedSerial != 0 || ReachCovers(_reaches, address, end) ? _unboundedSequence : 0;
         var records = RecordsMayCover(address, end) ? _count : 0;
         for (var index = 0; index < records; index++)
         {
@@ -1355,6 +1586,13 @@ internal sealed class MetalGpuWriteRanges
                 _unboundedSerial = 0;
             }
 
+            RetireUnboundedRegionVersions(completed);
+
+            if (_reaches.Length != 0 && _reaches.Any(entry => entry.Serial <= completed))
+            {
+                _reaches = _reaches.Where(entry => entry.Serial > completed).ToArray();
+            }
+
             var kept = 0;
             var start = ulong.MaxValue;
             var end = 0UL;
@@ -1424,6 +1662,8 @@ internal sealed class MetalGpuWriteRanges
             _labelPages.Clear();
             Array.Clear(_labelPageHashCounts);
             _unboundedSerial = 0;
+            _reaches = [];
+            _unboundedRegionVersions = [];
             _boundsStart = ulong.MaxValue;
             _boundsEnd = 0;
             if (completed > _retiredSerial)

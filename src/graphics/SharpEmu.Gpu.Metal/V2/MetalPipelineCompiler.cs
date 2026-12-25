@@ -97,6 +97,10 @@ internal sealed partial class MetalPipelineCompiler : IDisposable
 
     private static readonly nint SelRelease = MetalNative.Selector("release");
 
+    // SHARPEMU_METAL_SLOW_COMPILE_MS (default 20000): a pipeline build at least this long is logged with its label.
+    private static readonly double SlowCompileMilliseconds =
+        double.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_SLOW_COMPILE_MS"), out var slow) && slow > 0 ? slow : 20000;
+
     private readonly ConcurrentDictionary<object, Pending> _pending = new();
     private readonly BlockingCollection<Pending> _queue = new(new CompileQueue());
     private readonly MetalCompileThread[] _threads;
@@ -137,6 +141,22 @@ internal sealed partial class MetalPipelineCompiler : IDisposable
             $"{pair.Value.Label ?? pair.Key.ToString()} queued_ms={(now - pair.Value.StartedTicks) * 1000.0 / Stopwatch.Frequency:F0}" +
             (pair.Value.CompileTicks == 0 && Volatile.Read(ref pair.Value.Claimed) != 0 ? " building" : string.Empty));
         return $"n={waiting.Count} " + string.Join("; ", shown);
+    }
+
+    /// <summary>How long the oldest unfinished compile has been queued, in milliseconds (0 when none).</summary>
+    public double OldestInFlightMilliseconds()
+    {
+        var now = Stopwatch.GetTimestamp();
+        var oldest = 0L;
+        foreach (var pair in _pending)
+        {
+            if (!pair.Value.Work.IsCompleted && (oldest == 0 || pair.Value.StartedTicks < oldest))
+            {
+                oldest = pair.Value.StartedTicks;
+            }
+        }
+
+        return oldest == 0 ? 0 : (now - oldest) * 1000.0 / Stopwatch.Frequency;
     }
 
     /// <summary>How many compiles have been started, finished, and shared.</summary>
@@ -273,6 +293,27 @@ internal sealed partial class MetalPipelineCompiler : IDisposable
     /// faults: the caller asks TryTake again, which reports a failed compile the way it always does (a dispatch
     /// that waits on an abandoned speculative compile then starts its own instead of throwing here).
     /// </summary>
+    public bool BuildNowIfQueued(object key)
+    {
+        // A held Gate keeps every compile in flight, this one too: the caller waits for the compile threads as it did.
+        if (Gate is { IsSet: false } ||
+            !_pending.TryGetValue(key, out var pending) || Interlocked.CompareExchange(ref pending.Claimed, 1, 0) != 0)
+        {
+            return false;
+        }
+
+        Interlocked.Increment(ref _builtNow);
+        // The caller is the stream's worker, which cannot report while it builds: the watch names a long build as it runs.
+        using var watch = MetalCompileWatch.Begin($"the stream is building {pending.Label ?? "a pipeline"} itself");
+        Build(pending);
+        return true;
+    }
+
+    /// <summary>Compiles a waiting caller took from the queue and built itself (BuildNowIfQueued).</summary>
+    public long BuiltNow => Interlocked.Read(ref _builtNow);
+
+    private long _builtNow;
+
     public Task? Completion(object key) =>
         _pending.TryGetValue(key, out var pending)
             ? pending.Work.ContinueWith(static _ => { }, CancellationToken.None,
@@ -401,6 +442,15 @@ internal sealed partial class MetalPipelineCompiler : IDisposable
         }
 
         pending.CompileTicks = Stopwatch.GetTimestamp() - compileStarted;
+        // A compile long enough to hold a frame back names itself: which shader the stream waited behind.
+        var compileMs = pending.CompileTicks * 1000.0 / Stopwatch.Frequency;
+        if (compileMs >= SlowCompileMilliseconds)
+        {
+            Console.Error.WriteLine(
+                $"[METAL-V2][SLOW-COMPILE] {pending.Label ?? "pipeline"} build_ms={compileMs:F0} " +
+                $"queued_ms={(compileStarted - pending.StartedTicks) * 1000.0 / Stopwatch.Frequency:F0} " +
+                $"thread={Thread.CurrentThread.Name ?? Environment.CurrentManagedThreadId.ToString()}");
+        }
         Volatile.Write(ref pending.FinishedTicks, Stopwatch.GetTimestamp());
         Interlocked.Decrement(ref _running);
         if (failure is null)

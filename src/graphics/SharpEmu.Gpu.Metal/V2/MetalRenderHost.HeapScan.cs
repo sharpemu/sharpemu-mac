@@ -341,10 +341,12 @@ internal sealed partial class MetalRenderHost
         if (entry.Region is { } region && _heapRegionEntries.TryGetValue(region, out var entries))
         {
             entries.Order.Remove(entry);
+            RemoveFromHeapArray(entry);
         }
 
         _heapMarked[entry.Slot * (int)BindlessHeap.FeedbackWordsPerArray + (int)(entry.Index >> 5)] &= ~(1u << (int)(entry.Index & 31));
         // The element reads null again, and its class is that of what the other arrays hold at the index.
+        ForgetPendingHeapPublish(key);
         WriteHeapImage(entry.Slot, entry.Index, 0);
     }
 

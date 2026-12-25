@@ -138,6 +138,14 @@ internal sealed partial class MetalCachedImage : IDisposable
     /// </summary>
     public long BindingVersion;
 
+    /// <summary>Moves <see cref="BindingVersion"/>, and says so to whoever checks only what changed
+    /// (<see cref="MetalImageEpochs.NoteImageChanged"/>).</summary>
+    public void BumpBindingVersion()
+    {
+        BindingVersion++;
+        Epochs?.NoteImageChanged(this);
+    }
+
     /// <summary>
     /// The owner-list counts over this image's bytes when an alias sync last found no other image
     /// there, or -1 (MetalImageCache.SynchronizeAliases).
@@ -217,6 +225,7 @@ internal sealed partial class MetalCachedImage : IDisposable
     {
         ContentVersion = Interlocked.Increment(ref _contentCounter);
         DepthPlaneVersion = ContentVersion;
+        Epochs?.NoteImageChanged(this);
     }
 
     /// <summary>The single-copy record of the chunks this texture holds the guest copy of, or null.</summary>
@@ -234,7 +243,11 @@ internal sealed partial class MetalCachedImage : IDisposable
     public long DepthPlaneVersion { get; private set; }
 
     // Only the stencil plane is about to change; what the depth plane holds stays as it is.
-    private void NoteStencilChanged() => ContentVersion = Interlocked.Increment(ref _contentCounter);
+    private void NoteStencilChanged()
+    {
+        ContentVersion = Interlocked.Increment(ref _contentCounter);
+        Epochs?.NoteImageChanged(this);
+    }
 
     /// <summary>The stencil plane alone was reloaded from guest memory: a stencil change, the depth plane as it was.</summary>
     public void NoteStencilReloaded() => NoteStencilChanged();
@@ -546,7 +559,7 @@ internal sealed partial class MetalCachedImage : IDisposable
         _windowLinearView = false;
         MarkCpuDirty(MetalImageDirtyCause.Invalidated);
         NoteContentChanged();
-        BindingVersion++;
+        BumpBindingVersion();
         Epochs?.NoteShapeChanged();
         return retired;
     }
@@ -581,7 +594,7 @@ internal sealed partial class MetalCachedImage : IDisposable
         SetResidentLevels(firstLevel, start, end);
         MarkCpuDirty(MetalImageDirtyCause.Invalidated);
         NoteContentChanged();
-        BindingVersion++;
+        BumpBindingVersion();
         Epochs?.NoteShapeChanged();
         return retired;
     }
@@ -609,7 +622,7 @@ internal sealed partial class MetalCachedImage : IDisposable
         Shape = shape;
         Sparse = null;
         NoteContentChanged();
-        BindingVersion++;
+        BumpBindingVersion();
         Epochs?.NoteShapeChanged();
         return retired;
     }
@@ -880,7 +893,7 @@ internal sealed partial class MetalCachedImage : IDisposable
         Span<(ulong Start, ulong End)> runs = stackalloc (ulong, ulong)[MaxRuns + 1];
         var count = SubtractRun(NoiseRuns, start, end, runs);
         SetNoise(runs, count);
-        BindingVersion++;
+        BumpBindingVersion();
         Epochs?.NoteBindingChanged();
     }
 
@@ -889,7 +902,7 @@ internal sealed partial class MetalCachedImage : IDisposable
         if (count > MaxRuns)
         {
             count = DropShortest(runs[..count]);
-            BindingVersion++;
+            BumpBindingVersion();
             Epochs?.NoteBindingChanged();
         }
 
@@ -1007,7 +1020,7 @@ internal sealed partial class MetalCachedImage : IDisposable
     /// </summary>
     public void NoteWindowWrittenByGpu(bool held = true)
     {
-        BindingVersion++;
+        BumpBindingVersion();
         if (held)
         {
             Epochs?.NoteBindingChanged();
@@ -1052,7 +1065,7 @@ internal sealed partial class MetalCachedImage : IDisposable
             _stale[0] = (start, end);
             _staleCount = 1;
             _cpuDirty = true;
-            BindingVersion++;
+            BumpBindingVersion();
             Epochs?.NoteBindingChanged();
             return;
         }
@@ -1080,7 +1093,7 @@ internal sealed partial class MetalCachedImage : IDisposable
             RunStats?.NoteSets(count);
         }
 
-        BindingVersion++;
+        BumpBindingVersion();
         Epochs?.NoteBindingChanged();
     }
 
@@ -1133,7 +1146,7 @@ internal sealed partial class MetalCachedImage : IDisposable
         DeviceCopiedSinceRefresh = false;
         if (wasDirty)
         {
-            BindingVersion++;
+            BumpBindingVersion();
             Epochs?.NoteBindingChanged();
         }
     }
@@ -1189,7 +1202,7 @@ internal sealed partial class MetalCachedImage : IDisposable
             runs[..count].CopyTo(_stale);
             _staleCount = count;
             RunStats?.NoteSets(count);
-            BindingVersion++;
+            BumpBindingVersion();
             Epochs?.NoteBindingChanged();
             return;
         }
@@ -1217,7 +1230,7 @@ internal sealed partial class MetalCachedImage : IDisposable
         }
 
         _stale[0] = (dirtyStart, dirtyEnd);
-        BindingVersion++;
+        BumpBindingVersion();
         Epochs?.NoteBindingChanged();
     }
 
@@ -1341,12 +1354,12 @@ internal sealed partial class MetalCachedImage : IDisposable
         _wholeWriteSequence = GpuWriteSequence;
         if (!wasModified)
         {
-            BindingVersion++;
+            BumpBindingVersion();
             Epochs?.NoteGpuModified();
         }
         else if (wasDirty || wasPublished)
         {
-            BindingVersion++;
+            BumpBindingVersion();
             Epochs?.NoteBindingChanged();
         }
     }
@@ -1406,7 +1419,7 @@ internal sealed partial class MetalCachedImage : IDisposable
             _published[0] = (Math.Min(_published[0].Start, start), Math.Max(_published[0].End, end));
         }
 
-        BindingVersion++;
+        BumpBindingVersion();
         Epochs?.NoteBindingChanged();
     }
 
@@ -1450,7 +1463,7 @@ internal sealed partial class MetalCachedImage : IDisposable
 
         runs[..count].CopyTo(_published);
         _publishedCount = count;
-        BindingVersion++;
+        BumpBindingVersion();
         Epochs?.NoteBindingChanged();
     }
 
@@ -1462,7 +1475,7 @@ internal sealed partial class MetalCachedImage : IDisposable
         _publishedCount = 0;
         if (wasModified)
         {
-            BindingVersion++;
+            BumpBindingVersion();
             Epochs?.NoteBindingChanged();
         }
     }
@@ -1853,7 +1866,7 @@ internal sealed partial class MetalCachedImage : IDisposable
         Shape = shape;
         Sparse = null;
         NoteContentChanged();
-        BindingVersion++;
+        BumpBindingVersion();
         Epochs?.NoteShapeChanged();
     }
 

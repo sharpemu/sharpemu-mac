@@ -194,6 +194,7 @@ internal sealed partial class MetalRenderHost
             "dispatch-indirect-threads",
             WorkShape.Threads(entry.ThreadsPerThreadgroup));
         CommitAfterWrittenGuestViews();
+        EndWriteWatch("indirect-threads");
         return true;
     }
 

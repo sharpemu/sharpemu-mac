@@ -212,6 +212,9 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         public ulong LastUsedSerial;
         public long LastUsedAt;
 
+        // The last submission that bound one of its ranges again (NoteRingBound); 0 when none did since it was allocated from.
+        public ulong BoundSerial;
+
         // The submission that last used it took it while an earlier one still held it.
         public bool Inherited;
     }
@@ -326,6 +329,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         _pinnedWindows = new MetalWindowSet(_partition.IdLimit + 64);
 
         InitializeSingleCopyWindows(backing, singleCopy);
+        RegisterDiscardGuard();
         var mode = residencyMode ?? ResolveResidencyMode(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_RESIDENCY_SET"));
         _residencySet = mode == ResidencyMode.PerEncoder ? 0 : CreateResidencySet(device);
         // Without a queue set (=0, or no MTLResidencySet) everything is named per encoder.
@@ -689,6 +693,33 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     // argument buffers - cost the worker a clock read each.
     private long _submissionClock;
 
+    // A ring is kept through the submission after its last use: a draw prepared in one submission can be encoded in the
+    // next when a host wait flushes the first mid-preparation, and its argument buffer, push data and draw info are still
+    // ring ranges of the first. Trimming or recycling such a ring freed or overwrote them: one title bound a
+    // released 32 MiB ring as a mesh stage's argument buffer after FlushAndWaitForGpu completed the submission that
+    // allocated it (the driver's retain of the freed buffer was the objc_retain crash; caught by
+    // SHARPEMU_METAL_V2_BUFFER_LIVENESS). NoteRingBound extends it to a submission that binds such a range again.
+    private bool HeldByNextSubmission(RingBuffer ring) =>
+        Math.Max(ring.LastUsedSerial, ring.BoundSerial) + 1 >= _submissionSerial || ring.BoundSerial > _completedSerial;
+
+    /// <summary>A ring range was bound to the submission being recorded: its ring is that submission's too.</summary>
+    internal void NoteRingBound(nint buffer)
+    {
+        if (buffer == 0)
+        {
+            return;
+        }
+
+        foreach (var ring in _rings)
+        {
+            if (ring.Buffer == buffer)
+            {
+                ring.BoundSerial = Math.Max(ring.BoundSerial, _submissionSerial);
+                return;
+            }
+        }
+    }
+
     private void TrimIdleRings()
     {
         var now = RingClock();
@@ -703,7 +734,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         for (var index = 0; index < _rings.Count; index++)
         {
             var ring = _rings[index];
-            if (ring.LastUsedSerial > _completedSerial)
+            if (ring.LastUsedSerial > _completedSerial || HeldByNextSubmission(ring))
             {
                 continue;
             }
@@ -722,6 +753,8 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
             }
 
             RemoveResident(ring.Buffer);
+            MetalBufferLiveness.NoteRelease(ring.Buffer,
+                $"ring size=0x{ring.Size:X} last_used={ring.LastUsedSerial} completed={_completedSerial} recording={_submissionSerial}");
             MetalNative.SendVoid(ring.Buffer, SelRelease);
             _rings.RemoveAt(index--);
             Interlocked.Add(ref _ringBytes, -(long)ring.Size);
@@ -784,6 +817,8 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
             RemoveResident(window.Buffer);
         }
 
+        MetalBufferLiveness.NoteRelease(window.Buffer,
+            $"window 0x{window.Start:X}+0x{window.Size:X} last_used={window.LastUsedSerial} completed={_completedSerial} recording={_submissionSerial}");
         MetalNative.SendVoid(window.Buffer, SelRelease);
         window.Buffer = 0;
         _windowsReleased++;
@@ -1031,6 +1066,10 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     /// touched: the table is not a binding, and what a device-address encoder names is
     /// decided by the reach set.
     /// </summary>
+    /// <summary>The backing's mapping changes since a version (IGuestBackedSpace.TryCollectMappingChanges).</summary>
+    public bool TryCollectBackingChanges(long since, List<(ulong Address, ulong Size)> changes, out long now) =>
+        _backing.TryCollectMappingChanges(since, changes, out now);
+
     public bool TryResolveGranuleRun(
         ulong gpuVa, ulong size, ulong page, out ulong backingOffset, out ulong length, out int granule)
     {
@@ -1081,6 +1120,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
             (nuint)window.Size,
             Mtl.ResourceStorageModeShared | HazardTrackingMode,
             0);
+        MetalBufferLiveness.NoteCreated(buffer);
         if (buffer == 0)
         {
             throw GpuFatal.Fatal(
@@ -1786,7 +1826,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         for (var index = 0; index < _rings.Count; index++)
         {
             var candidate = _rings[index];
-            if (candidate.LastUsedSerial > _completedSerial || size > candidate.Size)
+            if (candidate.LastUsedSerial > _completedSerial || HeldByNextSubmission(candidate) || size > candidate.Size)
             {
                 continue;
             }
@@ -1996,6 +2036,8 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         {
             throw GpuFatal.Fatal($"A Metal buffer could not be created: label={label} size=0x{size:X}.");
         }
+
+        MetalBufferLiveness.NoteCreated(buffer);
 
         SetLabel(buffer, label);
         contents = MetalNative.Send(buffer, SelContents);
@@ -2267,6 +2309,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         }
 
         _disposed = true;
+        UnregisterDiscardGuard();
         foreach (var ring in _rings)
         {
             MetalNative.SendVoid(ring.Buffer, SelRelease);

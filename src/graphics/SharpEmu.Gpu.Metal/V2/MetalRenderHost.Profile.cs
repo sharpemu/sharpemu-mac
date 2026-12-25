@@ -80,6 +80,10 @@ internal sealed partial class MetalRenderHost
             PassProfileNoteEnd("profile-dispatch");
             EndComputeEncoder();
         }
+        else if (EncoderStatusSplit && kind.StartsWith("dispatch", StringComparison.Ordinal))
+        {
+            EndComputeEncoder();
+        }
 
         ProfileCommandBuffer(kind, entry.Profile ?? "stage=?", shape);
     }

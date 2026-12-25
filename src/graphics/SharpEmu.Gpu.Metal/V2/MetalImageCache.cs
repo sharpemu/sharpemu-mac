@@ -1799,14 +1799,30 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         return view;
     }
 
+    /// <summary>Why the last stamp was not taken, or the last reacquire refused (diagnostic counts; under the lock).</summary>
+    internal enum MemoRefusal : byte
+    {
+        None, Deferred, EmptyRange, DccRequest, NoTexture, DccImage, PageVersions, Aliases, Stencil, BindingVersion,
+        AliasVersion, DepthClears, Reshaped, Count,
+    }
+
+    internal MemoRefusal LastStampRefusal;
+    internal MemoRefusal LastReacquireRefusal;
+
     /// <summary>When a memoised sampled binding still holds; see <see cref="TryStampTextureLocked"/>.</summary>
     internal readonly record struct TextureMemoStamp(
         MetalCachedImage Image, long ImageVersion, ulong RangeStart, ulong RangeSize, long PageVersions, long StencilOwners,
         MetalCachedImage[]? Others = null, long OthersVersion = 0, long DepthClears = -1);
 
     // The images over the same bytes a memoised binding can stand beside: past this many the
-    // binding takes the full acquire every time.
-    private const int MaxMemoAliases = 8;
+    // binding takes the full acquire every time. One title's bindless heap textures sit over more than eight
+    // others (its pooled targets), and at eight nearly every one of their stale heap entries (~42k of ~43k a window) was
+    // refused a stamp and looked up in full each submission; checking a few dozen versions costs far less than that.
+    // SHARPEMU_METAL_V2_MEMO_MAX_ALIASES=<n> sets it (8 as before).
+    private static readonly int MaxMemoAliases =
+        int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_MEMO_MAX_ALIASES"), out var maxAliases) && maxAliases >= 0
+            ? maxAliases
+            : 64;
 
     // SHARPEMU_METAL_V2_ALIAS_MEMO=0 memoises only an image alone over its bytes, as before.
     private static readonly bool AliasMemoEnabled =
@@ -1828,7 +1844,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     /// <summary>The owner-list change counts over a request's bytes, read before its lookup.</summary>
     public long RequestPageVersions(in ImageRequest request) =>
-        _pageOwners.VersionSum(request.Description.Data.Address, request.Description.Data.Size);
+        _pageOwners.StampVersionSum(request.Description.Data.Address, request.Description.Data.Size);
 
     /// <summary>
     /// The stamp of a sampled binding just acquired, or null when it may not be memoised. No depth
@@ -1846,12 +1862,15 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     private TextureMemoStamp? TryStampTextureLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, long requestPagesBefore)
     {
         ref readonly var data = ref request.Description.Data;
-        if (_deferredRefreshes.Count != 0 || ImageDescription.IsEmptyRange(data) ||
-            request.Description.Metadata.Kind == MetadataKind.Dcc ||
-            _slots.TryGet(imageIdentifier) is not { } image || image.Texture == 0 ||
-            image.Description.Metadata.Kind == MetadataKind.Dcc ||
-            ImageDescription.IsEmptyRange(image.Description.Data) ||
-            _pageOwners.VersionSum(data.Address, data.Size) != requestPagesBefore)
+        LastStampRefusal = _deferredRefreshes.Count != 0 ? MemoRefusal.Deferred
+            : ImageDescription.IsEmptyRange(data) ? MemoRefusal.EmptyRange
+            : request.Description.Metadata.Kind == MetadataKind.Dcc ? MemoRefusal.DccRequest
+            : _slots.TryGet(imageIdentifier) is not { } found || found.Texture == 0 ? MemoRefusal.NoTexture
+            : found.Description.Metadata.Kind == MetadataKind.Dcc ? MemoRefusal.DccImage
+            : ImageDescription.IsEmptyRange(found.Description.Data) ? MemoRefusal.EmptyRange
+            : _pageOwners.StampVersionSum(data.Address, data.Size) != requestPagesBefore ? MemoRefusal.PageVersions
+            : MemoRefusal.None;
+        if (LastStampRefusal != MemoRefusal.None || _slots.TryGet(imageIdentifier) is not { } image)
         {
             return null;
         }
@@ -1869,24 +1888,22 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             if (!AliasMemoEnabled || _slots.TryGet(other) is not { } otherImage ||
                 (others ??= new List<MetalCachedImage>(2)).Count == MaxMemoAliases)
             {
+                LastStampRefusal = MemoRefusal.Aliases;
                 return null;
             }
 
             others.Add(otherImage);
         }
 
-        foreach (var ownerIdentifier in _stencilOwners)
+        if (StencilPlaneOver(start, end - start))
         {
-            if (_slots.TryGet(ownerIdentifier) is { } depth && depth.Description.HasStencil &&
-                GuestRangeOverlap.Bytes(depth.Description.Stencil.Address, depth.Description.Stencil.Size, start, end - start))
-            {
-                return null;
-            }
+            LastStampRefusal = MemoRefusal.Stencil;
+            return null;
         }
 
         var aliases = others?.ToArray();
         return new TextureMemoStamp(image, image.BindingVersion, start, end - start,
-            _pageOwners.VersionSum(start, end - start), _stencilOwnersVersion,
+            _pageOwners.StampVersionSum(start, end - start), _stencilOwnersVersion,
             aliases, aliases is null ? 0 : AliasVersion(image, aliases), SampledDepthClearStamp(image));
     }
 
@@ -1901,7 +1918,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         stamp.StencilOwners == Volatile.Read(ref _stencilOwnersVersion) &&
         (stamp.Others is null || AliasVersion(stamp.Image, stamp.Others) == stamp.OthersVersion) &&
         SampledDepthClearStampHolds(stamp.DepthClears) &&
-        (imageSetUnchanged || _pageOwners.VersionSum(stamp.RangeStart, stamp.RangeSize) == stamp.PageVersions);
+        (imageSetUnchanged || _pageOwners.StampVersionSum(stamp.RangeStart, stamp.RangeSize) == stamp.PageVersions);
 
     /// <summary>
     /// Whether a stamp still holds, read without the lock: a hint for skipping the lookup, which
@@ -1912,7 +1929,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         Volatile.Read(ref stamp.Image.BindingVersion) == stamp.ImageVersion &&
         (stamp.Others is null || AliasVersion(stamp.Image, stamp.Others) == stamp.OthersVersion) &&
         SampledDepthClearStampHolds(stamp.DepthClears) &&
-        _pageOwners.VersionSum(stamp.RangeStart, stamp.RangeSize) == stamp.PageVersions;
+        _pageOwners.StampVersionSum(stamp.RangeStart, stamp.RangeSize) == stamp.PageVersions;
 
     /// <summary>
     /// A window view reads (or a storage binding of one writes) guest memory in place, so guest memory is never newer
@@ -2080,16 +2097,66 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// </summary>
     internal SharpEmu.HLE.GpuMemory.RegionLock.Held HoldForReacquire() => _lock.Hold();
 
+    // Whether the stencil plane of a depth image lies over these bytes. Caller holds the lock.
+    private bool StencilPlaneOver(ulong start, ulong size)
+    {
+        foreach (var ownerIdentifier in _stencilOwners)
+        {
+            if (_slots.TryGet(ownerIdentifier) is { } depth && depth.Description.HasStencil &&
+                GuestRangeOverlap.Bytes(depth.Description.Stencil.Address, depth.Description.Stencil.Size, start, size))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The stamp for the stencil planes as they are now, when none of them lies over its bytes: one that came or went
+    /// elsewhere is no reason to look the binding up again. The caller holds the lock.
+    /// </summary>
+    internal bool TryRestampStencilHeld(in TextureMemoStamp stamp, out TextureMemoStamp restamped)
+    {
+        restamped = stamp with { StencilOwners = _stencilOwnersVersion };
+        return !StencilPlaneOver(stamp.RangeStart, stamp.RangeSize);
+    }
+
+    /// <summary>Moves with the stencil planes a stamp must not overlap (<see cref="TextureMemoStamp"/>).</summary>
+    internal long StencilOwnersVersion => Volatile.Read(ref _stencilOwnersVersion);
+
+    /// <summary>
+    /// Whether a change of the stamp's images is all that can end it while the image set and the stencil owners stay: not
+    /// when a pending depth clear can (<see cref="SampledDepthClearStampHolds"/>), or a write held over a window view.
+    /// </summary>
+    internal static bool EndsOnlyWithItsImages(in TextureMemoStamp stamp) =>
+        stamp.DepthClears < 0 && !stamp.Image.IsWindowLinearView;
+
+    /// <summary>The uses <see cref="TryReacquireTextureViewHeld"/> notes, for an image whose bindings all still hold. The
+    /// caller holds the lock.</summary>
+    internal void NoteTextureUseHeld(MetalCachedImage image)
+    {
+        TouchImage(image);
+        image.NoteUse(_owner.CurrentSerial);
+    }
+
     /// <summary><see cref="TryReacquireTextureView"/> for a caller that already holds the lock (<see cref="HoldForReacquire"/>).</summary>
-    internal bool TryReacquireTextureViewHeld(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, in TextureMemoStamp stamp)
+    /// <param name="deferredApart">The caller has seen that no waiting attachment is one of the stamp's images
+    /// (<see cref="DefersRefreshOfAny"/>).</param>
+    internal bool TryReacquireTextureViewHeld(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, in TextureMemoStamp stamp,
+        bool deferredApart = false)
     {
         var image = stamp.Image;
-        if (_deferredRefreshes.Count != 0 || !ReferenceEquals(_slots.TryGet(imageIdentifier), image) ||
-            image.BindingVersion != stamp.ImageVersion || _stencilOwnersVersion != stamp.StencilOwners ||
-            (stamp.Others is not null && AliasVersion(image, stamp.Others) != stamp.OthersVersion) ||
-            !SampledDepthClearStampHolds(stamp.DepthClears) ||
-            _pageOwners.VersionSum(stamp.RangeStart, stamp.RangeSize) != stamp.PageVersions ||
-            WindowViewOwesHeldWrites(image))
+        LastReacquireRefusal = _deferredRefreshes.Count != 0 && !deferredApart ? MemoRefusal.Deferred
+            : !ReferenceEquals(_slots.TryGet(imageIdentifier), image) ? MemoRefusal.NoTexture
+            : image.BindingVersion != stamp.ImageVersion ? MemoRefusal.BindingVersion
+            : _stencilOwnersVersion != stamp.StencilOwners ? MemoRefusal.Stencil
+            : stamp.Others is not null && AliasVersion(image, stamp.Others) != stamp.OthersVersion ? MemoRefusal.AliasVersion
+            : !SampledDepthClearStampHolds(stamp.DepthClears) ? MemoRefusal.DepthClears
+            : _pageOwners.StampVersionSum(stamp.RangeStart, stamp.RangeSize) != stamp.PageVersions ? MemoRefusal.PageVersions
+            : WindowViewOwesHeldWrites(image) ? MemoRefusal.Deferred
+            : MemoRefusal.None;
+        if (LastReacquireRefusal != MemoRefusal.None)
         {
             return false;
         }
@@ -2098,6 +2165,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         FitResidentLevelsLocked(image, in request.View);
         if (image.BindingVersion != stamp.ImageVersion)
         {
+            LastReacquireRefusal = MemoRefusal.Reshaped;
             return false;
         }
 
@@ -2280,7 +2348,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             RegisterDccMetadata(request.Description);
             if (changed)
             {
-                image.BindingVersion++;
+                image.BumpBindingVersion();
                 Epochs.NoteShapeChanged();
             }
         }
@@ -2454,7 +2522,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             RegisterHtileMetadata(request.Description);
             if (!MetalImageEpochs.SameMetadata(in before, in image.Description.Metadata))
             {
-                image.BindingVersion++;
+                image.BumpBindingVersion();
                 Epochs.NoteShapeChanged();
             }
         }
@@ -2470,7 +2538,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
             if (stencilMoved)
             {
-                image.BindingVersion++;
+                image.BumpBindingVersion();
                 // Another plane's memory is this image's now: the foreign-plane memos (NoForeignStencilVersion) of
                 // images over either plane are stale.
                 _stencilOwnersVersion++;

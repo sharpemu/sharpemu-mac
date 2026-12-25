@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler.Metal;
 using SharpEmu.ShaderCompiler.Resources;
@@ -20,6 +21,17 @@ internal interface IMetalGranuleRuns
 
     /// <summary>Changes whenever the windows are cut differently.</summary>
     long PartitionVersion { get; }
+
+    /// <summary>
+    /// The guest ranges whose backing may have changed since <paramref name="since"/> (a version an earlier call
+    /// returned), and the version now; false when that is unknown, so every run must be resolved again.
+    /// </summary>
+    bool TryCollectBackingChanges(long since, List<(ulong Address, ulong Size)> changes, out long now)
+    {
+        changes.Clear();
+        now = long.MinValue;
+        return false;
+    }
 
     /// <summary>
     /// The window holding a backing offset: its id, the offset it ends at, and the GPU
@@ -92,25 +104,81 @@ internal sealed class MetalDeviceAddressTable
     internal const ulong MaxGranule = 0x3FFF_FFFFUL;
     internal const ulong MaxTrapPage = 0x3FFF_FFFFUL;
 
-    private readonly List<(ulong FirstPage, ulong PageCount, ulong Offset, int Granule)> _runs = new();
-    private readonly List<(ulong FirstPage, ulong PageCount, ulong Base)> _entries = new();
-    private int[] _entryGranules = [];
-    private int[] _entryWindows = [];
+    // The entries in table order, each with its granule, its window and the first backing page of a trap entry (-1 for the
+    // others).
+    private sealed class Cut
+    {
+        public readonly List<(ulong FirstPage, ulong PageCount, ulong Base)> Entries = new();
+        public readonly List<int> Granules = new();
+        public readonly List<int> Windows = new();
+        public readonly List<long> TrapPages = new();
 
-    // The first backing page of each trap entry, -1 for the others.
-    private long[] _entryTrapPages = [];
+        public int Count => Entries.Count;
+
+        public void Clear()
+        {
+            Entries.Clear();
+            Granules.Clear();
+            Windows.Clear();
+            TrapPages.Clear();
+        }
+
+        public void Add((ulong FirstPage, ulong PageCount, ulong Base) entry, int granule, int window, long trapPage)
+        {
+            Entries.Add(entry);
+            Granules.Add(granule);
+            Windows.Add(window);
+            TrapPages.Add(trapPage);
+        }
+
+        public void AddRange(Cut other, int first, int end)
+        {
+            Entries.AddRange(CollectionsMarshal.AsSpan(other.Entries)[first..end]);
+            Granules.AddRange(CollectionsMarshal.AsSpan(other.Granules)[first..end]);
+            Windows.AddRange(CollectionsMarshal.AsSpan(other.Windows)[first..end]);
+            TrapPages.AddRange(CollectionsMarshal.AsSpan(other.TrapPages)[first..end]);
+        }
+
+        // The first entry at or after `from` whose first page is `page` or higher.
+        public int IndexOfPage(ulong page, int from)
+        {
+            var entries = CollectionsMarshal.AsSpan(Entries);
+            int low = from, high = entries.Length;
+            while (low < high)
+            {
+                var middle = (low + high) >> 1;
+                if (entries[middle].FirstPage < page)
+                {
+                    low = middle + 1;
+                }
+                else
+                {
+                    high = middle;
+                }
+            }
+
+            return low;
+        }
+    }
+
+    // The runs in address order. The spare lists take the next set of runs and entries, which are then swapped in.
+    private List<(ulong FirstPage, ulong PageCount, ulong Offset, int Granule)> _runs = new();
+    private List<(ulong FirstPage, ulong PageCount, ulong Offset, int Granule)> _spareRuns = new();
+    private Cut _cut = new();
+    private Cut _spareCut = new();
     private byte[] _trapChunks = [];
+    private int _trappedChunks;
     private uint[] _index = [];
     private int _maxEntries = (int)Gen5MslTranslator.MaxAddressRangeCount;
 
     /// <summary>The entries in table order.</summary>
-    public IReadOnlyList<(ulong FirstPage, ulong PageCount, ulong Base)> Entries => _entries;
+    public IReadOnlyList<(ulong FirstPage, ulong PageCount, ulong Base)> Entries => _cut.Entries;
 
     /// <summary>The granule of each entry, in table order.</summary>
-    public ReadOnlySpan<int> EntryGranules => _entryGranules.AsSpan(0, _entries.Count);
+    public ReadOnlySpan<int> EntryGranules => CollectionsMarshal.AsSpan(_cut.Granules);
 
     /// <summary>The window of each entry, in table order.</summary>
-    public ReadOnlySpan<int> EntryWindows => _entryWindows.AsSpan(0, _entries.Count);
+    public ReadOnlySpan<int> EntryWindows => CollectionsMarshal.AsSpan(_cut.Windows);
 
     /// <summary>Every granule some entry lies in.</summary>
     public MetalWindowSet Granules { get; } = new();
@@ -140,53 +208,475 @@ internal sealed class MetalDeviceAddressTable
     /// <summary>Bytes the entries cover.</summary>
     public ulong SpanBytes { get; private set; }
 
-    public int Count => _entries.Count;
+    public int Count => _cut.Count;
 
     /// <summary>Bytes <see cref="Write"/> needs: the entries, then the granule index.</summary>
-    public int ByteSize => Math.Max((_entries.Count * EntryBytes) + (_index.Length * sizeof(uint)), EntryBytes);
+    public int ByteSize => Math.Max((_cut.Count * EntryBytes) + (_index.Length * sizeof(uint)), EntryBytes);
 
     /// <summary>
     /// Rebuilds the entries from the mapped guest spans. Pages with no window are left out,
     /// never copied, because a shader store through a copied page would not reach guest
     /// memory.
     /// </summary>
+    /// <remarks>
+    /// The spans change whenever the guest maps or unmaps memory, which one title does 5 to 45 times a second, and
+    /// resolving and cutting everything again each time (~6900 spans, ~22000 entries, ~2 ms) was an eighth of its GPU worker.
+    /// The runs and entries are kept instead, and only the guest pages that changed are done again (<see cref="Update"/>):
+    /// those a mapping change since touched (<see cref="IMetalGranuleRuns.TryCollectBackingChanges"/>) and those a span
+    /// gained or lost. When the mapping changes are unknown (a change that named no range, a journal that no longer holds
+    /// them, a backing without a journal) everything is resolved, as before.
+    /// SHARPEMU_METAL_V2_DA_INCREMENTAL=0 resolves everything always; =verify also builds the table whole after every
+    /// update and fails when that translates any page otherwise.
+    /// </remarks>
     public void Rebuild(IMetalGranuleRuns memory, Action<Action<ulong, ulong>> forEachSpan, int maxEntries)
     {
-        _runs.Clear();
-        Granules.Clear();
-        SpanBytes = 0;
-        _maxEntries = maxEntries;
-        var spanCount = 0;
-        forEachSpan((address, size) =>
+        // The version is taken before the spans and the backing are read: a change made meanwhile is read now, or is
+        // named by the next call, or both.
+        var version = long.MinValue;
+        var known = Incremental != IncrementalMode.Off &&
+            memory.TryCollectBackingChanges(_backingVersion, _backingChanges, out version);
+        if (!known)
         {
-            spanCount++;
-            var page = DeviceAddressPaging.PageSize;
-            var start = (address + page - 1) & ~(page - 1);
-            var end = (address + size) & ~(page - 1);
-            while (start < end)
+            // The version to start from next time: a backing without a journal answers MinValue, and stays full.
+            memory.TryCollectBackingChanges(long.MinValue, _backingChanges, out version);
+        }
+
+        _spareSpans.Clear();
+        forEachSpan(_collectSpan ??= (address, size) => _spareSpans.Add((address, address + size)));
+        (_spans, _spareSpans) = (_spareSpans, _spans);
+        SpanCount = _spans.Count;
+        var ordered = InOrder(_spans);
+        if (!known || !_spansOrdered || !ordered || maxEntries != _maxEntries)
+        {
+            _maxEntries = maxEntries;
+            ResolveAll(memory);
+            Recut(memory);
+            Interlocked.Increment(ref _fullRebuilds);
+        }
+        else
+        {
+            Update(memory);
+            if (Incremental == IncrementalMode.Verify)
             {
-                if (!memory.TryResolveGranuleRun(start, end - start, page, out var offset, out var length, out var granule))
-                {
-                    start += page;
-                    continue;
-                }
-
-                if (_runs.Count >= maxEntries)
-                {
-                    throw Full(maxEntries, spanCount, start >> DeviceAddressPaging.PageBits);
-                }
-
-                _runs.Add((start >> DeviceAddressPaging.PageBits, length >> DeviceAddressPaging.PageBits, offset, granule));
-                Granules.Add(granule);
-                SpanBytes += length;
-                start += length;
+                VerifyUpdate(memory, version);
             }
-        });
+        }
 
-        SpanCount = spanCount;
-        _runs.Sort(static (left, right) => left.FirstPage.CompareTo(right.FirstPage));
-        Recut(memory);
+        _spansOrdered = ordered;
+        _backingVersion = version;
+        Interlocked.Increment(ref _rebuilds);
+        Interlocked.Add(ref _spansResolved, SpansResolved);
     }
+
+    internal enum IncrementalMode : byte
+    {
+        Off,
+        On,
+        Verify,
+    }
+
+    internal static IncrementalMode Incremental { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DA_INCREMENTAL") switch
+        {
+            "0" => IncrementalMode.Off,
+            "verify" => IncrementalMode.Verify,
+            _ => IncrementalMode.On,
+        };
+
+    /// <summary>How many spans the last <see cref="Rebuild"/> resolved, whole or in part (the others kept their runs).</summary>
+    public int SpansResolved { get; private set; }
+
+    private long _rebuilds;
+    private long _fullRebuilds;
+    private long _spansResolved;
+
+    /// <summary>The rebuilds since the last take, how many of them resolved everything, and the spans they resolved.</summary>
+    public (long Rebuilds, long Full, long SpansResolved) TakeRebuildCounters() =>
+        (Interlocked.Exchange(ref _rebuilds, 0), Interlocked.Exchange(ref _fullRebuilds, 0), Interlocked.Exchange(ref _spansResolved, 0));
+
+    // The spans the runs were resolved for, in address order, and the list the next ones are collected in.
+    private List<(ulong Start, ulong End)> _spans = [];
+    private List<(ulong Start, ulong End)> _spareSpans = [];
+    private Action<ulong, ulong>? _collectSpan;
+    private bool _spansOrdered;
+    private long _backingVersion = long.MinValue;
+    private readonly List<(ulong Address, ulong Size)> _backingChanges = [];
+
+    // The changed pages as sorted, disjoint [first, end) intervals that do not touch.
+    private readonly List<(ulong First, ulong End)> _dirty = [];
+
+    // The page intervals an update replaced and the new runs in each.
+    private readonly List<(ulong FirstPage, ulong EndPage, int FirstRun, int EndRun)> _replaced = [];
+    private MetalDeviceAddressTable? _verifier;
+
+    // Whether the spans are sorted and disjoint, as SpanSet keeps them.
+    private static bool InOrder(List<(ulong Start, ulong End)> spans)
+    {
+        var end = 0UL;
+        foreach (var span in CollectionsMarshal.AsSpan(spans))
+        {
+            if (span.Start < end || span.End <= span.Start)
+            {
+                return false;
+            }
+
+            end = span.End;
+        }
+
+        return true;
+    }
+
+    private void ResolveAll(IMetalGranuleRuns memory)
+    {
+        _runs.Clear();
+        foreach (var (start, end) in CollectionsMarshal.AsSpan(_spans))
+        {
+            ResolvePages(memory, FirstWholePage(start), EndWholePage(end), _runs);
+        }
+
+        if (!InOrder(_spans))
+        {
+            _runs.Sort(static (left, right) => left.FirstPage.CompareTo(right.FirstPage));
+        }
+
+        SpansResolved = _spans.Count;
+        SpanBytes = 0;
+        foreach (var run in CollectionsMarshal.AsSpan(_runs))
+        {
+            SpanBytes += run.PageCount << DeviceAddressPaging.PageBits;
+        }
+    }
+
+    private static ulong FirstWholePage(ulong address) =>
+        (address >> DeviceAddressPaging.PageBits) + ((address & (DeviceAddressPaging.PageSize - 1)) != 0 ? 1UL : 0UL);
+
+    private static ulong EndWholePage(ulong address) => address >> DeviceAddressPaging.PageBits;
+
+    // Appends the runs of the backed pages in [page, endPage), which one span holds.
+    private void ResolvePages(IMetalGranuleRuns memory, ulong page, ulong endPage,
+        List<(ulong FirstPage, ulong PageCount, ulong Offset, int Granule)> runs)
+    {
+        while (page < endPage)
+        {
+            if (!memory.TryResolveGranuleRun(page << DeviceAddressPaging.PageBits, (endPage - page) << DeviceAddressPaging.PageBits,
+                DeviceAddressPaging.PageSize, out var offset, out var length, out var granule))
+            {
+                page++;
+                continue;
+            }
+
+            if (runs.Count >= _maxEntries)
+            {
+                throw Full(_maxEntries, SpanCount, page);
+            }
+
+            var pages = length >> DeviceAddressPaging.PageBits;
+            runs.Add((page, pages, offset, granule));
+            page += pages;
+        }
+    }
+
+    /// <summary>
+    /// Resolves and cuts again only the pages whose span or backing changed. A run ends where the span ends, where the
+    /// backing stops being contiguous or at a granule edge, which depends on nothing but the pages on both sides: so a
+    /// changed page can move the ends of the runs that hold or touch it, and no other. Those runs are resolved again whole,
+    /// and every other run, with its entries while the windows are cut as they were, is kept. The spans must be sorted and
+    /// disjoint with a gap between any two, as SpanSet keeps them (it joins spans that touch).
+    /// </summary>
+    private void Update(IMetalGranuleRuns memory)
+    {
+        SpansResolved = 0;
+        CollectDirtyPages();
+        if (_dirty.Count != 0)
+        {
+            ReplaceRuns(memory);
+        }
+
+        if (PartitionVersion != memory.PartitionVersion || TrapVersion != memory.TrapVersion || _trappedChunks != 0)
+        {
+            // The windows are cut differently, or chunks of the backing are trapped: every entry is cut again.
+            Recut(memory);
+        }
+        else if (_dirty.Count != 0)
+        {
+            ReplaceEntries(memory);
+        }
+    }
+
+    // _dirty: the pages the mapping changes touched and those only one of the old (_spareSpans) and new spans holds.
+    private void CollectDirtyPages()
+    {
+        _dirty.Clear();
+        foreach (var (address, size) in CollectionsMarshal.AsSpan(_backingChanges))
+        {
+            if (size != 0)
+            {
+                AddDirty(address, address > ulong.MaxValue - size ? ulong.MaxValue : address + size);
+            }
+        }
+
+        var before = CollectionsMarshal.AsSpan(_spareSpans);
+        var after = CollectionsMarshal.AsSpan(_spans);
+        int old = 0, now = 0;
+        var position = 0UL;
+        while (true)
+        {
+            while (old < before.Length && before[old].End <= position)
+            {
+                old++;
+            }
+
+            while (now < after.Length && after[now].End <= position)
+            {
+                now++;
+            }
+
+            if (old == before.Length && now == after.Length)
+            {
+                break;
+            }
+
+            var (oldStart, oldEnd) = old < before.Length
+                ? (Math.Max(before[old].Start, position), before[old].End) : (ulong.MaxValue, ulong.MaxValue);
+            var (newStart, newEnd) = now < after.Length
+                ? (Math.Max(after[now].Start, position), after[now].End) : (ulong.MaxValue, ulong.MaxValue);
+            if (oldStart == newStart)
+            {
+                position = Math.Min(oldEnd, newEnd);
+                continue;
+            }
+
+            // Only one of them holds the bytes up to where the other starts or it ends.
+            var end = oldStart < newStart ? Math.Min(oldEnd, newStart) : Math.Min(newEnd, oldStart);
+            AddDirty(Math.Min(oldStart, newStart), end);
+            position = end;
+        }
+
+        if (_dirty.Count < 2)
+        {
+            return;
+        }
+
+        _dirty.Sort(static (left, right) => left.First.CompareTo(right.First));
+        var dirty = CollectionsMarshal.AsSpan(_dirty);
+        var merged = 0;
+        for (var index = 1; index < dirty.Length; index++)
+        {
+            if (dirty[index].First <= dirty[merged].End)
+            {
+                dirty[merged].End = Math.Max(dirty[merged].End, dirty[index].End);
+            }
+            else
+            {
+                dirty[++merged] = dirty[index];
+            }
+        }
+
+        _dirty.RemoveRange(merged + 1, _dirty.Count - merged - 1);
+    }
+
+    // Every page [start, end) touches: a page it holds a part of may have gained or lost being held whole.
+    private void AddDirty(ulong start, ulong end) =>
+        _dirty.Add((start >> DeviceAddressPaging.PageBits, ((end - 1) >> DeviceAddressPaging.PageBits) + 1));
+
+    private void ReplaceRuns(IMetalGranuleRuns memory)
+    {
+        var runs = CollectionsMarshal.AsSpan(_runs);
+        var spans = CollectionsMarshal.AsSpan(_spans);
+        var next = _spareRuns;
+        next.Clear();
+        _replaced.Clear();
+        int kept = 0, span = 0;
+        for (var index = 0; index < _dirty.Count; index++)
+        {
+            var (first, end) = _dirty[index];
+            // The first run that holds or touches a changed page; the ones before it stay.
+            int low = kept, high = runs.Length;
+            while (low < high)
+            {
+                var middle = (low + high) >> 1;
+                if (runs[middle].FirstPage + runs[middle].PageCount < first)
+                {
+                    low = middle + 1;
+                }
+                else
+                {
+                    high = middle;
+                }
+            }
+
+            next.AddRange(runs[kept..low]);
+            kept = low;
+            if (kept < runs.Length)
+            {
+                first = Math.Min(first, runs[kept].FirstPage);
+            }
+
+            // Every run up to one past the changed pages; the next changed pages too when they touch one of these.
+            var last = end;
+            while (true)
+            {
+                while (kept < runs.Length && runs[kept].FirstPage <= end)
+                {
+                    last = Math.Max(last, runs[kept].FirstPage + runs[kept].PageCount);
+                    SpanBytes -= runs[kept].PageCount << DeviceAddressPaging.PageBits;
+                    kept++;
+                }
+
+                if (index + 1 == _dirty.Count || _dirty[index + 1].First > last)
+                {
+                    break;
+                }
+
+                end = _dirty[++index].End;
+                last = Math.Max(last, end);
+            }
+
+            var firstRun = next.Count;
+            while (span < spans.Length && EndWholePage(spans[span].End) <= first)
+            {
+                span++;
+            }
+
+            for (var at = span; at < spans.Length && FirstWholePage(spans[at].Start) < last; at++)
+            {
+                ResolvePages(memory, Math.Max(first, FirstWholePage(spans[at].Start)), Math.Min(last, EndWholePage(spans[at].End)), next);
+                SpansResolved++;
+            }
+
+            for (var run = firstRun; run < next.Count; run++)
+            {
+                SpanBytes += next[run].PageCount << DeviceAddressPaging.PageBits;
+            }
+
+            _replaced.Add((first, last, firstRun, next.Count));
+        }
+
+        next.AddRange(runs[kept..]);
+        if (next.Count > _maxEntries)
+        {
+            throw Full(_maxEntries, SpanCount, next[_maxEntries].FirstPage);
+        }
+
+        (_runs, _spareRuns) = (next, _runs);
+    }
+
+    // The entries of the runs ReplaceRuns kept, and those of the runs it resolved, cut as TryCut cuts them.
+    private void ReplaceEntries(IMetalGranuleRuns memory)
+    {
+        var old = _cut;
+        _cut = _spareCut;
+        _spareCut = old;
+        _cut.Clear();
+        var kept = 0;
+        foreach (var (firstPage, endPage, firstRun, endRun) in CollectionsMarshal.AsSpan(_replaced))
+        {
+            var first = old.IndexOfPage(firstPage, kept);
+            _cut.AddRange(old, kept, first);
+            kept = old.IndexOfPage(endPage, first);
+            foreach (ref readonly var run in CollectionsMarshal.AsSpan(_runs)[firstRun..endRun])
+            {
+                _ = TryCutRun(memory, in run, chunkBytes: 0, throwWhenFull: true);
+            }
+        }
+
+        _cut.AddRange(old, kept, old.Count);
+        if (_cut.Count > _maxEntries)
+        {
+            throw Full(_maxEntries, SpanCount, _cut.Entries[_maxEntries].FirstPage);
+        }
+
+        NoteCut();
+    }
+
+    // The entries were cut again: what is derived from them, and the version of what Write writes.
+    private void NoteCut()
+    {
+        Generation++;
+        Granules.Clear();
+        foreach (var granule in CollectionsMarshal.AsSpan(_cut.Granules))
+        {
+            Granules.Add(granule);
+        }
+
+        Windows.Clear();
+        foreach (var window in CollectionsMarshal.AsSpan(_cut.Windows))
+        {
+            Windows.Add(window);
+        }
+
+        _index = MetalDeviceAddressIndex.Build(_cut.Entries);
+    }
+
+    // Builds the table whole and compares what both translate. The guest may change a mapping between the two (the GPU
+    // process of the split reads the live view table), so a difference counts only while no change was noted since.
+    private void VerifyUpdate(IMetalGranuleRuns memory, long version)
+    {
+        var fresh = _verifier ??= new MetalDeviceAddressTable();
+        fresh._maxEntries = _maxEntries;
+        fresh._spans = _spans;
+        fresh.SpanCount = SpanCount;
+        fresh.ResolveAll(memory);
+        fresh.Recut(memory);
+        var difference = FirstDifference(_cut, fresh._cut);
+        if (difference is null && SpanBytes == fresh.SpanBytes && Granules.SetEquals(fresh.Granules) && Windows.SetEquals(fresh.Windows))
+        {
+            return;
+        }
+
+        var since = new List<(ulong Address, ulong Size)>();
+        if (!memory.TryCollectBackingChanges(version, since, out _) || since.Count != 0)
+        {
+            return;
+        }
+
+        throw new InvalidOperationException(
+            $"The device-address table kept runs that no longer hold: {difference ?? "the granules or windows differ"} " +
+            $"entries={Count}/{fresh.Count} span_bytes=0x{SpanBytes:X}/0x{fresh.SpanBytes:X} spans={SpanCount} changed_pages=[" +
+            string.Join(", ", _dirty.Take(8).Select(static range => $"0x{range.First:X}..0x{range.End:X}")) + "].");
+    }
+
+    // The first page the two cuts translate differently, as text; null when there is none. How a stretch of pages is cut
+    // into entries does not matter as long as each page has the same GPU address, granule, window and trap page.
+    private static string? FirstDifference(Cut kept, Cut fresh)
+    {
+        int left = 0, right = 0;
+        ulong leftAt = 0, rightAt = 0;
+        while (left < kept.Count && right < fresh.Count)
+        {
+            var one = kept.Entries[left];
+            var other = fresh.Entries[right];
+            var page = one.FirstPage + leftAt;
+            if (page != other.FirstPage + rightAt ||
+                one.Base + (leftAt << DeviceAddressPaging.PageBits) != other.Base + (rightAt << DeviceAddressPaging.PageBits) ||
+                kept.Granules[left] != fresh.Granules[right] || kept.Windows[left] != fresh.Windows[right] ||
+                TrapPageAt(kept, left, leftAt) != TrapPageAt(fresh, right, rightAt))
+            {
+                return $"kept={one}+{leftAt} fresh={other}+{rightAt}";
+            }
+
+            var pages = Math.Min(one.PageCount - leftAt, other.PageCount - rightAt);
+            leftAt += pages;
+            rightAt += pages;
+            if (leftAt == one.PageCount)
+            {
+                left++;
+                leftAt = 0;
+            }
+
+            if (rightAt == other.PageCount)
+            {
+                right++;
+                rightAt = 0;
+            }
+        }
+
+        return left < kept.Count ? $"kept={kept.Entries[left]} fresh=none"
+            : right < fresh.Count ? $"kept=none fresh={fresh.Entries[right]}" : null;
+    }
+
+    private static long TrapPageAt(Cut cut, int entry, ulong page) =>
+        cut.TrapPages[entry] < 0 ? -1 : cut.TrapPages[entry] + (long)page;
 
     /// <summary>
     /// Cuts the runs into the entries at the window edges as they are now, with the GPU
@@ -194,8 +684,6 @@ internal sealed class MetalDeviceAddressTable
     /// </summary>
     public void Recut(IMetalGranuleRuns memory)
     {
-        // Every change of the entries, their trap pages and the index comes through here (Rebuild cuts through it too).
-        Generation++;
         PartitionVersion = memory.PartitionVersion;
         TrapVersion = memory.TrapVersion;
         var chunkBytes = memory.TrapChunkBytes;
@@ -210,6 +698,7 @@ internal sealed class MetalDeviceAddressTable
             trapped = memory.CopyTrapChunks(_trapChunks);
         }
 
+        _trappedChunks = trapped;
         TrapOverflowed = false;
         if (!TryCut(memory, trapped == 0 ? 0 : chunkBytes, throwWhenFull: trapped == 0))
         {
@@ -220,80 +709,92 @@ internal sealed class MetalDeviceAddressTable
             TrapUnflagged = trapped;
         }
 
-        _index = MetalDeviceAddressIndex.Build(_entries);
+        NoteCut();
     }
 
     // The entries for the runs, cut at window edges and, given a chunk size, where the trap
     // map changes. False when the table has no room and the caller asked not to throw.
     private bool TryCut(IMetalGranuleRuns memory, ulong chunkBytes, bool throwWhenFull)
     {
-        _entries.Clear();
-        Windows.Clear();
+        _cut.Clear();
         TrapEntryCount = 0;
         TrapBytes = 0;
         TrapUnflagged = 0;
-        var pageBits = DeviceAddressPaging.PageBits;
-        foreach (var (firstPage, pageCount, offset, granule) in _runs)
+        foreach (ref readonly var run in CollectionsMarshal.AsSpan(_runs))
         {
-            var page = firstPage;
-            var left = pageCount;
-            var at = offset;
-            while (left != 0)
+            if (!TryCutRun(memory, in run, chunkBytes, throwWhenFull))
             {
-                var (window, end, gpuAddress) = memory.WindowAt(at);
-                // Window edges are page-aligned; a run that is not keeps its pages whole.
-                var pages = Math.Max(1UL, Math.Min(left, (end - at) >> pageBits));
-                var pieceEnd = at + (pages << pageBits);
-                if (chunkBytes == 0 || !AnyTrapped(at, pieceEnd, chunkBytes))
-                {
-                    if (!TryAdd(page, pages, gpuAddress, granule, window, -1, throwWhenFull))
-                    {
-                        return false;
-                    }
-                }
-                else if (at % DeviceAddressPaging.PageSize != 0)
-                {
-                    // Backing that is not page-aligned cannot put a chunk edge between whole
-                    // pages: the piece stays unflagged.
-                    TrapUnflagged++;
-                    if (!TryAdd(page, pages, gpuAddress, granule, window, -1, throwWhenFull))
-                    {
-                        return false;
-                    }
-                }
-                else
-                {
-                    for (var cursor = at; cursor < pieceEnd;)
-                    {
-                        var chunk = cursor / chunkBytes;
-                        var trap = IsTrapped(chunk);
-                        var next = Math.Min(pieceEnd, (chunk + 1) * chunkBytes);
-                        while (next < pieceEnd && IsTrapped(next / chunkBytes) == trap)
-                        {
-                            next = Math.Min(pieceEnd, next + chunkBytes);
-                        }
-
-                        var trapPage = trap ? (long)(cursor >> pageBits) : -1;
-                        if (trapPage > (long)MaxTrapPage)
-                        {
-                            TrapUnflagged++;
-                            trapPage = -1;
-                        }
-
-                        var subPage = page + ((cursor - at) >> pageBits);
-                        if (!TryAdd(subPage, (next - cursor) >> pageBits, gpuAddress + (cursor - at), granule, window, trapPage, throwWhenFull))
-                        {
-                            return false;
-                        }
-
-                        cursor = next;
-                    }
-                }
-
-                page += pages;
-                at += pages << pageBits;
-                left -= pages;
+                return false;
             }
+        }
+
+        return true;
+    }
+
+    // Adds the entries of one run.
+    private bool TryCutRun(IMetalGranuleRuns memory, in (ulong FirstPage, ulong PageCount, ulong Offset, int Granule) run,
+        ulong chunkBytes, bool throwWhenFull)
+    {
+        const int pageBits = DeviceAddressPaging.PageBits;
+        var granule = run.Granule;
+        var page = run.FirstPage;
+        var left = run.PageCount;
+        var at = run.Offset;
+        while (left != 0)
+        {
+            var (window, end, gpuAddress) = memory.WindowAt(at);
+            // Window edges are page-aligned; a run that is not keeps its pages whole.
+            var pages = Math.Max(1UL, Math.Min(left, (end - at) >> pageBits));
+            var pieceEnd = at + (pages << pageBits);
+            if (chunkBytes == 0 || !AnyTrapped(at, pieceEnd, chunkBytes))
+            {
+                if (!TryAdd(page, pages, gpuAddress, granule, window, -1, throwWhenFull))
+                {
+                    return false;
+                }
+            }
+            else if (at % DeviceAddressPaging.PageSize != 0)
+            {
+                // Backing that is not page-aligned cannot put a chunk edge between whole
+                // pages: the piece stays unflagged.
+                TrapUnflagged++;
+                if (!TryAdd(page, pages, gpuAddress, granule, window, -1, throwWhenFull))
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                for (var cursor = at; cursor < pieceEnd;)
+                {
+                    var chunk = cursor / chunkBytes;
+                    var trap = IsTrapped(chunk);
+                    var next = Math.Min(pieceEnd, (chunk + 1) * chunkBytes);
+                    while (next < pieceEnd && IsTrapped(next / chunkBytes) == trap)
+                    {
+                        next = Math.Min(pieceEnd, next + chunkBytes);
+                    }
+
+                    var trapPage = trap ? (long)(cursor >> pageBits) : -1;
+                    if (trapPage > (long)MaxTrapPage)
+                    {
+                        TrapUnflagged++;
+                        trapPage = -1;
+                    }
+
+                    var subPage = page + ((cursor - at) >> pageBits);
+                    if (!TryAdd(subPage, (next - cursor) >> pageBits, gpuAddress + (cursor - at), granule, window, trapPage, throwWhenFull))
+                    {
+                        return false;
+                    }
+
+                    cursor = next;
+                }
+            }
+
+            page += pages;
+            at += pages << pageBits;
+            left -= pages;
         }
 
         return true;
@@ -316,7 +817,7 @@ internal sealed class MetalDeviceAddressTable
 
     private bool TryAdd(ulong page, ulong pages, ulong gpuAddress, int granule, int window, long trapPage, bool throwWhenFull)
     {
-        if (_entries.Count >= _maxEntries)
+        if (_cut.Count >= _maxEntries)
         {
             if (throwWhenFull)
             {
@@ -326,19 +827,7 @@ internal sealed class MetalDeviceAddressTable
             return false;
         }
 
-        if (_entryGranules.Length <= _entries.Count)
-        {
-            var length = Math.Max(_entries.Count + 1, _entryGranules.Length * 2);
-            Array.Resize(ref _entryGranules, length);
-            Array.Resize(ref _entryWindows, length);
-            Array.Resize(ref _entryTrapPages, length);
-        }
-
-        _entryGranules[_entries.Count] = granule;
-        _entryWindows[_entries.Count] = window;
-        _entryTrapPages[_entries.Count] = trapPage;
-        _entries.Add((page, pages, gpuAddress));
-        Windows.Add(window);
+        _cut.Add((page, pages, gpuAddress), granule, window, trapPage);
         if (trapPage >= 0)
         {
             TrapEntryCount++;
@@ -351,11 +840,13 @@ internal sealed class MetalDeviceAddressTable
     /// <summary>Adds the windows of the entries that lie in <paramref name="granules"/> to <paramref name="windows"/>.</summary>
     public void AddWindowsOfGranules(MetalWindowSet granules, MetalWindowSet windows)
     {
-        for (var index = 0; index < _entries.Count; index++)
+        var entryGranules = EntryGranules;
+        var entryWindows = EntryWindows;
+        for (var index = 0; index < entryGranules.Length; index++)
         {
-            if (granules.Contains(_entryGranules[index]))
+            if (granules.Contains(entryGranules[index]))
             {
-                windows.Add(_entryWindows[index]);
+                windows.Add(entryWindows[index]);
             }
         }
     }
@@ -367,7 +858,8 @@ internal sealed class MetalDeviceAddressTable
     /// </summary>
     public void AddGranulesOverlapping(ulong address, ulong size, MetalWindowSet granules)
     {
-        if (size == 0 || _entries.Count == 0)
+        var entries = CollectionsMarshal.AsSpan(_cut.Entries);
+        if (size == 0 || entries.Length == 0)
         {
             return;
         }
@@ -375,11 +867,11 @@ internal sealed class MetalDeviceAddressTable
         var firstPage = address >> DeviceAddressPaging.PageBits;
         var endPage = ((address + size - 1) >> DeviceAddressPaging.PageBits) + 1;
         // The last entry starting at or before the first page may still cover it.
-        int low = 0, high = _entries.Count - 1, start = 0;
+        int low = 0, high = entries.Length - 1, start = 0;
         while (low <= high)
         {
             var middle = (low + high) >> 1;
-            if (_entries[middle].FirstPage <= firstPage)
+            if (entries[middle].FirstPage <= firstPage)
             {
                 start = middle;
                 low = middle + 1;
@@ -390,9 +882,9 @@ internal sealed class MetalDeviceAddressTable
             }
         }
 
-        for (var index = start; index < _entries.Count; index++)
+        for (var index = start; index < entries.Length; index++)
         {
-            var (page, pages, _) = _entries[index];
+            var (page, pages, _) = entries[index];
             if (page >= endPage)
             {
                 break;
@@ -400,7 +892,7 @@ internal sealed class MetalDeviceAddressTable
 
             if (page + (pages & PageCountMask) > firstPage)
             {
-                granules.Add(_entryGranules[index]);
+                granules.Add(_cut.Granules[index]);
             }
         }
     }
@@ -411,26 +903,31 @@ internal sealed class MetalDeviceAddressTable
     /// </summary>
     /// <summary>
     /// Moves whenever <see cref="Write"/> could write other bytes for the same named windows: the entries, their trap
-    /// pages and the granule index change only in <see cref="Recut"/>.
+    /// pages and the granule index change only in <see cref="Recut"/> and in a <see cref="Rebuild"/> that found changed
+    /// pages.
     /// </summary>
     public long Generation { get; private set; }
 
     public void Write(Span<byte> span, MetalWindowSet? namedWindows)
     {
         span.Clear();
-        for (var index = 0; index < _entries.Count; index++)
+        var entries = CollectionsMarshal.AsSpan(_cut.Entries);
+        var windows = EntryWindows;
+        var granules = EntryGranules;
+        var trapPages = EntryTrapPages;
+        for (var index = 0; index < entries.Length; index++)
         {
-            var (firstPage, pageCount, address) = _entries[index];
+            var (firstPage, pageCount, address) = entries[index];
             var entry = span[(index * EntryBytes)..];
-            var named = namedWindows is null || namedWindows.Contains(_entryWindows[index]);
-            var trapPage = _entryTrapPages[index];
+            var named = namedWindows is null || namedWindows.Contains(windows[index]);
+            var trapPage = trapPages[index];
             BinaryPrimitives.WriteUInt64LittleEndian(entry, firstPage);
             BinaryPrimitives.WriteUInt64LittleEndian(entry[8..],
-                trapPage >= 0 ? Trapped(pageCount, (ulong)trapPage) : named ? pageCount : Flagged(pageCount, _entryGranules[index]));
+                trapPage >= 0 ? Trapped(pageCount, (ulong)trapPage) : named ? pageCount : Flagged(pageCount, granules[index]));
             BinaryPrimitives.WriteUInt64LittleEndian(entry[16..], address);
         }
 
-        System.Runtime.InteropServices.MemoryMarshal.AsBytes(_index.AsSpan()).CopyTo(span[(_entries.Count * EntryBytes)..]);
+        MemoryMarshal.AsBytes(_index.AsSpan()).CopyTo(span[(entries.Length * EntryBytes)..]);
     }
 
     /// <summary>The page count an entry carries: flagged with its granule when that is not named.</summary>
@@ -445,7 +942,7 @@ internal sealed class MetalDeviceAddressTable
         (pageCount & PageCountMask) | TrapFlag | ((backingPage & MaxTrapPage) << GranuleShift);
 
     /// <summary>The first backing page of each entry the trap flags, -1 for the others, in table order.</summary>
-    public ReadOnlySpan<long> EntryTrapPages => _entryTrapPages.AsSpan(0, _entries.Count);
+    public ReadOnlySpan<long> EntryTrapPages => CollectionsMarshal.AsSpan(_cut.TrapPages);
 
     /// <summary>
     /// Adds one run to a table. A span the table has no room for resolves to null in every

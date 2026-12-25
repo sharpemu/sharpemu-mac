@@ -2420,7 +2420,7 @@ internal sealed partial class MetalImageCache
         if (!MetalImageEpochs.SameMetadata(in found.Description.Metadata, in description.Metadata))
         {
             found.Description.Metadata = description.Metadata;
-            found.BindingVersion++;
+            found.BumpBindingVersion();
             Epochs.NoteShapeChanged();
         }
         if (range.Size == 0 || description.Resources.Levels != 1 || found.Description.Resources.Levels != 1)

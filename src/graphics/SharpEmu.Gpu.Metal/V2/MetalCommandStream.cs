@@ -2632,6 +2632,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
 
         _cpOverlay.Add(address, source, serial);
+        NoteWriteProvenance(address, (ulong)source.Length, 0, 4);
         return true;
     }
 
@@ -2759,6 +2760,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             }
 
             _cpOverlay.AddQwords(address, count, strideBytes, value, serial);
+            NoteWriteProvenance(address, (ulong)count * strideBytes, 0, 4);
         }
 
         if (CommandProcessorWriteBatching.Verify)
@@ -3376,7 +3378,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
     }
 
-    // SHARPEMU_METAL_V2_LABEL_BARRIER_DEVICE_WAIT (on; =0 off): a CPU-visible barrier signals its shared event and then
+    // SHARPEMU_METAL_V2_LABEL_BARRIER_DEVICE_WAIT (off; =1 on): a CPU-visible barrier signals its shared event and then
     // waits on a device-only event signalled right after it, instead of waiting on the shared event itself. The shared
     // signal is what publishes the earlier stores; the wait only has to start the next pass after that signal has run.
     // Apple documents that Metal updates an event "after the GPU finishes the buffer's prior commands"
@@ -3391,9 +3393,12 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // the same GPU time as a delay still lets tries through. Do not reorder (device pair first: 500 of 500 stale) and
     // do not drop the wait (shared signal alone: stale in most tries). The pair costs 60-100 us less GPU time than a
     // wait on the shared event, which goes through the event's CPU side. Demon's Souls pays ~43 of them a frame.
-    // =0 waits on the shared event as before.
+    // Off by default since macOS 27.3 (26C62, M5 Pro): there the CPU saw the label before an earlier store in 290-300 of 300
+    // tries of this form, and in none of 300 of the wait on the shared event (the same test). A guest that polls such a label
+    // then reads results the GPU has not published: one title built broken BVHs from unsorted keys and followed
+    // pointers that were still vertex data.
     internal static readonly bool DefaultCpuBarrierWaitsOnDevice =
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_LABEL_BARRIER_DEVICE_WAIT") != "0";
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_LABEL_BARRIER_DEVICE_WAIT") == "1";
 
     internal bool CpuBarrierWaitsOnDevice { get; set; } = DefaultCpuBarrierWaitsOnDevice;
 

@@ -22,7 +22,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// drawPatches:...indirectBuffer:.
 /// </para>
 /// <para>
-/// The kernel has to run where no pass is open, so the launches are encoded in
+/// By default the launches are written inside the draw's pass (MetalRenderHost.LaunchInPass.cs). The rest is what
+/// SHARPEMU_METAL_V2_LAUNCH_IN_PASS=0 does instead: the kernel runs where no pass is open, so the launches are encoded in
 /// <see cref="BeginRendering"/>, between the pass that ends and the one that begins. When
 /// the draw would have continued the open pass, that pass ends for the kernel (counted as
 /// end_indirect). To keep that to the first indirect draw of a pass, one dispatch also
@@ -128,6 +129,7 @@ internal sealed partial class MetalRenderHost
         $"indirect_batches={Interlocked.Exchange(ref _indirectLaunchBatches, 0)} " +
         $"indirect_written={Interlocked.Exchange(ref _indirectLaunchesWritten, 0)} " +
         $"indirect_reused={Interlocked.Exchange(ref _indirectLaunchesReused, 0)} " +
+        $"{TakeInPassLaunches()} " +
         $"{TakeIndirectMeshlets()} " +
         $"{TakeIndirectGuardCounters()} " +
         $"dispatch_threads_gpu={TakeThreadIndirectDispatches()} " +
@@ -251,6 +253,7 @@ internal sealed partial class MetalRenderHost
     public void PrepareIndirectDraw(in PipelineHandle pipeline, ulong argumentsAddress, BufferBinding arguments, bool indexed, uint indexLimit)
     {
         _requestedLaunch = null;
+        _inPassLaunch = null;
         _tracedIndirectArguments = argumentsAddress;
         _preparedIndirectAddress = argumentsAddress;
         // The draw reads its record: a fill the open pass holds over it lands first.
@@ -291,6 +294,12 @@ internal sealed partial class MetalRenderHost
             indexed ? indexLimit : 0,
             indexed ? _indexGuestAddress : 0,
             indexed ? _indexGuestSize : 0);
+        if (LaunchesInPass)
+        {
+            _inPassLaunch = key;
+            return;
+        }
+
         if (_lastLaunch is { } last && last != key)
         {
             if (_launchSuccessors.Count >= MaxIndirectLaunchSuccessors)
@@ -367,33 +376,12 @@ internal sealed partial class MetalRenderHost
             var slotOffset = index * (int)Gen5MslMeshLaunch.SlotBytes;
             var parameters = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(
                 span.Slice(slotOffset + (int)Gen5MslMeshLaunch.ParametersByteOffset, Gen5MslMeshLaunch.ParameterDwords * sizeof(uint)));
-            MetalMeshletCache.Meshlets meshlets = default;
-            var (meshletIndices, meshletFirstIndex) = (0u, 0u);
-            if (launch.Entry.Mesh is { } mesh)
-            {
-                Gen5MslMeshLaunch.WriteMeshParameters(
-                    parameters,
-                    mesh,
-                    MeshInputTopology(launch.Entry.StaticParameters?.Topology),
-                    launch.Offset,
-                    launch.Indexed,
-                    launch.IndexType,
-                    launch.IndexLimit,
-                    MaxIndirectLaunchThreadgroups,
-                    IndirectArgumentGuard.MaxInstanceCount,
-                    IndirectArgumentGuard.MaxAutoVertexCount);
-                (meshlets, meshletIndices, meshletFirstIndex) = OfferMeshlets(parameters, launch, mesh, ahead: index != 0);
-            }
-            else
-            {
-                Gen5MslMeshLaunch.WriteRectangleParameters(
-                    parameters, launch.Offset, MaxIndirectLaunchThreadgroups,
-                    IndirectArgumentGuard.MaxInstanceCount, IndirectArgumentGuard.MaxAutoVertexCount);
-            }
-
-            _preparedLaunches[launch] = new IndirectLaunch(
+            _preparedLaunches[launch] = WriteLaunchParameters(
+                parameters,
+                in launch,
+                launch.Offset,
                 slots with { Offset = slots.Offset + (ulong)slotOffset, Size = Gen5MslMeshLaunch.SlotBytes },
-                meshlets.Buffer, meshletIndices, meshletFirstIndex);
+                ahead: index != 0);
         }
 
         var encoder = PassProfileEnabled
@@ -432,6 +420,38 @@ internal sealed partial class MetalRenderHost
         _launchForDraw = _preparedLaunches[key];
         Interlocked.Increment(ref _indirectLaunchBatches);
         Interlocked.Add(ref _indirectLaunchesWritten, batch.Count);
+    }
+
+    // The parameters of one launch's slot. The record is named by where the function that writes the launch finds it: its
+    // offset in the bound record buffer, or its address (MetalRenderHost.LaunchInPass.cs).
+    private IndirectLaunch WriteLaunchParameters(
+        Span<uint> parameters, in IndirectLaunchKey launch, ulong record, MetalGuestRange slot, bool ahead)
+    {
+        MetalMeshletCache.Meshlets meshlets = default;
+        var (meshletIndices, meshletFirstIndex) = (0u, 0u);
+        if (launch.Entry.Mesh is { } mesh)
+        {
+            Gen5MslMeshLaunch.WriteMeshParameters(
+                parameters,
+                mesh,
+                MeshInputTopology(launch.Entry.StaticParameters?.Topology),
+                record,
+                launch.Indexed,
+                launch.IndexType,
+                launch.IndexLimit,
+                MaxIndirectLaunchThreadgroups,
+                IndirectArgumentGuard.MaxInstanceCount,
+                IndirectArgumentGuard.MaxAutoVertexCount);
+            (meshlets, meshletIndices, meshletFirstIndex) = OfferMeshlets(parameters, in launch, mesh, ahead);
+        }
+        else
+        {
+            Gen5MslMeshLaunch.WriteRectangleParameters(
+                parameters, record, MaxIndirectLaunchThreadgroups,
+                IndirectArgumentGuard.MaxInstanceCount, IndirectArgumentGuard.MaxAutoVertexCount);
+        }
+
+        return new IndirectLaunch(slot, meshlets.Buffer, meshletIndices, meshletFirstIndex);
     }
 
     // A launch written ahead reads its record now, so the record has to be guest memory in

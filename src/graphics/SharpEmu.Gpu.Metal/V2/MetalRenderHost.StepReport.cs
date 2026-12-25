@@ -201,6 +201,53 @@ internal sealed partial class MetalRenderHost
         }
     }
 
+    // SHARPEMU_METAL_V2_DUMP_ON_CAP=<dir> with SHARPEMU_METAL_V2_DUMP_ON_CAP_VSHARP=<i> (diagnostic): the probe words i, i+1
+    // and i+2 (0-based, SHARPEMU_MSL_STEPCAP_PROBE order) are a V#'s first three words (base low, base high | stride, records);
+    // the first four capped reports write the guest bytes from that base - max(records x stride, 4 MiB), at most 16 MiB - to
+    // <dir>/cap-<n>-<base>.bin, so the data a runaway loop walked can be read after the run.
+    private static readonly string? DumpOnCapDirectory = Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DUMP_ON_CAP");
+    private static readonly int DumpOnCapVSharp =
+        int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DUMP_ON_CAP_VSHARP"), out var vsharp) ? vsharp : -1;
+    private int _dumpOnCapCount;
+
+    private void DumpProbedBufferRange(ulong hash, ReadOnlySpan<uint> probe)
+    {
+        if (DumpOnCapDirectory is null || DumpOnCapVSharp < 0 || DumpOnCapVSharp + 2 >= probe.Length || _dumpOnCapCount >= 4)
+        {
+            return;
+        }
+
+        var baseAddress = ((ulong)(probe[DumpOnCapVSharp + 1] & 0xFFFFu) << 32) | probe[DumpOnCapVSharp];
+        var stride = (probe[DumpOnCapVSharp + 1] >> 16) & 0x3FFFu;
+        var size = Math.Min(Math.Max((ulong)probe[DumpOnCapVSharp + 2] * Math.Max(stride, 1u), 4UL << 20), 16UL << 20);
+        _dumpOnCapCount++;
+        try
+        {
+            Directory.CreateDirectory(DumpOnCapDirectory);
+            // In 64 KiB pieces: an unmapped piece stays zero instead of failing the whole range.
+            var bytes = new byte[size];
+            var read = 0;
+            for (ulong offset = 0; offset < size; offset += 0x10000)
+            {
+                var piece = bytes.AsSpan((int)offset, (int)Math.Min(0x10000UL, size - offset));
+                if (_memory.TryRead(baseAddress + offset, piece))
+                {
+                    read++;
+                }
+            }
+
+            var path = Path.Combine(DumpOnCapDirectory, $"cap-{_dumpOnCapCount}-{baseAddress:X}.bin");
+            File.WriteAllBytes(path, bytes);
+            Console.Error.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                "[METAL-V2][DUMP-ON-CAP] hash=0x{0:X16} base=0x{1:X} stride={2} records={3} bytes=0x{4:X} pieces_read={5} -> {6}",
+                hash, baseAddress, stride, probe[DumpOnCapVSharp + 2], size, read, path));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"[METAL-V2][DUMP-ON-CAP] cannot write: {error.Message}");
+        }
+    }
+
     /// <summary>
     /// Reads back and clears the step-report words. Called once per flush: the counts
     /// may belong to the submission before last, which is immaterial for a diagnostic
@@ -224,10 +271,16 @@ internal sealed partial class MetalRenderHost
             }
 
             words[slot * StepReportStride] = 0;
+            NoteStepCapForDispatchInputs(_stepReportHashBySlot[slot], hits);
             var probe = words.Slice(slot * StepReportStride + 1, StepReportStride - 1);
             var probeText = probe.IndexOfAnyExcept(0u) < 0
                 ? string.Empty
                 : " probe=[" + string.Join(" ", probe.ToArray().Select(static word => $"{word:X8}")) + "]";
+            if (probeText.Length != 0)
+            {
+                DumpProbedBufferRange(_stepReportHashBySlot[slot], probe);
+            }
+
             probe.Clear();
             _stepCapTotalBySlot[slot] += hits;
             if (_stepCapReports >= MaxStepCapReports)

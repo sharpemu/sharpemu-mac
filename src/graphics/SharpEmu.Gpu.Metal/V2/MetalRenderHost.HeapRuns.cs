@@ -223,14 +223,21 @@ internal sealed partial class MetalRenderHost
             words = extended;
         }
 
-        // A T# that had no texture when it was last looked at (its memory was not mapped) is looked at again.
+        // A T# that had no texture when it was last looked at is looked at again once that can change (RetryFailedHeapEntry).
         if (words.SequenceEqual(entry.Words) &&
             (entry.Resolved || entry.Slot >= BindlessHeap.ImageKinds.Length ||
-             HeapRecordClass(entry, words) == ImageNumericClass.Unsupported))
+             HeapRecordClass(entry, words) == ImageNumericClass.Unsupported || !RetryFailedHeapEntry(entry)))
         {
             return false;
         }
 
+        if (DropUnreadHeapEntry(entry))
+        {
+            return false;
+        }
+
+        HeapRecordsChanged += words.SequenceEqual(entry.Words) ? 0 : 1;
+        HeapRecordsRetried += words.SequenceEqual(entry.Words) ? 1 : 0;
         entry.Words = words.ToArray();
         ResolveHeapEntry(entry);
         return true;

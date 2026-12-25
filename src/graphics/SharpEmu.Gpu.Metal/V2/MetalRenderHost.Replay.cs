@@ -1210,6 +1210,13 @@ internal sealed partial class MetalRenderHost
             return MissDispatch(ReplayMiss.Serial);
         }
 
+        // A program whose inputs are dumped before each dispatch (MetalRenderHost.DispatchInputDump.cs) is always prepared:
+        // the dump waits for the GPU, which ends the submission the capture belongs to anyway.
+        if (DispatchInputDumpHash != 0 && capture.StageCount == 1 && capture.Stages[0].Bindings.Program.Hash == DispatchInputDumpHash)
+        {
+            return MissDispatch(ReplayMiss.Serial);
+        }
+
         if (!StagesStand(capture, out var miss))
         {
             return MissDispatch(miss);

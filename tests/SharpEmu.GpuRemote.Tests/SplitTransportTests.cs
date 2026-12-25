@@ -216,7 +216,8 @@ public sealed unsafe class SplitTransportTests
         Assert.Equal(56, sizeof(VideoOptionsWire));
         Assert.Equal(96, sizeof(SplitStartMessage));
         Assert.Equal(16, sizeof(PssrCaptureRequest));
-        Assert.Equal(40, sizeof(SubmitCommandStreamMessage));
+        // Protocol 25: the region table version beside the send time.
+        Assert.Equal(48, sizeof(SubmitCommandStreamMessage));
         Assert.Equal(16, sizeof(SubmitCommandBytesMessage));
         Assert.Equal(40, sizeof(FlipRequestMessage));
         Assert.Equal(40, sizeof(ProtectRequestMessage));

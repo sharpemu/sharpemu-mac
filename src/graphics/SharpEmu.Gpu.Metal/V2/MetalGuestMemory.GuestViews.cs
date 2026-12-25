@@ -272,6 +272,7 @@ internal sealed partial class MetalGuestMemory
             (nuint)length,
             Mtl.ResourceStorageModeShared | HazardTrackingMode,
             0);
+        MetalBufferLiveness.NoteCreated(buffer);
         if (buffer == 0)
         {
             // A page of it is not readable (PROT_NONE) or not mapped at all.
@@ -405,6 +406,7 @@ internal sealed partial class MetalGuestMemory
                 RemoveResident(buffer);
             }
 
+            MetalBufferLiveness.NoteRelease(buffer, $"view last_used={serial} completed={_completedSerial} recording={_submissionSerial}");
             MetalNative.SendVoid(buffer, SelRelease);
             _viewsReleased++;
             _retiredViews.RemoveAt(index);

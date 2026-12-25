@@ -98,7 +98,7 @@ internal sealed partial class MetalRenderHost
         PrepareBindlessHeap();
         (prepared.CallRecordWords, prepared.CallRecordRanges) = CallRecordPreparation.Prepare(program, stage);
         // Each record texture as an acquire now would give it, noted as used by this submission.
-        MakeHeapRegionCurrent(_callRecordTextures, SubmissionSerial);
+        MakeHeapRegionCurrent(_callRecordTextures, SubmissionSerial, uint.MaxValue);
     }
 
     private bool ReadCallRecordBytes(ulong address, Span<byte> destination)
@@ -171,6 +171,7 @@ internal sealed partial class MetalRenderHost
         };
         _callRecordEntries.Add(key, entry);
         _callRecordTextures.Order.Add(entry);
+        AddToHeapArray(_callRecordTextures, entry);
         if (image)
             _callRecordImages.Add(entry.Index, entry);
         ResolveHeapEntry(entry);
@@ -313,6 +314,7 @@ internal sealed partial class MetalRenderHost
         _callRecordEntries.Clear();
         _callRecordImages.Clear();
         _callRecordTextures.Order.Clear();
+        Array.Clear(_callRecordTextures.Arrays);
         foreach (ref var buffer in _callMarkBuffers.AsSpan())
         {
             if (buffer != 0)

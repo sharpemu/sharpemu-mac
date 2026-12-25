@@ -27,6 +27,25 @@ public sealed class MetalGpuWriteRangesTests
         Assert.Equal(0UL, ranges.PendingSerial(0x1_1000, 0x1000, completed: 0));
     }
 
+    // One title's BVH finalize: one submission writes 8 bytes at +0x90 of a header, then rewrites the
+    // whole header. The second write widens the first's record; a read below +0x90 must still find it pending,
+    // including once older records retire and the bounds shrink to the live ones.
+    [Fact]
+    public void AWriteMergedIntoASmallerRecordOfItsSubmissionCoversEveryByteItGained()
+    {
+        var ranges = new MetalGpuWriteRanges();
+        ranges.Note(0x9000, 0x100, serial: 1);
+        ranges.Retire(1);
+
+        ranges.Note(0x1090, 0x8, serial: 2);
+        ranges.Note(0x1000, 0x100, serial: 2);
+
+        Assert.True(ranges.MayCover(0x1060, 4));
+        Assert.Equal(2UL, ranges.PendingSerial(0x1060, 4, completed: 1));
+        Assert.Equal(2UL, ranges.PendingSerial(0x10F8, 8, completed: 1));
+        Assert.Equal(0UL, ranges.PendingSerial(0x1100, 4, completed: 1));
+    }
+
     // The log a dispatch's prefetched resolution is checked against (MetalRenderHost.IsConcurrentResolveStillCurrentAcrossDispatches).
     [Fact]
     public void TheWriteLogKeepsAWriteAfterItsRecordRetires()

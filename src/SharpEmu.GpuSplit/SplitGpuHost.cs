@@ -265,8 +265,18 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 TransportStats.NoteSubmissionArrived(message.SentClockLow);
                 Interlocked.Increment(ref _submissions);
                 _ = _guestMemory!.Replica.Sync(message.ViewLogSequence);
-                backend.SubmitCommandStream(_space!, message.Queue, message.Address, message.DwordCount, message.SubmissionId,
-                    TakeCommandCopy(in message));
+                // The submission is built here; its mapping-table version is the guest's (A's), from when it submitted.
+                CommandSubmission.AmbientRegionVersion = message.RegionVersion;
+                try
+                {
+                    backend.SubmitCommandStream(_space!, message.Queue, message.Address, message.DwordCount, message.SubmissionId,
+                        TakeCommandCopy(in message));
+                }
+                finally
+                {
+                    CommandSubmission.AmbientRegionVersion = null;
+                }
+
                 break;
             }
 
@@ -443,6 +453,13 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 // The guest clock holds made here (compile waits, the frame pacer) hold the guest process's clock.
                 _forwardGuestClock = ForwardGuestClock;
                 GuestClockHold.Forward = _forwardGuestClock;
+                // The guest's mapping table (and its protections) lives in the guest process: the GPU backend asks it
+                // whether a shader store could have reached bytes it is about to read (protected reads). A failed call
+                // answers "may have", which keeps the wait.
+                GpuWriteProtection.Use((address, size, version) =>
+                    !CallGuest(GpuRemoteReverseOpcode.MayGpuWriteSince,
+                        new GpuWriteReachRequest { Address = address, Size = size, Version = version },
+                        out ValueResponse answer) || answer.Value != 0);
                 _globalsInstalled = true;
             }
 
@@ -909,6 +926,9 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 break;
             case GpuSplitQuery.StallReport:
                 answer.A = _backend!.ReportStall() ? 1 : 0;
+                break;
+            case GpuSplitQuery.SplashHold:
+                answer.A = _backend!.HoldsAtSplashScreen ? 1 : 0;
                 break;
         }
 

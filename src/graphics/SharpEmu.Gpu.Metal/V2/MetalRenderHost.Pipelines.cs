@@ -339,7 +339,18 @@ internal sealed partial class MetalRenderHost
         var pool = MetalNative.objc_autoreleasePoolPush();
         try
         {
+            // Specializing the function (its function constants) runs the compiler again: a long one names its module.
+            var specializeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+            using var specializeWatch = MetalCompileWatch.Begin($"function specialization hash=0x{module.Hash:X16}");
             var function = NewTranslatedFunction(library, shader, mipStatistics: false, out var specializationError);
+            var specializeMs = System.Diagnostics.Stopwatch.GetElapsedTime(specializeStarted).TotalMilliseconds;
+            if (specializeMs >= 20000)
+            {
+                Console.Error.WriteLine(
+                    $"[METAL-V2][SLOW-COMPILE] function specialization hash=0x{module.Hash:X16} " +
+                    $"source_chars={shader.Source.Length} ms={specializeMs:F0}");
+            }
+
             if (function == 0)
             {
                 ReleaseLibrary(library);
@@ -1897,7 +1908,7 @@ internal sealed partial class MetalRenderHost
         MetalPipelineCompiler.Result? compiled;
         try
         {
-            if (!Compiler.TryTake(program.Id, build, out compiled, $"cs=0x{hash:X16}"))
+            if (!Compiler.TryTake(program.Id, build, out compiled, $"cs=0x{hash:X16} program={program.Id}"))
             {
                 return false;
             }
@@ -1908,7 +1919,7 @@ internal sealed partial class MetalRenderHost
             // dispatch's own compile reports why. A prefetch leaves that compile to the dispatch.
             if (!_prefetchingPipeline)
             {
-                _ = Compiler.TryTake(program.Id, build, out _, $"cs=0x{hash:X16}");
+                _ = Compiler.TryTake(program.Id, build, out _, $"cs=0x{hash:X16} program={program.Id}");
             }
 
             return false;
@@ -2004,7 +2015,7 @@ internal sealed partial class MetalRenderHost
         var build = ComputePipelineBuild(description.Program, hash);
         // True even when the pool is disposed (teardown) and nothing starts: the cache must not then ask
         // TryCreateComputePipeline on this thread, which would build and register here.
-        _ = Compiler.Start(description.Program.Id, () => GpuFatal.Speculatively(build), $"cs=0x{hash:X16}");
+        _ = Compiler.Start(description.Program.Id, () => GpuFatal.Speculatively(build), $"cs=0x{hash:X16} program={description.Program.Id}");
         return true;
     }
 
@@ -2017,6 +2028,41 @@ internal sealed partial class MetalRenderHost
     /// </summary>
     public Task? GetComputePipelineCompletion(ShaderProgram program) =>
         ComputeCompileWait && !SynchronousPipelines ? Compiler.Completion(program.Id) : null;
+
+    /// <summary>
+    /// A dispatch that may not be left out (RenderRecorder.Compute) is about to wait for this program's compile: one the
+    /// resolve-time start (TryStartComputePipeline) queued and no compiler thread has picked up yet is built here, on the
+    /// waiting thread, as MetalPipelineCompiler.TryWait does for a draw. The pool runs first in, first out, and the
+    /// command thread starts compiles for everything it resolves ahead, so the dispatch the worker needs could otherwise
+    /// sit behind minutes of other compiles (one title's loading: dozens of 3-5 MB compute shaders queued).
+    /// SHARPEMU_METAL_COMPUTE_BUILD_NOW=0 only waits, as before.
+    /// </summary>
+    public bool TryBuildComputePipelineNow(ShaderProgram program)
+    {
+        if (!ComputeBuildNow || !ComputeCompileWait || SynchronousPipelines)
+        {
+            return false;
+        }
+
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (!Compiler.BuildNowIfQueued(program.Id))
+        {
+            return false;
+        }
+
+        var built = Compiler.BuiltNow;
+        if (built == 1 || built % 50 == 0)
+        {
+            Console.Error.WriteLine(
+                $"[METAL-V2][INFO] A dispatch built its queued compute pipeline itself instead of waiting behind the pool " +
+                $"(#{built}): program={program.Id} ms={System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0}");
+        }
+
+        return true;
+    }
+
+    internal static bool ComputeBuildNow { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_COMPUTE_BUILD_NOW") != "0";
 
     internal static bool ComputeCompileWait { get; set; } =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_COMPUTE_COMPILE_WAIT") != "0";
@@ -2425,7 +2471,7 @@ internal sealed partial class MetalRenderHost
         return false;
     }
 
-    public bool TryReadGuestWord(ulong address, out uint word)
+    private bool TryReadGuestWordCore(ulong address, out uint word)
     {
         if (_concurrentAssumptions is { } assumptions)
         {
@@ -2455,7 +2501,7 @@ internal sealed partial class MetalRenderHost
         return true;
     }
 
-    public bool TryReadCleanGuestWord(ulong address, out uint word)
+    private bool TryReadCleanGuestWordCore(ulong address, out uint word)
     {
         word = 0;
         if (_concurrentAssumptions is { } assumptions)
@@ -2520,7 +2566,7 @@ internal sealed partial class MetalRenderHost
         return true;
     }
 
-    public bool TryReadResidentGuestBytes(ulong address, Span<byte> destination, bool clean)
+    private bool TryReadResidentGuestBytesCore(ulong address, Span<byte> destination, bool clean)
     {
         if (destination.IsEmpty)
         {
@@ -2757,7 +2803,7 @@ internal sealed partial class MetalRenderHost
     // worker, each range takes the ownership test a word read of it takes, recorded as that read records it
     // (TryCompareGuestWordsConcurrent); on the worker, TryCompareResidentGuestBytes's refusals, under which a word read
     // would read every byte straight from memory.
-    public bool TryCompareGuestWords(ReadOnlySpan<ulong> addresses, ReadOnlySpan<int> lengths, ReadOnlySpan<byte> recorded)
+    private bool TryCompareGuestWordsCore(ReadOnlySpan<ulong> addresses, ReadOnlySpan<int> lengths, ReadOnlySpan<byte> recorded)
     {
         var count = addresses.Length;
         if (lengths.Length != count)

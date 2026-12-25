@@ -82,6 +82,37 @@ public sealed class MetalTargetDumpPngTests
         Assert.Equal<byte[]>([255, 255, 255, 255], rgba[8..]);
     }
 
+    // Shared-exponent light reads as its radiance, not as four bytes (the exponent would be the alpha).
+    [Fact]
+    public void ASharedExponentTargetDumpsItsRadiance()
+    {
+        Assert.True(MetalRenderHost.TryDescribeDumpFormat(93ul, out var sourceBytes, out var convert));
+        Assert.Equal(4, sourceBytes);
+        var source = new byte[8];
+        // Red 1.0 and green 0.5 (256 and 128 times 2^(16 - 24)); then the same mantissas four stops down.
+        BinaryPrimitives.WriteUInt32LittleEndian(source, 256u | (128u << 9) | (16u << 27));
+        BinaryPrimitives.WriteUInt32LittleEndian(source.AsSpan(4), 256u | (128u << 9) | (12u << 27));
+        var rgba = new byte[8];
+        convert(source, rgba);
+        Assert.Equal<byte[]>([255, 127, 0, 255, 15, 7, 0, 255], rgba);
+    }
+
+    // A wide integer target's texels stay apart by their low bytes, and one never written stays black.
+    [Theory]
+    [InlineData(103ul, 8)]
+    [InlineData(23ul, 2)]
+    [InlineData(125ul, 16)]
+    public void AWideTargetDumpsItsLowBytes(ulong pixelFormat, int texelBytes)
+    {
+        Assert.True(MetalRenderHost.TryDescribeDumpFormat(pixelFormat, out var sourceBytes, out var convert));
+        Assert.Equal(texelBytes, sourceBytes);
+        var source = new byte[2 * texelBytes];
+        source[texelBytes] = 7;
+        var rgba = new byte[8];
+        convert(source, rgba);
+        Assert.Equal<byte[]>([0, 0, 0, 255, 7, 0, 0, 255], rgba);
+    }
+
     // A colour format the dumper cannot read has to say so rather than write a PNG of
     // reinterpreted bytes; the caller warns once and skips the target.
     [Fact]

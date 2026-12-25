@@ -567,6 +567,35 @@ public sealed unsafe class SplitInProcessTests
         }
     }
 
+    // Protected reads in the GPU process ask the guest process's mapping table (MayGpuWriteSince): bytes no mapping
+    // covers may have been written (the answer that keeps the wait).
+    [MacOSFact]
+    public void TheGpuProcessAsksTheGuestWhetherAStoreMayHaveReachedBytes()
+    {
+        using var split = new InProcessSplit();
+        Assert.True(split.Host.CallGuest(GpuRemoteReverseOpcode.MayGpuWriteSince,
+            new GpuWriteReachRequest { Address = 0x7FFF_0000_0000, Size = 0x1000, Version = 0 }, out ValueResponse answer));
+        Assert.Equal(1, answer.Value);
+    }
+
+    // The GPU process holds the splash screen while its prewarm runs: the guest's call waits inside it, as it does in one
+    // process, instead of returning into GPU work the held process cannot take (the stall watchdog then ended the run).
+    [MacOSFact]
+    public void HideSplashScreenWaitsWhileTheGpuProcessHoldsIt()
+    {
+        using var split = new InProcessSplit();
+        var backend = split.Session.Backend;
+        backend.EnsureStarted(1280, 720);
+        split.Backend.Holding = true;
+        var returned = new ManualResetEventSlim();
+        var caller = new Thread(() => { backend.HideSplashScreen(); returned.Set(); }) { IsBackground = true };
+        caller.Start();
+        Assert.False(returned.Wait(TimeSpan.FromMilliseconds(600)));
+        split.Backend.Holding = false;
+        Assert.True(returned.Wait(TimeSpan.FromSeconds(5)));
+        Assert.Contains("hide-splash", split.Backend.Calls);
+    }
+
     [MacOSFact]
     public void ControlCallsFramesQueriesAndMirrorsCross()
     {

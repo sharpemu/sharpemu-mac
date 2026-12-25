@@ -166,6 +166,7 @@ internal sealed partial class MetalRenderHost :
         _device = device;
         _queue = queue;
         _memory = memory;
+        SharpEmu.HLE.GuestPeek.Start(memory);
         _labelBaselineReader = memory.TryRead;
         _backing = backing;
         _relay = relay;
@@ -1473,6 +1474,19 @@ internal sealed partial class MetalRenderHost :
         Interlocked.Add(ref _gpuWaitTicks, finished - started);
         _waitsByReason[(int)reason]++;
         _waitTicksByReason[(int)reason] += finished - started;
+        if (reason == MetalWaitReason.ReadRange && _gpuWrites.LastMatch.Origin == MetalGpuWriteOrigin.Unbounded)
+        {
+            // Whether a GPU store could reach the bytes at all under the guest's protections (diagnostic count).
+            if (SharpEmu.Libs.Kernel.KernelMemoryCompatExports.MayGpuWrite(_lastReadAddress, Math.Max(_lastReadSize, 1)))
+            {
+                _unboundedWaitsGpuWritable++;
+            }
+            else
+            {
+                _unboundedWaitsGpuReadOnly++;
+            }
+        }
+
         if (WaitOrigins && reason == MetalWaitReason.ReadRange)
         {
             var match = _gpuWrites.LastMatch;
@@ -1481,6 +1495,10 @@ internal sealed partial class MetalRenderHost :
                 : match.Origin.ToString();
             key += $"<-0x{SharpEmu.ShaderCompiler.Resources.MaterializingShader.Hash:X16}";
             _waitOrigins[key] = _waitOrigins.GetValueOrDefault(key) + 1;
+            if (WaitStacks)
+            {
+                NoteWaitStack(finished - started);
+            }
         }
 
         var frequency = System.Diagnostics.Stopwatch.Frequency;
@@ -1728,7 +1746,7 @@ internal sealed partial class MetalRenderHost :
         if (ConservativeReads)
         {
             SupersedeAllKernelCopyChecks();
-            _gpuWrites.NoteUnbounded(SubmissionSerial);
+            _gpuWrites.NoteUnbounded(SubmissionSerial, _commandStream?.CurrentRegionVersion ?? 0);
             _cpOverlay.Clear();
             _labelOverlay.Clear();
             return;
@@ -1743,6 +1761,11 @@ internal sealed partial class MetalRenderHost :
         }
 
         var sequence = _gpuWrites.Note(address, size, serial, origin);
+        if (ReadTraced(address, Math.Max(size, 1)))
+        {
+            TraceRecordedWrite(address, size, origin, serial);
+        }
+
         NotePendingCopyDestination(address, size, origin, serial, sequence);
         NoteKernelCopyCheckWrite(address, size, origin, serial, sequence);
         NoteFencedWrite(address, size);
@@ -1765,7 +1788,79 @@ internal sealed partial class MetalRenderHost :
     private int _recentWriterNext;
 
     private readonly Dictionary<string, int> _waitOrigins = new(StringComparer.Ordinal);
+
+    // SHARPEMU_LOG_WAIT_STACKS=1 (with WAIT_ORIGINS, diagnostic): every read-range wait also counted by the managed
+    // callers that made the read (the first frames past the read plumbing), with the time it waited; printed with
+    // each PERF window as [METAL-V2][WAIT-STACKS]. A stack is captured per wait, so only for diagnosis.
+    private static readonly bool WaitStacks =
+        Environment.GetEnvironmentVariable("SHARPEMU_LOG_WAIT_STACKS") == "1";
+
+    private readonly Dictionary<string, (int Count, long Ticks)> _waitStacks = new(StringComparer.Ordinal);
+
+    private void NoteWaitStack(long ticks)
+    {
+        var trace = new System.Diagnostics.StackTrace(2, false);
+        var parts = new List<string>(5);
+        for (var index = 0; index < trace.FrameCount && parts.Count < 5; index++)
+        {
+            var method = trace.GetFrame(index)?.GetMethod();
+            if (method is null)
+            {
+                continue;
+            }
+
+            var name = method.Name;
+            if (parts.Count == 0 && (name.Contains("Wait", StringComparison.Ordinal) ||
+                name.Contains("TryReadGuest", StringComparison.Ordinal) || name.StartsWith("Read", StringComparison.Ordinal) ||
+                name.Contains("Partial", StringComparison.Ordinal)))
+            {
+                continue;
+            }
+
+            parts.Add($"{method.DeclaringType?.Name}.{name}");
+        }
+
+        var key = string.Join('>', parts);
+        var current = _waitStacks.GetValueOrDefault(key);
+        _waitStacks[key] = (current.Count + 1, current.Ticks + ticks);
+    }
+
+    private void PrintWaitStacks()
+    {
+        if (_waitStacks.Count == 0)
+        {
+            return;
+        }
+
+        var frequency = (double)System.Diagnostics.Stopwatch.Frequency;
+        Console.Error.WriteLine($"[METAL-V2][WAIT-BYTES] changed={_waitBytesChanged} same={_waitBytesSame} records=[" +
+            string.Join(' ', _waitRecordSizes.OrderByDescending(static pair => pair.Value.Same + pair.Value.Changed).Take(10)
+                .Select(static pair => $"{pair.Key}={pair.Value.Same}/{pair.Value.Changed}")) + "]");
+        _waitBytesChanged = 0;
+        _waitBytesSame = 0;
+        _waitRecordSizes.Clear();
+        Console.Error.WriteLine("[METAL-V2][WAIT-STACKS] " + string.Join(" | ",
+            _waitStacks.OrderByDescending(static pair => pair.Value.Ticks).Take(8)
+                .Select(pair => string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                    $"{pair.Value.Count}x/{pair.Value.Ticks * 1000 / frequency:F0}ms {pair.Key}"))));
+        _waitStacks.Clear();
+    }
+
     private ulong _unboundedProducer;
+    private long _unboundedWaitsGpuWritable, _unboundedWaitsGpuReadOnly;
+
+    private string TakeProtectedReads()
+    {
+        var reads = _gpuWrites.ProtectedReads;
+        _gpuWrites.ProtectedReads = 0;
+        return reads.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    private static string FormatBackingKept()
+    {
+        var (releases, clears, bytes) = SharpEmu.HLE.GuestMemory.GuestBackingDiscardGuard.TakeKept();
+        return $" backing_kept=(releases={releases},clears={clears},mb={bytes >> 20})";
+    }
 
     /// <summary>Test probe: held overlay entries (owed command-processor stores memory does not hold yet).</summary>
     internal int HeldOverlayEntriesForTest => _cpOverlay.HeldCount;
@@ -1785,7 +1880,7 @@ internal sealed partial class MetalRenderHost :
         // The store may reach DCC metadata without re-arming a claim there.
         _imageCache.ForgetAllStandingDccClaims();
         SupersedeAllKernelCopyChecks();
-        _gpuWrites.NoteUnbounded(SubmissionSerial);
+        _gpuWrites.NoteUnbounded(SubmissionSerial, _commandStream?.CurrentRegionVersion ?? 0);
         _cpOverlay.Clear();
         _labelOverlay.Clear();
         ForgetLabelStagedReads();
@@ -1975,6 +2070,7 @@ internal sealed partial class MetalRenderHost :
     /// </remarks>
     public void FillGuestMemory(ulong address, ulong size, uint value, bool allowHost = true)
     {
+        NoteWriteProvenance(address, size, value, 2);
         if (size == 0)
         {
             return;
@@ -2148,6 +2244,7 @@ internal sealed partial class MetalRenderHost :
     /// </remarks>
     public void CopyGuestMemory(ulong destination, ulong source, ulong size, bool allowHost = true)
     {
+        NoteWriteProvenance(destination, size, source, 3);
         if (size == 0)
         {
             return;
@@ -2587,17 +2684,25 @@ internal sealed partial class MetalRenderHost :
 
             NoteObservedRead(address, size);
             NoteHostReadWait(address, size, image: false);
-            if (!wholeSubmission && TryWaitForWriteFence(address, size, pending))
+            // SHARPEMU_LOG_WAIT_STACKS: the bytes as they were before the wait, to tell after it whether the write it
+            // waited for changed them (racy by nature: the GPU may already have stored them; a diagnostic only).
+            Span<byte> before = WaitStacks && size is > 0 and <= 256 ? stackalloc byte[(int)size] : default;
+            var haveBefore = !before.IsEmpty && _memory.TryRead(address, before);
+            var match = _gpuWrites.LastMatch;
+            if (wholeSubmission || !TryWaitForWriteFence(address, size, pending))
             {
-                return;
+                var landed = _commandBuffer != 0 && pending >= _submissionSerial
+                    ? FlushAndWaitForGpuLanded(MetalWaitReason.ReadRange)
+                    : WaitForCommittedSerial(pending, MetalWaitReason.ReadRange);
+                if (!landed)
+                {
+                    throw RefuseUnlandedRead(address, size, pending, "a recorded write");
+                }
             }
 
-            var landed = _commandBuffer != 0 && pending >= _submissionSerial
-                ? FlushAndWaitForGpuLanded(MetalWaitReason.ReadRange)
-                : WaitForCommittedSerial(pending, MetalWaitReason.ReadRange);
-            if (!landed)
+            if (haveBefore)
             {
-                throw RefuseUnlandedRead(address, size, pending, "a recorded write");
+                NoteWaitChange(address, before, match);
             }
         }
     }
@@ -2635,6 +2740,35 @@ internal sealed partial class MetalRenderHost :
         }
 
         return new SharpEmu.Libs.Gpu.Scheduling.UnlandedReadException(message);
+    }
+
+    // SHARPEMU_LOG_WAIT_STACKS: read-range waits by whether the waited-for write changed the bytes, and by the size of the
+    // write record that made the read wait (log2 bytes), printed with [METAL-V2][WAIT-STACKS].
+    private long _waitBytesChanged, _waitBytesSame;
+    private readonly Dictionary<string, (int Same, int Changed)> _waitRecordSizes = new(StringComparer.Ordinal);
+
+    private void NoteWaitChange(ulong address, ReadOnlySpan<byte> before, (ulong Start, ulong End, ulong Serial, MetalGpuWriteOrigin Origin) match)
+    {
+        Span<byte> after = stackalloc byte[before.Length];
+        if (!_memory.TryRead(address, after))
+        {
+            return;
+        }
+
+        var changed = !before.SequenceEqual(after);
+        if (changed)
+        {
+            _waitBytesChanged++;
+        }
+        else
+        {
+            _waitBytesSame++;
+        }
+
+        var span = match.End > match.Start ? match.End - match.Start : 0;
+        var key = $"{match.Origin}:2^{(span == 0 ? 0 : 63 - System.Numerics.BitOperations.LeadingZeroCount(span))}";
+        var current = _waitRecordSizes.GetValueOrDefault(key);
+        _waitRecordSizes[key] = changed ? (current.Same, current.Changed + 1) : (current.Same + 1, current.Changed);
     }
 
     // Diagnostics (SHARPEMU_PREFETCH_DRAW_LOOKAHEAD=census): the last host reads that waited, an image's writeback
@@ -3376,6 +3510,10 @@ internal sealed partial class MetalRenderHost :
             $"pipeline_wait_ms={TakePipelineWaitMilliseconds().ToString("F1", culture)} " +
             $"pipelines_ahead=[{FormatPipelinesAheadCounters()}] " +
             $"async_compiles_inflight={PipelinesCompiling} " +
+            // Garbage collections in the window and what they paused (MetalRenderHost.GcCounters.cs).
+            $"gc=[{FormatGcCounters()}] " +
+            // Keeping the bindless heap's views current (MetalRenderHost.BindlessHeap.cs, MakeHeapRegionCurrent).
+            $"heap_views=[{FormatHeapPassCounters()}] " +
             // Read-aheads of the dispatches after one waiting on its pipeline, the dispatches
             // whose pipelines they asked for, and their time on the worker.
             $"lookahead=[{FormatLookaheadCounters()}] " +
@@ -3435,6 +3573,7 @@ internal sealed partial class MetalRenderHost :
             Console.Error.WriteLine("[METAL-V2][WAIT-ORIGINS] " + string.Join(' ',
                 _waitOrigins.OrderByDescending(static pair => pair.Value).Take(12).Select(static pair => $"{pair.Key}={pair.Value}")));
             _waitOrigins.Clear();
+            PrintWaitStacks();
         }
         var reasons = new System.Text.StringBuilder();
         for (var index = 0; index < MetalWaitReasons.Count; index++)
@@ -3506,6 +3645,13 @@ internal sealed partial class MetalRenderHost :
             .Append(" residency_skipped=").Append(TakeSkippedResidencyCalls())
             .Append(TakeResidencyNameCounters())
             .Append(" device_address_writes=").Append(DeviceAddressWrites)
+            // Backing chunks a release or clear did not empty because pending GPU work may read them (GuestBackingDiscardGuard).
+            .Append(FormatBackingKept())
+            .Append(FormatRecordTableReachCounters())
+            // Reads that waited for an unbounded write, by whether the guest's protections let a GPU store reach them.
+            .Append(" unbounded_read_waits=(gpu_writable=").Append(Interlocked.Exchange(ref _unboundedWaitsGpuWritable, 0))
+            .Append(",gpu_readonly=").Append(Interlocked.Exchange(ref _unboundedWaitsGpuReadOnly, 0)).Append(')')
+            .Append(" protected_reads=").Append(TakeProtectedReads())
             .Append(TakeDeviceAddressReachCounters())
             .Append(" data_slots_device=").Append(SharpEmu.ShaderCompiler.Resources.DeviceDataLoads.LearnedSlots)
             .Append(" data_replans=").Append(SharpEmu.ShaderCompiler.Resources.DeviceDataLoads.Replans)
@@ -3662,6 +3808,14 @@ internal sealed partial class MetalRenderHost :
     // and what it waits for once, with the words it compares, so the log says why.
     private void ReportStalledHeads()
     {
+        // A compile the stream may be held behind for half a minute names itself every 30 s while it runs.
+        if (_compiler is { } inFlight && inFlight.OldestInFlightMilliseconds() >= 30000 &&
+            System.Diagnostics.Stopwatch.GetElapsedTime(_lastCompilingReport).TotalSeconds >= 30)
+        {
+            _lastCompilingReport = System.Diagnostics.Stopwatch.GetTimestamp();
+            Console.Error.WriteLine($"[METAL-V2][COMPILING] {inFlight.DescribeInFlight(6)}");
+        }
+
         var stalls = CommandStream.TakeNewStalls(3000);
         if (stalls.Count == 0)
         {
@@ -3704,6 +3858,60 @@ internal sealed partial class MetalRenderHost :
                 $"packet=0x{packetAddress:X16} words=[{packet[0]:X8} {packet[1]:X8} {packet[2]:X8} {packet[3]:X8} " +
                 $"{packet[4]:X8} {packet[5]:X8} {packet[6]:X8} {packet[7]:X8}] wait={wait.Kind} " +
                 $"address=0x{wait.Address:X16} size=0x{wait.Size:X} handle={wait.Handle} index={wait.Index}{waited}");
+            if (StallPacketDump && _dumpedStallSubmissions.Add((queueId, submissionId)) &&
+                CommandStream.TryGetSubmissionRange(queueId, submissionId, out var start, out var dwords))
+            {
+                DumpStalledSubmission(queueId, start, dwords, packetAddress);
+            }
+        }
+
+        if (StallPacketDump)
+        {
+            Console.Error.WriteLine($"[METAL-V2][STALL] heads:{CommandStream.DescribeHeads()}");
+            // Every blocked head's submission, once: a head that keeps moving between waits never counts as
+            // stalled, yet it may be the one the others wait for.
+            foreach (var (queueId, submissionId, packetAddress) in CommandStream.BlockedHeads())
+            {
+                if (_dumpedStallSubmissions.Add((queueId, submissionId)) &&
+                    CommandStream.TryGetSubmissionRange(queueId, submissionId, out var start, out var dwords))
+                {
+                    DumpStalledSubmission(queueId, start, dwords, packetAddress);
+                }
+            }
+        }
+    }
+
+    private readonly HashSet<(int, ulong)> _dumpedStallSubmissions = new();
+    private long _lastCompilingReport;
+
+    // Diagnostic: SHARPEMU_STALL_PACKETS=1 lists a stalled submission's PM4 packets (offset, header, payload words) with
+    // the stall's packet marked, so a deadlock shows what the queue did before the wait and would do after it.
+    private static readonly bool StallPacketDump = Environment.GetEnvironmentVariable("SHARPEMU_STALL_PACKETS") == "1";
+
+    private void DumpStalledSubmission(int queueId, ulong start, uint dwords, ulong stalledPacket)
+    {
+        var count = (int)Math.Min(dwords, 16384u);
+        var words = new uint[count];
+        if (!_memory.TryRead(start, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan())))
+        {
+            Console.Error.WriteLine($"[METAL-V2][STALL-PKT] q{queueId} start=0x{start:X16} dwords={dwords} unreadable");
+            return;
+        }
+
+        Console.Error.WriteLine($"[METAL-V2][STALL-PKT] q{queueId} start=0x{start:X16} dwords={dwords}");
+        var printed = 0;
+        for (var offset = 0; offset < count && printed < 400;)
+        {
+            var header = words[offset];
+            var type = header >> 30;
+            var length = type == 3 ? (int)((header >> 16) & 0x3FFF) + 2 : 1;
+            var address = start + (ulong)offset * 4;
+            var payload = string.Join(' ', words.Skip(offset + 1).Take(Math.Min(length - 1, 10)).Select(static word => word.ToString("X8")));
+            Console.Error.WriteLine(
+                $"[METAL-V2][STALL-PKT] q{queueId} +0x{offset * 4:X4}{(address == stalledPacket ? " <==" : "")} " +
+                $"hdr={header:X8} op=0x{(header >> 8) & 0xFF:X2} n={length} [{payload}]");
+            printed++;
+            offset += Math.Max(length, 1);
         }
     }
 
@@ -3836,6 +4044,7 @@ internal sealed partial class MetalRenderHost :
         DisposeThreadDispatch();
         DisposeLdsSpill();
         DisposeIndirectGuard();
+        DisposeInPassLaunches();
         DisposeRefusedGroups();
         DisposeFillWords();
         DisposeOcclusionAudit();

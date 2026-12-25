@@ -221,6 +221,11 @@ internal sealed unsafe class RemoteGuestAddressSpace :
 
     // ---- IGuestBackedSpace ----
 
+    // The guest process's own view log is the journal: the Metal device-address table resolves only what it names
+    // (MetalDeviceAddressTable.Rebuild) instead of every mapped page at each of the guest's maps and unmaps.
+    public bool TryCollectMappingChanges(long since, List<(ulong Address, ulong Size)> changes, out long now) =>
+        _translator.TryCollectMappingChanges(since, changes, out now);
+
     public bool TryHoldRange(ulong address, ulong size) => false;
 
     public bool TryHoldRangeAtOrAbove(ulong searchStart, ulong size, ulong alignment, out ulong address)
