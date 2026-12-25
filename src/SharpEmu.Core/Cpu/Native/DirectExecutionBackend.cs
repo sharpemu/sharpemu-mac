@@ -64,7 +64,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 			var entry = entries[index];
 			return entry.Export is { } export
 				? $"{export.LibraryName}:{export.Name}"
-				: DescribeUnresolvedImport(entry.Nid) is var name && name != "?" ? name : entry.Nid;
+				: UnresolvedImportLog.Describe(entry.Nid) is var name && name != "?" ? name : entry.Nid;
 		});
 
 		if (!ImportProfile.Enabled)
@@ -323,6 +323,9 @@ public sealed unsafe partial class DirectExecutionBackend :
 	private const ulong GuestThreadStackHeadroom = 0x0010_0000UL;
 	private const ulong GuestThreadStackSizeLimit = 0x0400_0000UL;
 
+	// The stack the focused continuation and leaf-return traces look at: the 53rd one mapped.
+	private static ulong FocusedTraceStackBase => GuestThreadStackBaseAddress - 52 * GuestThreadRegionStride;
+
 	private const ulong GuestThreadTlsSize = 0x0001_0000UL;
 
 	// Matches CpuDispatcher.TlsPrefixSize: static TLS blocks sit below the
@@ -518,10 +521,6 @@ public sealed unsafe partial class DirectExecutionBackend :
 	private bool _logStrlenBursts;
 
 	private bool _logGuestContext;
-
-	private bool _ignoreGuestInt41;
-
-	private int _ignoredGuestInt41Count;
 
 	private bool _logGuestThreads;
 
@@ -1519,7 +1518,9 @@ public sealed unsafe partial class DirectExecutionBackend :
 		var ignoreGuestInt41Env = Environment.GetEnvironmentVariable("SHARPEMU_IGNORE_INT41");
 		_ignoreGuestInt41 = !string.Equals(ignoreGuestInt41Env, "0", StringComparison.Ordinal) &&
 			!string.Equals(ignoreGuestInt41Env, "false", StringComparison.OrdinalIgnoreCase);
-		_ignoredGuestInt41Count = 0;
+		_ignoreGuestInt41WithoutLimit = string.Equals(ignoreGuestInt41Env, "always", StringComparison.OrdinalIgnoreCase);
+		_guestBreaks.Clear();
+		_failedImports.Clear();
 		_logGuestThreads = string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_LOG_GUEST_THREADS"), "1", StringComparison.Ordinal);
 		_logUsleep = string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_LOG_USLEEP"), "1", StringComparison.Ordinal);
 		_logFiber = string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_LOG_FIBER"), "1", StringComparison.Ordinal);
@@ -1564,6 +1565,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 		{
 			_importResultLogSamples.Clear();
 		}
+		_unresolvedImports.Clear();
 		lock (_lazyCommitRangeGate)
 		{
 			_prtLazyCommitRanges.Clear();
@@ -1641,6 +1643,8 @@ public sealed unsafe partial class DirectExecutionBackend :
 				GuestThreadExecution.Scheduler = _schedulerBeforeProcess;
 				_schedulerBeforeProcess = null;
 			}
+			// Next to the result, because the lines of the single calls are lost when a log is cut to its end.
+			ReportUnresolvedImports();
 			Console.Error.WriteLine("[LOADER][INFO] === Execute END (LastError: " + (LastError ?? "null") + ") ===");
 		}
 	}
@@ -1675,6 +1679,14 @@ public sealed unsafe partial class DirectExecutionBackend :
 		return false;
 	}
 
+	private void ReportUnresolvedImports()
+	{
+		if (_unresolvedImports.TakeSummary() is { } unresolvedImports)
+		{
+			Console.Error.WriteLine("[LOADER][WARN] " + unresolvedImports);
+		}
+	}
+
 	internal void RequestHostShutdown(string reason)
 	{
 		var requestedReason = string.IsNullOrWhiteSpace(reason)
@@ -1686,6 +1698,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 		Volatile.Write(ref _forcedGuestExit, true);
 		Console.Error.WriteLine($"[LOADER][INFO] {Volatile.Read(ref _hostShutdownReason)}");
 		// Process exit can bypass disposal; finish the retained trace before returning to the caller.
+		ReportUnresolvedImports();
 		WriteGuestFlowTraces();
 		DsTrace.Shutdown();
 	}
@@ -7036,8 +7049,8 @@ public sealed unsafe partial class DirectExecutionBackend :
 		in GuestCpuContinuation continuation,
 		string detail)
 	{
-		if (continuation.Rsp < 0x00006FFFAC000000UL ||
-			continuation.Rsp >= 0x00006FFFAC200000UL ||
+		if (continuation.Rsp < FocusedTraceStackBase ||
+			continuation.Rsp >= FocusedTraceStackBase + GuestThreadStackSize ||
 			!string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_TRACE_FOCUSED_CONTINUATION"),
 				"1", StringComparison.Ordinal))
 		{

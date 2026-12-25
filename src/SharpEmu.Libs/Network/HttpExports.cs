@@ -186,6 +186,31 @@ public static partial class HttpExports
         return ctx.SetReturn(0);
     }
 
+    // (contextId, HttpMemoryPoolStats* stats)
+    [SysAbiExport(
+        Nid = "16sMmVuOvgU",
+        ExportName = "sceHttpGetMemoryPoolStats",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceHttp")]
+    public static int HttpGetMemoryPoolStats(CpuContext ctx)
+    {
+        ulong poolSize;
+        lock (Gate)
+        {
+            var error = CheckContext(unchecked((int)ctx[CpuRegister.Rdi]), out var context);
+            if (error != 0)
+            {
+                return ctx.SetReturn(error);
+            }
+
+            poolSize = context.PoolSize;
+        }
+
+        return ctx[CpuRegister.Rsi] != 0 && MemoryPoolStats.TryWrite(ctx, ctx[CpuRegister.Rsi], poolSize)
+            ? ctx.SetReturn(0)
+            : ctx.SetReturn(HttpErrorInvalidValue);
+    }
+
     [SysAbiExport(
         Nid = "0gYjPTR-6cY",
         ExportName = "sceHttpCreateTemplate",

@@ -389,11 +389,12 @@ public sealed partial class RenderExecutor
     }
 
     // The same request as an attachment the recorder may restore (RenderRecorder.SameColorTarget): the DCC clear register
-    // state (clear word, its valid bit, alpha placement) is the draw's alias metadata, which the restore takes from the
+    // state (clear words, their valid bit, alpha placement) is the draw's alias metadata, which the restore takes from the
     // found resolution, so it does not tell two attachments apart (upstream GuestImageCache.SameDescription).
     internal static bool SameAttachmentRequest(ImageRequest left, ImageRequest right)
     {
         left.Description.Metadata.DccClearWord = right.Description.Metadata.DccClearWord;
+        left.Description.Metadata.DccClearWord1 = right.Description.Metadata.DccClearWord1;
         left.Description.Metadata.DccClearRegisterValid = right.Description.Metadata.DccClearRegisterValid;
         left.Description.Metadata.DccAlphaMsb = right.Description.Metadata.DccAlphaMsb;
         return SameRequest(left, right);

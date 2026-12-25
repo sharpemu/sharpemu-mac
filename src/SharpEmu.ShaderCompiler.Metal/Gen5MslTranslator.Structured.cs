@@ -127,7 +127,9 @@ public static partial class Gen5MslTranslator
             IReadOnlyList<ShaderBlock> blocks,
             [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out StringBuilder? body)
         {
-            var built = TryBuildStructuredBodyCore(blocks, out body);
+            body = null;
+            var built = (_options.LabelledFlow != Gen5MslLabelledFlow.Always && TryBuildStructuredBodyCore(blocks, out body)) ||
+                (_options.LabelledFlow != Gen5MslLabelledFlow.Never && TryBuildLabelledBody(blocks, out body));
             if (!built && StructureReport)
             {
                 Console.Error.WriteLine(
@@ -136,6 +138,76 @@ public static partial class Gen5MslTranslator
             }
 
             return built;
+        }
+
+        /// <summary>The body of a program no structured attempt can express (MslLabelledControlFlow): each block once, with
+        /// breaks and small state numbers where a goto would be. Mesh programs whose barriers are emitted in place keep
+        /// to the attempts above, which know where a barrier may sit.</summary>
+        private bool TryBuildLabelledBody(
+            IReadOnlyList<ShaderBlock> blocks,
+            [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out StringBuilder? body)
+        {
+            body = null;
+            if (_meshBarrierBlocks is not null)
+            {
+                return false;
+            }
+
+            var capped = MaxDispatcherSteps > 0 &&
+                (_stage is not (Gen5MslStage.Vertex or Gen5MslStage.Pixel) || _options.GraphicsLoopStepCap);
+            var options = new MslLabelledControlFlow.Options(
+                ReturnsAtExit: _stage != Gen5MslStage.Mesh,
+                StepCap: capped ? MaxDispatcherSteps : 0,
+                StepReport: StepCapReportCode,
+                SharedStepCounter: _options.PerLoopStepCounters ? null : "steps");
+            var branches = new MslLabelledControlFlow.Branch[blocks.Count];
+            for (var index = 0; index < blocks.Count; index++)
+            {
+                var terminator = _blockTerminators[index];
+                branches[index] = new MslLabelledControlFlow.Branch(
+                    terminator.Kind == TerminatorKind.CondJump ? terminator.Condition : null,
+                    terminator.TrueTarget,
+                    terminator.FalseTarget);
+            }
+
+            if (MslLabelledControlFlow.Build(branches, options, out var failure) is not { } lines)
+            {
+                _structureFailure = $"{failure} (structured attempts: {_structureFailure ?? "not tried"})";
+                return false;
+            }
+
+            var text = new StringBuilder();
+            if (_stage == Gen5MslStage.Compute)
+            {
+                // The lanes outside of the guest dispatch run nothing, as in TryAssembleStructuredBody.
+                AppendIndented(text, "if (!active)", 1);
+                AppendIndented(text, "{", 1);
+                AppendExit(text, 2);
+                AppendIndented(text, "}", 1);
+                text.AppendLine();
+            }
+
+            foreach (var line in lines)
+            {
+                if (line.Block >= 0)
+                {
+                    AppendIndented(text, Gen5MslDump.Enabled ? $"{{ // block {line.Block}" : "{", line.Indent);
+                    AppendBlockText(text, _blockText[line.Block], line.Indent + 1);
+                    AppendIndented(text, "}", line.Indent);
+                }
+                else if (line.IsExit)
+                {
+                    AppendExit(text, line.Indent);
+                }
+                else
+                {
+                    AppendIndented(text, line.Text!, line.Indent);
+                }
+            }
+
+            _structuredUsesSteps = capped && !_options.PerLoopStepCounters;
+            body = text;
+            return true;
         }
 
         private bool TryBuildStructuredBodyCore(

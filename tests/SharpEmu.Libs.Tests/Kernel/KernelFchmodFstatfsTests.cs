@@ -120,6 +120,22 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
     }
 
     [Fact]
+    public void SceKernelFchmodChangesTheModeAndReportsFailuresAsKernelErrors()
+    {
+        CreateFile("DATA.BIN");
+        KernelMemoryCompatExports.RegisterGuestPathMount(_mountPoint, _hostRoot, readOnly: false);
+        var fd = Open("DATA.BIN", 0x2);
+        Assert.True(fd >= 3);
+
+        Assert.Equal(0, KernelFchmod(fd, 0x180));
+        Assert.Equal(0x180, StatMode(fd) & 0xFFF);
+        Assert.Equal(0, Close(fd));
+
+        // sceKernel* functions return the error instead of -1 and errno.
+        Assert.Equal(unchecked((int)0x80020009), KernelFchmod(fd, 0x180));
+    }
+
+    [Fact]
     public void FstatfsReportsTheGuestMountsReadOnlyFlagAndTheHostVolume()
     {
         CreateFile("DATA.BIN");
@@ -595,6 +611,13 @@ public sealed class KernelFchmodFstatfsTests : IDisposable
         _context[CpuRegister.Rsi] = unchecked((uint)mode);
         Assert.Equal(0, KernelPosixCompatExports.Fchmod(_context));
         return unchecked((int)_context[CpuRegister.Rax]);
+    }
+
+    private int KernelFchmod(int fd, int mode)
+    {
+        _context[CpuRegister.Rdi] = unchecked((uint)fd);
+        _context[CpuRegister.Rsi] = unchecked((uint)mode);
+        return KernelPosixCompatExports.KernelFchmod(_context);
     }
 
     private int StatMode(int fd)

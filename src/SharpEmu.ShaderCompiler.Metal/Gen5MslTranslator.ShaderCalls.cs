@@ -245,23 +245,19 @@ public static partial class Gen5MslTranslator
                     return TryEmitHeapRead(instruction, image, ImageNumericClass.Float, layers: false, out error);
                 }
 
-                var elementClass = HeapElementClass(_callRecordElement);
-                foreach (var numericClass in new[] { ImageNumericClass.Float, ImageNumericClass.Uint, ImageNumericClass.Sint })
+                if (!HeapOutOfLine || Gen5ImageOpcodes.Has(instruction.Opcode, Gen5ImageOp.Packed))
                 {
-                    Line($"if ({elementClass} == {HeapLiteral(BindlessHeap.ClassCode(numericClass))})");
-                    Line("{");
-                    _indent++;
-                    var emitted = TryEmitHeapRead(instruction, image, numericClass, layers: false, out error);
-                    _indent--;
-                    Line("}");
-                    if (!emitted)
-                    {
-                        return false;
-                    }
+                    return TryEmitHeapLoadClasses(instruction, image, _callRecordElement, volume: false, out error);
                 }
 
-                error = string.Empty;
-                return true;
+                var failure = string.Empty;
+                var called = TryEmitHeapLoadCall(instruction, image, _callRecordElement, (inside, element) =>
+                {
+                    _callRecordElement = element;
+                    return TryEmitHeapLoadClasses(instruction, inside, element, volume: false, out failure);
+                });
+                error = failure;
+                return called;
             }
             finally
             {

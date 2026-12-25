@@ -707,9 +707,9 @@ public static class KernelPthreadExtendedCompatExports
 			return false;
 		}
 
-		var highestStack = OperatingSystem.IsWindows()
-			? 0x00007FFF_F000_0000UL
-			: 0x00006FFF_F000_0000UL;
+		var highestStack =
+			OperatingSystem.IsWindows() ? 0x00007FFF_F000_0000UL :
+			OperatingSystem.IsMacOS() ? GuestMemoryLayout.MainThreadStackSlot : 0x00006FFF_F000_0000UL;
 		var lowestStack = highestStack - (63 * NativeGuestStackStride);
 		if (candidate < lowestStack || candidate > highestStack)
 		{

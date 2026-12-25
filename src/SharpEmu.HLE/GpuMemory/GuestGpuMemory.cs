@@ -407,7 +407,7 @@ public sealed class GuestGpuMemory : IDisposable
     // NoteEmulatorWrite after it; otherwise MarkCpuWrite before and MarkCpuWriteLanded after.
     internal ManagedWriteLease BeginManagedWrite(ulong address, ulong size, bool emulatorWrite = false)
     {
-        var valid = address != 0 && size != 0 && new GuestSpan(address, size).IsValid;
+        var valid = address != 0 && IsTrackedWrite(address, size);
         // No backend makes GPU claims over these pages (GuestWriteReservations.Gate.cs): the write marks the stores before
         // and after it lands, as it did before the lease, and its thread's depth lets a claimant that registers meanwhile
         // wait for it to land.
@@ -449,9 +449,16 @@ public sealed class GuestGpuMemory : IDisposable
         }
     }
 
+    // The emulator writes to the threads' stacks in many calls. Nothing in their area is registered unless the title
+    // maps memory there itself, so those writes are done here.
+    private bool IsTrackedWrite(ulong address, ulong size) =>
+        size != 0 && new GuestSpan(address, size).IsValid &&
+        (!GuestMemoryLayout.IsInStackArea(address, size) ||
+         Volatile.Read(ref _spanSnapshot) is not { TouchesStackArea: false } || Volatile.Read(ref _lazySnapshot).TouchesStackArea);
+
     private void MarkManagedWriteParts(ulong address, ulong size, bool landed, bool emulatorWrite)
     {
-        if (size == 0 || !new GuestSpan(address, size).IsValid) return;
+        if (!IsTrackedWrite(address, size)) return;
         var snapshot = Volatile.Read(ref _spanSnapshot) ?? throw new ObjectDisposedException(nameof(GuestGpuMemory));
         var lazy = Volatile.Read(ref _lazySnapshot);
         if (snapshot.Contains(address, size) || lazy.Contains(address, size))

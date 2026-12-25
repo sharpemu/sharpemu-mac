@@ -18,8 +18,9 @@ internal sealed partial class MetalRenderHost
     internal static readonly TimeSpan SlowCompile = TimeSpan.FromSeconds(2);
 
     /// <summary>
-    /// Any thread but the worker and the command thread, either of which may hang. The lines that take no lock are written
-    /// first: the last one needs the queue's lock, and a caller that gives up on it still has the others.
+    /// Any thread but the worker and the command thread, either of which may hang. The lines come first that need no lock
+    /// held across anything that can block: the last one needs the queue's lock, and a caller that gives up on it still
+    /// has the others.
     /// </summary>
     internal void ReportStall()
     {
@@ -32,12 +33,19 @@ internal sealed partial class MetalRenderHost
     internal IEnumerable<string> DescribeStall()
     {
         var stream = _commandThread is { } thread ? thread.DescribeState() : "stream=[on the worker]";
+        // Failures as the completion handler counts them, since startup: the worker's own count follows only when it runs,
+        // and starts again with every PERF line.
         yield return $"worker: {stream} committed={CommittedSerial} " +
-            $"signaled={MetalV2Native.SendValue64(_sharedEvent, SelSignaledValue)} failed={Interlocked.Read(ref _failedSubmissions)}";
+            $"signaled={MetalV2Native.SendValue64(_sharedEvent, SelSignaledValue)} failed={_completions.FailedSubmissions}";
+        foreach (var line in DescribeInFlight())
+        {
+            yield return line;
+        }
+
         yield return $"compiles: {GuestGpuProgress.Shared.SampleLocal().Describe(Stopwatch.GetTimestamp())}; " +
             $"runtime={MetalCompileScheduler.Shared.RuntimePending} prewarm={MetalCompileScheduler.Shared.PrewarmInFlight} " +
             $"pipelines=[{_compiler?.DescribeInFlight() ?? "none"}]";
-        yield return $"queues:{CommandStream.DescribeHeads()}";
+        yield return $"queues:{_commandStream?.DescribeHeads() ?? " none, the command stream has not been created"}";
     }
 
     private static void NoteSlowCompile(string what, ulong hash, long startedTicks)

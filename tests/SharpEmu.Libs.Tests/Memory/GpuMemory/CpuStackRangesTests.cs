@@ -112,6 +112,64 @@ public sealed class CpuStackRangesTests : IDisposable
         Assert.Empty(_fatals);
     }
 
+    // A thread's stack is not registered, but a watch over it would still take its write access: the thread could not
+    // even be told of the fault. The first stacks are mapped before a manager is attached.
+    [Fact]
+    public void ThreadStacks_KeepTheirAccessWithoutBeingRegistered()
+    {
+        const ulong before = 0xF_6000_0000, after = before - 0x100_0000;
+        using var memory = new GuestGpuMemory(_space);
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(null);
+        try
+        {
+            GuestGpuMemoryHook.NoteThreadStack(before, 0x4000);
+            GuestGpuMemoryHook.Attach(memory);
+            GuestGpuMemoryHook.NoteThreadStack(after, 0x4000);
+            foreach (var stack in new[] { before, after })
+            {
+                _space.Protects.Clear();
+                memory.Pages.AddWatch(stack, 0x4000, blockReads: false);
+                Assert.All(_space.Protects, static protect => Assert.Equal(ReadWrite, protect.Item3));
+                memory.Pages.RemoveWatch(stack, 0x4000, blockReads: false);
+                GuestGpuMemoryHook.NoteThreadStackReleased(stack);
+            }
+
+            Assert.Empty(memory.Pages.Stacks.Snapshot);
+            Assert.Empty(_fatals);
+        }
+        finally
+        {
+            GuestGpuMemoryHook.NoteThreadStackReleased(before);
+            GuestGpuMemoryHook.NoteThreadStackReleased(after);
+            GuestGpuMemoryHook.Attach(null);
+            GuestGpuMemoryHook.Attach(previous);
+        }
+    }
+
+    // Writes to a stack leave the stores alone, until the title maps memory of its own in the area.
+    [Fact]
+    public void ManagedWritesInTheStackArea_AreMarkedOnlyWhereTheTitleMappedMemory()
+    {
+        if (!OperatingSystem.IsMacOS())
+            return;
+        const ulong stack = 0xF_6000_0000, mapped = 0xC_0000_0000;
+        var store = new RecordingStore();
+        using var memory = new GuestGpuMemory(_space);
+        memory.AttachStores(store, null);
+        memory.Register(0x10000, 0x4000, ReadWrite);
+        Assert.All(store.Writes, static write => Assert.Equal(0x10000UL, write.Address));
+        store.Writes.Clear();
+        using (memory.BeginManagedWrite(stack, 8)) { }
+        Assert.Empty(store.Writes);
+
+        memory.Register(mapped, 0x4000, ReadWrite);
+        store.Writes.Clear();
+        using (memory.BeginManagedWrite(mapped, 8)) { }
+        Assert.NotEmpty(store.Writes);
+        Assert.All(store.Writes, static write => Assert.Equal(mapped, write.Address));
+    }
+
     private sealed class RecordingStore : IGuestBufferStore
     {
         public List<(ulong Address, ulong Size)> Writes { get; } = new();

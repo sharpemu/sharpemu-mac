@@ -222,6 +222,39 @@ public sealed class CmaskClearSceneTests(ITestOutputHelper output) : SceneTestBa
         Assert.Equal([(byte)0xFF], rig.Read(mask, MaskBytes).Distinct());
     }
 
+    // The clear registers hold one packed texel of any format, the upper half of an 8-byte one in the second word. A velocity
+    // target is cleared to -10000 in red, which says that nothing was drawn there.
+    [Theory]
+    [InlineData(5u, 7u, 0x0000F0E2u, 0u)]
+    [InlineData(5u, 5u, 0x0001FFFEu, 0u)]
+    [InlineData(6u, 7u, 0x781F_03C0u, 0u)]
+    [InlineData(12u, 7u, 0xBC003C00u, 0x3C003800u)]
+    [InlineData(12u, 4u, 0x00020001u, 0x00040003u)]
+    public void AClearColourOfAnyFormatReachesTheTiles(uint format, uint numberType, uint word0, uint word1)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var wide = format == 12;
+        var (target, mask) = Surface(rig, mask: 0x00, wide ? 2 * Size : Size);
+        var state = State(target, mask);
+        state.Context[Cx.CbColor0Info] = (state.Context[Cx.CbColor0Info] & ~((0x1Fu << 2) | (7u << 8))) | (format << 2) | (numberType << 8);
+        state.Context[Cx.CbColor0ClearWord0] = word0;
+        state.Context[Cx.CbColor0ClearWord1] = word1;
+        state.Context[Cx.CbColorControl] = (2u << 4) | (0xCCu << 16);
+        rig.Submit(rig.DrawMesh(new ScenePm4(), state, SceneDraws.Quad(0.5f, 1, 0, 0, 1)));
+
+        Assert.Empty(rig.Fatals);
+        Assert.Equal([(byte)0xFF], rig.Read(mask, MaskBytes).Distinct());
+        if (wide)
+        {
+            Assert.Equal([((ulong)word1 << 32) | word0], rig.Read<ulong>(target, (int)(Size * Size)).Distinct());
+        }
+        else
+        {
+            Assert.Equal([word0], rig.Read<uint>(target, (int)(Size * Size)).Distinct());
+        }
+    }
+
     /// <summary>What writes a mask.</summary>
     public enum MaskStore
     {

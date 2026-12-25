@@ -1013,17 +1013,101 @@ public sealed class SaveDataExportsTests : IDisposable
             SaveDataExports.SaveDataDeleteTransactionResource(Reg(rdi: unchecked((uint)second))));
     }
 
-    [Fact]
-    public void UmountInCommitMode_CommitsThePreparedUpdateOfItsMount()
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(1u)]
+    [InlineData(2u)]
+    [InlineData(0x10000u)]
+    public void Umount_EndsThePreparedUpdateOfItsMountInEveryMode(uint mode)
     {
         Assert.Equal(0, Mount());
         WriteAscii(MountPointStr, MountPoint);
         var resource = SaveDataExports.SaveDataCreateTransactionResource(Reg(rdi: 0x1000));
         Prepare(resource);
 
-        Assert.Equal(0, SaveDataExports.SaveDataUmount2(Reg(rdi: 1, rsi: MountPointStr)));
+        Assert.Equal(0, SaveDataExports.SaveDataUmount2(Reg(rdi: mode, rsi: MountPointStr)));
 
         Assert.Equal(0, SaveDataExports.SaveDataDeleteTransactionResource(Reg(rdi: unchecked((uint)resource))));
+    }
+
+    [Fact]
+    public void Umount_LeavesThePreparedUpdateOfAnotherMount()
+    {
+        const ulong secondMountPoint = Base + 0x360;
+        Assert.Equal(0, Mount());
+        Assert.Equal(0, Mount(dirName: "SAVE0001", mountParam: SecondMountParam, mountResult: SecondMountResult, dirNamePointer: SecondDirNamePtr));
+        WriteAscii(secondMountPoint, MountPoint);
+        WriteAscii(MountPointStr, "/savedata1");
+        var resource = SaveDataExports.SaveDataCreateTransactionResource(Reg(rdi: 0x1000));
+        Prepare(resource);
+
+        Assert.Equal(0, SaveDataExports.SaveDataUmount2(Reg(rsi: secondMountPoint)));
+
+        Assert.Equal(ResourceBusy, SaveDataExports.SaveDataDeleteTransactionResource(Reg(rdi: unchecked((uint)resource))));
+    }
+
+    // Create, mount, prepare, unmount, delete is one save. A game that saves often must not run out of resources.
+    [Fact]
+    public void RepeatedSaves_NeverRunOutOfTransactionResources()
+    {
+        WriteAscii(MountPointStr, MountPoint);
+        const uint createOrOpen = 1u << 5;
+        for (var save = 0; save < 40; save++)
+        {
+            var resource = SaveDataExports.SaveDataCreateTransactionResource(Reg());
+            Assert.True(resource > 0, $"save {save}: 0x{resource:X8}");
+            Assert.Equal(0, Mount(createOrOpen));
+            Prepare(resource);
+            Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(rdi: MountPointStr)));
+            Assert.Equal(0, SaveDataExports.SaveDataDeleteTransactionResource(Reg(rdi: unchecked((uint)resource))));
+        }
+    }
+
+    [Fact]
+    public void Prepare_OfAPointThatIsNotMounted_ReportsNotMountedAndPreparesNothing()
+    {
+        WriteAscii(MountPointStr, MountPoint);
+        var resource = SaveDataExports.SaveDataCreateTransactionResource(Reg(rdi: 0x1000));
+        Span<byte> param = stackalloc byte[0x28];
+        param.Clear();
+        BinaryPrimitives.WriteInt32LittleEndian(param, resource);
+        Assert.True(_memory.TryWrite(PrepareParam, param));
+
+        Assert.Equal(unchecked((int)0x809F0004), SaveDataExports.SaveDataPrepare(Reg(rdi: MountPointStr, rsi: PrepareParam)));
+
+        Assert.Equal(0, SaveDataExports.SaveDataDeleteTransactionResource(Reg(rdi: unchecked((uint)resource))));
+    }
+
+    [Fact]
+    public void UmountWithBackup_QueuesTheUnmountBackupEventOfThatSave()
+    {
+        Assert.Equal(0, Mount());
+        WriteAscii(MountPointStr, MountPoint);
+
+        Assert.Equal(0, SaveDataExports.SaveDataUmount2(Reg(rdi: 0x10001, rsi: MountPointStr)));
+
+        Assert.Equal(0, SaveDataExports.SaveDataGetEventResult(Reg(rsi: EventOut)));
+        var ev = new byte[0x68];
+        Assert.True(_memory.TryRead(EventOut, ev));
+        Assert.Equal(1u, BinaryPrimitives.ReadUInt32LittleEndian(ev));
+        Assert.Equal(0, BinaryPrimitives.ReadInt32LittleEndian(ev.AsSpan(0x04)));
+        Assert.Equal(UserId, BinaryPrimitives.ReadInt32LittleEndian(ev.AsSpan(0x08)));
+        Assert.Equal(TitleId[..10], Encoding.ASCII.GetString(ev, 0x10, 0x10).TrimEnd('\0'));
+        Assert.Equal(DirName, Encoding.ASCII.GetString(ev, 0x20, 0x20).TrimEnd('\0'));
+        Assert.Equal(NoEvent, SaveDataExports.SaveDataGetEventResult(Reg(rsi: EventOut)));
+    }
+
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(1u)]
+    public void UmountWithoutBackup_QueuesNoEvent(uint mode)
+    {
+        Assert.Equal(0, Mount());
+        WriteAscii(MountPointStr, MountPoint);
+
+        Assert.Equal(0, SaveDataExports.SaveDataUmount2(Reg(rdi: mode, rsi: MountPointStr)));
+
+        Assert.Equal(NoEvent, SaveDataExports.SaveDataGetEventResult(Reg(rsi: EventOut)));
     }
 
     private void Prepare(int resource)

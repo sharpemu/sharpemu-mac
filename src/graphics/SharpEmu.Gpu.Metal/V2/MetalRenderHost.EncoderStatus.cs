@@ -29,10 +29,6 @@ internal sealed partial class MetalRenderHost
 
     private static long _labelledEncoders;
 
-    private nint NewCommandBuffer() => EncoderStatusEnabled
-        ? MetalNative.Send(RecordQueue, SelCommandBufferWithDescriptor, EncoderStatusDescriptor.Value)
-        : MetalNative.Send(RecordQueue, SelCommandBuffer);
-
     private static void LabelEncoder(nint encoder, string kind)
     {
         if (!EncoderStatusEnabled || encoder == 0)

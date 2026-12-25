@@ -12,20 +12,30 @@ public static class HostSessionControl
     private static Action<string>? _shutdownHandler;
     private static string? _pendingShutdownReason;
     private static int _shutdownRequested;
-    private static string? _failureReason;
+    private static Failure? _failure;
+
+    private sealed record Failure(string Reason, bool ByTheGame);
 
     /// <summary>
-    /// Why the emulator, not the user or the guest, ended this session; null for a normal end. The process then
-    /// exits with a failure code, so the launcher shows the run as failed.
+    /// Why this session failed; null when the user or the guest ended it normally. The process then exits with a
+    /// failure code, so the launcher shows the run as failed.
     /// </summary>
-    public static string? FailureReason => Volatile.Read(ref _failureReason);
+    public static string? FailureReason => Volatile.Read(ref _failure)?.Reason;
 
-    /// <summary>Records why the session cannot go on, unless it is ending already.</summary>
-    public static void ReportFailure(string reason)
+    /// <summary>Whether the failure is the game's own: it called abort or one of the calls that act like it.</summary>
+    public static bool GameStoppedItself => Volatile.Read(ref _failure) is { ByTheGame: true };
+
+    /// <summary>Records why the emulator cannot go on with the session, unless it is ending already.</summary>
+    public static void ReportFailure(string reason) => Report(new Failure(reason, ByTheGame: false));
+
+    /// <summary>Records with which call the game gave up, unless the session is ending already.</summary>
+    public static void ReportGameAbort(string reason) => Report(new Failure(reason, ByTheGame: true));
+
+    private static void Report(Failure failure)
     {
         if (!IsShutdownRequested)
         {
-            Interlocked.CompareExchange(ref _failureReason, reason, null);
+            Interlocked.CompareExchange(ref _failure, failure, null);
         }
     }
 
@@ -43,7 +53,7 @@ public static class HostSessionControl
     public static void ResetShutdownRequest()
     {
         Interlocked.Exchange(ref _pendingShutdownReason, null);
-        Volatile.Write(ref _failureReason, null);
+        Volatile.Write(ref _failure, null);
         Volatile.Write(ref _shutdownRequested, 0);
     }
 

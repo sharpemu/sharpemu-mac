@@ -213,6 +213,7 @@ internal sealed partial class MetalRenderHost :
             // A failure the handler records while the worker is parked: the worker acts on it now,
             // since a guest waiting on the failed submission's label never submits again.
             FailureRecorded = WakeForFailure,
+            WaitStalled = serial => ReportInFlight($"The worker has waited long for the GPU to reach serial {serial}."),
         };
         if (GateHoistProbe)
         {
@@ -849,9 +850,14 @@ internal sealed partial class MetalRenderHost :
         NoteCommandBufferForTelemetry();
         MetalMemoryTelemetry.Commits.Add();
         Volatile.Write(ref _submittedSerial, serial);
-        _guestMemory.AttachSubmissionResidency(discarded == 0 ? _commandBuffer : 0);
+        var residency = _guestMemory.AttachSubmissionResidency(discarded == 0 ? _commandBuffer : 0);
         if (discarded == 0)
         {
+            if (!_openOnHoist)
+            {
+                TrackSubmission(_commandBuffer, serial, residency);
+            }
+
             MetalNative.SendVoid(_commandBuffer, SelCommit);
         }
 
@@ -1646,7 +1652,7 @@ internal sealed partial class MetalRenderHost :
         }
 
         _lastCommitTimestamp = now;
-        var buffer = NewCommandBuffer();
+        var buffer = NewCommandBuffer(extra: true);
         if (buffer == 0)
         {
             return;
@@ -1654,6 +1660,7 @@ internal sealed partial class MetalRenderHost :
 
         MetalMemoryTelemetry.CommandBuffers.Add();
         MetalMemoryTelemetry.Commits.Add();
+        _commandBufferSlots.Track(buffer, _nextSerial, MetalCommandBufferKind.KeepWarm);
         MetalNative.SendVoid(buffer, SelCommit);
         _keepWarmSubmissions++;
     }
@@ -2690,10 +2697,11 @@ internal sealed partial class MetalRenderHost :
 
     // A read this small that waits for the GPU is a command-processor operand (an indirect
     // draw's arguments, a count, a predicate) rather than data; each distinct reader is
-    // named once, with its stack, so the stall can be traced to the packet that asked.
+    // named once, with its callers, so the stall can be traced to the packet that asked.
     // With SHARPEMU_METAL_V2_WAIT_ORIGINS=1 the readers of data are named as well.
     private const ulong SmallReadWaitBytes = 0x14;
     private const int MaxSmallReadWaitSites = 64;
+    private const int SmallReadWaitCallers = 10;
     private readonly HashSet<string> _smallReadWaitSites = new(StringComparer.Ordinal);
 
     private void ReportSmallReadWaitSite(ulong address, ulong size)
@@ -2703,21 +2711,37 @@ internal sealed partial class MetalRenderHost :
             return;
         }
 
-        // The first frame past this host's and the interpreter's read helpers says who read.
-        var site = "unknown";
+        // The first frame past this host's and the interpreter's read helpers says who read, the next ones for what. They
+        // stand in one line: a stack trace under it was taken for an exception.
+        var site = string.Empty;
+        var callers = new System.Text.StringBuilder();
+        var named = 0;
         foreach (var frame in new System.Diagnostics.StackTrace(1, false).GetFrames())
         {
             var method = frame.GetMethod();
             var type = method?.DeclaringType;
-            if (method is null || type is null || type == typeof(MetalRenderHost) ||
-                method.Name.StartsWith("Read", StringComparison.Ordinal) ||
-                method.Name.StartsWith("TryRead", StringComparison.Ordinal))
+            if (method is null || type is null || (named == 0 &&
+                (type == typeof(MetalRenderHost) ||
+                 method.Name.StartsWith("Read", StringComparison.Ordinal) ||
+                 method.Name.StartsWith("TryRead", StringComparison.Ordinal))))
             {
                 continue;
             }
 
-            site = $"{type.FullName}.{method.Name}";
-            break;
+            if (named == 0)
+            {
+                site = $"{type.FullName}.{method.Name}";
+                if (_smallReadWaitSites.Contains(site))
+                {
+                    return;
+                }
+            }
+
+            callers.Append(named == 0 ? string.Empty : " < ").Append(type.Name).Append('.').Append(method.Name);
+            if (++named == SmallReadWaitCallers)
+            {
+                break;
+            }
         }
 
         if (!_smallReadWaitSites.Add(site))
@@ -2726,8 +2750,8 @@ internal sealed partial class MetalRenderHost :
         }
 
         Console.Error.WriteLine(
-            $"[METAL-V2][{(size <= SmallReadWaitBytes ? "SMALL-READ-WAIT" : "READ-WAIT")}] read=0x{address:X16}+0x{size:X} site={site}{Environment.NewLine}" +
-            Environment.StackTrace);
+            $"[METAL-V2][INFO] A guest read waited for the GPU to write its bytes (named once per reader): " +
+            $"read=0x{address:X16}+0x{size:X} by={callers}.");
     }
 
     /// <summary>
@@ -3401,6 +3425,8 @@ internal sealed partial class MetalRenderHost :
             $"{DescribeStagingWindow()} " +
             // The device's whole allocation by class, the in-flight bound and GPU memory failures.
             $"{DescribeGpuMemoryWindow()} " +
+            // The worker's waits for a free command buffer: cb_limit (MetalRenderHost.CommandBufferLimit.cs).
+            $"{DescribeCommandBufferWindow()} " +
             $"sampled_dcc_clears={_imageCache.TakeSampledDccClears()} " +
             $"dcc_repeats_skipped={_imageCache.TakeDccRepeatsSkipped()} dcc_run_marker_hits={_imageCache.TakeDccRunMarkerHits()} " +
             $"dcc_slices_coalesced={_imageCache.TakeDccSlicesCoalesced()} " +
@@ -3782,6 +3808,7 @@ internal sealed partial class MetalRenderHost :
             // Committed ahead of the buffer just waited for, so finished with it.
             RetireUploadPreludes(CompletedSerial, all: true);
             ReleaseInFlightSubmissions();
+            _commandBufferSlots.ReleaseAll();
             ReportStepCaps();
             ReportCallFaults(shutdown: true);
             DisposeStepReport();

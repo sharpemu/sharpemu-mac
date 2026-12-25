@@ -140,13 +140,11 @@ public static partial class KernelPosixCompatExports
 
         if (signal == SignalAbort)
         {
-            Console.Error.WriteLine($"[LOADER][INFO] {call}(SIGABRT) by guest - terminating");
-            GuestThreadExecution.RequestCurrentEntryExit("abort", -1);
+            KernelExports.EndTitleWithError("abort", $"{call}(SIGABRT)", ulong.MaxValue, -1);
             return ReturnPosix(ctx, -1);
         }
 
-        Console.Error.WriteLine($"[LOADER][INFO] {call}({signal}) by guest with the default action - terminating");
-        GuestThreadExecution.RequestCurrentEntryExit(call, 128 + signal);
+        KernelExports.EndTitleWithError(call, $"{call}({signal}) with the default action", (ulong)(128 + signal), 128 + signal);
         return ReturnPosix(ctx, 0);
     }
 
