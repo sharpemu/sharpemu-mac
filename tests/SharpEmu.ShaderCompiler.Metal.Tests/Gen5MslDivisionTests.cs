@@ -479,6 +479,12 @@ public sealed class Gen5MslDivisionTests(ITestOutputHelper output)
             inputs.Add(BitConverter.SingleToUInt32Bits(integer));
         }
 
+        for (var shift = 0; shift < 32; shift++)
+        {
+            // Exact reciprocals, which the record count proof counts on (DispatchBufferFootprint.FloatResults).
+            inputs.Add(BitConverter.SingleToUInt32Bits(1u << shift));
+        }
+
         for (var i = 0; i < 4000; i++)
         {
             // The u32 conversions the integer division takes the reciprocal of, every width.

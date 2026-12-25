@@ -305,6 +305,10 @@ public static class LiveSwitches
     // compute encoder ahead of it (MetalRenderHost.LaunchInPass.cs).
     public static readonly LiveSwitch LaunchInPass = Add(Flag("SHARPEMU_METAL_V2_LAUNCH_IN_PASS"));
 
+    // A dispatch whose record counts the GPU loads is bounded by a proof that takes the reciprocal the translators emit
+    // (DeviceRecordCountPlan.RefinedReciprocal).
+    public static readonly LiveSwitch DeviceCountRefinedReciprocal = Add(Flag("SHARPEMU_DEVICE_COUNT_REFINED_RECIPROCAL"));
+
     // A host read of what a command-processor copy still has to write takes the copy's bytes (MetalRenderHost.CopyReads.cs).
     public static readonly LiveSwitch CaptureCopies = Add(Flag("SHARPEMU_METAL_V2_CAPTURE_COPIES"));
 
