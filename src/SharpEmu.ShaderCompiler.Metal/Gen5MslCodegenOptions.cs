@@ -244,6 +244,24 @@ public sealed record Gen5MslCodegenOptions(
     /// (Gen5LaneObservationAnalysis exactLanes). SHARPEMU_MSL_UNOBSERVED_EXACT=0 keeps the previous analysis.</summary>
     public bool ExactLaneUnobservedWrites { get; init; } = true;
 
+    /// <summary>The exact unobserved-write analysis keeps track of the lanes a restore of EXEC wakes where it lost them
+    /// before, so large shaders drop the guards smaller ones already did (Gen5LaneObservationAnalysis spilledMasks).
+    /// In every wave size: V_MOVRELS_B32 is a read of the registers M0 can reach, or of all of them, instead of a reason
+    /// to give up on the program; EXEC made of two saved masks wakes lanes of the first (the end of a waterfall loop);
+    /// and a whole-wave section passes on what a saved mask bounds, with the value a reduction takes from the lanes that
+    /// were on. In a 32-lane guest wave: a saved EXEC is followed through the VGPR lane it is parked in, a mask is one
+    /// SGPR, so a compare into VCC_LO leaves the EXEC saved in VCC_HI alone, and V_READFIRSTLANE_B32 reads a running lane
+    /// where EXEC is known not to be zero (Gen5ExecNonZeroAnalysis).
+    /// SHARPEMU_MSL_UNOBSERVED_SPILLED=0 keeps the previous analysis.</summary>
+    public bool SpilledMaskUnobservedWrites { get; init; } = true;
+
+    /// <summary><see cref="BoundedRelativeMoves"/> also bounds an index that vector code selects among constants: the
+    /// lowest set bit of a mask built with V_CNDMASK_B32 and V_OR_B32, scaled with V_LSHL_ADD_U32, which is how
+    /// compilers pick a shadow cascade (Gen5MoveRelativeOffsets selects). The move then chooses among the few registers
+    /// of those records; unbounded it is a switch over every register the program names, which keeps all of them alive up
+    /// to it. SHARPEMU_MSL_MOVREL_SELECTS=0 leaves such a move unbounded.</summary>
+    public bool SelectedRelativeMoves { get; init; } = true;
+
     /// <summary>The unobserved-write elision for every stage but multi-wave mesh shaders.
     /// The analysis follows lanes, not simdgroups: a value an inactive lane never reads
     /// back after EXEC widens is dead in that lane whether the guest wave is one Apple
@@ -485,6 +503,8 @@ public sealed record Gen5MslCodegenOptions(
         LaneExactUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_LANES") != "0",
         NestedMaskUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_NESTED") != "0",
         ExactLaneUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_EXACT") != "0",
+        SelectedRelativeMoves = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MOVREL_SELECTS") != "0",
+        SpilledMaskUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_SPILLED") != "0",
         GeometryOutputCapacity = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GEOMETRY_CAPACITY") == "1",
         PackedFormatLoads = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PACKED_FORMAT_LOADS") != "0",
         FormatLoadComponentBounds = Environment.GetEnvironmentVariable("SHARPEMU_METAL_FORMAT_LOAD_COMPONENT_BOUNDS") != "0",

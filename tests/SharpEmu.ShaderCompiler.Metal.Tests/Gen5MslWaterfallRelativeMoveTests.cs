@@ -20,8 +20,10 @@ public sealed class Gen5MslWaterfallRelativeMoveTests(ITestOutputHelper output)
 
     // v40 = v[20 + 3 * (lane & 3)] through a waterfall loop, stored at lane * 4. v20, v23, v26, v29 hold 100, 103,
     // 106, 109. With partialEntry, V_CMPX first keeps lanes 0..28 only, so the index is written with a partial EXEC
-    // and only the subset analysis (EXEC at the read is a subset of EXEC at the write) bounds M0.
-    private static Gen5ComputeFixture Waterfall(bool partialEntry)
+    // and only the subset analysis (EXEC at the read is a subset of EXEC at the write) bounds M0. With selected, the
+    // index is 3 * lowest set bit of 8 | (lane & 7), the mask put together with V_CNDMASK and V_OR as compilers
+    // write the choice of a shadow cascade.
+    private static Gen5ComputeFixture Waterfall(bool partialEntry, bool selected = false)
     {
         var words = new List<uint>
         {
@@ -37,10 +39,30 @@ public sealed class Gen5MslWaterfallRelativeMoveTests(ITestOutputHelper output)
             words.Add(0x7DA8009D);  // v_cmpx_gt_u32 29, v0             lanes 0..28
         }
 
+        words.AddRange(selected
+            ?
+            [
+                0x36040081,             // v_and_b32 v2, 1, v0
+                0x7D8A0480,             // v_cmp_ne_u32 vcc, 0, v2
+                0x020712F9, 0x86860688, // v_cndmask_b32_sdwa v3, 8, 9, vcc
+                0x020916F9, 0x8686068A, // v_cndmask_b32_sdwa v4, 10, 11, vcc
+                0x36040082,             // v_and_b32 v2, 2, v0
+                0x7D8A0480,             // v_cmp_ne_u32 vcc, 0, v2
+                0x02060903,             // v_cndmask_b32 v3, v3, v4, vcc
+                0x380A0684,             // v_or_b32 v5, 4, v3
+                0x36040084,             // v_and_b32 v2, 4, v0
+                0x7D8A0480,             // v_cmp_ne_u32 vcc, 0, v2
+                0x02060B03,             // v_cndmask_b32 v3, v3, v5, vcc
+                0x7E147503,             // v_ffbl_b32 v10, v3
+                0xD746000B, 0x0429030A, // v_lshl_add_u32 v11, v10, 1, v10  index in {0, 3, 6, 9}
+            ]
+            :
+            [
+                0x36140083,             // v_and_b32 v10, 3, v0
+                0x16161483,             // v_mul_u32_u24 v11, 3, v10       index in {0, 3, 6, 9}
+            ]);
         words.AddRange(
         [
-            0x36140083,             // v_and_b32 v10, 3, v0
-            0x16161483,             // v_mul_u32_u24 v11, 3, v10       index in {0, 3, 6, 9}
             0xBE86037E,             // s_mov_b32 s6, exec_lo
             0xBE82037E,             // s_mov_b32 s2, exec_lo
             0x7E08050B,             // loop: v_readfirstlane_b32 s4, v11
@@ -55,18 +77,20 @@ public sealed class Gen5MslWaterfallRelativeMoveTests(ITestOutputHelper output)
             0xBF810000,             // s_endpgm
         ]);
         return new Gen5ComputeFixture(
-            partialEntry ? "waterfall-movrel-partial" : "waterfall-movrel",
+            (partialEntry ? "waterfall-movrel-partial" : "waterfall-movrel") + (selected ? "-selected" : string.Empty),
             [.. words],
             StoreScalarResourceBase: 8,
             StoreBackingBytes: 128);
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void AWaterfallIndexBoundsTheRelativeMove(bool partialEntry)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void AWaterfallIndexBoundsTheRelativeMove(bool partialEntry, bool selected)
     {
-        var shader = Gen5ComputeFixtures.CompileRequestOrThrow(Waterfall(partialEntry));
+        var shader = Gen5ComputeFixtures.CompileRequestOrThrow(Waterfall(partialEntry, selected));
 
         // Bounded: the source is a choice among v20, v23, v26 and v29 on M0, with no run-time register number
         // wrapped into the file (the unbounded form's "(20u + m0) & 255u") and no indexed file.
@@ -74,6 +98,18 @@ public sealed class Gen5MslWaterfallRelativeMoveTests(ITestOutputHelper output)
         Assert.DoesNotContain(") & 255u", shader.Source, StringComparison.Ordinal);
         Assert.DoesNotContain("uint v[256]", shader.Source, StringComparison.Ordinal);
         Assert.Contains("v29", shader.Source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ASelectedIndexStaysUnboundedWithTheSwitchOff()
+    {
+        var off = new Gen5MslCodegenOptions { SelectedRelativeMoves = false };
+        Assert.Contains("(20u + ", Gen5ComputeFixtures.CompileRequestOrThrow(Waterfall(false, selected: true), options: off).Source, StringComparison.Ordinal);
+
+        // The switch is only about selected indices: a masked one gives the same text either way.
+        Assert.Equal(
+            Gen5ComputeFixtures.CompileRequestOrThrow(Waterfall(false), options: new Gen5MslCodegenOptions()).Source,
+            Gen5ComputeFixtures.CompileRequestOrThrow(Waterfall(false), options: off).Source);
     }
 
     [Fact]
@@ -93,14 +129,18 @@ public sealed class Gen5MslWaterfallRelativeMoveTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void TheBoundedWaterfallMatchesTheReference(bool partialEntry)
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    public void TheBoundedWaterfallMatchesTheReference(bool partialEntry, bool selected, bool bounded)
     {
         if (SkipWithoutMetalDevice("the waterfall relative-move execution test")) return;
 
-        var fixture = Waterfall(partialEntry);
-        var shader = Gen5ComputeFixtures.CompileRequestOrThrow(fixture);
+        var fixture = Waterfall(partialEntry, selected);
+        var shader = Gen5ComputeFixtures.CompileRequestOrThrow(fixture, options: new Gen5MslCodegenOptions { SelectedRelativeMoves = bounded });
         Assert.True(
             MetalNative.TryCompileLibrary(shader.Source, out var library, out var compileError),
             $"{compileError}\n{shader.Source}");
@@ -124,7 +164,8 @@ public sealed class Gen5MslWaterfallRelativeMoveTests(ITestOutputHelper output)
 
         for (var lane = 0u; lane < 32; lane++)
         {
-            var expected = partialEntry && lane >= 29 ? Sentinel : 100u + (3u * (lane & 3u));
+            var index = selected ? (uint)System.Numerics.BitOperations.TrailingZeroCount(8u | (lane & 7u)) : lane & 3u;
+            var expected = partialEntry && lane >= 29 ? Sentinel : 100u + (3u * index);
             Assert.Equal(expected, BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan((int)lane * 4)));
         }
     }

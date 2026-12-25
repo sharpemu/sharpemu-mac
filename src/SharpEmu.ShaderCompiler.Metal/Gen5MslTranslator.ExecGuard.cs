@@ -224,9 +224,13 @@ public static partial class Gen5MslTranslator
                 _request.Program,
                 wave32: _waveLaneCount == 32,
                 trackLaneSpills: _options.ExecLaneSpills,
-                trackWholeWave: _options.ExecWholeWave);
+                trackWholeWave: _options.ExecWholeWave,
+                singleMasks: _options.SpilledMaskUnobservedWrites && MasksAreSingleWrites);
             return _execFullPcs.Contains(pc);
         }
+
+        // A 32-lane wave whose compares write one SGPR (StoreMaskBit): the EXEC analyses may keep what the next one holds.
+        private bool MasksAreSingleWrites => _waveLaneCount == 32 && VccIsLowHalfOnly;
 
         private bool ExecRunsApply => _options.ExecRuns && _options.ExecGuardElision && _request.EnableExecGuardElision;
 
@@ -246,7 +250,9 @@ public static partial class Gen5MslTranslator
                 _laneObservationPlan = Ir.Gen5LaneObservationAnalysis.Analyze(
                     _request.Program, wave32: _waveLaneCount == 32, trackLaneSpills: _options.ExecLaneSpills,
                     trackWholeWave: _options.ExecWholeWave, nestedMasks: _options.NestedMaskUnobservedWrites,
-                    exactLanes: ExactLanesApply);
+                    exactLanes: ExactLanesApply, spilledMasks: _options.SpilledMaskUnobservedWrites,
+                    relativeOffsets: _options.SpilledMaskUnobservedWrites && _options.BoundedRelativeMoves ? MoveRelativeOffsets() : null,
+                    singleWrites: MasksAreSingleWrites);
                 _laneObservationPlanBuilt = true;
             }
 
