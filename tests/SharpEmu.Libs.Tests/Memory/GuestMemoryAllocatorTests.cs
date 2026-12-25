@@ -14,7 +14,7 @@ public sealed class GuestMemoryAllocatorTests
     public void FreedRangesAreReusedAndCoalesced()
     {
         using var memory = new PhysicalVirtualMemory(new FakeHostMemory());
-        const ulong usableArenaSize = 0x2000_0000 - 0x1000;
+        const ulong usableArenaSize = 0x2000_0000 - HostPage.Bytes;
 
         Assert.True(memory.TryAllocateGuestMemory(0x4000, 0x1000, out var first));
         Assert.True(memory.TryAllocateGuestMemory(0x8000, 0x1000, out var second));
@@ -47,7 +47,7 @@ public sealed class GuestMemoryAllocatorTests
     [Fact]
     public void SegmentProtectionIsAppliedInContiguousRuns()
     {
-        const ulong pageSize = 0x1000;
+        const ulong pageSize = HostPage.Bytes;
         using var host = new RecordingHostMemory(3 * pageSize);
         using var memory = new PhysicalVirtualMemory(host);
 
@@ -80,7 +80,7 @@ public sealed class GuestMemoryAllocatorTests
     public unsafe void GetPointerCommitsLazyPageBeforeReturningIt()
     {
         const ulong address = 0x00005000_0000_0000;
-        const ulong pageSize = 0x1000;
+        const ulong pageSize = HostPage.Bytes;
         using var host = new LazyHostMemory(address);
         using var memory = new PhysicalVirtualMemory(host);
         memory.AllocateAt(address, (4UL << 30) + pageSize, executable: false, allowAlternative: false);
@@ -522,8 +522,8 @@ public sealed class GuestMemoryAllocatorTests
 
         public RecordingHostMemory(ulong size)
         {
-            _allocation = System.Runtime.InteropServices.Marshal.AllocHGlobal(checked((nint)(size + 0xFFF)));
-            Address = (unchecked((ulong)_allocation) + 0xFFF) & ~0xFFFUL;
+            _allocation = System.Runtime.InteropServices.Marshal.AllocHGlobal(checked((nint)(size + HostPage.Bytes - 1)));
+            Address = (unchecked((ulong)_allocation) + HostPage.Bytes - 1) & ~(HostPage.Bytes - 1);
         }
 
         public ulong Address { get; }
@@ -820,11 +820,11 @@ public sealed class GuestMemoryAllocatorTests
 
         public bool Query(ulong queryAddress, out HostRegionInfo info)
         {
-            var pageAddress = queryAddress & ~0xFFFUL;
+            var pageAddress = queryAddress & ~(HostPage.Bytes - 1);
             info = new HostRegionInfo(
                 pageAddress,
                 address,
-                0x1000,
+                HostPage.Bytes,
                 HostRegionState.Reserved,
                 0,
                 HostPageProtection.NoAccess,

@@ -664,15 +664,15 @@ public static partial class KernelRuntimeCompatExports
     /// </summary>
     internal static string DescribeGuestTsc(string? setting, ulong multiplier, bool hostTscIsRdtsc, ulong hostFrequency, string evidence)
     {
+        if (multiplier != 0)
+        {
+            return $"[LOADER][INFO] Guest TSC: {GuestTscFrequency} Hz from the host counter at {hostFrequency} Hz (BMI2: {evidence}).";
+        }
+
         if (!hostTscIsRdtsc)
         {
             return $"[LOADER][INFO] Guest TSC: not applicable here, this process has no RDTSC and runs no guest code; " +
                 $"its own clock reads count at {hostFrequency} Hz.";
-        }
-
-        if (multiplier != 0)
-        {
-            return $"[LOADER][INFO] Guest TSC: {GuestTscFrequency} Hz from the host counter at {hostFrequency} Hz (BMI2: {evidence}).";
         }
 
         return string.Equals(setting, "0", StringComparison.Ordinal)

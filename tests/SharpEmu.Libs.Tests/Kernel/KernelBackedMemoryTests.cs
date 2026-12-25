@@ -620,7 +620,7 @@ public sealed class KernelBackedMemoryTests
 
     private const int NoSpace = unchecked((int)0x8002000C);
     private const ulong ConsoleAreaEnd = 0xFC_0000_0000;
-    private const ulong ExtendedAreaEnd = 0x15C_0000_0000;
+    private const ulong ExtendedAreaEnd = GuestVaHole.SearchEnd + (ConsoleAreaEnd - 0x10_0000_0000);
 
     [Fact]
     public void ReservationTooLargeForTheSparseApertureKeepsTheGuestHint()
@@ -649,7 +649,7 @@ public sealed class KernelBackedMemoryTests
         Assert.Equal(ExtendedAreaEnd, GuestVaHole.ExtendedAreaEnd);
         Assert.Equal(ConsoleAreaEnd, KernelMemoryCompatExports.ApplicationAreaEnd);
         Assert.Equal(0, ReserveWholeArea(test, out var address));
-        Assert.Equal(GuestVaHole.End, address);
+        Assert.Equal(GuestVaHole.SearchEnd, address);
         Assert.False(GuestVaHole.Overlaps(address, WholeAreaSize));
         Assert.True(address + WholeAreaSize <= ExtendedAreaEnd);
         Assert.Equal((address, address + WholeAreaSize), test.Query(address));
@@ -680,7 +680,7 @@ public sealed class KernelBackedMemoryTests
         using var test = new BackedKernelMemory();
         using var host = new HostKind(test, blocks: true, relocates: true);
         Assert.Equal(0, ReserveWholeArea(test, out var first));
-        Assert.Equal(GuestVaHole.End, first);
+        Assert.Equal(GuestVaHole.SearchEnd, first);
         // The host refuses a hold this size (FailReserveHoleWhen), so nothing else can serve it.
         Assert.Equal(NoSpace, ReserveWholeArea(test, out _));
         Assert.Equal((first, first + WholeAreaSize), test.Query(first));
@@ -754,7 +754,7 @@ public sealed class KernelBackedMemoryTests
         var gen4 = new CpuContext(test.Memory, Generation.Gen4);
         Assert.Equal(NoSpace, ReserveWholeArea(test, out _, gen4));
         Assert.Equal(ConsoleAreaEnd, KernelMemoryCompatExports.ApplicationAreaEnd);
-        foreach (var address in new[] { GuestVaHole.End, WholeAreaHint + GuestVaHole.Shift })
+        foreach (var address in new[] { GuestVaHole.SearchEnd, WholeAreaHint + GuestVaHole.Shift })
         {
             test.Context[CpuRegister.Rdi] = address;
             test.Context[CpuRegister.Rsi] = 0;
@@ -1617,9 +1617,23 @@ internal sealed class BackedKernelMemory : IDisposable
 
     public ulong Map(ulong offset, ulong size, ulong address = 0)
     {
-        Assert.Equal(0, MapResult(offset, size, address));
+        var error = MapResult(offset, size, address);
+        Assert.True(error == 0, $"mapping 0x{size:X} bytes at 0x{address:X} failed with 0x{error:X8}: {DescribeHost(address, size)}");
         Assert.True(Context.TryReadUInt64(Output, out var result));
         return result;
+    }
+
+    // What the host has there: a fixed mapping can fail because of memory this process got elsewhere.
+    private static string DescribeHost(ulong address, ulong size)
+    {
+#if SHARPEMU_HOST_MACOS
+        var parts = new List<string>();
+        foreach (var piece in SharpEmu.HLE.GuestMemory.GuestAddressWindow.Split(address, size))
+            parts.Add(SharpEmu.Host.MacOS.MacHostViews.DescribeNativeRegion(piece.Guest, piece.Size));
+        return string.Join(' ', parts);
+#else
+        return "";
+#endif
     }
 
     public ulong Reserve(ulong size, ulong address = 0, ulong alignment = 0)

@@ -29,14 +29,18 @@ namespace SharpEmu.Libs.Tests.Cpu;
 public sealed partial class BlockedWindowExecutionTests
 {
     private static bool IsSupportedHost =>
-        RuntimeInformation.ProcessArchitecture == Architecture.X64 && OperatingSystem.IsMacOS();
+        GuestExecution.IsAvailable && OperatingSystem.IsMacOS();
 
     private static bool IsWorker => string.Equals(
         Environment.GetEnvironmentVariable(Gen5NativeReturnSmokeTests.WorkerEnvironmentVariable), "1", StringComparison.Ordinal);
 
     private const string Completed = "[BLOCKED-WINDOW] completed";
+    private const string WindowEndTaken = "[BLOCKED-WINDOW] the runtime has memory at the window's end";
 
-    private static async Task InWorker(string method, Action<Guest> body)
+    // Where the runtime's memory goes is random in every process, so another worker gets the window's end soon.
+    private const int WorkersForAFreeWindowEnd = 20;
+
+    private static async Task InWorker(string method, Action<Guest> body, bool usesWindowEnd = false)
     {
         if (!IsSupportedHost)
         {
@@ -47,6 +51,12 @@ public sealed partial class BlockedWindowExecutionTests
         {
             // On a host that maps the window the twins serve it all the same.
             GuestAddressWindow.EnabledOverride = true;
+            if (usesWindowEnd && GuestExecution.WindowEndOwner is not null)
+            {
+                File.WriteAllText(Environment.GetEnvironmentVariable(Gen5NativeReturnSmokeTests.FaultWorkerReportVariable)!, WindowEndTaken);
+                return;
+            }
+
             using var guest = new Guest();
             body(guest);
             File.WriteAllText(Environment.GetEnvironmentVariable(Gen5NativeReturnSmokeTests.FaultWorkerReportVariable)!, Completed);
@@ -56,10 +66,20 @@ public sealed partial class BlockedWindowExecutionTests
         var report = Path.GetTempFileName();
         try
         {
-            var result = await Gen5NativeReturnSmokeTests.RunIsolatedWorker(typeof(BlockedWindowExecutionTests), method, report);
-            Assert.True(result.Completed, result.Output);
-            Assert.True(result.ExitCode == 0, result.Output);
-            Assert.True(File.ReadAllText(report) == Completed, result.Output);
+            for (var worker = 1; ; worker++)
+            {
+                var result = await Gen5NativeReturnSmokeTests.RunIsolatedWorker(typeof(BlockedWindowExecutionTests), method, report);
+                Assert.True(result.Completed, result.Output);
+                Assert.True(result.ExitCode == 0, result.Output);
+                var outcome = File.ReadAllText(report);
+                if (outcome == WindowEndTaken && worker < WorkersForAFreeWindowEnd)
+                {
+                    continue;
+                }
+
+                Assert.True(outcome == Completed, $"{outcome}\n{result.Output}");
+                return;
+            }
         }
         finally
         {
@@ -267,20 +287,28 @@ public sealed partial class BlockedWindowExecutionTests
         { IsMasked = true, Setup = (r, p) => r.Rbx = p - r.Rsp };
         yield return C("maskmovdqu xmm1, xmm2", c => c.maskmovdqu(xmm1, xmm2), (r, p) => r.Rdi = p);
 
-        // x87 and control words: the register state shows in the memory the code behind the site stores it to.
+        // x87 and control words: the register state shows in the memory the code behind the site stores it to. Where
+        // guest code is translated, managed code runs the x87 instructions and moves their addresses without a site.
+        var fpuSites = GuestExecution.IsTranslated ? 0 : 1;
         yield return new Case("fld tbyte [rbx]", (c, _) => c.fld(__tbyte_ptr[rbx]))
         {
+            Sites = fpuSites,
             Data = static (p, _) => { Put(p, 0xC90F_DAA2_2168_C235); Put(p + 8, 0x4000); },
             After = static (c, scratch) => c.AddInstruction(Instruction.Create(Code.Fstp_m80fp, At(scratch))),
         };
-        yield return new Case("fstp tbyte [rbx]", (c, _) => c.fstp(__tbyte_ptr[rbx])) { Before = static (c, _) => c.fldpi() };
+        yield return new Case("fstp tbyte [rbx]", (c, _) => c.fstp(__tbyte_ptr[rbx]))
+        {
+            Sites = fpuSites,
+            Before = static (c, _) => c.fldpi(),
+        };
         yield return new Case("fadd qword [rbx]", (c, _) => c.fadd(__qword_ptr[rbx]))
         {
+            Sites = fpuSites,
             Data = static (p, _) => Put(p, BitConverter.DoubleToUInt64Bits(2.5)),
             Before = static (c, _) => c.fld1(),
             After = static (c, scratch) => c.AddInstruction(Instruction.Create(Code.Fstp_m64fp, At(scratch))),
         };
-        yield return C("fnstcw [rbx]", c => c.fnstcw(__word_ptr[rbx]));
+        yield return C("fnstcw [rbx]", c => c.fnstcw(__word_ptr[rbx])) with { Sites = fpuSites };
         yield return C("stmxcsr [rbx]", c => c.stmxcsr(__dword_ptr[rbx]));
         yield return new Case("ldmxcsr [rbx]", (c, _) => c.ldmxcsr(__dword_ptr[rbx]))
         {
@@ -538,7 +566,7 @@ public sealed partial class BlockedWindowExecutionTests
             Assert.True(guest.Memory.TryWrite(across + size / 2 + 0x123, new byte[] { 1 }));
             var compare = guest.Emit(c => { c.mov(rcx, rdx); c.repe.cmpsb(); c.setne(al); c.movzx(eax, al); c.shl(rax, 63); c.or(rax, rcx); c.ret(); });
             Assert.Equal((1UL << 63) | (size / 2 - 0x124), guest.Call(compare, across, ordinary, size));
-        });
+        }, usesWindowEnd: true);
 
     [Fact]
     public Task TheTwoTitlesThatFailedAtBootGetThroughTheirFirstUseOfTheWindow() =>
@@ -603,7 +631,7 @@ public sealed partial class BlockedWindowExecutionTests
             Assert.Equal(0, guest.Backend.WindowAccessCounters.Unpatched);
         });
 
-    [Fact]
+    [NativeX64Fact]
     public Task ASiteTooShortForAJumpIsRewrittenThroughTheBytesBehindItOrWhatStandsThereIsMoved() =>
         InWorker(nameof(ASiteTooShortForAJumpIsRewrittenThroughTheBytesBehindItOrWhatStandsThereIsMoved), guest =>
         {
@@ -679,7 +707,7 @@ public sealed partial class BlockedWindowExecutionTests
             }
         });
 
-    [Fact]
+    [NativeX64Fact]
     public Task WhatIsMovedToMakeRoomDoesWhatItDidWhereItStood() =>
         InWorker(nameof(WhatIsMovedToMakeRoomDoesWhatItDidWhereItStood), guest =>
         {
@@ -757,7 +785,7 @@ public sealed partial class BlockedWindowExecutionTests
             }
         });
 
-    [Fact]
+    [NativeX64Fact]
     public Task ThreadsRunThroughCodeWhileWhatStandsBesideASiteIsMoved() =>
         InWorker(nameof(ThreadsRunThroughCodeWhileWhatStandsBesideASiteIsMoved), guest =>
         {
@@ -870,7 +898,7 @@ public sealed partial class BlockedWindowExecutionTests
     /// What stands behind a short site decides where its jump can go, mostly somewhere no other has a jump yet. A title
     /// has tens of thousands of them, so the memory each of those places takes counts.
     /// </summary>
-    [Fact]
+    [NativeX64Fact]
     public Task ShortSitesTakeOnePageEachWhereTheirJumpsGo() =>
         InWorker(nameof(ShortSitesTakeOnePageEachWhereTheirJumpsGo), guest =>
         {
@@ -900,7 +928,7 @@ public sealed partial class BlockedWindowExecutionTests
     /// asked for a moment before, and passes some of the faults that follow on. Without anyone here changing a
     /// protection, a write to a page other threads run must still be made, and be seen by all of them.
     /// </summary>
-    [Fact]
+    [NativeX64Fact]
     public Task CodeIsRewrittenWhileOtherThreadsRunItsPage() =>
         InWorker(nameof(CodeIsRewrittenWhileOtherThreadsRunItsPage), _ =>
         {
@@ -968,7 +996,7 @@ public sealed partial class BlockedWindowExecutionTests
         });
 
     /// <summary>The same for trampolines: a new one is written into a page whose others are running.</summary>
-    [Fact]
+    [NativeX64Fact]
     public Task SitesAreRewrittenWhileThreadsRunTheTrampolinesBesideTheirs() =>
         InWorker(nameof(SitesAreRewrittenWhileThreadsRunTheTrampolinesBesideTheirs), guest =>
         {
@@ -1025,7 +1053,7 @@ public sealed partial class BlockedWindowExecutionTests
         });
 
     /// <summary>The first again, made to happen: the page is closed while its recorded protection says it is open.</summary>
-    [Fact]
+    [NativeX64Fact]
     public Task CodeIsWrittenToAPageThatIsClosedBehindItsRecordedProtection() =>
         InWorker(nameof(CodeIsWrittenToAPageThatIsClosedBehindItsRecordedProtection), _ =>
         {
@@ -1081,7 +1109,7 @@ public sealed partial class BlockedWindowExecutionTests
     [DllImport("libc", EntryPoint = "mmap")]
     private static extern nint MapNative(nint address, nuint bytes, int protection, int flags, int file, long offset);
 
-    [Fact]
+    [NativeX64Fact]
     public Task NeighbouringShortSitesKeepTheirJumpsWhateverTheOrderTheyAreRewrittenIn() =>
         InWorker(nameof(NeighbouringShortSitesKeepTheirJumpsWhateverTheOrderTheyAreRewrittenIn), guest =>
         {
@@ -1176,7 +1204,7 @@ public sealed partial class BlockedWindowExecutionTests
             }
         });
 
-    [Fact]
+    [NativeX64Fact]
     public Task SteppedAccessesAreRewrittenBeforeOneOfThemMeetsTheWindow() =>
         InWorker(nameof(SteppedAccessesAreRewrittenBeforeOneOfThemMeetsTheWindow), guest =>
         {
@@ -1214,7 +1242,7 @@ public sealed partial class BlockedWindowExecutionTests
     /// handler runs. Each form a title for the console can contain faults here once, with two sets of vector registers:
     /// all ones, and ones above a clear lower half, for which a masked access starts in the middle.
     /// </summary>
-    [Fact]
+    [NativeX64Fact]
     public async Task EveryFormThatEndsTheProcessWhenItFaultsIsFoundAtLoad()
     {
         if (!IsSupportedHost)
@@ -1378,7 +1406,7 @@ public sealed partial class BlockedWindowExecutionTests
                     Assert.Equal(0xE1E0_0000UL + (ulong)((first + 3 * element) % places.Length), guest.Read(list + 0x100 + 8 * (ulong)element));
                 }
             }
-        });
+        }, usesWindowEnd: true);
 
     [Fact]
     public Task TheEmulatorsOwnStubsAreRewrittenOnTheirFirstAccessWhateverTheBytesBehindIt() =>
@@ -1460,7 +1488,7 @@ public sealed partial class BlockedWindowExecutionTests
     /// A JIT writes over the constant behind a short access. A jump there would lean on the constant's bytes and go
     /// elsewhere with the new ones, so in code the guest can write a short access stays and faults.
     /// </summary>
-    [Fact]
+    [NativeX64Fact]
     public Task AShortSiteDoesNotLeanOnCodeTheGuestCanWrite() =>
         InWorker(nameof(AShortSiteDoesNotLeanOnCodeTheGuestCanWrite), guest =>
         {
@@ -1496,7 +1524,7 @@ public sealed partial class BlockedWindowExecutionTests
     /// there afterwards, so a short access is rewritten as in the image. Taken for the guest's own code, 2,811 accesses of
     /// one title kept faulting, 3.9 million times in four minutes, and it ran at 2 to 7 fps instead of 43.
     /// </summary>
-    [Fact]
+    [NativeX64Fact]
     public Task AShortSiteInTheLoadersTrampolinesIsRewritten() =>
         InWorker(nameof(AShortSiteInTheLoadersTrampolinesIsRewritten), guest =>
         {
@@ -1524,7 +1552,7 @@ public sealed partial class BlockedWindowExecutionTests
     /// across the end of the memory code can be written to. #UD stands there from then on and has to lead to what the
     /// instruction did.
     /// </summary>
-    [Fact]
+    [NativeX64Fact]
     public Task AnInstructionThatWasRewrittenOnlyHalfWayStillRuns() =>
         InWorker(nameof(AnInstructionThatWasRewrittenOnlyHalfWayStillRuns), guest =>
         {
@@ -1604,7 +1632,7 @@ public sealed partial class BlockedWindowExecutionTests
     /// The same as it happens: threads run a page's code while guest memory writes to it. No write may fault: the fault
     /// handler rescues most of those, not all.
     /// </summary>
-    [Fact]
+    [NativeX64Fact]
     public Task GuestMemoryWritesCodeWhileOtherThreadsRunItsPage() =>
         InWorker(nameof(GuestMemoryWritesCodeWhileOtherThreadsRunItsPage), guest =>
         {
@@ -1721,13 +1749,13 @@ public sealed partial class BlockedWindowExecutionTests
 
     /// <summary>
     /// The guest's memcpy and memset imports over pages a GPU cache watches: one report of the whole range instead of a
-    /// fault for every page, and a page that is watched beside the range, or by a copy below a page, changes nothing.
+    /// fault for every page, and a page that is watched beside the range, or by a small copy, changes nothing.
     /// </summary>
     [Fact]
     public Task ANativeCopyOverWatchedPagesReportsItsRangeOnceInsteadOfFaulting() =>
         InWorker(nameof(ANativeCopyOverWatchedPagesReportsItsRangeOnceInsteadOfFaulting), guest =>
         {
-            const ulong size = 0x40000, page = TrackerLayout.PageBytes;
+            const ulong page = TrackerLayout.PageBytes, size = 0x40 * page;
             foreach (var target in new[] { guest.Map(size), guest.MapFixed(0x14_0000_0000, size) })
             {
                 var source = guest.Map(size);
@@ -1773,8 +1801,9 @@ public sealed partial class BlockedWindowExecutionTests
                     Assert.Empty(store.Writes);
                     Assert.Equal(2, watched.Count);
 
-                    // Below a page the stub copies at once, and the watched page faults as it always did.
-                    Assert.Equal(target + 9 * page, guest.Call(memcpy, target + 9 * page, source, page - 1));
+                    // A small copy the stub makes at once, and the watched page faults as it always did.
+                    const ulong small = DirectExecutionBackend.CopyWatchMinimumBytes - 1;
+                    Assert.Equal(target + 9 * page, guest.Call(memcpy, target + 9 * page, source, small));
                     Assert.True(Assert.Single(store.Writes).Size <= 8);
                     store.Writes.Clear();
 
@@ -1819,6 +1848,71 @@ public sealed partial class BlockedWindowExecutionTests
         public bool DownloadToCpu(ulong address, ulong size) => true;
     }
 
+    /// <summary>
+    /// A call of an import stores the guest's registers on the guest's stack. While one runs, a GPU cache may begin to
+    /// watch that page: the next call then faults outside of guest code, and has to go on like a fault inside it.
+    /// </summary>
+    [Fact]
+    public Task AnImportCanBeCalledOnAStackPageThatIsWatched() =>
+        InWorker(nameof(AnImportCanBeCalledOnAStackPageThatIsWatched), guest =>
+        {
+            const ulong page = TrackerLayout.PageBytes, size = 4 * page;
+            const int calls = 5;
+            foreach (var stack in new[] { guest.Map(size), guest.MapFixed(0x15_0000_0000, size) })
+            {
+                using var gpu = new GuestGpuMemory(guest.Memory);
+                gpu.Register(stack, size, GuestPageProtection.Read | GuestPageProtection.Write);
+                var isWatched = false;
+                var store = new WatchingStore(() =>
+                {
+                    if (isWatched)
+                    {
+                        isWatched = false;
+                        gpu.Pages.RemoveWatch(stack + 3 * page, page, blockReads: false);
+                    }
+                });
+                gpu.AttachStores(store, null);
+                GuestGpuMemoryHook.Attach(gpu);
+                try
+                {
+                    var import = guest.InstallImport();
+                    var function = guest.Emit(c =>
+                    {
+                        var loop = c.CreateLabel();
+                        c.push(rbx);
+                        c.push(r12);
+                        c.push(r13);
+                        c.mov(rbx, import);
+                        c.mov(r12, calls);
+                        c.xor(r13d, r13d);
+                        c.Label(ref loop);
+                        c.call(rbx);
+                        c.add(r13, rax);
+                        c.dec(r12);
+                        c.jnz(loop);
+                        c.mov(rax, r13);
+                        c.pop(r13);
+                        c.pop(r12);
+                        c.pop(rbx);
+                        c.ret();
+                    });
+                    guest.DuringImport = () =>
+                    {
+                        isWatched = true;
+                        gpu.Pages.AddWatch(stack + 3 * page, page, blockReads: false);
+                    };
+                    Assert.Equal(calls * Guest.ImportResult, guest.Call(function, 0, stack: stack, stackSize: size));
+                    Assert.True(store.Writes.Count >= calls - 1, $"{store.Writes.Count} faults");
+                }
+                finally
+                {
+                    guest.DuringImport = null;
+                    if (isWatched) gpu.Pages.RemoveWatch(stack + 3 * page, page, blockReads: false);
+                    GuestGpuMemoryHook.Attach(null);
+                }
+            }
+        });
+
     [Fact]
     public Task CodeRunsOnAStackInTheWindow() =>
         InWorker(nameof(CodeRunsOnAStackInTheWindow), guest =>
@@ -1860,7 +1954,7 @@ public sealed partial class BlockedWindowExecutionTests
             var across = guest.MapFixed(GuestAddressWindow.End - 0x8000, size);
             Assert.False(guest.TryCall(function, result, 1, 0, across, size, out _, out var error));
             Assert.Contains("not contiguous", error);
-        });
+        }, usesWindowEnd: true);
 
     /// <summary>
     /// A title maps memory at a hint inside the window, writes code there, makes it executable and calls it, as a JIT
@@ -1910,7 +2004,14 @@ public sealed partial class BlockedWindowExecutionTests
             }
 
             Assert.Equal(0x1111UL, guest.Read(data));
-            Assert.Equal(6, guest.Backend.WindowCodeEntries);
+            // Translated code is read from the twin and runs under its own address: no way in faults.
+            Assert.Equal(GuestExecution.IsTranslated ? 0 : 6, guest.Backend.WindowCodeEntries);
+
+            // A JIT writes over what it has run.
+            guest.Protect(code, size, 0x33);
+            Assert.True(guest.Memory.TryWrite(code + 0x800, Guest.Assemble(c => { c.sub(rax, rsi); c.ret(); }, code + 0x800)));
+            guest.Protect(code, size, 0x35);
+            Assert.Equal(0x2222UL - 7, guest.Call(caller, data, 7, code));
         });
 
     /// <summary>What the title did not make executable does not run at the twin either.</summary>
@@ -1993,7 +2094,7 @@ public sealed partial class BlockedWindowExecutionTests
         });
 
     /// <summary>Its accesses made longer, a stub can outgrow its allocation. The import then works without it, and the log names it.</summary>
-    [Fact]
+    [NativeX64Fact]
     public Task AStubThatOutgrowsItsRoomIsLeftOutAndNamed() =>
         InWorker(nameof(AStubThatOutgrowsItsRoomIsLeftOutAndNamed), guest =>
         {
@@ -2123,7 +2224,7 @@ public sealed partial class BlockedWindowExecutionTests
         });
 
     /// <summary>The guest installs its handler after a site was rewritten without the registers the code behind it sets anew.</summary>
-    [Fact]
+    [NativeX64Fact]
     public Task AFaultWhoseRegistersAreGoneIsNotDelivered() =>
         DiesInWorker(nameof(AFaultWhoseRegistersAreGoneIsNotDelivered), guest =>
         {
@@ -2134,7 +2235,7 @@ public sealed partial class BlockedWindowExecutionTests
             guest.Call(function, 0);
         }, "Guest SIGSEGV is not delivered", "does not have the values of RAX");
 
-    [Fact]
+    [NativeX64Fact]
     public Task AFaultInAGathersTrampolineIsNotDelivered() =>
         DiesInWorker(nameof(AFaultInAGathersTrampolineIsNotDelivered), guest =>
         {
@@ -2245,8 +2346,12 @@ public sealed partial class BlockedWindowExecutionTests
         /// <summary>The stack arguments the last call of the import got.</summary>
         public ulong[] ImportArguments { get; private set; } = [];
 
+        /// <summary>What else the import does.</summary>
+        public Action? DuringImport { get; set; }
+
         private int TakeImportArguments(CpuContext context)
         {
+            DuringImport?.Invoke();
             ImportArguments = [.. Enumerable.Range(0, 6).Select(index => context.TryGetImportStackArgument(index, out var value) ? value : throw new InvalidOperationException())];
             context[CpuRegister.Rax] = ImportResult;
             return (int)ImportResult;

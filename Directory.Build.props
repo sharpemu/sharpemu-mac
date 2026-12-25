@@ -23,19 +23,29 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <SharpEmuRepositorySlug Condition="'$(SharpEmuRepositorySlug)' == ''">sharpemu/sharpemu-mac</SharpEmuRepositorySlug>
 
     <RepoRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)'))</RepoRoot>
+  </PropertyGroup>
+
+  <!-- -p:SharpEmuNativeArm64=true builds the emulator as a native arm64 macOS process: guest code is
+       translated (docs/macos/arm64-execution.md), and memory is handled in the 16 KiB pages of such a
+       process. The page size is a constant of assemblies that both builds share, so this build has
+       its own output. -->
+  <PropertyGroup Condition="'$(SharpEmuNativeArm64)' == 'true'">
+    <SharpEmuBuildProfile Condition="'$(SharpEmuBuildProfile)' == ''">native-arm64</SharpEmuBuildProfile>
+    <DefineConstants>$(DefineConstants);SHARPEMU_NATIVE_ARM64</DefineConstants>
+  </PropertyGroup>
+
+  <PropertyGroup>
 
     <_HostRidOSPrefix Condition="'$(RuntimeIdentifier)' == '' And '$(MSBuildProjectName)' == 'SharpEmu.CLI' And $([MSBuild]::IsOSPlatform('Windows'))">win</_HostRidOSPrefix>
     <_HostRidOSPrefix Condition="'$(RuntimeIdentifier)' == '' And '$(MSBuildProjectName)' == 'SharpEmu.CLI' And '$(_HostRidOSPrefix)' == '' And $([MSBuild]::IsOSPlatform('Linux'))">linux</_HostRidOSPrefix>
     <_HostRidOSPrefix Condition="'$(RuntimeIdentifier)' == '' And '$(MSBuildProjectName)' == 'SharpEmu.CLI' And '$(_HostRidOSPrefix)' == '' And $([MSBuild]::IsOSPlatform('OSX'))">osx</_HostRidOSPrefix>
-    <!-- macOS is pinned to x64 regardless of the build host's architecture.
-         The CPU backend executes guest x86-64 instructions natively, so the
-         host process itself must be x86-64; on Apple Silicon that means
-         running the osx-x64 build under Rosetta 2. An osx-arm64 build would
-         compile but CheckHostArchitecture in SharpEmu.CLI rejects it at
-         startup, so defaulting an Apple Silicon host to osx-arm64 only ever
-         produced an unrunnable binary. Restore host-architecture detection
-         here once native ARM64 guest execution exists. -->
-    <_HostRidArch Condition="'$(_HostRidOSPrefix)' == 'osx'">x64</_HostRidArch>
+    <!-- macOS is pinned to x64 regardless of the build host's architecture:
+         the build that ships executes guest x86-64 instructions natively, so
+         the host process itself must be x86-64; on Apple Silicon that means
+         running the osx-x64 build under Rosetta 2. The native arm64 build is
+         asked for (SharpEmuNativeArm64 above) until it can take over. -->
+    <_HostRidArch Condition="'$(_HostRidOSPrefix)' == 'osx' And '$(SharpEmuNativeArm64)' == 'true'">arm64</_HostRidArch>
+    <_HostRidArch Condition="'$(_HostRidOSPrefix)' == 'osx' And '$(_HostRidArch)' == ''">x64</_HostRidArch>
     <_HostRidArch Condition="'$(_HostRidOSPrefix)' != '' And '$(_HostRidArch)' == '' And '$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)' == 'Arm64'">arm64</_HostRidArch>
     <_HostRidArch Condition="'$(_HostRidOSPrefix)' != '' And '$(_HostRidArch)' == ''">x64</_HostRidArch>
     <RuntimeIdentifier Condition="'$(_HostRidOSPrefix)' != ''">$(_HostRidOSPrefix)-$(_HostRidArch)</RuntimeIdentifier>

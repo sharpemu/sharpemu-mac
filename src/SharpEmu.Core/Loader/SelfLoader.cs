@@ -12,6 +12,7 @@ using SharpEmu.Core.Cpu;
 using SharpEmu.Core.Memory;
 using SharpEmu.Core.Patches;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 
 namespace SharpEmu.Core.Loader;
 
@@ -27,7 +28,7 @@ public sealed class SelfLoader : ISelfLoader
     private const ushort ElfTypePs5Executable = 0xFE10;
     private const ushort ElfTypePs5Module = 0xFE18;
     private const ulong SelfSegmentFlag = 0x800;
-    private const int PageSize = 0x1000;
+    private const int PageSize = (int)HostPage.Bytes;
     private const ulong ImportStubBaseAddress = 0x0000_7000_0000_0000UL;
     private const ulong ImportStubAddressStride = 0x0000_0000_0100_0000UL;
     private const ulong ImportStubSlotSize = 0x10;
@@ -404,7 +405,7 @@ public sealed class SelfLoader : ISelfLoader
         if (virtualMemory is PhysicalVirtualMemory patchableMemory)
         {
             // Reserved first: see GuestRedZonePatcher.ReserveSpinNapArena.
-            var spinNapArena = SpinNapRuntime.IsEnabled
+            var spinNapArena = PatchesSpinLoops
                 ? GuestRedZonePatcher.ReserveSpinNapArena(patchableMemory, imageBase, totalImageSize)
                 : null;
             // Built once from the code before the red-zone pass rewrites it, and shared: both passes see the same
@@ -720,6 +721,9 @@ public sealed class SelfLoader : ISelfLoader
         }
     }
 
+    /// <summary>Translated code finds the loops itself (<see cref="SpinNapRuntime.NapTranslated"/>).</summary>
+    private static bool PatchesSpinLoops => SpinNapRuntime.IsEnabled && RuntimeInformation.ProcessArchitecture == Architecture.X64;
+
     /// <summary>The executable's function boundaries for the red-zone and spin-nap passes, when the spin-nap pass
     /// will run on this host (see <see cref="GuestRedZonePatcher.FunctionMap"/>).</summary>
     private static GuestRedZonePatcher.FunctionMap? BuildFunctionMap(
@@ -727,7 +731,7 @@ public sealed class SelfLoader : ISelfLoader
         IReadOnlyList<ProgramHeader> programHeaders,
         ulong imageBase)
     {
-        if (!SpinNapRuntime.IsEnabled || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!PatchesSpinLoops)
         {
             return null;
         }
@@ -761,7 +765,7 @@ public sealed class SelfLoader : ISelfLoader
         GuestRedZonePatcher.SpinNapArena? reservedArena,
         GuestRedZonePatcher.FunctionMap? functionMap)
     {
-        if (!SpinNapRuntime.IsEnabled)
+        if (!PatchesSpinLoops)
         {
             return;
         }

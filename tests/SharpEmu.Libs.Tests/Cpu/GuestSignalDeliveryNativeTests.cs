@@ -44,7 +44,7 @@ public sealed class GuestSignalDeliveryNativeTests
     private const int SigactionOffset = 0x1000;
 
     private static bool IsSupportedHost =>
-        RuntimeInformation.ProcessArchitecture == Architecture.X64 && OperatingSystem.IsMacOS();
+        GuestExecution.IsAvailable && OperatingSystem.IsMacOS();
 
     private static bool IsWorker => string.Equals(
         Environment.GetEnvironmentVariable(Gen5NativeReturnSmokeTests.WorkerEnvironmentVariable), "1", StringComparison.Ordinal);

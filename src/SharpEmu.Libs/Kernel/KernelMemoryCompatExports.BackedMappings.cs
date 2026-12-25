@@ -22,7 +22,7 @@ public static partial class KernelMemoryCompatExports
     // macOS reserves 0x10_0000_0000..0x70_0000_0000 for graphics memory (see
     // DefaultMapSearchBase), so sparse reservations start above that window there.
     private static ulong SparseReservationBase =>
-        GuestVaHole.SkipsSearch || GuestVaHole.BlocksFixed ? GuestVaHole.End : 0x40_0000_0000UL;
+        GuestVaHole.SkipsSearch || GuestVaHole.BlocksFixed ? GuestVaHole.SearchEnd : 0x40_0000_0000UL;
     private const ulong UserAddressLimit = GuestMemoryLayout.UserAreaEnd;
 
     // The span of the reservations that had to be placed past the console's application area,

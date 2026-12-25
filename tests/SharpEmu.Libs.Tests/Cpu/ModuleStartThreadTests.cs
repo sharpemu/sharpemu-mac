@@ -1,7 +1,6 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Runtime.InteropServices;
 using Iced.Intel;
 using SharpEmu.Core.Cpu;
 using SharpEmu.Core.Cpu.Native;
@@ -33,7 +32,7 @@ public sealed class ModuleStartThreadTests
     [Fact]
     public async Task AThreadOfAModuleStartRunsThroughTheNextStartAndTheEntry()
     {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !OperatingSystem.IsMacOS()) return;
+        if (!GuestExecution.IsAvailable || !OperatingSystem.IsMacOS()) return;
         if (Environment.GetEnvironmentVariable(Gen5NativeReturnSmokeTests.WorkerEnvironmentVariable) == "1")
         {
             RunGuest();

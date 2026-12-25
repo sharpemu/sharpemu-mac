@@ -69,7 +69,8 @@ internal sealed partial class MetalImageCache
     private long _fenceStoresUnderWritebacks;
     private int _fenceStallReports;
     // A negative page-filter answer avoids the monitor on unrelated guest stores.
-    // Counts are published before installing a watch, and removed after dropping it.
+    // Counts are published before installing a watch, and removed after dropping it. The pages are the
+    // watch's own: a store beside the writeback in the same page faults on the watch too, and needs the answer.
     // Collisions and large queries take the original locked path.
     private const int FenceFilterBits = 14;
     private readonly int[]? _fencePageCounts =
@@ -84,8 +85,8 @@ internal sealed partial class MetalImageCache
     private void UpdateFenceFilter(ulong address, ulong size, int delta)
     {
         if (_fencePageCounts is not { } counts) return;
-        var last = (address + size - 1) >> 12;
-        for (var page = address >> 12; page <= last; page++)
+        var last = (address + size - 1) / TrackerLayout.PageBytes;
+        for (var page = address / TrackerLayout.PageBytes; page <= last; page++)
             Interlocked.Add(ref counts[FenceFilterSlot(page)], delta);
     }
 
@@ -93,8 +94,8 @@ internal sealed partial class MetalImageCache
     {
         if (_fencePageCounts is not { } counts || size == 0 || size > ulong.MaxValue - address)
             return true;
-        var first = address >> 12;
-        var last = (address + size - 1) >> 12;
+        var first = address / TrackerLayout.PageBytes;
+        var last = (address + size - 1) / TrackerLayout.PageBytes;
         if (last - first < 64)
         {
             for (var page = first; page <= last; page++)

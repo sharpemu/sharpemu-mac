@@ -371,7 +371,7 @@ public sealed class KernelMemoryValidationTests
             Assert.Equal(0xE0_0000_0000UL, address);
             Assert.Equal(0xE0_0000_0000UL, GuestVaHole.SkipForSearch(0x7F_BFFF_C000, 0x8000));
             // With no other room the search may use the shadow after all.
-            Assert.Equal(0x7F_BFFF_C000UL, GuestVaHole.SkipForSearch(0x7F_BFFF_C000, 0x8000, avoidShadow: false));
+            Assert.Equal(Math.Max(0x7F_BFFF_C000UL, GuestVaHole.SearchEnd), GuestVaHole.SkipForSearch(0x7F_BFFF_C000, 0x8000, avoidShadow: false));
         }
         finally
         {
@@ -413,7 +413,9 @@ public sealed class KernelMemoryValidationTests
     public void TheBlockedWindowCoversTheGuardBelowAndTheFirstPartOfTheAppArea(ulong address, ulong length, bool overlaps)
     {
         Assert.Equal(overlaps, GuestVaHole.Overlaps(address, length));
-        Assert.Equal(overlaps ? GuestVaHole.End : address,
-            GuestVaHole.SkipsSearch ? GuestVaHole.SkipForSearch(address, length) : (overlaps ? GuestVaHole.End : address));
+        if (!GuestVaHole.SkipsSearch) return;
+        // A search does not stop in the room that a native process leaves its own heaps either.
+        Assert.Equal(overlaps || (address >= GuestVaHole.End && address < GuestVaHole.SearchEnd) ? GuestVaHole.SearchEnd : address,
+            GuestVaHole.SkipForSearch(address, length));
     }
 }

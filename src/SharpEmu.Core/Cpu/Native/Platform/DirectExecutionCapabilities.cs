@@ -138,4 +138,10 @@ public enum DirectExecutionCapabilities
     /// release may write a watched destination itself.
     /// </summary>
     GuestCopyReleasePrefix = 1 << 15,
+
+    /// <summary>
+    /// The CPU cannot run guest code, so the engine translates it (<c>GuestTranslation</c>). The platform then provides
+    /// no routine for emitted code, installs no fault interception for guest code, and emits nothing.
+    /// </summary>
+    TranslatedGuestCode = 1 << 16,
 }

@@ -166,6 +166,8 @@ internal sealed unsafe partial class GamepadBridgeMemory
     public void PushEvent(in BridgeEvent entry)
     {
         var written = Volatile.Read(ref *(ulong*)(_base + RingOffset));
+        // The reader counts on seeing the previous event's index before this event's bytes.
+        Volatile.WriteBarrier();
         Unsafe.WriteUnaligned(RingEntry(written), entry);
         Volatile.Write(ref *(ulong*)(_base + RingOffset), written + 1);
     }

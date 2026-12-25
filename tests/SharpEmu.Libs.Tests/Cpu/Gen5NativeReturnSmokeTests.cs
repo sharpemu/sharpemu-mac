@@ -53,7 +53,7 @@ public sealed class Gen5NativeReturnSmokeTests
             $"native return worker exited with code {result.ExitCode}\n{result.Output}");
     }
 
-    [Fact]
+    [NativeX64Fact]
     public async Task PosixUnsupportedSse4a_RecoversThroughPlatformProbeAndReturnsToHost()
     {
         if (!IsSupportedHost || (!OperatingSystem.IsMacOS() && !OperatingSystem.IsLinux())) return;
@@ -98,7 +98,7 @@ public sealed class Gen5NativeReturnSmokeTests
         File.WriteAllText(Environment.GetEnvironmentVariable(FaultWorkerReportVariable)!, completed);
     }
 
-    [Fact]
+    [NativeX64Fact]
     public async Task PosixProtectedPageWrite_PreservesRawNativeEntryDiagnostics()
     {
         if (!IsSupportedHost || (!OperatingSystem.IsMacOS() && !OperatingSystem.IsLinux())) return;
@@ -175,7 +175,7 @@ public sealed class Gen5NativeReturnSmokeTests
         Assert.True(entry.Nanoseconds <= early.Nanoseconds && early.Nanoseconds <= final.Nanoseconds);
     }
 
-    [Fact]
+    [NativeX64Fact]
     public async Task PosixBridgeDisposition_PairsRecoveredDeclinedExceptionAndWarmup()
     {
         if (!IsSupportedHost || (!OperatingSystem.IsMacOS() && !OperatingSystem.IsLinux())) return;
@@ -245,7 +245,7 @@ public sealed class Gen5NativeReturnSmokeTests
     private static unsafe int ThrowDiagnosticFrame(void* _) => throw new InvalidOperationException("fabricated callback failure");
 
     private static bool IsSupportedHost =>
-        RuntimeInformation.ProcessArchitecture == Architecture.X64 &&
+        GuestExecution.IsAvailable &&
         (OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS());
 
     [Fact]
@@ -599,7 +599,7 @@ public sealed class Gen5NativeReturnSmokeTests
         if (callbackInstructions is not null && !protectData)
         {
             var recoveriesAfter = (long)recoveryCounter.GetValue(null)!;
-            var supportsSse4a = (X86Base.CpuId(unchecked((int)0x80000001), 0).Ecx & (1 << 6)) != 0;
+            var supportsSse4a = GuestExecution.IsTranslated || (X86Base.CpuId(unchecked((int)0x80000001), 0).Ecx & (1 << 6)) != 0;
             Assert.Equal(supportsSse4a ? 0L : expectedExtracts, recoveriesAfter - recoveriesBefore);
         }
         Assert.True(callbackReturn == CallbackReturnValue,

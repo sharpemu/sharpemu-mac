@@ -10,8 +10,11 @@
 #
 # Why osx-x64 on a machine that may be Apple silicon: the CPU backend executes
 # guest PS5 x86-64 instructions natively, so the host process has to be
-# x86-64 and runs under Rosetta 2. An osx-arm64 build is rejected at build time
-# (see src/SharpEmu.CLI/SharpEmu.CLI.csproj).
+# x86-64 and runs under Rosetta 2.
+#
+# SHARPEMU_MAC_NATIVE_ARM64=1 builds the other kind of bundle: one osx-arm64
+# process that translates guest code (docs/macos/arm64-execution.md). It is
+# launcher, emulator and GPU host in one, so there is no arm64/ directory.
 #
 # Why not single-file: inside a bundle, single-file publish extracts its
 # natives to a temporary directory on first run, which moves
@@ -22,18 +25,19 @@
 #
 # Environment:
 #   SHARPEMU_BUNDLE_ID            CFBundleIdentifier (default io.github.sharpemu.mac)
-#   SHARPEMU_MIN_MACOS            LSMinimumSystemVersion (default 15.0)
+#   SHARPEMU_MIN_MACOS            LSMinimumSystemVersion (default 15.0; 26.5 for the native build)
 #   SHARPEMU_CODESIGN_IDENTITY    signing identity; unset means ad-hoc ("-")
 #   SHARPEMU_MAC_FORBID_SDL       "1" (default) fails the build on SDL3; "0" to bisect
 #   SHARPEMU_MAC_GET_TASK_ALLOW   "1" adds get-task-allow (measurement builds: memstat needs task_for_pid)
-#   SHARPEMU_MAC_KEEP_UNIVERSAL   pass "1" to keep arm64 slices in fat dylibs
+#   SHARPEMU_MAC_KEEP_UNIVERSAL   pass "1" to keep the other architecture's slices in fat dylibs
+#   SHARPEMU_MAC_NATIVE_ARM64     "1" builds the native arm64 emulator (default 0)
 #   SHARPEMU_MAC_R2R              "true" (default) publishes ReadyToRun; "false" to bisect
 #   SHARPEMU_MAC_GPU_HOST         "1" (default) bundles the split's arm64 GPU host; "0" leaves it out
 #   SHARPEMU_MAC_NATIVE_GUI       "1" (default) makes the arm64 GUI host the main executable;
 #                                 "0" keeps the x64 SharpEmu as the main executable
 #   SHARPEMU_MAC_DMG              pass "1" to also produce a .dmg
 #   SHARPEMU_OUTPUT_DIR           where SharpEmu.app is written
-#                                 (default artifacts/macos)
+#                                 (default artifacts/macos; artifacts/macos-arm64 for the native build)
 #   SHARPEMU_BUILD_WORKERS        maximum MSBuild workers (default 2)
 #   Notarization (all three required, otherwise skipped):
 #   SHARPEMU_NOTARY_APPLE_ID, SHARPEMU_NOTARY_PASSWORD, SHARPEMU_NOTARY_TEAM_ID
@@ -49,12 +53,38 @@ if [ "$(uname -s)" != "Darwin" ]; then
     exit 1
 fi
 
-bundle_id="${SHARPEMU_BUNDLE_ID:-io.github.sharpemu.mac}"
-min_macos="${SHARPEMU_MIN_MACOS:-15.0}"
-codesign_identity="${SHARPEMU_CODESIGN_IDENTITY:--}"
-output_dir="${SHARPEMU_OUTPUT_DIR:-${repo_root}/artifacts/macos}"
+native_arm64="${SHARPEMU_MAC_NATIVE_ARM64:-0}"
+case "${native_arm64}" in
+    0)
+        rid="osx-x64"
+        payload_arch="x86_64"
+        default_min_macos="15.0"
+        default_output_dir="${repo_root}/artifacts/macos"
+        build_profile="macos-bundle"
+        ;;
+    1)
+        # The other two are parts of the split that this build does not have.
+        if [ "${SHARPEMU_MAC_GPU_HOST:-0}" = "1" ] || [ "${SHARPEMU_MAC_NATIVE_GUI:-0}" = "1" ]; then
+            echo "build-app.sh: SHARPEMU_MAC_GPU_HOST and SHARPEMU_MAC_NATIVE_GUI belong to the osx-x64 bundle." >&2
+            exit 2
+        fi
+        SHARPEMU_MAC_GPU_HOST=0
+        SHARPEMU_MAC_NATIVE_GUI=0
+        rid="osx-arm64"
+        payload_arch="arm64"
+        default_min_macos="26.5"
+        default_output_dir="${repo_root}/artifacts/macos-arm64"
+        # An output of its own: the page size is compiled into assemblies that both builds share.
+        build_profile="macos-bundle-arm64"
+        ;;
+    *) echo "build-app.sh: SHARPEMU_MAC_NATIVE_ARM64 must be 0 or 1." >&2; exit 2 ;;
+esac
 
-rid="osx-x64"
+bundle_id="${SHARPEMU_BUNDLE_ID:-io.github.sharpemu.mac}"
+min_macos="${SHARPEMU_MIN_MACOS:-${default_min_macos}}"
+codesign_identity="${SHARPEMU_CODESIGN_IDENTITY:--}"
+output_dir="${SHARPEMU_OUTPUT_DIR:-${default_output_dir}}"
+
 executable_name="SharpEmu"
 gui_executable_name="SharpEmuGUI"
 icon_source="${repo_root}/assets/images/SharpEmu.icns"
@@ -100,6 +130,9 @@ publish_args=(
 if [ "${SHARPEMU_MAC_FORBID_SDL:-1}" = "1" ]; then
     publish_args+=(-p:SharpEmuMacForbidSdl=true)
 fi
+if [ "${native_arm64}" = "1" ]; then
+    publish_args+=(-p:SharpEmuNativeArm64=true)
+fi
 
 rm -rf "${publish_dir}" "${app_dir}"
 mkdir -p "${output_dir}"
@@ -112,7 +145,7 @@ sdk_version="$(dotnet --version)"
 python3 "${script_dir}/build-metadata.py" snapshot \
     --repo "${repo_root}" --snapshot "${source_snapshot}"
 MSBUILDDISABLENODEREUSE=1 dotnet "${publish_args[@]}" -m:"${build_workers}" -nr:false \
-    -p:UseSharedCompilation=false -p:SharpEmuBuildProfile=macos-bundle
+    -p:UseSharedCompilation=false -p:SharpEmuBuildProfile="${build_profile}"
 
 if [ ! -x "${publish_dir}/${executable_name}" ]; then
     echo "build-app.sh: expected ${publish_dir}/${executable_name} to exist after publish." >&2
@@ -125,7 +158,7 @@ fi
 # GpuProcessHost.FindExecutable looks, and next to which the GUI finds the x64
 # emulator ("..").
 arm64_dir="arm64"
-arm64_publish_dir="${output_dir}/publish-osx-arm64"
+arm64_publish_dir="${output_dir}/publish-split-osx-arm64"
 bundle_gpu_host="${SHARPEMU_MAC_GPU_HOST:-1}"
 native_gui="${SHARPEMU_MAC_NATIVE_GUI:-1}"
 arm64_projects=()
@@ -163,7 +196,7 @@ fi
 # to its own directory and loads the runtime from beside the app, so it starts
 # natively on the arm64 runtime while the x64 payload around it stays untouched.
 main_executable="${executable_name}"
-main_arch="x86_64"
+main_arch="${payload_arch}"
 if [ "${native_gui}" = "1" ]; then
     main_executable="${gui_executable_name}"
     main_arch="arm64"
@@ -213,10 +246,10 @@ printf 'APPL????' > "${app_dir}/Contents/PkgInfo"
 # ------------------------------------------------------------ architecture ----
 
 # Several NuGet natives (libSkiaSharp, libHarfBuzzSharp) ship universal
-# x86_64+arm64. Only the x86_64 slice can ever load into this process, so the
-# arm64 half is dead weight inside the bundle. Thinning also makes the
+# x86_64+arm64. Only one of them can ever load into this process, so the other
+# half is dead weight inside the bundle. Thinning also makes the
 # architecture check below exact rather than "contains x86_64". The GPU host's
-# payload is the mirror image and keeps only its arm64 slices.
+# payload keeps only its arm64 slices.
 if [ "${SHARPEMU_MAC_KEEP_UNIVERSAL:-0}" != "1" ]; then
     thinned=0
     while IFS= read -r binary; do
@@ -227,7 +260,7 @@ if [ "${SHARPEMU_MAC_KEEP_UNIVERSAL:-0}" != "1" ]; then
         esac
         case "${binary}" in
             "${app_dir}/Contents/MacOS/${arm64_dir}"/* | "${app_dir}/Contents/MacOS/${gui_executable_name}") slice=arm64 ;;
-            *) slice=x86_64 ;;
+            *) slice="${payload_arch}" ;;
         esac
         case " $(lipo -archs "${binary}" 2>/dev/null || true) " in
             *" ${slice} "*) ;;
@@ -244,7 +277,7 @@ fi
 
 # --------------------------------------------------------------- policy ------
 
-check_args=("${app_dir}")
+check_args=("${app_dir}" --arch "${payload_arch}")
 arm64_check_args=("${app_dir}/Contents/MacOS/${arm64_dir}" --arch arm64)
 if [ "${SHARPEMU_MAC_FORBID_SDL:-1}" = "1" ]; then
     check_args+=(--forbid-sdl)

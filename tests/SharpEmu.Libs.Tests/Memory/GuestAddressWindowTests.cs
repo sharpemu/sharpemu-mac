@@ -145,7 +145,7 @@ public sealed unsafe class GuestAddressWindowTests : IDisposable
         Assert.True(views.FreeHole(outside, size));
     }
 
-    [NativeX64Fact] // what is above the window is free only in an x64 process
+    [FreeWindowEndFact]
     public void AReservationAcrossTheEndIsAllOrNothing()
     {
         if (!OperatingSystem.IsMacOS()) return;

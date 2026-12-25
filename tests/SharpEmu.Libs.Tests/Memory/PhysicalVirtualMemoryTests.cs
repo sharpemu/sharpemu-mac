@@ -117,7 +117,7 @@ public sealed class PhysicalVirtualMemoryTests
 
         // > 4 GiB, non-executable; fake host rejects Allocate so reserve-only
         // + lazy commit is used.
-        var address = memory.AllocateAt(0, (4UL << 30) + 0x1000, executable: false);
+        var address = memory.AllocateAt(0, (4UL << 30) + HostPage.Bytes, executable: false);
         Assert.NotEqual(0UL, address);
 
         // Discard the priming commits AllocateAt issues up front; we want to
@@ -129,8 +129,8 @@ public sealed class PhysicalVirtualMemoryTests
         Assert.Equal(0, buffer[0]);
 
         // The touched page (page-aligned to `address`) was committed on demand.
-        var page = address & ~0xFFFUL;
-        Assert.Equal([(page, 0x1000UL, HostPageProtection.ReadWrite)], host.CommitCalls);
+        var page = address & ~(HostPage.Bytes - 1);
+        Assert.Equal([(page, HostPage.Bytes, HostPageProtection.ReadWrite)], host.CommitCalls);
     }
 
     [Fact]
@@ -139,7 +139,7 @@ public sealed class PhysicalVirtualMemoryTests
         using var host = new LazyZeroedHostMemory();
         using var memory = new PhysicalVirtualMemory(host);
 
-        var address = memory.AllocateAt(0, (4UL << 30) + 0x1000, executable: false);
+        var address = memory.AllocateAt(0, (4UL << 30) + HostPage.Bytes, executable: false);
         host.CommitCalls.Clear();
 
         Span<byte> buffer = stackalloc byte[16];
@@ -157,17 +157,17 @@ public sealed class PhysicalVirtualMemoryTests
         using var host = new LazyZeroedHostMemory();
         using var memory = new PhysicalVirtualMemory(host);
 
-        var address = memory.AllocateAt(0, (4UL << 30) + 0x1000, executable: false);
+        var address = memory.AllocateAt(0, (4UL << 30) + HostPage.Bytes, executable: false);
         host.CommitCalls.Clear();
 
         var mappedAddress = address + 0x0800_0000UL;
-        Assert.True(memory.TryEnsureRangeCommitted(mappedAddress, 0x3000));
+        Assert.True(memory.TryEnsureRangeCommitted(mappedAddress, 3 * HostPage.Bytes));
 
         Assert.Equal(
             [
-                (mappedAddress, 0x1000UL, HostPageProtection.ReadWrite),
-                (mappedAddress + 0x1000, 0x1000UL, HostPageProtection.ReadWrite),
-                (mappedAddress + 0x2000, 0x1000UL, HostPageProtection.ReadWrite),
+                (mappedAddress, HostPage.Bytes, HostPageProtection.ReadWrite),
+                (mappedAddress + HostPage.Bytes, HostPage.Bytes, HostPageProtection.ReadWrite),
+                (mappedAddress + 2 * HostPage.Bytes, HostPage.Bytes, HostPageProtection.ReadWrite),
             ],
             host.CommitCalls);
     }
@@ -282,7 +282,7 @@ public sealed class PhysicalVirtualMemoryTests
         using var host = new LazyZeroedHostMemory();
         using var memory = new PhysicalVirtualMemory(host);
 
-        var address = memory.AllocateAt(0, (4UL << 30) + 0x1000, executable: false);
+        var address = memory.AllocateAt(0, (4UL << 30) + HostPage.Bytes, executable: false);
         host.CommitCalls.Clear();
 
         var pointer = memory.GetPointer(address + 0x123);
@@ -293,13 +293,13 @@ public sealed class PhysicalVirtualMemoryTests
         // against this fake host's 4 KiB Query regions). Non-page-aligned
         // start makes AlignUp(addr + chunk) cover one extra page.
         const ulong lazyPrimeChunkBytes = 0x0200_0000UL;
-        var page = (address + 0x123) & ~0xFFFUL;
-        var endPage = (address + 0x123 + lazyPrimeChunkBytes + 0xFFFUL) & ~0xFFFUL;
-        Assert.Equal((int)((endPage - page) / 0x1000UL), host.CommitCalls.Count);
-        Assert.Equal((page, 0x1000UL, HostPageProtection.ReadWrite), host.CommitCalls[0]);
+        var page = (address + 0x123) & ~(HostPage.Bytes - 1);
+        var endPage = (address + 0x123 + lazyPrimeChunkBytes + HostPage.Bytes - 1) & ~(HostPage.Bytes - 1);
+        Assert.Equal((int)((endPage - page) / HostPage.Bytes), host.CommitCalls.Count);
+        Assert.Equal((page, HostPage.Bytes, HostPageProtection.ReadWrite), host.CommitCalls[0]);
         Assert.All(
             host.CommitCalls,
-            call => Assert.Equal(0x1000UL, call.Size));
+            call => Assert.Equal(HostPage.Bytes, call.Size));
     }
 
     [Fact]
@@ -369,8 +369,8 @@ public sealed class PhysicalVirtualMemoryTests
 
         public LazyZeroedHostMemory()
         {
-            _allocation = System.Runtime.InteropServices.NativeMemory.AllocZeroed(0x3000);
-            _address = ((ulong)_allocation + 0xFFF) & ~0xFFFUL;
+            _allocation = System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)(3 * HostPage.Bytes));
+            _address = ((ulong)_allocation + HostPage.Bytes - 1) & ~(HostPage.Bytes - 1);
         }
 
         public List<(ulong Address, ulong Size, HostPageProtection Protection)> CommitCalls { get; } = [];
@@ -410,11 +410,11 @@ public sealed class PhysicalVirtualMemoryTests
         public bool Query(ulong address, out HostRegionInfo info)
         {
             QueryCalls++;
-            var pageAddress = address & ~0xFFFUL;
+            var pageAddress = address & ~(HostPage.Bytes - 1);
             info = new HostRegionInfo(
                 pageAddress,
                 pageAddress,
-                0x1000,
+                HostPage.Bytes,
                 HostRegionState.Reserved,
                 0,
                 HostPageProtection.NoAccess,

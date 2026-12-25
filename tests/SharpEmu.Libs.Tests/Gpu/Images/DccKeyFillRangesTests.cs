@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Images;
 using Xunit;
 
@@ -8,6 +9,8 @@ namespace SharpEmu.Libs.Tests.Gpu.Images;
 
 public sealed class DccKeyFillRangesTests
 {
+    private const ulong Page = TrackerLayout.PageBytes;
+
     [Fact]
     public void ANewerFillReplacesOnlyThePartItCovers()
     {
@@ -42,17 +45,17 @@ public sealed class DccKeyFillRangesTests
     public void RefillOfASplitRangeChangesOnlyItsSequence()
     {
         var fills = new DccKeyFillRanges();
-        fills.Note(0x1800, 0x3000, 1);
-        fills.Forget(0x2000, 0x1000);
-        fills.Note(0x3000, 0x1800, 2);
+        fills.Note(Page + Page / 2, 3 * Page, 1);
+        fills.Forget(2 * Page, Page);
+        fills.Note(3 * Page, Page + Page / 2, 2);
 
-        Assert.Equal(1, fills.Newest(0x1800, 1));
-        Assert.Equal(-1, fills.Newest(0x2000, 1));
-        Assert.Equal(2, fills.Newest(0x47ff, 1));
-        Assert.False(fills.MayTouchPages(0x2000, 1));
-        Assert.True(fills.MayTouchPages(0x4fff, 1));
-        fills.Forget(0x3000, 0x1800);
-        Assert.False(fills.MayTouchPages(0x4000, 1));
+        Assert.Equal(1, fills.Newest(Page + Page / 2, 1));
+        Assert.Equal(-1, fills.Newest(2 * Page, 1));
+        Assert.Equal(2, fills.Newest(4 * Page + Page / 2 - 1, 1));
+        Assert.False(fills.MayTouchPages(2 * Page, 1));
+        Assert.True(fills.MayTouchPages(5 * Page - 1, 1));
+        fills.Forget(3 * Page, Page + Page / 2);
+        Assert.False(fills.MayTouchPages(4 * Page, 1));
     }
 
     [Fact]
@@ -82,20 +85,20 @@ public sealed class DccKeyFillRangesTests
         var fills = new DccKeyFillRanges();
         for (var round = 0UL; round < 1000; round++)
         {
-            var address = 0x10_0000 + round * 0x2000;
+            var address = 0x10_0000 + round * 2 * Page;
             fills.Note(address + 0x80, 0x100, (long)round);
-            Assert.True(fills.MayTouchPages(address + 0xFFC, 4));
-            Assert.False(fills.MayTouchPages(address + 0x1000, 4));
+            Assert.True(fills.MayTouchPages(address + Page - 4, 4));
+            Assert.False(fills.MayTouchPages(address + Page, 4));
             Assert.Equal(1, fills.PageRangeCount);
-            fills.Forget(address, 0x1000);
-            Assert.False(fills.MayTouchPages(address, 0x1000));
+            fills.Forget(address, Page);
+            Assert.False(fills.MayTouchPages(address, Page));
         }
 
         Assert.Equal(0, fills.Count);
         Assert.Equal(0, fills.PageRangeCount);
-        fills.Note(0x1F80, 0x100, 1);
-        fills.Forget(0x1F80, 0x80);
-        Assert.False(fills.MayTouchPages(0x1000, 0x1000));
-        Assert.True(fills.MayTouchPages(0x2000, 4));
+        fills.Note(2 * Page - 0x80, 0x100, 1);
+        fills.Forget(2 * Page - 0x80, 0x80);
+        Assert.False(fills.MayTouchPages(Page, Page));
+        Assert.True(fills.MayTouchPages(2 * Page, 4));
     }
 }

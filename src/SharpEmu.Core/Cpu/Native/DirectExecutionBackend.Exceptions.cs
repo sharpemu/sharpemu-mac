@@ -1994,7 +1994,7 @@ public sealed partial class DirectExecutionBackend
 	internal unsafe void RescanTlsPatternsIfExecutable(ulong committedBase, ulong committedSize, uint commitProtect)
 	{
 		const uint executableProtectionMask = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-		if ((commitProtect & executableProtectionMask) == 0 || committedSize == 0)
+		if ((commitProtect & executableProtectionMask) == 0 || committedSize == 0 || _translation is not null)
 		{
 			return;
 		}

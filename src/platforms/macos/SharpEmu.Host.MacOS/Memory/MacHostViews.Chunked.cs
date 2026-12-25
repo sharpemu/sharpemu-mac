@@ -78,6 +78,13 @@ internal sealed unsafe partial class MacHostViews
 
     // See the class summary: executable guest views where the process may map them.
     private static readonly bool ChunkViewsCanExecute = RuntimeInformation.ProcessArchitecture == Architecture.X64;
+
+#if SHARPEMU_NATIVE_ARM64
+    // Guest code is translated, and the translator only reads it.
+    private const bool GuestExecuteNeedsHostExecute = false;
+#else
+    private const bool GuestExecuteNeedsHostExecute = true;
+#endif
     private static readonly int ChunkMaxProtection = ChunkViewsCanExecute ? VM_PROT_ALL : VM_PROT_READ_WRITE;
     private const uint VM_INHERIT_SHARE = 0;
     private const int VM_PURGABLE_SET_STATE = 0;
@@ -148,7 +155,7 @@ internal sealed unsafe partial class MacHostViews
             {
                 ChunkBytes = GuestChunkBytes,
                 ObjectBytes = GuestObjectBytes,
-                ViewsCanExecute = ChunkViewsCanExecute,
+                ViewsCanExecute = !GuestExecuteNeedsHostExecute || ChunkViewsCanExecute,
                 DiscardChunks = DiscardChunks,
                 CreateGpuAlias = ChunkedGpuAlias.TryCreate,
                 Export = entries is null ? null : new GuestBackingExport(GuestBackingExportKind.MemoryEntries, size, aliasSize, -1,

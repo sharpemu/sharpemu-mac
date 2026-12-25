@@ -12,7 +12,7 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 /// <summary>The guest address space a scene's page guard protects: everything succeeds.</summary>
 internal sealed class SceneAddressSpace : IGuestAddressSpace
 {
-    public ulong ProtectionPageSize => 4096;
+    public ulong ProtectionPageSize => TrackerLayout.PageBytes;
     public bool TryProtect(ulong address, ulong size, GuestPageProtection protection) => true;
     public ulong AllocateAt(ulong desiredAddress, ulong size, bool executable = true, bool allowAlternative = true) => throw new NotSupportedException();
     public bool TryBackFixedRange(ulong address, ulong size, bool executable) => throw new NotSupportedException();

@@ -34,7 +34,10 @@ internal static class GuestVaHole
     // fixed mach_vm_allocate in either fails with KERN_NO_SPACE and an mmap hint there is moved, while
     // 0xF_BFFF_0000 and 0x70_0000_0000 map exactly.
     public const ulong Start = 0xF_C000_0000UL;
-    public const ulong End = 0x70_0000_0000UL;
+    public const ulong End = SharpEmu.HLE.GuestMemoryLayout.HostBlockedWindowEnd;
+
+    // Where a search goes on that has run into the window.
+    public const ulong SearchEnd = SharpEmu.HLE.GuestMemoryLayout.HostPlacementStart;
 
     // Where the PS5 user area's first byte (0x10_0000_0000) moves to; SHARPEMU_VA_HOLE_BASE overrides it
     // (hexadecimal). The shift is anchored there rather than at Start because the load-time patcher moves the
@@ -206,8 +209,10 @@ internal static class GuestVaHole
         while (true)
         {
             // The translated window starts a little below the host's guard, and a range across that edge is in two places.
-            if (SkipsSearch && (Overlaps(desired, length) || (desired < End && !GuestAddressWindow.IsContiguous(desired, length))))
-                desired = End;
+            if (SkipsSearch && length != 0 &&
+                ((desired < SearchEnd && (desired > ulong.MaxValue - length || desired + length > Start)) ||
+                 (desired < End && !GuestAddressWindow.IsContiguous(desired, length))))
+                desired = SearchEnd;
             else if (avoidShadow && Relocates && OverlapsShadow(desired, length))
                 desired = unchecked(End + Shift);
             else

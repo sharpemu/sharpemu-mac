@@ -60,14 +60,17 @@ SPDX-License-Identifier: GPL-2.0-or-later
   <!-- ===================================================================== -->
   <!-- Direct-execution OS integration selection (W10, CpuComposition.cs).   -->
   <!--                                                                       -->
-  <!-- Exactly one SharpEmu.Cpu.DirectExecution.<OS>.X64 project is          -->
+  <!-- Exactly one SharpEmu.Cpu.DirectExecution.<OS>.<arch> project is       -->
   <!-- referenced, reusing the $(_SharpEmuHostOS) RID mapping above, so an    -->
   <!-- osx-* build never carries the Windows vectored exception handler or    -->
   <!-- the Linux signal context layouts. Kept in its own block so the         -->
   <!-- concurrent namespace/IVT work merges cleanly.                          -->
   <!-- ===================================================================== -->
-  <PropertyGroup Condition="'$(_SharpEmuHostOS)' == 'macos'">
+  <PropertyGroup Condition="'$(_SharpEmuHostOS)' == 'macos' And '$(SharpEmuNativeArm64)' != 'true'">
     <DefineConstants>$(DefineConstants);SHARPEMU_CPU_MACOS_X64</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(_SharpEmuHostOS)' == 'macos' And '$(SharpEmuNativeArm64)' == 'true'">
+    <DefineConstants>$(DefineConstants);SHARPEMU_CPU_MACOS_ARM64</DefineConstants>
   </PropertyGroup>
   <PropertyGroup Condition="'$(_SharpEmuHostOS)' == 'linux'">
     <DefineConstants>$(DefineConstants);SHARPEMU_CPU_LINUX_X64</DefineConstants>
@@ -76,8 +79,11 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <DefineConstants>$(DefineConstants);SHARPEMU_CPU_WINDOWS_X64</DefineConstants>
   </PropertyGroup>
 
-  <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'macos'">
+  <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'macos' And '$(SharpEmuNativeArm64)' != 'true'">
     <ProjectReference Include="..\platforms\macos\SharpEmu.Cpu.DirectExecution.MacOS.X64\SharpEmu.Cpu.DirectExecution.MacOS.X64.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'macos' And '$(SharpEmuNativeArm64)' == 'true'">
+    <ProjectReference Include="..\platforms\macos\SharpEmu.Cpu.DirectExecution.MacOS.Arm64\SharpEmu.Cpu.DirectExecution.MacOS.Arm64.csproj" />
   </ItemGroup>
   <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'linux'">
     <ProjectReference Include="..\platforms\linux\SharpEmu.Cpu.DirectExecution.Linux.X64\SharpEmu.Cpu.DirectExecution.Linux.X64.csproj" />
@@ -129,13 +135,12 @@ SPDX-License-Identifier: GPL-2.0-or-later
          console window; CLI mode re-attaches to the parent terminal's console. -->
     <OutputType>WinExe</OutputType>
     <AssemblyName>SharpEmu</AssemblyName>
-    <!-- osx-x64 is the only macOS target: the CPU backend executes guest
-         x86-64 natively, so on Apple Silicon it runs under Rosetta 2.
-         osx-arm64 is deliberately absent — the process architecture check in
-         Program.cs rejects a non-x64 process, so an osx-arm64 build is not a
-         runnable target. It comes back once native ARM64 guest execution
-         exists; see RejectUnrunnableMacRuntimeIdentifier below. -->
+    <!-- osx-x64 is the macOS target that ships: the CPU backend executes guest
+         x86-64 natively, so on Apple Silicon it runs under Rosetta 2. The
+         native arm64 build has to be asked for; see
+         RejectUnrunnableMacRuntimeIdentifier below. -->
     <RuntimeIdentifiers>win-x64;linux-x64;osx-x64</RuntimeIdentifiers>
+    <RuntimeIdentifiers Condition="'$(SharpEmuNativeArm64)' == 'true'">osx-arm64</RuntimeIdentifiers>
     <!-- A plain "dotnet publish" with no -r defaults $(RuntimeIdentifier) to
          the host's own RID; see Directory.Build.props, which is where that
          default actually has to live (PublishDir's RID suffix is decided
@@ -205,9 +210,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
          Info.plist LSEnvironment would not be read at all.
 
          osx-x64 only. On Apple-silicon arm64 hosts IsWXORXEnabled() returns true
-         unconditionally and neither form has any effect, so this would be a lie
-         on an osx-arm64 artifact if one ever existed. -->
-    <RuntimeHostConfigurationOption Include="System.Runtime.EnableWriteXorExecute" Value="false" />
+         unconditionally and neither form has any effect. -->
+    <RuntimeHostConfigurationOption Include="System.Runtime.EnableWriteXorExecute" Value="false" Condition="'$(SharpEmuNativeArm64)' != 'true'" />
   </ItemGroup>
 
   <!-- Background GC's write-watch revisit calls FlushProcessWriteBuffers,
@@ -215,10 +219,23 @@ SPDX-License-Identifier: GPL-2.0-or-later
        that Mach call can stall indefinitely on threads executing translated
        guest code, wedging the whole runtime (every allocating thread then
        blocks behind the never-finishing GC). Non-concurrent GC never takes
-       that path. Windows and Linux keep concurrent GC. -->
-  <PropertyGroup Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('osx'))">
+       that path. Windows and Linux keep concurrent GC, and so does the native
+       arm64 build, which has no Rosetta to stall in: without it a full
+       collection stopped Demon's Souls for 140-160 ms every 40 s. -->
+  <PropertyGroup Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('osx')) And '$(SharpEmuNativeArm64)' != 'true'">
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
   </PropertyGroup>
+
+  <!-- The native arm64 build does the GPU's work in its own process, so it needs the collector the split's GPU host
+       has (GpuProcessLauncher): server GC with four heaps, which collects in parallel. One heap stopped every thread
+       for 10-60 ms at a time in Hades. The heap ranges do not reach the PS5 image bases: an arm64 process has them
+       above the window of moved addresses. DOTNET_gcServer=0 goes back. -->
+  <PropertyGroup Condition="'$(SharpEmuNativeArm64)' == 'true'">
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(SharpEmuNativeArm64)' == 'true'">
+    <RuntimeHostConfigurationOption Include="System.GC.HeapCount" Value="4" />
+  </ItemGroup>
 
   <!-- The live managed heap is small (tens of MB) but loading leaves hundreds of
        MB of dead large objects behind, and the large object heap is never
@@ -230,13 +247,14 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="7" />
   </ItemGroup>
 
-  <!-- Building osx-arm64 is a mistake, not a configuration: the result cannot
-       execute guest code and exits with code 5 on launch. Fail loudly at build
-       time instead of shipping a binary that only fails once a user runs it. -->
+  <!-- osx-arm64 without SharpEmuNativeArm64 is a mistake: it would combine an arm64
+       process with a CPU backend and a page size made for x86-64, and exit with
+       code 5 on launch. The same holds for the other way round. Fail loudly at
+       build time instead of shipping a binary that only fails once a user runs it. -->
   <Target Name="RejectUnrunnableMacRuntimeIdentifier"
     BeforeTargets="BeforeBuild;CollectPackageReferences;Publish"
-    Condition="'$(RuntimeIdentifier)' == 'osx-arm64'">
-    <Error Text="osx-arm64 is not a supported SharpEmu target: guest x86-64 code executes natively, so the host process must be x86-64. Build osx-x64 and run it under Rosetta 2 on Apple Silicon. This restriction lifts when native ARM64 guest execution is implemented." />
+    Condition="('$(RuntimeIdentifier)' == 'osx-arm64') != ('$(SharpEmuNativeArm64)' == 'true')">
+    <Error Text="osx-arm64 and -p:SharpEmuNativeArm64=true go together: that build translates guest x86-64 code. The build that ships is osx-x64, which runs under Rosetta 2 on Apple Silicon." />
   </Target>
 
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
@@ -314,11 +332,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
       $(BaseIntermediateOutputPath)ffmpeg-runtime/$(FfmpegRuntimeTag)/$(RuntimeIdentifier)</FfmpegRuntimeDir>
     <FfmpegRuntimePackage Condition="'$(RuntimeIdentifier)' == 'win-x64'">ffmpeg-windows-x64.zip</FfmpegRuntimePackage>
     <FfmpegRuntimePackage Condition="'$(RuntimeIdentifier)' == 'linux-x64'">ffmpeg-linux-x64.zip</FfmpegRuntimePackage>
-    <!-- No osx-arm64 entry: that RID is not a runnable target (see
-         RejectUnrunnableMacRuntimeIdentifier). ffmpeg-core still publishes a
-         macos-arm64 package, so the mapping returns together with native
-         ARM64 guest execution. -->
     <FfmpegRuntimePackage Condition="'$(RuntimeIdentifier)' == 'osx-x64'">ffmpeg-macos-x64.zip</FfmpegRuntimePackage>
+    <FfmpegRuntimePackage Condition="'$(RuntimeIdentifier)' == 'osx-arm64'">ffmpeg-macos-arm64.zip</FfmpegRuntimePackage>
     <FfmpegRuntimeArchive>$(FfmpegRuntimeDir)/$(FfmpegRuntimePackage)</FfmpegRuntimeArchive>
     <FfmpegRuntimeExtractDir>$(FfmpegRuntimeDir)/extracted</FfmpegRuntimeExtractDir>
   </PropertyGroup>

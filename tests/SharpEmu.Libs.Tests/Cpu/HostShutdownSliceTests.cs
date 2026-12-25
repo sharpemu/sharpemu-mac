@@ -11,7 +11,7 @@ namespace SharpEmu.Libs.Tests.Cpu;
 
 public sealed class HostShutdownSliceTests
 {
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData(true, false, true, true)]
     [InlineData(false, false, true, false)]
     [InlineData(true, true, true, false)]
@@ -19,19 +19,19 @@ public sealed class HostShutdownSliceTests
     public void ImportBoundaryRedirectsOnlyUnwoundLiveSlice(bool requested, bool sliceEnded, bool mapped, bool redirects) =>
         Check(requested, sliceEnded, mapped, redirects);
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void InactiveBackendCannotRedirectUsingFallbackState() =>
         Check(true, false, true, false, active: false);
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void InvalidSentinelCannotPatchWritableReturnSlot() =>
         Check(true, false, true, false, sentinel: 0xFFFF);
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void WorkerOrNestedContextRedirectDoesNotCertifyMainEntryReturn() =>
         Check(true, false, true, true, mainContext: false);
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void MatchingContextOutsideOriginalNativeCallCannotCertifyEntryReturn() =>
         Check(true, false, true, true, entryInFlight: false);
 

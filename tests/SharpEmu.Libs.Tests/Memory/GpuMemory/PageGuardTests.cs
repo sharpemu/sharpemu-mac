@@ -13,6 +13,8 @@ public sealed class PageGuardTests : IDisposable
 {
     private const GuestPageProtection ReadWrite = GuestPageProtection.Read | GuestPageProtection.Write;
     private const ulong Block = 4UL * 1024 * 1024;
+    private const ulong Page = TrackerLayout.PageBytes;
+    private const int FarPage = TrackerLayout.PagesPerBlock * 225 / 256;
 
     private readonly Action<string> _previousFatal = PageGuard.OnFatal;
     private readonly List<string> _fatals = new();
@@ -31,8 +33,8 @@ public sealed class PageGuardTests : IDisposable
     [Fact]
     public void ConstructorRejectsUnsupportedProtectionGranularity()
     {
-        using var guard = new PageGuard(new RecordingAddressSpace { ProtectionPageSize = 16384 });
-        Assert.Equal("The host page size is not supported: 0x00004000.", Assert.Single(_fatals));
+        using var guard = new PageGuard(new RecordingAddressSpace { ProtectionPageSize = 32768 });
+        Assert.Equal("The host page size is not supported: 0x00008000.", Assert.Single(_fatals));
     }
 
     [Fact]
@@ -43,10 +45,10 @@ public sealed class PageGuardTests : IDisposable
         guard.RegisterWatchDescriber(address => { described.Add(address); return "holder-one: slot 7"; });
         guard.RegisterWatchDescriber(_ => throw new InvalidOperationException("broken describer"));
         for (var count = 0; count < 127; count++)
-            guard.AddWatch(0x10000, 0x1000, blockReads: false);
+            guard.AddWatch(0x10000, Page, blockReads: false);
         Assert.Empty(_fatals);
 
-        guard.AddWatch(0x10000, 0x1000, blockReads: false);
+        guard.AddWatch(0x10000, Page, blockReads: false);
 
         var fatal = Assert.Single(_fatals);
         Assert.Contains("Cannot add a write watch. The count is at its limit at 0x0000000000010000.", fatal);
@@ -60,18 +62,18 @@ public sealed class PageGuardTests : IDisposable
     {
         using var guard = new PageGuard(_space);
 
-        guard.AddWatch(0x10000, 0x3000, blockReads: false);
+        guard.AddWatch(0x10000, 3 * Page, blockReads: false);
 
-        Assert.Equal(new[] { (0x10000UL, 0x3000UL, GuestPageProtection.Read) }, _space.Protects);
+        Assert.Equal(new[] { (0x10000UL, 3 * Page, GuestPageProtection.Read) }, _space.Protects);
 
-        guard.AddWatch(0x11000, 0x1000, blockReads: false);
+        guard.AddWatch(0x10000 + Page, Page, blockReads: false);
         Assert.Single(_space.Protects);
 
-        guard.RemoveWatch(0x11000, 0x1000, blockReads: false);
+        guard.RemoveWatch(0x10000 + Page, Page, blockReads: false);
         Assert.Single(_space.Protects);
 
-        guard.RemoveWatch(0x10000, 0x3000, blockReads: false);
-        Assert.Equal((0x10000UL, 0x3000UL, ReadWrite), _space.Protects[1]);
+        guard.RemoveWatch(0x10000, 3 * Page, blockReads: false);
+        Assert.Equal((0x10000UL, 3 * Page, ReadWrite), _space.Protects[1]);
         Assert.Empty(_fatals);
     }
 
@@ -80,17 +82,17 @@ public sealed class PageGuardTests : IDisposable
     {
         using var guard = new PageGuard(_space);
 
-        guard.AddWatch(0x10000, 0x1000, blockReads: true);
-        Assert.Equal((0x10000UL, 0x1000UL, GuestPageProtection.None), _space.Protects[0]);
+        guard.AddWatch(0x10000, Page, blockReads: true);
+        Assert.Equal((0x10000UL, Page, GuestPageProtection.None), _space.Protects[0]);
 
-        guard.AddWatch(0x10000, 0x1000, blockReads: false);
+        guard.AddWatch(0x10000, Page, blockReads: false);
         Assert.Single(_space.Protects);
 
-        guard.RemoveWatch(0x10000, 0x1000, blockReads: true);
-        Assert.Equal((0x10000UL, 0x1000UL, GuestPageProtection.Read), _space.Protects[1]);
+        guard.RemoveWatch(0x10000, Page, blockReads: true);
+        Assert.Equal((0x10000UL, Page, GuestPageProtection.Read), _space.Protects[1]);
 
-        guard.RemoveWatch(0x10000, 0x1000, blockReads: false);
-        Assert.Equal((0x10000UL, 0x1000UL, ReadWrite), _space.Protects[2]);
+        guard.RemoveWatch(0x10000, Page, blockReads: false);
+        Assert.Equal((0x10000UL, Page, ReadWrite), _space.Protects[2]);
     }
 
     [Fact]
@@ -98,17 +100,17 @@ public sealed class PageGuardTests : IDisposable
     {
         using var guard = new PageGuard(_space);
 
-        guard.AddWatch(Block - 0x800, 0x1000, blockReads: false);
+        guard.AddWatch(Block - Page / 2, Page, blockReads: false);
 
         Assert.Equal(
             new[]
             {
-                (Block - 0x1000, 0x1000UL, GuestPageProtection.Read),
-                (Block, 0x1000UL, GuestPageProtection.Read),
+                (Block - Page, Page, GuestPageProtection.Read),
+                (Block, Page, GuestPageProtection.Read),
             },
             _space.Protects);
 
-        guard.RemoveWatch(Block - 0x800, 0x1000, blockReads: false);
+        guard.RemoveWatch(Block - Page / 2, Page, blockReads: false);
     }
 
     [Fact]
@@ -119,14 +121,14 @@ public sealed class PageGuardTests : IDisposable
         mask.SetRange(1, 2);
         mask.SetRange(3, 4);
         guard.AddWatchMask(Block, mask, blockReads: false);
-        Assert.Equal(0, guard.GetWriteRestorationVersion(Block + 0x1000));
+        Assert.Equal(0, guard.GetWriteRestorationVersion(Block + Page));
         guard.RemoveWatchMask(Block, mask, blockReads: false);
-        Assert.NotEqual(0, guard.GetWriteRestorationVersion(Block + 0x1000));
-        Assert.Equal(0, guard.GetWriteRestorationVersion(Block + 0x2000));
-        Assert.NotEqual(0, guard.GetWriteRestorationVersion(Block + 0x3000));
-        guard.ClearWriteRestorations(Block + 0x1000, 0x1000);
-        Assert.Equal(0, guard.GetWriteRestorationVersion(Block + 0x1000));
-        Assert.NotEqual(0, guard.GetWriteRestorationVersion(Block + 0x3000));
+        Assert.NotEqual(0, guard.GetWriteRestorationVersion(Block + Page));
+        Assert.Equal(0, guard.GetWriteRestorationVersion(Block + 2 * Page));
+        Assert.NotEqual(0, guard.GetWriteRestorationVersion(Block + 3 * Page));
+        guard.ClearWriteRestorations(Block + Page, Page);
+        Assert.Equal(0, guard.GetWriteRestorationVersion(Block + Page));
+        Assert.NotEqual(0, guard.GetWriteRestorationVersion(Block + 3 * Page));
     }
 
     [Fact]
@@ -142,14 +144,14 @@ public sealed class PageGuardTests : IDisposable
         Assert.Equal(
             new[]
             {
-                (Block + 0x1000, 0x2000UL, GuestPageProtection.Read),
-                (Block + 0x5000, 0x1000UL, GuestPageProtection.Read),
+                (Block + Page, 2 * Page, GuestPageProtection.Read),
+                (Block + 5 * Page, Page, GuestPageProtection.Read),
             },
             _space.Protects);
 
         guard.RemoveWatchMask(Block, mask, blockReads: false);
         Assert.Equal(3, _space.Protects.Count);
-        Assert.Equal((Block + 0x1000, 0x5000UL, ReadWrite), _space.Protects[2]);
+        Assert.Equal((Block + Page, 5 * Page, ReadWrite), _space.Protects[2]);
     }
 
     [Fact]
@@ -158,7 +160,7 @@ public sealed class PageGuardTests : IDisposable
         using var guard = new PageGuard(_space);
         var mask = new PageMask();
         mask.Set(2);
-        mask.Set(900);
+        mask.Set(FarPage);
 
         guard.AddWatchMask(Block, mask, blockReads: false);
         guard.RemoveWatchMask(Block, mask, blockReads: false);
@@ -166,10 +168,10 @@ public sealed class PageGuardTests : IDisposable
         Assert.Equal(
             new[]
             {
-                (Block + 0x2000, 0x1000UL, GuestPageProtection.Read),
-                (Block + 0x384000, 0x1000UL, GuestPageProtection.Read),
-                (Block + 0x2000, 0x1000UL, ReadWrite),
-                (Block + 0x384000, 0x1000UL, ReadWrite),
+                (Block + 2 * Page, Page, GuestPageProtection.Read),
+                (Block + FarPage * Page, Page, GuestPageProtection.Read),
+                (Block + 2 * Page, Page, ReadWrite),
+                (Block + FarPage * Page, Page, ReadWrite),
             },
             _space.Protects);
         Assert.Empty(_fatals);
@@ -188,7 +190,7 @@ public sealed class PageGuardTests : IDisposable
         guard.RemoveWatchMask(Block, mask, blockReads: false);
 
         Assert.Equal(3, _space.Protects.Count);
-        Assert.Equal((Block + 0x1000, 0xA000UL, ReadWrite), _space.Protects[2]);
+        Assert.Equal((Block + Page, 10 * Page, ReadWrite), _space.Protects[2]);
     }
 
     [Theory]
@@ -200,18 +202,18 @@ public sealed class PageGuardTests : IDisposable
     public void SweepCanBatchSeparatedRunsOnlyAcrossAnAlreadyReadOnlyGap(int gap, bool writableHole)
     {
         using var guard = new PageGuard(_space);
-        guard.AddWatch(Block + 2 * 4096, (ulong)gap * 4096, blockReads: false);
-        if (writableHole) guard.RemoveWatch(Block + 8 * 4096, 4096, blockReads: false);
+        guard.AddWatch(Block + 2 * Page, (ulong)gap * Page, blockReads: false);
+        if (writableHole) guard.RemoveWatch(Block + 8 * Page, Page, blockReads: false);
         _space.Protects.Clear();
         var mask = new PageMask();
         mask.Set(1);
         mask.Set(gap + 2);
         guard.AddWatchMask(Block, mask, false, ProtectionCause.SweepReprotect);
         if (!writableHole && gap <= 16)
-            Assert.Equal((Block + 4096, (ulong)(gap + 2) * 4096, GuestPageProtection.Read), Assert.Single(_space.Protects));
+            Assert.Equal((Block + Page, (ulong)(gap + 2) * Page, GuestPageProtection.Read), Assert.Single(_space.Protects));
         else
-            Assert.Equal(new[] { (Block + 4096, 4096UL, GuestPageProtection.Read),
-                (Block + (ulong)(gap + 2) * 4096, 4096UL, GuestPageProtection.Read) }, _space.Protects);
+            Assert.Equal(new[] { (Block + Page, Page, GuestPageProtection.Read),
+                (Block + (ulong)(gap + 2) * Page, Page, GuestPageProtection.Read) }, _space.Protects);
     }
 
     [Fact]
@@ -222,33 +224,33 @@ public sealed class PageGuardTests : IDisposable
         mask.Set(1);
         mask.Set(10);
         guard.AddWatchMask(Block, mask, blockReads: false);
-        guard.AddWatch(Block + 0x5000, 0x1000, blockReads: false);
+        guard.AddWatch(Block + 5 * Page, Page, blockReads: false);
         _space.Protects.Clear();
 
         guard.RemoveWatchMask(Block, mask, blockReads: false);
 
         Assert.Equal(
-            new[] { (Block + 0x1000, 0x1000UL, ReadWrite), (Block + 0xA000, 0x1000UL, ReadWrite) },
+            new[] { (Block + Page, Page, ReadWrite), (Block + 10 * Page, Page, ReadWrite) },
             _space.Protects);
-        guard.RemoveWatch(Block + 0x5000, 0x1000, blockReads: false);
+        guard.RemoveWatch(Block + 5 * Page, Page, blockReads: false);
     }
 
     [Fact]
     public void AddWatch_LedgerSpanEndingInsideTheRunSplitsTheProtection()
     {
         using var guard = new PageGuard(_space);
-        guard.Permissions.Set(0x10000, 0x2000, ReadWrite);
-        guard.Permissions.Set(0x12000, 0x1000, GuestPageProtection.Read | GuestPageProtection.Execute);
-        guard.Permissions.Set(0x13000, 0x1000, ReadWrite);
+        guard.Permissions.Set(0x10000, 2 * Page, ReadWrite);
+        guard.Permissions.Set(0x10000 + 2 * Page, Page, GuestPageProtection.Read | GuestPageProtection.Execute);
+        guard.Permissions.Set(0x10000 + 3 * Page, Page, ReadWrite);
 
-        guard.AddWatch(0x10000, 0x5000, blockReads: false);
+        guard.AddWatch(0x10000, 5 * Page, blockReads: false);
 
         Assert.Equal(
-            new[] { (0x10000UL, 0x2000UL, GuestPageProtection.Read), (0x13000UL, 0x2000UL, GuestPageProtection.Read) },
+            new[] { (0x10000UL, 2 * Page, GuestPageProtection.Read), (0x10000UL + 3 * Page, 2 * Page, GuestPageProtection.Read) },
             _space.Protects);
-        guard.RemoveWatch(0x10000, 0x5000, blockReads: false);
+        guard.RemoveWatch(0x10000, 5 * Page, blockReads: false);
         Assert.Equal(
-            new[] { (0x10000UL, 0x2000UL, ReadWrite), (0x13000UL, 0x2000UL, ReadWrite) },
+            new[] { (0x10000UL, 2 * Page, ReadWrite), (0x10000UL + 3 * Page, 2 * Page, ReadWrite) },
             _space.Protects.Skip(2));
     }
 
@@ -259,19 +261,19 @@ public sealed class PageGuardTests : IDisposable
         var mask = new PageMask();
         mask.SetRange(0, 2);
         mask.SetRange(4, 6);
-        guard.AddWatch(Block + 0x1000, 0x4000, blockReads: true);
+        guard.AddWatch(Block + Page, 4 * Page, blockReads: true);
         _space.Protects.Clear();
 
         guard.AddWatchMask(Block, mask, blockReads: false);
-        Assert.Equal(new[] { (Block, 0x1000UL, GuestPageProtection.Read), (Block + 0x5000, 0x1000UL, GuestPageProtection.Read) }, _space.Protects);
+        Assert.Equal(new[] { (Block, Page, GuestPageProtection.Read), (Block + 5 * Page, Page, GuestPageProtection.Read) }, _space.Protects);
 
-        guard.RemoveWatch(Block + 0x1000, 0x4000, blockReads: true);
+        guard.RemoveWatch(Block + Page, 4 * Page, blockReads: true);
         Assert.Equal(
-            new[] { (Block + 0x1000, 0x1000UL, GuestPageProtection.Read), (Block + 0x2000, 0x2000UL, ReadWrite), (Block + 0x4000, 0x1000UL, GuestPageProtection.Read) },
+            new[] { (Block + Page, Page, GuestPageProtection.Read), (Block + 2 * Page, 2 * Page, ReadWrite), (Block + 4 * Page, Page, GuestPageProtection.Read) },
             _space.Protects.Skip(2));
 
         guard.RemoveWatchMask(Block, mask, blockReads: false);
-        Assert.Equal(new[] { (Block, 0x6000UL, ReadWrite) }, _space.Protects.Skip(5));
+        Assert.Equal(new[] { (Block, 6 * Page, ReadWrite) }, _space.Protects.Skip(5));
         Assert.Empty(_fatals);
     }
 
@@ -284,10 +286,10 @@ public sealed class PageGuardTests : IDisposable
         var releases = ProtectionCauseCounts.CallsOf(ProtectionCause.CpuWriteRelease);
         var reapplies = ProtectionCauseCounts.CallsOf(ProtectionCause.MappingReapply);
 
-        guard.AddWatch(0x60000, 0x3000, blockReads: false, ProtectionCause.SweepReprotect);
-        guard.Permissions.Set(0x60000, 0x1000, GuestPageProtection.Read);
-        guard.Reapply(0x60000, 0x1000);
-        guard.RemoveWatch(0x60000, 0x3000, blockReads: false);
+        guard.AddWatch(0x60000, 3 * Page, blockReads: false, ProtectionCause.SweepReprotect);
+        guard.Permissions.Set(0x60000, Page, GuestPageProtection.Read);
+        guard.Reapply(0x60000, Page);
+        guard.RemoveWatch(0x60000, 3 * Page, blockReads: false);
 
         Assert.Equal(1, ProtectionCauseCounts.CallsOf(ProtectionCause.SweepReprotect) - sweepCalls);
         Assert.Equal(3, ProtectionCauseCounts.PagesOf(ProtectionCause.SweepReprotect) - sweepPages);
@@ -301,7 +303,7 @@ public sealed class PageGuardTests : IDisposable
     {
         using var guard = new PageGuard(_space);
 
-        guard.RemoveWatch(0x20000, 0x1000, blockReads: false);
+        guard.RemoveWatch(0x20000, Page, blockReads: false);
 
         Assert.Contains(_fatals, message => message.StartsWith("Cannot remove tracking for an unknown page", StringComparison.Ordinal));
         Assert.Empty(_space.Protects);
@@ -313,11 +315,11 @@ public sealed class PageGuardTests : IDisposable
         var guard = new PageGuard(_space);
         _space.FailProtect = true;
 
-        guard.AddWatch(0x30000, 0x1000, blockReads: false);
+        guard.AddWatch(0x30000, Page, blockReads: false);
 
         Assert.Contains(_fatals, message => message.StartsWith("Could not change page access", StringComparison.Ordinal));
         _space.FailProtect = false;
-        guard.RemoveWatch(0x30000, 0x1000, blockReads: false);
+        guard.RemoveWatch(0x30000, Page, blockReads: false);
         guard.Dispose();
     }
 
@@ -325,28 +327,28 @@ public sealed class PageGuardTests : IDisposable
     public void Watchers_NeverWidenTheGuestProtection()
     {
         using var guard = new PageGuard(_space);
-        guard.Permissions.Set(0x10000, 0x1000, GuestPageProtection.Read);
-        guard.Permissions.Set(0x11000, 0x1000, GuestPageProtection.Read | GuestPageProtection.Execute);
-        guard.Permissions.Set(0x12000, 0x1000, GuestPageProtection.None);
+        guard.Permissions.Set(0x10000, Page, GuestPageProtection.Read);
+        guard.Permissions.Set(0x10000 + Page, Page, GuestPageProtection.Read | GuestPageProtection.Execute);
+        guard.Permissions.Set(0x10000 + 2 * Page, Page, GuestPageProtection.None);
 
-        guard.AddWatch(0x10000, 0x3000, blockReads: false);
+        guard.AddWatch(0x10000, 3 * Page, blockReads: false);
         Assert.Empty(_space.Protects);
 
         // Runs split on the guest entitlement as well as on the derived access,
         // so the Read and Read|Execute pages are protected separately even
         // though both derive None while read-blocked.
-        guard.AddWatch(0x10000, 0x3000, blockReads: true);
+        guard.AddWatch(0x10000, 3 * Page, blockReads: true);
         Assert.Equal(new[]
         {
-            (0x10000UL, 0x1000UL, GuestPageProtection.None),
-            (0x11000UL, 0x1000UL, GuestPageProtection.None),
+            (0x10000UL, Page, GuestPageProtection.None),
+            (0x10000UL + Page, Page, GuestPageProtection.None),
         }, _space.Protects);
 
-        guard.RemoveWatch(0x10000, 0x3000, blockReads: true);
-        Assert.Equal((0x10000UL, 0x1000UL, GuestPageProtection.Read), _space.Protects[2]);
-        Assert.Equal((0x11000UL, 0x1000UL, GuestPageProtection.Read | GuestPageProtection.Execute), _space.Protects[3]);
+        guard.RemoveWatch(0x10000, 3 * Page, blockReads: true);
+        Assert.Equal((0x10000UL, Page, GuestPageProtection.Read), _space.Protects[2]);
+        Assert.Equal((0x10000UL + Page, Page, GuestPageProtection.Read | GuestPageProtection.Execute), _space.Protects[3]);
 
-        guard.RemoveWatch(0x10000, 0x3000, blockReads: false);
+        guard.RemoveWatch(0x10000, 3 * Page, blockReads: false);
         Assert.Equal(4, _space.Protects.Count);
         Assert.Empty(_fatals);
     }
@@ -355,22 +357,22 @@ public sealed class PageGuardTests : IDisposable
     public void Reapply_DerivesTheProtectionAgainAfterTheLedgerChanged()
     {
         using var guard = new PageGuard(_space);
-        guard.AddWatch(0x20000, 0x2000, blockReads: false);
-        Assert.Equal(new[] { (0x20000UL, 0x2000UL, GuestPageProtection.Read) }, _space.Protects);
+        guard.AddWatch(0x20000, 2 * Page, blockReads: false);
+        Assert.Equal(new[] { (0x20000UL, 2 * Page, GuestPageProtection.Read) }, _space.Protects);
 
-        guard.Permissions.Set(0x20000, 0x1000, GuestPageProtection.Read | GuestPageProtection.Execute);
-        guard.Reapply(0x20000, 0x2000);
-        Assert.Equal((0x20000UL, 0x1000UL, GuestPageProtection.Read | GuestPageProtection.Execute), _space.Protects[1]);
-        Assert.Equal((0x21000UL, 0x1000UL, GuestPageProtection.Read), _space.Protects[2]);
+        guard.Permissions.Set(0x20000, Page, GuestPageProtection.Read | GuestPageProtection.Execute);
+        guard.Reapply(0x20000, 2 * Page);
+        Assert.Equal((0x20000UL, Page, GuestPageProtection.Read | GuestPageProtection.Execute), _space.Protects[1]);
+        Assert.Equal((0x20000UL + Page, Page, GuestPageProtection.Read), _space.Protects[2]);
 
-        guard.RemoveWatch(0x20000, 0x2000, blockReads: false);
-        Assert.Equal((0x21000UL, 0x1000UL, ReadWrite), _space.Protects[3]);
+        guard.RemoveWatch(0x20000, 2 * Page, blockReads: false);
+        Assert.Equal((0x20000UL + Page, Page, ReadWrite), _space.Protects[3]);
         Assert.Equal(4, _space.Protects.Count);
 
-        guard.Permissions.Set(0x30000, 0x1000, GuestPageProtection.None);
-        guard.Reapply(0x30000, 0x2000);
-        Assert.Equal((0x30000UL, 0x1000UL, GuestPageProtection.None), _space.Protects[4]);
-        Assert.Equal((0x31000UL, 0x1000UL, ReadWrite), _space.Protects[5]);
+        guard.Permissions.Set(0x30000, Page, GuestPageProtection.None);
+        guard.Reapply(0x30000, 2 * Page);
+        Assert.Equal((0x30000UL, Page, GuestPageProtection.None), _space.Protects[4]);
+        Assert.Equal((0x30000UL + Page, Page, ReadWrite), _space.Protects[5]);
     }
 
     // The guard looks a ledger record up once for the neighbouring pages it covers. Each page must still
@@ -382,7 +384,7 @@ public sealed class PageGuardTests : IDisposable
     public void WatchesAndReapplyDeriveEachPageFromItsOwnRecord(int seed)
     {
         const int pageCount = 64;
-        const ulong pageBytes = 0x1000;
+        const ulong pageBytes = Page;
         using var guard = new PageGuard(_space);
         var random = new System.Random(seed);
         GuestPageProtection[] choices =
@@ -404,7 +406,7 @@ public sealed class PageGuardTests : IDisposable
                 var firstHalf = random.Next(pageCount * 2);
                 var halves = random.Next(1, Math.Min(12, pageCount * 2 - firstHalf) + 1);
                 var protection = choices[random.Next(choices.Length)];
-                guard.Permissions.Set(Block + (ulong)firstHalf * 0x800, (ulong)halves * 0x800, protection);
+                guard.Permissions.Set(Block + (ulong)firstHalf * (pageBytes / 2), (ulong)halves * (pageBytes / 2), protection);
                 Array.Fill(guest, protection, firstHalf, halves);
             }
 
@@ -489,7 +491,7 @@ public sealed class PageGuardTests : IDisposable
     // Blocks one protection call so a concurrent Reapply has to queue behind the watcher update.
     private sealed class BlockingAddressSpace : IGuestAddressSpace
     {
-        public ulong ProtectionPageSize => 4096;
+        public ulong ProtectionPageSize => Page;
 
         public List<(ulong Address, ulong Size, GuestPageProtection Protection)> Protects { get; } = new();
 
@@ -533,16 +535,16 @@ public sealed class PageGuardTests : IDisposable
     {
         var space = new BlockingAddressSpace();
         using var guard = new PageGuard(space);
-        guard.Permissions.Set(0x50000, 0x1000, ReadWrite);
-        var watcher = new Thread(() => guard.AddWatch(0x50000, 0x1000, blockReads: true));
+        guard.Permissions.Set(0x50000, Page, ReadWrite);
+        var watcher = new Thread(() => guard.AddWatch(0x50000, Page, blockReads: true));
         space.BlockThread = watcher.ManagedThreadId;
         watcher.Start();
         Assert.True(space.Entered.Wait(10000));
 
         var reapply = Task.Run(() =>
         {
-            guard.Permissions.Set(0x50000, 0x1000, GuestPageProtection.Read);
-            guard.Reapply(0x50000, 0x1000);
+            guard.Permissions.Set(0x50000, Page, GuestPageProtection.Read);
+            guard.Reapply(0x50000, Page);
         });
         Assert.False(await CompletesWithin(reapply, 200));
 
@@ -550,9 +552,9 @@ public sealed class PageGuardTests : IDisposable
         watcher.Join();
         Assert.True(await CompletesWithin(reapply, 10000));
 
-        Assert.Equal(new[] { (0x50000UL, 0x1000UL, GuestPageProtection.None), (0x50000UL, 0x1000UL, GuestPageProtection.None) }, space.Protects);
-        guard.RemoveWatch(0x50000, 0x1000, blockReads: true);
-        Assert.Equal((0x50000UL, 0x1000UL, GuestPageProtection.Read), space.Protects[2]);
+        Assert.Equal(new[] { (0x50000UL, Page, GuestPageProtection.None), (0x50000UL, Page, GuestPageProtection.None) }, space.Protects);
+        guard.RemoveWatch(0x50000, Page, blockReads: true);
+        Assert.Equal((0x50000UL, Page, GuestPageProtection.Read), space.Protects[2]);
     }
 
     [Fact]
@@ -561,10 +563,10 @@ public sealed class PageGuardTests : IDisposable
         var guard = new PageGuard(_space);
         Assert.False(guard.HasActiveWatches());
 
-        guard.AddWatch(0x40000, 0x1000, blockReads: true);
+        guard.AddWatch(0x40000, Page, blockReads: true);
         Assert.True(guard.HasActiveWatches());
 
-        guard.RemoveWatch(0x40000, 0x1000, blockReads: true);
+        guard.RemoveWatch(0x40000, Page, blockReads: true);
         Assert.False(guard.HasActiveWatches());
         guard.Dispose();
         Assert.Empty(_fatals);
@@ -574,7 +576,7 @@ public sealed class PageGuardTests : IDisposable
     public void Dispose_WithLiveWatchersIsFatal()
     {
         var guard = new PageGuard(_space);
-        guard.AddWatch(0x40000, 0x1000, blockReads: false);
+        guard.AddWatch(0x40000, Page, blockReads: false);
 
         guard.Dispose();
 

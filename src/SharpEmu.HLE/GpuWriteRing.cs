@@ -206,6 +206,7 @@ public static class GpuWriteRing
         ref var entry = ref Entries[(int)(sequence & (Capacity - 1))];
         // Sequence last: a reader that sees it sees the rest (or skips an entry being rewritten).
         Volatile.Write(ref entry.Sequence, 0);
+        Volatile.WriteBarrier();
         entry.Ticks = Stopwatch.GetTimestamp();
         entry.Address = address;
         entry.Size = size;

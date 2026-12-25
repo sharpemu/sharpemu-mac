@@ -27,7 +27,7 @@ namespace SharpEmu.Core.Loader;
 /// and never managed code, because the probe runs on the guest stack and managed code only runs on
 /// the host stack (the import thunks and the fault bridge switch to it first).
 /// </summary>
-internal static unsafe class SpinNapRuntime
+internal static unsafe partial class SpinNapRuntime
 {
     public const string EnvironmentVariable = "SHARPEMU_SPIN_NAP";
     public const string IdleEnvironmentVariable = "SHARPEMU_SPIN_NAP_IDLE_US";
@@ -470,6 +470,7 @@ internal static unsafe class SpinNapRuntime
             return;
         }
 
+        Volatile.ReadBarrier(); // The mode and the generations were stored before the table.
         var generation = t_hleGeneration;
         if (generation != null)
         {

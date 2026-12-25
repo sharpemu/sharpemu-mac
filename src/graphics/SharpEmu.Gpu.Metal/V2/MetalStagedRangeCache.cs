@@ -46,7 +46,7 @@ internal sealed class MetalStagedRangeCache
     // cache; what does is written bindings and reads behind a write in the same command
     // buffer. At 1 GiB Demon's Souls filled 501 MB of it with read copies.
     public const ulong DefaultBudgetBytes = 256UL * 1024 * 1024;
-    private const ulong WatchPageBytes = 4096;
+    private const ulong WatchPageBytes = SharpEmu.HLE.GpuMemory.TrackerLayout.PageBytes;
 
     internal static readonly bool Enabled =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_STAGED_CACHE") != "0";

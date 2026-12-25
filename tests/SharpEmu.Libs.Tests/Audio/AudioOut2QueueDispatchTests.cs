@@ -11,7 +11,7 @@ namespace SharpEmu.Libs.Tests.Audio;
 
 public sealed partial class AudioOut2QueueTests
 {
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData(false, "empty")]
     [InlineData(true, "empty")]
     [InlineData(false, "full")]
@@ -46,7 +46,7 @@ public sealed partial class AudioOut2QueueTests
         Assert.Equal(0x800010000L, Marshal.ReadInt64(gateway.Pack, 96));
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void QueueQueryDispatchMeasurement()
     {
         // Explicit opt-in: ordinary correctness runs do not collect noisy timing data.

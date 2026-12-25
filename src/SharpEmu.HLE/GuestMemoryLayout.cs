@@ -30,10 +30,25 @@ public static class GuestMemoryLayout
     // Everything that covers "all guest addresses" (the address ranges held at startup, the GPU
     // memory trackers, the GPU process's replica) reaches at least this far.
     public const ulong HostBlockedWindowEnd = 0x70_0000_0000;
-    public const ulong ShiftedUserAreaEnd = HostBlockedWindowEnd + (UserAreaEnd - UserAreaStart);
+
+    // Where the addresses begin that the kernel gives a title above the window. A native arm64 process
+    // has its own heaps (malloc, the GC's ranges) right behind the window, from a random address on. The
+    // kernel leaves them the first 64 GiB, so what it answers does not depend on where they are. A title
+    // that insists on an address in there gets it if the host has nothing at it, and is refused otherwise.
+#if SHARPEMU_NATIVE_ARM64
+    public const ulong HostPlacementStart = 0x80_0000_0000;
+#else
+    public const ulong HostPlacementStart = HostBlockedWindowEnd;
+#endif
+    public const ulong ShiftedUserAreaEnd = HostPlacementStart + (UserAreaEnd - UserAreaStart);
 
     // The one place that says which hosts those are (GuestVaHole.BlocksFixed reads it).
+    // A native arm64 process has the blocked range on every macOS, one under Rosetta since macOS 27.
+#if SHARPEMU_NATIVE_ARM64
+    public static bool HostBlocksUserAreaStart => OperatingSystem.IsMacOS();
+#else
     public static bool HostBlocksUserAreaStart => OperatingSystem.IsMacOSVersionAtLeast(27);
+#endif
 
     // How far the application area can reach on this host.
     public static ulong HostUserAreaEnd => HostBlocksUserAreaStart ? ShiftedUserAreaEnd : UserAreaEnd;

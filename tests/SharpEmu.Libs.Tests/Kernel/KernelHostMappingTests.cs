@@ -181,7 +181,7 @@ public sealed class KernelHostMappingTests
         Assert.Equal(Eacces, KernelMemoryCompatExports.KernelVirtualQuery(test.Context));
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void GuestThreadStackAndTlsAreRegisteredWhenTheThreadIsCreated()
     {
         using var test = new BackedKernelMemory();

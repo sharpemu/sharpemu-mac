@@ -28,7 +28,8 @@ public sealed class GuestSpanTests
     [Fact]
     public void TheTrackedSpaceCoversTheApplicationAreaOfAHostThatBlocksItsStart()
     {
-        Assert.Equal(0x15C_0000_0000UL, GuestMemoryLayout.ShiftedUserAreaEnd);
+        // 0x15C_0000_0000 on x64.
+        Assert.Equal(GuestMemoryLayout.HostPlacementStart + 0xEC_0000_0000UL, GuestMemoryLayout.ShiftedUserAreaEnd);
         Assert.True(GuestMemoryLayout.UserAreaEnd < GuestMemoryLayout.ShiftedUserAreaEnd);
         Assert.True(GuestMemoryLayout.HostUserAreaEnd <= GuestMemoryLayout.ShiftedUserAreaEnd);
         Assert.True(GuestMemoryLayout.ShiftedUserAreaEnd <= TrackerLayout.SpaceBytes);
