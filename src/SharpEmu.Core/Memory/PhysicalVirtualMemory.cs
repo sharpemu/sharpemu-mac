@@ -1815,6 +1815,9 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
 
             var start = Math.Max(searchStart, GuestMemoryLayout.GuestPage);
             var reservedCandidate = _backedSpace!.FindFreeAddress(start, limit, size, alignment);
+            if (reservedCandidate != 0 && GuestMemoryLayout.OverlapsStackArea(reservedCandidate, size))
+                reservedCandidate = _backedSpace!.FindFreeAddress(
+                    Math.Max(start, GuestMemoryLayout.SearchStartPastStacks), limit, size, alignment);
             if (preferOwnedReservation && reservedCandidate != 0)
             {
                 address = reservedCandidate;
@@ -1836,6 +1839,11 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
                 {
                     address = reservedCandidate;
                     return true;
+                }
+                if (GuestMemoryLayout.OverlapsStackArea(candidate, size))
+                {
+                    start = GuestMemoryLayout.SearchStartPastStacks;
+                    continue;
                 }
                 if (TryReserveBackingRange(candidate, size))
                 {
@@ -2382,6 +2390,13 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
         finally
         {
             _gate.ExitWriteLock();
+        }
+
+        // The console maps a thread's stack for the CPU alone, and a page watch there would fault on the thread's own
+        // stack. What a title maps in the area itself, it maps through the kernel, which registers it.
+        if (GuestMemoryLayout.IsInStackArea(mapStart, mapSize))
+        {
+            return;
         }
 
         GuestGpuMemoryHook.NoteUnmapped(mapStart, mapSize);

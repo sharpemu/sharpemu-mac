@@ -668,7 +668,9 @@ internal static partial class Program
 
             if (HostSessionControl.FailureReason is { } failure)
             {
-                Log.Error($"The game was stopped by an emulator failure: {failure}");
+                Log.Error(HostSessionControl.GameStoppedItself
+                    ? $"The game stopped itself with an error: {failure}"
+                    : $"The game was stopped by an emulator failure: {failure}");
             }
 
             return result == OrbisGen2Result.ORBIS_GEN2_OK ? VideoOutExports.ShutdownExitCode : 4;

@@ -1908,8 +1908,8 @@ public sealed partial class DirectExecutionBackend
 		var leafStackPointer = (ulong)argPackPtr + 96UL;
 		var probeLeafReturn = _logAllImports &&
 			string.Equals(importStubEntry.Nid, "2Z+PpY6CaJg", StringComparison.Ordinal) &&
-			leafStackPointer >= 0x00006FFFAC1FF000UL &&
-			leafStackPointer < 0x00006FFFAC200000UL;
+			leafStackPointer >= FocusedTraceStackBase + GuestThreadStackSize - 0x1000UL &&
+			leafStackPointer < FocusedTraceStackBase + GuestThreadStackSize;
 		if (probeLeafReturn)
 		{
 			Console.Error.WriteLine(
