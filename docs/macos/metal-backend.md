@@ -224,9 +224,12 @@ turns a compile request into Metal Shading Language source
   module includes on demand: format loads, buffer offsets, coherent loads, pair
   atomics, 64-bit float, ray-box intersection and mip statistics.
 - Control flow is emitted structured (`if` and `while`) when the program's
-  control-flow graph allows it, with a program-counter dispatcher as the
-  fallback (`Gen5MslTranslator.Structured.cs`). Guest registers are declared
-  only as far as the program uses them.
+  control-flow graph allows it (`Gen5MslTranslator.Structured.cs`), and with
+  labelled breaks, which express any graph, when it does not
+  (`MslLabelledControlFlow.cs`). The program-counter dispatcher is left for the
+  mesh programs neither can take: it is one loop around the whole program, and
+  Metal's compile time grows with the square of the program inside a loop. Guest
+  registers are declared only as far as the program uses them.
 - Primitive-shader (NGG) programs become Metal mesh functions
   (`Gen5MslTranslator.Mesh.cs`) and run as mesh render pipelines
   (`MetalRenderHost.MeshIndirect.cs`, `MetalMeshletCache.cs`).
