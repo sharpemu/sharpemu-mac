@@ -64,6 +64,39 @@ before the next command-stream slice without waiting for the GPU. Each worker
 pass runs inside an autorelease pool (`MetalAutoreleasePool`), because the
 thread has none of its own.
 
+## Metal 4 and the classic API
+
+On macOS 26 and later, on a device of the Metal 4 family, the backend records with the Metal 4 API
+(`MTL4CommandQueue`, `MTL4CommandBuffer`, `MTL4ArgumentTable`). Before that, or with `SHARPEMU_METAL4=0`, it records
+with the classic one. The rest of the backend does not know which: it works with three small values, `MetalQueue`,
+`MetalCommandBuffer` and `MetalEncoder`, which carry either a classic object or its Metal 4 counterpart, and
+`MetalQueue.Create` chooses once per queue.
+
+What the classic API does unasked is this fork's own work on the Metal 4 side:
+
+| Source | Role |
+| --- | --- |
+| `Metal4Queue.cs` | The queue, its residency sets, reusable recordings, memory for small constants. |
+| `Metal4Recording.cs` | What one command buffer needs while it records: one argument table per stage, constants, and every object the work names. |
+| `Metal4Commands.cs` | A native command buffer and its `MTL4CommandAllocator`, pooled by the queue. Every native command buffer takes 0.5 to 2.3 MiB of its own, so each goes back as soon as the GPU is done with it. |
+| `Metal4Resources.cs` | Keeps what recorded work names resident and alive until the GPU is done with it. |
+| `Metal4CommandBuffer.cs` | One submission. Metal 4 events belong to the queue, so an event in the middle splits it into several native command buffers, committed together. |
+| `Metal4Encoder.cs` | Bindings as GPU addresses and resource IDs, and order: every encoder starts with a barrier on everything the queue was given before, and dispatches of a serial encoder have one between them. |
+| `Metal4Feedback.cs` | Completion, GPU times and errors of a commit. |
+
+A resource that no residency set holds reads as zero and swallows writes, without an error, so work must name what it
+reaches through a pointer (`UseResource`), as the classic API asks too. The guest memory windows come from residency
+sets of each command buffer that uses them, never from the queue's: a queue keeps everything in its sets wired.
+
+Metal 4 has no form of a few things. They run on a classic command buffer inside the submission, ordered against the
+rest by an event (`MetalCommandBuffer.ClassicHandle`): passes with real tessellation, and tile mappings of sparse
+textures. `SHARPEMU_METAL_V2_ENCODER_STATUS=1` keeps the whole backend on the classic API, because Metal 4 does not say
+which encoder failed.
+
+Rectangle lists are plain triangles on both APIs: six vertices a rectangle, for which the vertex program runs at the
+rectangle's three guest vertices and derives the fourth corner (`Gen5MslRectangleList`). It fetches the vertex
+attributes itself (`Gen5MslVertexFetch`), converting as Metal's vertex descriptor does.
+
 ## Command processing
 
 `CommandStreamQueue` (`src/SharpEmu.Libs/Gpu/GpuCommands`) holds the guest's
@@ -186,8 +219,8 @@ pass ends (`PassEndCause.SuperResolution`) because MetalFX encodes on the comman
 then takes the first path that fits: MetalFX temporal scaling, MetalFX spatial scaling (on the colour sampled where the
 jitter moved it), upstream's jitter-compensated blit, a plain scaled blit (`MetalJitterBlit.cs`). MetalFX works on
 scaler-owned private textures: a compute pass that waits on the host's encoder fence copies the inputs in, MetalFX's
-encoders follow it through Metal's tracking of those textures, and a second compute pass copies the result into the
-guest output and updates the fence. Scalers are rebuilt when the context, input or output size, colour precision,
+encoders follow it through Metal's tracking of those textures (on Metal 4, through a fence of the scaler's own), and a
+second compute pass copies the result into the guest output and updates the fence. Scalers are rebuilt when the context, input or output size, colour precision,
 exposure mode or reactive mask change, and start without history; they are released after 120 flips without a
 dispatch. MetalFX takes the guest jitter as it is and the guest motion-vector scale as it is (both pinned by
 `MetalSuperResolutionDeviceTests`). The capture dump (`MetalSuperResolutionCapture.cs`) writes upstream's file layout.
