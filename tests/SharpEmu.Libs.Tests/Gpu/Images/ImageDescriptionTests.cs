@@ -349,6 +349,8 @@ public sealed class ImageDescriptionTests
     [InlineData(GpuFormat.B10G11R11UfloatPack32, (0x1E0u << 22) | (0x380u << 11) | 0x3C0u, 0u, 1f, 0.5f, 1f, 1f)]
     [InlineData(GpuFormat.R8Unorm, 0xFFFFFF33u, 0u, 0.2f, 0f, 0f, 0f)]
     [InlineData(GpuFormat.R8G8SNorm, 0xFFFF7F81u, 0u, -1f, 1f, 0f, 0f)]
+    [InlineData(GpuFormat.R8Srgb, 0xFFFFFF0Au, 0u, 10f / 255f / 12.92f, 0f, 0f, 0f)]
+    [InlineData(GpuFormat.R8G8Srgb, 0xFFFFFF0Au, 0u, 10f / 255f / 12.92f, 1f, 0f, 0f)]
     [InlineData(GpuFormat.R16G16Unorm, 0xFFFF3333u, 0u, 0.2f, 1f, 0f, 0f)]
     [InlineData(GpuFormat.R16G16B16A16SNorm, 0x80007FFFu, 0x7FFF0000u, 1f, -1f, 0f, 1f)]
     [InlineData(GpuFormat.R5G6B5UnormPack16, 0xFFFFF81Fu, 0u, 1f, 0f, 1f, 1f)]

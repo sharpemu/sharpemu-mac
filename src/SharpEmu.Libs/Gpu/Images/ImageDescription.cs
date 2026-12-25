@@ -826,8 +826,8 @@ public static class PackedClearValue
 
     private static uint DccComponentCount(GpuFormat format) => format switch
     {
-        GpuFormat.R8Unorm or GpuFormat.R16Unorm or GpuFormat.R16Sfloat or GpuFormat.R32Sfloat => 1,
-        GpuFormat.R8G8Unorm or GpuFormat.R16G16Unorm or GpuFormat.R16G16Sfloat or GpuFormat.R32G32Sfloat => 2,
+        GpuFormat.R8Unorm or GpuFormat.R8Srgb or GpuFormat.R16Unorm or GpuFormat.R16Sfloat or GpuFormat.R32Sfloat => 1,
+        GpuFormat.R8G8Unorm or GpuFormat.R8G8Srgb or GpuFormat.R16G16Unorm or GpuFormat.R16G16Sfloat or GpuFormat.R32G32Sfloat => 2,
         GpuFormat.R5G6B5UnormPack16 or GpuFormat.B10G11R11UfloatPack32 or GpuFormat.E5B9G9R9UfloatPack32 => 3,
         GpuFormat.R8G8B8A8Unorm or GpuFormat.R8G8B8A8Srgb or GpuFormat.B8G8R8A8Unorm or GpuFormat.B8G8R8A8Srgb or
         GpuFormat.A2B10G10R10UnormPack32 or GpuFormat.A2R10G10B10UnormPack32 or GpuFormat.A1R5G5B5UnormPack16 or
@@ -910,6 +910,8 @@ public static class PackedClearValue
             case GpuFormat.R8Uint: clear = Uint(byte0); return true;
             case GpuFormat.R8Sint: clear = Sint((sbyte)byte0); return true;
             case GpuFormat.R8G8Unorm: clear = Unorm(255, byte0, byte1); return true;
+            case GpuFormat.R8Srgb: clear = new GpuClearColor { Float32_0 = Srgb8(byte0) }; return true;
+            case GpuFormat.R8G8Srgb: clear = new GpuClearColor { Float32_0 = Srgb8(byte0), Float32_1 = Srgb8(byte1) }; return true;
             case GpuFormat.R8G8SNorm: clear = SNorm(127, (sbyte)byte0, (sbyte)byte1); return true;
             case GpuFormat.R8G8Uint: clear = Uint(byte0, byte1); return true;
             case GpuFormat.R8G8Sint: clear = Sint((sbyte)byte0, (sbyte)byte1); return true;
@@ -960,14 +962,15 @@ public static class PackedClearValue
         }
     }
 
+    private static float Srgb8(uint value)
+    {
+        var encoded = (value & 0xff) / 255.0f;
+        return encoded <= 0.04045f ? encoded / 12.92f : MathF.Pow((encoded + 0.055f) / 1.055f, 2.4f);
+    }
+
     public static bool TryDecodeColor(GpuFormat format, uint packed, out GpuClearColor clear)
     {
         static float Unorm8(uint value) => (value & 0xff) / 255.0f;
-        static float Srgb8(uint value)
-        {
-            var encoded = (value & 0xff) / 255.0f;
-            return encoded <= 0.04045f ? encoded / 12.92f : MathF.Pow((encoded + 0.055f) / 1.055f, 2.4f);
-        }
         static GpuClearColor Rgba(float red, float green, float blue, float alpha) =>
             new() { Float32_0 = red, Float32_1 = green, Float32_2 = blue, Float32_3 = alpha };
 
