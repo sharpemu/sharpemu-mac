@@ -213,6 +213,7 @@ internal sealed partial class MetalRenderHost :
             // A failure the handler records while the worker is parked: the worker acts on it now,
             // since a guest waiting on the failed submission's label never submits again.
             FailureRecorded = WakeForFailure,
+            WaitStalled = serial => ReportInFlight($"The worker has waited long for the GPU to reach serial {serial}."),
         };
         if (GateHoistProbe)
         {
@@ -849,9 +850,14 @@ internal sealed partial class MetalRenderHost :
         NoteCommandBufferForTelemetry();
         MetalMemoryTelemetry.Commits.Add();
         Volatile.Write(ref _submittedSerial, serial);
-        _guestMemory.AttachSubmissionResidency(discarded == 0 ? _commandBuffer : 0);
+        var residency = _guestMemory.AttachSubmissionResidency(discarded == 0 ? _commandBuffer : 0);
         if (discarded == 0)
         {
+            if (!_openOnHoist)
+            {
+                TrackSubmission(_commandBuffer, serial, residency);
+            }
+
             MetalNative.SendVoid(_commandBuffer, SelCommit);
         }
 
@@ -1646,7 +1652,7 @@ internal sealed partial class MetalRenderHost :
         }
 
         _lastCommitTimestamp = now;
-        var buffer = NewCommandBuffer();
+        var buffer = NewCommandBuffer(extra: true);
         if (buffer == 0)
         {
             return;
@@ -1654,6 +1660,7 @@ internal sealed partial class MetalRenderHost :
 
         MetalMemoryTelemetry.CommandBuffers.Add();
         MetalMemoryTelemetry.Commits.Add();
+        _commandBufferSlots.Track(buffer, _nextSerial, MetalCommandBufferKind.KeepWarm);
         MetalNative.SendVoid(buffer, SelCommit);
         _keepWarmSubmissions++;
     }
@@ -3401,6 +3408,8 @@ internal sealed partial class MetalRenderHost :
             $"{DescribeStagingWindow()} " +
             // The device's whole allocation by class, the in-flight bound and GPU memory failures.
             $"{DescribeGpuMemoryWindow()} " +
+            // The worker's waits for a free command buffer: cb_limit (MetalRenderHost.CommandBufferLimit.cs).
+            $"{DescribeCommandBufferWindow()} " +
             $"sampled_dcc_clears={_imageCache.TakeSampledDccClears()} " +
             $"dcc_repeats_skipped={_imageCache.TakeDccRepeatsSkipped()} dcc_run_marker_hits={_imageCache.TakeDccRunMarkerHits()} " +
             $"dcc_slices_coalesced={_imageCache.TakeDccSlicesCoalesced()} " +
@@ -3782,6 +3791,7 @@ internal sealed partial class MetalRenderHost :
             // Committed ahead of the buffer just waited for, so finished with it.
             RetireUploadPreludes(CompletedSerial, all: true);
             ReleaseInFlightSubmissions();
+            _commandBufferSlots.ReleaseAll();
             ReportStepCaps();
             ReportCallFaults(shutdown: true);
             DisposeStepReport();
