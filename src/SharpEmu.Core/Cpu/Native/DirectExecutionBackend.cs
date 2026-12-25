@@ -8054,6 +8054,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 			StartStallWatchdog();
 			StartReadyThreadDispatcher();
 			StartIdleThreadMonitor();
+			StartGuestCpuCensus();
 			ulong num6 = ulong.MaxValue;
 			var nativeReturned = false;
 			try
@@ -8099,6 +8100,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 		{
 			Interlocked.Exchange(ref _mainExecutionThreadHandle, null)?.Dispose();
 			StopIdleThreadMonitor();
+			StopGuestCpuCensus();
 			StopReadyThreadDispatcher();
 			StopStallWatchdog();
 			ActiveEntryReturnSentinelRip = 0uL;
