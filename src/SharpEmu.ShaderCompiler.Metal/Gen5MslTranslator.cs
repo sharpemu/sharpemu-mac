@@ -912,21 +912,12 @@ public static partial class Gen5MslTranslator
                     // [[user(locnN)]] inputs) is dropped from the vertex - Metal links a fragment to any superset of
                     // its inputs - and so is its export. One title: 128 vertices x (position + guest clip
                     // distance + 15 params) = 34816 bytes refused the pipeline (fatal) though the pixel program reads
-                    // fewer params. Kept: what the pixel program reads per vertex from the primitive and the params
-                    // its host interpolants unpack.
+                    // fewer params. Kept: what the pixel program reads per vertex from the primitive. A param it only
+                    // reads host interpolants of is exported to a local they are unpacked from (ParameterExportField).
                     if (_request.MeshOutputLocationMask is { } pixelReads &&
                         _request.PrimitiveShader is { AmplifiedVerticesOut: > 0 })
                     {
                         var keep = pixelReads | _request.MeshPerVertexParameterMask;
-                        foreach (var encoded in _request.VertexInterpolants)
-                        {
-                            var (interpolantLocation, _) = Gen5Interpolant.Decode(encoded);
-                            if (interpolantLocation < 32)
-                            {
-                                keep |= 1u << (int)interpolantLocation;
-                            }
-                        }
-
                         _vertexOutputs.RemoveWhere(location => location >= 32 || (keep & (1u << (int)location)) == 0);
                     }
 
@@ -1686,6 +1677,7 @@ public static partial class Gen5MslTranslator
                 // Zero-initialized: param outputs the program never exports
                 // stay (0,0,0,0) to satisfy the fragment interface.
                 source.AppendLine("    Gen5VsOut sharpemu_out = {};");
+                EmitUnreadParameterLocals(source);
             }
 
             plan.RewriteInto(source, initialStateText);

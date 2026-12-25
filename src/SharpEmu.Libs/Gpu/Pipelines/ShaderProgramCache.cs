@@ -50,8 +50,9 @@ public sealed class StageCompileOptions
     // (ShaderCompileRequest.PackedParameterMask); the vertex or mesh stage exports them packed.
     public uint PackedParameterMask { get; set; }
 
-    // The ShaderStage.Mesh inputs: the output locations the paired pixel program reads, and
-    // the draw configuration of the mesh workgroup.
+    // The output locations the paired pixel program reads, for ShaderStage.Mesh and for a vertex
+    // program run as an amplified primitive shader (ShaderCompileRequest.MeshOutputLocationMask),
+    // and the draw configuration of the ShaderStage.Mesh workgroup.
     public uint? MeshOutputLocationMask { get; set; }
     public MeshDrawConfiguration? MeshInfo { get; set; }
 
@@ -2574,6 +2575,8 @@ internal sealed partial class ShaderProgramCache
     private const uint PerPixelSampleInputsIdentity = 0x5050534Du;
     private const uint SampleZeroIdentity = 0x535A4C30u;
     private const uint LastProvokingVertexIdentity = 0x50564C31u;
+    // Marks the static state of an amplified primitive shader that outputs only the params its pixel program reads.
+    private const uint MeshOutputsIdentity = 0x4D4F5554u;
 
     private static void BuildStaticState(ShaderStage stage, StageCompileOptions options) => BuildStaticState(stage, options, StaticState);
 
@@ -2595,8 +2598,14 @@ internal sealed partial class ShaderProgramCache
 
                 AddTessellationState(options.Tessellation, state);
                 // Last, and only when set: everything before it is length-prefixed, and keys without packed
-                // interpolants stay what they were. The mask comes from the paired pixel shader, so one
-                // vertex shader can be built for several.
+                // interpolants or a pruned amplified mesh stay what they were. The masks come from the paired
+                // pixel shader, so one vertex shader can be built for several.
+                if (options.MeshOutputLocationMask is { } meshOutputs)
+                {
+                    state.Add(MeshOutputsIdentity);
+                    state.Add(meshOutputs);
+                }
+
                 if (options.PackedParameterMask != 0) state.Add(options.PackedParameterMask);
                 break;
             case ShaderStage.TessellationEvaluation:
@@ -3599,6 +3608,7 @@ internal sealed partial class ShaderProgramCache
             Tessellation = options.Tessellation,
             TessellationInfo = options.TessellationInfo,
             MeshPerVertexParameterMask = options.MeshPerVertexParameterMask,
+            MeshOutputLocationMask = options.MeshOutputLocationMask,
             VertexInterpolants = options.VertexInterpolants,
             VertexInputs = vertexInputs,
             PositionExportControl = info.PositionExportControl,

@@ -437,7 +437,7 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
             cntl: manualInterpolation ? [0x400 | bit] : [0, 0x401 | bit], customMask: manualInterpolation ? 1u : 2u,
             supportsPerVertex: !fromPrimitive && !manualInterpolation, fromPrimitive: fromPrimitive,
             manualInterpolation: manualInterpolation).Source;
-        Assert.Contains(manualInterpolation ? "attr0" : "attr1", Source(0x20), StringComparison.Ordinal);
+        Assert.Contains(manualInterpolation ? "interp0_1" : "attr1", Source(0x20), StringComparison.Ordinal);
         Assert.Equal(Source(0), Source(0x20));
     }
 
@@ -749,13 +749,42 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
         var shader = Compile(ManualHalfInterpolation, PerspCenter, cntl: [0x400], customMask: 1u,
             supportsPerVertex: false, manualInterpolation: true);
 
-        // No per-vertex input and no barycentrics: the slot is flat, and the host interpolates
-        // the low halves the vertex stage unpacks into locn0_i1.
+        // No per-vertex input and no barycentrics: the host interpolates the low halves the vertex
+        // stage unpacks into locn0_h1, and nothing reads the param itself.
         Assert.False(shader.UsesPerVertexInputs);
         Assert.DoesNotContain("barycentric_coord", shader.Source, StringComparison.Ordinal);
+        Assert.DoesNotContain("attr0", shader.Source, StringComparison.Ordinal);
+        Assert.Equal(0u, shader.InputLocationMask);
+        Assert.Contains("half4 interp0_1 [[user(locn0_h1)]];", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("(float)sharpemu_in.interp0_1[0]", shader.Source, StringComparison.Ordinal);
+        AssertCompiles(shader);
+    }
+
+    [Fact]
+    public void ManualInterpolationOfAParamTheProgramReadsToo_KeepsItsFlatInput()
+    {
+        // P0's halves (v7) are exported beside the interpolation.
+        var shader = Compile([Interp(7, 2, 0, 0, 2), .. ManualHalfInterpolation[..^3], .. ExportAndEnd(4, 7, 4, 4)], PerspCenter,
+            cntl: [0x400], customMask: 1u, supportsPerVertex: false, manualInterpolation: true);
+
         Assert.Contains("float4 attr0 [[user(locn0), flat]];", shader.Source, StringComparison.Ordinal);
-        Assert.Contains("float4 interp0_1 [[user(locn0_i1)]];", shader.Source, StringComparison.Ordinal);
-        Assert.Contains("sharpemu_in.interp0_1[0]", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("v7 = as_type<uint>(sharpemu_in.attr0[0]);", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("half4 interp0_1 [[user(locn0_h1)]];", shader.Source, StringComparison.Ordinal);
+        Assert.Equal(1u, shader.InputLocationMask);
+        AssertCompiles(shader);
+    }
+
+    [Fact]
+    public void ManualInterpolationAtSampleZero_ReadsAFloatInterpolant()
+    {
+        // interpolate_at_offset gives a half4 rounded to f16, so what is read with it stays f32.
+        const uint perspSample = 1u << 0;
+        var shader = Compile(ManualHalfInterpolation, perspSample, cntl: [0x400], customMask: 1u, supportsPerVertex: false,
+            manualInterpolation: true, sampleZeroState: SampleZeroState(MixedLocations, perspSample));
+
+        Assert.Contains("interpolant<float4, interpolation::perspective> interp0_1 [[user(locn0_i1)]];", shader.Source,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain("half4 interp", shader.Source, StringComparison.Ordinal);
         AssertCompiles(shader);
     }
 
@@ -778,9 +807,9 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
         var shader = Compile(HalfInstructionInterpolation, PerspCenter, cntl: [0], supportsPerVertex: false, manualInterpolation: true);
 
         Assert.False(shader.UsesPerVertexInputs);
-        Assert.Contains("float4 interp0_1 [[user(locn0_i1)]];", shader.Source, StringComparison.Ordinal);
-        Assert.Contains("& 0xFFFF0000u) | (uint)as_type<ushort>(half(sharpemu_in.interp0_1[0]))", shader.Source, StringComparison.Ordinal);
-        Assert.Contains("& 0x0000FFFFu) | ((uint)as_type<ushort>(half(sharpemu_in.interp0_1[0])) << 16)", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("half4 interp0_1 [[user(locn0_h1)]];", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("& 0xFFFF0000u) | (uint)as_type<ushort>(half((float)sharpemu_in.interp0_1[0]))", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("& 0x0000FFFFu) | ((uint)as_type<ushort>(half((float)sharpemu_in.interp0_1[0])) << 16)", shader.Source, StringComparison.Ordinal);
         AssertCompiles(shader);
     }
 
@@ -885,7 +914,7 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
         {
             float4 position [[position]];
             float4 param0 [[user(locn0)]];
-            float4 interp0_1 [[user(locn0_i1)]];
+            half4 interp0_1 [[user(locn0_h1)]];
         };
         vertex VsOut manual_vs(uint id [[vertex_id]])
         {
@@ -894,9 +923,9 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
             VsOut out;
             out.position = float4(corners[id], 0.5, 1.0);
             out.param0 = float4(as_type<float>(half2(half(values[id]), half(-1.0))), 0.0, 0.0, 1.0);
-            out.interp0_1 = float4(
-                (float)as_type<half2>(as_type<uint>(out.param0[0]))[0], (float)as_type<half2>(as_type<uint>(out.param0[1]))[0],
-                (float)as_type<half2>(as_type<uint>(out.param0[2]))[0], (float)as_type<half2>(as_type<uint>(out.param0[3]))[0]);
+            out.interp0_1 = half4(
+                as_type<half2>(as_type<uint>(out.param0[0]))[0], as_type<half2>(as_type<uint>(out.param0[1]))[0],
+                as_type<half2>(as_type<uint>(out.param0[2]))[0], as_type<half2>(as_type<uint>(out.param0[3]))[0]);
             return out;
         }
         """;
@@ -909,7 +938,8 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
         var texels = Render(ManualInterpolationVertexSource, "manual_vs", 3, ManualHalfInterpolation, PerspCenter,
             Gen5PixelOutputKind.Float, languageVersion: null, cntl: [0x400], customMask: 1u, manualInterpolation: true);
 
-        // P0 + I (P1 - P0) + J (P2 - P0) of the low halves, as the guest computes it.
+        // P0 + I (P1 - P0) + J (P2 - P0) of the low halves, as the guest computes it: in f32, though the interpolant travels
+        // as f16 (whose step here is 1/64).
         var vertices = new (double X, double Y)[] { (0, TargetHeight * 1.0), (0, -TargetHeight * 1.0), (TargetWidth * 2.0, TargetHeight * 1.0) };
         double[] values = [10, 20, 40];
         foreach (var (x, y) in new (uint, uint)[] { (1, 1), (7, 3), (12, 6) })

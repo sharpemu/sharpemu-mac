@@ -759,6 +759,107 @@ public sealed class Gen5ManualInterpolationTests
         var interpolant = new Gen5Interpolant(17, Gen5InterpolantKind.Byte2, 5);
 
         Assert.Equal((17u, Gen5InterpolantKind.Byte2), Gen5Interpolant.Decode(interpolant.Encoded));
+        Assert.Equal((17u, Gen5InterpolantKind.Byte2), Gen5Interpolant.Decode(interpolant.EncodedFor(0)));
+        Assert.False(Gen5Interpolant.IsEncodedAsHalves(interpolant.Encoded));
+        Assert.True(Gen5Interpolant.IsEncodedAsHalves(interpolant.EncodedFor(0)));
+    }
+
+    [Theory]
+    [InlineData(Gen5InterpolantKind.HalfLow, 1u, true, true)]
+    [InlineData(Gen5InterpolantKind.HalfHigh, 5u, true, true)]
+    [InlineData(Gen5InterpolantKind.Byte3, 1u, true, true)]
+    // Read with interpolate_at_offset at sample 0, which rounds a half's interpolation to f16.
+    [InlineData(Gen5InterpolantKind.HalfLow, 0u, true, false)]
+    [InlineData(Gen5InterpolantKind.HalfLow, 4u, true, false)]
+    // An f16 does not hold these exactly.
+    [InlineData(Gen5InterpolantKind.Float, 1u, false, false)]
+    [InlineData(Gen5InterpolantKind.UInt, 1u, false, false)]
+    [InlineData(Gen5InterpolantKind.Int, 1u, false, false)]
+    public void AnInterpolantTravelsAsHalves_WhereThatLosesNothing(
+        Gen5InterpolantKind kind, uint barycentric, bool halves, bool halvesAtSampleZero)
+    {
+        var interpolant = new Gen5Interpolant(3, kind, barycentric);
+
+        Assert.Equal(halves, interpolant.TravelsAsHalves(0));
+        // The programmed locations alone (LocationMask) move nothing.
+        Assert.Equal(halves, interpolant.TravelsAsHalves(PixelSampleZero.PositionFlag | 0x11223344));
+        Assert.Equal(halvesAtSampleZero, interpolant.TravelsAsHalves(PixelSampleZero.BarycentricsFlag));
+    }
+
+    [Fact]
+    public void AParamThatOnlyFeedsInterpolations_IsUnread()
+    {
+        var interpolated = HalfInterpolation(false, result: 20);
+        Assert.Equal(1u, Analyze([.. interpolated, Export(20)], out _)!.UnreadAttributes);
+
+        // The f16 instructions, whose P0 is inside the first phase.
+        Assert.Equal(1u, AnalyzeSmooth(
+            [.. HalfInstructions(20, 20, false, false), ReadHalf(0x18, 21, 20, false), Export(21)], out _)!.UnreadAttributes);
+
+        // P0 (v10) exported as well: the flat input gives it.
+        var read = Analyze([.. interpolated, Export(20), Export(10) with { Pc = 0xFF08 }], out var reason);
+        Assert.True(read is not null, reason);
+        Assert.Equal(1u, read!.Attributes);
+        Assert.Equal(0u, read.UnreadAttributes);
+
+        // Channel 2's P0 is read alone, beside the interpolated channel 1.
+        read = Analyze([.. interpolated, Mov(0x40, 30, 2, channel: 2), Export(20), Export(30) with { Pc = 0xFF08 }], out reason);
+        Assert.True(read is not null, reason);
+        Assert.Equal(0u, read!.UnreadAttributes);
+    }
+
+    [Theory]
+    [InlineData(false, 0u)] // the lanes outside the EXEC of the write still hold P0
+    [InlineData(true, 1u)]
+    public void AP0OverwrittenForSomeLanes_IsStillReadByTheOthers(bool writesEveryLane, uint unread)
+    {
+        var plan = Analyze(
+        [
+            .. HalfInterpolation(false, result: 20),
+            SaveExec(0x40),
+            Vop1(0x44, "VMovB32", 10, Inline(128)),
+            RestoreExec(0x48),
+            .. writesEveryLane ? new[] { Vop1(0x4C, "VMovB32", 10, Inline(128)) } : [],
+            Export(20), Export(10) with { Pc = 0xFF08 },
+        ], out var reason);
+
+        Assert.True(plan is not null, reason);
+        Assert.Equal(unread, plan!.UnreadAttributes);
+    }
+
+    [Fact]
+    public void UnreadParams_AreFoundOneByOne()
+    {
+        // Slot 1 (param 5) interpolated the same way after slot 0 (param 3), and its P0 exported.
+        static Gen5ShaderInstruction OfSlot1(Gen5ShaderInstruction instruction) => instruction.Control is Gen5InterpolationControl control
+            ? instruction with { Control = control with { Attribute = 1 } }
+            : instruction;
+        Gen5ShaderInstruction[] both =
+            [.. HalfInterpolation(false, result: 20), .. HalfInterpolation(true, result: 21, pc: 0x40).Select(OfSlot1), Export(20)];
+        uint[] controls = [3, 5];
+
+        var plan = Analyze([.. both, Export(21) with { Pc = 0xFF08 }], controls, customMask: 3, out var reason);
+        Assert.True(plan is not null, reason);
+        Assert.Equal(3u, plan!.Attributes);
+        Assert.Equal(3u, plan.UnreadAttributes);
+
+        plan = Analyze([.. both, Export(10) with { Pc = 0xFF08 }], controls, customMask: 3, out reason);
+        Assert.True(plan is not null, reason);
+        Assert.Equal(1u, plan!.UnreadAttributes);
+        Assert.Equal([3u, 5u], plan.Rewrites.Select(static rewrite => rewrite.Location));
+    }
+
+    [Fact]
+    public void AParamAnotherSlotReads_IsNotUnread()
+    {
+        // Slot 1 reads P0 of the same param: it takes the flat input slot 0 shares.
+        var other = Mov(0x40, 30, 2) with { Control = new Gen5InterpolationControl(1, 1) { Parameter = 2 } };
+        var plan = Analyze([.. HalfInterpolation(false, result: 20), other, Export(20), Export(30) with { Pc = 0xFF08 }],
+            [3, 3], customMask: 1, out var reason);
+
+        Assert.True(plan is not null, reason);
+        Assert.Equal(1u, plan!.Attributes);
+        Assert.Equal(0u, plan.UnreadAttributes);
     }
 
     // The DS idiom: raw vertex MOVs of channel 1, then

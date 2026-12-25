@@ -80,6 +80,31 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void ParamExportWritesInterpolantsThatTravelAsHalves()
+    {
+        var request = Gen5ComputeFixtures.RequestOrThrow(
+            CoveringTriangle([(32u, 0xFu, [Vector(24), Vector(23), Vector(24), Vector(23)])], zeroThirdVertex: false),
+            ShaderStage.Vertex,
+            requiredVertexOutputCount: 1,
+            vertexInterpolants:
+            [
+                new Gen5Interpolant(0, Gen5InterpolantKind.HalfHigh, 1).EncodedFor(0),
+                new Gen5Interpolant(0, Gen5InterpolantKind.Byte1, 1).EncodedFor(0),
+                new Gen5Interpolant(0, Gen5InterpolantKind.Float, 1).EncodedFor(0),
+            ]);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+
+        Assert.Contains("half4 interp0_2 [[user(locn0_h2)]];", shader.Source);
+        Assert.Contains("half4 interp0_4 [[user(locn0_h4)]];", shader.Source);
+        Assert.Contains("sharpemu_out.interp0_2 = half4(as_type<half2>(as_type<uint>(sharpemu_out.param0[0]))[1], ", shader.Source);
+        Assert.Contains("sharpemu_out.interp0_4 = half4((half)((as_type<uint>(sharpemu_out.param0[0]) >> 8u) & 0xFFu), ", shader.Source);
+        // The f32 one comes first, so the struct has no padding.
+        Assert.True(shader.Source.IndexOf("float4 interp0_0 [[user(locn0_i0)]];", StringComparison.Ordinal) is > 0 and var full &&
+            full < shader.Source.IndexOf("half4 interp0_2", StringComparison.Ordinal));
+        AssertCompiles(shader);
+    }
+
+    [Fact]
     public void ClipAndCullDistancesShareTheClipDistanceArray()
     {
         // POS1 x is clip plane 0 and y is cull plane 0; the zero-position plane sits between.

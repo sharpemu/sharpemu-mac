@@ -247,7 +247,7 @@ internal static class StaticStageInputs
         }
 
         derived = new DerivedPixel(record, attributeCount, perVertexParameters,
-            manual is null ? [] : manual.Interpolants.Select(static interpolant => interpolant.Encoded).ToArray(), pushEnd);
+            manual is null ? [] : manual.EncodedInterpolants(options.PixelSampleZeroState), pushEnd);
         reason = string.Empty;
         return true;
     }

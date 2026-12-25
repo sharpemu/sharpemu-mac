@@ -237,7 +237,8 @@ public static partial class Gen5MslTranslator
     private sealed partial class CompilationContext
     {
         /// <summary>One mesh vertex in bytes, as Metal lays the struct out: the position, the point size and (with
-        /// <paramref name="clipInVertex"/>) the clip distances, then the params and host interpolants at 16 each.</summary>
+        /// <paramref name="clipInVertex"/>) the clip distances, then the params and host interpolants at 16 each, or 8 for
+        /// an interpolant of halves.</summary>
         private uint MeshVertexBytes(bool clipInVertex)
         {
             var offset = 16u;
@@ -252,7 +253,12 @@ public static partial class Gen5MslTranslator
             }
 
             offset = (offset + 15u) & ~15u;
-            offset += 16u * (uint)(_vertexOutputs.Count + _request.VertexInterpolants.Count);
+            offset += 16u * (uint)_vertexOutputs.Count;
+            foreach (var encoded in _request.VertexInterpolants)
+            {
+                offset += Gen5Interpolant.IsEncodedAsHalves(encoded) ? 8u : 16u;
+            }
+
             return (offset + 15u) & ~15u;
         }
 
@@ -558,6 +564,7 @@ public static partial class Gen5MslTranslator
             source.AppendLine("    bool sharpemu_mesh_wait = false;");
             source.AppendLine("    uint sharpemu_mesh_round = 0u;");
             source.AppendLine($"    {MeshVertexStructName} sharpemu_out = {{}};");
+            EmitUnreadParameterLocals(source);
             if (_writesPointSize)
             {
                 // A vertex that skips its point-size export draws a 1.0 point, not a zero-size one
@@ -1295,9 +1302,9 @@ public static partial class Gen5MslTranslator
             }
             else if (export.Target >= Gen5NggExports.FirstParameterTarget &&
                      export.Target < Gen5NggExports.FirstParameterTarget + Gen5NggExports.ParameterTargetCount &&
-                     _vertexOutputs.Contains(export.Target - Gen5NggExports.FirstParameterTarget))
+                     ParameterExportField(export.Target - Gen5NggExports.FirstParameterTarget) is { } parameter)
             {
-                field = $"sharpemu_out.param{export.Target - Gen5NggExports.FirstParameterTarget}";
+                field = parameter;
             }
             else
             {

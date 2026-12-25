@@ -44,6 +44,36 @@ public sealed class NggMeshTranslationTests
         Assert.Equal(2u, read.AttributeCount);
     }
 
+    [Theory]
+    [InlineData(0u, "float4")]
+    [InlineData(1u, "uint4")]
+    public void AnAmplifiedSubgroupUnpacksInterpolantsOfAParamItDoesNotOutput(uint packed, string type)
+    {
+        // The pixel program reads param 0 only through the host's interpolation of its halves.
+        var request = Gen5ComputeFixtures.RequestOrThrow(
+            Gen5NggFixtures.AmplifiedWave64Triangle(),
+            ShaderStage.Vertex,
+            requiredVertexOutputCount: 2,
+            primitiveShader: Gen5NggFixtures.AmplifiedStageInfo,
+            userDataBase: Gen5NggFixtures.VertexUserDataBase,
+            packedParameterMask: packed,
+            vertexInterpolants: [new Gen5Interpolant(0, Gen5InterpolantKind.HalfLow, 1).EncodedFor(0)],
+            meshOutputLocationMask: 0b10u);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+
+        Assert.DoesNotContain("[[user(locn0)]]", shader.Source);
+        Assert.Contains("[[user(locn1)]]", shader.Source);
+        Assert.Contains($"    {type} sharpemu_param0 = {type}(0);", shader.Source);
+        Assert.Contains("half4 interp0_1 [[user(locn0_h1)]];", shader.Source);
+        Assert.Contains($"sharpemu_out.interp0_1 = half4(as_type<half2>({(packed != 0 ? "sharpemu_param0[0]" : "as_type<uint>(sharpemu_param0[0])")})[0], ",
+            shader.Source);
+        Assert.DoesNotContain("sharpemu_out.param0", shader.Source);
+        if (MetalNative.IsAvailable)
+        {
+            Assert.True(MetalNative.CompilesOnDevice(shader.Source, out var compileError), $"{compileError}\n{shader.Source}");
+        }
+    }
+
     [Fact]
     public void AnAmplifiedSubgroupOverTheMeshBudgetCullsItsClipDistancesInTheEpilogue()
     {

@@ -84,6 +84,26 @@ internal static partial class CorpusCommand
                 vertexOptions.MeshPerVertexParameterMask = 0;
                 vertexOptions.VertexInterpolants = interpolants.Split(',').Select(uint.Parse).ToArray();
             }
+
+            // SHARPEMU_CORPUS_PIXEL=<record>: a vertex record is translated for that pixel program as it translates now: the
+            // host interpolants it reads and, for an amplified primitive shader, the params it reads.
+            if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_PIXEL") is { Length: > 0 } pixelFile &&
+                record.Options is { PrimitiveShader: not null } pairedOptions)
+            {
+                if (!ShaderCorpus.TryBuildRequest(ShaderCorpus.Load(pixelFile), out var pixel, out error) || pixel is null ||
+                    !Gen5MslTranslator.TryCompileProgram(pixel, out var pixelShader, out error))
+                {
+                    error = $"the pixel program: {error}";
+                    return false;
+                }
+
+                pairedOptions.VertexInterpolants = SharpEmu.ShaderCompiler.Gen5ManualInterpolation.Analyze(pixel.Program,
+                    pixel.PixelInputCntl?.ToArray() ?? [], pixel.PixelCustomInterpolationMask, pixel.PixelInputAddress,
+                    pixel.PixelGuestWave32, out _)?.EncodedInterpolants(pixel.PixelSampleZeroState) ?? [];
+                pairedOptions.MeshOutputLocationMask =
+                    pairedOptions.PrimitiveShader is { AmplifiedVerticesOut: > 0 } ? pixelShader.InputLocationMask : null;
+            }
+
             if (!ShaderCorpus.TryBuildRequest(record, out var request, out error))
             {
                 return false;

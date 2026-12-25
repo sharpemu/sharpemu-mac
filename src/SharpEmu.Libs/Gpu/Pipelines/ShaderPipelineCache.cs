@@ -1923,7 +1923,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             vertexOptions.TessellationInfo = tessellationInfo;
             vertexOptions.TessellationHull = null;
             vertexOptions.MeshPerVertexParameterMask = perVertexParameters;
-            vertexOptions.VertexInterpolants = manualInterpolation is null ? [] : EncodedInterpolantsOf(manualInterpolation);
+            vertexOptions.VertexInterpolants = manualInterpolation is null
+                ? []
+                : EncodedInterpolantsOf(manualInterpolation, sampleShading.SampleZero);
             vertexOptions.MeshInfo = mesh;
             // A guest mesh stage, or an amplified primitive shader (one output vertex per thread, so a backend can only fit
             // its output budget by dropping params): the params the pixel program reads, null when it is unknown.
@@ -2027,10 +2029,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     };
 
     // A plan is cached per program and inputs (ResolvePerVertexInputs), and so are its encoded interpolants.
+    // The encoding depends on the draw's sample-0 state only through whether barycentrics are read there.
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Gen5ManualInterpolationPlan, uint[]> EncodedInterpolants = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Gen5ManualInterpolationPlan, uint[]> SampleZeroInterpolants = new();
 
-    private static uint[] EncodedInterpolantsOf(Gen5ManualInterpolationPlan plan) =>
-        EncodedInterpolants.GetValue(plan, static plan => plan.Interpolants.Select(interpolant => interpolant.Encoded).ToArray());
+    private static uint[] EncodedInterpolantsOf(Gen5ManualInterpolationPlan plan, ulong sampleZeroState) =>
+        PixelSampleZero.InterpolatesBarycentrics(sampleZeroState)
+            ? SampleZeroInterpolants.GetValue(plan, static plan => plan.EncodedInterpolants(PixelSampleZero.BarycentricsFlag))
+            : EncodedInterpolants.GetValue(plan, static plan => plan.EncodedInterpolants(0));
 
     // The vertex tables of the draw, the clip-space transform when clipping is off and the
     // draw's clip-space conventions.

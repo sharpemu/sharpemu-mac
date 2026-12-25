@@ -1264,10 +1264,9 @@ public static partial class Gen5MslTranslator
             {
                 field = "sharpemu_out.sharpemu_position";
             }
-            else if (export.Target is >= 32 and < 64 &&
-                     _vertexOutputs.Contains(export.Target - 32))
+            else if (export.Target is >= 32 and < 64 && ParameterExportField(export.Target - 32) is { } parameter)
             {
-                field = $"sharpemu_out.param{export.Target - 32}";
+                field = parameter;
             }
             else
             {
@@ -1442,7 +1441,7 @@ public static partial class Gen5MslTranslator
                 // the register's other half, which stays as it is.
                 if (instruction.Opcode != "VInterpP2F16")
                 {
-                    StoreVector(destination, AsUInt(channel));
+                    StoreVector(destination, IsUnreadInput(interpolation.Attribute) ? "0u" : AsUInt(channel));
                 }
 
                 return true;

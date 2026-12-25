@@ -94,12 +94,19 @@ public static partial class Gen5MslTranslator
         private bool ReadsInterpolantAtSampleZero(Gen5Interpolant interpolant) =>
             SampleZeroInterpolant((int)interpolant.Barycentric) is not null;
 
-        private string InterpolantInput(uint location, Gen5InterpolantKind kind)
+        // One channel of a host interpolant as an f32.
+        private string InterpolantInput(uint location, Gen5InterpolantKind kind, uint channel)
         {
+            var interpolant = _manualInterpolation!.Interpolants.First(interpolant =>
+                interpolant.Location == location && interpolant.Kind == kind);
             var field = InterpolantField(location, kind);
-            var moved = _manualInterpolation?.Interpolants.Any(interpolant =>
-                interpolant.Location == location && interpolant.Kind == kind && ReadsInterpolantAtSampleZero(interpolant)) == true;
-            return moved ? SampleZeroLocalPrefix + field : $"sharpemu_in.{field}";
+            if (ReadsInterpolantAtSampleZero(interpolant))
+            {
+                return $"{SampleZeroLocalPrefix}{field}[{channel}]";
+            }
+
+            var value = $"sharpemu_in.{field}[{channel}]";
+            return TravelsAsHalves(interpolant) ? $"(float){value}" : value;
         }
 
         // The entry's sample-0 offset and the inputs read at it, before the input VGPRs are seeded. Emits nothing for a
