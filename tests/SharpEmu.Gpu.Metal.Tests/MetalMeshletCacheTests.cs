@@ -331,6 +331,31 @@ public sealed unsafe partial class MetalMeshletCacheTests(ITestOutputHelper outp
         Assert.Contains("meshlet_hash_kb=0 ", counters);
     }
 
+    // The emulator's own stores into a range are not held by the submission: the next look at it hashes the bytes again, an
+    // expected draw's too, and one elsewhere leaves the skip alone.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStoreOfTheEmulatorEndsTheSameSubmissionSkip(bool ahead)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig();
+        var (a, b) = (Indices(1), Indices(2));
+        var count = (uint)a.Length;
+        var bytes = (ulong)count * sizeof(uint);
+        rig.Write(a);
+        AssertBuiltFrom(a, rig.Get(count, 1, 0, ahead: ahead));
+        rig.Write(b);
+        rig.Cache.OnHostWrite(RangeAddress + 0x100000, bytes);
+        AssertBuiltFrom(a, rig.Get(count, 1, 0, ahead: ahead));
+        rig.Cache.OnHostWrite(RangeAddress + bytes - sizeof(uint), sizeof(uint));
+        AssertBuiltFrom(b, rig.Get(count, 1, 0, ahead: ahead));
+
+        // What that look found holds for the rest of the submission.
+        rig.Write(a);
+        AssertBuiltFrom(b, rig.Get(count, 1, 0, ahead: ahead));
+    }
+
     [Fact]
     public void WithVersionsOffOneEntryPerKey()
     {

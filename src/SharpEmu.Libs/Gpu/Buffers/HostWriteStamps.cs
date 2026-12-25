@@ -1,8 +1,12 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-namespace SharpEmu.Gpu.Vulkan.Buffers;
+namespace SharpEmu.Libs.Gpu.Buffers;
 
+/// <summary>
+/// When the emulator last stored into guest memory on the CPU, by 64 KB granule: what a cache of guest bytes checks before
+/// it hands back what it read earlier. May answer yes for a range no store reached, never no for one a store did.
+/// </summary>
 public sealed class HostWriteStamps
 {
     private const int GranuleShift = 16;

@@ -2836,6 +2836,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             WaitForGuestBytes(address, (ulong)source.Length, wholeSubmission: true);
         }
 
+        _meshletCache?.OnHostWrite(address, (ulong)source.Length);
         SupersedeKernelCopyChecks(address, (ulong)source.Length);
         _cpOverlay.Forget(address, (ulong)source.Length);
         _labelOverlay.Forget(address, (ulong)source.Length);
@@ -2868,6 +2869,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             WaitForGuestBytes(address, size, wholeSubmission: true);
         }
 
+        _meshletCache?.OnHostWrite(address, size);
         SupersedeKernelCopyChecks(address, size);
         _cpOverlay.Forget(address, size);
         _labelOverlay.Forget(address, size);

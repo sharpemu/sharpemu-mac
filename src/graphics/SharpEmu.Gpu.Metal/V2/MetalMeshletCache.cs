@@ -3,6 +3,7 @@
 
 using System.IO.Hashing;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Gpu.Buffers;
 
 namespace SharpEmu.Gpu.Metal.V2;
 
@@ -262,6 +263,8 @@ internal sealed class MetalMeshletCache
         public required uint SoleCounts;
         public ulong ValidatedSerial;
         public ulong AheadSerial;
+        // The emulator's own stores (_hostWrites) this version was compared with guest memory behind.
+        public long HostWritesSeen;
         public ulong LastUsedSerial;
         public ulong LastUsedTick;
 
@@ -338,6 +341,7 @@ internal sealed class MetalMeshletCache
 
     private readonly MetalGuestMemory _guestMemory;
     private readonly ICpuMemory _memory;
+    private readonly HostWriteStamps _hostWrites = new();
     private readonly Dictionary<Key, Slot> _slots = [];
     private readonly int _maxVersions;
     private int _versionCount;
@@ -389,6 +393,11 @@ internal sealed class MetalMeshletCache
 
     public void NoteFallback(Fallback reason) => _fallbacks[(int)reason]++;
 
+    /// <summary>The emulator stores these guest bytes on the CPU at this point of the stream: a small copy or fill, or a
+    /// packet of a queue that writes as it is parsed. No recorded write names them, so a draw behind it has to look at the
+    /// range again even under the submission that already did.</summary>
+    public void OnHostWrite(ulong address, ulong size) => _hostWrites.Note(address, size);
+
     /// <summary>Returns the meshlets of the index range, building them when the range is new
     /// or its bytes changed. The caller has already established that the draw is eligible
     /// (indexed triangle list, a guest-backed index buffer no GPU work is writing).</summary>
@@ -414,10 +423,13 @@ internal sealed class MetalMeshletCache
         // An entry a draw already validated under this submission is not hashed again: the guest
         // does not rewrite an index range before the draw that reads it has run, and
         // hashing the bytes on every use was the cost that mattered (tens of milliseconds a
-        // frame on the worker). Ranges the GPU writes never get here.
+        // frame on the worker). Ranges the GPU writes never get here; the ones the emulator
+        // stored into for the stream since are hashed.
+        var hostWrites = _hostWrites.Ordinal;
         _slots.TryGetValue(key, out var slot);
         if (slot?.Validated is { } validated &&
-            (validated.ValidatedSerial == submissionSerial || (ahead && validated.AheadSerial == submissionSerial)))
+            (validated.ValidatedSerial == submissionSerial || (ahead && validated.AheadSerial == submissionSerial)) &&
+            !_hostWrites.WrittenSince(rangeAddress, rangeBytes, validated.HostWritesSeen))
         {
             Touch(validated, submissionSerial);
             meshlets = validated.Meshlets;
@@ -594,6 +606,7 @@ internal sealed class MetalMeshletCache
 
         void Validate(Entry validatedNow)
         {
+            validatedNow.HostWritesSeen = hostWrites;
             if (ahead)
             {
                 validatedNow.AheadSerial = submissionSerial;
