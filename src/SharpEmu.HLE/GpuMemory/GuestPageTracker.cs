@@ -1111,8 +1111,9 @@ public sealed partial class GuestPageTracker
         }
     }
 
-    // The guest stack and emulator-owned allocations sit above the tracked space. The GPU never writes there and
-    // nothing tracks them, so the read-only queries answer no; a null or empty range is still a caller bug.
+    // Emulator-owned allocations sit above the tracked space, and so do the guest's stacks where the host has no room
+    // for them at the console's addresses (GuestMemoryLayout.StackAreaStart). The GPU never writes there and nothing
+    // tracks them, so the read-only queries answer no; a null or empty range is still a caller bug.
     private static bool IsOutsideTrackedSpace(ulong vaddr, ulong size) =>
         vaddr != 0 && size != 0 && vaddr + size > vaddr && !new GuestSpan(vaddr, size).IsValid;
 

@@ -185,7 +185,11 @@ public sealed class GuestStackPlacementTests
         {
             Assert.True(GuestMemoryLayout.IsInStackArea(stack, 0x20_0000), $"0x{stack:X}");
             Assert.True(memory.TryWrite(stack + 0x20_0000 - 8, BitConverter.GetBytes(stack)));
+            Assert.True(SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.IsThreadStack(stack), "a page watch could take the stack's write access");
         }
+
+        memory.Clear();
+        Assert.False(SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.IsThreadStack(first));
     }
 
     private const uint Committed = 0x10;

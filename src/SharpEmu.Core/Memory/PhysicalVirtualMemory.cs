@@ -2260,6 +2260,23 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
 
     public void Clear() => Clear(holdSplitArena: true);
 
+    private readonly HashSet<ulong> _threadStacks = [];
+
+    private void ReleaseThreadStacks()
+    {
+        ulong[] stacks;
+        lock (_threadStacks)
+        {
+            stacks = [.. _threadStacks];
+            _threadStacks.Clear();
+        }
+
+        foreach (var stack in stacks)
+        {
+            GuestGpuMemoryHook.NoteThreadStackReleased(stack);
+        }
+    }
+
     // Dispose clears without holding the split arena again: the backing's owner goes next.
     private void Clear(bool holdSplitArena)
     {
@@ -2267,6 +2284,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
         {
             if (_disposed)
                 return;
+            ReleaseThreadStacks();
             _gate.EnterWriteLock();
             try
             {
@@ -2393,9 +2411,16 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
         }
 
         // The console maps a thread's stack for the CPU alone, and a page watch there would fault on the thread's own
-        // stack. What a title maps in the area itself, it maps through the kernel, which registers it.
+        // stack, where the fault cannot be delivered. What a title maps in the area itself, it maps through the kernel,
+        // which registers it.
         if (GuestMemoryLayout.IsInStackArea(mapStart, mapSize))
         {
+            lock (_threadStacks)
+            {
+                _threadStacks.Add(mapStart);
+            }
+
+            GuestGpuMemoryHook.NoteThreadStack(mapStart, mapSize);
             return;
         }
 
