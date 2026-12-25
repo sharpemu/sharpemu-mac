@@ -32,6 +32,12 @@ public sealed unsafe class NativeImportThunkTests
         "wPJGwI2RM2I", // sceSystemGestureUpdateAllTouchRecognizer
         "-4GCfYdNF1s", // sceImeUpdate
         "x8qnXqh-tiM", // sceMouseRead
+        "zw+celG7zSI", // sceRazorCpuPushMarker
+        "uZrOwuNJX-M", // sceRazorCpuPushMarkerStatic
+        "YpkGsMXP3ew", // sceRazorCpuPopMarker
+        "9FowWFMEIM8", // sceRazorCpuJobManagerSequence
+        "KP+TBWGHlgs", // sceRazorCpuJobManagerJob
+        "dnEdyY4+klQ", // sceRazorCpuJobManagerDispatch
     ];
 
     private static ModuleManager CreateManager()
