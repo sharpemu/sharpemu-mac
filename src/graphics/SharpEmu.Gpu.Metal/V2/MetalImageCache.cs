@@ -237,6 +237,10 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     /// <summary>The staged guest ranges whose page watches and invalidations share this cache's hooks.</summary>
     public MetalStagedRangeCache? StagedRanges { get; set; }
+
+    /// <summary>The bindless heap's record pages, told of every write the staged ranges are told of
+    /// (MetalHeapRecordWatch).</summary>
+    public MetalHeapRecordWatch? HeapRecords { get; set; }
     private readonly SortedDictionary<ulong, SurfaceMetadata> _surfaceMetadata = new();
     private readonly Dictionary<(GpuFormat Format, bool Volume, bool Storage), ResourceSlotIdentifier> _nullImages = new();
 
@@ -551,7 +555,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     public long ImageSetVersion => Volatile.Read(ref _imageSetVersion);
 
     // The guest range of the image each of the last ImageSetChangeCount versions added or dropped, so a
-    // memo of lookups (a bindless table's) redoes only the ones a change could answer differently.
+    // memo of lookups (a bindless table's) redoes only the ones a change could answer differently. A version that moved
+    // for something else (NoteImageSetMoved) is kept negated: no image came or went with it.
     private const int ImageSetChangeCount = 512;
     private readonly (long Version, ulong Start, ulong End)[] _imageSetChanges = new (long, ulong, ulong)[ImageSetChangeCount];
     private readonly Lock _imageSetChangeGate = new();
@@ -565,6 +570,17 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             _imageSetChanges[version % ImageSetChangeCount] = ImageDescription.IsEmptyRange(range)
                 ? (version, 0, ulong.MaxValue)
                 : (version, range.Address, range.Address + range.Size);
+        }
+    }
+
+    // The version moves although every image stays: whoever keeps an answer by the version alone, or asks which ranges
+    // changed, has to ask again, and only a reader of the images themselves (imagesOnly below) may pass over it.
+    private void NoteImageSetMoved()
+    {
+        lock (_imageSetChangeGate)
+        {
+            var version = Interlocked.Increment(ref _imageSetVersion);
+            _imageSetChanges[version % ImageSetChangeCount] = (-version, 0, 0);
         }
     }
 
@@ -640,9 +656,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     /// <summary>
     /// The guest ranges of the images added or dropped after version <paramref name="since"/> up to
-    /// <paramref name="until"/>, sorted by start and merged; false when they are no longer all known.
+    /// <paramref name="until"/>, sorted by start and merged; false when they are no longer all known. A version that
+    /// moved with no image coming or going (<see cref="NoteImageSetMoved"/>) is not known either, unless the caller asks
+    /// about the images alone (<paramref name="imagesOnly"/>).
     /// </summary>
-    public bool CollectImageSetChanges(long since, long until, List<(ulong Start, ulong End)> ranges)
+    public bool CollectImageSetChanges(long since, long until, List<(ulong Start, ulong End)> ranges, bool imagesOnly = false)
     {
         ranges.Clear();
         if (since < 0 || until < since || until - since > ImageSetChangeCount)
@@ -655,6 +673,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             for (var version = since + 1; version <= until; version++)
             {
                 var change = _imageSetChanges[version % ImageSetChangeCount];
+                if (imagesOnly && change.Version == -version)
+                {
+                    continue;
+                }
+
                 if (change.Version != version)
                 {
                     return false;

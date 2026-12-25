@@ -282,6 +282,10 @@ internal sealed class MetalImagePageOwners
     public static readonly bool FineStampVersions =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_FINE_STAMP_VERSIONS") != "0";
 
+    /// <summary>The bytes a stamp's versions answer for beside its own: they can move only for an image that overlaps the
+    /// stamp's range rounded outward to this many (<see cref="StampVersionSum"/>).</summary>
+    public static ulong StampPageBytes => 1UL << (FineStampVersions ? FinePageBits : PageBits);
+
     private readonly long[]?[] _wholeVersions = new long[]?[1 << FirstLevelBits];
     private readonly long[]?[] _fineVersions = new long[]?[1 << (AddressSpaceBits - FinePageBits - FineSecondLevelBits)];
 

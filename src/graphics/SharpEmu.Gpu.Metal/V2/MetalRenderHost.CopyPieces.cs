@@ -117,6 +117,7 @@ internal sealed partial class MetalRenderHost
         CopyGuestBytesOnHost(destination, source, size);
         _stagedStorageCopies?.Forget(destination, size);
         _stagedRanges?.OnHostWrite(destination, size);
+        _heapRecordWatch?.OnWritten(destination, size);
     }
 
     // The copy's runs are recorded: it is one write of the whole range. captured: what it writes, where that is known

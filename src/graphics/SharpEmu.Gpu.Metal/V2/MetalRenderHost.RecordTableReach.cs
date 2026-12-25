@@ -211,6 +211,7 @@ internal sealed partial class MetalRenderHost
     {
         _imageCache.ForgetAllStandingDccClaims();
         SupersedeAllKernelCopyChecks();
+        _heapRecordWatch?.OnWrittenWithin(reach);
         _gpuWrites.NoteReachUnbounded(SubmissionSerial, reach, _commandStream?.CurrentRegionVersion ?? 0);
         _cpOverlay.Clear();
         _labelOverlay.Clear();

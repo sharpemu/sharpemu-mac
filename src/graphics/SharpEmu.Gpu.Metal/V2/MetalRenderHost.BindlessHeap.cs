@@ -245,6 +245,8 @@ internal sealed partial class MetalRenderHost
         public MetalImageCache.MemoRefusal StampRefusal;
         public MetalImageCache.TextureMemoStamp? IndexedStamp;
         public bool IndexedEachPass;
+        // The last listing it is in (CollectChangedHeapEntries): one over several changes is listed once.
+        public long Listing;
     }
 
     // The entries of each view in record order, and when they were last compared with the guest's records and made
@@ -278,6 +280,12 @@ internal sealed partial class MetalRenderHost
         // The images the entries' own textures are of, with how many entries each has.
         public readonly Dictionary<MetalCachedImage, int> Named = new();
         public readonly HashSet<HeapEntry> EachPass = [];
+        // The entries without a texture that may get one while their record stays as it is (NoteHeapEntryResolution).
+        public readonly HashSet<HeapEntry> Unresolved = [];
+        // By position in Entries, the bytes an image that came or went has to overlap to move the page versions of the
+        // entry's stamp (StampReach); empty for an entry without one. Kept beside each other: a pass after such a change
+        // reads these of every entry, and no entry.
+        public readonly List<(ulong Start, ulong End)> StampRanges = [];
     }
 
     private nint _heapElements;
@@ -387,6 +395,11 @@ internal sealed partial class MetalRenderHost
         _callRecordTextures.Order.Clear();
         Array.Clear(_callRecordTextures.Arrays);
         _heapRegionEntries.Clear();
+        foreach (var scan in _heapRecordScans.Values)
+        {
+            DropHeapWatch(scan);
+        }
+
         _heapRecordScans.Clear();
         _heapImageViews.ReleaseIdle(ulong.MaxValue, ulong.MaxValue, static _ => { });
         _heapSamplerViews.ReleaseIdle(ulong.MaxValue, ulong.MaxValue, static _ => { });
@@ -458,6 +471,8 @@ internal sealed partial class MetalRenderHost
                 // The records keep their words: the grown view compares them, and its new records count as written.
                 if (_heapRecordScans.Remove(grownFrom, out var grownScan))
                 {
+                    // Its copy stands for the old run's entries, not for these.
+                    grownScan.EntriesSynced = false;
                     _heapRecordScans[region] = grownScan;
                 }
             }
@@ -532,7 +547,15 @@ internal sealed partial class MetalRenderHost
             }
 
             var stale = HeapEpochEnabled && entries.ValidatedEpoch != _heapMemoryEpoch;
-            if (moved || HeapCompareDue(entries, serial))
+            var due = moved || HeapCompareDue(entries, serial);
+            if (scanned && !moved && !compared && TryCompareHeapRecordsOnce(region, entries, serial, frame, due))
+            {
+                HeapEpochRevalidations += stale ? 1 : 0;
+                MakeHeapRegionCurrent(entries, serial, HeapArraysOf(arrays, index));
+                continue;
+            }
+
+            if (due)
             {
                 if (stale && !moved)
                 {
@@ -548,6 +571,13 @@ internal sealed partial class MetalRenderHost
                 }
                 else
                 {
+                    if (scanned && _heapRecordScans.TryGetValue(region, out var scan))
+                    {
+                        // The entries take what they read now, whatever the scan reads after them.
+                        scan.EntriesSynced = false;
+                    }
+
+                    HeapComparesTwice += scanned ? 1 : 0;
                     RevalidateHeapRegion(entries, serial);
                 }
             }
@@ -555,6 +585,11 @@ internal sealed partial class MetalRenderHost
             if (scanned)
             {
                 ScanWrittenRecords(region, frame);
+                if (!moved)
+                {
+                    // One that has just moved may do so again with its next draw.
+                    SyncHeapEntries(region, entries);
+                }
             }
 
             if (!heap.Sampler)
@@ -581,6 +616,12 @@ internal sealed partial class MetalRenderHost
     internal BindlessHeapViewTable HeapImageViews => _heapImageViews;
 
     internal ulong HeapElementForTest(int slot, uint index) => ElementSpan(slot)[(int)index];
+
+    /// <summary>Tests: how many other images each held entry at this element was stamped beside, by array; none for one
+    /// without a stamp.</summary>
+    internal int[] HeapStampOthersForTest(uint index) => Enumerable.Range(0, BindlessHeap.ImageKinds.Length)
+        .Where(slot => _heapEntries.TryGetValue((slot, index), out var entry) && entry.Stamp is not null)
+        .Select(slot => _heapEntries[(slot, index)].Stamp?.Others?.Length ?? 0).ToArray();
 
     // Report counters (worker): elements made before a shader read them, and views given another run because commands not
     // yet completed read the one they had.
@@ -650,17 +691,24 @@ internal sealed partial class MetalRenderHost
     // A T# that had no texture when it was last looked at (its memory was not mapped) is looked at again.
     private void RetryUnresolvedHeapEntries(HeapRegionEntries entries)
     {
-        List<HeapEntry>? unresolved = null;
-        foreach (var entry in entries.Order)
+        _heapRetryEntries.Clear();
+        foreach (var array in entries.Arrays)
         {
-            if (!entry.Resolved && entry.Slot < BindlessHeap.ImageKinds.Length &&
-                HeapRecordClass(entry, entry.Words) != ImageNumericClass.Unsupported && RetryFailedHeapEntry(entry))
+            if (array is not { Unresolved.Count: > 0 })
             {
-                (unresolved ??= []).Add(entry);
+                continue;
+            }
+
+            foreach (var entry in array.Unresolved)
+            {
+                if (!entry.Resolved && RetryFailedHeapEntry(entry))
+                {
+                    _heapRetryEntries.Add(entry);
+                }
             }
         }
 
-        foreach (var entry in unresolved ?? [])
+        foreach (var entry in _heapRetryEntries)
         {
             if (_heapEntries.TryGetValue((entry.Slot, entry.Index), out var current) && ReferenceEquals(current, entry) &&
                 !DropUnreadHeapEntry(entry))
@@ -728,6 +776,7 @@ internal sealed partial class MetalRenderHost
         Span<uint> words = stackalloc uint[8];
         entry.Words = words[..ReadHeapRecord(entry, words)].ToArray();
         ResolveHeapEntry(entry);
+        NoteHeapEntryRead(region, entry);
         return entry;
     }
 
@@ -736,8 +785,9 @@ internal sealed partial class MetalRenderHost
     {
         HeapReleasedRegions++;
         var sampler = region.Heap.Sampler;
-        if (_heapRecordScans.Remove(region))
+        if (_heapRecordScans.Remove(region, out var scan))
         {
+            DropHeapWatch(scan);
             _heapSpansDirty = true;
         }
 
@@ -785,9 +835,26 @@ internal sealed partial class MetalRenderHost
     // entry, its record read and resolved.
     private void ResolveMarkedRecords()
     {
+        const int blockWords = 64;
         var marked = FeedbackWords[..(int)BindlessHeap.MarkWords];
         for (var word = 0; word < marked.Length; word++)
         {
+            // Most of these tens of thousands of words hold no mark, and a block of them is told by one compare: a word
+            // without one adds nothing below. A mark set meanwhile stays set and is found the next time, as one set behind
+            // this loop is.
+            if (word % blockWords == 0)
+            {
+                while (word + blockWords <= marked.Length && !marked.Slice(word, blockWords).ContainsAnyExcept(0u))
+                {
+                    word += blockWords;
+                }
+
+                if (word >= marked.Length)
+                {
+                    break;
+                }
+            }
+
             var live = Volatile.Read(ref marked[word]);
             _heapShaderMarks[word] |= live;
             var fresh = live & ~_heapMarked[word];
@@ -912,6 +979,7 @@ internal sealed partial class MetalRenderHost
         entry.Owner = array;
         entry.OwnerPosition = array.Entries.Count;
         array.Entries.Add(entry);
+        array.StampRanges.Add(default);
     }
 
     private static void RemoveFromHeapArray(HeapEntry entry)
@@ -922,10 +990,13 @@ internal sealed partial class MetalRenderHost
         }
 
         UnindexHeapEntry(entry);
+        array.Unresolved.Remove(entry);
         var last = array.Entries[^1];
         array.Entries[entry.OwnerPosition] = last;
         last.OwnerPosition = entry.OwnerPosition;
+        array.StampRanges[entry.OwnerPosition] = array.StampRanges[^1];
         array.Entries.RemoveAt(array.Entries.Count - 1);
+        array.StampRanges.RemoveAt(array.StampRanges.Count - 1);
         entry.Owner = null;
     }
 
@@ -945,22 +1016,34 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        var changes = _imageCache.Epochs.Changes;
-        var stencilOwners = _imageCache.StencilOwnersVersion;
+        HeapPassStartsForTest?.Invoke();
+        long changes, stencilOwners;
         var frame = Interlocked.Read(ref _flips);
         _heapStaleEntries.Clear();
-        // Within a frame only the entries whose images changed since the last pass can have gone stale, while no image came
-        // or went (which is when the owners of a stamp's pages move) and no stencil plane did: a pass looks at those
-        // alone. The first pass of a frame looks at every entry, which also fits the resident levels.
-        var partial = HeapPartialPasses && entries.CurrentChanges >= 0 && entries.CurrentImageSet == imageSet &&
-            entries.CurrentStencilOwners == stencilOwners && entries.CurrentFrame == frame &&
-            CollectChangedHeapEntries(entries, changes);
-        HeapPasses++;
-        HeapPartial += partial ? 1 : 0;
-        var visited = partial ? _heapVisitedEntries : entries.Entries;
-        HeapVisited += visited.Count;
+        List<HeapEntry> visited;
         using (_imageCache.HoldForReacquire())
         {
+            // Read with the cache lock held, under which images change: a guest thread's store that marks its images stale
+            // as this pass begins is either in these counts or comes after the pass. Read before the lock, the pass went by
+            // counts from before such a store, met the images as they were after it, and left out the entries over them
+            // until the next pass (what SHARPEMU_METAL_V2_HEAP_PARTIAL=verify named while a title streamed textures).
+            binding = _imageCache.Epochs.Binding;
+            imageSet = _imageCache.ImageSetVersion;
+            changes = _imageCache.Epochs.Changes;
+            stencilOwners = _imageCache.StencilOwnersVersion;
+            // Within a frame only the entries whose images changed since the last pass can have gone stale, and those an
+            // image came or went over (which is when the owners of a stamp's pages move), while no stencil plane did: a pass
+            // looks at those alone. The first pass of a frame looks at every entry, which also fits the resident levels.
+            HeapPasses++;
+            var full = !HeapPartialPasses || entries.CurrentChanges < 0 ? HeapFullPass.First
+                : entries.CurrentStencilOwners != stencilOwners ? HeapFullPass.Stencil
+                : entries.CurrentFrame != frame ? HeapFullPass.Frame
+                : CollectChangedHeapEntries(entries, changes, imageSet);
+            var partial = full == HeapFullPass.None;
+            HeapFullBy[(int)full]++;
+            HeapPartial += partial ? 1 : 0;
+            visited = partial ? _heapVisitedEntries : entries.Entries;
+            HeapVisited += visited.Count;
             if (partial && entries.CurrentSerial != serial)
             {
                 // Every image the view names is in use by this submission; the entries visited note theirs again.
@@ -1001,7 +1084,7 @@ internal sealed partial class MetalRenderHost
 
             if (partial && HeapPartialVerify != 0 && HeapPasses % HeapPartialVerify == 0)
             {
-                VerifyPartialHeapPass(entries);
+                VerifyPartialHeapPass(entries, changes);
             }
         }
 
@@ -1056,13 +1139,40 @@ internal sealed partial class MetalRenderHost
 
     // SHARPEMU_METAL_V2_HEAP_PARTIAL=verify (diagnostic; =sample: one pass in 61): a partial pass also looks at every other entry, and counts and names
     // the ones that went stale without the pass seeing it.
-    private static readonly int HeapPartialVerify =
+    private static readonly int HeapPartialVerifyConfigured =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_HEAP_PARTIAL") switch { "verify" => 1, "sample" => 61, _ => 0 };
 
-    internal long HeapPartialMissed;
+    // Tests set it.
+    internal int HeapPartialVerify { get; set; } = HeapPartialVerifyConfigured;
 
-    private void VerifyPartialHeapPass(HeapArrayEntries entries)
+    // Entries the verify mode found stale that the pass had left out, in the whole run: missed, and late, those one of whose
+    // images changed after the pass had read the counts (another entry's texture reshaped by the pass itself): the ring
+    // holds the change, and the next pass looks at them, as after a pass that looked at every entry.
+    internal long HeapPartialMissed, HeapPartialLate;
+
+    // Tests: runs where a pass has decided to look but not yet taken the cache lock.
+    internal Action? HeapPassStartsForTest { get; set; }
+
+    // SHARPEMU_METAL_V2_HEAP_SET_RANGES=0 looks at every entry again whenever an image came or went anywhere, as before.
+    private static readonly bool HeapSetRangesConfigured =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_HEAP_SET_RANGES") != "0";
+
+    // Tests set it.
+    internal bool HeapSetRangesEnabled { get; set; } = HeapSetRangesConfigured;
+
+    // Why a pass looked at every entry (None: it did not): the view's first, a stencil plane came or went, a new frame, an
+    // image came or went and which one is not known (or SHARPEMU_METAL_V2_HEAP_SET_RANGES=0), more changes than are kept.
+    internal enum HeapFullPass : byte { None, First, Stencil, Frame, ImageSet, Changes, Count }
+
+    internal readonly long[] HeapFullBy = new long[(int)HeapFullPass.Count];
+
+    // The partial passes that looked at the entries under an image that came or went, and how many entries those were.
+    internal long HeapSetPasses, HeapSetVisited;
+
+    private void VerifyPartialHeapPass(HeapArrayEntries entries, long changes)
     {
+        var seen = changes;
+        _heapChangedImages.Clear();
         foreach (var entry in entries.Entries)
         {
             if (!entry.Resolved || entry.LookupEachPass || entry.Stamp is not { } stamp ||
@@ -1072,12 +1182,39 @@ internal sealed partial class MetalRenderHost
                 continue;
             }
 
+            var refusal = _imageCache.LastReacquireRefusal;
+            if (ChangedSince(in stamp, ref seen))
+            {
+                HeapPartialLate++;
+                continue;
+            }
+
             _heapStaleEntries.Add(entry);
             if (HeapPartialMissed++ < 32)
             {
-                Console.Error.WriteLine($"[METAL-V2][HEAP-PARTIAL] missed: refusal={_imageCache.LastReacquireRefusal} slot={entry.Slot} " +
+                Console.Error.WriteLine($"[METAL-V2][HEAP-PARTIAL] missed: refusal={refusal} slot={entry.Slot} " +
                     $"index={entry.Index} data=0x{stamp.Image.Description.Data.Address:X} others={stamp.Others?.Length ?? 0}");
             }
+        }
+
+        _heapChangedImages.Clear();
+
+        // Whether an image of the stamp is among those the ring took in after the pass read it.
+        bool ChangedSince(in MetalImageCache.TextureMemoStamp stamp, ref long seen)
+        {
+            var now = _imageCache.Epochs.Changes;
+            if (now != seen)
+            {
+                if (!_imageCache.Epochs.TryGetChangedImages(seen, now, _heapChangedImages))
+                {
+                    return false;
+                }
+
+                seen = now;
+            }
+
+            return _heapChangedImages.Count != 0 && (_heapChangedImages.Contains(stamp.Image) ||
+                Array.Exists(stamp.Others ?? [], _heapChangedImages.Contains));
         }
     }
 
@@ -1181,42 +1318,130 @@ internal sealed partial class MetalRenderHost
             .Select(by => $"{(by.reason == 0 ? first : ((MetalImageCache.MemoRefusal)by.reason).ToString())}:{by.count}"));
         var text = string.Create(System.Globalization.CultureInfo.InvariantCulture,
             $"entries={_heapEntries.Count} passes={Interlocked.Exchange(ref HeapPasses, 0)} partial={Interlocked.Exchange(ref HeapPartial, 0)} " +
-            $"visited={Interlocked.Exchange(ref HeapVisited, 0)} stale={Interlocked.Exchange(ref HeapStale, 0)} missed={HeapPartialMissed} " +
+            $"visited={Interlocked.Exchange(ref HeapVisited, 0)} stale={Interlocked.Exchange(ref HeapStale, 0)} missed_total={HeapPartialMissed} late_total={HeapPartialLate} " +
+            $"full_by=(first:{HeapFullBy[(int)HeapFullPass.First]},stencil:{HeapFullBy[(int)HeapFullPass.Stencil]}," +
+            $"frame:{HeapFullBy[(int)HeapFullPass.Frame]},set:{HeapFullBy[(int)HeapFullPass.ImageSet]}," +
+            $"changes:{HeapFullBy[(int)HeapFullPass.Changes]}) " +
+            $"set_passes={Interlocked.Exchange(ref HeapSetPasses, 0)} set_visited={Interlocked.Exchange(ref HeapSetVisited, 0)} " +
             $"restamped={Interlocked.Exchange(ref HeapRestamped, 0)} scan_dropped={Interlocked.Exchange(ref HeapScanStaleDropped, 0)} " +
             $"unread_dropped={Interlocked.Exchange(ref HeapUnreadDropped, 0)} changed={Interlocked.Exchange(ref HeapRecordsChanged, 0)} " +
             $"retried={Interlocked.Exchange(ref HeapRecordsRetried, 0)} deferred={Interlocked.Exchange(ref HeapPublishesDeferred, 0)} pending={_heapPendingPublish.Count} " +
+            $"{FormatHeapCompareCounters()} {FormatHeapWatchCounters()} " +
             $"stale_by=({Reasons(HeapStaleBy, "EachPass")}) no_stamp_by=({Reasons(HeapNoStampBy, "Dcc")})");
         Array.Clear(HeapStaleBy);
         Array.Clear(HeapNoStampBy);
+        Array.Clear(HeapFullBy);
         return text;
     }
 
     private readonly HashSet<MetalCachedImage> _heapChangedImages = [];
     private readonly List<HeapEntry> _heapVisitedEntries = [];
 
-    // The entries a pass has to look at: those on every pass, and those whose stamp depends on an image that changed since
-    // the view's last pass. False when the changes since then are not all known.
-    private bool CollectChangedHeapEntries(HeapArrayEntries entries, long changes)
+    private readonly List<(ulong Start, ulong End)> _heapSetChanges = [];
+    private long _heapListing;
+
+    // The entries a pass has to look at: those on every pass, those whose stamp depends on an image that changed since the
+    // view's last pass, and those whose stamp lies over an image that came or went since then. None when that is all of
+    // them, and otherwise why every entry has to be looked at.
+    private HeapFullPass CollectChangedHeapEntries(HeapArrayEntries entries, long changes, long imageSet)
     {
         _heapChangedImages.Clear();
         _heapVisitedEntries.Clear();
-        if (!_imageCache.Epochs.TryGetChangedImages(entries.CurrentChanges, changes, _heapChangedImages))
+        _heapSetChanges.Clear();
+        // What an image that comes or goes ends of a stamp (TryReacquireTextureViewHeld) is its page versions, or that its
+        // image is still there. Both take an image whose bytes overlap the stamp's (StampReach), and the image set logs
+        // each one's under its version, in the hold of the cache lock that changes the owner lists: a pass, which holds the
+        // lock, has the range of every change it can meet.
+        if (entries.CurrentImageSet != imageSet &&
+            (!HeapSetRangesEnabled ||
+             !_imageCache.CollectImageSetChanges(entries.CurrentImageSet, imageSet, _heapSetChanges, imagesOnly: true)))
         {
-            return false;
+            return HeapFullPass.ImageSet;
         }
 
-        _heapVisitedEntries.AddRange(entries.EachPass);
+        if (!_imageCache.Epochs.TryGetChangedImages(entries.CurrentChanges, changes, _heapChangedImages))
+        {
+            return HeapFullPass.Changes;
+        }
+
+        var listing = ++_heapListing;
+        foreach (var entry in entries.EachPass)
+        {
+            List(entry);
+        }
+
         foreach (var image in _heapChangedImages)
         {
             if (entries.ByImage.TryGetValue(image, out var named))
             {
-                // An entry over several of the changed images is looked at once for each.
-                _heapVisitedEntries.AddRange(named);
+                foreach (var entry in named)
+                {
+                    List(entry);
+                }
             }
         }
 
         _heapChangedImages.Clear();
-        return true;
+        if (_heapSetChanges.Count != 0)
+        {
+            HeapSetPasses++;
+            var before = _heapVisitedEntries.Count;
+            var changed = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_heapSetChanges);
+            var low = changed[0].Start;
+            var high = changed[^1].End;
+            var stamps = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(entries.StampRanges);
+            for (var position = 0; position < stamps.Length; position++)
+            {
+                var (start, end) = stamps[position];
+                if (start < high && low < end && OverlapsSorted(changed, start, end))
+                {
+                    List(entries.Entries[position]);
+                }
+            }
+
+            HeapSetVisited += _heapVisitedEntries.Count - before;
+        }
+
+        return HeapFullPass.None;
+
+        void List(HeapEntry entry)
+        {
+            if (entry.Listing != listing)
+            {
+                entry.Listing = listing;
+                _heapVisitedEntries.Add(entry);
+            }
+        }
+    }
+
+    // Whether [start, end) meets one of the ranges, which are sorted by start and apart: only the last one that starts
+    // before the end can.
+    internal static bool OverlapsSorted(ReadOnlySpan<(ulong Start, ulong End)> ranges, ulong start, ulong end)
+    {
+        var low = 0;
+        var high = ranges.Length;
+        while (low < high)
+        {
+            var middle = (low + high) >>> 1;
+            if (ranges[middle].Start < end)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+
+        return low != 0 && ranges[low - 1].End > start;
+    }
+
+    // The bytes an image has to overlap for its coming or going to move the page versions of a stamp: the stamp's own,
+    // rounded outward to the pages those versions count (MetalImagePageOwners.StampPageBytes).
+    internal static (ulong Start, ulong End) StampReach(ulong address, ulong size)
+    {
+        var mask = MetalImagePageOwners.StampPageBytes - 1;
+        return (address & ~mask, address + size > ulong.MaxValue - mask ? ulong.MaxValue : (address + size + mask) & ~mask);
     }
 
     // Files a resolved entry in its view's index under every image its stamp depends on.
@@ -1238,6 +1463,7 @@ internal sealed partial class MetalRenderHost
         if (entry.Stamp is { } dependent)
         {
             entry.IndexedStamp = dependent;
+            owner.StampRanges[entry.OwnerPosition] = StampReach(dependent.RangeStart, dependent.RangeSize);
             owner.Named[dependent.Image] = owner.Named.GetValueOrDefault(dependent.Image) + 1;
             Add(owner, dependent.Image, entry);
             foreach (var other in dependent.Others ?? [])
@@ -1273,6 +1499,7 @@ internal sealed partial class MetalRenderHost
         if (entry.IndexedStamp is { } stamp)
         {
             entry.IndexedStamp = null;
+            owner.StampRanges[entry.OwnerPosition] = default;
             if (owner.Named.TryGetValue(stamp.Image, out var names))
             {
                 if (names <= 1)
@@ -1435,6 +1662,8 @@ internal sealed partial class MetalRenderHost
         }
 
         PublishHeapImage(entry, resourceId);
+        NoteHeapEntryResolution(entry,
+            retriable: !entry.Resolved && entry.Failure != HeapFailure.Permanent && numericClass != ImageNumericClass.Unsupported);
         // An element only the record scan made that resolves to no image is dropped: no shader asked for it, and a shader
         // that reads the record marks it again.
         if (!entry.Resolved && IsScanOnly(entry))

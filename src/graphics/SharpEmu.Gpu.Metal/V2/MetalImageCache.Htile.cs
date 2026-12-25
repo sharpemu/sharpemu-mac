@@ -88,7 +88,7 @@ internal sealed partial class MetalImageCache
         {
             // A read binding memoised over the words found nothing to publish (MetalRenderHost.ReadBindingMemo): it takes
             // the full chain again, which publishes them.
-            Interlocked.Increment(ref _imageSetVersion);
+            NoteImageSetMoved();
         }
     }
 

@@ -1,0 +1,310 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using SharpEmu.Gpu.Metal.V2;
+using Xunit;
+
+namespace SharpEmu.Gpu.Metal.Tests.Scenes;
+
+/// <summary>
+/// What a view's upkeep leaves out (MetalRenderHost.HeapCompare.cs, MetalRenderHost.CollectChangedHeapEntries), and that
+/// no change is lost with it: each way a record or a texture can change under a held view, with the shortcut and without.
+/// </summary>
+public sealed partial class BindlessHeapSceneTests
+{
+    private static readonly int[] LowKeys = Enumerable.Range(0, Lanes).Select(lane => lane % 4).ToArray();
+    private static readonly int[] HighKeys = Enumerable.Range(0, Lanes).Select(lane => 4 + lane % 4).ToArray();
+
+    // A view of records of 4 textures, read through records 0 to 3 until it holds their elements.
+    private static Heap HeldLowRecords(SceneRig rig, bool oneCompare, int records = 8, bool ownPage = false)
+    {
+        rig.Host.HeapScanEnabled = true;
+        rig.Host.HeapEagerEnabled = false;
+        rig.Host.HeapOneCompareEnabled = oneCompare;
+        rig.Host.HeapOneCompareVerify = 1;
+        var heap = Build(rig, textures: 4, records, tableRecords: records, ownPage);
+        _ = Pass(rig, heap, LowKeys);
+        AssertPass(rig, heap, LowKeys, key => Expected(key), "held");
+        return heap;
+    }
+
+    private static void AssertPass(SceneRig rig, Heap heap, int[] keys, Func<int, float[]> expected, string what)
+    {
+        var result = Pass(rig, heap, keys);
+        for (var lane = 0; lane < Lanes; lane++)
+        {
+            AssertTexel(result[lane], expected(keys[lane]), $"{what}: lane {lane} key {keys[lane]}");
+        }
+    }
+
+    // A held record and one no shader has read yet are written, by the CPU before a submission and by the stream inside
+    // one: each is read by the next dispatch, whether one compare looks for them or two.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ARewrittenRecordIsReadByTheNextDispatchWithOneCompareOrTwo(bool oneCompare)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var heap = HeldLowRecords(rig, oneCompare);
+        var compares = rig.Host.HeapCompares;
+        for (var pass = 0; pass < 3; pass++)
+        {
+            AssertPass(rig, heap, LowKeys, key => Expected(key), "unchanged");
+        }
+
+        // Nothing changed: the one compare found nothing, and nothing was resolved again.
+        Assert.Equal(oneCompare, rig.Host.HeapCompares > compares);
+        Assert.Equal(0, rig.Host.HeapComparesChanged);
+
+        WriteRecord(rig, heap, 1, 3);
+        WriteRecord(rig, heap, 6, 0);
+        AssertPass(rig, heap, LowKeys, key => Expected(key == 1 ? 3 : key), "held record written");
+        AssertPass(rig, heap, HighKeys, key => key == 6 ? Expected(0) : Zero, "record written before any read");
+
+        // The stream writes record 2 between two dispatches of one submission.
+        var address = heap.Table + 2 * RecordBytes;
+        var words = Descriptors.Texture(heap.Textures[0], Rgba8, 1, 1, type: Type2DArray, depthOrLastLayer: 1);
+        rig.Memory.Write<uint>(heap.Output, new uint[Lanes * 4]);
+        rig.Memory.Write<uint>(heap.Output + KeyOffset, LowKeys.Select(key => (uint)key << 4).ToArray());
+        uint[] userData = [Descriptors.Lo(heap.Block), Descriptors.Hi(heap.Block)];
+        var stream = rig.Dispatch(new ScenePm4(), Program, userData, 1, threadsX: Lanes);
+        stream.Packet(ScenePm4.OpWriteData, [1u << 8, (uint)address, (uint)(address >> 32), .. words]);
+        rig.Submit(rig.Dispatch(stream, Program, userData, 1, threadsX: Lanes));
+        var result = rig.Read<float>(heap.Output, Lanes * 4);
+        for (var lane = 0; lane < Lanes; lane++)
+        {
+            AssertTexel(result.AsSpan(lane * 4, 4).ToArray(), Expected(LowKeys[lane] switch { 1 => 3, 2 => 0, var key => key }), $"stream write: lane {lane}");
+        }
+
+        AssertPass(rig, heap, LowKeys, key => Expected(key switch { 1 => 3, 2 => 0, _ => key }), "after the stream write");
+        Assert.Equal(0, rig.Host.HeapCompareMissed);
+        Assert.Empty(rig.Fatals);
+    }
+
+    // The guest writes a record, a shader's mark makes its entry from the new words, and the guest writes the old words
+    // back before the next compare: the scan's copy never changed, and the entry's words are not the record's any more.
+    // The entry is compared on its own. When it is forgotten instead, the verify mode finds it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnEntryMadeFromWordsTheScanNeverSawTakesTheRecordAsItIs(bool forgotten)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        // Without the epoch a view is compared every 16 submissions, which leaves room for the writes between two compares.
+        rig.Host.HeapEpochEnabled = false;
+        rig.Host.HeapForgetsUnsyncedForTest = forgotten;
+        var heap = HeldLowRecords(rig, oneCompare: true);
+        _ = Pass(rig, heap, HighKeys);
+        WriteRecord(rig, heap, 5, 3);
+        AssertPass(rig, heap, HighKeys, key => Expected(key == 5 ? 3 : key % 4), "the entry read the new words");
+        WriteRecord(rig, heap, 5, 1);
+        var compares = rig.Host.HeapCompares;
+        for (var pass = 0; pass < 20; pass++)
+        {
+            _ = Pass(rig, heap, LowKeys);
+        }
+
+        Assert.True(rig.Host.HeapCompares > compares, "the view was compared again");
+        Assert.Equal(0, rig.Host.HeapComparesChanged);
+        AssertPass(rig, heap, HighKeys, key => Expected(key % 4), "the old words again");
+        Assert.Equal(forgotten ? 1 : 0, rig.Host.HeapCompareMissed);
+        Assert.Equal(!forgotten, rig.Host.HeapEntriesResynced > 0);
+    }
+
+    // A record names a texture whose memory is not mapped yet: it reads null, and reads the texture once the memory is
+    // mapped, although the record itself never changes.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ARecordWhoseTextureIsMappedLaterIsReadThenWithoutAWrite(bool oneCompare)
+    {
+        using var rig = CreateRig(ownMemory: true);
+        if (rig is null) return;
+        rig.Host.HeapScanEnabled = true;
+        rig.Host.HeapOneCompareEnabled = oneCompare;
+        rig.Host.HeapOneCompareVerify = 1;
+        var heap = Build(rig, textures: 4, records: 8, tableRecords: 8);
+        rig.UnmapRange(heap.Textures[2], TextureBytes);
+        _ = Pass(rig, heap, LowKeys);
+        for (var pass = 0; pass < 3; pass++)
+        {
+            AssertPass(rig, heap, LowKeys, key => key == 2 ? Zero : Expected(key), "unmapped");
+        }
+
+        rig.MapRange(heap.Textures[2], TextureBytes);
+        rig.WriteGuest(heap.Textures[2], System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(Enumerable.Repeat(Colour(2), TextureBytes / 4).ToArray()));
+        AssertPass(rig, heap, LowKeys, key => Expected(key), "mapped");
+        Assert.Equal(0, rig.Host.HeapCompareMissed);
+        Assert.Empty(rig.Fatals);
+    }
+
+    // An image that comes elsewhere in the frame has a pass look at no entry of the view; one over a texture of the view
+    // has it look at that texture's entries, and every entry keeps reading what its record names.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnImageThatComesOverAHeapTextureIsNoticedAndOneElsewhereCostsNothing(bool setRanges)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.HeapSetRangesEnabled = setRanges;
+        rig.Host.HeapPartialVerify = 1;
+        var heap = HeldLowRecords(rig, oneCompare: true);
+        // A longer table: one as long would take the first one's run over.
+        var other = HeldLowRecords(rig, oneCompare: true, records: 16);
+        AssertPass(rig, heap, LowKeys, key => Expected(key), "both held");
+        var fullBySet = rig.Host.HeapFullBy[(int)MetalRenderHost.HeapFullPass.ImageSet];
+
+        // The other view's records name new textures: their images come while the first view is not read.
+        var visited = rig.Host.HeapSetVisited;
+        var fresh = Build(rig, textures: 4, records: 8, tableRecords: 8);
+        for (var record = 0; record < 4; record++)
+        {
+            rig.Memory.Write<uint>(other.Table + (ulong)record * RecordBytes,
+                Descriptors.Texture(fresh.Textures[record], Rgba8, 1, 1, type: Type2DArray, depthOrLastLayer: 1));
+        }
+
+        AssertPass(rig, other, LowKeys, key => Expected(key), "new textures elsewhere");
+        var passes = rig.Host.HeapSetPasses;
+        var visitedElsewhere = rig.Host.HeapSetVisited - visited;
+        AssertPass(rig, heap, LowKeys, key => Expected(key), "after images came elsewhere");
+        Assert.Equal(setRanges, rig.Host.HeapSetPasses > passes);
+        Assert.Equal(visitedElsewhere, rig.Host.HeapSetVisited - visited);
+        Assert.Equal(setRanges, rig.Host.HeapFullBy[(int)MetalRenderHost.HeapFullPass.ImageSet] == fullBySet);
+
+        // Records of the other view name the first one's textures as larger ones: images of another shape over the same
+        // bytes, which replace or join those the first view holds.
+        for (var record = 0; record < 4; record++)
+        {
+            rig.Memory.Write<uint>(other.Table + (ulong)record * RecordBytes,
+                Descriptors.Texture(heap.Textures[record], Rgba8, 4, 4, type: Type2DArray, depthOrLastLayer: 1));
+        }
+
+        for (var pass = 0; pass < 3; pass++)
+        {
+            AssertPass(rig, other, LowKeys, key => Expected(key), $"larger textures over the same bytes, pass {pass}");
+            AssertPass(rig, heap, LowKeys, key => Expected(key), $"the first view's textures again, pass {pass}");
+        }
+
+        Assert.Equal(setRanges, rig.Host.HeapSetVisited > visited + visitedElsewhere);
+        Assert.Equal(0, rig.Host.HeapPartialMissed);
+        Assert.Equal(0, rig.Host.HeapCompareMissed);
+        Assert.Empty(rig.Fatals);
+    }
+
+    public enum BesideChange
+    {
+        Changed,
+        Removed,
+        RemovedAndMadeAgain,
+    }
+
+    // Another image lies over part of a heap texture's bytes, and the texture's entry stands as long as that one stays as
+    // it was. It is written, dropped, or dropped and made again, while the texture's own image stays: the next pass looks
+    // the entry up again. asThePassBegins: a guest thread does it after the pass has seen that it has to look and before
+    // it holds the cache's lock.
+    [Theory]
+    [InlineData(BesideChange.Changed, false, true)]
+    [InlineData(BesideChange.Changed, true, true)]
+    [InlineData(BesideChange.Removed, false, true)]
+    [InlineData(BesideChange.Removed, true, true)]
+    [InlineData(BesideChange.RemovedAndMadeAgain, false, true)]
+    [InlineData(BesideChange.RemovedAndMadeAgain, true, true)]
+    [InlineData(BesideChange.Changed, true, false)]
+    [InlineData(BesideChange.RemovedAndMadeAgain, true, false)]
+    public void AnImageBesideAHeapTextureThatChangesOrGoesIsNoticed(BesideChange change, bool asThePassBegins, bool setRanges)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.HeapSetRangesEnabled = setRanges;
+        rig.Host.HeapPartialVerify = 1;
+        rig.Host.HeapEagerEnabled = false;
+        var heap = Build(rig, textures: 4, records: 8, tableRecords: 8);
+        for (var record = 0; record < 8; record++)
+        {
+            rig.Memory.Write<uint>(heap.Table + (ulong)record * RecordBytes,
+                Descriptors.Texture(heap.Textures[record % 4], Rgba8, 64, 12, type: Type2DArray, depthOrLastLayer: 0));
+        }
+
+        _ = Pass(rig, heap, LowKeys);
+        AssertPass(rig, heap, LowKeys, key => Expected(key), "held");
+        var element = Assert.Single(rig.Host.HeapImageViews.Regions).View.First + 1;
+        Assert.Equal([0], rig.Host.HeapStampOthersForTest(element));
+
+        var cache = rig.Host.ImageCache;
+        var beside = Make();
+        AssertPass(rig, heap, LowKeys, key => Expected(key), "with another image beside it");
+        Assert.Equal([1], rig.Host.HeapStampOthersForTest(element));
+        AssertPass(rig, heap, LowKeys, key => Expected(key), "settled");
+        var own = cache.FindImage(ref RequestOf(1, 0, 64, 12)[0]);
+        var stale = rig.Host.HeapStale;
+        AssertPass(rig, heap, LowKeys, key => Expected(key), "nothing changed");
+        Assert.Equal(stale, rig.Host.HeapStale);
+
+        if (asThePassBegins)
+        {
+            // A pass has to begin for something: the first texture's image moves.
+            cache.GetImage(cache.FindImage(ref RequestOf(0, 0, 64, 12)[0])).NoteContentChanged();
+            cache.Epochs.NoteBindingChanged();
+            rig.Host.HeapPassStartsForTest = () =>
+            {
+                rig.Host.HeapPassStartsForTest = null;
+                Change();
+            };
+        }
+        else
+        {
+            Change();
+        }
+
+        AssertPass(rig, heap, LowKeys, key => Expected(key), $"{change}");
+        Assert.Null(rig.Host.HeapPassStartsForTest);
+        Assert.Equal(0, rig.Host.HeapPartialMissed);
+        Assert.True(rig.Host.HeapStale > stale, "the entry was looked up again");
+        Assert.Equal([change == BesideChange.Removed ? 0 : 1], rig.Host.HeapStampOthersForTest(element));
+        Assert.Equal(own, cache.FindImage(ref RequestOf(1, 0, 64, 12)[0]));
+        AssertPass(rig, heap, LowKeys, key => Expected(key), "after it");
+        Assert.Equal(0, rig.Host.HeapPartialMissed);
+        Assert.Empty(rig.Fatals);
+
+        SharpEmu.Libs.Gpu.Images.ImageRequest[] RequestOf(int texture, ulong offset, uint width, uint height) =>
+        [
+            SharpEmu.Libs.Gpu.Images.ImageRequestBuilders.Texture(
+                Descriptors.Texture(heap.Textures[texture] + offset, Rgba8, width, height, type: Type2DArray, depthOrLastLayer: 0),
+                new SharpEmu.Libs.Gpu.Images.ShaderImageShape(
+                    false, true, false, false, false, SharpEmu.Libs.Gpu.Images.TextureNumericClass.Float)).Request,
+        ];
+
+        // An image inside the second texture's bytes that is no level or layer of it: the cache keeps both.
+        SharpEmu.Libs.Gpu.Buffers.ResourceSlotIdentifier Make()
+        {
+            var request = RequestOf(1, 0x400, 20, 4);
+            var identifier = cache.FindImage(ref request[0]);
+            _ = cache.AcquireTextureView(identifier, in request[0]);
+            return identifier;
+        }
+
+        void Change()
+        {
+            if (change == BesideChange.Changed)
+            {
+                cache.GetImage(beside).NoteContentChanged();
+                cache.Epochs.NoteBindingChanged();
+                return;
+            }
+
+            using (cache.HoldForReacquire())
+            {
+                typeof(MetalImageCache).GetMethod("ReleaseImage", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                    .Invoke(cache, [beside, MetalImageReleaseCause.Budget]);
+            }
+
+            if (change == BesideChange.RemovedAndMadeAgain)
+            {
+                beside = Make();
+            }
+        }
+    }
+}
