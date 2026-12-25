@@ -59,9 +59,12 @@ public static partial class KernelMemoryCompatExports
         return -1;
     }
 
+    private static int MmapCore(CpuContext ctx, out ulong address) =>
+        NoteMemoryCall(ctx, "mmap", 6, MmapTransaction(ctx, out address), ctx[CpuRegister.Rdi]);
+
     // mmap(addr, len, prot, flags, fd, offset). Anonymous memory and file contents both land
     // in flexible memory; a file mapping is a copy, so MAP_SHARED stores never reach the file.
-    private static int MmapCore(CpuContext ctx, out ulong address)
+    private static int MmapTransaction(CpuContext ctx, out ulong address)
     {
         address = 0;
         var requested = ctx[CpuRegister.Rdi];

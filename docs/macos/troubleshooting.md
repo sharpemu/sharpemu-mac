@@ -69,6 +69,12 @@ usual causes; the log names the one that applies.
 `The game was stopped by an emulator failure`. The reason is in the GPU process's own
 log, `<log>.gpuhost.log` with `--log-file`.
 
+**The game stopped itself.** The log says `The game stopped itself with an error:` and names the
+call (`abort()`, `sceKernelDebugRaiseException(...)`) and the thread. The game found something it
+could not go on with. The cause is usually above that line: look for a `failed with 0x...` line of a
+memory call, which names the call, its arguments, what is mapped around the address and how
+much memory is left.
+
 **The game made no progress.** The stall watchdog ends the process when, for 20 seconds (scaled up when the
 machine's load average is high), the guest makes no import progress and the GPU
 side it may be waiting for does nothing either: no command-stream slice, draw,
