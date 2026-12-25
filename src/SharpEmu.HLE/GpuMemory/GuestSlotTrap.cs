@@ -67,6 +67,236 @@ public static class GuestSlotTrap
     private static readonly bool UniqueRips =
         string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_TRAP_UNIQUE_RIP"), "1", StringComparison.Ordinal);
 
+    // SHARPEMU_TRAP_SINGLE_STEP=1: a write fault on a watched page runs its instruction alone (the trap flag) and the
+    // page is protected again the moment that instruction retires, instead of after RearmDelay, so a page the title
+    // writes constantly still has every store to the slot reported. Rosetta 2 delivers the step as SIGTRAP
+    // (PosixFaultBridge). Stores other threads make to the page during that one instruction go unseen.
+    private static readonly bool SingleStep =
+        string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_TRAP_SINGLE_STEP"), "1", StringComparison.Ordinal);
+
+    // The block this thread released and is single-stepping through, plus one; zero when none.
+    [ThreadStatic]
+    private static int _steppingBlock;
+
+    // What the stepped instruction is judged by: the slot's bytes before it ran, and the machine state of its fault. A
+    // fault names the first byte the store touched, so a 16- or 32-byte store (or a copy loop) that starts below the
+    // slot and covers it never "hits" the slot by address; comparing the slot across the one instruction catches it.
+    [ThreadStatic]
+    private static byte[]? _stepBefore;
+
+    [ThreadStatic]
+    private static ulong[]? _stepRegisters;
+
+    [ThreadStatic]
+    private static ulong _stepRip;
+
+    [ThreadStatic]
+    private static ulong _stepFault;
+
+    private static long _stepChanges;
+    private static long _unattributedChanges;
+
+    /// <summary>True when the fault just resolved released a watched page for one instruction: the signal handler
+    /// sets the trap flag so <see cref="TryCompleteSingleStep"/> runs when it retires.</summary>
+    public static bool SingleStepRequested => _steppingBlock != 0;
+
+    /// <summary>Handles the single step after a released store: reports the instruction when it changed the slot,
+    /// then protects its page again. False when this thread was not stepping for the trap, in which case the trap
+    /// belongs to someone else.</summary>
+    public static bool TryCompleteSingleStep()
+    {
+        var block = _steppingBlock;
+        if (block == 0)
+        {
+            return false;
+        }
+
+        _steppingBlock = 0;
+        Interlocked.Increment(ref _stepsCompleted);
+        ReportIfStepChangedSlot(block - 1);
+        ArmBlock(block - 1);
+        return true;
+    }
+
+    private static unsafe void SnapshotSlotBeforeStep(int index)
+    {
+        var slot = Volatile.Read(ref BlockBases[index]) + SlotOffset;
+        var before = _stepBefore ??= new byte[WatchedBytes];
+        new ReadOnlySpan<byte>((void*)slot, before.Length).CopyTo(before);
+        var context = GuestFaultContext.Capture();
+        _stepRip = context.IsValid ? context.Rip : 0;
+        var registers = _stepRegisters ??= new ulong[GuestFaultContext.RegisterNames.Length];
+        if (context.IsValid && context.Registers is { } published)
+        {
+            published.AsSpan(0, Math.Min(published.Length, registers.Length)).CopyTo(registers);
+        }
+        else
+        {
+            registers.AsSpan().Clear();
+        }
+    }
+
+    private static unsafe void ReportIfStepChangedSlot(int index)
+    {
+        if (_stepBefore is not { } before)
+        {
+            return;
+        }
+
+        var slot = Volatile.Read(ref BlockBases[index]) + SlotOffset;
+        var after = new ReadOnlySpan<byte>((void*)slot, before.Length);
+        if (after.SequenceEqual(before))
+        {
+            return;
+        }
+
+        RememberSlot(after);
+        var count = Interlocked.Increment(ref _stepChanges);
+        if (count > MaxReports)
+        {
+            return;
+        }
+
+        var context = new GuestFaultContext.Snapshot(_stepRip, _stepRegisters, _stepRip != 0);
+        Console.Error.WriteLine(
+            $"[LOADER][WARN] slot_trap CHANGED slot=0x{slot:X16} {Convert.ToHexString(before)} -> " +
+            $"{Convert.ToHexString(after)} by rip=0x{_stepRip:X16} (fault 0x{_stepFault:X16}) code={context.DescribeCode()}");
+        Console.Error.WriteLine($"[LOADER][WARN] slot_trap registers {context.DescribeRegisters()}");
+        Console.Error.WriteLine($"[LOADER][WARN] slot_trap stack {DescribeStack(_stepRegisters)}");
+        Console.Error.Flush();
+    }
+
+    // How many bytes from the slot a step is judged by.
+    private static int WatchedBytes => (int)Math.Clamp(SlotBytes, 1UL, 64UL);
+
+    // The slot's last value the trap accounted for, so the guard thread can tell a change no trapped store made (a
+    // store from another thread while a page was released, a host-side write, or the GPU).
+    private static readonly byte[] LastSeen = new byte[64];
+    private static int _lastSeenValid;
+
+    private static void RememberSlot(ReadOnlySpan<byte> value)
+    {
+        lock (LastSeen)
+        {
+            value.CopyTo(LastSeen);
+            _lastSeenValid = 1;
+        }
+    }
+
+    private static unsafe void CheckUnattributedChange()
+    {
+        // A step in flight accounts for its own change when it retires.
+        if (Volatile.Read(ref _blockCount) == 0 || Volatile.Read(ref BlockBases[0]) is not (var baseAddress and not 0) ||
+            Interlocked.Read(ref _stepsStarted) != Interlocked.Read(ref _stepsCompleted))
+        {
+            return;
+        }
+
+        var current = new ReadOnlySpan<byte>((void*)(baseAddress + SlotOffset), WatchedBytes);
+        lock (LastSeen)
+        {
+            var seen = LastSeen.AsSpan(0, current.Length);
+            if (_lastSeenValid != 0 && current.SequenceEqual(seen))
+            {
+                return;
+            }
+
+            var first = _lastSeenValid == 0;
+            var previous = Convert.ToHexString(seen);
+            current.CopyTo(seen);
+            _lastSeenValid = 1;
+            if (!first && Interlocked.Increment(ref _unattributedChanges) <= MaxReports)
+            {
+                Console.Error.WriteLine(
+                    $"[LOADER][WARN] slot_trap changed WITHOUT a trapped store: slot=0x{baseAddress + SlotOffset:X16} " +
+                    $"{previous} -> {Convert.ToHexString(current)} (steps={Interlocked.Read(ref _stepsStarted)})");
+            }
+        }
+    }
+
+    // The call chain of a guest store: the qwords in up to StackScanBytes above RSP that are return addresses into the
+    // main executable's code (the bytes before them are a call). This runs in a signal handler, where a fault is fatal,
+    // so the stack is copied with mach_vm_read_overwrite (which fails instead of faulting on a page that is unmapped
+    // or not readable, like the guard above a thread's top frame), and only values inside the main executable's text
+    // segment, which is mapped whole, are tested for a call before them.
+    private const ulong StackScanBytes = 0x4000;
+
+    [ThreadStatic]
+    private static byte[]? _stackCopy;
+    private const ulong MainCodeStart = 0x8_0000_0000UL;
+    private const ulong MainCodeEnd = 0x8_08F6_0000UL;
+
+    [System.Runtime.InteropServices.DllImport("libSystem.dylib", EntryPoint = "task_self_trap")]
+    private static extern uint TaskSelfTrap();
+
+    [System.Runtime.InteropServices.DllImport("libSystem.dylib", EntryPoint = "mach_vm_read_overwrite")]
+    private static extern unsafe int MachVmReadOverwrite(uint task, ulong address, ulong size, void* data, ulong* outSize);
+
+    // Copies what is readable of [address, address + destination.Length) page by page; the bytes copied.
+    private static unsafe int SafeRead(ulong address, Span<byte> destination)
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return 0;
+        }
+
+        var task = TaskSelfTrap();
+        var done = 0;
+        while (done < destination.Length)
+        {
+            var at = address + (ulong)done;
+            var chunk = (int)Math.Min((ulong)(destination.Length - done), ((at | (PageBytes - 1)) + 1) - at);
+            ulong copied = 0;
+            fixed (byte* target = destination[done..])
+            {
+                if (MachVmReadOverwrite(task, at, (ulong)chunk, target, &copied) != 0 || copied != (ulong)chunk)
+                {
+                    break;
+                }
+            }
+
+            done += chunk;
+        }
+
+        return done;
+    }
+
+    private static unsafe bool FollowsACall(ulong returnAddress)
+    {
+        var code = (byte*)returnAddress;
+        return code[-5] == 0xE8 || // call rel32
+            (code[-2] == 0xFF && (code[-1] & 0x38) == 0x10) || // call r/m (register)
+            (code[-3] == 0xFF && (code[-2] & 0x38) == 0x10) || // call [reg+disp8]
+            (code[-6] == 0xFF && (code[-5] & 0x38) == 0x10) || // call [rip+disp32] / [reg+disp32]
+            (code[-7] == 0xFF && (code[-6] & 0x38) == 0x10); // call [reg+index+disp32]
+    }
+
+    private static string DescribeStack(ulong[]? registers)
+    {
+        if (registers is null || registers.Length <= 4 || registers[4] < 0x10000)
+        {
+            return "<unavailable>";
+        }
+
+        var rsp = registers[4] & ~7UL;
+        // Not stackalloc: the handler may run on a small alternate signal stack.
+        var stack = _stackCopy ??= new byte[StackScanBytes];
+        var read = SafeRead(rsp, stack) & ~7;
+        var qwords = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ulong>(stack.AsSpan(0, read));
+        var text = new System.Text.StringBuilder();
+        for (var index = 0; index < qwords.Length; index++)
+        {
+            var value = qwords[index];
+            if (value is >= MainCodeStart + 8 and < MainCodeEnd && FollowsACall(value))
+            {
+                text.Append(text.Length == 0 ? string.Empty : " ")
+                    .Append("+0x").Append((index * 8).ToString("X")).Append("=0x").Append(value.ToString("X"));
+            }
+        }
+
+        return text.Length == 0 ? $"<none in 0x{read:X} bytes>" : text.ToString();
+    }
+
     private static readonly ulong[] ReportedRips = new ulong[MaxReports];
     private static int _fixedAdopted;
 
@@ -76,6 +306,10 @@ public static class GuestSlotTrap
     private static readonly bool[] BlockArmed = new bool[MaxBlocks];
     private static int _blockCount;
     private static long _faults;
+    private static long _armRefusals;
+    private static long _stepsStarted;
+    private static long _stepsCompleted;
+    private static long _otherKindFaults;
     private static long _slotFaults;
     private static int _reports;
     private static long _rearmTicks;
@@ -202,6 +436,86 @@ public static class GuestSlotTrap
         }
         ArmBlock(index);
         EnsureRearmTimer();
+        EnsureArmGuard();
+    }
+
+    // With SingleStep the trap's own bookkeeping says a page is armed until a store releases it, but the watch counts
+    // are shared with the GPU page tracking, which can drop a watch with its own (a CPU write to a page the GPU used).
+    // A page the trap holds that has become writable is then taken back every millisecond, and the first time says so.
+    private static Thread? _armGuard;
+    private static int _armGuardRestores;
+
+    private static void EnsureArmGuard()
+    {
+        if (!SingleStep || _armGuard is not null)
+        {
+            return;
+        }
+
+        lock (BlockArmed)
+        {
+            if (_armGuard is not null)
+            {
+                return;
+            }
+
+            _armGuard = new Thread(() =>
+            {
+                var lastReport = Environment.TickCount64;
+                var lastFaults = -1L;
+                while (true)
+                {
+                    Thread.Sleep(1);
+                    CheckUnattributedChange();
+                    if (Environment.TickCount64 - lastReport >= 2000 && Faults != lastFaults)
+                    {
+                        lastReport = Environment.TickCount64;
+                        lastFaults = Faults;
+                        bool armed0;
+                        lock (BlockArmed) armed0 = BlockArmed[0];
+                        Console.Error.WriteLine(
+                            $"[LOADER][INFO] slot_trap stats faults={Faults} slot_faults={SlotFaults} steps={Interlocked.Read(ref _stepsStarted)}/" +
+                            $"{Interlocked.Read(ref _stepsCompleted)} armed0={armed0} restores={_armGuardRestores}");
+                    }
+
+                    var pages = GuestGpuMemoryHook.Current?.Pages;
+                    if (pages is null)
+                    {
+                        continue;
+                    }
+
+                    var count = Volatile.Read(ref _blockCount);
+                    for (var index = 0; index < count && index < MaxBlocks; index++)
+                    {
+                        var baseAddress = Volatile.Read(ref BlockBases[index]);
+                        if (baseAddress == 0)
+                        {
+                            continue;
+                        }
+
+                        var page = PageOfSlot(baseAddress, SlotOffset);
+                        lock (BlockArmed)
+                        {
+                            if (!BlockArmed[index] || !pages.Allows(page, FaultKind.Write))
+                            {
+                                continue;
+                            }
+
+                            pages.AddWatch(page, PageBytes, blockReads: false);
+                        }
+
+                        if (Interlocked.Increment(ref _armGuardRestores) is 1 or 100 or 10000)
+                        {
+                            Console.Error.WriteLine(
+                                $"[LOADER][WARN] slot_trap page 0x{page:X16} was writable while armed; protected again " +
+                                $"(restores={_armGuardRestores}).");
+                        }
+                    }
+                }
+            })
+            { IsBackground = true, Name = "SharpEmu slot trap guard" };
+            _armGuard.Start();
+        }
     }
 
     /// <summary>
@@ -211,7 +525,7 @@ public static class GuestSlotTrap
     /// </summary>
     public static bool TryHandleFault(FaultKind kind, ulong address)
     {
-        if (!Armed || kind != FaultKind.Write)
+        if (!Armed)
         {
             return false;
         }
@@ -220,6 +534,24 @@ public static class GuestSlotTrap
         if (index < 0)
         {
             return false;
+        }
+
+        // The trap only takes writes away, so a fault on a page it holds is a store whatever the access type says:
+        // under Rosetta 2 the page-fault error code is not always filled in, and a read-modify-write store then
+        // classifies as a read.
+        if (kind != FaultKind.Write)
+        {
+            bool armed;
+            lock (BlockArmed) armed = BlockArmed[index];
+            if (!armed)
+            {
+                return false;
+            }
+
+            if (Interlocked.Increment(ref _otherKindFaults) == 1)
+            {
+                Console.Error.WriteLine($"[LOADER][WARN] slot_trap took a {kind} fault on its page as a store (0x{address:X16}).");
+            }
         }
 
         Interlocked.Increment(ref _faults);
@@ -231,7 +563,20 @@ public static class GuestSlotTrap
 
         // A page the trap is not holding faulted for another watcher, which must resolve it:
         // claiming it here would retry a store that can never land.
-        return ReleaseBlock(index);
+        if (!ReleaseBlock(index, rearmLater: !SingleStep))
+        {
+            return false;
+        }
+
+        if (SingleStep)
+        {
+            _stepFault = address;
+            SnapshotSlotBeforeStep(index);
+            _steppingBlock = index + 1;
+            Interlocked.Increment(ref _stepsStarted);
+        }
+
+        return true;
     }
 
     /// <summary>Re-protects every page the trap released. Safe to call from any thread.</summary>
@@ -278,6 +623,7 @@ public static class GuestSlotTrap
             $"[LOADER][WARN] slot_trap HIT dest=0x{address:X16} slot=0x{SlotOffset:X} " +
             $"rip=0x{context.Rip:X16} code={context.DescribeCode()}");
         Console.Error.WriteLine($"[LOADER][WARN] slot_trap registers {context.DescribeRegisters()}");
+        Console.Error.WriteLine($"[LOADER][WARN] slot_trap stack {context.DescribeStackCodePointers()}");
         Console.Error.Flush();
     }
 
@@ -355,6 +701,12 @@ public static class GuestSlotTrap
             // and an unbalanced change of them is fatal.
             if (!PageGuardEnabled || BlockArmed[index] || !pages.Allows(page, FaultKind.Write))
             {
+                if (PageGuardEnabled && !BlockArmed[index] && Interlocked.Increment(ref _armRefusals) is 1 or 10 or 100 or 1000)
+                {
+                    Console.Error.WriteLine(
+                        $"[LOADER][WARN] slot_trap could not re-arm 0x{page:X16}: another watcher holds it (refusals={_armRefusals})");
+                }
+
                 return;
             }
 
@@ -363,7 +715,7 @@ public static class GuestSlotTrap
         }
     }
 
-    private static bool ReleaseBlock(int index)
+    private static bool ReleaseBlock(int index, bool rearmLater = true)
     {
         var pages = GuestGpuMemoryHook.Current?.Pages;
         var baseAddress = Volatile.Read(ref BlockBases[index]);
@@ -387,8 +739,12 @@ public static class GuestSlotTrap
                 pages.RemoveWatch(page, PageBytes, blockReads: false);
             }
         }
-        Volatile.Write(ref _rearmPending, 1);
-        Volatile.Write(ref _rearmTicks, Environment.TickCount64);
+        if (rearmLater)
+        {
+            Volatile.Write(ref _rearmPending, 1);
+            Volatile.Write(ref _rearmTicks, Environment.TickCount64);
+        }
+
         return true;
     }
 

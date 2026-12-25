@@ -1290,6 +1290,20 @@ public static partial class KernelMemoryCompatExports
 
         SharpEmu.HLE.GpuWriteRing.RecordHle(destination, (ulong)count, source, SharpEmu.HLE.GpuWriteRing.CopyKind, null);
         using var origin = SharpEmu.HLE.GpuMemory.GuestWriteOrigin.Enter(SharpEmu.HLE.GpuMemory.GuestWriteKind.Memcpy);
+        // A copy writes guest memory without a store the slot trap can fault on: name it when it covers the slot.
+        if (SharpEmu.HLE.GpuMemory.GuestSlotTrap.Armed && count > 0 &&
+            SharpEmu.HLE.GpuMemory.GuestSlotTrap.TryFindCoveredSlot(destination, (ulong)count, out var trappedSlot))
+        {
+            Span<byte> incoming = stackalloc byte[8];
+            var sourceSlot = source + (trappedSlot - destination);
+            var bytes = ctx.Memory.TryRead(sourceSlot, incoming) ? Convert.ToHexString(incoming) : "unreadable";
+            _ = ctx.TryReadUInt64(ctx[CpuRegister.Rsp], out var returnAddress);
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] slot_trap HLE memcpy over 0x{trappedSlot:X16}: dest=0x{destination:X16} " +
+                $"src=0x{source:X16} size=0x{count:X} bytes={bytes} caller=0x{returnAddress:X16} " +
+                $"rbx=0x{ctx[CpuRegister.Rbx]:X16} rbp=0x{ctx[CpuRegister.Rbp]:X16}");
+        }
+
         if (count > 0 && !ctx.Memory.TryCopy(destination, source, (ulong)count))
         {
             var payload = GC.AllocateUninitializedArray<byte>(count);

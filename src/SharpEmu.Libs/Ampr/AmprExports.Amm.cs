@@ -15,11 +15,12 @@ public static partial class AmprExports
 {
     // The AMM area lies inside the guest user range that the GPU trackers cover. A title sizes its own
     // allocator from the range it is given.
-    private const ulong AmmAreaStart = 0x80_0000_0000UL;
+    internal const ulong AmmAreaStart = 0x80_0000_0000UL;
     private const ulong AmmAreaEnd = 0xC0_0000_0000UL;
     // The multimap range follows the AMM range, 256 GiB then 32 GiB as on AnyPS5. The top of the user range
     // stays free for the title, which reserves fixed ranges there (0xF000000000 and up).
-    private const ulong AmmMultimapAreaEnd = 0xC8_0000_0000UL;
+    // Also where the macOS relocation of the blocked window starts (GuestVaHole), so the two never overlap.
+    internal const ulong AmmMultimapAreaEnd = 0xC8_0000_0000UL;
     private const ulong AmmPageSize = 0x4000;
     private const ulong AmmGiveGranularity = 0x20_0000;
     private const ulong AmmRecordSize = 0x20;
@@ -675,6 +676,9 @@ public static partial class AmprExports
             _ => KernelEinval,
         };
     }
+
+    // SHARPEMU_LOG_AMM=1 logs every AMM command as it runs (diagnostic).
+    private static readonly bool TraceAmm = Environment.GetEnvironmentVariable("SHARPEMU_LOG_AMM") == "1";
 
     private static int ExecuteAmmMapLocked(CpuContext ctx, AmmCommand command)
     {

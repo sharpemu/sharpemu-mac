@@ -99,6 +99,30 @@ public static class GuestFaultContext
             return false;
         }
 
+        /// <summary>The qwords in the first 0x200 bytes above RSP that point into the main executable's code (0x8_0000_0000
+        /// to 0x8_1000_0000), as candidate return addresses: the call chain of a native guest store.</summary>
+        public string DescribeStackCodePointers()
+        {
+            if (!IsValid || Registers is null || Registers.Length <= 4 ||
+                !GuestCodeReader.TryRead(Registers[4], 0x200, out var stack) || stack.Length < 8)
+            {
+                return "<unavailable>";
+            }
+
+            var text = new StringBuilder();
+            for (var offset = 0; offset + 8 <= stack.Length; offset += 8)
+            {
+                var value = BitConverter.ToUInt64(stack, offset);
+                if (value is >= 0x8_0000_0000UL and < 0x8_1000_0000UL)
+                {
+                    text.Append(text.Length == 0 ? string.Empty : " ")
+                        .Append("+0x").Append(offset.ToString("X")).Append("=0x").Append(value.ToString("X"));
+                }
+            }
+
+            return text.Length == 0 ? "<none>" : text.ToString();
+        }
+
         public string DescribeRegisters()
         {
             if (!IsValid || Registers is null)

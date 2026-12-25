@@ -15,7 +15,7 @@ namespace SharpEmu.Core.Loader;
 // sceKernelBatchMap would map fixed inside that window.
 //
 // The kernel-side memory calls already move any guest address inside the window by one shift
-// (GuestVaHole.Shift, 0x10_0000_0000 -> 0x80_0000_0000 unless SHARPEMU_VA_HOLE_BASE says otherwise),
+// (GuestVaHole.Shift, 0x10_0000_0000 -> 0xC8_0000_0000 unless SHARPEMU_VA_HOLE_BASE says otherwise),
 // so a title that uses the address it gets back needs nothing more. This patch is the other half of
 // the same scheme: where the loader finds a hardcoded base stored as an arena base, it moves the
 // base by that same shift in the code, so the title asks for the moved address itself and every

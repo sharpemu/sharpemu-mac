@@ -1,0 +1,193 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace SharpEmu.Libs.Kernel;
+
+public static partial class KernelMemoryCompatExports
+{
+    /// <summary>
+    /// Whether a GPU store could reach any byte of the range under the guest's own protections: a byte is out of every
+    /// shader's reach when its mapping lacks GPU write (ORBIS_PROT_GPU_WRITE; on hardware such a store faults) and no other
+    /// mapping of the same direct memory grants it. Answers true wherever it cannot tell: a byte no mapping covers, and
+    /// pooled memory (whose aliases this table does not index).
+    /// </summary>
+    public static bool MayGpuWrite(ulong address, ulong size)
+    {
+        if (size == 0)
+        {
+            return false;
+        }
+
+        lock (_memoryGate)
+        {
+            return MayGpuWriteLocked(address, size);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="RegionVersion"/> now: pass it to <see cref="MayGpuWriteSince"/> later to ask about every moment from
+    /// here on.
+    /// </summary>
+    public static long RegionVersion => Interlocked.Read(ref _regionVersion);
+
+    /// <summary>
+    /// Whether a GPU store could have reached any byte of the range at any time since <paramref name="version"/> (a
+    /// <see cref="RegionVersion"/>): false only when <see cref="MayGpuWrite"/> answers false now and no mapping over the
+    /// range, or over the direct memory behind it, has changed since then, so the protections that keep every shader
+    /// store out held all along. A GPU store recorded after <paramref name="version"/> with no known destination
+    /// therefore cannot have changed these bytes; on hardware it would have faulted.
+    /// </summary>
+    public static bool MayGpuWriteSince(ulong address, ulong size, long version)
+    {
+        if (size == 0)
+        {
+            return false;
+        }
+
+        lock (_memoryGate)
+        {
+            if (MayGpuWriteLocked(address, size))
+            {
+                return true;
+            }
+
+            var end = size > ulong.MaxValue - address ? ulong.MaxValue : address + size;
+            if (RegionChangedSinceLocked(version, address, end, direct: false))
+            {
+                return true;
+            }
+
+            // A direct alias elsewhere that granted GPU write and is gone now was journalled by its direct range.
+            foreach (var region in _mappedRegions.FromAddress(address))
+            {
+                if (region.Address >= end)
+                {
+                    break;
+                }
+
+                var regionEnd = region.Length > ulong.MaxValue - region.Address ? ulong.MaxValue : region.Address + region.Length;
+                if (regionEnd <= address || !region.IsDirect || region.IsReserved)
+                {
+                    continue;
+                }
+
+                var first = Math.Max(address, region.Address);
+                var last = Math.Min(end, regionEnd);
+                var directStart = region.DirectStart + (first - region.Address);
+                if (RegionChangedSinceLocked(version, directStart, directStart + (last - first), direct: true))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    // Every change to the mapping table, by guest range and (for direct memory) by direct range, numbered by
+    // _regionVersion; a ring of the newest RegionJournalSlots. Written under _memoryGate.
+    private const int RegionJournalSlots = 1 << 14;
+    private static readonly (long Version, ulong Start, ulong End, bool Direct)[] _regionJournal =
+        new (long, ulong, ulong, bool)[RegionJournalSlots];
+    private static long _regionVersion;
+
+    private static void NoteRegionChangeLocked(in MappedRegion region)
+    {
+        var end = region.Length > ulong.MaxValue - region.Address ? ulong.MaxValue : region.Address + region.Length;
+        AppendRegionChangeLocked(region.Address, end, direct: false);
+        if (region.IsDirect)
+        {
+            var directEnd = region.Length > ulong.MaxValue - region.DirectStart ? ulong.MaxValue : region.DirectStart + region.Length;
+            AppendRegionChangeLocked(region.DirectStart, directEnd, direct: true);
+        }
+    }
+
+    private static void NoteEveryRegionChangedLocked()
+    {
+        AppendRegionChangeLocked(0, ulong.MaxValue, direct: false);
+        AppendRegionChangeLocked(0, ulong.MaxValue, direct: true);
+    }
+
+    private static void AppendRegionChangeLocked(ulong start, ulong end, bool direct)
+    {
+        var version = Interlocked.Increment(ref _regionVersion);
+        _regionJournal[(int)(version & (RegionJournalSlots - 1))] = (version, start, end, direct);
+    }
+
+    // Whether a change journalled after version overlaps [start, end); true when the ring no longer holds them all.
+    private static bool RegionChangedSinceLocked(long version, ulong start, ulong end, bool direct)
+    {
+        var newest = _regionVersion;
+        if (newest - version >= RegionJournalSlots)
+        {
+            return true;
+        }
+
+        for (var at = version + 1; at <= newest; at++)
+        {
+            var entry = _regionJournal[(int)(at & (RegionJournalSlots - 1))];
+            if (entry.Direct == direct && entry.Start < end && start < entry.End)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MayGpuWriteLocked(ulong address, ulong size)
+    {
+        var end = size > ulong.MaxValue - address ? ulong.MaxValue : address + size;
+        {
+            var covered = address;
+            foreach (var region in _mappedRegions.FromAddress(address))
+            {
+                if (region.Address >= end)
+                {
+                    break;
+                }
+
+                var regionEnd = region.Length > ulong.MaxValue - region.Address ? ulong.MaxValue : region.Address + region.Length;
+                if (regionEnd <= covered)
+                {
+                    continue;
+                }
+
+                if (region.Address > covered)
+                {
+                    // A byte no mapping covers.
+                    return true;
+                }
+
+                if (!region.IsReserved)
+                {
+                    if ((region.Protection & OrbisProtGpuWrite) != 0 || region.IsPooled)
+                    {
+                        return true;
+                    }
+
+                    if (region.IsDirect)
+                    {
+                        var first = Math.Max(address, region.Address);
+                        var last = Math.Min(end, regionEnd);
+                        foreach (var alias in _mappedRegions.FindDirectOverlaps(region.DirectStart + (first - region.Address), last - first))
+                        {
+                            if (!alias.IsReserved && (alias.Protection & OrbisProtGpuWrite) != 0)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+
+                covered = regionEnd;
+                if (covered >= end)
+                {
+                    return false;
+                }
+            }
+
+            return covered < end;
+        }
+    }
+}
