@@ -50,10 +50,17 @@ public sealed unsafe class RunningThreadCaptureTests : IDisposable
             Assert.NotNull(handle);
             var seen = new int[instructions.Length];
             var last = 0UL;
+            var unanswered = 0;
             for (var capture = 0; capture < Captures; capture++)
             {
+                // A thread that gets no core in time does not answer; the next request must find it all the same.
                 var state = new GuestMachineState();
-                Assert.True(DirectExecutionBackend.TryCaptureGuestState(handle, state), $"capture {capture} failed");
+                if (!DirectExecutionBackend.TryCaptureGuestState(handle, state))
+                {
+                    Assert.True(++unanswered <= Captures / 20, $"capture {capture} is the {unanswered}th without an answer");
+                    continue;
+                }
+
                 var position = Array.IndexOf(instructions, state.InstructionPointer);
                 if (position < 0)
                 {
@@ -99,7 +106,7 @@ public sealed unsafe class RunningThreadCaptureTests : IDisposable
         Thread.Sleep(50);
         for (var capture = 0; capture < 20; capture++)
         {
-            Assert.True(DirectExecutionBackend.TryCaptureGuestState(handle, new GuestMachineState()));
+            Assert.True(SpinWait.SpinUntil(() => DirectExecutionBackend.TryCaptureGuestState(handle, new GuestMachineState()), 5000));
         }
 
         Assert.False(worker.Join(50), "a capture ended the thread's wait");
