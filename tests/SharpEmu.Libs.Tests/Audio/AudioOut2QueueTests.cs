@@ -29,8 +29,12 @@ public sealed partial class AudioOut2QueueTests : IDisposable
     private const uint Blocking = 1;
     private const uint NonBlocking = 0;
 
-    // 0x4000 samples at 48 kHz: a grain lasts 341 ms, so a push that waits for one is unmistakable.
+    // 0x4000 samples at 48 kHz: a grain lasts 341 ms.
     private const uint LongGrain = 0x4000;
+
+    // 0x100000 samples: a grain lasts 21.8 s, so a push that waits for one is told from one a loaded machine delays.
+    private const uint UnmistakableGrain = 0x100000;
+    private const int NoWaitMilliseconds = 10_000;
 
     private const int MemorySize = 0x20000;
 
@@ -48,7 +52,7 @@ public sealed partial class AudioOut2QueueTests : IDisposable
     [Fact]
     public void ANonBlockingPushIntoAFullQueueReturnsAtOnce()
     {
-        var context = CreateContext(queueDepth: 2, grainSamples: LongGrain);
+        var context = CreateContext(queueDepth: 2, grainSamples: UnmistakableGrain);
 
         var stopwatch = Stopwatch.StartNew();
         for (var i = 0; i < 6; i++)
@@ -56,14 +60,14 @@ public sealed partial class AudioOut2QueueTests : IDisposable
             Assert.Equal(0, Push(context, NonBlocking));
         }
 
-        Assert.True(stopwatch.ElapsedMilliseconds < 150, $"pushes took {stopwatch.ElapsedMilliseconds} ms");
+        Assert.True(stopwatch.ElapsedMilliseconds < NoWaitMilliseconds, $"pushes took {stopwatch.ElapsedMilliseconds} ms");
         Assert.Equal((2u, 0u), GetQueueLevel(context));
     }
 
     [Fact]
     public void AdvanceThenANonBlockingPushFillsTheQueueWithoutWaiting()
     {
-        var context = CreateContext(queueDepth: 4, grainSamples: LongGrain);
+        var context = CreateContext(queueDepth: 4, grainSamples: UnmistakableGrain);
         Assert.Equal((0u, 4u), GetQueueLevel(context));
 
         var stopwatch = Stopwatch.StartNew();
@@ -82,7 +86,7 @@ public sealed partial class AudioOut2QueueTests : IDisposable
             Assert.Equal(0, Push(context, NonBlocking));
         }
 
-        Assert.True(stopwatch.ElapsedMilliseconds < 150, $"pushes took {stopwatch.ElapsedMilliseconds} ms");
+        Assert.True(stopwatch.ElapsedMilliseconds < NoWaitMilliseconds, $"pushes took {stopwatch.ElapsedMilliseconds} ms");
         Assert.Equal((4u, 0u), GetQueueLevel(context));
     }
 
