@@ -4,6 +4,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using SharpEmu.HLE;
 
 namespace SharpEmu.Core.Cpu.Native;
 
@@ -148,11 +149,7 @@ public sealed partial class DirectExecutionBackend
 		Console.Error.Write(report.ToString());
 	}
 
-	private static string DescribeImport(string nid)
-	{
-		var name = DescribeUnresolvedImport(nid);
-		return name == "?" ? nid : name;
-	}
+	private static string DescribeImport(string nid) => Aerolib.Instance.TryGetName(nid, out var name) ? name : nid;
 
 	/// <summary>The return address of the frame at <paramref name="frame"/>, or 0 where there is no readable frame.</summary>
 	private static ulong ReadGuestReturnAddress(ulong frame) =>
