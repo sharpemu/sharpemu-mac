@@ -50,6 +50,7 @@ internal static partial class RegisterWriters
         {
             PrimitiveGroupSize = (ushort)RegisterField.Get(value, 0, 0x1FF),
             VertexGroupSize = (ushort)RegisterField.Get(value, 9, 0x1FF),
+            BreakWaveAtEndOfInstance = RegisterField.Bit(value, 18),
         };
         indirect[ParameterOversubscription] = IgnoreEntry;
         indirect[GeUserVgprEn] = static (banks, _, value) => banks.UserConfig.GeometryEngineUserVectorEnable = new GeometryEngineUserVectorEnableRegisters

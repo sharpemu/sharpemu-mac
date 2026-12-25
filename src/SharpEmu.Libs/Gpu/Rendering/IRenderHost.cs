@@ -124,7 +124,9 @@ public readonly record struct DynamicDrawState(
     float PointWidth = 1f,
     float PointHeight = 1f,
     float PointSizeMin = 0f,
-    float PointSizeMax = 8191.875f);
+    float PointSizeMax = 8191.875f,
+    // GE_CNTL's break at the end of an instance: a mesh workgroup holds vertices of one instance only.
+    bool BreakMeshAtInstance = false);
 
 // The host-side descriptors of one shader stage, prepared before the draw or dispatch records.
 public interface IPreparedBindings

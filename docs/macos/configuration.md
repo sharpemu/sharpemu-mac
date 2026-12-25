@@ -148,6 +148,7 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_METAL_MESHLETS` | on | `0` disables the meshlet cache. |
 | `SHARPEMU_METAL_V2_INDIRECT_MESHLETS` | on | A primitive-shader draw whose counts the GPU writes runs cached meshlets when its record names the index range it named last. `0` launches it as whole triangles, three vertices each. The performance line counts them as `indirect_meshlets`. |
 | `SHARPEMU_METAL_V2_LAUNCH_IN_PASS` | on | The launch of a primitive-shader draw or rectangle list whose counts the GPU writes is written inside the draw's render pass, by a point draw without rasterization that the later such draws of the pass add theirs to, so none of them ends the pass. `0` writes launches in compute encoders ahead of the pass, up to 32 predicted ones at a time, and ends the pass for a draw that was not predicted (`end_indirect`). The performance line counts the point draws and their launches as `indirect_in_pass=draws/launches`. A live switch. |
+| `SHARPEMU_PACK_MESH_INSTANCES` | on | Instances of a primitive-shader draw that need at most half of a mesh threadgroup share one, as many as fit, as the console's geometry engine packs them: a draw of many small meshes launches a fraction of the threadgroups. A draw whose GE_CNTL asks for a break at every instance keeps one instance per threadgroup. `0` gives every instance threadgroups of its own. A live switch on Metal; the Vulkan backend reads it at start. |
 | `SHARPEMU_METAL_V2_BINARY_ARCHIVE` | on | `0` disables the on-disk library and pipeline archives. |
 | `SHARPEMU_METAL_V2_BINARY_ARCHIVE_BUDGET_MB` | `8192` | Size bound of the archives on disk. |
 | `SHARPEMU_TRANSLATION_CACHE` | on | `0` stops keeping translated shaders on disk. By default each translation (MSL and its reflection) is kept in `pipeline_cache/<title ID>/metal-v2/translations`, up to 8 GiB per game, and a later session of the same build takes it from there instead of translating the program again. A new build, translator switch, device or OS uses a new folder. |
@@ -504,6 +505,7 @@ its subscribers reset what depends on it there:
 | `SHARPEMU_DIRECT_DRAWS` | `0`, `1`, `verify` | Every recipe is dropped, so each arm of a comparison makes its own. On Vulkan it is read at start only. |
 | `SHARPEMU_METAL_V2_INDIRECT_MESHLETS` | `0`, `1` | None needed: decided when a launch is written, and a launch lasts for its render pass. |
 | `SHARPEMU_METAL_V2_LAUNCH_IN_PASS` | `0`, `1` | None needed: decided per draw, and a launch of either form is written for its own pass. |
+| `SHARPEMU_PACK_MESH_INSTANCES` | `0`, `1` | None needed: decided per draw, and for a launch whose counts the GPU writes when the launch is written. |
 | `SHARPEMU_METAL_V2_PROFILE_PASSES` | `0`, `1` | None needed: decided per encoder. Submissions recorded before it went off still print their lines. |
 | `SHARPEMU_DEVICE_COUNT_REFINED_RECIPROCAL` | `0`, `1` | None needed: the proofs of both kinds are kept, and which may serve is asked at every use. |
 | `SHARPEMU_METAL_V2_CAPTURE_COPIES` | `0`, `1` | None needed: decided as each copy is recorded. A copy kept before the switch still answers reads until it lands. |

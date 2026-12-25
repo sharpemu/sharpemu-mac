@@ -50,6 +50,9 @@ public static class MeshletBuilder
 
         public uint PrimitiveBase => VertexBase + (uint)VertexList.Count;
 
+        /// <summary>The counts word of the only meshlet's header, or 0 with none or several.</summary>
+        public uint SoleCounts => Headers.Count == 4 ? Headers[3] : 0;
+
         /// <summary>The number of words <see cref="CopyTo"/> writes.</summary>
         public int WordCount => Headers.Count + VertexList.Count + PrimitiveList.Count;
 
@@ -238,7 +241,9 @@ internal sealed class MetalMeshletCache
         Recurring,
     }
 
-    public readonly record struct Meshlets(nint Buffer, uint Count, uint VertexBase, uint PrimitiveBase);
+    /// <param name="SoleCounts">The header word of the vertex and primitive counts (Gen5MslMeshLaunch.InstancesPerMeshlet)
+    /// when the range is one meshlet, else 0.</param>
+    public readonly record struct Meshlets(nint Buffer, uint Count, uint VertexBase, uint PrimitiveBase, uint SoleCounts);
 
     private readonly record struct Key(
         ulong Address, uint IndexCount, bool Index32, uint MaxVertices, uint MaxPrimitives);
@@ -254,10 +259,13 @@ internal sealed class MetalMeshletCache
         public required uint Count;
         public required uint VertexBase;
         public required uint PrimitiveBase;
+        public required uint SoleCounts;
         public ulong ValidatedSerial;
         public ulong AheadSerial;
         public ulong LastUsedSerial;
         public ulong LastUsedTick;
+
+        public Meshlets Meshlets => new(Buffer, Count, VertexBase, PrimitiveBase, SoleCounts);
     }
 
     // The versions a key holds: content that cycles through a few index patterns at one range
@@ -412,7 +420,7 @@ internal sealed class MetalMeshletCache
             (validated.ValidatedSerial == submissionSerial || (ahead && validated.AheadSerial == submissionSerial)))
         {
             Touch(validated, submissionSerial);
-            meshlets = new Meshlets(validated.Buffer, validated.Count, validated.VertexBase, validated.PrimitiveBase);
+            meshlets = validated.Meshlets;
             _draws += ahead ? 0 : 1;
             _validationsSkipped++;
             return true;
@@ -454,7 +462,7 @@ internal sealed class MetalMeshletCache
                 slot.Validated = version;
                 Validate(version);
                 Touch(version, submissionSerial);
-                meshlets = new Meshlets(version.Buffer, version.Count, version.VertexBase, version.PrimitiveBase);
+                meshlets = version.Meshlets;
                 _draws += ahead ? 0 : 1;
                 return true;
             }
@@ -557,6 +565,7 @@ internal sealed class MetalMeshletCache
             Count = built.MeshletCount,
             VertexBase = built.VertexBase,
             PrimitiveBase = built.PrimitiveBase,
+            SoleCounts = built.SoleCounts,
         };
         Validate(entry);
         // MakeRoom may have evicted the key's last version, so the slot is looked up again.
@@ -580,7 +589,7 @@ internal sealed class MetalMeshletCache
         NoteBuild(key, hash, oldHash, submissionSerial);
         _builds++;
         _draws += ahead ? 0 : 1;
-        meshlets = new Meshlets(buffer, entry.Count, entry.VertexBase, entry.PrimitiveBase);
+        meshlets = entry.Meshlets;
         return true;
 
         void Validate(Entry validatedNow)

@@ -274,14 +274,22 @@ internal sealed unsafe class MetalPassRig : IDisposable
     /// <summary>One draw of a pipeline into these targets, as an executor records it; <paramref name="bind"/>
     /// binds what else the draw needs (vertex buffers, the stages a variant lookup reads) after the reset;
     /// <paramref name="indexed"/> draws six indices of the index buffer it binds, <paramref name="draw"/> whatever it records.
-    /// <paramref name="upcoming"/> is what the pass is told of the draw, its six vertices from zero when not given.</summary>
+    /// <paramref name="upcoming"/> is what the pass is told of the draw, its six vertices from zero when not given.
+    /// <paramref name="breakMeshAtInstance"/> is GE_CNTL's break at every instance.</summary>
     public void Draw(
         PipelineHandle pipeline, ReadOnlySpan<Target> targets, MetalRenderHost.MetalStageBindings? stage = null,
         Action<MetalRenderHost>? bind = null, uint layers = 1, bool indexed = false, Action<IRenderHost>? draw = null,
-        UpcomingDraw? upcoming = null)
+        UpcomingDraw? upcoming = null, bool breakMeshAtInstance = false)
     {
         var host = Host;
         host.ResetBindings();
+        var width = targets[0].Width;
+        var height = targets[0].Height;
+        // Before the launch of an indirect draw is prepared (bind), as the recorder sets it.
+        host.SetDynamicState(new DynamicDrawState(
+            0, 0, width, height, 0, 1, new ScissorRectangle(0, 0, (int)width, (int)height), 1,
+            0, 0, 0, 0, false, false, GpuCompareOp.Always, false, 0, 0, 0, false, 0, 1, false, default, default,
+            (uint)targets.Length, 0xFF, BreakMeshAtInstance: breakMeshAtInstance));
         bind?.Invoke(host);
         if (stage is { Program.UsesDeviceAddresses: true })
         {
@@ -313,12 +321,6 @@ internal sealed unsafe class MetalPassRig : IDisposable
         }
 
         host.NoteJoinStages(stage is null ? ReadOnlySpan<IPreparedBindings>.Empty : new IPreparedBindings[] { stage });
-        var width = targets[0].Width;
-        var height = targets[0].Height;
-        host.SetDynamicState(new DynamicDrawState(
-            0, 0, width, height, 0, 1, new ScissorRectangle(0, 0, (int)width, (int)height), 1,
-            0, 0, 0, 0, false, false, GpuCompareOp.Always, false, 0, 0, 0, false, 0, 1, false, default, default,
-            (uint)targets.Length, 0xFF));
         host.NoteUpcomingDraw(in pipeline, upcoming ?? new UpcomingDraw(6, 0));
         host.BeginRendering(in state);
         host.BindPipeline(GpuBindPoint.Graphics, pipeline);
