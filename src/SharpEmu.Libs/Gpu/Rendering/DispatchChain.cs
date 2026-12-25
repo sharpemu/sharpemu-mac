@@ -272,7 +272,7 @@ internal sealed class DispatchChain
         : Overlaps(_recordImageWritten, _groupImageWritten) && !OverlapWritesApart ? OverlapCause.ImageWriteAfterWrite
         : OverlapCause.None;
 
-    // SHARPEMU_DISPATCH_OVERLAP_SAME_PROGRAM (live, off by default): whether this dispatch only repeats what the group runs. What
+    // SHARPEMU_DISPATCH_OVERLAP_SAME_PROGRAM (live, on by default): whether this dispatch only repeats what the group runs. What
     // the checks of KeepsOverlap guard against is a dependency the console's timing hides, a short producer that is done
     // before its consumer starts. Repeats of one program take the same time each, so on the console the next one starts
     // while the one before still runs, and a guest that needed their order would have had to ask for it. That holds

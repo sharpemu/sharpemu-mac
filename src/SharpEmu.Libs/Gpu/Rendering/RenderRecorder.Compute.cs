@@ -428,6 +428,7 @@ internal sealed partial class RenderRecorder
             var shader = record.ShaderAddress;
             RenderExecutor.TraceFrameDispatch(_host, record.HasStorageWrites ? "dispatched-writes" : "dispatched", shader, program.Hash,
                 record.GroupsX, record.GroupsY, record.GroupsZ, record.IndirectArgumentsAddress);
+            FrameAccessTrace.Dispatch(_host, in stage, record.MayOverlap);
             TraceRangeWriters(input.Stage, program.Hash, record.GroupsX, record.GroupsY, record.GroupsZ);
             _host.BeginCheckedDispatch();
             _host.BindPipeline(GpuBindPoint.Compute, in pipeline);
@@ -590,6 +591,7 @@ internal sealed partial class RenderRecorder
         var (groupsX, groupsY, groupsZ) = DeviceGroups(input, record);
         RenderExecutor.TraceFrameDispatch(_host, record.HasStorageWrites ? "dispatched-writes" : "dispatched", record.ShaderAddress, stage.Program!.Hash,
             record.GroupsX, record.GroupsY, record.GroupsZ, record.IndirectArgumentsAddress);
+        FrameAccessTrace.Dispatch(_host, in stage, record.MayOverlap);
         _host.BeginCheckedDispatch();
         _host.BindPipeline(GpuBindPoint.Compute, in pipeline);
         _host.NextDispatchMayOverlap = chain.KeepsOverlap(record.MayOverlap);

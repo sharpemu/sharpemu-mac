@@ -285,7 +285,7 @@ public static class LiveSwitches
     public static readonly LiveSwitch OverlapProgramOrder = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_PROGRAM_ORDER"));
 
     // A dispatch with no wait before it runs beside earlier ones of its own program, whatever they share or hide.
-    public static readonly LiveSwitch OverlapSameProgram = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_SAME_PROGRAM", unset: 0));
+    public static readonly LiveSwitch OverlapSameProgram = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_SAME_PROGRAM"));
 
     // A dispatch is ordered against writes anywhere a pointer with an unproven offset can reach, not only in the 16 MiB
     // the planner gives it (DispatchChain.KeepsOverlap).
@@ -304,6 +304,9 @@ public static class LiveSwitches
     // The launch of a mesh draw or rectangle list whose counts the GPU writes is written inside the draw's render pass, not in a
     // compute encoder ahead of it (MetalRenderHost.LaunchInPass.cs).
     public static readonly LiveSwitch LaunchInPass = Add(Flag("SHARPEMU_METAL_V2_LAUNCH_IN_PASS"));
+
+    // A host read of what a command-processor copy still has to write takes the copy's bytes (MetalRenderHost.CopyReads.cs).
+    public static readonly LiveSwitch CaptureCopies = Add(Flag("SHARPEMU_METAL_V2_CAPTURE_COPIES"));
 
     // GPU time of every encoder, one line each (MetalRenderHost.PassProfile.cs): on for a few seconds of a long run.
     public static readonly LiveSwitch ProfilePasses = Add(Flag("SHARPEMU_METAL_V2_PROFILE_PASSES", unset: 0));
