@@ -264,7 +264,10 @@ public sealed unsafe class IdleLoopTests : IDisposable
     // The whole way: a thread that polls for work takes up a core, is found, proven to wait and put to sleep, and still
     // does every piece of work it is given.
     [NativeX64Fact]
-    public void TheMonitorPutsAPollingThreadToSleepAndItStillTakesWork()
+    public Task TheMonitorPutsAPollingThreadToSleepAndItStillTakesWork() => BlockedWindowExecutionTests.WithFaultHandler(
+        typeof(IdleLoopTests), nameof(TheMonitorPutsAPollingThreadToSleepAndItStillTakesWork), PutAPollingThreadToSleep);
+
+    private void PutAPollingThreadToSleep()
     {
         Assert.True(IdleWaitHooks.IsSupported);
         const int stopOffset = 32;
@@ -356,50 +359,86 @@ public sealed unsafe class IdleLoopTests : IDisposable
         }
     }
 
-    // The code of one wait call changes under threads that run it all the time.
+    // The code of one wait call changes under threads that run it all the time. The displacements of its two targets differ
+    // in every byte, and each address that a mix of the two would call answers with a wrong number.
     [NativeX64Fact]
-    public void ACallChangesItsTargetUnderRunningThreads()
+    public Task ACallChangesItsTargetUnderRunningThreads() => BlockedWindowExecutionTests.WithFaultHandler(
+        typeof(IdleLoopTests), nameof(ACallChangesItsTargetUnderRunningThreads), ChangeACallUnderRunningThreads);
+
+    private void ChangeACallUnderRunningThreads()
     {
         const int stopOffset = 32;
         const int wrongOffset = 40;
-        var labels = Assemble(a =>
+        const int changes = 2000;
+        const uint near = 0x0000_0840, far = 0x0102_0330;
+        const uint landings = 0x0000_1000;
+        const uint regionBytes = 0x0104_0000;
+        var region = (byte*)HostMemory.Alloc(null, regionBytes, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_EXECUTE_READWRITE);
+        Assert.True(region != null);
+        Put(0, a =>
         {
             var again = a.CreateLabel();
-            var right = a.CreateLabel();
-            var call = a.CreateLabel();
-            var one = a.CreateLabel();
-            var two = a.CreateLabel();
+            var wrong = a.CreateLabel();
             a.mov(r9, (ulong)_data);
             a.Label(ref again);
             a.xor(eax, eax);
-            a.Label(ref call);
-            a.call(one);
+            a.mov(r11, rsp);
+            a.nop(5); // the call, put in below
             a.dec(eax);
             a.cmp(eax, 1);
-            a.jbe(right);
-            a.@lock.inc(__qword_ptr[r9 + wrongOffset]);
-            a.Label(ref right);
+            a.ja(wrong);
+            a.cmp(r11, rsp);
+            a.jne(wrong);
             a.cmp(__dword_ptr[r9 + stopOffset], 0);
             a.je(again);
             a.ret();
-            a.Label(ref one);
-            a.mov(eax, 1);
+            a.Label(ref wrong);
+            a.@lock.inc(__qword_ptr[r9 + wrongOffset]);
+            a.mov(rsp, r11);
+            a.cmp(__dword_ptr[r9 + stopOffset], 0);
+            a.je(again);
             a.ret();
-            a.Label(ref two);
-            a.mov(eax, 2);
-            a.ret();
-            return [call, one, two];
         });
-        var entry = (nint)_code;
+        var place = new ReadOnlySpan<byte>(region, 64).IndexOf((ReadOnlySpan<byte>)[0x0F, 0x1F, 0x44, 0x00, 0x00]);
+        Assert.True(place > 0);
+        var call = (ulong)region + (ulong)place;
+        // The displacement in one cache line, as IdleLoopProver.CanRedirect wants it.
+        Assert.Equal((call + 1) / 64, (call + 4) / 64);
+        var next = call + 5;
+        for (var mix = 0; mix < 16; mix++)
+        {
+            var displacement = 0u;
+            for (var index = 0; index < 4; index++) displacement |= ((mix >> index & 1) == 0 ? near : far) & (0xFFu << (index * 8));
+            var answer = mix switch { 0 => 1, 15 => 2, _ => 99 };
+            Put(next + displacement - (ulong)region, a =>
+            {
+                a.mov(eax, answer);
+                a.ret();
+            });
+        }
+
+        ulong[] targets = [next + near, next + far];
+        ulong[] landing = [(ulong)region + landings, (ulong)region + landings + 64];
+        for (var index = 0; index < targets.Length; index++)
+        {
+            var push = IdleWaitHooks.AssembleLanding(next);
+            var target = targets[index];
+            push.CopyTo(new Span<byte>((void*)landing[index], push.Length));
+            Put(landing[index] + (ulong)push.Length - (ulong)region, a => a.jmp(target));
+        }
+
+        *(uint*)(call + 1) = near;
+        *(byte*)call = 0xE8;
+        var entry = (nint)region;
         var threads = Enumerable.Range(0, 3).Select(_ => new Thread(() => ((delegate* unmanaged<void>)entry)())).ToArray();
         foreach (var thread in threads) thread.Start();
         try
         {
-            for (var change = 0; change < 500; change++)
+            for (var change = 0; change < changes; change++)
             {
-                var (from, to) = change % 2 == 0 ? (labels[1], labels[2]) : (labels[2], labels[1]);
-                Assert.True(DirectExecutionBackend.TryRedirectCall(labels[0], from, to, null));
-                Assert.False(DirectExecutionBackend.TryRedirectCall(labels[0], from, to, null));
+                var (from, to) = (change % 2, 1 - change % 2);
+                Assert.True(DirectExecutionBackend.TryRedirectCall(call, targets[from], targets[to], landing[to], null));
+                Assert.False(DirectExecutionBackend.TryRedirectCall(call, targets[from], targets[to], landing[to], null));
             }
         }
         finally
@@ -409,6 +448,44 @@ public sealed unsafe class IdleLoopTests : IDisposable
         }
 
         Assert.Equal(0, *(long*)(_data + wrongOffset));
+        HostMemory.Free(region, 0, HostMemory.MEM_RELEASE);
+
+        void Put(ulong offset, Action<Assembler> emit)
+        {
+            var a = new Assembler(64);
+            emit(a);
+            using var stream = new MemoryStream();
+            a.Assemble(new StreamCodeWriter(stream), (ulong)region + offset);
+            stream.ToArray().CopyTo(new Span<byte>(region + offset, (int)stream.Length));
+        }
+    }
+
+    [NativeX64Fact]
+    public void ALandingLeavesTheStackAndTheFlagsAsACallDoes()
+    {
+        const ulong returnAddress = 0x1234_5678_9ABC_DEF0;
+        var landing = IdleWaitHooks.AssembleLanding(returnAddress);
+        var a = new Assembler(64);
+        a.stc();
+        a.pushfq();
+        a.pop(r9);
+        a.mov(rdx, rsp);
+        a.db(landing);
+        a.pushfq();
+        a.pop(r10);
+        a.pop(rax);
+        a.sub(rdx, rsp);
+        a.sub(r10, r9);
+        a.or(rdx, r10);
+        a.mov(r11, (ulong)_data);
+        a.mov(__qword_ptr[r11], rdx);
+        a.ret();
+        using var stream = new MemoryStream();
+        a.Assemble(new StreamCodeWriter(stream), (ulong)_code);
+        stream.ToArray().CopyTo(new Span<byte>(_code, CodeBytes));
+        *(long*)_data = -1;
+        Assert.Equal(returnAddress, ((delegate* unmanaged<ulong>)_code)());
+        Assert.Equal(0, *(long*)_data);
     }
 
     private static ulong Pattern(int index) => 0x9E37_79B9_7F4A_7C15UL * (ulong)(index + 1);

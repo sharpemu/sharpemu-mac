@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using SharpEmu.Core.Cpu.Native.Platform;
 using SharpEmu.Libs.Kernel;
@@ -15,6 +17,11 @@ public sealed unsafe partial class DirectExecutionBackend
     private const uint ContextAmd64ControlIntegerFloatingPoint = 0x0010000Bu;
     private const int ContextVectorsOffset = 0x1A0;
     private const int IdleCodeRangeSeconds = 5;
+    private const byte CallOpcode = 0xE8;
+    private const int CallInstructionBytes = 5;
+
+    // Where a thread goes on that faults on a call TryRedirectCall is writing.
+    private static readonly ConcurrentDictionary<ulong, ulong> _changedCalls = new();
 
     private static readonly int[] _capturedRegisterOffsets =
         [CTX_RAX, CTX_RCX, CTX_RDX, CTX_RBX, CTX_RSP, CTX_RBP, CTX_RSI, CTX_RDI, CTX_R8, CTX_R9, CTX_R10, CTX_R11, CTX_R12, CTX_R13, CTX_R14, CTX_R15];
@@ -177,13 +184,14 @@ public sealed unsafe partial class DirectExecutionBackend
     }
 
     /// <summary>
-    /// Aims a call that threads may be running at another target. IdleLoopProver.CanRedirect keeps its displacement in one
-    /// cache line, so whoever reads the instruction sees the old target or the new one.
+    /// Aims a call that threads may be running at another target. macOS stores the bytes of a code write one by one, so a
+    /// displacement changed in place could be run half old and half new. The bytes go in as TryWriteSite orders them, and a
+    /// thread that faults on the call in between goes on at <paramref name="landing"/>, which does what the new call does.
     /// </summary>
-    internal static bool TryRedirectCall(ulong call, ulong target, ulong newTarget, Action<ulong, Action?>? changeGuestCode)
+    internal static bool TryRedirectCall(ulong call, ulong target, ulong newTarget, ulong landing, Action<ulong, Action?>? changeGuestCode)
     {
-        var expected = (long)(target - (call + 5));
-        var displacement = (long)(newTarget - (call + 5));
+        var next = call + CallInstructionBytes;
+        var displacement = (long)(newTarget - next);
         if (displacement != (int)displacement)
         {
             return false;
@@ -191,16 +199,44 @@ public sealed unsafe partial class DirectExecutionBackend
 
         lock (ImportStubPatchGate)
         {
-            if (*(byte*)call != 0xE8 || *(int*)(call + 1) != expected)
+            Span<byte> before = stackalloc byte[CallInstructionBytes];
+            if (!TryReadGuestBytes(call, before) || before[0] != CallOpcode ||
+                BinaryPrimitives.ReadInt32LittleEndian(before[1..]) != (long)(target - next))
             {
                 return false;
             }
 
+            var after = new byte[CallInstructionBytes];
+            after[0] = CallOpcode;
+            BinaryPrimitives.WriteInt32LittleEndian(after.AsSpan(1), (int)displacement);
             var redirected = false;
-            void Redirect() => redirected = WriteTlsInstructionLocked((nint)(call + 1), BitConverter.GetBytes((int)displacement));
             if (changeGuestCode is null) Redirect();
             else changeGuestCode(call, Redirect);
             return redirected;
+
+            void Redirect()
+            {
+                _changedCalls[call] = landing;
+                redirected = TryWriteSite(call, after);
+                if (!redirected && *(byte*)call == InvalidOpcodeByte)
+                {
+                    Console.Error.WriteLine($"[LOADER][WARN] The call at 0x{call:X} could not be written to the end; every run of it faults.");
+                    redirected = true;
+                }
+            }
         }
+    }
+
+    /// <summary>A thread that ran a call while TryRedirectCall wrote it goes on where the new call leads.</summary>
+    private static bool TryRedirectChangedCall(void* contextRecord, ulong rip)
+    {
+        // The write may have ended since the fault.
+        if (!_changedCalls.TryGetValue(rip, out var landing) || *(byte*)rip is not (InvalidOpcodeByte or CallOpcode))
+        {
+            return false;
+        }
+
+        WriteCtxU64(contextRecord, CTX_RIP, landing);
+        return true;
     }
 }

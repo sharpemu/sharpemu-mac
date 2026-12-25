@@ -20,9 +20,9 @@ namespace SharpEmu.Cpu.DirectExecution.MacOS.X64;
 /// </para>
 /// <para>
 /// The handler is native code that copies the machine context and returns, on the alternate stack where the thread has
-/// one, so neither managed code nor the guest's stack is involved. One capture runs at a time. The request names the
-/// thread it is meant for: a signal that arrives after its request was given up finds another thread's name or none, and
-/// does nothing.
+/// one, so neither managed code nor the guest's stack is involved. One capture runs at a time. The request is one word
+/// with its state and the thread it is meant for: a signal that arrives after its request was given up finds another
+/// thread's name or none, and does nothing.
 /// </para>
 /// </remarks>
 internal static unsafe class MacOSThreadCapture
@@ -38,7 +38,7 @@ internal static unsafe class MacOSThreadCapture
     private const uint ThreadPortSlot = 3 * sizeof(ulong);
 
     private const int StateOffset = 0;
-    private const int ThreadOffset = 4;
+    private const int ThreadShift = 32;
     private const int SizeOffset = 8;
     private const int MachineOffset = 64;
     private const int PageBytes = 4096;
@@ -63,19 +63,20 @@ internal static unsafe class MacOSThreadCapture
     {
         lock (_gate)
         {
+            // Copied: a thread answered after its request was given up.
             if (!TryInstall() || port == 0 || port == mach_thread_self_port() ||
-                Volatile.Read(ref *(int*)(_request + StateOffset)) != Idle)
+                Volatile.Read(ref *(int*)(_request + StateOffset)) is not (Idle or Copied))
             {
                 return false;
             }
 
-            *(uint*)(_request + ThreadOffset) = port;
-            Volatile.Write(ref *(int*)(_request + StateOffset), Requested);
+            var request = RequestFor(port);
+            Volatile.Write(ref *(ulong*)_request, request);
             if (_signalThread(port, Signal) != 0 || !WaitForCopy())
             {
                 // A thread that has begun to copy ends; the request stays taken until it has.
-                var state = Interlocked.CompareExchange(ref *(int*)(_request + StateOffset), Idle, Requested);
-                if (state == Requested || !WaitForCopy())
+                var state = Interlocked.CompareExchange(ref *(ulong*)_request, Idle, request);
+                if (state == request || !WaitForCopy())
                 {
                     return false;
                 }
@@ -86,6 +87,8 @@ internal static unsafe class MacOSThreadCapture
             return complete;
         }
     }
+
+    private static ulong RequestFor(uint port) => (ulong)port << ThreadShift | Requested;
 
     private static bool WaitForCopy()
     {
@@ -199,10 +202,9 @@ internal static unsafe class MacOSThreadCapture
         var user = stackalloc ulong[8];
         *(ulong*)((byte*)user + UcontextSizeOffset) = 256;
         *(byte**)((byte*)user + UcontextMachineOffset) = machine;
-        *(uint*)(_request + ThreadOffset) = mach_thread_self_port();
-        *(int*)(_request + StateOffset) = Requested;
+        *(ulong*)_request = RequestFor(mach_thread_self_port());
         handler(Signal, 0, (nint)user);
-        *(int*)(_request + StateOffset) = Idle;
+        *(ulong*)_request = Idle;
     }
 
     // void handler(edi = signal, rsi = siginfo, rdx = ucontext), which may use every register: the return from the signal
@@ -214,11 +216,10 @@ internal static unsafe class MacOSThreadCapture
         a.mov(r8, (ulong)_request);
         a.db(0x65, 0x8B, 0x04, 0x25);           // mov eax, gs:[ThreadPortSlot]
         a.dd(ThreadPortSlot);
-        a.cmp(__dword_ptr[r8 + ThreadOffset], eax);
-        a.jne(done);
-        a.mov(eax, Requested);
-        a.mov(ecx, Copying);
-        a.@lock.cmpxchg(__dword_ptr[r8 + StateOffset], ecx);
+        a.shl(rax, ThreadShift);
+        a.lea(rcx, __[rax + Copying]);
+        a.or(rax, Requested);
+        a.@lock.cmpxchg(__qword_ptr[r8], rcx);
         a.jne(done);
         a.mov(rsi, __qword_ptr[rdx + UcontextMachineOffset]);
         a.mov(rcx, __qword_ptr[rdx + UcontextSizeOffset]);

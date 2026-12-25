@@ -13,9 +13,8 @@ namespace SharpEmu.Core.Diagnostics;
 /// </summary>
 /// <remarks>
 /// The CPU times come from the caller, who reads them without touching a thread's registers. Only a busy thread is
-/// asked for its registers, through <see cref="IHostThreading.TryCaptureThreadRegisters"/>: a host that cannot read
-/// them safely refuses (macOS: <c>thread_get_state</c> can freeze a process under Rosetta), and the report then says
-/// so and names the thread's last recorded import call and its return address instead.
+/// asked for its registers. Where they cannot be read, or the thread does not answer in time, the report says so; it
+/// names the thread's last recorded import call and its return address in any case.
 /// </remarks>
 internal sealed class GuestThreadCpuCensus(GuestThreadCpuCensus.RegisterCapture capture)
 {

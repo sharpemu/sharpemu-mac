@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Reflection;
 using Iced.Intel;
 using SharpEmu.Core.Cpu.Native;
 using SharpEmu.Core.Cpu.Native.Platform;
@@ -118,6 +119,41 @@ public sealed unsafe class RunningThreadCaptureTests : IDisposable
 
         // The request that found nobody is over.
         ACaptureIsTheStateBetweenTwoInstructions();
+    }
+
+    // The answer of a thread that lost its core while it copied comes after the request was given up.
+    [NativeX64Fact]
+    public void AnAnswerThatComesTooLateDoesNotEndTheCaptures()
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        const int copied = 3;
+        AThreadThatSleepsAnswersAndOneThatEndedDoesNot();
+        var capture = DirectExecutionPlatform.Current.GetType().Assembly
+            .GetType("SharpEmu.Cpu.DirectExecution.MacOS.X64.MacOSThreadCapture", throwOnError: true)!;
+        var request = capture.GetField("_request", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+        Volatile.Write(ref *(int*)Pointer.Unbox(request), copied);
+        AThreadThatSleepsAnswersAndOneThatEndedDoesNot();
+    }
+
+    [NativeX64Fact]
+    public void TheCensusSeesWhereAThreadRuns()
+    {
+        AssembleCounter();
+        var threadId = 0;
+        var worker = StartWorker(() => ((delegate* unmanaged<void>)(nint)_code)(), id => Volatile.Write(ref threadId, id));
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref threadId) != 0, 5000));
+            Assert.True(SpinWait.SpinUntil(
+                () => DirectExecutionBackend.TryCaptureCensusRegisters((uint)threadId, out var registers) &&
+                    registers.Rip >= (ulong)_code && registers.Rip < (ulong)_code + CodeBytes,
+                5000));
+        }
+        finally
+        {
+            *(int*)(_code + StopOffset) = 1;
+            worker.Join();
+        }
     }
 
     [NativeX64Fact]

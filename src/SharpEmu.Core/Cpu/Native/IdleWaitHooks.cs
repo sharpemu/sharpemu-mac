@@ -268,17 +268,36 @@ internal static unsafe class IdleWaitHooks
 
     private static bool TryRedirect(ulong call, Func<ulong, byte[]> emit, Action<ulong, Action?>? changeGuestCode)
     {
-        var target = call + CallBytes + (ulong)(long)*(int*)(call + 1);
-        var stub = emit(target);
-        var address = Reserve(call, stub.Length);
-        // Other stubs of the same page may be running.
-        if (address == 0 || !HostMemory.WriteCode((void*)address, stub))
+        Span<byte> displacement = stackalloc byte[sizeof(int)];
+        if (!DirectExecutionBackend.TryReadGuestBytes(call + 1, displacement))
         {
             return false;
         }
 
-        _targets[address] = target;
-        return DirectExecutionBackend.TryRedirectCall(call, target, address, changeGuestCode);
+        var target = call + CallBytes + (ulong)(long)BitConverter.ToInt32(displacement);
+        // The landing runs on into the stub, which starts a cache line.
+        var landing = AssembleLanding(call + CallBytes);
+        var code = new byte[CacheLineBytes - landing.Length].Concat(landing).Concat(emit(target)).ToArray();
+        var address = Reserve(call, code.Length);
+        // Other stubs of the same page may be running.
+        if (address == 0 || !HostMemory.WriteCode((void*)address, code))
+        {
+            return false;
+        }
+
+        var stub = address + CacheLineBytes;
+        _targets[stub] = target;
+        return DirectExecutionBackend.TryRedirectCall(call, target, stub, stub - (ulong)landing.Length, changeGuestCode);
+    }
+
+    /// <summary>What a call does before it jumps: its return address on the stack, every register and flag as it was.</summary>
+    internal static byte[] AssembleLanding(ulong returnAddress)
+    {
+        var a = new Assembler(64);
+        a.lea(rsp, __[rsp - sizeof(ulong)]);
+        a.mov(__dword_ptr[rsp], (uint)returnAddress);
+        a.mov(__dword_ptr[rsp + sizeof(uint)], (uint)(returnAddress >> 32));
+        return Assemble(a);
     }
 
     private static ulong Reserve(ulong call, int bytes)

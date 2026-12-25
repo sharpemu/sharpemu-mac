@@ -95,7 +95,8 @@ public sealed class GuestThreadCpuCensusTests
     public void ThePeriodIsAWholeNumberOfSeconds(string? value, int seconds) =>
         Assert.Equal(seconds, GuestThreadCpuCensus.ParsePeriod(value));
 
-    // Under Rosetta a register read can freeze the process: the census must not get one from macOS until a safe way exists.
+    // Under Rosetta a register read of a stopped thread can freeze the process: macOS refuses it, and the census asks the
+    // thread itself instead (DirectExecutionBackend.TryCaptureCensusRegisters).
     [Fact]
     public void MacOSRefusesToReadAThreadsRegisters()
     {

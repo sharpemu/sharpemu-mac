@@ -35,7 +35,7 @@ public sealed unsafe partial class DirectExecutionBackend
 
     private void RunGuestCpuCensus(OverlayThreadSampler sampler, ManualResetEventSlim stop)
     {
-        var census = new GuestThreadCpuCensus(HostPlatform.Current.Threading.TryCaptureThreadRegisters);
+        var census = new GuestThreadCpuCensus(TryCaptureCensusRegisters);
         var hostThreads = new List<OverlayThreadSampler.ThreadCpu>();
         var cpu = new Dictionary<uint, long>();
         var last = Stopwatch.GetTimestamp();
@@ -61,6 +61,27 @@ public sealed unsafe partial class DirectExecutionBackend
             last = now;
         }
         while (!stop.Wait(TimeSpan.FromSeconds(_guestCpuCensusSeconds)));
+    }
+
+    /// <summary>The registers of a thread that runs, from the host or, where that refuses (macOS), as the idle-thread monitor gets them.</summary>
+    internal static bool TryCaptureCensusRegisters(uint hostThreadId, out HostCapturedRegisters registers)
+    {
+        if (HostPlatform.Current.Threading.TryCaptureThreadRegisters(hostThreadId, out registers))
+        {
+            return true;
+        }
+
+        var state = new GuestMachineState();
+        using var handle = OpenThreadForContext(hostThreadId);
+        if (handle is null || !TryCaptureGuestState(handle, state))
+        {
+            return false;
+        }
+
+        // RAX, RCX, RDX, RBX, RSP, RBP, ...
+        var general = state.Registers;
+        registers = new HostCapturedRegisters(state.InstructionPointer, general[4], general[5], general[0], general[3], general[1], general[2]);
+        return true;
     }
 
     private List<GuestThreadCpuCensus.GuestThread> SnapshotGuestCpuCensusThreads()
