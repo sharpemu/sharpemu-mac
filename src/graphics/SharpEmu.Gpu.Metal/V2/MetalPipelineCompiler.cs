@@ -293,27 +293,6 @@ internal sealed partial class MetalPipelineCompiler : IDisposable
     /// faults: the caller asks TryTake again, which reports a failed compile the way it always does (a dispatch
     /// that waits on an abandoned speculative compile then starts its own instead of throwing here).
     /// </summary>
-    public bool BuildNowIfQueued(object key)
-    {
-        // A held Gate keeps every compile in flight, this one too: the caller waits for the compile threads as it did.
-        if (Gate is { IsSet: false } ||
-            !_pending.TryGetValue(key, out var pending) || Interlocked.CompareExchange(ref pending.Claimed, 1, 0) != 0)
-        {
-            return false;
-        }
-
-        Interlocked.Increment(ref _builtNow);
-        // The caller is the stream's worker, which cannot report while it builds: the watch names a long build as it runs.
-        using var watch = MetalCompileWatch.Begin($"the stream is building {pending.Label ?? "a pipeline"} itself");
-        Build(pending);
-        return true;
-    }
-
-    /// <summary>Compiles a waiting caller took from the queue and built itself (BuildNowIfQueued).</summary>
-    public long BuiltNow => Interlocked.Read(ref _builtNow);
-
-    private long _builtNow;
-
     public Task? Completion(object key) =>
         _pending.TryGetValue(key, out var pending)
             ? pending.Work.ContinueWith(static _ => { }, CancellationToken.None,

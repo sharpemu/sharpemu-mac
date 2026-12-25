@@ -106,6 +106,7 @@ public sealed class ParallelProgramPrefetchComputeTests : IDisposable
     [Fact]
     public void AResolvedDispatchStartsItsPipelineCompileOnTheResolvingThread()
     {
+        _prefetch.ComputeCompilesAhead = true;
         var banks = Banks().Snapshot();
         Resolved(banks);
         var start = Assert.Single(_pipelines.ComputeStartsAhead);

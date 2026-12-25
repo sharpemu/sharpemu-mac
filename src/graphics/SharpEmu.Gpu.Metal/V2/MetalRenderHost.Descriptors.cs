@@ -917,10 +917,6 @@ internal sealed partial class MetalRenderHost
     // own level, or a downsampler that writes a level and the next through one T# writes
     // both into the base and leaves the next level stale.
     private static int _storageMipsPastChain;
-    private static long _unmappedStorageBufferBinds;
-    private static readonly bool NullUnmappedStorageBuffers =
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_NULL_UNMAPPED_BUFFERS") != "0";
-
     // Diagnostic for a storage buffer whose base reads as garbage: with every GPU submission done, the first 0x80 bytes
     // behind each user-data pointer pair, so a table read too early tells itself from one that never held the base.
     private void DumpUserDataTableAfterGpu(ResourceSnapshot snapshot)
@@ -1494,31 +1490,10 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        if (!readable && NullUnmappedStorageBuffers)
-        {
-            // Stopgap (SHARPEMU_METAL_V2_NULL_UNMAPPED_BUFFERS=0 restores the fatal): one title's BVH build
-            // (0x3E5BD01488E36C0B) takes its node base from a "PSR_BVHL" header whose offset field holds bounding-box
-            // floats here, so the base lands outside guest memory. On hardware that header holds an offset; something
-            // earlier on this host wrote it wrong (open). The dispatch runs with the buffer null: reads 0, stores dropped.
-            var unmappedBinds = Interlocked.Increment(ref _unmappedStorageBufferBinds);
-            if (unmappedBinds <= 8 || (unmappedBinds & (unmappedBinds - 1)) == 0)
-            {
-                Console.Error.WriteLine(
-                    $"[METAL-V2][WARN] A storage buffer starts in unmapped memory and binds as null (#{unmappedBinds}): " +
-                    $"address=0x{descriptor.Address:X16} size=0x{requested:X} written={info.Buffers[index].Written} " +
-                    $"hash=0x{stage.Program.Hash:X16} buffer={index} pc=0x{info.Buffers[index].FirstUsePc:X} " +
-                    $"user_data=[{string.Join(',', snapshot.UserData.Take(4).Select(word => $"{word:X8}"))}].");
-            }
-
-            FreezeDispatchInputs(stage.Program.Hash, $"buffer {index} starts in unmapped memory (0x{descriptor.Address:X})");
-            ReportWritersOfSmallBuffers(stage, snapshot, index, descriptor.Address);
-            stage.Buffers[index] = default;
-            stage.BufferLengths[index] = 0;
-            return;
-        }
-
         if (!readable)
         {
+            FreezeDispatchInputs(stage.Program.Hash, $"buffer {index} starts in unmapped memory (0x{descriptor.Address:X})");
+            ReportWritersOfSmallBuffers(stage, snapshot, index, descriptor.Address);
             BindUnmappedBufferAsNull(stage, index, in descriptor, requested, info.Buffers[index], snapshot);
             return;
         }

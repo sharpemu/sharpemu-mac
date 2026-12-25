@@ -404,9 +404,6 @@ public interface IShaderPipelineProvider
 
     Task? GetComputePipelineCompletion(ShaderProgram program) => null;
 
-    // IShaderPipelineHost.TryBuildComputePipelineNow, for a dispatch about to wait for its compile.
-    bool TryBuildComputePipelineNow(ShaderProgram program) => false;
-
     // Whether a session saw this linked program's module compile for minutes (ShaderPrewarmList.IsSlowLinkedCompile).
     bool IsSlowLinkedCompile(ulong hash) => false;
 

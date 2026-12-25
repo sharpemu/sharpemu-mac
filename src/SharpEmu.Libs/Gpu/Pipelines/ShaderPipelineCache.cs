@@ -4206,9 +4206,6 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         }
     }
 
-    // Outside the gate, as the wait it replaces: other queues keep creating their pipelines while this one builds.
-    public bool TryBuildComputePipelineNow(ShaderProgram program) => _host.TryBuildComputePipelineNow(program);
-
     public bool IsSlowLinkedCompile(ulong hash) => _host.ShaderPrewarm?.IsSlowLinkedCompile(hash) ?? false;
 
     public void RecordLinkedCompile(ulong hash, bool slow, long milliseconds) =>

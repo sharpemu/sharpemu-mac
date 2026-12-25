@@ -379,11 +379,9 @@ earlier behaviour, for comparisons.
 | `SHARPEMU_METAL_V2_MEMO_MAX_ALIASES=<n>` | 64 | How many images over the same bytes a cached binding may stand beside before it is looked up in full each time. It was 8. |
 | `SHARPEMU_METAL_V2_RECORD_TABLE_REACH` | on | A shader that stores through a table of buffer descriptors is taken to write only what the table's records describe, when that is exact. `0` treats such stores as able to reach any address, which makes later reads wait. |
 | `SHARPEMU_METAL_V2_PROTECTED_READS` | on | A host read of memory the guest never mapped writable for the GPU does not wait for stores without a known destination. `0` waits. |
-| `SHARPEMU_METAL_V2_NULL_UNMAPPED_BUFFERS` | on | A storage buffer whose base is not mapped binds as a null buffer and is reported. `0` ends the run there. |
 | `SHARPEMU_BACKING_DISCARD_GUARD` | on | Guest memory that is released or cleared while unfinished GPU work may still read it keeps its pages (a clear writes zeros in place). `0` empties it at once. |
 | `SHARPEMU_METAL_STABLE_HEAP_IMAGES` | on | Programs that read the bindless heap also get stable image binding slots, so their Metal source is the same on every start and the pipeline archive serves it. `0` packs their slots. |
-| `SHARPEMU_METAL_COMPUTE_BUILD_NOW` | on | A dispatch whose compute pipeline is still queued builds it itself. `0` waits behind the builds ahead of it. |
-| `SHARPEMU_PREFETCH_COMPUTE_COMPILES` | on | Compute pipelines start to compile when their dispatch is resolved ahead of time. `0` starts them when the dispatch is recorded. |
+| `SHARPEMU_PREFETCH_COMPUTE_COMPILES` | off | `1` starts to compile a compute pipeline as soon as its dispatch is resolved ahead of time. By default the look ahead of a worker that waits for a compile starts them. |
 | `SHARPEMU_METAL_V2_COMPILE_WORKERS=<n>` | by core count | Number of shader compile threads, at most one per core. |
 | `SHARPEMU_METAL_SLOW_COMPILE_MS=<ms>` | 20000 | Pipeline builds that take at least this long are logged. |
 | `SHARPEMU_NULL_SLOT_PERMUTATIONS` | on | A compiled program also serves draws that leave some of its image slots null. `0` compiles one for every pattern of null slots. |

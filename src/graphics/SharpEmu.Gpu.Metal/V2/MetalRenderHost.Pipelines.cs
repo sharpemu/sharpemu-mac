@@ -2029,41 +2029,6 @@ internal sealed partial class MetalRenderHost
     public Task? GetComputePipelineCompletion(ShaderProgram program) =>
         ComputeCompileWait && !SynchronousPipelines ? Compiler.Completion(program.Id) : null;
 
-    /// <summary>
-    /// A dispatch that may not be left out (RenderRecorder.Compute) is about to wait for this program's compile: one the
-    /// resolve-time start (TryStartComputePipeline) queued and no compiler thread has picked up yet is built here, on the
-    /// waiting thread, as MetalPipelineCompiler.TryWait does for a draw. The pool runs first in, first out, and the
-    /// command thread starts compiles for everything it resolves ahead, so the dispatch the worker needs could otherwise
-    /// sit behind minutes of other compiles (one title's loading: dozens of 3-5 MB compute shaders queued).
-    /// SHARPEMU_METAL_COMPUTE_BUILD_NOW=0 only waits, as before.
-    /// </summary>
-    public bool TryBuildComputePipelineNow(ShaderProgram program)
-    {
-        if (!ComputeBuildNow || !ComputeCompileWait || SynchronousPipelines)
-        {
-            return false;
-        }
-
-        var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        if (!Compiler.BuildNowIfQueued(program.Id))
-        {
-            return false;
-        }
-
-        var built = Compiler.BuiltNow;
-        if (built == 1 || built % 50 == 0)
-        {
-            Console.Error.WriteLine(
-                $"[METAL-V2][INFO] A dispatch built its queued compute pipeline itself instead of waiting behind the pool " +
-                $"(#{built}): program={program.Id} ms={System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0}");
-        }
-
-        return true;
-    }
-
-    internal static bool ComputeBuildNow { get; set; } =
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_COMPUTE_BUILD_NOW") != "0";
-
     internal static bool ComputeCompileWait { get; set; } =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_COMPUTE_COMPILE_WAIT") != "0";
 

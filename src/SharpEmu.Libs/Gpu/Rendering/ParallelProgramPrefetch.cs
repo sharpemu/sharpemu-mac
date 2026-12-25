@@ -461,11 +461,12 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     // moved answers excuse (refused, the dispatch resolves itself), and those that differed under answers that held.
     private long _computeVerified, _computeVerifyRaced, _computeVerifyFailed;
 
-    // A dispatch job's resolution starts its pipeline's compile (RenderExecutor.StartComputePipelineAhead), so the compiles
-    // of the dispatches queued behind one the worker waits on run beside it. SHARPEMU_PREFETCH_COMPUTE_COMPILES=0 leaves
-    // the start to the take, on the worker. compiles_ahead= on the prefetch line counts the starts.
+    // SHARPEMU_PREFETCH_COMPUTE_COMPILES=1: a dispatch job's resolution starts its pipeline's compile
+    // (RenderExecutor.StartComputePipelineAhead), before the dispatch is reached at all. Off by default: the look ahead of a
+    // worker that waits for a compile (RenderExecutor.PipelinesAhead) starts the ones behind it, and finds nothing left to
+    // start with this on. compiles_ahead= on the prefetch line counts the starts.
     private static readonly bool ComputeCompilesAheadDefault =
-        Environment.GetEnvironmentVariable("SHARPEMU_PREFETCH_COMPUTE_COMPILES") != "0";
+        Environment.GetEnvironmentVariable("SHARPEMU_PREFETCH_COMPUTE_COMPILES") == "1";
 
     internal bool ComputeCompilesAhead { get; set; } = ComputeCompilesAheadDefault;
 
