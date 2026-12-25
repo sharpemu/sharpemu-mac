@@ -1628,8 +1628,7 @@ public static partial class KernelRuntimeCompatExports
         // libkernel treats this as a fatal debug exception. Callers commonly place
         // UD2 immediately after the noreturn call, so returning normally turns the
         // guest's intended termination into a host illegal-instruction fault.
-        Console.Error.WriteLine($"[LOADER][ERROR] {exportName}: error=0x{error:X8}");
-        GuestThreadExecution.RequestCurrentEntryExit(exportName, unchecked((ulong)error));
+        KernelExports.EndTitleWithError(exportName, $"{exportName}(0x{error:X8})", error, -1);
         ctx[CpuRegister.Rax] = error;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
@@ -1694,7 +1693,8 @@ public static partial class KernelRuntimeCompatExports
         Console.Error.WriteLine(
             $"[LOADER][ERROR] __stack_chk_fail#{count}: rip=0x{ctx.Rip:X16} rdi=0x{ctx[CpuRegister.Rdi]:X16}");
         var result = (int)OrbisGen2Result.ORBIS_GEN2_ERROR_CPU_TRAP;
-        GuestThreadExecution.RequestCurrentEntryExit("__stack_chk_fail", result);
+        KernelExports.EndTitleWithError("__stack_chk_fail", "__stack_chk_fail (a function overwrote its stack frame)",
+            unchecked((ulong)result), -1);
         ctx[CpuRegister.Rax] = unchecked((ulong)result);
         return result;
     }
