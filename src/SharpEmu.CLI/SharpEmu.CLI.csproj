@@ -150,6 +150,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <PublishSingleFile>true</PublishSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <!-- .NET 10.0 copies the code of a compressed app into memory that it first maps without execution and then with it.
+         On Apple silicon the first use of such a page by two threads at once can fail, which ends the process with an
+         AccessViolationException soon after the start (dotnet/runtime#123324). Uncompressed code is mapped from the file. -->
+    <EnableCompressionInSingleFile Condition="'$(RuntimeIdentifier)' == 'osx-arm64'">false</EnableCompressionInSingleFile>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!-- Server GC reserves one large heap range per logical processor. On
