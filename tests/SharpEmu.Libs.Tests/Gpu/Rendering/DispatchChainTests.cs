@@ -25,17 +25,22 @@ public sealed class DispatchChainTests : IDisposable
     private readonly FatalScope _fatal = new();
     private readonly bool _sameProgramWrites = DispatchChain.SameProgramWrites;
     private readonly int _buffersApart = LiveSwitches.OverlapBuffersApart.Value;
+    private readonly int _programOrder = LiveSwitches.OverlapProgramOrder.Value;
+    private readonly int _sameProgram = LiveSwitches.OverlapSameProgram.Value;
 
     // The finer overlap rules below are those of SHARPEMU_DISPATCH_OVERLAP_BUFFERS_APART=0.
     public DispatchChainTests()
     {
         _executor = new RenderExecutor(_host, _pipelines);
         LiveSwitches.OverlapBuffersApart.SetNow(0);
+        LiveSwitches.OverlapSameProgram.SetNow(0);
     }
 
     public void Dispose()
     {
         LiveSwitches.OverlapBuffersApart.SetNow(_buffersApart);
+        LiveSwitches.OverlapProgramOrder.SetNow(_programOrder);
+        LiveSwitches.OverlapSameProgram.SetNow(_sameProgram);
         DispatchChain.SameProgramWrites = _sameProgramWrites;
         _fatal.Dispose();
     }
@@ -430,6 +435,145 @@ public sealed class DispatchChainTests : IDisposable
         round(6);
 
         Assert.Equal([true, true, true, true, false, true, false, false, false, false], _host.DispatchOverlaps);
+    }
+
+    // A producer and its consumer are two programs, and one that repeats over an arena is one: only the first keep their
+    // order. Two writes, and atomics on both sides, need none whoever makes them.
+    [Theory]
+    [InlineData("read-after-write", true)]
+    [InlineData("read-after-atomic", true)]
+    [InlineData("atomic-after-write", true)]
+    [InlineData("write-after-read", true)]
+    [InlineData("atomic-after-read", true)]
+    [InlineData("write-after-write", false)]
+    [InlineData("atomic-after-atomic", false)]
+    public void MarkedDispatchesOfTwoProgramsThatMeetAsWriterAndReaderAreOrdered(string kind, bool ordered)
+    {
+        LiveSwitches.OverlapBuffersApart.SetNow(1);
+        var shared = BufferDescriptor(BufferA, 4, 16);
+        var (first, second) = kind switch
+        {
+            "read-after-write" => (Written, Read),
+            "read-after-atomic" => (AtomicOnly, Read),
+            "atomic-after-write" => (Written, AtomicOnly),
+            "write-after-read" => (Read, Written),
+            "atomic-after-read" => (Read, AtomicOnly),
+            "write-after-write" => (Written, Written),
+            _ => (AtomicOnly, AtomicOnly),
+        };
+        void round(ulong submitId, ulong secondHash)
+        {
+            // No mark: a new group.
+            DispatchHashed(submitId, 0xA, Read, BufferDescriptor(BufferB, 4, 4), marked: false);
+            DispatchHashed(submitId + 1, 0xA, first, shared, marked: true);
+            DispatchHashed(submitId + 2, secondHash, second, shared, marked: true);
+        }
+
+        var before = DispatchChainTally.OverlapsOrdered;
+        LiveSwitches.OverlapProgramOrder.SetNow(1);
+        round(1, 0xB);
+        round(4, 0xA);
+        // A program without a hash is never the same one.
+        round(7, 0);
+        LiveSwitches.OverlapProgramOrder.SetNow(0);
+        round(10, 0xB);
+
+        Assert.Equal(
+            [false, true, !ordered, false, true, true, false, true, !ordered, false, true, true], _host.DispatchOverlaps);
+        Assert.Equal(before.Hazard + (ordered ? 2 : 0), DispatchChainTally.OverlapsOrdered.Hazard);
+        Assert.Equal(before.Unknown, DispatchChainTally.OverlapsOrdered.Unknown);
+    }
+
+    // The writer need not be the dispatch just before: the group remembers whose each span is.
+    [Fact]
+    public void AProgramIsOrderedAfterAnotherProgramsWriteAnywhereInTheGroup()
+    {
+        LiveSwitches.OverlapBuffersApart.SetNow(1);
+        LiveSwitches.OverlapProgramOrder.SetNow(1);
+        var arena = BufferDescriptor(BufferA, 4, 0x400);
+        var piece = BufferDescriptor(BufferA + 0x800, 4, 4);
+        DispatchHashed(1, 0xA, Written, arena, marked: true);
+        DispatchHashed(2, 0xA, Read, arena, marked: true);
+        DispatchHashed(3, 0xB, Written, BufferDescriptor(BufferB, 4, 4), marked: true);
+        DispatchHashed(4, 0xA, Read, arena, marked: true);
+        DispatchHashed(5, 0xB, Read, piece, marked: true);
+        // The ordered dispatch starts a new group, which holds its read alone.
+        DispatchHashed(6, 0xA, Read, piece, marked: true);
+        DispatchHashed(7, 0xA, Written, piece, marked: true);
+
+        Assert.Equal([true, true, true, true, false, true, false], _host.DispatchOverlaps);
+    }
+
+    // SHARPEMU_DISPATCH_OVERLAP_SAME_PROGRAM: repeats of one program take the same time on the console, so nothing hides an order
+    // between them, known accesses or not. Another program between them ends that.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MarkedRepeatsOfOneProgramStayBesideEachOtherWhateverTheyAccess(bool enabled)
+    {
+        LiveSwitches.OverlapSameProgram.SetNow(enabled ? 1 : 0);
+        var shared = BufferDescriptor(BufferA, 4, 16);
+        DispatchHeap(1, 0xA);
+        DispatchHeap(2, 0xA);
+        DispatchHeap(3, 0xA);
+        DispatchHeap(4, 0xB);
+        DispatchHeap(5, 0xA);
+        DispatchHeap(6, 0xA);
+        DispatchHashed(7, 0xC, Written, shared, marked: false);
+        DispatchHashed(8, 0xC, Read, shared, marked: true);
+        DispatchHashed(9, 0xC, Written, shared, marked: true);
+        // Beside the group by the finer rules, but it leaves the group with two programs.
+        DispatchHashed(10, 0xD, Read, BufferDescriptor(BufferB, 4, 4), marked: true);
+        DispatchHashed(11, 0xC, Read, shared, marked: true);
+        // No hash, no "same".
+        DispatchHeap(12, 0);
+        DispatchHeap(13, 0);
+
+        Assert.Equal(enabled
+                ? [false, true, true, false, false, true, false, true, true, true, false, false, false]
+                : new[] { false, false, false, false, false, false, false, false, false, true, false, false, false },
+            _host.DispatchOverlaps);
+    }
+
+    // What the emulator itself orders stays ordered between repeats: images that meet, and arguments the group may have written.
+    [Fact]
+    public void MarkedRepeatsAreOrderedWhereTheEmulatorOrdersThem()
+    {
+        LiveSwitches.OverlapSameProgram.SetNow(1);
+        const ulong image = 0x1_7000_0000;
+        DispatchImage(1, image, store: true);
+        DispatchImage(2, image, store: false);
+        DispatchImage(3, image + 0x100_0000, store: true);
+        DispatchImage(4, image, store: false);
+        void indirect(ulong submitId, ulong arguments)
+        {
+            _pipelines.Compute = ComputeProgram(Stage(Program(ShaderStageKind.Compute, buffers: [Written]), buffers: [BufferDescriptor(BufferA, 4, 16)]));
+            _executor.Dispatch(submitId, Banks(), 1, 1, 1, 0x41 | RenderExecutor.DispatchMayOverlapBit, indirectArgumentsAddress: arguments);
+        }
+
+        Dispatch(5, [Written], [BufferDescriptor(BufferA, 4, 16)]);
+        indirect(6, BufferB);
+        indirect(7, BufferA);
+
+        Assert.Equal([true, false, true, true, false, true, false], _host.DispatchOverlaps);
+    }
+
+    private void DispatchHeap(ulong submitId, ulong hash)
+    {
+        _pipelines.Compute = ComputeProgram(Stage(
+            new ShaderProgramInfo
+            {
+                Stage = ShaderStageKind.Compute, Hash = hash, Buffers = [Written], Bindings = new BindingLayout { UsesBindlessHeap = true },
+            },
+            [BufferDescriptor(BufferB, 4, 16)]));
+        _executor.Dispatch(submitId, Banks(), 1, 1, 1, 0x41 | RenderExecutor.DispatchMayOverlapBit);
+    }
+
+    private void DispatchHashed(ulong submitId, ulong hash, BufferResourceInfo access, uint[] descriptor, bool marked)
+    {
+        _pipelines.Compute = ComputeProgram(Stage(
+            new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = hash, Buffers = [access] }, [descriptor]));
+        _executor.Dispatch(submitId, Banks(), 1, 1, 1, 0x41 | (marked ? RenderExecutor.DispatchMayOverlapBit : 0));
     }
 
     // What the emulator itself has to order: an access by address (565323eee: the reader took the bytes from before the

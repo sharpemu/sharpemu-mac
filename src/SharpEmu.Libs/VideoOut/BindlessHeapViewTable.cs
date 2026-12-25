@@ -40,6 +40,11 @@ public sealed class BindlessHeapViewTable(uint capacity)
         // The program view (BindlessHeapDescriptor.Demand) that last read through the run, whose requests it reports.
         public ulong Demand { get; set; }
         public ulong LastUsedTick;
+        // The last use by a submission before the one of LastUsedTick (LastUseBefore).
+        public ulong EarlierUsedTick;
+
+        // The last submission before this one that read the run: the one whose commands may still be running.
+        public ulong LastUseBefore(ulong tick) => LastUsedTick == tick ? EarlierUsedTick : LastUsedTick;
         public long LastUsedFrame;
         // Largest valid raw V# count watched for stream writes at this region's current base.
         public uint StreamWriteRecords;
@@ -155,6 +160,11 @@ public sealed class BindlessHeapViewTable(uint capacity)
                 }
 
                 region.ReadByPending = region.LastUsedTick > completedTick;
+                if (region.LastUsedTick != tick)
+                {
+                    region.EarlierUsedTick = region.LastUsedTick;
+                }
+
                 region.LastUsedTick = tick;
                 region.LastUsedFrame = frame;
                 return region;

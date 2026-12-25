@@ -527,6 +527,27 @@ public sealed partial class RenderExecutor
         }
     }
 
+    // A dispatch's program resolved ahead of it on a resolving thread (ParallelProgramPrefetch): its pipeline's compile
+    // starts there, while the dispatches queued before it run. Resolved at the take, it started only when the worker
+    // reached the dispatch, so a scene's new compute programs compiled one after another with the worker waiting on each
+    // (one title in-game: 4-30 s compiles, one in flight). Not for a program the take would not run as a pipeline (consumed,
+    // an image copy, CPU-predicted writes, a linked program) or an empty direct dispatch. A decoded fill, copy or clear
+    // the take may still stand in its place is not known here: its compile may go unused. True when a compile started.
+    internal bool StartComputePipelineAhead(ComputeProgram computeProgram, uint groupsX, uint groupsY, uint groupsZ, bool indirect)
+    {
+        if (!computeProgram.Available || computeProgram.Consumed || computeProgram.ImageCopy is not null ||
+            computeProgram.KnownWrite is not null || !computeProgram.Program.IsValid ||
+            computeProgram.Input.Stage.Program is not { } program || program.Bindings is { CallTargetCount: not 0 } ||
+            (!indirect && (groupsX == 0 || groupsY == 0 || groupsZ == 0)))
+        {
+            return false;
+        }
+
+        return _pipelines.TryStartComputePipelineAhead(computeProgram.Input, computeProgram.Program);
+    }
+
+    internal (long Used, long Unused, int Pending) TakeAheadCompileCounters() => _pipelines.TakeAheadCompileCounters();
+
     // Whether a direct dispatch runs no group (Dispatch records it skipped).
     internal static bool IsEmptyDirectDispatch(ComputeStageRegisters compute, uint dispatchInitiator, uint groupsX, uint groupsY, uint groupsZ) =>
         IsEmptyDispatch(compute, (dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0, groupsX, groupsY, groupsZ);

@@ -921,6 +921,19 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
         return refusal == ComputePrefetchRefusal.None ? Compute : null;
     }
 
+    // TryStartComputePipelineAhead: the programs a resolving thread started compiles for, with the thread each started on.
+    public List<(ulong ProgramId, int Thread)> ComputeStartsAhead { get; } = new();
+
+    public bool TryStartComputePipelineAhead(ComputeInputInfo input, ShaderProgram program)
+    {
+        lock (ComputeStartsAhead)
+        {
+            ComputeStartsAhead.Add((program.Id, Environment.CurrentManagedThreadId));
+        }
+
+        return true;
+    }
+
     public List<string> Calls { get; } = new();
 
     public List<(VertexStageRegisters Vertex, ContextRegisters Context, UserConfigRegisters UserConfig,

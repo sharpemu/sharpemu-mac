@@ -461,6 +461,16 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     // moved answers excuse (refused, the dispatch resolves itself), and those that differed under answers that held.
     private long _computeVerified, _computeVerifyRaced, _computeVerifyFailed;
 
+    // A dispatch job's resolution starts its pipeline's compile (RenderExecutor.StartComputePipelineAhead), so the compiles
+    // of the dispatches queued behind one the worker waits on run beside it. SHARPEMU_PREFETCH_COMPUTE_COMPILES=0 leaves
+    // the start to the take, on the worker. compiles_ahead= on the prefetch line counts the starts.
+    private static readonly bool ComputeCompilesAheadDefault =
+        Environment.GetEnvironmentVariable("SHARPEMU_PREFETCH_COMPUTE_COMPILES") != "0";
+
+    internal bool ComputeCompilesAhead { get; set; } = ComputeCompilesAheadDefault;
+
+    private long _computeCompilesAhead;
+
     private long _computeSubmitted;
     private long _computeTaken;
     private long _computeWaitTicks;
@@ -1303,9 +1313,13 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     public string TakeComputeReport()
     {
         var verify = TakeComputeVerifyCounters();
+        var ahead = _executor.TakeAheadCompileCounters();
         return $"effects_window=(mode={(ComputeEffectsFromStart ? "started" : "gate")},gate={Interlocked.Exchange(ref _computeEffectsByGate, 0)}," +
             $"started={Interlocked.Exchange(ref _computeEffectsByStart, 0)},taken_over={Interlocked.Exchange(ref _computeTakenOver, 0)}) " +
-            $"{TakeDispatchEffectReport()} " +
+            $"compiles_ahead={Interlocked.Exchange(ref _computeCompilesAhead, 0)} " +
+            $"ahead_compiles=(used={ahead.Used},unused={ahead.Unused},pending={ahead.Pending}) " +
+            $"null_slot_programs={SharpEmu.Libs.Gpu.Pipelines.ShaderProgramCache.TakeNullSlotPermutations()} " +
+            $"amm_cache_bypasses={SharpEmu.Libs.Gpu.Pipelines.ShaderProgramCache.TakeAmmTableBypasses()} {TakeDispatchEffectReport()} " +
             $"dispatch_verify=(verified={verify.Verified},raced={verify.Raced},failed={verify.Failed})";
     }
 
@@ -1852,9 +1866,16 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
                 job.Assumptions = _concurrent.EndConcurrentResolve();
                 mark = MarkAllocation(AllocationStep.Assumptions, mark);
-                // The dispatch's binding decode joins its resolution (IConcurrentResolveHost.PrepareBindingsAhead).
+                // The dispatch's binding decode joins its resolution (IConcurrentResolveHost.PrepareBindingsAhead), and its
+                // pipeline starts compiling here, ahead of the worker (RenderExecutor.StartComputePipelineAhead).
                 if (job.ComputeResult is { Available: true, Consumed: false, ImageCopy: null } resolved)
                 {
+                    if (ComputeCompilesAhead &&
+                        _executor.StartComputePipelineAhead(resolved, compute.GroupsX, compute.GroupsY, compute.GroupsZ, compute.Indirect))
+                    {
+                        Interlocked.Increment(ref _computeCompilesAhead);
+                    }
+
                     _concurrent.PrepareBindingsAhead(resolved.Input.Stage, dispatch: true);
                 }
 

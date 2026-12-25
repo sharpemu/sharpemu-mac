@@ -281,6 +281,12 @@ public static class LiveSwitches
     // Dispatches with no wait between them share a buffer without an order (DispatchChain.KeepsOverlap).
     public static readonly LiveSwitch OverlapBuffersApart = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_BUFFERS_APART"));
 
+    // Under OverlapBuffersApart, dispatches of different programs that meet as writer and reader keep their order.
+    public static readonly LiveSwitch OverlapProgramOrder = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_PROGRAM_ORDER"));
+
+    // A dispatch with no wait before it runs beside earlier ones of its own program, whatever they share or hide.
+    public static readonly LiveSwitch OverlapSameProgram = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_SAME_PROGRAM", unset: 0));
+
     // A dispatch is ordered against writes anywhere a pointer with an unproven offset can reach, not only in the 16 MiB
     // the planner gives it (DispatchChain.KeepsOverlap).
     public static readonly LiveSwitch OverlapPointerWindow = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_POINTER_WINDOW"));
@@ -294,6 +300,13 @@ public static class LiveSwitches
 
     // Whether a mesh draw whose counts the GPU writes may run cached meshlets (MetalRenderHost.IndirectMeshlets.cs).
     public static readonly LiveSwitch IndirectMeshlets = Add(Flag("SHARPEMU_METAL_V2_INDIRECT_MESHLETS"));
+
+    // The launch of a mesh draw or rectangle list whose counts the GPU writes is written inside the draw's render pass, not in a
+    // compute encoder ahead of it (MetalRenderHost.LaunchInPass.cs).
+    public static readonly LiveSwitch LaunchInPass = Add(Flag("SHARPEMU_METAL_V2_LAUNCH_IN_PASS"));
+
+    // GPU time of every encoder, one line each (MetalRenderHost.PassProfile.cs): on for a few seconds of a long run.
+    public static readonly LiveSwitch ProfilePasses = Add(Flag("SHARPEMU_METAL_V2_PROFILE_PASSES", unset: 0));
 
     // How often the performance overlay redraws its live values (OverlayHost.TargetHz).
     public static readonly LiveSwitch OverlayHz = Add(new LiveSwitch("SHARPEMU_OVERLAY_HZ", LiveOwner.Immediate, "1..60",
@@ -376,9 +389,9 @@ public static class LiveSwitches
         ParseMicrosecondsEnvironment(name, Environment.GetEnvironmentVariable(name)),
         ParseMicroseconds, static value => value.ToString(CultureInfo.InvariantCulture));
 
-    /// <summary>The start value of a switch that is on unless turned off: refused when neither.</summary>
-    internal static int ParseFlagEnvironment(string name, string? value) =>
-        string.IsNullOrWhiteSpace(value) ? 1
+    /// <summary>The start value of a switch that is on unless turned off, or off unless turned on: refused when neither.</summary>
+    internal static int ParseFlagEnvironment(string name, string? value, int unset = 1) =>
+        string.IsNullOrWhiteSpace(value) ? unset
         : ParseFlag(value.Trim()) ?? throw new InvalidOperationException($"{name}={value} is not 0 or 1.");
 
     private static int? ParseFlag(string text) => text.ToLowerInvariant() switch
@@ -388,8 +401,8 @@ public static class LiveSwitches
         _ => null,
     };
 
-    private static LiveSwitch Flag(string name) => new(name, LiveOwner.Worker, "0|1",
-        ParseFlagEnvironment(name, Environment.GetEnvironmentVariable(name)),
+    private static LiveSwitch Flag(string name, int unset = 1) => new(name, LiveOwner.Worker, "0|1",
+        ParseFlagEnvironment(name, Environment.GetEnvironmentVariable(name), unset),
         ParseFlag,
         static value => value != 0 ? "1" : "0");
 

@@ -100,6 +100,39 @@ public sealed class ParallelProgramPrefetchComputeTests : IDisposable
         Assert.All(counters.Refused, count => Assert.Equal(0, count));
     }
 
+    // A dispatch job's resolution starts its pipeline's compile on the resolving thread, before the dispatch is taken
+    // (RenderExecutor.StartComputePipelineAhead), and creates no pipeline there. An empty direct dispatch, a resolution
+    // the provider did not stand for, a program the take would not run as a pipeline and the switch off start none.
+    [Fact]
+    public void AResolvedDispatchStartsItsPipelineCompileOnTheResolvingThread()
+    {
+        var banks = Banks().Snapshot();
+        Resolved(banks);
+        var start = Assert.Single(_pipelines.ComputeStartsAhead);
+        Assert.Equal(_pipelines.Compute.Program.Id, start.ProgramId);
+        Assert.NotEqual(Environment.CurrentManagedThreadId, start.Thread);
+        Assert.Equal(0, _pipelines.ComputePipelineAttempts);
+        Assert.Contains("compiles_ahead=1", _prefetch.TakeComputeReport());
+
+        Resolved(banks, x: 0);
+        Assert.Single(_pipelines.ComputeStartsAhead);
+        Resolved(banks, x: 0, y: 0, z: 0, indirect: true);
+        Assert.Equal(2, _pipelines.ComputeStartsAhead.Count);
+
+        _pipelines.AheadRefusal = ComputePrefetchRefusal.Unavailable;
+        _prefetch.SubmitCompute(banks, 0, Initiator, 4, 2, 1, false);
+        _prefetch.WaitIdle();
+        _pipelines.AheadRefusal = ComputePrefetchRefusal.None;
+        var consumed = _pipelines.Compute;
+        _pipelines.Compute = new ComputeProgram { Program = consumed.Program, Input = consumed.Input, Consumed = true };
+        Resolved(banks);
+        _pipelines.Compute = consumed;
+        _prefetch.ComputeCompilesAhead = false;
+        Resolved(banks);
+        Assert.Equal(2, _pipelines.ComputeStartsAhead.Count);
+        Assert.Contains("compiles_ahead=1", _prefetch.TakeComputeReport());
+    }
+
     [Fact]
     public void OtherBanksOrArgumentsAreRefused()
     {

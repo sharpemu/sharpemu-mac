@@ -43,7 +43,8 @@ public static class ShaderPrewarmCompiler
     /// <summary>
     /// As above; with <paramref name="imageLimits"/> (the stable image budget the host answers now), a record whose
     /// session answered another budget is not translated (<paramref name="stale"/>): its specialization follows the
-    /// other image binding policy, which this host's sessions no longer ask for.
+    /// other image binding policy, which this host's sessions no longer ask for. A record whose specialization the plan
+    /// refuses for its image binding policy under the same budget is stale too (an admission rule that changed).
     /// </summary>
     public static bool TryCompileGraphicsPrewarm(in GraphicsPrewarmList.Item item, IGuestGpuBackend compiler,
         StableImageDescriptorLimits? imageLimits, out IGuestCompiledShader? compiled, out string error, out bool stale)
@@ -67,6 +68,9 @@ public static class ShaderPrewarmCompiler
 
             if (!ShaderCorpus.TryBuildRequest(record, out var request, out error))
             {
+                // Same budget, but the plan's admission (StableImageDescriptorLimits.Fits) decides the other policy now:
+                // stale as well, as the compute prewarm counts it (MetalShaderPrewarm.NoteComputeRefusal).
+                stale = error == ResourceMaterializer.ImageBindingPolicyMismatch;
                 return false;
             }
 

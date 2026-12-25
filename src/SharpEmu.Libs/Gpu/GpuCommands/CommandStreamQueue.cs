@@ -172,6 +172,9 @@ public sealed class CommandStreamQueue
 
     public ulong SubmissionsStarted { get; private set; }
 
+    /// <summary>The <see cref="CommandSubmission.RegionVersion"/> of the submission whose slice runs now.</summary>
+    public long CurrentRegionVersion { get; private set; }
+
     public ulong SlicesRun { get; private set; }
 
     public ulong BlockedRetries { get; private set; }
@@ -2300,6 +2303,7 @@ public sealed class CommandStreamQueue
         }
 
         SlicesRun++;
+        CurrentRegionVersion = submission.RegionVersion;
         var sliceStarted = PacketProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         processor.MayDeferForLanding = mayDeferForLanding;
         processor.CompletedGpuTick = completedGpuTick;
@@ -2535,6 +2539,48 @@ public sealed class CommandStreamQueue
         }
 
         return (IReadOnlyList<(int, ulong, CommandSubmissionKind, ulong, CommandWaitCondition, double)>?)stalls ?? [];
+    }
+
+    // Diagnostics: every queue whose head is blocked, with the packet it is parked on.
+    public List<(int QueueId, ulong SubmissionId, ulong PacketAddress)> BlockedHeads()
+    {
+        var heads = new List<(int, ulong, ulong)>();
+        lock (_gate)
+        {
+            for (var queueId = 0; queueId < QueueCount; queueId++)
+            {
+                if (_queues[queueId].First is { } head && head.Value.Blocked)
+                {
+                    heads.Add((queueId, head.Value.SubmissionId, head.Value.BlockedPacketAddress));
+                }
+            }
+        }
+
+        return heads;
+    }
+
+    // Diagnostics: where a queued submission's packets are, so a stall report can list them.
+    public bool TryGetSubmissionRange(int queueId, ulong submissionId, out ulong address, out uint dwordCount)
+    {
+        lock (_gate)
+        {
+            if ((uint)queueId < (uint)QueueCount)
+            {
+                foreach (var submission in _queues[queueId])
+                {
+                    if (submission.SubmissionId == submissionId)
+                    {
+                        address = submission.Address;
+                        dwordCount = submission.DwordCount;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        address = 0;
+        dwordCount = 0;
+        return false;
     }
 
     // Diagnostics: every non-empty queue's length and head, with what a blocked head waits for.

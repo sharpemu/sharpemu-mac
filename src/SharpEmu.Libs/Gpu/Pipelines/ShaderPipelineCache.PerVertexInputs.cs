@@ -52,8 +52,10 @@ internal sealed partial class ShaderPipelineCache
             return Gen5PixelInputMapping.PerVertexParameterMask(program, controls);
         }
 
-        var attributes = PixelAnalysisOf(program).PerVertexAttributes;
-        var parameters = 0u;
+        var analysis = PixelAnalysisOf(program);
+        var attributes = analysis.PerVertexAttributes;
+        var parameters = Gen5PixelInputMapping.ParametersOf(
+            Gen5PixelInputMapping.SmoothSlotsSharingFlatParameter(analysis.Slots.Read, analysis.Slots.ProvokingOnly, controls), controls);
         while (attributes != 0)
         {
             var attribute = System.Numerics.BitOperations.TrailingZeroCount(attributes);

@@ -707,7 +707,7 @@ public sealed class ShaderPrewarmListTests : IDisposable
     // binding layout among them. A new name leaves every list behind: a cold start for each title. It may only change with a
     // deliberate format change; what a record does not keep is a field or a method (BindingLayout.BufferWordCount).
     [Fact]
-    public void TheGraphicsListKeepsTheNameOfTheRecordedLists() => Assert.Equal("graphics-prewarm-ff183bfa", GraphicsPrewarmList.Stem);
+    public void TheGraphicsListKeepsTheNameOfTheRecordedLists() => Assert.Equal("graphics-prewarm-ac56cef0", GraphicsPrewarmList.Stem);
 
     [Theory]
     [InlineData(0)]

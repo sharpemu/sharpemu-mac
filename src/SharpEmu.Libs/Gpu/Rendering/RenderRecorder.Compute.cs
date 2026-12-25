@@ -305,6 +305,12 @@ internal sealed partial class RenderRecorder
                             using var stall = HostCompileStall.Shared.Begin();
                             do
                             {
+                                // A compile still queued is built here instead of waited for.
+                                if (_pipelines.TryBuildComputePipelineNow(computeProgram.Program))
+                                {
+                                    continue;
+                                }
+
                                 var completion = _pipelines.GetComputePipelineCompletion(computeProgram.Program);
                                 if (completion is null)
                                 {

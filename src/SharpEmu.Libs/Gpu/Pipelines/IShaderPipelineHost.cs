@@ -334,6 +334,11 @@ public interface IShaderPipelineHost
 
     Task? GetComputePipelineCompletion(ShaderProgram program) => null;
 
+    // A dispatch that may not be left out is about to wait for this program's compile: a backend whose compile is still
+    // queued behind others builds it on the calling thread now (true) instead of leaving the caller to wait for the
+    // whole queue ahead of it. False when there is nothing queued to build (none started, or a compiler thread has it).
+    bool TryBuildComputePipelineNow(ShaderProgram program) => false;
+
     // Creates the compute pipeline without blocking the command stream on the host
     // shader compiler: false means the compile is still running and the caller should ask
     // again, true hands over the finished pipeline. A backend that compiles cheaply keeps
