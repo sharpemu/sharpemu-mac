@@ -69,7 +69,7 @@ public static class MacOSHost
     /// lands right above that range, where a title may ask for memory.
     /// </summary>
     [System.Diagnostics.Conditional("SHARPEMU_NATIVE_ARM64")]
-    public static void PrepareGuestAddresses() => MacSharedRegion.ReleaseUnused();
+    public static void PrepareGuestAddresses() => MacSharedRegion.PrepareLowAddresses();
 
     /// <summary>
     /// Creates the view backend's guest-memory sharing side, for the two-process split: shared

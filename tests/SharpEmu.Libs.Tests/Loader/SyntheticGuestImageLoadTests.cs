@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE;
 using System.Buffers.Binary;
 using SharpEmu.Core.Loader;
 using SharpEmu.Core.Memory;
@@ -23,7 +24,7 @@ public sealed class SyntheticGuestImageLoadTests
     private const int ElfHeaderSize = 0x40;
     private const int ProgramHeaderSize = 0x38;
     private const uint PtLoad = 1;
-    private const ulong Ps5MainImageBase = 0x0000_0008_0000_0000;
+    private static ulong Ps5MainImageBase => GuestMemoryLayout.ImageBase;
     private const ulong SegmentVirtualAddress = 0x1000;
 
     // xor eax, eax ; ret - a guest entry that returns to its caller immediately.

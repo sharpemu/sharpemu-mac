@@ -22,7 +22,7 @@ public sealed class ModuleStartThreadTests
     private const string CreateNid = "6UgtwV+0zb4";
     private const string JoinNid = "onNY9Byn-W8";
     private const string UsleepNid = "1jfXLRVzisc";
-    private const ulong Code = 0x9_0000_0000;
+    private static readonly ulong Code = ProgramAddresses.Beside(0x9_0000_0000);
     private const int CodeBytes = 0x4000;
     private const ulong WorkerResult = 0x77;
 
