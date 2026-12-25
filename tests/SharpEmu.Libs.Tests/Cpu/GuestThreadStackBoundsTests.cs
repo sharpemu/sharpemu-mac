@@ -17,9 +17,7 @@ public sealed class GuestThreadStackBoundsTests
         const BindingFlags privateInstance = BindingFlags.NonPublic | BindingFlags.Instance;
         const ulong stackSize = 0x20_0000;
         const ulong stackStride = 0x100_0000;
-        var highestStack = OperatingSystem.IsWindows()
-            ? 0x0000_7FFF_E000_0000UL
-            : 0x0000_6FFF_E000_0000UL;
+        var highestStack = SharpEmu.Core.Cpu.Native.Platform.DirectExecutionPlatform.Current.GuestThreadStackBaseAddress;
         var backendType = typeof(DirectExecutionBackend);
         var threadType = backendType.GetNestedType("GuestThreadState", BindingFlags.NonPublic)!;
         var modules = new ModuleManager();

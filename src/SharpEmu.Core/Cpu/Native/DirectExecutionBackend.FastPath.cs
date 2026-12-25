@@ -134,7 +134,15 @@ public sealed unsafe partial class DirectExecutionBackend
 		"wPJGwI2RM2I" or // sceSystemGestureUpdateAllTouchRecognizer
 		// Keyboard and mouse surfaces the host does not present to the guest.
 		"-4GCfYdNF1s" or // sceImeUpdate
-		"x8qnXqh-tiM";   // sceMouseRead
+		"x8qnXqh-tiM" or // sceMouseRead
+		// The CPU profiler, which is never attached: a title marks up every scope, and the job manager module it
+		// ships reports every job.
+		"zw+celG7zSI" or // sceRazorCpuPushMarker
+		"uZrOwuNJX-M" or // sceRazorCpuPushMarkerStatic
+		"YpkGsMXP3ew" or // sceRazorCpuPopMarker
+		"9FowWFMEIM8" or // sceRazorCpuJobManagerSequence
+		"KP+TBWGHlgs" or // sceRazorCpuJobManagerJob
+		"dnEdyY4+klQ";   // sceRazorCpuJobManagerDispatch
 
 	private uint _fastPathBlockTlsIndex = uint.MaxValue;
 	private bool _guestFastPathEnabled;

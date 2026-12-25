@@ -30,20 +30,61 @@ internal static class SiteMap
     /// <summary>The guest instruction that the host instruction at a word offset belongs to.</summary>
     public static ulong Find(ReadOnlySpan<byte> map, int word)
     {
-        var (at, guest) = (0, 0ul);
-        for (var next = 0; next < map.Length;)
+        var guest = 0ul;
+        foreach (var site in Decode(map))
         {
-            at += (int)Read(map, ref next);
-            var distance = Read(map, ref next);
-            if (at > word)
+            if (site.Word > word)
             {
                 break;
             }
 
-            guest += distance >> 1 ^ (0 - (distance & 1));
+            guest = site.Guest;
         }
 
         return guest;
+    }
+
+    /// <summary>The first host instruction of a guest instruction.</summary>
+    public static bool TryFind(ReadOnlySpan<byte> map, ulong guest, out int word)
+    {
+        foreach (var site in Decode(map))
+        {
+            if (site.Guest == guest)
+            {
+                word = site.Word;
+                return true;
+            }
+        }
+
+        word = 0;
+        return false;
+    }
+
+    /// <summary>What <see cref="Encode"/> was given.</summary>
+    public static Sites Decode(ReadOnlySpan<byte> map) => new(map);
+
+    /// <summary>For <c>foreach</c>.</summary>
+    public ref struct Sites(ReadOnlySpan<byte> map)
+    {
+        private readonly ReadOnlySpan<byte> _map = map;
+        private int _next;
+
+        public GuestSite Current { get; private set; }
+
+        public readonly Sites GetEnumerator() => this;
+
+        public bool MoveNext()
+        {
+            if (_next >= _map.Length)
+            {
+                return false;
+            }
+
+            var word = Current.Word + (int)Read(_map, ref _next);
+            var distance = Read(_map, ref _next);
+            Current = new GuestSite(word, Current.Guest + (distance >> 1 ^ (0 - (distance & 1))));
+            return true;
+        }
     }
 
     private static void Write(List<byte> bytes, ulong value)

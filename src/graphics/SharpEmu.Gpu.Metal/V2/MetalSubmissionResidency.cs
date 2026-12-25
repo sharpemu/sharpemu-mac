@@ -30,6 +30,8 @@ internal sealed class MetalSubmissionResidency : IDisposable
     private static readonly nint SelCommit = MetalNative.Selector("commit");
     private static readonly nint SelContains = MetalNative.Selector("containsAllocation:");
     private static readonly nint SelRelease = MetalNative.Selector("release");
+    private static readonly nint SelAllocationCount = MetalNative.Selector("allocationCount");
+    private static readonly nint SelAllocatedSize = MetalNative.Selector("allocatedSize");
 
     private readonly nint _device;
     private readonly List<(nint Set, ulong Serial)> _inFlight = new();
@@ -148,13 +150,13 @@ internal sealed class MetalSubmissionResidency : IDisposable
     /// <summary>
     /// Commits the set and attaches it to <paramref name="commandBuffer"/>, which is about to be
     /// committed; zero for a command buffer that will never be committed (its set is kept until
-    /// its serial completes all the same).
+    /// its serial completes all the same). Returns what the attached set holds, nothing when none was.
     /// </summary>
-    public void Attach(MetalCommandBuffer commandBuffer)
+    public (ulong Allocations, ulong Bytes) Attach(MetalCommandBuffer commandBuffer)
     {
         if (_current == 0)
         {
-            return;
+            return default;
         }
 
         if (_currentDirty)
@@ -163,6 +165,7 @@ internal sealed class MetalSubmissionResidency : IDisposable
             Interlocked.Increment(ref _commits);
         }
 
+        (ulong Allocations, ulong Bytes) attached = default;
         if (!commandBuffer.IsNull && _currentAdds != 0)
         {
             if (!_currentAttached)
@@ -170,11 +173,13 @@ internal sealed class MetalSubmissionResidency : IDisposable
                 commandBuffer.UseResidencySet(_current);
             }
 
+            attached = (MetalV2Native.SendValue64(_current, SelAllocationCount), MetalV2Native.SendValue64(_current, SelAllocatedSize));
             Interlocked.Increment(ref _attached);
         }
 
         _inFlight.Add((_current, _currentSerial));
         _current = 0;
+        return attached;
     }
 
     /// <summary>

@@ -57,7 +57,7 @@ public sealed class LibcInternalThreadAtexitTests
         Assert.Equal(0UL, context[CpuRegister.Rax]);
     }
 
-    private sealed class RecordingScheduler : IGuestThreadScheduler
+    internal sealed class RecordingScheduler : IGuestThreadScheduler
     {
         public List<(ulong EntryPoint, ulong Argument)> Calls { get; } = [];
         public Action<ulong>? OnCall { get; set; }

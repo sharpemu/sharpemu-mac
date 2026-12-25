@@ -22,7 +22,7 @@ namespace SharpEmu.Gpu.Metal.Tests;
 /// still lands its labels and counts as done, and the PERF line's account names what the
 /// device holds. Device work is behind the exclusive device gate.
 /// </summary>
-public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
+public sealed unsafe partial class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
 {
     private const ulong GuestBase = 0x2_0000_0000;
     private const ulong Granule = MetalGuestMemory.DefaultGranuleBytes;
@@ -647,10 +647,10 @@ public sealed unsafe class MetalGpuMemoryBudgetTests(ITestOutputHelper output)
         private readonly List<nint> _gates = [];
         private bool _disposed;
 
-        public Rig(nint device)
+        public Rig(nint device, int maxCommandBuffers = MetalCommandBufferSlots.QueueLimit, bool? metal4 = null)
         {
             _device = device;
-            _queue = MetalQueue.Create(device);
+            _queue = MetalQueue.Create(device, maxCommandBuffers, metal4);
             _pages = new PageGuard(_space);
             Host = new MetalRenderHost(device, _queue, Backing, Backing, _pages, new MetalGpuWorkerRelay(static () => { }));
         }

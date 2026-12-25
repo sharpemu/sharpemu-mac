@@ -546,6 +546,29 @@ public static partial class NpManagerExports
             ctx,
             ctx[CpuRegister.Rdi] == 0 || ctx[CpuRegister.Rsi] == 0 ? NpErrorInvalidArgument : NpErrorSignedOut);
 
+    /// <summary>Gen5 ABI: online id, user id output. The same answers as the lookup by account id.</summary>
+    [SysAbiExport(
+        Nid = "F6E4ycq9Dbg",
+        ExportName = "sceNpGetUserIdByOnlineId",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceNpManager")]
+    public static int NpGetUserIdByOnlineId(CpuContext ctx) =>
+        SetReturn(
+            ctx,
+            ctx[CpuRegister.Rdi] == 0 || ctx[CpuRegister.Rsi] == 0 ? NpErrorInvalidArgument : NpErrorSignedOut);
+
+    /// <summary>
+    /// Gen5 ABI: parameter {size, user id, features}. A title reports the use of an online feature that needs PS Plus,
+    /// which a signed-out user cannot do.
+    /// </summary>
+    [SysAbiExport(
+        Nid = "P6piso307SE",
+        ExportName = "sceNpNotifyPremiumFeature",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceNpManager")]
+    public static int NpNotifyPremiumFeature(CpuContext ctx) =>
+        SetReturn(ctx, ctx[CpuRegister.Rdi] == 0 ? NpErrorInvalidArgument : NpErrorSignedOut);
+
     // The unregister calls take no arguments. Only the reachability callback is tracked;
     // unregistering it when none is registered is CALLBACK_NOT_REGISTERED (both references).
     // The other three return success either way (anyps5), since a title tearing down after a

@@ -453,6 +453,9 @@ internal sealed class MetalCompletionQueue : IDisposable
     /// <summary>Runs on the thread that recorded a failure: the host wakes its worker to act on it.</summary>
     public Action? FailureRecorded { get; set; }
 
+    /// <summary>A <see cref="WaitFor"/> has lasted <see cref="StallSeconds"/> and goes on; on the waiting thread, with the serial.</summary>
+    public Action<ulong>? WaitStalled { get; set; }
+
     /// <summary>Whether the handler recorded a failure the worker has not taken yet.</summary>
     public bool HasFailuresToTake => !_failures.IsEmpty;
 
@@ -830,6 +833,7 @@ internal sealed class MetalCompletionQueue : IDisposable
                 $"A completion has not arrived in {StallSeconds}s and the wait is still running: " +
                 $"serial={serial} signalled={SignaledValue} published={Volatile.Read(ref _publishedSerial)} " +
                 $"pending={PendingCount}.");
+            WaitStalled?.Invoke(serial);
         }
 
         var signalled = System.Diagnostics.Stopwatch.GetTimestamp();

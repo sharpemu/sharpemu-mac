@@ -283,7 +283,7 @@ internal static partial class MetalV2Presenter
             throw GpuFatal.Fatal("No Metal device is available.");
         }
 
-        _queue = MetalQueue.Create(_device);
+        _queue = MetalQueue.Create(_device, MetalCommandBufferSlots.QueueLimit);
         _presentQueue = MetalQueue.Create(_device);
         if (_queue.IsNull || _presentQueue.IsNull)
         {

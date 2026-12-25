@@ -9,6 +9,21 @@ public sealed class SpanSnapshot(ulong[] starts, ulong[] ends)
 
     internal ReadOnlySpan<ulong> Starts => starts;
     internal ReadOnlySpan<ulong> Ends => ends;
+
+    // Whether a span reaches into the area of the guest threads' stacks (GuestMemoryLayout.StackAreaStart).
+    internal bool TouchesStackArea { get; } = ReachesIntoStackArea(starts, ends);
+
+    private static bool ReachesIntoStackArea(ulong[] starts, ulong[] ends)
+    {
+        for (var index = 0; index < starts.Length; index++)
+        {
+            if (GuestMemoryLayout.OverlapsStackArea(starts[index], ends[index] - starts[index]))
+                return true;
+        }
+
+        return false;
+    }
+
     // Contains remembers, per thread, the span of its last complete hit in a snapshot; SHARPEMU_SPAN_CONTAINS_CACHE=0
     // searches every query.
     private static readonly bool CacheLastHit = Environment.GetEnvironmentVariable("SHARPEMU_SPAN_CONTAINS_CACHE") != "0";

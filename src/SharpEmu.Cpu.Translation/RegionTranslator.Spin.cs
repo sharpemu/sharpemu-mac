@@ -54,7 +54,7 @@ internal sealed partial class RegionTranslator
             at = next.NextIP;
             if (next.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch)
             {
-                if (next.NearBranchTarget <= pause.IP && _instructions.ContainsKey(next.NearBranchTarget))
+                if (next.NearBranchTarget <= pause.IP && (_instructions.ContainsKey(next.NearBranchTarget) || IsJoint(next.NearBranchTarget)))
                 {
                     return true;
                 }

@@ -59,6 +59,7 @@ public sealed class GpuProcessHost : IDisposable
     public const string ExecutableName = "SharpEmu.GpuHost";
 
     private const string RegionPrefix = "segpu";
+    private const int Sigterm = 15;
 
     private readonly GpuProcessHostOptions _options;
     private readonly ManualResetEventSlim _exited = new(false);
@@ -434,7 +435,9 @@ public sealed class GpuProcessHost : IDisposable
         _exited.Set();
         if (Volatile.Read(ref _disposed) == 0)
         {
-            Console.Error.WriteLine($"[GPU-PROCESS][WARN] GPU host {ProcessId} exited unexpectedly ({DescribeExit()}).");
+            Console.Error.WriteLine((status & 0x7F) == Sigterm
+                ? $"[GPU-PROCESS][INFO] GPU host {ProcessId} was asked to stop (signal {Sigterm})."
+                : $"[GPU-PROCESS][WARN] GPU host {ProcessId} exited unexpectedly ({DescribeExit()}).");
         }
     }
 

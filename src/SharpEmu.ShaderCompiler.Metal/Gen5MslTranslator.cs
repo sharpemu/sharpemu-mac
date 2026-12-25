@@ -1042,6 +1042,7 @@ public static partial class Gen5MslTranslator
 
             AppendBufferWordConstants(source);
             AppendGcnSplitFormats(source);
+            EmitHeapFunctions(source);
 
             source.AppendLine();
 

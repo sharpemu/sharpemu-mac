@@ -69,6 +69,12 @@ usual causes; the log names the one that applies.
 `The game was stopped by an emulator failure`. The reason is in the GPU process's own
 log, `<log>.gpuhost.log` with `--log-file`.
 
+**The game stopped itself.** The log says `The game stopped itself with an error:` and names the
+call (`abort()`, `sceKernelDebugRaiseException(...)`) and the thread. The game found something it
+could not go on with. The cause is usually above that line: look for a `failed with 0x...` line of a
+memory call, which names the call, its arguments, what is mapped around the address and how
+much memory is left.
+
 **The game made no progress.** The stall watchdog ends the process when, for 20 seconds (scaled up when the
 machine's load average is high), the guest makes no import progress and the GPU
 side it may be waiting for does nothing either: no command-stream slice, draw,
@@ -90,6 +96,14 @@ lines say what hangs:
 - `[METAL-V2][STALL-REPORT]`: the command stream, the item the GPU worker runs,
   the compiles, and what each queue waits for. With the GPU process, that process
   writes them; if it does not answer within seconds, the log says so.
+  `in_flight[0]` is the oldest command buffer the GPU has not finished.
+  `status=[committed]` with `kernel_started=no` means macOS has not started it,
+  `gpu_started=yes` that it runs, and `cpu_barriers=[passed of]` how far it got.
+  The buffers behind a stuck one look unstarted too, so judge by the first.
+  macOS ends GPU work after about 5 seconds, so an older one with `failed=0` is
+  not running. `memory:` is what the GPU and the Mac had at that moment.
+- `[METAL-V2][IN-FLIGHT]`: the same lines, written while the GPU worker still
+  waits, 5 to 6 seconds into it.
 
 Set `SHARPEMU_STALL_WATCHDOG_SECONDS` to a larger value, or to `0` to turn the
 watchdog off.

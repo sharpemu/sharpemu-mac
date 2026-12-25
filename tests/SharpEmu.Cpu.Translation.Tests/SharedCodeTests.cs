@@ -180,8 +180,8 @@ public sealed unsafe class SharedCodeTests
                     }
                 }
 
-                // The jump and what it goes to are one region.
-                Assert.Equal(regions == 0 ? 4 : regions + 2, code.RegionCount);
+                // The jump links to what it goes to, as the call does.
+                Assert.Equal(regions == 0 ? 4 : regions + 1, code.RegionCount);
                 regions = code.RegionCount;
             }
 
@@ -338,6 +338,213 @@ public sealed unsafe class SharedCodeTests
             a.mov(eax, value);
             a.ret();
         });
+    }
+
+    /// <summary>
+    /// Only an indirect jump leads to the cases of a switch, so each is translated from its own start. The long rest of
+    /// the function behind them exists once nevertheless, also after it has changed.
+    /// </summary>
+    [NativeFact]
+    public void TheCasesOfASwitchShareTheRestOfTheirFunction()
+    {
+        const int cases = 60;
+        const ulong main = 0x10_0000;
+        const ulong tail = 0x10_2000;
+        const int length = 400;
+        var pieces = new Pieces();
+        pieces.Put(main, a => a.jmp(rcx));
+        for (var n = 0; n < cases; n++)
+        {
+            pieces.Put(Case(n), a =>
+            {
+                a.add(rdi, n);
+                a.jmp(tail);
+            });
+        }
+
+        Change(1);
+        lock (GuestMemory.Gate)
+        {
+            using var code = pieces.Translations();
+            using var runner = new GuestRunner(code);
+            var regions = 0;
+            for (var step = 1; step <= 4; step++)
+            {
+                if (step > 1)
+                {
+                    Change(step);
+                    code.Invalidate(tail + 40, 1);
+                    regions = code.RegionCount;
+                }
+
+                var once = (nuint)0;
+                for (var round = 0; round < 2; round++)
+                {
+                    for (var n = 0; n <= cases; n++)
+                    {
+                        runner.State->Gpr[7] = 1000;
+                        runner.State->Gpr[1] = Case(n);
+                        runner.State->Gpr[2] = 0;
+                        Assert.Equal(GuestExit.StopAddress, RunAt(runner, main));
+                        Assert.Equal(1000ul + (ulong)n, runner.State->Gpr[7]);
+                        Assert.Equal((ulong)(step * length * 3), runner.State->Gpr[2]);
+                        once = once == 0 ? code.CodeBytes : once;
+                    }
+                }
+
+                Assert.InRange((long)(code.CodeBytes - once), 0, cases * 128);
+
+                // At first all of them and the jump there. Then the rest, and the one whose region it was in.
+                Assert.InRange(code.RegionCount - regions, 1, step == 1 ? cases + 2 : 2);
+            }
+        }
+
+        static ulong Case(int n) => n == cases ? tail - 4 : 0x10_1000 + ((ulong)n * 32);
+
+        // The last case has no jump: it runs into the rest.
+        void Change(int value) => pieces.Put(Case(cases), a =>
+        {
+            var again = a.CreateLabel();
+            a.add(rdi, cases);
+            a.mov(r8d, 3);
+            a.Label(ref again);
+            for (var n = 0; n < length; n++)
+            {
+                a.add(rdx, value);
+            }
+
+            a.dec(r8d);
+            a.jnz(again);
+            a.ret();
+        });
+    }
+
+    /// <summary>
+    /// Where regions begin and end depends on what ran first. Registers, vectors and flags have to come out the same
+    /// however a program is cut, also when parts of it are dropped in between.
+    /// </summary>
+    [NativeFact]
+    public void AProgramDoesTheSameHoweverItIsCut()
+    {
+        var bytes = GuestProgram.WithExit(ControlFlowTests.Assemble(a =>
+        {
+            var loop = a.CreateLabel();
+            var carried = a.CreateLabel();
+            var even = a.CreateLabel();
+            var join = a.CreateLabel();
+            var call = a.CreateLabel();
+            var end = a.CreateLabel();
+            a.mov(ecx, 300);
+            a.Label(ref loop);
+            a.add(rax, rdx);
+            a.jc(carried);
+            a.adc(rdx, rax);
+            a.Label(ref carried);
+            a.setp(bl);
+            a.movzx(ebx, bl);
+            a.lea(rsi, __[rsi + rbx * 2]);
+            a.vpaddd(ymm1, ymm1, ymm0);
+            a.test(cl, 1);
+            a.jz(even);
+            a.vpxor(xmm2, xmm1, xmm3);
+            a.rol(rdx, cl);
+            a.jmp(join);
+            a.Label(ref even);
+            a.vpaddq(ymm2, ymm2, ymm1);
+            a.sub(rdi, rax);
+            a.Label(ref join);
+            a.sbb(r8, rdi);
+            a.vpaddd(ymm4, ymm4, ymm2);
+            a.call(call);
+            a.dec(ecx);
+            a.jnz(loop);
+            a.jmp(end);
+            a.Label(ref call);
+            a.adc(r9, r8);
+            a.cmp(r9b, dl);
+            a.setl(bl);
+            a.add(r10b, bl);
+            a.ret();
+            a.Label(ref end);
+            a.nop();
+        }));
+        var starts = new List<ulong>();
+        var decoder = Decoder.Create(64, bytes, GuestMemory.Code);
+        while (decoder.IP < GuestMemory.Code + (ulong)bytes.Length - 8)
+        {
+            starts.Add(decoder.Decode().IP);
+        }
+
+        var random = new Random(11);
+        var before = RandomPrograms.RandomMachine(random, true);
+        before.Gpr[4] = GuestMemory.Data + 4096;
+        lock (GuestMemory.Gate)
+        {
+            bytes.CopyTo(GuestMemory.CodeBytes);
+            using var whole = GuestProgram.Runner(MemoryOrdering.Hardware);
+            var (expected, exit) = GuestProgram.Run(whole, before);
+            Assert.Equal(GuestExit.StopAddress, exit);
+            for (var round = 0; round < 200; round++)
+            {
+                using var runner = GuestProgram.Runner(MemoryOrdering.Hardware);
+                for (var n = random.Next(1, 12); n > 0; n--)
+                {
+                    Assert.NotEqual(0, runner.Code.Find(starts[random.Next(starts.Count)], false));
+                    if (random.Next(4) == 0)
+                    {
+                        runner.Code.Invalidate(starts[random.Next(starts.Count)], 1);
+                    }
+                }
+
+                (var after, exit) = GuestProgram.Run(runner, before);
+                Assert.Equal(GuestExit.StopAddress, exit);
+                Assert.Equal(expected.Gpr, after.Gpr);
+                Assert.Equal(expected.Flags, after.Flags);
+                Assert.Equal(expected.Ymm, after.Ymm);
+                Assert.Equal(expected.Data, after.Data);
+            }
+        }
+    }
+
+    /// <summary>The loop has no call, so nothing but the jump back leads to the start of any code.</summary>
+    [NativeFact]
+    public void ALoopNoticesThatItsCodeHasChanged()
+    {
+        const ulong main = 0x10_0000;
+        var pieces = new Pieces();
+        pieces.Put(main, a =>
+        {
+            var again = a.CreateLabel();
+            a.xor(eax, eax);
+            a.Label(ref again);
+            a.inc(rax);
+            a.jmp(again);
+        });
+        lock (GuestMemory.Gate)
+        {
+            using var code = pieces.Translations();
+            RunThreads(2, index =>
+            {
+                if (index == 1)
+                {
+                    Assert.True(SpinWait.SpinUntil(() => code.RegionCount == 1, 10_000), "Nobody started.");
+                    Thread.Sleep(20);
+                    pieces.Put(main, a =>
+                    {
+                        a.xor(eax, eax);
+                        a.mov(edx, 7);
+                        a.ret();
+                    });
+                    code.Invalidate(main + 2, 5);
+                    return;
+                }
+
+                using var runner = new GuestRunner(code);
+                Assert.Equal(GuestExit.StopAddress, RunAt(runner, main));
+                Assert.Equal(7ul, runner.State->Gpr[2]);
+                Assert.NotEqual(0ul, runner.State->Gpr[0]);
+            });
+        }
     }
 
     /// <summary>More indirect targets than one set of the dispatch table holds, and the address that an empty entry has.</summary>
@@ -509,6 +716,10 @@ public sealed unsafe class SharedCodeTests
             var behind = n + 1 < sites.Count ? sites[n + 1].Word - 1 : sites[n].Word + 100;
             Assert.Equal(sites[n].Guest, SiteMap.Find(map, behind));
         }
+
+        Assert.True(SiteMap.TryFind(map, ulong.MaxValue, out var found));
+        Assert.Equal(word, found);
+        Assert.False(SiteMap.TryFind(map, 1, out _));
     }
 
     /// <summary>Runs threads to their end and reports the first failure in any of them.</summary>

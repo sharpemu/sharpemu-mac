@@ -15,6 +15,7 @@ public readonly record struct ColorTargetWords(
     ulong CmaskAddress,
     ulong FmaskAddress,
     uint ClearWord0,
+    uint ClearWord1,
     ulong DccAddress)
 {
     public uint SliceStart => View & 0x1FFF;

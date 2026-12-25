@@ -235,7 +235,7 @@ public static partial class KernelMemoryCompatExports
         if (!TryResolveVirtualRange(queryAddress, findNext: (flags & 1) != 0, out var range))
         {
             TraceVirtualQuery(ctx, queryAddress, flags, null);
-            return MemoryAccessDenied;
+            return NoteMemoryCall(ctx, "sceKernelVirtualQuery", 4, MemoryAccessDenied, queryAddress);
         }
 
         TraceVirtualQuery(ctx, queryAddress, flags, range);

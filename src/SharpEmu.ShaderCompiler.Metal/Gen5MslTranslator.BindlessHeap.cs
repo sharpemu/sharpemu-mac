@@ -92,6 +92,11 @@ public static partial class Gen5MslTranslator
         {
             var key = _indirectKeyScratch.TryGetValue(use.KeyMemoryIndex, out var scratch) ? scratch : "0u";
             var viewDword = _request.Bindings.HeapViewsDword + (uint)use.View * HeapView.DwordCount;
+            if (HeapOutOfLine)
+            {
+                return HeapRecordCall($"{key} + {HeapLiteral(use.Immediate)}", viewDword, sampler);
+            }
+
             var offset = Temp("uint", $"{key} + {HeapLiteral(use.Immediate)}");
             var word0 = Temp("uint", ShaderDataDword(viewDword));
             var word1 = Temp("uint", ShaderDataDword(viewDword + 1));
@@ -169,6 +174,12 @@ public static partial class Gen5MslTranslator
         {
             if (HeapMarkCovered(slot, index))
             {
+                return;
+            }
+
+            if (HeapOutOfLine && !_insideHeapFunction)
+            {
+                EmitHeapMarkCall(slot, index);
                 return;
             }
 
@@ -301,31 +312,50 @@ public static partial class Gen5MslTranslator
                         : TryEmitHeapRead(instruction, image, ImageNumericClass.Float, layers: false, out error);
                 }
 
-                var elementClass = HeapElementClass(_heapRecordIndex);
-                foreach (var numericClass in new[] { ImageNumericClass.Float, ImageNumericClass.Uint, ImageNumericClass.Sint })
+                var volume = IsHeapVolumeRead(instruction, slot);
+                if (!HeapOutOfLine || Gen5ImageOpcodes.Has(instruction.Opcode, Gen5ImageOp.Packed))
                 {
-                    Line($"if ({elementClass} == {HeapLiteral(BindlessHeap.ClassCode(numericClass))})");
-                    Line("{");
-                    _indent++;
-                    var emitted = numericClass == ImageNumericClass.Float && IsHeapVolumeRead(instruction, slot)
-                        ? TryEmitHeapVolumeRead(instruction, image, out error)
-                        : TryEmitHeapRead(instruction, image, numericClass, layers: false, out error);
-                    _indent--;
-                    Line("}");
-                    if (!emitted)
-                    {
-                        return false;
-                    }
+                    return TryEmitHeapLoadClasses(instruction, image, _heapRecordIndex, volume, out error);
                 }
 
-                error = string.Empty;
-                return true;
+                var failure = string.Empty;
+                var called = TryEmitHeapLoadCall(instruction, image, _heapRecordIndex, (inside, element) =>
+                {
+                    _heapRecordIndex = element;
+                    return TryEmitHeapLoadClasses(instruction, inside, element, volume, out failure);
+                });
+                error = failure;
+                return called;
             }
             finally
             {
                 _heapRecordIndex = null;
                 _heapImageValid = null;
             }
+        }
+
+        // A load or size query through the declaration of each numeric class its element can have.
+        private bool TryEmitHeapLoadClasses(Gen5ShaderInstruction instruction, Gen5ImageControl image, string element, bool volume, out string error)
+        {
+            var elementClass = HeapElementClass(element);
+            foreach (var numericClass in new[] { ImageNumericClass.Float, ImageNumericClass.Uint, ImageNumericClass.Sint })
+            {
+                Line($"if ({elementClass} == {HeapLiteral(BindlessHeap.ClassCode(numericClass))})");
+                Line("{");
+                _indent++;
+                var emitted = numericClass == ImageNumericClass.Float && volume
+                    ? TryEmitHeapVolumeRead(instruction, image, out error)
+                    : TryEmitHeapRead(instruction, image, numericClass, layers: false, out error);
+                _indent--;
+                Line("}");
+                if (!emitted)
+                {
+                    return false;
+                }
+            }
+
+            error = string.Empty;
+            return true;
         }
 
         // The 3D element when the record holds a volume, its 2D-array element otherwise.

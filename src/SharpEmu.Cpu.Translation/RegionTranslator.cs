@@ -17,7 +17,10 @@ namespace SharpEmu.Cpu.Translation;
 /// a stub for the dispatcher and is patched once its target is translated. Indirect ones go through the
 /// dispatcher with the guest target in x17. Calls also push the guest and the host return address on the
 /// return stack (x25), so that a matching return is a plain host return, which the CPU predicts.</para>
-/// <para>Every entry begins with a nop. When the guest code has changed, it becomes a branch to the region's last few
+/// <para>A region ends where other regions already have the code that follows, and links to it. Otherwise each case of
+/// a switch, which only an indirect jump leads to, would come with a copy of the rest of its function. That can be
+/// at any joint: an entry or the target of a direct jump.</para>
+/// <para>Every joint begins with a nop. When the guest code has changed, it becomes a branch to the region's last few
 /// instructions, which leave with <see cref="GuestExit.Stale"/>.</para>
 /// <para>The code refers to nothing by host address, so it can be placed anywhere.</para>
 /// </remarks>
@@ -27,7 +30,8 @@ internal sealed partial class RegionTranslator(
     GuestRange stops,
     bool alternateFloat,
     MovedRange moved,
-    SiteNotes notes)
+    SiteNotes notes,
+    AddressSet? joints = null)
 {
     private static readonly IReadOnlySet<ulong> NoFunctions = new HashSet<ulong>();
 
@@ -44,6 +48,7 @@ internal sealed partial class RegionTranslator(
     private readonly SortedSet<ulong> _leaders = [];
     private readonly Dictionary<ulong, Label> _labels = [];
     private readonly SortedSet<ulong> _entries = [];
+    private readonly HashSet<ulong> _jumpTargets = [];
     private readonly Dictionary<ulong, RflagsBits> _liveIn = [];
     private readonly List<(Label Label, ulong Rip, GuestExit Exit, int Value)> _sideExits = [];
     private readonly List<(Label Label, ulong Target, ulong From)> _farJumps = [];
@@ -100,6 +105,7 @@ internal sealed partial class RegionTranslator(
         _leaders.Clear();
         _labels.Clear();
         _entries.Clear();
+        _jumpTargets.Clear();
         _liveIn.Clear();
         _sideExits.Clear();
         _farJumps.Clear();
@@ -120,6 +126,7 @@ internal sealed partial class RegionTranslator(
 
         _entries.Add(entry);
         _entries.IntersectWith(_leaders);
+        FindMovedAccesses();
         SolveFlagLiveness();
         foreach (var leader in _leaders)
         {
@@ -269,6 +276,7 @@ internal sealed partial class RegionTranslator(
                         IsInside(entry, instruction.NearBranchTarget))
                     {
                         pending.Push(instruction.NearBranchTarget);
+                        _jumpTargets.Add(instruction.NearBranchTarget);
                     }
 
                     // The host comes back behind these.
@@ -294,8 +302,8 @@ internal sealed partial class RegionTranslator(
                     break;
                 }
 
-                // Running into code another block already covers, a stop or unreadable memory ends this
-                // block with a jump there; the last two then resolve outside the region.
+                // Running into code another block or region already covers, a stop or unreadable memory ends this
+                // block with a jump there. Unless it is one of this region's own blocks, that leaves the region.
                 at = instruction.NextIP;
                 var returns = instruction.Mnemonic is Mnemonic.Div or Mnemonic.Idiv or Mnemonic.Pause && IsInside(entry, at);
                 if (returns)
@@ -310,7 +318,7 @@ internal sealed partial class RegionTranslator(
                     break;
                 }
 
-                if (_instructions.Count >= _limit || stops.Contains(at) || _functions.Contains(at) || !TryDecode(at))
+                if (_instructions.Count >= _limit || stops.Contains(at) || _functions.Contains(at) || IsJoint(at) || !TryDecode(at))
                 {
                     break;
                 }
@@ -330,7 +338,10 @@ internal sealed partial class RegionTranslator(
     }
 
     private bool IsInside(ulong entry, ulong target) => _instructions.Count < _limit &&
-        Math.Abs((long)(target - entry)) < MaxDistance && (target == entry || !_functions.Contains(target));
+        Math.Abs((long)(target - entry)) < MaxDistance && (target == entry || !_functions.Contains(target) && !IsJoint(target));
+
+    /// <summary>Whether another region can be entered there. It may be gone by the time this one is used.</summary>
+    private bool IsJoint(ulong address) => joints is not null && joints.Contains(address);
 
     // Flag liveness. Leaving the region counts as reading every flag, with one exception: a loop that is
     // left because of ExitRequested reports flags that the resumed code overwrites before reading as they
@@ -507,11 +518,11 @@ internal sealed partial class RegionTranslator(
         for (var i = 0; i < block.Count; i++)
         {
             var instruction = block[i];
-            _looks = notes.Has(instruction.IP, SiteNeed.LookUp);
+            _looks = HasToLook(instruction);
             _splits = notes.Has(instruction.IP, SiteNeed.Barriers) || instruction.IsIPRelativeMemoryOperand &&
                 Crosses(instruction.IPRelativeMemoryAddress, instruction.MemorySize.GetSize());
             _sites.Add(new GuestSite(_code.Count, instruction.IP));
-            if (i == 0 && _entries.Contains(leader))
+            if (i == 0 && (_entries.Contains(leader) || _jumpTargets.Contains(leader)))
             {
                 _code.Nop();
             }
@@ -776,11 +787,11 @@ internal sealed partial class RegionTranslator(
 
 /// <summary>Finished ARM64 code, not yet in executable memory.</summary>
 /// <param name="Code">The instructions.</param>
-/// <param name="Entries">Where it can be entered: guest address and word offset.</param>
+/// <param name="Entries">Where it is likely to be entered: guest address and word offset. It can be at every joint.</param>
 /// <param name="Links">Its branches to other regions.</param>
 /// <param name="Sites">The guest instruction of each word, for <see cref="SiteMap"/>.</param>
 /// <param name="Spans">The guest code it stands for, in ascending order.</param>
-/// <param name="StaleWord">Where an entry goes once that code has changed.</param>
+/// <param name="StaleWord">Where a joint goes once that code has changed.</param>
 /// <param name="NotesSeen">How many of the <see cref="SiteNotes"/> were there before it was made.</param>
 internal sealed record TranslatedRegion(
     uint[] Code,

@@ -89,6 +89,7 @@ internal sealed class MetalImageEpochs
         left.Kind == right.Kind &&
         left.Control == right.Control &&
         left.DccClearWord == right.DccClearWord &&
+        left.DccClearWord1 == right.DccClearWord1 &&
         left.Compression == right.Compression &&
         left.StencilCompressed == right.StencilCompressed &&
         left.DccClearRegisterValid == right.DccClearRegisterValid &&

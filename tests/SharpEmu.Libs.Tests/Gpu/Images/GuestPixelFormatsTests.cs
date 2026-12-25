@@ -95,6 +95,38 @@ public sealed class GuestPixelFormatsTests
         }
     }
 
+    // Whatever a game can draw to, a fast clear of it is not ignored.
+    [Fact]
+    public void TheClearRegistersAreDecodedForEveryTargetFormat()
+    {
+        var saved = GuestPixelFormats.NarrowSrgbFormats;
+        try
+        {
+            var decoded = 0;
+            foreach (var narrow in new[] { false, true })
+            {
+                GuestPixelFormats.NarrowSrgbFormats = narrow;
+                foreach (var layout in Enum.GetValues<ChannelLayout>())
+                {
+                    foreach (var type in Enum.GetValues<ChannelType>())
+                    {
+                        var host = GuestPixelFormats.HostFormat(GuestPixelFormats.ResolveRenderTargetEncoding(layout, type).Format);
+                        if (host == GpuFormat.Undefined)
+                            continue;
+                        Assert.True(PackedClearValue.TryDecodeRegisterColor(host, 0, 0, out _), $"{layout} {type}: {host}");
+                        decoded++;
+                    }
+                }
+            }
+
+            Assert.True(decoded > 60, $"only {decoded} formats were looked at");
+        }
+        finally
+        {
+            GuestPixelFormats.NarrowSrgbFormats = saved;
+        }
+    }
+
     // An 8-bit signed integer texture is sampled like the 16-bit and 32-bit ones: foliage passes load
     // a 128x128 map of this format, which had no host format and read as null.
     [Fact]

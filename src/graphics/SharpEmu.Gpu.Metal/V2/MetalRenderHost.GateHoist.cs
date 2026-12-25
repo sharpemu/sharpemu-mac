@@ -132,6 +132,7 @@ internal sealed partial class MetalRenderHost
                 shadow.SignalCompletion();
             }
 
+            _commandBufferSlots.Track(shadow, serial, MetalCommandBufferKind.HoistStandIn);
             shadow.Commit();
             _hoistPhaseLine?.Append(CultureInfo.InvariantCulture, $" {serial}:{_drawsInBuffer}");
             string? end = present ? "present"

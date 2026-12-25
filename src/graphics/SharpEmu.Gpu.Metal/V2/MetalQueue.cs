@@ -38,14 +38,20 @@ internal readonly struct MetalQueue : IEquatable<MetalQueue>
     /// A queue of <paramref name="device"/>, owned by the caller; null when Metal made none. Of the Metal 4 API when the
     /// device has it and it is not turned off, or as <paramref name="metal4"/> says (tests).
     /// </summary>
-    public static MetalQueue Create(nint device, bool? metal4 = null)
+    /// <param name="maxCommandBuffers">
+    /// The unfinished command buffers a classic queue takes before asking it for another one waits; zero for Metal's own
+    /// limit. A Metal 4 queue has none.
+    /// </param>
+    public static MetalQueue Create(nint device, int maxCommandBuffers = 0, bool? metal4 = null)
     {
         if ((metal4 ?? Metal4.Value) && Metal4Native.IsSupportedBy(device))
         {
             return Metal4Queue.TryCreate(device) is { } modern ? new MetalQueue(modern) : default;
         }
 
-        return new MetalQueue(MetalNative.Send(device, Sel.NewCommandQueue));
+        return new MetalQueue(maxCommandBuffers == 0
+            ? MetalNative.Send(device, Sel.NewCommandQueue)
+            : MetalNative.Send(device, Sel.NewCommandQueueWithLimit, maxCommandBuffers));
     }
 
     public bool IsNull => _handle == 0 && _modern is null;
@@ -123,6 +129,7 @@ internal readonly struct MetalQueue : IEquatable<MetalQueue>
         public static readonly nint ModernRenderPass = MetalNative.Class("MTL4RenderPassDescriptor");
         public static readonly nint New = MetalNative.Selector("new");
         public static readonly nint NewCommandQueue = MetalNative.Selector("newCommandQueue");
+        public static readonly nint NewCommandQueueWithLimit = MetalNative.Selector("newCommandQueueWithMaxCommandBufferCount:");
         public static readonly nint RespondsTo = MetalNative.Selector("respondsToSelector:");
         public static readonly nint AddResidencySet = MetalNative.Selector("addResidencySet:");
         public static readonly nint Release = MetalNative.Selector("release");

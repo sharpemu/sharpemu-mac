@@ -26,10 +26,6 @@ internal sealed partial class MetalRenderHost
 
     private static long _labelledEncoders;
 
-    private MetalCommandBuffer NewCommandBuffer() => EncoderStatusEnabled
-        ? RecordQueue.NewCommandBuffer(EncoderStatusDescriptor.Value)
-        : RecordQueue.NewCommandBuffer();
-
     private static void LabelEncoder(MetalEncoder encoder, string kind)
     {
         if (!EncoderStatusEnabled || encoder.IsNull)

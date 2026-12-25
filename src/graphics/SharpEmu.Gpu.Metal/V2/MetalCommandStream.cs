@@ -3141,6 +3141,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     private nint _labelBarrierEvent;
     private ulong _labelBarrierValue;
+
+    // The value the event had when the current command buffer took it: its barriers count from here (the stall report).
+    private ulong _labelBarrierBefore;
     private long _labelBarriers;
 
     // The command buffer the current event belongs to, its serial, and the events of earlier
@@ -3292,6 +3295,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     private nint _deviceBarrierEvent;
     private ulong _deviceBarrierValue;
+    private ulong _deviceBarrierBefore;
     private MetalCommandBuffer _deviceBarrierCommandBuffer;
     private ulong _deviceBarrierSerial;
 
@@ -3314,6 +3318,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             }
 
             (_deviceBarrierEvent, _deviceBarrierValue) = TakeLabelEvent(shared: false);
+            _deviceBarrierBefore = _deviceBarrierValue;
             if (_deviceBarrierEvent == 0)
             {
                 throw GpuFatal.Fatal("Metal v2 needs an MTLEvent to order label copies after the work before them.");
@@ -3347,6 +3352,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             }
 
             (_labelBarrierEvent, _labelBarrierValue) = TakeLabelEvent(LabelBarrierShared);
+            _labelBarrierBefore = _labelBarrierValue;
             if (_labelBarrierEvent == 0)
             {
                 throw GpuFatal.Fatal("Metal v2 needs an MTLEvent to order work after the work before it.");

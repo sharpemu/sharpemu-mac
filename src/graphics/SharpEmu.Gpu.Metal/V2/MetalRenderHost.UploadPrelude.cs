@@ -121,7 +121,7 @@ internal sealed partial class MetalRenderHost
             return null;
         }
 
-        var buffer = NewCommandBuffer();
+        var buffer = NewCommandBuffer(extra: true);
         if (buffer.IsNull)
         {
             throw Fatal("A Metal command buffer could not be created for an upload prelude.");
@@ -142,6 +142,7 @@ internal sealed partial class MetalRenderHost
         var context = (UploadPreludeContext)prelude;
         var buffer = context.CommandBuffer;
         context.CommandBuffer = default;
+        _commandBufferSlots.Track(buffer, _submissionSerial, MetalCommandBufferKind.UploadPrelude);
         buffer.Commit();
         MetalMemoryTelemetry.Commits.Add();
         _preludeBuffers.Add((buffer, _submissionSerial));

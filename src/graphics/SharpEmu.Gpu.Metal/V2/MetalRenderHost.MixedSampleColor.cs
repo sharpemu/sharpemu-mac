@@ -205,7 +205,7 @@ internal sealed partial class MetalRenderHost
             {
                 // The clear lands in the real texel first: an uncovered texel ends the pass as the clear value, and
                 // the end compares every sample with it.
-                var color = attachment.IsClear ? ClearColorOf(in attachment) : _overrideClearColor[index];
+                var color = attachment.IsClear ? ClearColorOf(in attachment, format) : _overrideClearColor[index];
                 for (var layer = 0u; layer < layers; layer++)
                 {
                     EncodeMixedColorClear(commandBuffer, real, level, slice + layer, color);

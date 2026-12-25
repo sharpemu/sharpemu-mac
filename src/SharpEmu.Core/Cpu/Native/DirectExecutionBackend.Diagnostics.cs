@@ -284,6 +284,8 @@ public sealed partial class DirectExecutionBackend
 	private void DumpRecentImportTrace()
 	{
 		DumpFaultThreadImportTrace();
+		DumpFailedImports();
+		LogGuestThreads("INFO");
 		var trace = _recentImportTrace;
 		if (trace is null || _recentImportTraceCount == 0)
 		{

@@ -64,7 +64,7 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         public LabelRaceRig(nint device, bool? metal4 = null)
         {
             _device = device;
-            _queue = MetalQueue.Create(device, metal4);
+            _queue = MetalQueue.Create(device, metal4: metal4);
             _compute = SeparatorBenchPipeline(device,
                 "kernel void bench(device uint* words [[buffer(0)]], constant uint& token [[buffer(1)]], " +
                 "uint index [[thread_position_in_grid]]) { words[index] = token; }");

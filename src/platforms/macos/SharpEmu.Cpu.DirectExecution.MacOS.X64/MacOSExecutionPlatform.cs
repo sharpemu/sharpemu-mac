@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Core.Cpu.Native.Platform;
+using SharpEmu.HLE;
 using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.Host;
 
@@ -40,10 +41,10 @@ public sealed unsafe class MacOSExecutionPlatform : IDirectExecutionPlatform
 
     /// <remarks>
     /// The 0x7FFx window Windows leaves free is occupied on macOS by the dyld
-    /// shared cache and the Rosetta 2 runtime, so guest thread stacks and TLS
-    /// go below it.
+    /// shared cache and the Rosetta 2 runtime, so guest thread TLS goes below
+    /// it. Stacks are where the console's addresses end, not the host's.
     /// </remarks>
-    public ulong GuestThreadStackBaseAddress => 0x6FFF_E000_0000UL;
+    public ulong GuestThreadStackBaseAddress => GuestMemoryLayout.GuestThreadStackSlot;
 
     public ulong GuestThreadTlsBaseAddress => 0x6FFE_0000_0000UL;
 
