@@ -66,7 +66,12 @@ public static class SaveDataExports
     private const ulong SaveDataIconMaxSize = 16UL * 1024 * 1024;
     private static readonly object _stateGate = new();
     private static readonly Dictionary<int, string> _preparedTransactionResources = [];
-    private const uint UmountModeCommit = 1u << 0;
+    // sceSaveDataUmount2 modes. Titles pass 0 or 1 after sceSaveDataPrepare, 2 to give up what they wrote, and
+    // add 0x10000 to have the save backed up, which they then wait for as an event.
+    private const uint UmountModeDiscard = 1u << 1;
+    private const uint UmountModeBackup = 1u << 16;
+    private const int MaxDiscardWarnings = 8;
+    private static int _discardWarnings;
     private static readonly HashSet<int> _transactionResources = [];
     private static int _nextTransactionResource = 1;
     private static string? _titleId;
@@ -102,6 +107,7 @@ public static class SaveDataExports
     // Additional error codes and the async-event model (see sceSaveDataGetEventResult).
     private const int OrbisSaveDataErrorNoEvent = unchecked((int)0x809F0008); // NOT_FOUND: no pending event
     // SceSaveDataEventType
+    private const uint EventTypeUmountBackupEnd = 1;
     private const uint EventTypeBackupEnd = 2;
     private const uint EventTypeSaveDataMemorySyncEnd = 3;
     private const int SaveDataTitleIdStructSize = 0x10;
@@ -1492,7 +1498,7 @@ public static class SaveDataExports
         return UmountSaveData(ctx, ctx[CpuRegister.Rsi], mode);
     }
 
-    private static void CommitPreparedResources(string mountPoint)
+    private static void EndPreparedUpdates(string mountPoint)
     {
         lock (_stateGate)
         {
@@ -1513,20 +1519,31 @@ public static class SaveDataExports
         if (mountPointAddress != 0 && TryReadFixedAscii(ctx, mountPointAddress, 16, out var mountPoint) &&
             !string.IsNullOrEmpty(mountPoint))
         {
+            MountEntry? entry;
             lock (_mountGate)
             {
-                if (!_mounts.Remove(mountPoint))
+                if (!_mounts.Remove(mountPoint, out entry))
                 {
                     return SetReturn(ctx, OrbisSaveDataErrorNotMounted);
                 }
 
-                // Unregistered under the gate, so a mount that reuses the point cannot be undone by this umount.
+                // Under the gate, so a mount that reuses the point cannot be undone by this umount.
                 KernelMemoryCompatExports.UnregisterGuestPathMount(mountPoint);
+
+                // An update cannot outlive its mount, whatever the mode. A resource that stayed prepared here could
+                // never be deleted again (busy), and after 16 of them no new one could be created.
+                EndPreparedUpdates(mountPoint);
             }
 
-            if ((mode & UmountModeCommit) != 0)
+            // Writes go straight to the save's folder, so there is no earlier state to go back to.
+            if ((mode & UmountModeDiscard) != 0 && Interlocked.Increment(ref _discardWarnings) is var warnings && warnings <= MaxDiscardWarnings)
             {
-                CommitPreparedResources(mountPoint);
+                Console.Error.WriteLine($"[SAVEDATA][WARN] The game unmounts '{entry.DirName}' and asks to discard what it wrote (mode 0x{mode:X}). SharpEmu keeps the writes.");
+            }
+
+            if ((mode & UmountModeBackup) != 0)
+            {
+                EnqueueEvent(EventTypeUmountBackupEnd, entry.UserId, entry.TitleId, entry.DirName);
             }
 
             TraceSaveData($"umount mount='{mountPoint}' mode=0x{mode:X}");
@@ -2134,14 +2151,23 @@ public static class SaveDataExports
             return ctx.SetReturn(OrbisSaveDataErrorParameter);
         }
 
-        lock (_stateGate)
+        lock (_mountGate)
         {
-            if (!_transactionResources.Contains(resource))
+            // Only an unmount or a commit ends the update, so one on a point that is not mounted would never end.
+            if (!_mounts.ContainsKey(mountPoint))
             {
-                return ctx.SetReturn(OrbisSaveDataErrorResourceInvalid);
+                return ctx.SetReturn(OrbisSaveDataErrorNotMounted);
             }
 
-            _preparedTransactionResources[resource] = mountPoint;
+            lock (_stateGate)
+            {
+                if (!_transactionResources.Contains(resource))
+                {
+                    return ctx.SetReturn(OrbisSaveDataErrorResourceInvalid);
+                }
+
+                _preparedTransactionResources[resource] = mountPoint;
+            }
         }
 
         TraceSaveData($"prepare mount_point={mountPoint} resource={resource} mode=0x{prepareMode:X}");
