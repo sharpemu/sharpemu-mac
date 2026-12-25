@@ -498,17 +498,16 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
                 }
             }
 
-            // The float unit's plane where it takes the operands, else the integer one.
+            // The float unit's plane where the float path takes such a ray, else the integer one.
             kernel void float_planes(device uint* data [[buffer(0)]], uint lane [[thread_position_in_threadgroup]])
             {
                 for (uint i = lane; i < {{cases.Count}}u; i += 256u)
                 {
                     uint3 bits = uint3(data[i * 4u], data[i * 4u + 1u], data[i * 4u + 2u]);
-                    bool3 taken = (bits.y & 0x7FFFFFFFu) == 0u || sharpemu_bvh_within(uint3(bits.y & 0x7FFFFFFFu), 0x0D800000u, 0x71800000u);
-                    taken = taken && sharpemu_bvh_within(uint3(bits.z & 0x7FFFFFFFu), 0x0D800000u, 0x71800000u);
-                    float3 plane = sharpemu_bvh_float_plane(as_type<float3>(bits.xxx), as_type<float3>(bits.yyy), as_type<float3>(bits.zzz), taken);
-                    data[i * 4u] = all(taken) ? 1u : 0u;
-                    data[i * 4u + 3u] = all(taken) ? as_type<uint>(plane.x) : sharpemu_bvh_box_plane(bits.x, bits.y, bits.z);
+                    bool taken = sharpemu_bvh_float_ray(bits.yyy, bits.zzz);
+                    float3 plane = sharpemu_bvh_float_plane(sharpemu_bvh_bound(bits.xxx), as_type<float3>(bits.yyy), as_type<float3>(bits.zzz));
+                    data[i * 4u] = taken ? 1u : 0u;
+                    data[i * 4u + 3u] = taken ? as_type<uint>(plane.x) : sharpemu_bvh_box_plane(bits.x, bits.y, bits.z);
                 }
             }
             """;
@@ -531,6 +530,98 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
             Assert.Equal(0, failures);
             Assert.True(kernel == "box_planes" || taken > 1000, $"{taken} cases took the float path");
         }
+    }
+
+    // The float unit's box test against the integer planes', over whole nodes: the hit children and their order. The
+    // nodes are what makes entries tie or nearly tie (children on a grid that share faces, flat boxes, boxes a unit in the
+    // last place apart), absent children with infinite bounds, the bounds a 64-byte two-child node's test reads from the
+    // next node (its pointers, subnormal as floats), inverted boxes and arbitrary bits.
+    [Fact]
+    public void FloatBoxNodesReturnWhatTheIntegerPlanesDo()
+    {
+        if (!RequireDevice()) return;
+        const int Nodes = 1 << 16;
+        const int Words = 36;
+        var random = new Random(48);
+        var input = new byte[Nodes * Words * 4];
+        void Put(int node, int word, uint value) => BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan((node * Words + word) * 4), value);
+        for (var node = 0; node < Nodes; node++)
+        {
+            var kind = node % 6;
+            var grid = new[] { 16f, 4f, 1f }[random.Next(3)];
+            float Coordinate() => kind < 3 ? MathF.Round(random.NextSingle() * 8 * grid - 4 * grid) / grid : (random.NextSingle() - 0.5f) * 8;
+            var first = new uint[6];
+            for (var child = 0; child < 4; child++)
+            {
+                Put(node, child, random.Next(6) == 0 ? Invalid : (uint)(child * 8 + 5));
+                for (var axis = 0; axis < 3; axis++)
+                {
+                    float a = Coordinate(), b = Coordinate();
+                    if (random.Next(5) == 0) b = a;
+                    var (low, high) = random.Next(40) == 0 ? (Bits(MathF.Max(a, b)), Bits(MathF.Min(a, b))) : (Bits(MathF.Min(a, b)), Bits(MathF.Max(a, b)));
+                    if (kind == 2 && child > 1) (low, high) = ((uint)random.Next(0x9000), random.Next(2) == 0 ? 0x1Eu : high);
+                    if (kind == 3 && random.Next(6) == 0) (low, high) = (0x7F800000u, 0xFF800000u);
+                    if (kind == 4 && child > 0) (low, high) = (first[axis] + (uint)random.Next(3), first[3 + axis] + (uint)random.Next(3));
+                    if (kind == 5 && random.Next(3) == 0) (low, high) = ((uint)random.NextInt64(1L << 32), (uint)random.NextInt64(1L << 32));
+                    if (child == 0) (first[axis], first[3 + axis]) = (low, high);
+                    Put(node, 4 + child * 6 + axis, low);
+                    Put(node, 7 + child * 6 + axis, high);
+                }
+            }
+
+            var direction = RandomPoint(random, 1f);
+            if (random.Next(10) == 0) direction[random.Next(3)] = 0f;
+            if (random.Next(10) == 0) direction[1] = direction[0];
+            for (var axis = 0; axis < 3; axis++)
+            {
+                Put(node, 28 + axis, Bits(random.Next(12) == 0 ? Coordinate() : (random.NextSingle() - 0.5f) * 10));
+                Put(node, 32 + axis, Bits(1f / direction[axis]));
+            }
+
+            Put(node, 31, Bits(new[] { 1e4f, 3f, float.PositiveInfinity, 0f }[random.Next(4)]));
+            Put(node, 35, (uint)random.Next(16) | (random.Next(4) == 0 ? 0u : 1u << 31));
+        }
+
+        // Word 35 becomes 0 where both agree, else 1; bit 1 says that the float path took the ray.
+        var source = Gen5MslTranslator.DeviceAddressPrelude() + MslTemplates.Render("bvh_prelude") + $$"""
+
+            kernel void box_nodes(device uint* data [[buffer(0)]], uint lane [[thread_position_in_threadgroup]])
+            {
+                for (uint i = lane; i < {{Nodes}}u; i += 256u)
+                {
+                    device uint* node = data + i * {{Words}}u;
+                    uint4 row[7];
+                    for (uint index = 0u; index < 7u; index++)
+                    {
+                        row[index] = uint4(node[index * 4u], node[index * 4u + 1u], node[index * 4u + 2u], node[index * 4u + 3u]);
+                    }
+                    uint3 origin = uint3(node[28], node[29], node[30]);
+                    uint3 inverse = uint3(node[32], node[33], node[34]);
+                    uint grow = node[35] & 0xFFu;
+                    bool sort = (node[35] >> 31) != 0u;
+                    uint4 actual = sharpemu_bvh_box(row[0], row[1], row[2], row[3], row[4], row[5], row[6], grow, sort,
+                        as_type<float>(node[31]), as_type<float3>(origin), as_type<float3>(inverse));
+                    uint4 expected = sharpemu_bvh_box_exact(row[0], row[1], row[2], row[3], row[4], row[5], row[6], grow, sort,
+                        node[31], origin, inverse);
+                    node[35] = (all(actual == expected) ? 0u : 1u) | (sharpemu_bvh_float_ray(origin, inverse) ? 2u : 0u);
+                }
+            }
+            """;
+        Assert.True(MetalNative.TryCompileLibrary("#include <metal_stdlib>\nusing namespace metal;\n" + source, out var library, out var error), error);
+        Assert.True(MetalNative.TryExecuteOnBuffer(library, "box_nodes", input, 256, out var result, out error), error);
+        var answers = Enumerable.Range(0, Nodes).Select(node => BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan((node * Words + 35) * 4))).ToArray();
+        output.WriteLine($"{answers.Count(answer => answer >= 2)} of {Nodes} nodes on the float path");
+        Assert.DoesNotContain(answers, answer => (answer & 1) != 0);
+        Assert.True(answers.Count(answer => answer >= 2) > Nodes / 2);
+    }
+
+    [Fact]
+    public void TheSwitchKeepsBoxNodesOnTheIntegerPlanes()
+    {
+        const string Define = "#define SHARPEMU_BVH_INTEGER_BOXES";
+        var options = Gen5MslCodegenOptions.FromEnvironment;
+        Assert.DoesNotContain(Define, Gen5MslTranslator.RenderModulePreludes(Gen5MslPreludes.Bvh, options with { FloatBvhBoxes = true }), StringComparison.Ordinal);
+        Assert.Contains(Define, Gen5MslTranslator.RenderModulePreludes(Gen5MslPreludes.Bvh, options with { FloatBvhBoxes = false }), StringComparison.Ordinal);
     }
 
     // Upstream PointSlabRoundingControlsEntryToAnUnterminatedLeaf, the node half: a point box at

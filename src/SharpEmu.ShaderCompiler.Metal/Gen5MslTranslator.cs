@@ -54,7 +54,7 @@ public static partial class Gen5MslTranslator
         source.AppendLine();
         CompilationContext.AppendLeadingPreludes(source, preludes, deviceFallbackCalls: options.DeviceFallbackCalls);
         CompilationContext.AppendTrailingPreludes(source, preludes, options.BranchlessDwordLoads, options.CheapFloatWrappers,
-            options.DeviceFallbackCalls);
+            options.DeviceFallbackCalls, options.FloatBvhBoxes);
         return source.ToString();
     }
 
@@ -502,8 +502,8 @@ public static partial class Gen5MslTranslator
         /// lanes (upstream's _partialExecAtEntry): those of the group inside the dispatch. The others run with
         /// EXEC clear instead of leaving, as upstream's lanes do, so the elisions that take EXEC as full at entry are
         /// off.</summary>
-        private bool LaunchesWithExecMask =>
-            CanExpandLaunchMask && _request.Tessellation is null && (PadsPartialWave || ComputeThreads == 64);
+        private bool LaunchesWithExecMask => BridgesPartialGroup ||
+            (CanExpandLaunchMask && _request.Tessellation is null && (PadsPartialWave || ComputeThreads == 64));
 
         /// <summary>The one wave64 of the group starts with EXEC = the lanes the dispatch launched (computed for all
         /// 64 lanes by every thread): a group that can widen its launch mask (<see cref="LaunchesWithExecMask"/>), or a
@@ -531,9 +531,9 @@ public static partial class Gen5MslTranslator
         /// that hold their exchanges, so a threadgroup barrier there would never be met by the
         /// other waves; each wave's halves meet at the wave's own pair barrier instead, as a
         /// bridged mesh wave's do (<see cref="Wave64Barrier"/>). A group that can run only some of
-        /// its lanes keeps simdgroup waves: a half with no thread would never count in at its
-        /// partner's barrier, and so does one whose LDS leaves no threadgroup memory for the
-        /// waves' slots and counters. The hull launch is one wave per group.
+        /// its lanes is bridged with every lane of a launched wave running
+        /// (<see cref="BridgesPartialGroup"/>). One whose LDS leaves no threadgroup memory for the
+        /// waves' slots and counters keeps simdgroup waves. The hull launch is one wave per group.
         /// Ghost of Tsushima's tiled light culler (csB52D742B, 16x16 groups) is the other case:
         /// it totals each tile's lights over a wave from lanes 31 and 63 and places them with
         /// V_MBCNT over a 64-bit VCC, and as eight wave32s the total doubled and the halves wrote
@@ -546,9 +546,21 @@ public static partial class Gen5MslTranslator
             _options.BridgeComputeWaves && _waveLaneCount == 64 && _stage == Gen5MslStage.Compute &&
             _request.Tessellation is null && ComputeThreads is > 64 and <= 1024 && ComputeThreads % 64 == 0 &&
             ((ProgramUsesLds && !SpillsLds ? _computeLdsDwords : 0u) + ComputeBridgeDwords <= LdsDwordCount || BridgeFitsInsideLds) &&
-            !ComputeGroupCanBePartial &&
+            (!ComputeGroupCanBePartial || _options.BridgePartialComputeGroups) &&
             ((_options.MultiWaveCompute64 && (!_options.MultiWaveComputeByNeed || NeedsWholeWaves)) ||
              ReadsUpperLaneByNumber);
+
+        /// <summary>A bridged group of several waves a dispatch by thread count can end inside. The hardware launches
+        /// the waves that have a thread, each with EXEC holding only those threads, and its other lanes exist: a
+        /// program that widens EXEC for a scan reads and writes them. So a wave with a launched lane runs whole, the
+        /// others of its lanes with EXEC clear, and both halves are there for the pair barrier; a wave with none leaves
+        /// at entry, both halves together, as the lanes outside a dispatch always did.
+        /// Run as simdgroup waves, one title's BVH decompression (0x46EAE13CD8F5C1F7 for the nodes, 0x466A8B37CDF3E409 for
+        /// the leaf lists: 256 threads, dispatched by thread count) dropped the total of lanes 0..31 from the upper half
+        /// of every wave's prefix sum. Every streamed BVH came out with child pointers that started over at lane 32, its
+        /// refit wrote bounds over other nodes, and the rays that met those walked garbage pointers to the step cap.
+        /// SHARPEMU_MSL_BRIDGE_PARTIAL_GROUPS=0 runs such groups as simdgroup waves.</summary>
+        private bool BridgesPartialGroup => ComputeGroupCanBePartial && IsBridgedComputeWaves;
 
         /// <summary>A bridged group's slots (both sets per wave) and pair counters (one per wave), in dwords.</summary>
         private uint ComputeBridgeDwords => (WaveScratchDwords + 1) * (uint)(ComputeThreads / 64);
@@ -681,6 +693,24 @@ public static partial class Gen5MslTranslator
             _ => false,
         };
 
+        /// <summary>A wave64 compute program run as independent 32-lane simdgroups: neither one wave of 64 threads nor
+        /// bridged. Each simdgroup holds the low 32 lanes of its mask registers, and no thread stands behind the high
+        /// ones.</summary>
+        private bool RunsAsHalfWaves => _stage == Gen5MslStage.Compute && _waveLaneCount == 64 && !IsWave64;
+
+        /// <summary>Whether a lane mask written to a general SGPR (V_CMP's or a carry's SDST) is that register alone, as in
+        /// a guest wave32 program, whose next register is another value. In a wave64 program the mask is a pair whatever
+        /// the host runs the wave as, and the register above it has to say that its lanes are off: left as it was, a branch
+        /// or a scalar op on the pair reads some other value there. One title's skinned meshlet culling (0xAF69A96EA5055877
+        /// and 0xB820F5344E308DD0, two waves per group) decides how a mesh packs its positions with
+        /// v_cmp s[12:13]; s_mov_b64 vcc, s[12:13]; s_cbranch_vccz while s13 still held a word of the mesh header, so it
+        /// took every packed mesh for one of float positions, culled it by garbage and left people with missing pieces.
+        /// Its pixel shaders decide material features the same way. The wave size of a legacy vertex shader is not carried,
+        /// so there the next register is left alone.</summary>
+        private bool MaskIsOneRegister => VccIsLowHalfOnly ||
+            (!IsWave64 && !IsNarrowWave64 &&
+                (!_options.LaneMaskPairs || (_stage == Gen5MslStage.Vertex && _request.PrimitiveShader is null)));
+
         /// <summary>The EXECZ status bit: EXEC_LO alone in wave32 and in a wave64 compute program run as
         /// independent 32-lane simdgroups (neither one wave of 64 threads nor bridged: one title's 128-thread
         /// list builder 0x9EDE70E7901E2979 fills all 32 KB of threadgroup memory with its LDS, which leaves the
@@ -691,12 +721,13 @@ public static partial class Gen5MslTranslator
         /// loop that waits for EXECZ over the whole pair then never sees it and runs to the step cap on every
         /// dispatch. Here the high dword names no lane, so it takes no part in the test.</summary>
         private string ExecZeroCondition =>
-            VccIsLowHalfOnly || (_stage == Gen5MslStage.Compute && _waveLaneCount == 64 && !IsWave64)
+            VccIsLowHalfOnly || RunsAsHalfWaves
                 ? $"s[{ExecLoRegister}] == 0u"
                 : $"(s[{ExecLoRegister}] | s[{ExecHiRegister}]) == 0u";
 
-        /// <summary>The VCCZ status bit: the whole pair, or VCC_LO alone in wave32.</summary>
-        private string VccZeroCondition => VccIsLowHalfOnly
+        /// <summary>The VCCZ status bit: the whole pair, or VCC_LO alone in wave32 and, as for EXECZ, in a wave64 compute
+        /// program run as 32-lane simdgroups, where an S_NOT_B64 of a mask sets the high dword.</summary>
+        private string VccZeroCondition => VccIsLowHalfOnly || (RunsAsHalfWaves && _options.LaneMaskPairs)
             ? $"s[{VccLoRegister}] == 0u"
             : $"(s[{VccLoRegister}] | s[{VccHiRegister}]) == 0u";
 
@@ -1137,7 +1168,7 @@ public static partial class Gen5MslTranslator
             EmitShaderCallPrelude(source);
 
             AppendTrailingPreludes(source, preludes, _options.BranchlessDwordLoads, _options.CheapFloatWrappers,
-                _usesCoherentDeviceFallbackCalls);
+                _usesCoherentDeviceFallbackCalls, _options.FloatBvhBoxes);
             if (UsesMipStatisticsConstant)
             {
                 source.AppendLine(
@@ -1385,8 +1416,8 @@ public static partial class Gen5MslTranslator
                 if (IsBridgedComputeWaves)
                 {
                     // Each wave's pair-barrier counter, zeroed before any wave counts in.
-                    // Every thread of the group exists (the group cannot be partial), so
-                    // the one threadgroup barrier is met. Aliased into the LDS, the counters
+                    // Every thread of the group exists here (those of a wave no thread launched
+                    // leave after it), so the one threadgroup barrier is met. Aliased into the LDS, the counters
                     // are declared with it below.
                     var waves = BridgedWavesPerThreadgroup;
                     source.AppendLine("    uint sharpemu_wave_gen = 0u;");
@@ -1849,7 +1880,7 @@ public static partial class Gen5MslTranslator
             AppendTrailingPreludes(source, preludes, branchlessDwordLoads, exponentDenormalFlush: false);
 
         internal static void AppendTrailingPreludes(StringBuilder source, Gen5MslPreludes preludes, bool branchlessDwordLoads,
-            bool exponentDenormalFlush, bool deviceFallbackCalls = false)
+            bool exponentDenormalFlush, bool deviceFallbackCalls = false, bool floatBvhBoxes = true)
         {
             var dwordLoads = branchlessDwordLoads ? "dword_loads_branchless" : "dword_loads_checked";
             source.Append(MslTemplates.Render(
@@ -1913,6 +1944,11 @@ public static partial class Gen5MslTranslator
 
             if ((preludes & Gen5MslPreludes.Bvh) != 0)
             {
+                if (!floatBvhBoxes)
+                {
+                    source.AppendLine("#define SHARPEMU_BVH_INTEGER_BOXES");
+                }
+
                 source.Append(MslTemplates.Render("bvh_prelude"));
             }
 
@@ -2016,7 +2052,11 @@ public static partial class Gen5MslTranslator
                 source.AppendLine("    v[1] = sharpemu_local_id.y;");
                 source.AppendLine("    v[2] = sharpemu_local_id.z;");
 
-                if (EntryExecIsLaunchMask)
+                if (BridgesPartialGroup)
+                {
+                    EmitBridgedLaunchMask(source);
+                }
+                else if (EntryExecIsLaunchMask)
                 {
                     // The launch EXEC of the one wave: the group's lanes inside the dispatch. Every thread works it
                     // out for all 64 lanes, so the scalar mask is uniform without an exchange.
@@ -2042,8 +2082,9 @@ public static partial class Gen5MslTranslator
                     // The wave runs when a lane launched; the lanes that did not run with EXEC clear and can be
                     // turned on later.
                     source.AppendLine("    active = (sharpemu_launch_lo | sharpemu_launch_hi) != 0u;");
-                    source.AppendLine(
-                        $"    const uint sharpemu_wave_lane = sharpemu_local_id.x + sharpemu_local_id.y * {_localSizeX}u + " +
+                    source.AppendLine(BridgesPartialGroup
+                        ? "    const uint sharpemu_wave_lane = sharpemu_lane;"
+                        : $"    const uint sharpemu_wave_lane = sharpemu_local_id.x + sharpemu_local_id.y * {_localSizeX}u + " +
                         $"sharpemu_local_id.z * {_localSizeX * _localSizeY}u;");
                     source.AppendLine(
                         "    exec = ((sharpemu_wave_lane < 32u ? (sharpemu_launch_lo >> sharpemu_wave_lane) : " +
@@ -2131,6 +2172,45 @@ public static partial class Gen5MslTranslator
             }
 
             EmitInitialAddressRegions(source);
+        }
+
+        // The launch EXEC of this thread's wave in a bridged group of several waves (BridgesPartialGroup), which every
+        // thread works out for the 64 lanes of its own wave. In a group of one row the lanes inside the dispatch are the
+        // first ones, so their count is enough; any other shape asks for each lane.
+        private void EmitBridgedLaunchMask(StringBuilder source)
+        {
+            source.AppendLine("    const uint sharpemu_wave_first = sharpemu_tg_index & ~63u;");
+            if (_localSizeY == 1 && _localSizeZ == 1)
+            {
+                source.AppendLine($"    const uint sharpemu_wave_start = sharpemu_group_id.x * {_localSizeX}u + sharpemu_wave_first;");
+                source.AppendLine(
+                    $"    const uint sharpemu_wave_launched = sharpemu_wave_start < {ComputeThreadLimit(0)} && " +
+                    $"sharpemu_group_id.y < {ComputeThreadLimit(1)} && sharpemu_group_id.z < {ComputeThreadLimit(2)} " +
+                    $"? min({ComputeThreadLimit(0)} - sharpemu_wave_start, 64u) : 0u;");
+                source.AppendLine(
+                    "    uint sharpemu_launch_lo = sharpemu_wave_launched >= 32u ? 0xFFFFFFFFu : (1u << sharpemu_wave_launched) - 1u;");
+                source.AppendLine(
+                    "    uint sharpemu_launch_hi = sharpemu_wave_launched >= 64u ? 0xFFFFFFFFu : " +
+                    "sharpemu_wave_launched > 32u ? (1u << (sharpemu_wave_launched - 32u)) - 1u : 0u;");
+                return;
+            }
+
+            source.AppendLine("    uint sharpemu_launch_lo = 0u;");
+            source.AppendLine("    uint sharpemu_launch_hi = 0u;");
+            source.AppendLine("    for (uint lane = 0u; lane < 64u; lane++)");
+            source.AppendLine("    {");
+            source.AppendLine("        const uint thread_index = sharpemu_wave_first + lane;");
+            source.AppendLine(
+                $"        const uint3 id = uint3(thread_index % {_localSizeX}u, (thread_index / {_localSizeX}u) % {_localSizeY}u, " +
+                $"thread_index / {_localSizeX * _localSizeY}u);");
+            source.AppendLine(
+                $"        if ((sharpemu_group_id.x * {_localSizeX}u + id.x) < {ComputeThreadLimit(0)} && " +
+                $"(sharpemu_group_id.y * {_localSizeY}u + id.y) < {ComputeThreadLimit(1)} && " +
+                $"(sharpemu_group_id.z * {_localSizeZ}u + id.z) < {ComputeThreadLimit(2)})");
+            source.AppendLine("        {");
+            source.AppendLine("            if (lane < 32u) sharpemu_launch_lo |= 1u << lane; else sharpemu_launch_hi |= 1u << (lane - 32u);");
+            source.AppendLine("        }");
+            source.AppendLine("    }");
         }
 
         // The merged local/hull wave as the hardware's hull stage starts it (Gen5TessellationLaunch):
@@ -5380,6 +5460,11 @@ public static partial class Gen5MslTranslator
         /// mesh keep EXEC as written, as the SPIR-V translator does.</summary>
         private bool ClampsExecToLanes => IsSingleLaneStage || _stage == Gen5MslStage.Pixel;
 
+        /// <summary>EXEC_HI stays 0: the wave's upper 32 lanes do not exist in a narrow wave64, nor in a compute wave64 run
+        /// as 32-lane simdgroups. A mask made from EXEC then has none of them either, so the SCC of the S_ANDN2_B64 that
+        /// takes finished lanes off a copy of EXEC turns 0 once every lane is done.</summary>
+        private bool KeepsExecHiClear => IsNarrowWave64 || (RunsAsHalfWaves && _options.LaneMaskPairs);
+
         /// <summary>A new EXEC low dword limited to the lanes that exist (see
         /// <see cref="ClampsExecToLanes"/>). A pixel stage ballots the running lanes at
         /// every EXEC write rather than once at entry: helper threads may stop once the
@@ -5396,7 +5481,7 @@ public static partial class Gen5MslTranslator
         private string ClampExecToLanes64(string expression) =>
             IsSingleLaneStage ? $"({expression}) & 1ul"
             : ClampsExecToLanes ? $"({expression}) & (ulong)sharpemu_ballot(true)"
-            : IsNarrowWave64 ? $"({expression}) & 0xFFFFFFFFul"
+            : KeepsExecHiClear ? $"({expression}) & 0xFFFFFFFFul"
             : expression;
 
         // VCC (s106:s107) and EXEC (s126:s127) are architectural SGPRs: programs
@@ -5440,7 +5525,7 @@ public static partial class Gen5MslTranslator
                         RecordGuestExecHigh(expression);
                     }
 
-                    var value = Temp("uint", register == ExecHiRegister && (ClampsExecToLanes || IsNarrowWave64) ? "0u" : expression);
+                    var value = Temp("uint", register == ExecHiRegister && (ClampsExecToLanes || KeepsExecHiClear) ? "0u" : expression);
                     Line($"s[{register}] = {value};");
                     if (IsWave64)
                     {

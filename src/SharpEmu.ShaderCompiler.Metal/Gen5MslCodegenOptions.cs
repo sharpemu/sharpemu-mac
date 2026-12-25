@@ -364,6 +364,23 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_MULTIWAVE64_BY_NEED=0 bridges every such group.</summary>
     public bool MultiWaveComputeByNeed { get; init; } = true;
 
+    /// <summary>A lane mask written to an SGPR pair by a wave64 program clears the high register of the pair where the
+    /// wave has only 32 lanes on the host, as a write to VCC or EXEC does, and EXEC_HI stays clear in a compute wave run
+    /// as 32-wide halves (Gen5MslTranslator's MaskIsOneRegister and RunsAsHalfWaves).
+    /// SHARPEMU_MSL_MASK_PAIRS=0 leaves the high register as it was.</summary>
+    public bool LaneMaskPairs { get; init; } = true;
+
+    /// <summary>With <see cref="BridgeComputeWaves"/>, bridge also a multi-wave group a dispatch by thread count can end
+    /// inside, its launched waves running whole (Gen5MslTranslator's BridgesPartialGroup).
+    /// SHARPEMU_MSL_BRIDGE_PARTIAL_GROUPS=0 keeps such groups as simdgroup waves.</summary>
+    public bool BridgePartialComputeGroups { get; init; } = true;
+
+    /// <summary>IMAGE_BVH_INTERSECT_RAY's box nodes on the float unit, each plane corrected to the hardware's rounding
+    /// toward zero, for every ray but axis-parallel ones and those that start on a coordinate plane
+    /// (sharpemu_bvh_float_ray in Templates/bvh_prelude.msl). The same result as the integer planes.
+    /// SHARPEMU_MSL_BVH_FLOAT_BOXES=0 computes every plane with integers.</summary>
+    public bool FloatBvhBoxes { get; init; } = true;
+
     /// <summary>In a bridged multi-wave compute group, meet at a threadgroup barrier for the
     /// exchanges of blocks every wave runs alike, instead of at the wave's pair barrier
     /// (Gen5MslTranslator.GroupWaves.cs). SHARPEMU_MSL_GROUP_BARRIERS=0 keeps the pair barriers.</summary>
@@ -479,6 +496,9 @@ public sealed record Gen5MslCodegenOptions(
         LaneOrderedLdsAtomics = Environment.GetEnvironmentVariable("SHARPEMU_MSL_LDS_ATOMIC_ORDER") != "0",
         MultiWaveCompute64 = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MULTIWAVE64") != "0",
         MultiWaveComputeByNeed = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MULTIWAVE64_BY_NEED") != "0",
+        LaneMaskPairs = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MASK_PAIRS") != "0",
+        BridgePartialComputeGroups = Environment.GetEnvironmentVariable("SHARPEMU_MSL_BRIDGE_PARTIAL_GROUPS") != "0",
+        FloatBvhBoxes = Environment.GetEnvironmentVariable("SHARPEMU_MSL_BVH_FLOAT_BOXES") != "0",
         GroupUniformBarriers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GROUP_BARRIERS") != "0",
         HalfLocalWaveLoops = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_LOOPS") != "0",
         IndexedImageCandidates = Environment.GetEnvironmentVariable("SHARPEMU_MSL_INDEXED_CANDIDATES") != "0",
