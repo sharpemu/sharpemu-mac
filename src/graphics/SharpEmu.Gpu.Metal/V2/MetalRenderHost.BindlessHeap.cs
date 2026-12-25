@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Numerics;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
@@ -245,6 +246,16 @@ internal sealed partial class MetalRenderHost
         public MetalImageCache.MemoRefusal StampRefusal;
         public MetalImageCache.TextureMemoStamp? IndexedStamp;
         public bool IndexedEachPass;
+        // The bytes under its texture as the overlap check knows them, those its record names past them, and those under the
+        // texture its element still shows while the new handle waits (MetalRenderHost.HeapOverlap.cs).
+        public int Span;
+        public int RecordSpan;
+        public GuestSpan RecordBytes;
+        public GuestSpan SpanBytes;
+        public bool SpanInPlace;
+        public int ShownSpan;
+        public GuestSpan ShownSpanBytes;
+        public bool ShownSpanInPlace;
         // The last listing it is in (CollectChangedHeapEntries): one over several changes is listed once.
         public long Listing;
     }
@@ -754,6 +765,11 @@ internal sealed partial class MetalRenderHost
         {
             // The heap no longer names the replaced entry's texture through it.
             DetachHeapEntry(replaced);
+        }
+
+        if (replaced is not null)
+        {
+            DropHeapSpan(replaced);
         }
 
         _heapEntries[(slot, index)] = entry;
@@ -1730,6 +1746,7 @@ internal sealed partial class MetalRenderHost
         }
 
         var request = resolution.Request;
+        NoteHeapSpan(entry, in request);
         // The record of a table may hold no T# the guest uses (a record it has not filled, one whose memory it uses for
         // other data by now, or the T# of a texture it has unloaded): words whose texels are not all mapped are no image for
         // now (the shared rule, GuestImageTexels.HoldsMappedTexels: a streamed texture, FirstLevel above 0, needs only the
@@ -1816,6 +1833,7 @@ internal sealed partial class MetalRenderHost
         entry.LookupEachPass = request.Description.Metadata.Kind == MetadataKind.Dcc;
         NoteHeapEntryChanged(entry);
         IndexHeapEntry(entry);
+        NoteHeapSpan(entry, image);
         return entry.ResourceId;
     }
 
@@ -1827,6 +1845,7 @@ internal sealed partial class MetalRenderHost
         }
 
         UnindexHeapEntry(entry);
+        DropHeapSpan(entry);
         entry.Image = ResourceSlotIdentifier.Invalid;
         entry.Stamp = null;
         entry.Texture = 0;
@@ -1870,6 +1889,7 @@ internal sealed partial class MetalRenderHost
             ForgetPendingHeapPublish(key);
             WriteHeapImage(entry.Slot, entry.Index, resourceId);
             entry.ShownTexture = resourceId == 0 ? 0 : entry.Texture;
+            NoteHeapSpanShown(entry, resourceId != 0);
             return;
         }
 
@@ -1877,6 +1897,7 @@ internal sealed partial class MetalRenderHost
         {
             // The element still shows what it showed before that one: the texture stays held.
             _heapPendingPublish[key] = (entry, resourceId, lastReader, waiting.Shown);
+            KeepShownHeapSpan(waiting.Entry, entry);
             return;
         }
 
@@ -1888,6 +1909,7 @@ internal sealed partial class MetalRenderHost
         }
 
         HoldShownHeapTexture(shown);
+        HoldShownHeapSpan(entry);
         _heapPendingPublish[key] = (entry, resourceId, lastReader, shown);
         HeapPublishesDeferred++;
     }
@@ -1920,6 +1942,11 @@ internal sealed partial class MetalRenderHost
             {
                 WriteHeapImage(key.Slot, key.Index, pending.ResourceId);
                 pending.Entry.ShownTexture = pending.Entry.Texture;
+                NoteHeapSpanShown(pending.Entry, shown: true);
+            }
+            else
+            {
+                DropShownHeapSpan(pending.Entry);
             }
 
             LetGoOfShownHeapTexture(pending.Shown);
@@ -1931,6 +1958,7 @@ internal sealed partial class MetalRenderHost
     {
         if (_heapPendingPublish.Remove(key, out var pending))
         {
+            DropShownHeapSpan(pending.Entry);
             LetGoOfShownHeapTexture(pending.Shown);
         }
     }

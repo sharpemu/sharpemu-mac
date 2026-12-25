@@ -291,6 +291,17 @@ public static class LiveSwitches
     // the planner gives it (DispatchChain.KeepsOverlap).
     public static readonly LiveSwitch OverlapPointerWindow = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_POINTER_WINDOW"));
 
+    // A read of a place the recorder does not know (the bindless heap's textures, a buffer behind a pointer nothing bounds) is
+    // ordered only against writes it can meet, not against every other dispatch (DispatchChain.KeepsOverlap).
+    public static readonly LiveSwitch OverlapHeap = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_HEAP"));
+
+    // Under OverlapHeap, dispatches that write one and the same set of images and buffers run beside each other, whatever they
+    // may read (DispatchChain.OutputsHash).
+    public static readonly LiveSwitch OverlapSameOutputs = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_SAME_OUTPUTS", unset: 0));
+
+    // Dispatches that read and write one and the same large buffer span run beside each other (DispatchChain.ArenaBytes).
+    public static readonly LiveSwitch OverlapSharedArena = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_SHARED_ARENA", unset: 0));
+
     // A draw with other buffers or another table than the sealed one replays with them bound again (MetalRenderHost.Replay.cs).
     public static readonly LiveSwitch DrawBufferReplay = Add(Flag("SHARPEMU_METAL_V2_DRAW_BUFFER_REPLAY"));
 

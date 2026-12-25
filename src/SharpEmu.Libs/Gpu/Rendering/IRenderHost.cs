@@ -642,6 +642,10 @@ public interface IRenderHost
     // stream put no barrier, wait or other ordering between them. Consumed by that dispatch.
     bool NextDispatchMayOverlap { get => false; set { } }
 
+    // The textures shaders reach through the bindless heap, by the bytes they lie over, for the check that decides whether a
+    // dispatch that reads the heap may overlap. Null from a host that does not say: such a dispatch is then ordered.
+    IHeapTextures? HeapTextures => null;
+
     // Clamps and copies GPU-read indirect dispatch arguments into a scratch slot before Compute bindings commit. The slot
     // holds the counts on the physical axes: physicalAxisOfLogical is the group axis order the program was compiled for.
     // Called for every dispatch whose group counts only the GPU knows, whatever GuardsIndirectArguments says: the record's

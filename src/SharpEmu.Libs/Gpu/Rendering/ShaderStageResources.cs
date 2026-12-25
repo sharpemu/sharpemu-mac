@@ -165,6 +165,34 @@ public class ShaderProgramInfo
 
     private int _writesAnyStorageImage;
 
+    // Whether the program reads buffers through V#s it loads itself (MemoryAccess.DeviceDescriptor), which no snapshot names;
+    // found once. Internal, so not a part of the permutation's name (GraphicsPrewarmList).
+    internal bool LoadsThroughOwnDescriptors
+    {
+        get
+        {
+            var known = Volatile.Read(ref _loadsThroughOwnDescriptors);
+            if (known == 0)
+            {
+                known = 1;
+                for (var index = 0; Plan is { } plan && index < plan.Memory.Count; index++)
+                {
+                    if (plan.Memory[index].DeviceDescriptor)
+                    {
+                        known = 2;
+                        break;
+                    }
+                }
+
+                Volatile.Write(ref _loadsThroughOwnDescriptors, known);
+            }
+
+            return known == 2;
+        }
+    }
+
+    private int _loadsThroughOwnDescriptors;
+
     public int SamplerCount { get; init; }
     public uint WaveSize { get; init; } = 64;
     public uint ScratchDwords { get; init; }

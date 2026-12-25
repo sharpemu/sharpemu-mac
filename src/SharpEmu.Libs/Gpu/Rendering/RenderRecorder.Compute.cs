@@ -397,7 +397,7 @@ internal sealed partial class RenderRecorder
                 ? _host.PrepareThreadDispatch(arguments ?? throw _host.Fatal("GPU thread counts have no prepared arguments."),
                     bindings, [input.ThreadsX, input.ThreadsY, input.ThreadsZ], threadAxisOrder)
                 : null;
-            var chain = _dispatchChain ??= new DispatchChain();
+            var chain = _dispatchChain ??= new DispatchChain { HeapTextures = _host.HeapTextures };
             // Only the GPU knows the group counts of any other indirect dispatch, and the record's own are zero or stale: it
             // runs from the host's guarded copy or not at all.
             var guardedDispatch = default(BufferBinding);
@@ -582,7 +582,7 @@ internal sealed partial class RenderRecorder
             return DispatchMiss(11);
         }
 
-        var chain = _dispatchChain ??= new DispatchChain();
+        var chain = _dispatchChain ??= new DispatchChain { HeapTextures = _host.HeapTextures };
         if (chain.NeedsHazardBarrier(record, in stage, _host.DeferredBarrierPromotions))
         {
             _host.ShaderWriteHazardBarrier();

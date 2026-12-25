@@ -618,6 +618,11 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public bool NextDispatchMayOverlap { get; set; }
 
+    /// <summary>What the bindless heap holds, for a dispatch that reads it; null: this host does not say.</summary>
+    public HeapTextureSpans? Heap { get; init; }
+
+    IHeapTextures? IRenderHost.HeapTextures => Heap;
+
     // The slots one binding holds (LocalDataShareSpill.Capacity of the device's maxStorageBufferRange).
     public uint LocalDataShareSpillCapacity { get; set; } = SharpEmu.ShaderCompiler.LocalDataShareSpill.MaxSlots;
 

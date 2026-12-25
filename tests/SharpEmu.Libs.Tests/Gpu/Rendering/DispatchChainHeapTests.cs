@@ -1,0 +1,597 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using SharpEmu.HLE.Diagnostics;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Tests.Gpu.Images;
+using SharpEmu.Libs.Tests.Gpu.Scheduling;
+using SharpEmu.ShaderCompiler.Resources;
+using Xunit;
+using ImageResourceClass = SharpEmu.Libs.Gpu.Rendering.ImageResourceClass;
+using static SharpEmu.Libs.Tests.Gpu.Rendering.RenderExecutorFixtures;
+
+namespace SharpEmu.Libs.Tests.Gpu.Rendering;
+
+/// <summary>
+/// Overlap-marked dispatches that read places the recorder does not know: textures of the bindless heap and buffers behind
+/// pointers nothing bounds (DispatchChain.KeepsOverlap, SHARPEMU_DISPATCH_OVERLAP_HEAP).
+/// </summary>
+[Collection(SchedulingStateCollection.Name)]
+public sealed class DispatchChainHeapTests : IDisposable
+{
+    private const ulong BufferA = RecordingRenderHost.MemoryBase + 0x70_0000;
+    private const ulong BufferB = RecordingRenderHost.MemoryBase + 0x71_0000;
+    // 256x256 texels of 4 bytes in 64 KiB blocks.
+    private const ulong ImageA = 0x1_7000_0000;
+    private const ulong ImageB = 0x1_7100_0000;
+    private const ulong ImageBytes = 256 * 256 * 4;
+    private const int Flat = 1;
+    private const int Volume = 2;
+
+    private readonly HeapTextureSpans _heap = new();
+    private readonly RecordingRenderHost _host;
+    private readonly FakePipelineProvider _pipelines = new();
+    private readonly RenderExecutor _executor;
+    private readonly FatalScope _fatal = new();
+    private readonly (LiveSwitch Switch, int Value)[] _saved =
+        [.. new[]
+        {
+            LiveSwitches.OverlapBuffersApart, LiveSwitches.OverlapSameProgram, LiveSwitches.OverlapHeap,
+            LiveSwitches.OverlapSameOutputs, LiveSwitches.OverlapSharedArena,
+        }.Select(static live => (live, live.Value))];
+    private ulong _submit;
+
+    public DispatchChainHeapTests()
+    {
+        _host = new RecordingRenderHost { DeferBarriers = true, Heap = _heap };
+        _executor = new RenderExecutor(_host, _pipelines);
+        LiveSwitches.OverlapBuffersApart.SetNow(0);
+        LiveSwitches.OverlapSameProgram.SetNow(0);
+        LiveSwitches.OverlapHeap.SetNow(1);
+        LiveSwitches.OverlapSameOutputs.SetNow(0);
+        LiveSwitches.OverlapSharedArena.SetNow(0);
+    }
+
+    public void Dispose()
+    {
+        foreach (var (live, value) in _saved)
+        {
+            live.SetNow(value);
+        }
+
+        _fatal.Dispose();
+    }
+
+    private static BufferResourceInfo Written => new(false, true, false, false, false, 4);
+
+    private static BufferResourceInfo Read => new(true, false, false, false, false, 4);
+
+    private sealed record Use(BufferResourceInfo? Access = null, uint[]? Buffer = null, ulong Store = 0, ulong Sample = 0, uint[]? Heap = null)
+    {
+        public bool ReadsHeap { get; init; }
+
+        // Loads through V#s of its own, with no range in the snapshot.
+        public bool OwnDescriptors { get; init; }
+
+        public DeviceAddressRange[] Ranges { get; init; } = [];
+
+        public ulong Hash { get; init; }
+
+        public ulong Arguments { get; init; }
+    }
+
+    private void Dispatch(Use use, bool marked = true)
+    {
+        List<ImageResource> shapes = [];
+        List<ImageResourceInfo> images = [];
+        List<uint[]> words = [];
+        foreach (var (address, store) in new[] { (use.Store, true), (use.Sample, false) })
+        {
+            if (address != 0)
+            {
+                shapes.Add(new ImageResource
+                {
+                    Read = !store,
+                    ResourceClass = store ? SharpEmu.ShaderCompiler.Resources.ImageResourceClass.Storage : SharpEmu.ShaderCompiler.Resources.ImageResourceClass.Sampled,
+                    NumericClass = ImageNumericClass.Float,
+                    Dimension = ImageDimension.Dim2D,
+                    Written = store,
+                });
+                images.Add(new ImageResourceInfo(store ? ImageResourceClass.Storage : ImageResourceClass.Sampled, store));
+                words.Add(RegisterWords.Texture(address, GuestPixelFormat.Bits11_11_10Float, 256, 256, tile: GuestTileMode.RenderTarget));
+            }
+        }
+
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute,
+            Hash = use.Hash,
+            Buffers = use.Access is { } access ? [access] : [],
+            Images = [.. images],
+            Resources = new SpecializedResourceInfo { Info = new ShaderResourceInfo { Images = shapes } },
+            Bindings = new BindingLayout { UsesBindlessHeap = use.ReadsHeap, HeapViewCount = use.ReadsHeap ? 1u : 0u },
+            HeapImageArrays = use.Heap,
+            UsesDeviceAddresses = use.OwnDescriptors || use.Ranges.Length != 0,
+        };
+        _pipelines.Compute = ComputeProgram(new ShaderStageResources(program, new ResourceSnapshot
+        {
+            Buffers = use.Buffer is { } buffer ? [buffer] : [],
+            Images = [.. words],
+            DeviceAddressRanges = use.Ranges,
+        }));
+        _executor.Dispatch(++_submit, Banks(), 1, 1, 1, 0x41 | (marked ? RenderExecutor.DispatchMayOverlapBit : 0),
+            indirectArgumentsAddress: use.Arguments);
+    }
+
+    private static Use HeapReader(ulong store = 0, uint arrays = 1u << Flat) => new(Store: store, Heap: [arrays]) { ReadsHeap = true };
+
+    private void AssertOverlaps(params bool[] expected) => Assert.Equal(expected, _host.DispatchOverlaps);
+
+    // The rule this is about: a heap reader runs beside a writer of an image no heap texture lies over, and is ordered after the
+    // writer of one it can sample, on both sides. =0 is the order before.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AHeapReaderIsOrderedOnlyAgainstWritesUnderAHeapTexture(bool enabled)
+    {
+        LiveSwitches.OverlapHeap.SetNow(enabled ? 1 : 0);
+        var texture = 0;
+        _heap.Set(ref texture, Flat, new GuestSpan(ImageA, ImageBytes), inPlace: false);
+        Dispatch(new Use(Store: ImageB));
+        Dispatch(HeapReader());
+        Dispatch(new Use(Store: ImageB));
+        Dispatch(new Use(Store: ImageA));
+        Dispatch(HeapReader());
+        Dispatch(HeapReader());
+
+        AssertOverlaps(enabled ? [true, true, true, false, false, true] : [true, false, false, true, false, false]);
+    }
+
+    [Theory]
+    [InlineData(ImageA + ImageBytes, true)]
+    [InlineData(ImageA + ImageBytes - 1, false)]
+    [InlineData(ImageA - ImageBytes, true)]
+    [InlineData(ImageA - ImageBytes + 1, false)]
+    public void OnlySharedBytesMeet(ulong textureAt, bool overlaps)
+    {
+        var texture = 0;
+        _heap.Set(ref texture, Flat, new GuestSpan(textureAt, ImageBytes), inPlace: false);
+        Dispatch(new Use(Store: ImageA));
+        Dispatch(HeapReader());
+
+        AssertOverlaps(true, overlaps);
+    }
+
+    // A texture of an array the program does not read cannot reach it; a program whose arrays are not known reads any.
+    [Theory]
+    [InlineData(1u << Flat, false)]
+    [InlineData(1u << Volume, true)]
+    [InlineData(uint.MaxValue, false)]
+    [InlineData(null, false)]
+    public void OnlyTheArraysTheProgramReadsCount(uint? arrays, bool overlaps)
+    {
+        var texture = 0;
+        _heap.Set(ref texture, Flat, new GuestSpan(ImageA, ImageBytes), inPlace: false);
+        Dispatch(new Use(Store: ImageA));
+        Dispatch(new Use(Heap: arrays is { } mask ? [0, mask] : null) { ReadsHeap = true });
+
+        AssertOverlaps(true, overlaps);
+    }
+
+    // The heap is asked at the reader: a texture that came in while its bindings were prepared counts.
+    [Fact]
+    public void ATextureThatJoinsTheHeapBetweenTwoDispatchesIsSeen()
+    {
+        Dispatch(new Use(Store: ImageA));
+        Dispatch(HeapReader());
+        var texture = 0;
+        _heap.Set(ref texture, Flat, new GuestSpan(ImageA, ImageBytes), inPlace: false);
+        Dispatch(HeapReader());
+
+        AssertOverlaps(true, true, false);
+    }
+
+    // The reader in front ran with the texture the heap has let go of since, or shows under another address now: a write of
+    // its bytes waits for it. A reader the change came before does not hold the write up.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ATextureThatLeftTheHeapStillCountsForTheReadersBefore(bool moved)
+    {
+        var texture = 0;
+        _heap.Set(ref texture, Flat, new GuestSpan(ImageA, ImageBytes), inPlace: false);
+        Dispatch(HeapReader());
+        if (moved)
+        {
+            _heap.Set(ref texture, Flat, new GuestSpan(ImageB, ImageBytes), inPlace: false);
+        }
+        else
+        {
+            _heap.Remove(ref texture);
+        }
+
+        Dispatch(new Use(Store: ImageA));
+        Dispatch(HeapReader());
+        Dispatch(new Use(Store: ImageA));
+
+        AssertOverlaps(true, false, true, true);
+    }
+
+    // More textures replaced within one group than are remembered: nothing is known of what its readers read.
+    [Fact]
+    public void ASceneChangeOrdersTheWritesBehindAHeapReader()
+    {
+        Dispatch(HeapReader());
+        for (var index = 0; index <= HeapTextureSpans.KeptRemovals; index++)
+        {
+            var texture = 0;
+            _heap.Set(ref texture, Flat, new GuestSpan(ImageB, ImageBytes), inPlace: false);
+            _heap.Remove(ref texture);
+        }
+
+        Dispatch(new Use(Store: ImageA));
+
+        AssertOverlaps(true, false);
+    }
+
+    // A buffer written over a heap texture: one with storage of its own takes the bytes in a copy that orders itself; one that
+    // reads the guest bytes has to wait, and the write for it.
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void ABufferWrittenUnderATextureThatReadsTheGuestBytesIsOrdered(bool inPlace, bool writerFirst)
+    {
+        var texture = 0;
+        _heap.Set(ref texture, Flat, new GuestSpan(BufferA, 0x1000), inPlace);
+        var writer = new Use(Written, BufferDescriptor(BufferA + 0x800, 4, 16));
+        Dispatch(new Use(Written, BufferDescriptor(BufferB, 4, 16)));
+        Dispatch(writerFirst ? writer : HeapReader());
+        Dispatch(writerFirst ? HeapReader() : writer);
+
+        AssertOverlaps(true, true, !inPlace);
+    }
+
+    [Fact]
+    public void AnInPlaceTextureThatLeftTheHeapStillCountsForTheReadersBefore()
+    {
+        var texture = 0;
+        _heap.Set(ref texture, Flat, new GuestSpan(BufferA, 0x1000), inPlace: true);
+        Dispatch(HeapReader());
+        _heap.Remove(ref texture);
+        Dispatch(new Use(Written, BufferDescriptor(BufferA, 4, 16)));
+        Dispatch(HeapReader());
+
+        AssertOverlaps(true, false, true);
+    }
+
+    // What the heap does not explain is compared as for any other program: its bound buffers and images.
+    [Fact]
+    public void AHeapReadersOwnAccessesAreCompared()
+    {
+        Dispatch(new Use(Written, BufferDescriptor(BufferA, 4, 16)));
+        Dispatch(new Use(Read, BufferDescriptor(BufferA + 0x10, 4, 4)) { ReadsHeap = true });
+        Dispatch(new Use(Store: ImageA));
+        Dispatch(new Use(Sample: ImageA) { ReadsHeap = true });
+        Dispatch(new Use(Written, BufferDescriptor(BufferB, 4, 16)) { ReadsHeap = true });
+        Dispatch(new Use(Read, BufferDescriptor(BufferB, 4, 16)));
+
+        AssertOverlaps(true, false, true, false, true, false);
+    }
+
+    // Stays as it was: what no list of accesses covers.
+    [Theory]
+    [InlineData("callees")]
+    [InlineData("shared-data")]
+    [InlineData("unplanned-store")]
+    [InlineData("unplanned-written-range")]
+    // A range that is only read, of a program that also stores where no range says.
+    [InlineData("unplanned-read-and-store")]
+    [InlineData("no-view")]
+    public void AHeapReaderWithOtherUnknownAccessesIsOrdered(string kind)
+    {
+        var layout = kind == "shared-data"
+            ? new BindingLayout
+            {
+                UsesBindlessHeap = true, HeapViewCount = 1,
+                Descriptors = [new DescriptorBinding(DescriptorBindingKind.GlobalDataShare, [])],
+            }
+            : new BindingLayout { UsesBindlessHeap = true, HeapViewCount = kind == "no-view" ? 0u : 1u };
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute,
+            Bindings = layout,
+            UsesDeviceAddresses = kind.StartsWith("unplanned", StringComparison.Ordinal),
+            WritesDeviceAddresses = kind is "unplanned-store" or "unplanned-read-and-store",
+        };
+        var stage = new ShaderStageResources(program, new ResourceSnapshot
+        {
+            DeviceAddressRanges = kind is "unplanned-written-range" or "unplanned-read-and-store"
+                ? [new DeviceAddressRange(0, 0, 0, Planned: false, Written: kind == "unplanned-written-range")] : [],
+        })
+        {
+            CallRecordRanges = kind == "callees" ? [new DeviceAddressRange(0, BufferB, 16, Planned: true, Written: false)] : [],
+        };
+        Dispatch(new Use(Store: ImageA));
+        _pipelines.Compute = ComputeProgram(stage);
+        _executor.Dispatch(++_submit, Banks(), 1, 1, 1, 0x41 | RenderExecutor.DispatchMayOverlapBit);
+        Dispatch(new Use(Store: ImageB));
+
+        AssertOverlaps(true, false, false);
+    }
+
+    // A host that does not say what its heap holds.
+    [Fact]
+    public void WithoutAHeapToAskAHeapReaderIsOrdered()
+    {
+        var host = new RecordingRenderHost { DeferBarriers = true };
+        var executor = new RenderExecutor(host, _pipelines);
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Bindings = new BindingLayout { UsesBindlessHeap = true, HeapViewCount = 1 },
+        };
+        _pipelines.Compute = ComputeProgram(new ShaderStageResources(program, new ResourceSnapshot()));
+        executor.Dispatch(1, Banks(), 1, 1, 1, 0x41 | RenderExecutor.DispatchMayOverlapBit);
+        executor.Dispatch(2, Banks(), 1, 1, 1, 0x41 | RenderExecutor.DispatchMayOverlapBit);
+
+        Assert.Equal([false, false], host.DispatchOverlaps);
+    }
+
+    // A read through a pointer nothing bounds, by a heap reader or not: any buffer write may be what it reads, on either side,
+    // an image write is not (a written image has storage of its own).
+    [Theory]
+    [InlineData("own-descriptors", true)]
+    [InlineData("own-descriptors", false)]
+    [InlineData("unplanned-range", true)]
+    [InlineData("unplanned-range", false)]
+    public void AReadOfAnUnknownBufferIsOrderedAgainstBufferWritesOnly(string kind, bool enabled)
+    {
+        LiveSwitches.OverlapHeap.SetNow(enabled ? 1 : 0);
+        var reader = kind == "own-descriptors"
+            ? new Use { ReadsHeap = true, OwnDescriptors = true }
+            : new Use { Ranges = [new DeviceAddressRange(0, 0, 0, Planned: false, Written: false)] };
+        Dispatch(new Use(Store: ImageA));
+        Dispatch(reader);
+        Dispatch(new Use(Store: ImageB));
+        Dispatch(new Use(Read, BufferDescriptor(BufferA, 4, 16)));
+        Dispatch(new Use(Written, BufferDescriptor(BufferB, 4, 16)));
+        Dispatch(reader);
+        Dispatch(reader);
+
+        AssertOverlaps(enabled ? [true, true, true, true, false, false, true] : [true, false, false, true, true, false, false]);
+    }
+
+    // SHARPEMU_DISPATCH_OVERLAP_SAME_OUTPUTS: the materials of one lighting step write one and the same image and buffers.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DispatchesWithTheSameOutputsAreAlternativesOfOneStep(bool enabled)
+    {
+        LiveSwitches.OverlapSameOutputs.SetNow(enabled ? 1 : 0);
+        // The output is itself in the heap: a later pass samples it.
+        var texture = 0;
+        _heap.Set(ref texture, Flat, new GuestSpan(ImageA, ImageBytes), inPlace: false);
+        Use material(ulong hash, ulong image, ulong buffer) =>
+            new(Written, BufferDescriptor(buffer, 4, 16), Store: image) { ReadsHeap = true, OwnDescriptors = true, Hash = hash };
+        Dispatch(material(1, ImageA, BufferA));
+        Dispatch(material(2, ImageA, BufferA));
+        Dispatch(material(3, ImageA, BufferA));
+        // Another buffer, or another image, is another step.
+        Dispatch(material(4, ImageA, BufferB));
+        Dispatch(material(5, ImageB, BufferB));
+        Dispatch(material(6, ImageB, BufferB));
+
+        AssertOverlaps(true, enabled, enabled, false, false, enabled);
+    }
+
+    // One that reads an output it writes may be the next step over it, and one without an image may work in an arena.
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void OutputsThatAreReadOrHaveNoImageAreNoAlternatives(bool readsIt, bool noImage)
+    {
+        LiveSwitches.OverlapSameOutputs.SetNow(1);
+        var texture = 0;
+        _heap.Set(ref texture, Flat, new GuestSpan(ImageA, ImageBytes), inPlace: false);
+        var use = new Use(readsIt ? new BufferResourceInfo(true, true, false, false, false, 4) : Written, BufferDescriptor(BufferA, 4, 16),
+            Store: noImage ? 0 : ImageA) { ReadsHeap = true, OwnDescriptors = true };
+        Dispatch(use);
+        Dispatch(use);
+
+        AssertOverlaps(true, false);
+    }
+
+    // A bound read of the shared output is a known access, compared as ever.
+    [Fact]
+    public void AKnownReadOfTheOutputsIsStillOrdered()
+    {
+        LiveSwitches.OverlapSameOutputs.SetNow(1);
+        Dispatch(new Use(Store: ImageA));
+        Dispatch(new Use(Store: ImageA, Sample: ImageA));
+
+        AssertOverlaps(true, false);
+    }
+
+    // SHARPEMU_DISPATCH_OVERLAP_SHARED_ARENA: both read and write one large span, each at an offset of its own.
+    [Theory]
+    [InlineData(1u << 18, true, true)]
+    [InlineData(1u << 18, false, false)]
+    [InlineData(1u << 10, true, false)]
+    public void WorkersOfOneArenaStayBesideEachOther(uint words, bool enabled, bool overlaps)
+    {
+        LiveSwitches.OverlapSharedArena.SetNow(enabled ? 1 : 0);
+        var arena = BufferDescriptor(BufferA, 4, words);
+        var worker = new BufferResourceInfo(true, true, false, false, false, 4);
+        Dispatch(new Use(worker, arena));
+        Dispatch(new Use(worker, arena));
+        // Only fills it: the next worker writes it too.
+        Dispatch(new Use(Written, arena));
+        Dispatch(new Use(worker, arena));
+        // Only reads it, or a part of it.
+        Dispatch(new Use(Read, arena));
+        Dispatch(new Use(worker, arena));
+        Dispatch(new Use(Read, BufferDescriptor(BufferA + 0x20, 4, 4)));
+
+        AssertOverlaps(true, overlaps, overlaps, overlaps, false, false, false);
+    }
+
+    // The indirect arguments of a heap reader are known now, and the emulator's to order.
+    [Fact]
+    public void AHeapReadersIndirectArgumentsAreCompared()
+    {
+        LiveSwitches.OverlapSameProgram.SetNow(1);
+        Dispatch(new Use(Written, BufferDescriptor(BufferA, 4, 16)) { ReadsHeap = true, Hash = 7 });
+        Dispatch(new Use(Written, BufferDescriptor(BufferA, 4, 16)) { ReadsHeap = true, Hash = 7, Arguments = BufferB });
+        Dispatch(new Use(Written, BufferDescriptor(BufferA, 4, 16)) { ReadsHeap = true, Hash = 7, Arguments = BufferA });
+
+        AssertOverlaps(true, true, false);
+    }
+
+    [Fact]
+    public void TheReportCountsWhatWasFreedAndNamesTheOrderedPairs()
+    {
+        var saved = DispatchChainTally.TracesOverlaps;
+        DispatchChainTally.TracesOverlaps = true;
+        try
+        {
+            _ = DispatchChainTally.TakeOverlapReport();
+            var texture = 0;
+            _heap.Set(ref texture, Flat, new GuestSpan(ImageA, ImageBytes), inPlace: false);
+            Dispatch(new Use(Store: ImageB) { Hash = 0x10 });
+            Dispatch(HeapReader() with { Hash = 0x11 });
+            Dispatch(new Use(Store: ImageA) { Hash = 0x12 });
+            Dispatch(HeapReader() with { Hash = 0x13 });
+            var pairs = DispatchChainTally.TakeTrace();
+            var report = DispatchChainTally.TakeOverlapReport();
+
+            Assert.Contains("heap_raw:1,heap_war:1,heap_apart:1,reads_apart:0,same_outputs:0,arena:0,hidden_reads:0]", report);
+            Assert.Contains("overlap_ordered=[hazard:2,unknown:0]", report);
+            Assert.Contains($"[GPU][OVERLAP] 1 cause=HeapReadAfterWrite before=0x{0x12:X16} after=0x{0x13:X16} span=0x0+0x0 other=0x{ImageA:X}+0x{ImageBytes:X}", pairs);
+        }
+        finally
+        {
+            DispatchChainTally.TracesOverlaps = saved;
+        }
+    }
+}
+
+public sealed class HeapTextureSpansTests
+{
+    [Fact]
+    public void AnAnswerFollowsEveryChangeOverItsBytes()
+    {
+        var heap = new HeapTextureSpans();
+        var written = new GuestSpan(0x1_0000, 0x1_0000);
+        Assert.False(heap.Meets(uint.MaxValue, written, heap.Removals));
+        var first = 0;
+        var second = 0;
+        heap.Set(ref first, 3, new GuestSpan(0x1_FFFF, 1), inPlace: false);
+        heap.Set(ref second, 5, new GuestSpan(0x2_0000, 0x1000), inPlace: false);
+        Assert.True(heap.Meets(1u << 3, written, heap.Removals));
+        Assert.False(heap.Meets(1u << 5, written, heap.Removals));
+        heap.Set(ref second, 5, new GuestSpan(0x1_8000, 0x1000), inPlace: false);
+        Assert.True(heap.Meets(1u << 5, written, heap.Removals));
+        var before = heap.Removals;
+        heap.Remove(ref first);
+        heap.Remove(ref second);
+        Assert.Equal(0, heap.Count);
+        Assert.False(heap.Meets(uint.MaxValue, written, heap.Removals));
+        Assert.True(heap.Meets(1u << 3, written, before));
+        Assert.True(heap.Meets(1u << 5, written, before));
+        Assert.False(heap.Meets(1u << 4, written, before));
+    }
+
+    // The same texture noted again is no change: a dispatch behind it is not held up.
+    [Fact]
+    public void NotingTheSameTextureAgainRemovesNothing()
+    {
+        var heap = new HeapTextureSpans();
+        var texture = 0;
+        heap.Set(ref texture, 1, new GuestSpan(0x1000, 0x1000), inPlace: false);
+        heap.Set(ref texture, 1, new GuestSpan(0x1000, 0x1000), inPlace: false);
+        Assert.Equal(0, heap.Removals);
+        heap.Set(ref texture, 1, new GuestSpan(0x1000, 0x1000), inPlace: true);
+        Assert.Equal(1, heap.Removals);
+        Assert.True(heap.MeetsInPlace(1u << 1, new GuestSpan(0x1FFF, 1), heap.Removals));
+    }
+
+    [Fact]
+    public void AnswersMatchAWalkOverAllTextures()
+    {
+        var random = new System.Random(7);
+        var heap = new HeapTextureSpans();
+        var handles = new int[700];
+        var held = new (int Slot, GuestSpan Span, bool InPlace)?[700];
+        for (var step = 0; step < 30_000; step++)
+        {
+            var index = random.Next(handles.Length);
+            if (random.Next(3) == 0)
+            {
+                heap.Remove(ref handles[index]);
+                held[index] = null;
+            }
+            else
+            {
+                var texture = (Slot: random.Next(8), Span: new GuestSpan((ulong)random.Next(1, 4000) * 0x100, (ulong)random.Next(1, 40) * 0x100), InPlace: random.Next(20) == 0);
+                heap.Set(ref handles[index], texture.Slot, texture.Span, texture.InPlace);
+                held[index] = texture;
+            }
+
+            var span = new GuestSpan((ulong)random.Next(1, 100) * 0x1000, (ulong)random.Next(1, 4) * 0x400);
+            var arrays = (uint)random.Next(1, 256);
+            bool over((int Slot, GuestSpan Span, bool InPlace)? texture) => texture is { } other && ((arrays >> other.Slot) & 1) != 0 &&
+                other.Span.Address < span.End && span.Address < other.Span.End;
+            Assert.Equal(held.Any(over), heap.Meets(arrays, span, heap.Removals));
+            Assert.Equal(held.Any(texture => over(texture) && texture!.Value.InPlace), heap.MeetsInPlace(arrays, span, heap.Removals));
+        }
+
+        Assert.Equal(held.Count(static texture => texture is not null), heap.Count);
+    }
+}
+
+public sealed class OverlapSpansTests
+{
+    [Fact]
+    public void TheSetAnswersAsAListDoesAndKeepsEachSpanOnce()
+    {
+        var random = new System.Random(3);
+        var set = new OverlapSpans();
+        for (var round = 0; round < 40; round++)
+        {
+            var list = new List<(GuestSpan Span, ulong Program, ulong Tag)>();
+            for (var added = random.Next(300); added > 0; added--)
+            {
+                var entry = (new GuestSpan((ulong)random.Next(200) * 0x10, (ulong)random.Next(4) * 0x18), (ulong)random.Next(3), (ulong)random.Next(2));
+                set.Add(entry.Item1, entry.Item2, entry.Item3);
+                if (entry.Item1.Size != 0)
+                {
+                    list.Add(entry);
+                }
+            }
+
+            Assert.Equal(list.Distinct().Count(), set.Count);
+            for (var asked = 0; asked < 200; asked++)
+            {
+                var span = new GuestSpan((ulong)random.Next(3300), (ulong)random.Next(1, 40));
+                var program = (ulong)random.Next(3);
+                bool meets((GuestSpan Span, ulong Program, ulong Tag) entry) => entry.Span.Address < span.End && span.Address < entry.Span.End;
+                Assert.Equal(list.Any(meets), set.Meets(span));
+                Assert.Equal(list.Any(entry => meets(entry) && (program == 0 || entry.Program != program)), set.MeetsOtherProgram([span], program));
+                var found = 0;
+                for (var index = set.Find(span, 0); index >= 0; index = set.Find(span, index + 1))
+                {
+                    found++;
+                }
+
+                Assert.Equal(list.Distinct().Count(meets), found);
+            }
+
+            set.Clear();
+            Assert.Equal(0, set.Count);
+            Assert.False(set.Meets(new GuestSpan(0, ulong.MaxValue)));
+        }
+    }
+}
