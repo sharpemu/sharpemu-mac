@@ -122,6 +122,25 @@ public static class KernelExports
         }
     }
 
+    /// <summary>
+    /// abort and the calls that act like it. On the console they end the whole title at once: no other thread goes
+    /// on, and no destructor of the calling thread runs. Ending that thread alone, as if its start routine had
+    /// returned, ran its thread-local destructors on state the title had just declared broken, and the title then
+    /// crashed there, far from the cause.
+    /// </summary>
+    internal static void EndTitleWithError(string call, string description, ulong exitValue, int status)
+    {
+        var reason = $"{description} on thread {KernelPthreadState.DescribeThreadHandle(KernelPthreadState.GetCurrentThreadHandle())}";
+        Console.Error.WriteLine($"[LOADER][ERROR] The game stopped itself with an error: {reason}");
+        KernelPthreadBarrierCancelCompatExports.SkipThreadExitDestructors();
+        GuestThreadExecution.RequestCurrentEntryExit(call, exitValue);
+        if (_exitTerminatesProcess)
+        {
+            HostSessionControl.ReportGameAbort(reason);
+            GuestExitTermination(status);
+        }
+    }
+
     private static void RequestHostSessionEnd(int status)
     {
         Console.Error.WriteLine($"[LOADER][INFO] guest exit(status={status}): ending the host session");
@@ -252,6 +271,7 @@ public static class KernelExports
     {
         var status = unchecked((int)ctx[CpuRegister.Rdi]);
         Console.Error.WriteLine($"[LOADER][INFO] _exit(status={status})");
+        KernelPthreadBarrierCancelCompatExports.SkipThreadExitDestructors();
         GuestThreadExecution.RequestCurrentEntryExit("_exit", status);
         TerminateProcessForGuestExit(status);
         ctx[CpuRegister.Rax] = unchecked((ulong)status);
@@ -673,8 +693,7 @@ public static class KernelExports
     {
         // Route through the same graceful guest-entry-exit path as exit(): letting the call
         // fall through to the host's native abort() does not unwind the guest thread cleanly.
-        Console.Error.WriteLine("[LOADER][INFO] abort() called by guest - terminating");
-        GuestThreadExecution.RequestCurrentEntryExit("abort", -1);
+        EndTitleWithError("abort", "abort()", ulong.MaxValue, -1);
         ctx[CpuRegister.Rax] = unchecked((ulong)(-1L));
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }

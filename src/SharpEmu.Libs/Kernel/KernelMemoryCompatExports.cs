@@ -3865,7 +3865,9 @@ public static partial class KernelMemoryCompatExports
         {
             TraceDirectMemoryCall(ctx, operation, length, alignment, memoryType, outAddress, selected,
                 (OrbisGen2Result)result);
-            return result;
+            var main = operation == "allocate_main_direct";
+            return NoteMemoryCall(ctx, main ? "sceKernelAllocateMainDirectMemory" : "sceKernelAllocateDirectMemory",
+                main ? 4 : 6, result, address: 0);
         }
 
         if (outAddress == 0 || searchStart < 0 || searchEnd <= searchStart || length == 0 ||
@@ -4013,10 +4015,10 @@ public static partial class KernelMemoryCompatExports
 
     private static int MapDirectMemoryCore(CpuContext ctx, ulong inOutAddressPointer, ulong length,
         int protection, ulong flags, ulong directMemoryStart, ulong alignment, int? memoryType = null, string? name = null)
-        => RunMappingTransaction(
+        => NoteMemoryCallAt(ctx, memoryType is null ? "sceKernelMapDirectMemory" : "sceKernelMapDirectMemory2", 6, RunMappingTransaction(
             () => MapDirectMemoryTransaction(ctx, inOutAddressPointer, length, protection, flags, directMemoryStart,
                 alignment, memoryType, name),
-            () => IsNewMappingOutsideGpuMemory(ctx, inOutAddressPointer, length, flags));
+            () => IsNewMappingOutsideGpuMemory(ctx, inOutAddressPointer, length, flags)), inOutAddressPointer);
 
     // A kernel-placed mapping lands in free space; a fixed one must target untouched space.
     private static bool IsNewMappingOutsideGpuMemory(CpuContext ctx, ulong inOutAddressPointer, ulong length, ulong flags) =>
@@ -4157,7 +4159,8 @@ public static partial class KernelMemoryCompatExports
     }
 
     private static int MapFlexibleMemory(CpuContext ctx, string? name)
-        => RunMappingTransaction(() => MapFlexibleMemoryCore(ctx, name));
+        => NoteMemoryCallAt(ctx, "sceKernelMapFlexibleMemory", 4,
+            RunMappingTransaction(() => MapFlexibleMemoryCore(ctx, name)), ctx[CpuRegister.Rdi]);
 
     private static int MapFlexibleMemoryCore(CpuContext ctx, string? name)
     {
@@ -4272,7 +4275,10 @@ public static partial class KernelMemoryCompatExports
         ExportName = "sceKernelMunmap",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
-    public static int KernelMunmap(CpuContext ctx)
+    public static int KernelMunmap(CpuContext ctx) =>
+        NoteMemoryCall(ctx, "sceKernelMunmap", 2, KernelMunmapCore(ctx), ctx[CpuRegister.Rdi]);
+
+    private static int KernelMunmapCore(CpuContext ctx)
     {
         if (!TryGetUnmapRange(ctx[CpuRegister.Rdi], ctx[CpuRegister.Rsi], out var address, out var length))
             return MemoryInvalidArgument;
@@ -4457,7 +4463,9 @@ public static partial class KernelMemoryCompatExports
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
     public static int KernelMprotect(CpuContext ctx) =>
-        ProtectMappedRange(ctx, ctx[CpuRegister.Rdi], ctx[CpuRegister.Rsi], unchecked((int)ctx[CpuRegister.Rdx]));
+        NoteMemoryCall(ctx, "sceKernelMprotect", 3,
+            ProtectMappedRange(ctx, ctx[CpuRegister.Rdi], ctx[CpuRegister.Rsi], unchecked((int)ctx[CpuRegister.Rdx])),
+            ctx[CpuRegister.Rdi]);
 
     [SysAbiExport(
         Nid = "9bfdLIyuwCY",
@@ -4465,10 +4473,12 @@ public static partial class KernelMemoryCompatExports
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
     public static int KernelMtypeprotect(CpuContext ctx) =>
-        IsValidMemoryType(unchecked((int)ctx[CpuRegister.Rdx]))
-            ? ProtectMappedRange(ctx, ctx[CpuRegister.Rdi], ctx[CpuRegister.Rsi],
-                unchecked((int)ctx[CpuRegister.Rcx]), unchecked((int)ctx[CpuRegister.Rdx]))
-            : MemoryInvalidArgument;
+        NoteMemoryCall(ctx, "sceKernelMtypeprotect", 4,
+            IsValidMemoryType(unchecked((int)ctx[CpuRegister.Rdx]))
+                ? ProtectMappedRange(ctx, ctx[CpuRegister.Rdi], ctx[CpuRegister.Rsi],
+                    unchecked((int)ctx[CpuRegister.Rcx]), unchecked((int)ctx[CpuRegister.Rdx]))
+                : MemoryInvalidArgument,
+            ctx[CpuRegister.Rdi]);
 
     private static int KernelRtldThreadAtexitAdjust(CpuContext ctx, int delta)
     {
@@ -7146,7 +7156,8 @@ public static partial class KernelMemoryCompatExports
                 entry.Operation < OrbisKernelMapOpMapDirect ||
                 entry.Operation > OrbisKernelMapOpTypeProtect)
             {
-                result = (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+                result = NoteMemoryCall(ctx, "sceKernelBatchMap", 4,
+                    (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT, entry.Start);
                 break;
             }
 

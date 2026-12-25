@@ -844,11 +844,11 @@ public static partial class KernelMemoryCompatExports
     }
 
     internal static int ReserveBackingRange(CpuContext ctx, ulong pointer, ulong length, ulong flags, ulong alignment)
-        => RunMappingTransaction(
+        => NoteMemoryCallAt(ctx, "sceKernelReserveVirtualRange", 4, RunMappingTransaction(
             () => ReserveBackingRangeCore(ctx, pointer, length, flags, alignment),
             () => (flags & OrbisKernelMapFixed) == 0 ||
                 (ctx.TryReadUInt64(pointer, out var requested) &&
-                    IsUntouchedByGpu(GuestVaHole.TranslateRange(requested, length), length)));
+                    IsUntouchedByGpu(GuestVaHole.TranslateRange(requested, length), length))), pointer);
 
     internal static bool TryReserveDriverMemory(ICpuMemory memory, ulong length, ulong alignment, out ulong address)
     {

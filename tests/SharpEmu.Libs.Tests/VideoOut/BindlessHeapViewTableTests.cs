@@ -661,14 +661,17 @@ public sealed class BindlessHeapViewTableTests
             tick: 10000, completedTick: 0, Unreleased, out _));
         var large = Table(0x2_0000_0000, idleRuns * runRecords + 1, stride: 136);
 
-        var watch = System.Diagnostics.Stopwatch.StartNew();
+        // The fastest request counts: a loaded machine takes the thread away in the middle of some, but not of every one.
+        var fastest = TimeSpan.MaxValue;
         for (var request = 0; request < 100; request++)
         {
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
             Assert.Null(table.Acquire(large, tick: 10001, completedTick: 9999, Unreleased, out _));
+            var took = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+            fastest = took < fastest ? took : fastest;
         }
 
-        watch.Stop();
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"100 requests took {watch.Elapsed}.");
+        Assert.True(fastest < TimeSpan.FromMilliseconds(10), $"The fastest of 100 requests took {fastest}.");
         Assert.Equal((int)idleRuns + 1, table.Regions.Count);
     }
 }

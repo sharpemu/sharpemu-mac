@@ -269,6 +269,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      # Starts notify-site.yml after the release.
+      actions: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -386,6 +388,13 @@ jobs:
             --verify-tag \
             --title "${RELEASE_NAME}" \
             --notes-file release-notes.md
+
+      # A release made with GITHUB_TOKEN starts no workflow by itself, so notify-site.yml is started here.
+      - name: Tell the website
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run notify-site.yml --ref main
 
   nightly:
     name: Publish nightly builds

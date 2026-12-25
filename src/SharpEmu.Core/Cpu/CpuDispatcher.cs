@@ -25,8 +25,11 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
     // The top of the x86-64 user address space (0x7FFD..0x7FFF) is only
     // freely mappable on Windows; on macOS/Linux it hosts the dyld shared
     // cache / vdso and (under Rosetta 2) the translator runtime, so POSIX
-    // hosts use the equivalent layout one slot lower at 0x6FFx.
-    private static readonly ulong StackBaseAddress = OperatingSystem.IsWindows() ? 0x7FFF_F000_0000UL : 0x6FFF_F000_0000UL;
+    // hosts use the equivalent layout one slot lower at 0x6FFx. macOS keeps
+    // stacks at addresses the console could return (GuestMemoryLayout.StackAreaStart).
+    internal static readonly ulong StackBaseAddress =
+        OperatingSystem.IsWindows() ? 0x7FFF_F000_0000UL :
+        OperatingSystem.IsMacOS() ? GuestMemoryLayout.MainThreadStackSlot : 0x6FFF_F000_0000UL;
     private const ulong DefaultStackSize = 0x0020_0000UL;
     // Leaves the guest threads' stacks, 256 MB below, alone.
     private const ulong MaximumStackSize = 0x0800_0000UL;

@@ -432,6 +432,19 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_ADDRESS_REGIONS=0 walks the table for every load again.</summary>
     public bool AddressRegions { get; init; } = true;
 
+    /// <summary>Which programs are written with labelled breaks (MslLabelledControlFlow.cs), a form every control flow
+    /// graph has. By default those the structured attempts give up on, which the PC dispatcher ran before: Metal hoists
+    /// whatever does not change out of a loop, at a cost that grows with the program for each such value, and the
+    /// dispatcher is one loop around the whole program: one of 4.3 MB took 16 s to compile, and 3 s in this form.
+    /// SHARPEMU_MSL_LABELLED_FLOW=0 leaves them to the dispatcher again; =always writes every program this way.</summary>
+    public Gen5MslLabelledFlow LabelledFlow { get; init; } = Gen5MslLabelledFlow.AsLastResort;
+
+    /// <summary>A program with at least this many bindless heap accesses calls functions for the record lookup, the
+    /// element's mark and a load's three numeric classes (Gen5MslTranslator.HeapHelpers.cs) instead of repeating that code
+    /// at every access, which Metal compiles in a fraction of the time. Below it the program is emitted as before.
+    /// SHARPEMU_MSL_HEAP_HELPERS=N sets it; 0 never calls them.</summary>
+    public int HeapHelperThreshold { get; init; } = 32;
+
     public static Gen5MslCodegenOptions FromEnvironment { get; } = new(
         StructuredControlFlow: Environment.GetEnvironmentVariable("SHARPEMU_MSL_STRUCTURED") != "0",
         RegisterAllocation: Environment.GetEnvironmentVariable("SHARPEMU_MSL_REGALLOC") != "0",
@@ -503,10 +516,31 @@ public sealed record Gen5MslCodegenOptions(
         HalfLocalWaveLoops = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_LOOPS") != "0",
         IndexedImageCandidates = Environment.GetEnvironmentVariable("SHARPEMU_MSL_INDEXED_CANDIDATES") != "0",
         SharedCallBodies = Environment.GetEnvironmentVariable("SHARPEMU_METAL_SHARED_CALL_BODIES") != "0",
+        HeapHelperThreshold = int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_MSL_HEAP_HELPERS"), out var heapHelpers)
+            ? Math.Max(heapHelpers, 0) : 32,
+        LabelledFlow = Environment.GetEnvironmentVariable("SHARPEMU_MSL_LABELLED_FLOW") switch
+        {
+            "0" => Gen5MslLabelledFlow.Never,
+            "always" => Gen5MslLabelledFlow.Always,
+            _ => Gen5MslLabelledFlow.AsLastResort,
+        },
         ShaderClockWideStep = Environment.GetEnvironmentVariable("SHARPEMU_METAL_SHADER_CLOCK_STEP") != "0",
         PerLoopStepCounters = Environment.GetEnvironmentVariable("SHARPEMU_SHADER_MAX_STEPS_PER_LOOP") != "0",
         MeshDeviceLdsThresholdBytes = uint.TryParse(
             Environment.GetEnvironmentVariable("SHARPEMU_MSL_MESH_LDS_THRESHOLD"), out var threshold)
                 ? Math.Min(threshold, 16384u) : 12288u,
     };
+}
+
+/// <summary>When a program is written with labelled breaks (<see cref="Gen5MslCodegenOptions.LabelledFlow"/>).</summary>
+public enum Gen5MslLabelledFlow
+{
+    /// <summary>Never: what the structured attempts cannot express runs in the PC dispatcher.</summary>
+    Never,
+
+    /// <summary>When the structured attempts cannot express the program.</summary>
+    AsLastResort,
+
+    /// <summary>Always, without trying the structured attempts, to test the form on programs they do express.</summary>
+    Always,
 }

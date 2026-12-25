@@ -20,6 +20,7 @@ using SharpEmu.Libs.Overlay;
 using SharpEmu.Libs.Pad;
 using SharpEmu.Libs.Psml;
 using SharpEmu.Libs.VideoOut;
+using SharpEmu.Libs.VideoOut.Upscaling;
 using SharpEmu.ShaderCompiler;
 
 using SharpEmu.Libs.SystemUi;
@@ -414,6 +415,15 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             var titleId = Encoding.UTF8.GetString(payload.Slice(textStart + (int)start.ServiceNameLength, (int)start.TitleIdLength));
             var video = start.HasVideoOptions != 0 ? SplitConvert.FromWire(start.Video) : null;
             var pro = ((GpuSplitConsoleFlags)start.ConsoleFlags & GpuSplitConsoleFlags.Pro) != 0;
+            var quality = start.UpscalingQuality == 0 ? (SuperResolutionQuality?)null : (SuperResolutionQuality)(start.UpscalingQuality - 1);
+            if (quality is { } known && !Enum.IsDefined(known))
+            {
+                throw new InvalidDataException($"The split start names an unknown upscaling quality ({start.UpscalingQuality}).");
+            }
+
+            var plan = start.PlanOutputWidth == 0
+                ? (SuperResolutionPlan?)null
+                : new SuperResolutionPlan(start.PlanRenderWidth, start.PlanRenderHeight, start.PlanOutputWidth, start.PlanOutputHeight);
 
             // A region made without the split's block (a plain GPU host start) cannot carry it.
             _state = new SplitSharedState(_channel);
@@ -446,6 +456,8 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 InputWindow.Sink = InputWindowSink;
                 // The console model the guest process runs, for what the backend decides by it (PSSR, its capture).
                 ConsoleHardware.Configure(pro);
+                // Its PS5-mode upscaling: whether it is on (capture) and the size the upscaler stops at.
+                SuperResolutionSettings.Adopt(quality, plan);
                 // The window here reads the screen's refresh rate; the video-out exports there answer from it.
                 HostVideoHost.DisplayRefreshRateChanged += SendDisplayRefreshRate;
                 // The GPU worker's compile waits hold the guest process's long sleeps (SplitSharedState).
@@ -477,7 +489,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             StartReplicaFollower();
             Console.Error.WriteLine(
                 $"[GPU-SPLIT][INFO] GPU process ready: {_backend.BackendName}, title {titleId}, guest memory {serviceName}, " +
-                $"console {(pro ? "PS5 Pro" : "PS5")}.");
+                $"console {(pro ? "PS5 Pro" : "PS5")}{(quality is null ? "" : $", upscaling {quality}")}.");
             SendReady(GpuSplitStatus.Ok, null);
         }
         catch (Exception exception)

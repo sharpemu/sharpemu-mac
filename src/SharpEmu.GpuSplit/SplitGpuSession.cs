@@ -17,6 +17,7 @@ using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Pad;
 using SharpEmu.Libs.Psml;
 using SharpEmu.Libs.VideoOut;
+using SharpEmu.Libs.VideoOut.Upscaling;
 using SharpEmu.ShaderCompiler;
 
 namespace SharpEmu.GpuSplit;
@@ -218,6 +219,7 @@ public sealed class SplitGpuSession : IDisposable
 
         var service = Encoding.UTF8.GetBytes(serviceName);
         var title = Encoding.UTF8.GetBytes(titleId);
+        var plan = SuperResolutionSettings.Plan.GetValueOrDefault();
         var start = new SplitStartMessage
         {
             ViewLogSequence = _viewTable.LogSequence,
@@ -228,6 +230,11 @@ public sealed class SplitGpuSession : IDisposable
             HdrRequested = _guest.IsHdrOutputRequested ? 1u : 0u,
             ConsoleFlags = (uint)(ConsoleHardware.IsPro ? GpuSplitConsoleFlags.Pro : GpuSplitConsoleFlags.None),
             ArenaAddress = (_memory.AddressSpace as IGuestMemorySharing)?.SharedArenaAddress ?? 0,
+            UpscalingQuality = SuperResolutionSettings.Quality is { } quality ? (uint)quality + 1 : 0,
+            PlanRenderWidth = plan.RenderWidth,
+            PlanRenderHeight = plan.RenderHeight,
+            PlanOutputWidth = plan.OutputWidth,
+            PlanOutputHeight = plan.OutputHeight,
         };
         if (!Writer.Write(GpuRemoteMessage.SplitStart, in start, [.. service, .. title]))
         {

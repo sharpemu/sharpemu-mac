@@ -55,6 +55,7 @@ internal static unsafe class PosixFaultBridge
     private const int PosixSigAbort = 6;
     private const int PosixSigFpe = 8;
     private const int PosixSigSegv = 11;
+    private const ulong GeneralProtectionTrap = 13;
 
     // Inside an FXSAVE image the XMM registers start at +160 (32-byte header
     // plus 8 legacy x87/MMX slots of 16 bytes) - the same relative position
@@ -608,6 +609,7 @@ internal static unsafe class PosixFaultBridge
         DirectExecutionFaultContext.FloatingPointStateBridged = fxsaveImage != null;
         DirectExecutionFaultContext.UpperYmmRegisters = (nint)PosixSignalLayout.GetUpperYmmAddress(ucontext, registers);
 
+        int softwareInterrupt = -1;
         DirectExecutionFaultFrame.Record record = default;
         record.ExceptionAddress = (void*)DirectExecutionFaultFrame.ReadRegister(contextRecord, DirectExecutionFaultFrame.RipOffset);
         if (signal == PosixSigIll)
@@ -634,7 +636,9 @@ internal static unsafe class PosixFaultBridge
         }
         else
         {
-            ulong faultAddress = GetFaultAddress(siginfo, registers);
+            // A software interrupt touches no memory: report it as Windows does, a read of all ones.
+            softwareInterrupt = GetSoftwareInterrupt(registers);
+            ulong faultAddress = softwareInterrupt >= 0 ? ulong.MaxValue : GetFaultAddress(siginfo, registers);
             record.ExceptionCode = 3221225477u;
             record.NumberParameters = 3;
             record.ExceptionInformation[0] = GetAccessType(registers, faultAddress, DirectExecutionFaultFrame.ReadRegister(contextRecord, DirectExecutionFaultFrame.RipOffset));
@@ -654,7 +658,7 @@ internal static unsafe class PosixFaultBridge
         {
             Console.Error.WriteLine(
                 $"[LOADER][TRACE] posix-signal#{traceIndex}: sig={signal} rip=0x{DirectExecutionFaultFrame.ReadRegister(contextRecord, DirectExecutionFaultFrame.RipOffset):X16} " +
-                $"fault=0x{record.ExceptionInformation[1]:X16} access={record.ExceptionInformation[0]} rsp=0x{DirectExecutionFaultFrame.ReadRegister(contextRecord, DirectExecutionFaultFrame.RspOffset):X16}");
+                $"fault=0x{record.ExceptionInformation[1]:X16} access={record.ExceptionInformation[0]}{(softwareInterrupt >= 0 ? $" int=0x{softwareInterrupt:X2}" : string.Empty)} rsp=0x{DirectExecutionFaultFrame.ReadRegister(contextRecord, DirectExecutionFaultFrame.RspOffset):X16}");
             Console.Error.Flush();
         }
 
@@ -738,8 +742,26 @@ internal static unsafe class PosixFaultBridge
         return address;
     }
 
+    /// <summary>
+    /// The N of an `int N` that user code may not run, or -1 for any other fault. The CPU raises a general-protection
+    /// fault (trap 13) whose error code names the interrupt gate: 2 in the low three bits, N above them. Read as a
+    /// page-fault code the same bits said "write to address 0" for `int 0x41` and "execute at 0" for `int 0x42`.
+    /// </summary>
+    private static int GetSoftwareInterrupt(byte* registers)
+    {
+        ulong error = PosixSignalLayout.GetPageFaultErrorCode(registers);
+        return (error & 7) == 2 && error <= 0x7FF && PosixSignalLayout.GetTrapNumber(registers) == GeneralProtectionTrap
+            ? (int)(error >> 3)
+            : -1;
+    }
+
     private static ulong GetAccessType(byte* registers, ulong faultAddress, ulong rip)
     {
+        if (GetSoftwareInterrupt(registers) >= 0)
+        {
+            return 0;
+        }
+
         // x86 page-fault error code: bit 1 = write access, bit 4 = instruction
         // fetch. Fall back to comparing the fault address against RIP when
         // the error code is not populated (e.g. under Rosetta 2 translation).

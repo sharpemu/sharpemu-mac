@@ -24,26 +24,39 @@ public static partial class KernelPosixCompatExports
     [SysAbiExport(Nid = "n01yNbQO5W4", ExportName = "fchmod", Target = Generation.Gen5, LibraryName = "libkernel")]
     public static int Fchmod(CpuContext ctx)
     {
+        var error = ChangeDescriptorMode(ctx);
+        return error == 0 ? ReturnPosix(ctx, 0) : PosixFailure(ctx, error);
+    }
+
+    [SysAbiExport(Nid = "UtszJWHrDcA", ExportName = "sceKernelFchmod", Target = Generation.Gen5, LibraryName = "libKernel")]
+    public static int KernelFchmod(CpuContext ctx)
+    {
+        var error = ChangeDescriptorMode(ctx);
+        return error == 0 ? ctx.SetReturn(0) : KernelErrno.Fail(ctx, KernelAbiFlavor.Sce, error);
+    }
+
+    // Returns 0 or the errno.
+    private static int ChangeDescriptorMode(CpuContext ctx)
+    {
         var descriptor = unchecked((int)ctx[CpuRegister.Rdi]);
         var mode = unchecked((int)ctx[CpuRegister.Rsi]) & 0xFFF;
         var kind = KernelMemoryCompatExports.DescribeDescriptor(descriptor, out var path);
         switch (kind)
         {
             case KernelMemoryCompatExports.GuestDescriptorKind.None:
-                return PosixFailure(ctx, KernelSocketCompatExports.IsSocketDescriptor(descriptor) ? Einval : Ebadf);
+                return KernelSocketCompatExports.IsSocketDescriptor(descriptor) ? Einval : Ebadf;
             case KernelMemoryCompatExports.GuestDescriptorKind.Other:
-                return PosixFailure(ctx, Einval);
+                return Einval;
         }
 
         if (KernelMemoryCompatExports.IsHostPathOnReadOnlyMount(path!))
         {
             // The answer the open path gives on a read-only mount.
             Console.Error.WriteLine($"[LOADER][WARN] fchmod: '{path}' is on a read-only mount; returning EROFS.");
-            return PosixFailure(ctx, Erofs);
+            return Erofs;
         }
 
-        var error = SetGuestMode(path!, kind == KernelMemoryCompatExports.GuestDescriptorKind.Directory, mode);
-        return error == 0 ? ReturnPosix(ctx, 0) : PosixFailure(ctx, error);
+        return SetGuestMode(path!, kind == KernelMemoryCompatExports.GuestDescriptorKind.Directory, mode);
     }
 
     /// <summary>

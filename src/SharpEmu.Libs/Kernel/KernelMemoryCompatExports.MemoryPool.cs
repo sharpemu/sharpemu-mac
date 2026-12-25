@@ -118,7 +118,10 @@ public static partial class KernelMemoryCompatExports
         ExportName = "sceKernelMemoryPoolReserve",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
-    public static int KernelMemoryPoolReserve(CpuContext ctx)
+    public static int KernelMemoryPoolReserve(CpuContext ctx) =>
+        NoteMemoryCall(ctx, "sceKernelMemoryPoolReserve", 5, MemoryPoolReserveCore(ctx), ctx[CpuRegister.Rdi]);
+
+    private static int MemoryPoolReserveCore(CpuContext ctx)
     {
         var requested = ctx[CpuRegister.Rdi];
         var length = ctx[CpuRegister.Rsi];
@@ -143,7 +146,10 @@ public static partial class KernelMemoryCompatExports
         ExportName = "sceKernelMemoryPoolExpand",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
-    public static int KernelMemoryPoolExpand(CpuContext ctx)
+    public static int KernelMemoryPoolExpand(CpuContext ctx) =>
+        NoteMemoryCall(ctx, "sceKernelMemoryPoolExpand", 5, MemoryPoolExpandCore(ctx), address: 0);
+
+    private static int MemoryPoolExpandCore(CpuContext ctx)
     {
         var searchStart = ctx[CpuRegister.Rdi];
         var searchEnd = ctx[CpuRegister.Rsi];
@@ -182,7 +188,8 @@ public static partial class KernelMemoryCompatExports
         var length = ctx[CpuRegister.Rsi];
         var type = unchecked((int)ctx[CpuRegister.Rdx]);
         var protection = unchecked((int)ctx[CpuRegister.Rcx]);
-        return RunMappingTransaction(() => PoolCommitCore(ctx, address, length, type, protection));
+        return NoteMemoryCall(ctx, "sceKernelMemoryPoolCommit", 4,
+            RunMappingTransaction(() => PoolCommitCore(ctx, address, length, type, protection)), address);
     }
 
     private static int PoolCommitCore(CpuContext ctx, ulong address, ulong length, int type, int protection)
@@ -244,7 +251,8 @@ public static partial class KernelMemoryCompatExports
     {
         var address = ctx[CpuRegister.Rdi];
         var length = ctx[CpuRegister.Rsi];
-        return RunMappingTransaction(() => PoolDecommitCore(ctx, address, length));
+        return NoteMemoryCall(ctx, "sceKernelMemoryPoolDecommit", 2,
+            RunMappingTransaction(() => PoolDecommitCore(ctx, address, length)), address);
     }
 
     private static int PoolDecommitCore(CpuContext ctx, ulong address, ulong length)
@@ -282,7 +290,8 @@ public static partial class KernelMemoryCompatExports
         var destination = ctx[CpuRegister.Rdi];
         var source = ctx[CpuRegister.Rsi];
         var length = ctx[CpuRegister.Rdx];
-        return RunMappingTransaction(() => PoolMoveCore(ctx, destination, source, length));
+        return NoteMemoryCall(ctx, "sceKernelMemoryPoolMove", 3,
+            RunMappingTransaction(() => PoolMoveCore(ctx, destination, source, length)), destination);
     }
 
     // Moves committed pages to a reserved part of a pool: the physical pages (and so the
@@ -381,7 +390,10 @@ public static partial class KernelMemoryCompatExports
                 _ => MemoryInvalidArgument,
             };
             if (result != 0)
+            {
+                _ = NoteMemoryCall(ctx, $"sceKernelMemoryPoolBatch operation {op}", 4, result, first);
                 break;
+            }
         }
 
         if (processedAddress != 0 && !TryWriteUInt32Compat(ctx, processedAddress, (uint)processed))

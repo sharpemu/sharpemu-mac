@@ -124,15 +124,18 @@ public sealed class ColorTargetMemoTests
             ImageRequestBuilders.ColorTarget(words, 15, 0, false)!.Value.Request.Description.Metadata;
     }
 
-    // Zero is zero in every format; another clear word needs a format it can be decoded for, and a texel of more than four
-    // bytes has a second word.
+    // The clear words are one packed texel of any size; only a value that cannot be carried (a NaN) is not described.
     [Theory]
-    [InlineData(1u, 0u, 0u, true)] // COLOR_8 UNORM
-    [InlineData(2u, 7u, 0u, true)] // COLOR_16 FLOAT
-    [InlineData(2u, 7u, 0x3C00u, false)]
-    [InlineData(12u, 7u, 0u, false)] // COLOR_16_16_16_16 FLOAT
-    [InlineData(10u, 0u, 0x01020304u, true)] // COLOR_8_8_8_8 UNORM
-    public void AFastClearIsDescribedWhenItsColourIsKnown(uint format, uint numberType, uint clearWord, bool described)
+    [InlineData(1u, 0u, 0u, 0u, true)] // COLOR_8 UNORM
+    [InlineData(2u, 7u, 0u, 0u, true)] // COLOR_16 FLOAT
+    [InlineData(2u, 7u, 0x3C00u, 0u, true)]
+    [InlineData(2u, 7u, 0x7E00u, 0u, false)]
+    [InlineData(5u, 7u, 0x0000F0E2u, 0u, true)] // COLOR_16_16 FLOAT
+    [InlineData(12u, 7u, 0u, 0u, true)] // COLOR_16_16_16_16 FLOAT
+    [InlineData(12u, 7u, 0u, 0x3C000000u, true)]
+    [InlineData(12u, 7u, 0u, 0x7E000000u, false)]
+    [InlineData(10u, 0u, 0x01020304u, 0u, true)] // COLOR_8_8_8_8 UNORM
+    public void AFastClearIsDescribedWhenItsColourIsKnown(uint format, uint numberType, uint clearWord0, uint clearWord1, bool described)
     {
         var previous = (ImageRequestBuilders.NativeColorClearMetadata, ImageRequestBuilders.CmaskClearMetadata);
         var words = RegisterWords.Color(0x3A000000 + (format << 16), 64, 64, GuestTileMode.RenderTarget);
@@ -140,7 +143,8 @@ public sealed class ColorTargetMemoTests
         {
             Info = (words.Info & ~((0x1Fu << 2) | (7u << 8))) | (format << 2) | (numberType << 8) | (1u << 13),
             CmaskAddress = 0x3B000000,
-            ClearWord0 = clearWord,
+            ClearWord0 = clearWord0,
+            ClearWord1 = clearWord1,
         };
         try
         {

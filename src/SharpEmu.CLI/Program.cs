@@ -4,6 +4,7 @@
 using SharpEmu.Core.Runtime;
 using SharpEmu.Core.Cpu;
 using SharpEmu.Application;
+using SharpEmu.Core.Cpu.Native;
 using SharpEmu.GnmMode;
 using SharpEmu.HLE;
 using SharpEmu.HLE.FileSystem;
@@ -472,6 +473,7 @@ internal static partial class Program
 
         runtimeOptions = runtimeOptions with
         {
+            GamePath = ebootPath,
             ModsDirectory = new SharpEmu.Core.Mods.GameModRepository(
                 PerGameSettings.KeyFor(TryReadTitleId(ebootPath), ebootPath)).DirectoryPath,
         };
@@ -510,6 +512,7 @@ internal static partial class Program
             }
         }
 
+        ReservedTlsSlots.Reserve();
         Log.Debug("Creating runtime...");
 
         // SHARPEMU_SANDBOX=1 on macOS: plan the launch now, before the runtime reads any path; the profile goes on in
@@ -668,7 +671,9 @@ internal static partial class Program
 
             if (HostSessionControl.FailureReason is { } failure)
             {
-                Log.Error($"The game was stopped by an emulator failure: {failure}");
+                Log.Error(HostSessionControl.GameStoppedItself
+                    ? $"The game stopped itself with an error: {failure}"
+                    : $"The game was stopped by an emulator failure: {failure}");
             }
 
             return result == OrbisGen2Result.ORBIS_GEN2_OK ? VideoOutExports.ShutdownExitCode : 4;

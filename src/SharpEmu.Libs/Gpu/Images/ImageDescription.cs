@@ -30,6 +30,7 @@ public struct MetadataDescription
     public MetadataKind Kind;
     public uint Control;
     public uint DccClearWord;
+    public uint DccClearWord1;
     public DisplayCompression Compression;
     public bool StencilCompressed;
     public bool DccClearRegisterValid;
@@ -42,7 +43,7 @@ public struct MetadataDescription
 
     internal readonly bool SameAs(in MetadataDescription other) =>
         Range == other.Range && Kind == other.Kind && Control == other.Control && DccClearWord == other.DccClearWord &&
-        Compression == other.Compression && StencilCompressed == other.StencilCompressed &&
+        DccClearWord1 == other.DccClearWord1 && Compression == other.Compression && StencilCompressed == other.StencilCompressed &&
         DccClearRegisterValid == other.DccClearRegisterValid && DccAlphaMsb == other.DccAlphaMsb &&
         NativeColorClear == other.NativeColorClear && ColorAlphaOnLeastSignificantBits == other.ColorAlphaOnLeastSignificantBits &&
         ColorMetadataBaseLayer == other.ColorMetadataBaseLayer && PackedColorClearSupported == other.PackedColorClearSupported &&
@@ -592,7 +593,7 @@ public struct ImageDescription
         {
             case MetadataKind.None:
                 if (!IsEmptyRange(Metadata.Range) || Metadata.Control != 0 ||
-                    Metadata.DccClearWord != 0 || Metadata.Compression != DisplayCompression.Uncompressed || Metadata.StencilCompressed ||
+                    Metadata.DccClearWord != 0 || Metadata.DccClearWord1 != 0 || Metadata.Compression != DisplayCompression.Uncompressed || Metadata.StencilCompressed ||
                     Metadata.DccClearRegisterValid || Metadata.DccAlphaMsb)
                 {
                     throw ImageRequestBuilders.InvalidDescriptor("An image without metadata carries metadata state.");
@@ -605,7 +606,7 @@ public struct ImageDescription
                     throw ImageRequestBuilders.InvalidDescriptor($"The HTile metadata is invalid: address=0x{Metadata.Range.Address:X16} size=0x{Metadata.Range.Size:X16}.");
                 }
 
-                if (Metadata.DccClearWord != 0 || Metadata.DccClearRegisterValid || Metadata.DccAlphaMsb)
+                if (Metadata.DccClearWord != 0 || Metadata.DccClearWord1 != 0 || Metadata.DccClearRegisterValid || Metadata.DccAlphaMsb)
                 {
                     throw ImageRequestBuilders.InvalidDescriptor("HTile metadata carries DCC clear state.");
                 }
@@ -768,7 +769,7 @@ public static class PackedClearValue
         if (code == 0x20)
         {
             return allowClearToRegister && metadata.DccClearRegisterValid &&
-                   TryDecodeColor(format, metadata.DccClearWord, out clear);
+                   TryDecodeRegisterColor(format, metadata.DccClearWord, metadata.DccClearWord1, out clear);
         }
 
         if (code == 0x00)
@@ -825,8 +826,8 @@ public static class PackedClearValue
 
     private static uint DccComponentCount(GpuFormat format) => format switch
     {
-        GpuFormat.R8Unorm or GpuFormat.R16Unorm or GpuFormat.R16Sfloat or GpuFormat.R32Sfloat => 1,
-        GpuFormat.R8G8Unorm or GpuFormat.R16G16Unorm or GpuFormat.R16G16Sfloat or GpuFormat.R32G32Sfloat => 2,
+        GpuFormat.R8Unorm or GpuFormat.R8Srgb or GpuFormat.R16Unorm or GpuFormat.R16Sfloat or GpuFormat.R32Sfloat => 1,
+        GpuFormat.R8G8Unorm or GpuFormat.R8G8Srgb or GpuFormat.R16G16Unorm or GpuFormat.R16G16Sfloat or GpuFormat.R32G32Sfloat => 2,
         GpuFormat.R5G6B5UnormPack16 or GpuFormat.B10G11R11UfloatPack32 or GpuFormat.E5B9G9R9UfloatPack32 => 3,
         GpuFormat.R8G8B8A8Unorm or GpuFormat.R8G8B8A8Srgb or GpuFormat.B8G8R8A8Unorm or GpuFormat.B8G8R8A8Srgb or
         GpuFormat.A2B10G10R10UnormPack32 or GpuFormat.A2R10G10B10UnormPack32 or GpuFormat.A1R5G5B5UnormPack16 or
@@ -863,14 +864,113 @@ public static class PackedClearValue
         }
     }
 
+    /// <summary>
+    /// The colour of the clear registers (CB_COLOR_CLEAR_WORD0/1), which hold one packed texel: its low bytes are in the
+    /// first word and nothing is repeated. A 16-byte texel keeps its alpha in the second word and one value for the rest.
+    /// </summary>
+    public static bool TryDecodeRegisterColor(GpuFormat format, uint word0, uint word1, out GpuClearColor clear)
+    {
+        static GpuClearColor Unorm(uint divisor, uint red, uint green = 0, uint blue = 0, uint alpha = 0) => new()
+        {
+            Float32_0 = red / (float)divisor, Float32_1 = green / (float)divisor,
+            Float32_2 = blue / (float)divisor, Float32_3 = alpha / (float)divisor,
+        };
+        static GpuClearColor SNorm(int divisor, int red, int green = 0, int blue = 0, int alpha = 0) => new()
+        {
+            Float32_0 = Math.Max(red / (float)divisor, -1f), Float32_1 = Math.Max(green / (float)divisor, -1f),
+            Float32_2 = Math.Max(blue / (float)divisor, -1f), Float32_3 = Math.Max(alpha / (float)divisor, -1f),
+        };
+        static GpuClearColor Uint(uint red, uint green = 0, uint blue = 0, uint alpha = 0) =>
+            new() { Uint32_0 = red, Uint32_1 = green, Uint32_2 = blue, Uint32_3 = alpha };
+        static GpuClearColor Sint(int red, int green = 0, int blue = 0, int alpha = 0) =>
+            new() { Int32_0 = red, Int32_1 = green, Int32_2 = blue, Int32_3 = alpha };
+
+        // A clear value is converted on its way into the texel, which may change the payload of a NaN: such a texel is refused.
+        static bool Floats(uint count, uint red, uint green, uint blue, uint alpha, out GpuClearColor clear)
+        {
+            clear = Uint(red, green, blue, alpha);
+            return !float.IsNaN(clear.Float32_0) && (count < 2 || !float.IsNaN(clear.Float32_1)) &&
+                (count < 3 || (!float.IsNaN(clear.Float32_2) && !float.IsNaN(clear.Float32_3)));
+        }
+
+        static uint Half(uint bits) => BitConverter.SingleToUInt32Bits((float)BitConverter.UInt16BitsToHalf((ushort)bits));
+
+        var byte0 = word0 & 0xFF;
+        var byte1 = (word0 >> 8) & 0xFF;
+        var byte2 = (word0 >> 16) & 0xFF;
+        var byte3 = word0 >> 24;
+        var red16 = word0 & 0xFFFF;
+        var green16 = word0 >> 16;
+        var blue16 = word1 & 0xFFFF;
+        var alpha16 = word1 >> 16;
+        switch (format)
+        {
+            case GpuFormat.R8Unorm: clear = Unorm(255, byte0); return true;
+            case GpuFormat.R8SNorm: clear = SNorm(127, (sbyte)byte0); return true;
+            case GpuFormat.R8Uint: clear = Uint(byte0); return true;
+            case GpuFormat.R8Sint: clear = Sint((sbyte)byte0); return true;
+            case GpuFormat.R8G8Unorm: clear = Unorm(255, byte0, byte1); return true;
+            case GpuFormat.R8Srgb: clear = new GpuClearColor { Float32_0 = Srgb8(byte0) }; return true;
+            case GpuFormat.R8G8Srgb: clear = new GpuClearColor { Float32_0 = Srgb8(byte0), Float32_1 = Srgb8(byte1) }; return true;
+            case GpuFormat.R8G8SNorm: clear = SNorm(127, (sbyte)byte0, (sbyte)byte1); return true;
+            case GpuFormat.R8G8Uint: clear = Uint(byte0, byte1); return true;
+            case GpuFormat.R8G8Sint: clear = Sint((sbyte)byte0, (sbyte)byte1); return true;
+            case GpuFormat.R8G8B8A8SNorm: clear = SNorm(127, (sbyte)byte0, (sbyte)byte1, (sbyte)byte2, (sbyte)byte3); return true;
+            case GpuFormat.R8G8B8A8Uint: clear = Uint(byte0, byte1, byte2, byte3); return true;
+            case GpuFormat.R8G8B8A8Sint: clear = Sint((sbyte)byte0, (sbyte)byte1, (sbyte)byte2, (sbyte)byte3); return true;
+            case GpuFormat.A2B10G10R10UintPack32:
+                clear = Uint(word0 & 0x3FF, (word0 >> 10) & 0x3FF, (word0 >> 20) & 0x3FF, word0 >> 30);
+                return true;
+            case GpuFormat.R5G6B5UnormPack16:
+                clear = new GpuClearColor
+                {
+                    Float32_0 = ((word0 >> 11) & 31) / 31f, Float32_1 = ((word0 >> 5) & 63) / 63f, Float32_2 = (word0 & 31) / 31f, Float32_3 = 1f,
+                };
+                return true;
+            case GpuFormat.A1R5G5B5UnormPack16:
+                clear = new GpuClearColor
+                {
+                    Float32_0 = ((word0 >> 10) & 31) / 31f, Float32_1 = ((word0 >> 5) & 31) / 31f, Float32_2 = (word0 & 31) / 31f,
+                    Float32_3 = (word0 >> 15) & 1,
+                };
+                return true;
+            // The small floats are halves without a sign and with a shorter mantissa.
+            case GpuFormat.B10G11R11UfloatPack32:
+                return Floats(4, Half((word0 & 0x7FF) << 4), Half(((word0 >> 11) & 0x7FF) << 4), Half((word0 >> 22) << 5),
+                    BitConverter.SingleToUInt32Bits(1f), out clear);
+            case GpuFormat.R16Unorm: clear = Unorm(65535, red16); return true;
+            case GpuFormat.R16SNorm: clear = SNorm(32767, (short)red16); return true;
+            case GpuFormat.R16Uint: clear = Uint(red16); return true;
+            case GpuFormat.R16Sint: clear = Sint((short)red16); return true;
+            case GpuFormat.R16Sfloat: return Floats(1, Half(red16), 0, 0, 0, out clear);
+            case GpuFormat.R16G16Unorm: clear = Unorm(65535, red16, green16); return true;
+            case GpuFormat.R16G16SNorm: clear = SNorm(32767, (short)red16, (short)green16); return true;
+            case GpuFormat.R16G16Uint: clear = Uint(red16, green16); return true;
+            case GpuFormat.R16G16Sint: clear = Sint((short)red16, (short)green16); return true;
+            case GpuFormat.R16G16Sfloat: return Floats(2, Half(red16), Half(green16), 0, 0, out clear);
+            case GpuFormat.R16G16B16A16Unorm: clear = Unorm(65535, red16, green16, blue16, alpha16); return true;
+            case GpuFormat.R16G16B16A16SNorm: clear = SNorm(32767, (short)red16, (short)green16, (short)blue16, (short)alpha16); return true;
+            case GpuFormat.R16G16B16A16Uint: clear = Uint(red16, green16, blue16, alpha16); return true;
+            case GpuFormat.R16G16B16A16Sint: clear = Sint((short)red16, (short)green16, (short)blue16, (short)alpha16); return true;
+            case GpuFormat.R16G16B16A16Sfloat: return Floats(4, Half(red16), Half(green16), Half(blue16), Half(alpha16), out clear);
+            case GpuFormat.R32G32Uint or GpuFormat.R32G32Sint: clear = Uint(word0, word1); return true;
+            case GpuFormat.R32G32Sfloat: return Floats(2, word0, word1, 0, 0, out clear);
+            case GpuFormat.R32G32B32A32Uint or GpuFormat.R32G32B32A32Sint: clear = Uint(word0, word0, word0, word1); return true;
+            case GpuFormat.R32G32B32A32Sfloat: return Floats(4, word0, word0, word0, word1, out clear);
+            default:
+                return TryDecodeColor(format, word0, out clear);
+        }
+    }
+
+    private static float Srgb8(uint value)
+    {
+        var encoded = (value & 0xff) / 255.0f;
+        return encoded <= 0.04045f ? encoded / 12.92f : MathF.Pow((encoded + 0.055f) / 1.055f, 2.4f);
+    }
+
     public static bool TryDecodeColor(GpuFormat format, uint packed, out GpuClearColor clear)
     {
         static float Unorm8(uint value) => (value & 0xff) / 255.0f;
-        static float Srgb8(uint value)
-        {
-            var encoded = (value & 0xff) / 255.0f;
-            return encoded <= 0.04045f ? encoded / 12.92f : MathF.Pow((encoded + 0.055f) / 1.055f, 2.4f);
-        }
         static GpuClearColor Rgba(float red, float green, float blue, float alpha) =>
             new() { Float32_0 = red, Float32_1 = green, Float32_2 = blue, Float32_3 = alpha };
 

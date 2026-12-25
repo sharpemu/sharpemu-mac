@@ -76,6 +76,10 @@ public static partial class VideoOutExports
     private static ulong _nextFlipRequestId;
     private static ulong _lastReleaseOrder;
     private static long _discardedFlipCount;
+    private static long _completedFlips;
+
+    /// <summary>Flips the game has seen complete, on every port.</summary>
+    public static long CompletedFlips => Interlocked.Read(ref _completedFlips);
     // Where the buffers' holds are published for the split's GPU process (AgcBufferStateTable); null in one process.
     private static AgcBufferStateTable? _agcBufferState;
 
@@ -415,6 +419,7 @@ public static partial class VideoOutExports
     // Caller holds the state gate. Publishes the counters the guest reads for a done flip.
     private static void PublishFlipLocked(FlipRequest request)
     {
+        Interlocked.Increment(ref _completedFlips);
         request.State = FlipRequestState.Completed;
         request.AheadPrevious = null;
         if (_ports.TryGetValue(request.Handle, out var port))

@@ -543,7 +543,8 @@ public sealed record Gen5ShaderInstruction(
     public ulong? AddressOffset { get; init; }
 
     public ulong ProgramOffset => AddressOffset ?? Pc;
-    public uint DestinationWidth => Opcode is "SBcnt1I32B64" or "SFF1I32B64" or "SFlbitI32B64"
+    // The scalar counts and bit searches name their source's 64 bits, and write one register.
+    public uint DestinationWidth => Opcode is "SBcnt0I32B64" or "SBcnt1I32B64" or "SFF0I32B64" or "SFF1I32B64" or "SFlbitI32B64" or "SFlbitI32I64"
         ? 1u : Opcode.Contains("64", StringComparison.Ordinal) ? 2u : 1u;
 }
 

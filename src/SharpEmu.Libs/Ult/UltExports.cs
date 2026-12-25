@@ -86,6 +86,17 @@ public static partial class UltExports
         return ctx.SetReturn(0, typeof(long));
     }
 
+    // The title destroys its runtimes and queues itself, so nothing is left to release.
+    [SysAbiExport(
+        Nid = "d-kSG2fLrvI",
+        ExportName = "sceUltFinalize",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceUlt")]
+    public static int UltFinalize(CpuContext ctx)
+    {
+        return ctx.SetReturn(0, typeof(long));
+    }
+
     [SysAbiExport(
         Nid = "grs2pbc2awM",
         ExportName = "sceUltUlthreadRuntimeGetWorkAreaSize",

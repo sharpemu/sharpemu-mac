@@ -1216,7 +1216,9 @@ internal sealed partial class MetalRenderHost
                     MetalNative.SendVoidClearColor(
                         slot,
                         SelSetClearColor,
-                        attachment.IsClear ? ClearColorOf(in attachment) : _overrideClearColor[index]);
+                        attachment.IsClear
+                            ? ClearColorOf(in attachment, (ulong)MetalV2Native.SendValue((nint)attachment.View.Handle, SelPixelFormat))
+                            : _overrideClearColor[index]);
                 }
 
                 if (MixedColorActive)
@@ -1418,13 +1420,15 @@ internal sealed partial class MetalRenderHost
         MetalV2Native.SendVoidValue(descriptor, SelSetDefaultRasterSampleCount, Math.Max(samples, 1));
     }
 
-    private static MtlClearColor ClearColorOf(in RenderingAttachment attachment) => new()
+    // The clear words hold floats, or integers for an integer attachment.
+    internal static MtlClearColor ClearColorOf(in RenderingAttachment attachment, ulong pixelFormat)
     {
-        Red = BitConverter.UInt32BitsToSingle(attachment.ClearWord0),
-        Green = BitConverter.UInt32BitsToSingle(attachment.ClearWord1),
-        Blue = BitConverter.UInt32BitsToSingle(attachment.ClearWord2),
-        Alpha = BitConverter.UInt32BitsToSingle(attachment.ClearWord3),
-    };
+        var color = new GpuClearColor
+        {
+            Uint32_0 = attachment.ClearWord0, Uint32_1 = attachment.ClearWord1, Uint32_2 = attachment.ClearWord2, Uint32_3 = attachment.ClearWord3,
+        };
+        return MetalClearColor(in color, pixelFormat);
+    }
 
     public void EndRendering() => FinishRendering(default, hasNext: false);
 

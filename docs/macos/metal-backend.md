@@ -190,7 +190,15 @@ encoders follow it through Metal's tracking of those textures, and a second comp
 guest output and updates the fence. Scalers are rebuilt when the context, input or output size, colour precision,
 exposure mode or reactive mask change, and start without history; they are released after 120 flips without a
 dispatch. MetalFX takes the guest jitter as it is and the guest motion-vector scale as it is (both pinned by
-`MetalSuperResolutionDeviceTests`). The capture dump (`MetalSuperResolutionCapture.cs`) writes upstream's file layout.
+`MetalSuperResolutionDeviceTests`).
+
+In PS5 mode with `SHARPEMU_PSSR_QUALITY` the request still names the game's full output, while `SuperResolutionPlan` (from
+the display's size) says how far to scale. When the plan covers the request (`SuperResolutionPlan.Covers`), MetalFX stops
+at the planned output (`MetalSuperResolutionFrame.ScaledWidth/ScaledHeight`) and the second compute pass expands that to
+the game's output (kernel `sr_expand`, which keeps each source pixel sharp and blends only the output pixels that
+straddle two of them). A dispatch that steps down to a basic path is blitted to the whole output directly. The GPU process gets the quality and the plan in `SplitStart`.
+
+The capture dump (`MetalSuperResolutionCapture.cs`) writes upstream's file layout.
 
 ## Synchronization
 
@@ -224,9 +232,14 @@ turns a compile request into Metal Shading Language source
   module includes on demand: format loads, buffer offsets, coherent loads, pair
   atomics, 64-bit float, ray-box intersection and mip statistics.
 - Control flow is emitted structured (`if` and `while`) when the program's
-  control-flow graph allows it, with a program-counter dispatcher as the
-  fallback (`Gen5MslTranslator.Structured.cs`). Guest registers are declared
-  only as far as the program uses them.
+  control-flow graph allows it (`Gen5MslTranslator.Structured.cs`), and with
+  labelled breaks, which express any graph, when it does not
+  (`MslLabelledControlFlow.cs`). The program-counter dispatcher is left for the
+  mesh programs neither can take, for programs that would nest more than 110
+  levels deep, and for `SHARPEMU_MSL_STRUCTURED=0` or
+  `SHARPEMU_MSL_LABELLED_FLOW=0`: it is one loop around the whole program, and
+  Metal's compile time grows with the square of the program inside a loop. Guest
+  registers are declared only as far as the program uses them.
 - Primitive-shader (NGG) programs become Metal mesh functions
   (`Gen5MslTranslator.Mesh.cs`) and run as mesh render pipelines
   (`MetalRenderHost.MeshIndirect.cs`, `MetalMeshletCache.cs`).

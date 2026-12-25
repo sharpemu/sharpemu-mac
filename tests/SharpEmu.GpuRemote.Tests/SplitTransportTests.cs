@@ -214,7 +214,7 @@ public sealed unsafe class SplitTransportTests
     {
         // Explicit fields only: a size change here is a protocol change (bump the version).
         Assert.Equal(56, sizeof(VideoOptionsWire));
-        Assert.Equal(96, sizeof(SplitStartMessage));
+        Assert.Equal(112, sizeof(SplitStartMessage));
         Assert.Equal(16, sizeof(PssrCaptureRequest));
         // Protocol 25: the region table version beside the send time.
         Assert.Equal(48, sizeof(SubmitCommandStreamMessage));

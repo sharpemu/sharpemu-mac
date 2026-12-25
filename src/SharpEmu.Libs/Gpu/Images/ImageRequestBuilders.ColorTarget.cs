@@ -85,11 +85,11 @@ public static partial class ImageRequestBuilders
         return components == 3 || words.Order is ChannelOrder.Standard or ChannelOrder.Alternate;
     }
 
-    // DCC clears use the target's packed clear word; the fixed-clear set is a format allow-list.
-    private static (bool Supported, bool FixedSupported, GpuClearColor Value) DccClearInfo(GpuFormat format, bool hasDcc, uint packedClear)
+    // DCC clears use the target's clear registers; the fixed-clear set is a format allow-list.
+    private static (bool Supported, bool FixedSupported, GpuClearColor Value) DccClearInfo(GpuFormat format, bool hasDcc, in ColorTargetWords words)
     {
         GpuClearColor value = default;
-        var supported = hasDcc && PackedClearValue.TryDecodeColor(format, packedClear, out value);
+        var supported = hasDcc && PackedClearValue.TryDecodeRegisterColor(format, words.ClearWord0, words.ClearWord1, out value);
         var fixedSupported = hasDcc && PackedClearValue.SupportsDccFixedColor(format);
         return (supported, fixedSupported, supported ? value : default);
     }
@@ -485,6 +485,7 @@ public static partial class ImageRequestBuilders
             description.Metadata.Kind = MetadataKind.Dcc;
             description.Metadata.Range = new GuestSpan(words.DccAddress, metadataSize.Size);
             description.Metadata.DccClearWord = words.ClearWord0;
+            description.Metadata.DccClearWord1 = words.ClearWord1;
             description.Metadata.DccClearRegisterValid = true;
             description.Metadata.DccAlphaMsb = DccAlphaOnMsb(words);
         }
@@ -512,7 +513,7 @@ public static partial class ImageRequestBuilders
         var viewDescription = new ImageViewDescription(
             targetFormat.HostFormat, viewType, GpuImageAspect.ColorBit, words.MipLevel, 1, view.BaseLayer, view.LayerCount, default, GpuImageUsage.ColorAttachmentBit);
         var request = new ImageRequest(description, viewDescription, ImageRole.ColorTarget);
-        var (clearSupported, fixedClearSupported, clearValue) = DccClearInfo(targetFormat.HostFormat, hasDcc, words.ClearWord0);
+        var (clearSupported, fixedClearSupported, clearValue) = DccClearInfo(targetFormat.HostFormat, hasDcc, in words);
         if (NativeColorClearMetadata && hasDcc && fixedClearSupported && words.Order == ChannelOrder.Standard &&
             !is1D && levels == 1 && samples == 1 && tileMode == GuestTileMode.RenderTarget)
         {
@@ -544,9 +545,9 @@ public static partial class ImageRequestBuilders
                 is1D || levels != 1 || tileMode != GuestTileMode.RenderTarget ? "the layout of its CMASK is not known" :
                 sliceSize == 0 || (words.CmaskAddress & 4095) != 0 || metadataSize > ulong.MaxValue - words.CmaskAddress
                     ? "its CMASK is not a valid range" : null;
-            // Zero is every format's zero colour; the second clear word, which a larger texel needs, is not carried here.
-            if (!PackedClearValue.TryDecodeColor(targetFormat.HostFormat, words.ClearWord0, out var cmaskClear) &&
-                (bytesPerElement > sizeof(uint) || words.ClearWord0 != 0))
+            // Zero is every format's zero colour.
+            if (!PackedClearValue.TryDecodeRegisterColor(targetFormat.HostFormat, words.ClearWord0, words.ClearWord1, out var cmaskClear) &&
+                (words.ClearWord0 | words.ClearWord1) != 0)
             {
                 refused ??= "its clear colour is not decoded";
             }
@@ -570,7 +571,7 @@ public static partial class ImageRequestBuilders
         {
             ImageClearTrace.Write($"target image=0x{words.BaseAddress:X16} extent={width}x{height} format={targetFormat.HostFormat} " +
                 $"metadata=0x{words.DccAddress:X16} enabled={hasDcc} mip={words.MipLevel} layer={view.BaseLayer} layers={view.LayerCount} " +
-                $"info=0x{words.Info:X8} control=0x{words.DccControl:X8} clear0=0x{words.ClearWord0:X8} " +
+                $"info=0x{words.Info:X8} control=0x{words.DccControl:X8} clear0=0x{words.ClearWord0:X8} clear1=0x{words.ClearWord1:X8} " +
                 $"packedSupported={clearSupported} fixedSupported={fixedClearSupported}");
         }
         if (normalizedDepth != 0) ReportNormalizedSliceRange(normalizedDepth);

@@ -175,6 +175,16 @@ Details are in [Performance display](../performance-overlay.md).
   The reason of a crash (an unhandled exception or a fatal stop) is its last
   entry. When the file cannot be written any more, for example on a full disk,
   the console says so and the game goes on.
+- The launcher's console keeps the first 1000 and the last 3000 lines of a run
+  and says in between how many are missing. A line that keeps coming back is shown
+  three times and then counted (`[LOG] Repeated 1,000 times so far: ...`), here
+  and in the launcher's log file. The file of `--log-file` has every line.
+- A game that fails one of its own checks runs `int 0x41`, which ends it on a
+  PS5. SharpEmu skips the break and logs the call chain and the last imports that
+  returned an error. 4096 breaks at one place within 10 seconds without a new
+  frame (262,144 with new frames) end the game with the full report.
+  `SHARPEMU_IGNORE_INT41=0` ends it at the first one,
+  `SHARPEMU_IGNORE_INT41=always` never does.
 - Everything diagnostic goes under `user/logs/` in the data root
   (`~/Library/Application Support/SharpEmu/user/logs` for the app bundle):
   run logs, `gui-crash.log`, and the subfolders `videoout`, `shader-dumps`,

@@ -2257,9 +2257,10 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     /// <summary>
     /// Commits the recorded command buffer's residency set and attaches it to
     /// <paramref name="commandBuffer"/>, about to be committed (zero: one never committed).
-    /// Every path that commits a command buffer this memory began calls it first.
+    /// Every path that commits a command buffer this memory began calls it first. Returns what the set holds.
     /// </summary>
-    public void AttachSubmissionResidency(nint commandBuffer) => _submissionResidency?.Attach(commandBuffer);
+    public (ulong Allocations, ulong Bytes) AttachSubmissionResidency(nint commandBuffer) =>
+        _submissionResidency?.Attach(commandBuffer) ?? default;
 
     private long _queueSetCommits;
 

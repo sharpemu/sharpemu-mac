@@ -47,9 +47,11 @@ public static class GpuRemoteProtocol
     /// <see cref="GpuSplitQuery.StallReport"/>.
     /// 24: <see cref="CpuWriteRequest.Origin"/> and <see cref="CpuWriteRequest.ThreadId"/> (who writes), and
     /// <see cref="HandledResponse.Again"/> (a managed write that must be announced again before it lands).
-    /// 25: <see cref="SubmitCommandStreamMessage.RegionVersion"/> and <see cref="GpuRemoteReverseOpcode.MayGpuWriteSince"/>
+    /// 25: <see cref="SplitStartMessage.UpscalingQuality"/> and the upscaling plan after it (PS5-mode upscaling: the GPU
+    /// process scales to the plan's output, and captures without a Pro console).
+    /// 26: <see cref="SubmitCommandStreamMessage.RegionVersion"/> and <see cref="GpuRemoteReverseOpcode.MayGpuWriteSince"/>
     /// (B answers reads no shader store can reach from A's protections).</remarks>
-    public const uint Version = 25;
+    public const uint Version = 26;
 
 }
 

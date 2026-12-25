@@ -4,6 +4,7 @@
 using SharpEmu.Gpu.Metal.V2;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
 using Xunit;
 
@@ -33,6 +34,21 @@ public sealed class MetalColorAttachmentFormatTests
     [InlineData(GpuFormat.BC1RgbaUnormBlock, false)]
     public void PackedFormatsAnswerFromTheirMetalFormat(GpuFormat format, bool expected) =>
         Assert.Equal(expected, MetalRenderHost.IsColorAttachmentFormat(format));
+
+    // The clear words of an integer attachment are integers, which Metal takes as doubles.
+    [Fact]
+    public void AnAttachmentClearsToTheValueOfItsFormat()
+    {
+        var attachment = new RenderingAttachment(
+            default, default, 7, uint.MaxValue, 0x3F80_0000, 0, IsClear: true, HasDepth: false, DepthClear: false, HasStencil: false, StencilClear: false);
+
+        var unsigned = MetalRenderHost.ClearColorOf(in attachment, MtlFormat.Rgba32Uint);
+        Assert.Equal((7d, (double)uint.MaxValue, (double)0x3F80_0000, 0d), (unsigned.Red, unsigned.Green, unsigned.Blue, unsigned.Alpha));
+        var signed = MetalRenderHost.ClearColorOf(in attachment, MtlFormat.Rgba32Sint);
+        Assert.Equal((7d, -1d, (double)0x3F80_0000, 0d), (signed.Red, signed.Green, signed.Blue, signed.Alpha));
+        var real = MetalRenderHost.ClearColorOf(in attachment, MtlFormat.Rgba16Float);
+        Assert.Equal((1d, 0d), (real.Blue, real.Alpha));
+    }
 
     [Fact]
     public void EveryGuestRenderTargetFormatIsAMetalColorAttachment()
