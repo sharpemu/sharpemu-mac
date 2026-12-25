@@ -334,7 +334,7 @@ public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, R
         shaderData[offset + 4] = (uint)draw.IndexAddress;
         shaderData[offset + 5] = (uint)(draw.IndexAddress >> 32);
         shaderData[offset + 6] = draw.PackedInstanceCount;
-        if (layout.UsesMeshLocalDataPool) shaderData[(int)layout.MeshLocalDataPoolDword] = draw.LocalDataPool;
+        if (layout.UsesMeshLocalDataPool) shaderData[(int)layout.MeshLocalDataPoolDword()] = draw.LocalDataPool;
     }
 }
 

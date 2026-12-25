@@ -406,7 +406,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     // as BufferWordCount is and why.
     public bool UsesObjectId;
 
-    // The mesh program keeps its local data share in MeshLocalDataPool, whose address follows the draw parameters.
+    // The mesh program keeps its local data share in MeshLocalDataPool, whose address follows the draw parameters at
+    // MeshLocalDataPoolDword(). A field and a method, as BufferWordCount is and why.
     public bool UsesMeshLocalDataPool;
     public bool UsesTableBlock { get; init; }
     public bool UsesFlattenedTable { get; init; }
@@ -472,9 +473,9 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
 
     public const uint MeshDrawParameterCount = 7;
 
-    public uint MeshLocalDataPoolDword => MeshDrawParametersDword + (UsesMeshDrawParameters ? MeshDrawParameterCount : 0u);
+    public uint MeshLocalDataPoolDword() => MeshDrawParametersDword + (UsesMeshDrawParameters ? MeshDrawParameterCount : 0u);
 
-    public uint CallArgumentsDword => MeshLocalDataPoolDword + (UsesMeshLocalDataPool ? 1u : 0u);
+    public uint CallArgumentsDword => MeshLocalDataPoolDword() + (UsesMeshLocalDataPool ? 1u : 0u);
 
     public uint CallTargetsDword => CallArgumentsDword + CallArgumentCount * 2;
 

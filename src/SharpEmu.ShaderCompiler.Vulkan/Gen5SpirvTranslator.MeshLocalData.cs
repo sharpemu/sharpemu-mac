@@ -46,7 +46,7 @@ public static partial class Gen5SpirvTranslator
         }
 
         private uint MeshLocalDataPoolAddress(uint offset) => IAdd64(_module.AddInstruction(SpirvOp.ShiftLeftLogical, _ulongType,
-            Widen(LoadShaderDataDword(UInt(_request.Bindings.MeshLocalDataPoolDword))), ULong(MeshLocalDataPool.AddressShift)), ULong(offset));
+            Widen(LoadShaderDataDword(UInt(_request.Bindings.MeshLocalDataPoolDword()))), ULong(MeshLocalDataPool.AddressShift)), ULong(offset));
 
         private uint MeshLocalDataFlag(uint slot) =>
             CoherentWord(IAdd64(MeshLocalDataPoolAddress(MeshLocalDataPool.FlagsOffset), Widen(ShiftLeftLogical(slot, UInt(2)))));
