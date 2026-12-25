@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.InteropServices;
-using System.Runtime.Intrinsics.X86;
 using Iced.Intel;
 using SharpEmu.Core.Cpu.Native.Platform;
+using SharpEmu.HLE;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Kernel;
 using static Iced.Intel.AssemblerRegisters;
@@ -72,7 +72,7 @@ internal static unsafe class IdleWaitHooks
     private static readonly List<(ulong Start, int Used)> _regions = [];
     private static byte* _cells;
     private static int* _attachedCells;
-    private static uint _tlsSlot;
+    private static uint _cellSlot;
 
     internal static bool IsSupported { get; } = TryInitialize();
 
@@ -101,7 +101,7 @@ internal static unsafe class IdleWaitHooks
         }
     }
 
-    internal static bool TryInstall(IdleLoop loop, in Policy policy)
+    internal static bool TryInstall(IdleLoop loop, in Policy policy, Action<ulong, Action?>? changeGuestCode = null)
     {
         lock (_gate)
         {
@@ -111,11 +111,11 @@ internal static unsafe class IdleWaitHooks
             var identifier = _loops.Count;
             foreach (var work in loop.WorkCalls)
             {
-                if (!TryRedirect(work, target => EmitWorkStub(target, identifier))) return false;
+                if (!TryRedirect(work, target => EmitWorkStub(target, identifier), changeGuestCode)) return false;
             }
 
             var roundLimit = (int)Ticks(RoundMarginMicroseconds) + loop.Instructions * CyclesPerInstruction;
-            return TryRedirect(loop.WaitCalls[0], target => EmitWaitStub(target, identifier, roundLimit, policyAddress));
+            return TryRedirect(loop.WaitCalls[0], target => EmitWaitStub(target, identifier, roundLimit, policyAddress), changeGuestCode);
         }
     }
 
@@ -242,16 +242,19 @@ internal static unsafe class IdleWaitHooks
 
     private static bool TryInitialize()
     {
-        // The stubs read their state and the thread id from the Windows thread block.
-        if ((DirectExecutionPlatform.Current.Capabilities & DirectExecutionCapabilities.EmittedThreadBlockTlsSlots) == 0 ||
+        // The stubs find their state with one load from the thread's slots, and sleep without managed code.
+        const DirectExecutionCapabilities inlineSlots =
+            DirectExecutionCapabilities.EmittedThreadBlockTlsSlots | DirectExecutionCapabilities.EmittedTlsFastPath;
+        var platform = DirectExecutionPlatform.Current;
+        if ((platform.Capabilities & inlineSlots) == 0 ||
+            (platform.Capabilities & DirectExecutionCapabilities.ThreadContextCapture) == 0 ||
             RuntimeInformation.ProcessArchitecture != Architecture.X64 ||
-            !Avx.IsSupported || !KernelRuntimeCompatExports.HostTscIsRdtsc)
+            !platform.ExecutesAvx || !KernelRuntimeCompatExports.HostTscIsRdtsc)
         {
             return false;
         }
 
-        _tlsSlot = ReservedTlsSlots.Take();
-        if (_tlsSlot >= DirectExecutionBackend.WindowsTebTlsSlotCount)
+        if (!DirectExecutionBackend.TryGetThreadSlotOffset(ReservedTlsSlots.Take(), out _cellSlot))
         {
             Console.Error.WriteLine("[LOADER][WARN] Idle guest loops keep spinning: no TLS slot for their state.");
             return false;
@@ -263,19 +266,38 @@ internal static unsafe class IdleWaitHooks
         return true;
     }
 
-    private static bool TryRedirect(ulong call, Func<ulong, byte[]> emit)
+    private static bool TryRedirect(ulong call, Func<ulong, byte[]> emit, Action<ulong, Action?>? changeGuestCode)
     {
-        var target = call + CallBytes + (ulong)(long)*(int*)(call + 1);
-        var stub = emit(target);
-        var address = Reserve(call, stub.Length);
-        if (address == 0)
+        Span<byte> displacement = stackalloc byte[sizeof(int)];
+        if (!DirectExecutionBackend.TryReadGuestBytes(call + 1, displacement))
         {
             return false;
         }
 
-        stub.CopyTo(new Span<byte>((void*)address, stub.Length));
-        _targets[address] = target;
-        return DirectExecutionBackend.TryRedirectCall(call, target, address);
+        var target = call + CallBytes + (ulong)(long)BitConverter.ToInt32(displacement);
+        // The landing runs on into the stub, which starts a cache line.
+        var landing = AssembleLanding(call + CallBytes);
+        var code = new byte[CacheLineBytes - landing.Length].Concat(landing).Concat(emit(target)).ToArray();
+        var address = Reserve(call, code.Length);
+        // Other stubs of the same page may be running.
+        if (address == 0 || !HostMemory.WriteCode((void*)address, code))
+        {
+            return false;
+        }
+
+        var stub = address + CacheLineBytes;
+        _targets[stub] = target;
+        return DirectExecutionBackend.TryRedirectCall(call, target, stub, stub - (ulong)landing.Length, changeGuestCode);
+    }
+
+    /// <summary>What a call does before it jumps: its return address on the stack, every register and flag as it was.</summary>
+    internal static byte[] AssembleLanding(ulong returnAddress)
+    {
+        var a = new Assembler(64);
+        a.lea(rsp, __[rsp - sizeof(ulong)]);
+        a.mov(__dword_ptr[rsp], (uint)returnAddress);
+        a.mov(__dword_ptr[rsp + sizeof(uint)], (uint)(returnAddress >> 32));
+        return Assemble(a);
     }
 
     private static ulong Reserve(ulong call, int bytes)
@@ -396,7 +418,7 @@ internal static unsafe class IdleWaitHooks
         a.mov(r8, (ulong)_cells);
         a.add(r8, rax);
         a.db(0x65, 0x4C, 0x89, 0x04, 0x25);
-        a.dd(DirectExecutionBackend.WindowsTebTlsSlotsOffset + _tlsSlot * sizeof(ulong));
+        a.dd(_cellSlot);
         a.jmp(attached);
 
         a.Label(ref longWait);
@@ -410,8 +432,6 @@ internal static unsafe class IdleWaitHooks
     private static void EmitLongWait(Assembler a)
     {
         var sleeping = a.CreateLabel();
-        var armed = a.CreateLabel();
-        var coarse = a.CreateLabel();
         var resume = a.CreateLabel();
         foreach (var register in _waitRegisters)
         {
@@ -435,8 +455,7 @@ internal static unsafe class IdleWaitHooks
         a.jmp(resume);
 
         a.Label(ref sleeping);
-        a.db(0x65, 0x8B, 0x04, 0x25);
-        a.dd(TebThreadIdOffset);
+        EmitReadThreadId(a);
         a.mov(__dword_ptr[rsp + HostThreadOffset], eax);
         a.inc(__qword_ptr[rbx + SleepsOffset]);
         a.mov(__qword_ptr[rbx + FrameOffset], rbp);
@@ -448,6 +467,49 @@ internal static unsafe class IdleWaitHooks
         a.mov(rax, __qword_ptr[rsi + MinimumOffset]);
         a.cmp(rdx, rax);
         a.cmovb(rdx, rax);
+        if (HasRoutine(HostRuntimeFunction.SleepHundredNanoseconds))
+        {
+            a.mov(rcx, rdx);
+            EmitCall(a, HostRuntimeFunction.SleepHundredNanoseconds);
+        }
+        else
+        {
+            EmitTimerWait(a, resume);
+        }
+
+        a.Label(ref resume);
+        a.mov(__qword_ptr[rbx + FrameOffset], 0);
+        EmitReadCounter(a);
+        a.mov(__qword_ptr[rbx + LastOffset], rax);
+        for (var index = 0; index < VectorCount; index++)
+        {
+            a.vmovaps(new AssemblerRegisterYMM(Register.YMM0 + index), __ymmword_ptr[rsp + VectorOffset + index * VectorBytes]);
+        }
+
+        a.mov(rsp, rbp);
+        foreach (var register in _waitRegisters.Reverse())
+        {
+            a.pop(register);
+        }
+    }
+
+    private static void EmitReadThreadId(Assembler a)
+    {
+        if (HasRoutine(HostRuntimeFunction.GetCurrentThreadId))
+        {
+            EmitCall(a, HostRuntimeFunction.GetCurrentThreadId);
+            return;
+        }
+
+        a.db(0x65, 0x8B, 0x04, 0x25);
+        a.dd(TebThreadIdOffset);
+    }
+
+    // Waits for RDX units of 100 ns on the cell's timer (RBX), or for one tick without it.
+    private static void EmitTimerWait(Assembler a, Label resume)
+    {
+        var armed = a.CreateLabel();
+        var coarse = a.CreateLabel();
         a.neg(rdx);
         a.mov(__qword_ptr[rsp + ScratchOffset], rdx);
         a.mov(rcx, __qword_ptr[rbx + TimerOffset]);
@@ -480,27 +542,15 @@ internal static unsafe class IdleWaitHooks
         a.Label(ref coarse);
         a.mov(ecx, 1);
         EmitCall(a, HostRuntimeFunction.Sleep);
-
-        a.Label(ref resume);
-        a.mov(__qword_ptr[rbx + FrameOffset], 0);
-        EmitReadCounter(a);
-        a.mov(__qword_ptr[rbx + LastOffset], rax);
-        for (var index = 0; index < VectorCount; index++)
-        {
-            a.vmovaps(new AssemblerRegisterYMM(Register.YMM0 + index), __ymmword_ptr[rsp + VectorOffset + index * VectorBytes]);
-        }
-
-        a.mov(rsp, rbp);
-        foreach (var register in _waitRegisters.Reverse())
-        {
-            a.pop(register);
-        }
     }
+
+    private static bool HasRoutine(HostRuntimeFunction routine) =>
+        DirectExecutionPlatform.Current.GetRuntimeRoutine(routine) != 0;
 
     private static void EmitReadCell(Assembler a, byte prefix, byte register)
     {
         a.db(0x65, prefix, 0x8B, register, 0x25);
-        a.dd(DirectExecutionBackend.WindowsTebTlsSlotsOffset + _tlsSlot * sizeof(ulong));
+        a.dd(_cellSlot);
     }
 
     private static void EmitCall(Assembler a, HostRuntimeFunction routine)

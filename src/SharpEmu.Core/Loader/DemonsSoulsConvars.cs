@@ -32,7 +32,7 @@ namespace SharpEmu.Core.Loader;
 internal static class DemonsSoulsConvars
 {
     public const string EnvironmentVariable = "SHARPEMU_DS_INDEX_BUFFER_CULLING";
-    public const string TitleId = DemonsSoulsIdleNapPatch.TitleId;
+    public const string TitleId = "PPSA01342";
     public const string ConvarName = "doIndexBufferCulling";
     public const string ConvarCommand = "+" + ConvarName + "=false";
     public const string ArgsGuestPath = "/app0/CoreData/EngineSupport/DefaultCmdLineArgs.txt";

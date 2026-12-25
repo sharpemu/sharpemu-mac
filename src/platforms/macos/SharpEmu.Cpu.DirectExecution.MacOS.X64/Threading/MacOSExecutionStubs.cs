@@ -41,6 +41,8 @@ internal static unsafe class MacOSExecutionStubs
     private static nint _queryPerformanceCounterStub;
     private static nint _switchToThreadStub;
     private static nint _sleepStub;
+    private static nint _currentThreadIdStub;
+    private static nint _shortSleepStub;
 
     public static nint TlsGetValueStubAddress
     {
@@ -60,6 +62,16 @@ internal static unsafe class MacOSExecutionStubs
     public static nint SleepStubAddress
     {
         get { EnsureInitialized(); return _sleepStub; }
+    }
+
+    public static nint CurrentThreadIdStubAddress
+    {
+        get { EnsureInitialized(); return _currentThreadIdStub; }
+    }
+
+    public static nint ShortSleepStubAddress
+    {
+        get { EnsureInitialized(); return _shortSleepStub; }
     }
 
     public static nint CreateWorkerEvent() => dispatch_semaphore_create(0);
@@ -191,6 +203,8 @@ internal static unsafe class MacOSExecutionStubs
         _queryPerformanceCounterStub = EmitQueryPerformanceCounter(page, ref offset);
         _switchToThreadStub = EmitSwitchToThread(page, ref offset);
         _sleepStub = EmitSleep(page, ref offset);
+        _currentThreadIdStub = EmitCurrentThreadId(page, ref offset);
+        _shortSleepStub = EmitShortSleep(page, ref offset);
 
         if (!HostMemory.Protect(page, 4096, HostMemory.PAGE_EXECUTE_READ, out _))
         {
@@ -257,6 +271,48 @@ internal static unsafe class MacOSExecutionStubs
         Emit(page, ref offset, 0x76, 0x05);                                         // jbe +5
         Emit(page, ref offset, 0xBF, 0xFF, 0x0F, 0x00, 0x00);                       // mov edi, 0xFFF (cap at ~4s)
         Emit(page, ref offset, 0x69, 0xFF, 0xE8, 0x03, 0x00, 0x00);                 // imul edi, edi, 1000
+        EmitMovRaxImm64(page, ref offset, usleep);                                  // mov rax, imm64
+        Emit(page, ref offset, 0xFF, 0xD0);                                         // call rax
+        Emit(page, ref offset, 0x48, 0x83, 0xC4, 0x08);                             // add rsp, 8
+        Emit(page, ref offset, 0x5F);                                               // pop rdi
+        Emit(page, ref offset, 0x5E);                                               // pop rsi
+        Emit(page, ref offset, 0xC3);                                               // ret
+        return start;
+    }
+
+    private static nint EmitCurrentThreadId(byte* page, ref int offset)
+    {
+        // DWORD GetCurrentThreadId() -> the low half of what pthread_threadid_np(NULL, &id) stores.
+        var threadId = ResolveLibcExport("pthread_threadid_np");
+        var start = (nint)(page + offset);
+        Emit(page, ref offset, 0x56);                                               // push rsi
+        Emit(page, ref offset, 0x57);                                               // push rdi
+        Emit(page, ref offset, 0x48, 0x83, 0xEC, 0x18);                             // sub rsp, 24
+        Emit(page, ref offset, 0x31, 0xFF);                                         // xor edi, edi
+        Emit(page, ref offset, 0x48, 0x8D, 0x74, 0x24, 0x08);                       // lea rsi, [rsp + 8]
+        EmitMovRaxImm64(page, ref offset, threadId);                                // mov rax, imm64
+        Emit(page, ref offset, 0xFF, 0xD0);                                         // call rax
+        Emit(page, ref offset, 0x8B, 0x44, 0x24, 0x08);                             // mov eax, [rsp + 8]
+        Emit(page, ref offset, 0x48, 0x83, 0xC4, 0x18);                             // add rsp, 24
+        Emit(page, ref offset, 0x5F);                                               // pop rdi
+        Emit(page, ref offset, 0x5E);                                               // pop rsi
+        Emit(page, ref offset, 0xC3);                                               // ret
+        return start;
+    }
+
+    private static nint EmitShortSleep(byte* page, ref int offset)
+    {
+        // void SleepHundredNanoseconds(rcx) -> usleep(rcx / 10).
+        var usleep = ResolveLibcExport("usleep");
+        var start = (nint)(page + offset);
+        Emit(page, ref offset, 0x56);                                               // push rsi
+        Emit(page, ref offset, 0x57);                                               // push rdi
+        Emit(page, ref offset, 0x48, 0x83, 0xEC, 0x08);                             // sub rsp, 8
+        Emit(page, ref offset, 0x48, 0x89, 0xC8);                                   // mov rax, rcx
+        Emit(page, ref offset, 0x31, 0xD2);                                         // xor edx, edx
+        Emit(page, ref offset, 0xB9, 0x0A, 0x00, 0x00, 0x00);                       // mov ecx, 10
+        Emit(page, ref offset, 0x48, 0xF7, 0xF1);                                   // div rcx
+        Emit(page, ref offset, 0x89, 0xC7);                                         // mov edi, eax
         EmitMovRaxImm64(page, ref offset, usleep);                                  // mov rax, imm64
         Emit(page, ref offset, 0xFF, 0xD0);                                         // call rax
         Emit(page, ref offset, 0x48, 0x83, 0xC4, 0x08);                             // add rsp, 8
