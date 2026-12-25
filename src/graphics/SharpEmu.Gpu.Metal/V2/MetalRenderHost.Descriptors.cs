@@ -1364,10 +1364,7 @@ internal sealed partial class MetalRenderHost
         DumpDispatchInputs(stage, snapshot);
         BeginWriteWatch(stage, info, snapshot);
         TraceBufferUsers(stage, info, snapshot);
-        for (var index = 0; index < stage.BufferCount; index++)
-        {
-            BindStageStorageBuffer(stage, index, info, snapshot);
-        }
+        BindStorageBuffers(stage, info, snapshot);
 
         using (var deviceScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.BindingDeviceAddresses))
         {
@@ -1415,6 +1412,7 @@ internal sealed partial class MetalRenderHost
     // One storage buffer of a stage, as BindResources binds it: a read-only range the binding before it answered
     // (MetalRenderHost.ReadBindingMemo.cs), or the whole chain (flush, resolve, and for a written range its
     // invalidation and write record). A replayed dispatch that writes takes it again for every buffer (MetalRenderHost.Replay.cs).
+    // The caller has planned the stage's shared copies (PlanSharedStaging).
     private void BindStageStorageBuffer(MetalStageBindings stage, int index, ShaderResourceInfo info, ResourceSnapshot snapshot)
     {
         var words = snapshot.Buffers[index];
@@ -1441,9 +1439,17 @@ internal sealed partial class MetalRenderHost
             written ? SharpEmu.HLE.GpuMemory.OverlapTag.StorageWritten
             : info.Buffers[index].Scalar ? SharpEmu.HLE.GpuMemory.OverlapTag.Constant
             : SharpEmu.HLE.GpuMemory.OverlapTag.StorageRead);
+        // A range that overlaps another of the stage's, with no window for what the stage writes there: a part of the copy
+        // they share (MetalRenderHost.SharedStaging.cs).
+        MetalGuestRange sharedRange = default;
+        var isShared = _spans.Count != 0 && TryBindSharedStaging(descriptor.Address, requested, computeStage, out sharedRange);
         if (written)
         {
             _writtenBufferBinds++;
+        }
+        else if (isShared)
+        {
+            _readOnlyBufferBinds++;
         }
         else
         {
@@ -1502,12 +1508,17 @@ internal sealed partial class MetalRenderHost
         }
 
         var size = mappedWhole ? requested : ClampMappedSize(descriptor.Address, requested);
-        var memoStamp = !written && mappedWhole && ReadBindingMemoEnabled ? ReadBindingStamp() : default;
+        var memoed = !written && !isShared && mappedWhole && ReadBindingMemoEnabled;
+        var memoStamp = memoed ? ReadBindingStamp() : default;
         // A command-processor store the CPU lands at completion is in guest memory before the binding reads it.
         OrderAfterCompletionStores(descriptor.Address, size);
         var flushFoundImage = _imageCache.FlushGpuWrites(descriptor.Address, size, MetalWritebackCause.StorageDescriptor, written);
-        var range = ResolveStorageBuffer(descriptor.Address, size, written, computeStage, out var inPlaceAlias, out var inPlaceWindow);
-        if (!written && mappedWhole && ReadBindingMemoEnabled)
+        var inPlaceAlias = 0UL;
+        MetalWindowPartition.Window? inPlaceWindow = null;
+        var range = isShared
+            ? sharedRange
+            : ResolveStorageBuffer(descriptor.Address, size, written, computeStage, out inPlaceAlias, out inPlaceWindow);
+        if (memoed)
         {
             StoreReadBinding(descriptor.Address, size, computeStage, memoStamp, flushFoundImage, inPlaceAlias, inPlaceWindow, range);
         }

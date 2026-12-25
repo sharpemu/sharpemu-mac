@@ -15,11 +15,25 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// after the dispatch, so everything after it reads what it wrote through any address. Nothing commits in the middle of
 /// a preparation: its images are already stamped with the open submission.
 /// SHARPEMU_METAL_V2_WRITTEN_GUEST_VIEWS=0 stages such ranges again.
+///
+/// The same dispatch may store into a staged copy as well: a range too small for a view. Those stores go back to guest
+/// memory in the command buffer this commits, right behind the dispatch. They used to wait for the preparation to end,
+/// which is after the commit, so the next command buffer wrote them back - from ring memory that belonged to the one
+/// before it. Once that one had completed the ring could be recycled and filled again while the writeback was still
+/// queued, and the writeback then compared two pieces of unrelated data and stored them over the guest's range. one title refits a skinned BVH of more than 4 MiB this way every frame (0x1E40E10481BEB9B0): the nodes through a
+/// view, their child counters, which must come out of each refit as they went in, through a ring copy when they cross a
+/// mapping. One bad writeback leaves the counters wrong for the rest of that BVH's life.
+/// SHARPEMU_METAL_V2_VIEW_COMMIT_STORES=0 leaves them to the next command buffer again.
 /// </summary>
 internal sealed partial class MetalRenderHost
 {
     private static readonly bool WrittenGuestViews =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_WRITTEN_GUEST_VIEWS") != "0";
+
+    internal static readonly bool ViewCommitStoresDefault =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_VIEW_COMMIT_STORES") != "0";
+
+    internal bool ViewCommitStores { get; set; } = ViewCommitStoresDefault;
 
     // The written ranges the dispatch being prepared binds through guest views.
     private readonly List<(ulong Address, ulong Size)> _writtenViewRanges = new();
@@ -52,9 +66,14 @@ internal sealed partial class MetalRenderHost
         return true;
     }
 
+    // Staged copies that still held the stores of the dispatch whose view committed the command buffer.
+    private long _viewCommitStores;
+
+    internal long ViewCommitStoreCount => Interlocked.Read(ref _viewCommitStores);
+
     // Right after a dispatch that stored through a written guest view: its command buffer is committed, so later work
     // reads its stores through any address.
-    private void CommitAfterWrittenGuestViews()
+    internal void CommitAfterWrittenGuestViews()
     {
         if (_writtenViewRanges.Count == 0)
         {
@@ -62,10 +81,21 @@ internal sealed partial class MetalRenderHost
         }
 
         _writtenViewRanges.Clear();
+        if (ViewCommitStores && _stagedStorageCopies is { Count: > 0 } staged)
+        {
+            // The dispatch is recorded: the encoder end in the flush writes its copies back.
+            staged.Arm();
+            if (staged.HasRecordedStores)
+            {
+                Interlocked.Increment(ref _viewCommitStores);
+            }
+        }
+
         FlushCommandBuffer(MetalFlushCause.Other);
     }
 
     private string WrittenGuestViewCounters() =>
         $"written_views={Interlocked.Read(ref _writtenViewBinds)} " +
-        $"written_view_mb={Interlocked.Read(ref _writtenViewBindBytes) / (1024 * 1024)}";
+        $"written_view_mb={Interlocked.Read(ref _writtenViewBindBytes) / (1024 * 1024)} " +
+        $"view_commit_stores={Interlocked.Read(ref _viewCommitStores)}";
 }

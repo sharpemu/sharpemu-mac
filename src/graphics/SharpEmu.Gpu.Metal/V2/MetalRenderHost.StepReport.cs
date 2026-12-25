@@ -203,11 +203,16 @@ internal sealed partial class MetalRenderHost
 
     // SHARPEMU_METAL_V2_DUMP_ON_CAP=<dir> with SHARPEMU_METAL_V2_DUMP_ON_CAP_VSHARP=<i> (diagnostic): the probe words i, i+1
     // and i+2 (0-based, SHARPEMU_MSL_STEPCAP_PROBE order) are a V#'s first three words (base low, base high | stride, records);
-    // the first four capped reports write the guest bytes from that base - max(records x stride, 4 MiB), at most 16 MiB - to
+    // the first four capped reports write the guest bytes from that base - max(records x stride, 4 MiB or
+    // SHARPEMU_METAL_V2_DUMP_ON_CAP_MB, for what lies past the V#'s end), at most 16 MiB - to
     // <dir>/cap-<n>-<base>.bin, so the data a runaway loop walked can be read after the run.
     private static readonly string? DumpOnCapDirectory = Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DUMP_ON_CAP");
     private static readonly int DumpOnCapVSharp =
         int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DUMP_ON_CAP_VSHARP"), out var vsharp) ? vsharp : -1;
+    private static readonly ulong DumpOnCapMinBytes =
+        (ulong.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DUMP_ON_CAP_MB"), out var minimum) && minimum is > 0 and <= 16
+            ? minimum
+            : 4UL) << 20;
     private int _dumpOnCapCount;
 
     private void DumpProbedBufferRange(ulong hash, ReadOnlySpan<uint> probe)
@@ -219,7 +224,7 @@ internal sealed partial class MetalRenderHost
 
         var baseAddress = ((ulong)(probe[DumpOnCapVSharp + 1] & 0xFFFFu) << 32) | probe[DumpOnCapVSharp];
         var stride = (probe[DumpOnCapVSharp + 1] >> 16) & 0x3FFFu;
-        var size = Math.Min(Math.Max((ulong)probe[DumpOnCapVSharp + 2] * Math.Max(stride, 1u), 4UL << 20), 16UL << 20);
+        var size = Math.Min(Math.Max((ulong)probe[DumpOnCapVSharp + 2] * Math.Max(stride, 1u), DumpOnCapMinBytes), 16UL << 20);
         _dumpOnCapCount++;
         try
         {

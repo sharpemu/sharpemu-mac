@@ -288,7 +288,7 @@ internal sealed partial class MetalRenderHost
             $"guest_views_released={v.Released} guest_view_binds={v.Binds} guest_view_bind_mb={v.BindBytes / (1024 * 1024)} " +
             $"guest_view_unmapped={v.Invalidated} guest_view_refused={v.CreateFailures} guest_view_unbacked={v.Unbacked} " +
             $"guest_view_refused_writes={Interlocked.Read(ref _guestViewRefusedWrites)} " +
-            WrittenGuestViewCounters() + " " +
+            WrittenGuestViewCounters() + " " + SharedStagingCounters() + " " +
             $"oversized_staged={_guestMemory.OversizedStaged} oversized_prefix={_guestMemory.OversizedInPlace} " +
             $"gpu_staged={Interlocked.Read(ref _wholeGathers)} gpu_staged_mb={Interlocked.Read(ref _wholeGatherBytes) / (1024 * 1024)} " +
             $"pristine_cpu_mb={Interlocked.Read(ref _cpuPristineBytes) / (1024 * 1024)} " +
