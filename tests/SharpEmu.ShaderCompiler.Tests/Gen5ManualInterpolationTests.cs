@@ -334,6 +334,227 @@ public sealed class Gen5ManualInterpolationTests
         }
     }
 
+    [Theory]
+    // The dimension (5: 2D array, 7: 2D MSAA array), the opcode and how many address registers it reads. The slice and the
+    // fragment are among the coordinates.
+    [InlineData(5u, "ImageSample", 3)]
+    [InlineData(5u, "ImageSampleD", 7)]
+    [InlineData(5u, "ImageLoadMip", 4)]
+    [InlineData(6u, "ImageMsaaLoad", 3)]
+    [InlineData(7u, "ImageMsaaLoad", 4)]
+    public void AnArrayImageAddress_ReadsItsSliceOnce(uint dimension, string opcode, int count)
+    {
+        // The registers it reads, then the encoding's padding: v0, which holds I.
+        foreach (var (read, expectPlan) in new[] { (count, true), (count - 1, false) })
+        {
+            uint[] addresses = [.. Enumerable.Repeat(21u, read), 0, 0, 0, 0];
+            var image = new Gen5ShaderInstruction(0x40, Gen5ShaderEncoding.Mimg, opcode, [0],
+                [.. addresses.Select(V), Gen5Operand.Scalar(4), Gen5Operand.Scalar(8)], [V(30)],
+                new Gen5ImageControl(1, addresses[0], addresses, 30, 4, 8, dimension, dimension is 5 or 7, false, false, false, false));
+            var plan = Analyze(
+                [.. HalfInterpolation(false, result: 20), Vop2(0x30, "VMulF32", 21, V(20), V(20)), image, Export(30)],
+                out var reason);
+
+            Assert.True(expectPlan == plan is not null, $"{read} of {count}: {reason}");
+        }
+    }
+
+    [Fact]
+    public void ACompareThatWritesExec_OnlyTakesLanesAway()
+    {
+        // v0 (I) is overwritten under a narrowed EXEC; V_CMPX narrows that further, so its lanes read the new value.
+        var plan = Analyze(
+            [SaveExec(0x00), .. HalfInterpolation(false, result: 20, pc: 0x10),
+             Vop2(0x40, "VMulF32", 0, V(20), V(20)),
+             Compare(0x44),
+             Vop2(0x48, "VAddF32", 21, V(0), V(20)), Export(21)], out var reason);
+
+        Assert.True(plan is not null, reason);
+    }
+
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(false, false, false)] // the lanes the narrower EXEC left out still hold the vertex value
+    [InlineData(true, true, false)] // and so do those outside the EXEC of the default
+    public void ADefaultRefinedUnderANarrowerExec_HoldsNoVertexValue(bool writesDefault, bool restoresAll, bool expectPlan)
+    {
+        // v21 is a vertex value, then 0 under an EXEC, then v20 * v20 where that EXEC's lanes pass a V_CMPX.
+        var plan = Analyze(
+            [Mov(0x00, 21, 0), SaveExec(0x04), Sop1(0x08, "SMovB64", 8, 126),
+             .. HalfInterpolation(false, result: 20, pc: 0x10),
+             Vop1(0x34, writesDefault ? "VMovB32" : "VNop", writesDefault ? 21u : 23u, Inline(128)),
+             Compare(0x38), Branch(0x3C, "SCbranchExecz", 0x44),
+             Vop2(0x40, "VMulF32", 21, V(20), V(20)),
+             restoresAll ? RestoreExec(0x44) : Sop1(0x44, "SMovB64", 126, 8),
+             Vop2(0x48, "VMulF32", 22, V(20), V(21)), Export(22)], out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+        if (!expectPlan)
+        {
+            Assert.Contains("vertex value", reason);
+        }
+    }
+
+    [Fact]
+    public void ALoopThatWidensItsExec_DoesNotTakeAnEarlierIterationsLanesForItsOwn()
+    {
+        // One way round leaves v21 a vertex value but in the lanes of a V_CMPX, the other restores the EXEC of all of them.
+        var plan = Analyze(
+            [SaveExec(0x00), Sop1(0x04, "SMovB64", 8, 126), .. HalfInterpolation(false, result: 20, pc: 0x10),
+             Vop1(0x34, "VMovB32", 21, Inline(128)),
+             Branch(0x38, "SCbranchVccz", 0x58),
+             Branch(0x3C, "SCbranchScc0", 0x50),
+             Vop1(0x40, "VMovB32", 21, V(0)), Compare(0x44), Vop1(0x48, "VMovB32", 21, Inline(128)),
+             Branch(0x4C, "SBranch", 0x38),
+             Sop1(0x50, "SMovB64", 126, 8),
+             Branch(0x54, "SBranch", 0x38),
+             Vop2(0x58, "VMulF32", 22, V(20), V(21)), Export(22)], out var reason);
+
+        Assert.Null(plan);
+        Assert.StartsWith("lane mixture of a vertex value", reason);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void TheHalfInstructions_BecomeOneHostInterpolant(bool high, bool highDestination)
+    {
+        // v20 = P0.h + I P10.h (f32); one half of v20 = f16(v20 + J P20.h), read by a 16-bit operation.
+        var plan = AnalyzeSmooth(
+            [.. HalfInstructions(20, 20, high, highDestination), ReadHalf(0x18, 21, 20, highDestination), Export(21)], out var reason);
+
+        Assert.True(plan is not null, reason);
+        Assert.Equal(1u, plan!.Attributes);
+        var kind = high ? Gen5InterpolantKind.HalfHigh : Gen5InterpolantKind.HalfLow;
+        Assert.Equal(
+            new Gen5InterpolationRewrite(0x10, 20, 3, 1, kind, 1f, 0f, false, highDestination ? 0xCu : 0x3u),
+            Assert.Single(plan.Rewrites));
+        Assert.Equal([new Gen5Interpolant(3, kind, 1)], plan.Interpolants);
+    }
+
+    [Fact]
+    public void TheHalfInstructionsFromAMovedOrigin_BecomeOneHostInterpolant()
+    {
+        // V_INTERP_P1LV takes P0 from the same half of a register.
+        var plan = AnalyzeSmooth(
+            [Mov(0x00, 9, 2), HalfPhase(0x08, "VInterpP1lvF16", 20, 0, high: true, V(9)),
+             HalfPhase(0x10, "VInterpP2F16", 20, 1, high: true, V(20)), ReadHalf(0x18, 21, 20, high: false), Export(21)],
+            out var reason);
+
+        Assert.True(plan is not null, reason);
+        Assert.Equal(Gen5InterpolantKind.HalfHigh, Assert.Single(plan!.Rewrites).Kind);
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void TheHalfNextToAnInterpolatedOne_IsStillTheFirstPhase(bool readHigh, bool expectPlan)
+    {
+        var plan = AnalyzeSmooth(
+            [.. HalfInstructions(20, 20, high: false, highDestination: false), ReadHalf(0x18, 21, 20, readHigh), Export(21)], out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+        if (!expectPlan)
+        {
+            Assert.Contains("lane mixture of a vertex value", reason);
+        }
+
+        // An export reads both.
+        Assert.Null(AnalyzeSmooth([.. HalfInstructions(20, 20, false, false), Export(20)], out reason));
+        Assert.Contains("reads a vertex value", reason);
+    }
+
+    [Fact]
+    public void TwoInterpolatedHalvesOfOneRegister_LeaveNothingOfTheFirstPhases()
+    {
+        var plan = AnalyzeSmooth(
+            [.. HalfInstructions(20, 20, high: false, highDestination: false), .. HalfInstructions(22, 20, high: true, highDestination: true, pc: 0x20),
+             Export(20)], out var reason);
+
+        Assert.True(plan is not null, reason);
+        Assert.Equal([0x3u, 0xCu], plan!.Rewrites.Select(static rewrite => rewrite.Bytes));
+        Assert.Equal(2, plan.Interpolants.Count);
+    }
+
+    [Theory]
+    // V_ADD_F16, its VOP3 form with op_sel on the first source, V_PACK_B32_F16, V_CVT_F16_F32 (a 32-bit source).
+    [InlineData("VAddF16", Gen5ShaderEncoding.Vop2, 0u, true)]
+    [InlineData("VAddF16", Gen5ShaderEncoding.Vop3, 0u, true)]
+    [InlineData("VAddF16", Gen5ShaderEncoding.Vop3, 1u, false)]
+    [InlineData("VPackB32F16", Gen5ShaderEncoding.Vop3, 0u, true)]
+    [InlineData("VCvtF16F32", Gen5ShaderEncoding.Vop1, 0u, false)]
+    [InlineData("VPkFmacF16", Gen5ShaderEncoding.Vop2, 0u, false)]
+    [InlineData("VSatPkU8I16", Gen5ShaderEncoding.Vop1, 0u, false)]
+    [InlineData("VSadU16", Gen5ShaderEncoding.Vop3, 0u, false)]
+    [InlineData("VCmpClassF16", Gen5ShaderEncoding.Vop3, 0u, true)]
+    [InlineData("VMadU32U16", Gen5ShaderEncoding.Vop3, 0u, true)]
+    public void A16BitOperandReadsOneHalf(string opcode, Gen5ShaderEncoding encoding, uint operandSelect, bool expectPlan)
+    {
+        var plan = AnalyzeSmooth(
+            [.. HalfInstructions(20, 20, high: false, highDestination: false),
+             new(0x18, encoding, opcode, [0], encoding == Gen5ShaderEncoding.Vop1 ? [V(20)] : [V(20), V(30), V(31)], [V(21)],
+                 encoding == Gen5ShaderEncoding.Vop3 ? new Gen5Vop3Control(0, 0, 0, false, operandSelect, null) : null),
+             Export(30)], out var reason);
+
+        Assert.True(expectPlan == plan is not null, $"{opcode}: {reason}");
+    }
+
+    [Theory]
+    // op_sel, op_sel_hi: which half of the first source each of the two operations reads.
+    [InlineData("VPkMulF16", 0u, 0u, true)]
+    [InlineData("VPkMulF16", 0u, 1u, false)]
+    [InlineData("VPkMulF16", 1u, 0u, false)]
+    // op_sel_hi makes a mix operand an f16.
+    [InlineData("VFmaMixloF16", 0u, 1u, true)]
+    [InlineData("VFmaMixloF16", 1u, 1u, false)]
+    [InlineData("VFmaMixloF16", 0u, 0u, false)]
+    public void APackedOperandReadsTheHalvesItsSelectsName(string opcode, uint opSel, uint opSelHi, bool expectPlan)
+    {
+        var plan = AnalyzeSmooth(
+            [.. HalfInstructions(20, 20, high: false, highDestination: false),
+             new(0x18, Gen5ShaderEncoding.Vop3p, opcode, [0], [V(20), V(30), V(31)], [V(21)], new Gen5Vop3pControl(opSel, opSelHi, 0, 0, false)),
+             Export(30)], out var reason);
+
+        Assert.True(expectPlan == plan is not null, $"{opcode}: {reason}");
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void AHalfInterpolatedUnderNarrowedExec_IsReadByTheSameLanes(bool restoreFirst, bool expectPlan)
+    {
+        Gen5ShaderInstruction[] body = [SaveExec(0x08), .. HalfInstructions(20, 20, high: false, highDestination: false, pc: 0x10)];
+        var read = ReadHalf(0x44, 21, 20, high: false);
+
+        // v20 held the I barycentric before, which the other lanes keep.
+        var plan = AnalyzeSmooth(
+            [Vop1(0x04, "VMovB32", 20, V(0)), .. body,
+             .. restoreFirst ? new[] { RestoreExec(0x40), read } : [read, RestoreExec(0x48)], Export(21)], out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+    }
+
+    [Fact]
+    public void AFlatSlotOfHalves_NeedsNoVertexValues()
+    {
+        // SPI_PS_INPUT_CNTL.FLAT_SHADE: P10 and P20 are zero, so there is nothing to interpolate.
+        Assert.Null(Analyze([.. HalfInstructions(20, 20, false, false), ReadHalf(0x18, 21, 20, false), Export(21)],
+            [3 | (1u << 10)], customMask: 0, out var reason));
+        Assert.Equal("no per-vertex input", reason);
+    }
+
+    [Fact]
+    public void ASecondPhaseWithoutItsFirst_KeepsPerVertexInputs()
+    {
+        Assert.Null(AnalyzeSmooth(
+            [HalfPhase(0x10, "VInterpP2F16", 20, 1, high: false, V(9)), ReadHalf(0x18, 21, 20, false), Export(21)], out _));
+        Assert.Null(AnalyzeSmooth(
+            [HalfPhase(0x10, "VInterpP2F16", 20, 1, high: false, Inline(128)), ReadHalf(0x18, 21, 20, false), Export(21)], out var reason));
+        Assert.StartsWith("half of a partial interpolation", reason);
+    }
+
     [Fact]
     public void EncodedInterpolant_RoundTrips()
     {
@@ -379,11 +600,37 @@ public sealed class Gen5ManualInterpolationTests
     private static Gen5ManualInterpolationPlan? Analyze(params Gen5ShaderInstruction[] instructions) =>
         Analyze(instructions, out _);
 
-    private static Gen5ManualInterpolationPlan? Analyze(Gen5ShaderInstruction[] instructions, out string reason)
+    private static Gen5ManualInterpolationPlan? Analyze(Gen5ShaderInstruction[] instructions, out string reason) =>
+        Analyze(instructions, Controls, Custom, out reason);
+
+    // Slot 0 as the hardware interpolates it: P10 and P20 are differences.
+    private static Gen5ManualInterpolationPlan? AnalyzeSmooth(Gen5ShaderInstruction[] instructions, out string reason) =>
+        Analyze(instructions, Controls, customMask: 0, out reason);
+
+    private static Gen5ManualInterpolationPlan? Analyze(
+        Gen5ShaderInstruction[] instructions, uint[] controls, uint customMask, out string reason)
     {
         var program = new Gen5ShaderProgram(0, [.. instructions, new(0xFFF0, Gen5ShaderEncoding.Sopp, "SEndpgm", [0], [], [], null)]);
-        return Gen5ManualInterpolation.Analyze(program, Controls, Custom, PerspectiveCenter, out reason);
+        return Gen5ManualInterpolation.Analyze(program, controls, customMask, PerspectiveCenter, out reason);
     }
+
+    // V_INTERP_P1LL_F16 v[first] = P0 + I P10, then V_INTERP_P2_F16 v[result].half = v[first] + J P20.
+    private static Gen5ShaderInstruction[] HalfInstructions(uint first, uint result, bool high, bool highDestination, uint pc = 0) =>
+    [
+        HalfPhase(pc + 0x08, "VInterpP1llF16", first, 0, high),
+        HalfPhase(pc + 0x10, "VInterpP2F16", result, 1, high, V(first)) is var second && highDestination
+            ? second with { Control = ((Gen5InterpolationControl)second.Control!) with { HighDestination = true } }
+            : second,
+    ];
+
+    private static Gen5ShaderInstruction HalfPhase(
+        uint pc, string opcode, uint destination, uint barycentric, bool high, params Gen5Operand[] addend) =>
+        new(pc, Gen5ShaderEncoding.Vop3, opcode, [0, 0], [V(barycentric), .. addend], [V(destination)],
+            new Gen5InterpolationControl(0, 1, high) { Modifiers = new Gen5Vop3Control(0, 0, 0, false, 0, null) });
+
+    // V_CVT_F32_F16 of one half.
+    private static Gen5ShaderInstruction ReadHalf(uint pc, uint destination, uint source, bool high) =>
+        Vop3(pc, "VCvtF32F16", destination, V(source)) with { Control = new Gen5Vop3Control(0, 0, 0, false, high ? 1u : 0u, null) };
 
     private static Gen5Operand V(uint register) => Gen5Operand.Vector(register);
 
@@ -425,6 +672,13 @@ public sealed class Gen5ManualInterpolationTests
     // s_and_saveexec_b64 s[0:1], vcc and s_or_b64 exec, exec, s[0:1].
     private static Gen5ShaderInstruction SaveExec(uint pc) =>
         new(pc, Gen5ShaderEncoding.Sop1, "SAndSaveexecB64", [0], [Gen5Operand.Scalar(106)], [Gen5Operand.Scalar(0)], null);
+
+    // v_cmpx_lt_f32 0, v20.
+    private static Gen5ShaderInstruction Compare(uint pc) =>
+        new(pc, Gen5ShaderEncoding.Vopc, "VCmpxLtF32", [0], [Inline(128), V(20)], [], null);
+
+    private static Gen5ShaderInstruction Branch(uint pc, string opcode, uint target) =>
+        new(pc, Gen5ShaderEncoding.Sopp, opcode, [(ushort)((int)(target - pc - 4) / 4)], [], [], null);
 
     private static Gen5ShaderInstruction RestoreExec(uint pc) =>
         new(pc, Gen5ShaderEncoding.Sop2, "SOrB64", [0], [Gen5Operand.Scalar(126), Gen5Operand.Scalar(0)], [Gen5Operand.Scalar(126)], null);

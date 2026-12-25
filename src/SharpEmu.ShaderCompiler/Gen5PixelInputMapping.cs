@@ -66,6 +66,35 @@ public static class Gen5PixelInputMapping
     public static bool IsHalfInterpolation(string opcode) =>
         opcode is "VInterpP1llF16" or "VInterpP1lvF16" or "VInterpP2F16";
 
+    /// <summary>
+    /// The FLAT_SHADE slots (one bit each) whose param holds f16 halves: a packed param's, or one an f16 form reads. Their
+    /// P10 and P20 are zero, so every form gives the provoking vertex's value, which a flat input holds. A
+    /// custom-interpolated slot's P10 and P20 are vertex values instead, except a packed one's.
+    /// </summary>
+    public static uint FlatHalfSlots(Gen5ShaderProgram program, ReadOnlySpan<uint> controls, uint customInterpolationMask)
+    {
+        var halves = (uint)program.HalfInterpolationAttributes;
+        if (halves == 0)
+        {
+            return 0;
+        }
+
+        var packed = PackedLocations(program, controls);
+        var slots = 0u;
+        for (var slot = 0; slot < Math.Min(controls.Length, 32); slot++)
+        {
+            var control = controls[slot];
+            var bit = 1u << slot;
+            if ((control & FlatShadeBit) != 0 && !ReadsOnlyDefaults(control) &&
+                ((packed & (1u << (int)(control & 0x1Fu))) != 0 || (halves & bit) != 0 && (customInterpolationMask & bit) == 0))
+            {
+                slots |= bit;
+            }
+        }
+
+        return slots;
+    }
+
     public static uint[] ResolveLocations(
         ReadOnlySpan<uint> controls,
         ReadOnlySpan<uint> activeInputs)

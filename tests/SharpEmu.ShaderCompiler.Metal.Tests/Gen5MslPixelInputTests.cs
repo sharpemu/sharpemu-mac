@@ -588,9 +588,9 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
     // VOP3 interpolation: src0 = attr | chan << 6 | HIGH << 8, src1 = the I/J VGPR (or
     // V_INTERP_MOV's parameter), src2 = S2 (encodings as llvm-mc -mcpu=gfx1030 emits them).
     private static uint[] Vop3Interp(uint opcode, uint vdst, uint attribute, uint channel, uint src1, uint src2 = 0,
-        bool high = false, uint abs = 0, uint neg = 0, uint omod = 0, bool clamp = false) =>
+        bool high = false, uint abs = 0, uint neg = 0, uint omod = 0, bool clamp = false, bool highDestination = false) =>
     [
-        0xD4000000u | (opcode << 16) | (clamp ? 0x8000u : 0u) | (abs << 8) | vdst,
+        0xD4000000u | (opcode << 16) | (clamp ? 0x8000u : 0u) | (highDestination ? 0x4000u : 0u) | (abs << 8) | vdst,
         attribute | (channel << 6) | (high ? 0x100u : 0u) | (src1 << 9) | (src2 << 18) | (omod << 27) | (neg << 29),
     ];
 
@@ -756,6 +756,71 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
         Assert.Contains("float4 attr0 [[user(locn0), flat]];", shader.Source, StringComparison.Ordinal);
         Assert.Contains("float4 interp0_1 [[user(locn0_i1)]];", shader.Source, StringComparison.Ordinal);
         Assert.Contains("sharpemu_in.interp0_1[0]", shader.Source, StringComparison.Ordinal);
+        AssertCompiles(shader);
+    }
+
+    // Slot 0 (param 0), interpolated by the f16 instructions into the low half of v4 and once more into its high half;
+    // v5 and v6 = the two as f32.
+    private static readonly uint[] HalfInstructionInterpolation =
+    [
+        .. Vop3Interp(OpP1llF16, 4, 0, 0, V0),
+        .. Vop3Interp(OpP2F16, 4, 0, 0, V1, V4),
+        .. Vop3Interp(OpP1llF16, 7, 0, 0, V0),
+        .. Vop3Interp(OpP2F16, 4, 0, 0, V1, V4 + 3, highDestination: true),
+        Vop1(OpCvtF32F16, 5, V4),
+        0xD4000000u | ((0x180 + OpCvtF32F16) << 16) | (1u << 11) | 6u, V4, // op_sel[0]: v4's high half
+        .. ExportAndEnd(5, 6, 5, 5),
+    ];
+
+    [Fact]
+    public void TheHalfInstructions_ReadTheHostInterpolantOfTheirHalf()
+    {
+        var shader = Compile(HalfInstructionInterpolation, PerspCenter, cntl: [0], supportsPerVertex: false, manualInterpolation: true);
+
+        Assert.False(shader.UsesPerVertexInputs);
+        Assert.Contains("float4 interp0_1 [[user(locn0_i1)]];", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("& 0xFFFF0000u) | (uint)as_type<ushort>(half(sharpemu_in.interp0_1[0]))", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("& 0x0000FFFFu) | ((uint)as_type<ushort>(half(sharpemu_in.interp0_1[0])) << 16)", shader.Source, StringComparison.Ordinal);
+        AssertCompiles(shader);
+    }
+
+    [Fact]
+    public void TheHalfInstructionsRenderTheGuestsInterpolation()
+    {
+        if (SkipWithoutMetalDevice("the f16 instruction render test")) return;
+
+        var texels = Render(ManualInterpolationVertexSource, "manual_vs", 3, HalfInstructionInterpolation, PerspCenter,
+            Gen5PixelOutputKind.Float, languageVersion: null, cntl: [0], manualInterpolation: true);
+
+        var vertices = new (double X, double Y)[] { (0, TargetHeight * 1.0), (0, -TargetHeight * 1.0), (TargetWidth * 2.0, TargetHeight * 1.0) };
+        double[] values = [10, 20, 40];
+        foreach (var (x, y) in new (uint, uint)[] { (1, 1), (7, 3), (12, 6) })
+        {
+            var expected = Interpolate(vertices, values, x + 0.5, y + 0.5);
+            for (var component = 0; component < 2; component++)
+            {
+                // The result is an f16: 1/128 between 8 and 16, 1/32 from 32.
+                var actual = BitConverter.UInt32BitsToSingle(texels[(((y * TargetWidth) + x) * 4) + component]);
+                Assert.True(Math.Abs(actual - expected) < 0.02, $"({x},{y})[{component}]: {actual} != {expected}");
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFlatSlotOfHalves_IsAFlatInput(bool high)
+    {
+        // FLAT_SHADE: P10 and P20 are zero, so no vertex values are needed.
+        uint[] words =
+        [
+            .. Vop3Interp(OpP1llF16, 4, 0, 0, V0, high: high), .. Vop3Interp(OpP2F16, 4, 0, 0, V1, V4, high: high),
+            Vop1(OpCvtF32F16, 5, V4), .. ExportAndEnd(5, 5, 5, 5),
+        ];
+        var shader = Compile(words, PerspCenter, cntl: [0x400], supportsPerVertex: false);
+
+        Assert.False(shader.UsesPerVertexInputs);
+        Assert.Contains($"{(high ? "uint4" : "float4")} attr0 [[user(locn0), flat]];", shader.Source, StringComparison.Ordinal);
         AssertCompiles(shader);
     }
 

@@ -94,6 +94,26 @@ internal static partial class CorpusCommand
                 return true;
             }
 
+            // The same for a record taken with flat inputs, where no primitive shader could carry the values.
+            if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_MANUAL_INTERP") == "1" &&
+                request is { Stage: SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel, PixelManualInterpolation: false } &&
+                record.Options is { } flatOptions)
+            {
+                if (SharpEmu.ShaderCompiler.Gen5ManualInterpolation.Analyze(request.Program, request.PixelInputCntl?.ToArray() ?? [],
+                    request.PixelCustomInterpolationMask, request.PixelInputAddress, out var noPlan) is not null)
+                {
+                    flatOptions.ManualInterpolation = true;
+                    if (!ShaderCorpus.TryBuildRequest(record, out request, out error) || request is null)
+                    {
+                        return false;
+                    }
+                }
+                else if (noPlan != "no per-vertex input")
+                {
+                    Console.WriteLine($"no host interpolants for {Path.GetFileNameWithoutExtension(file)}: {noPlan}");
+                }
+            }
+
             if (!Gen5MslTranslator.TryCompileProgram(request, out var shader, out error))
             {
                 return false;

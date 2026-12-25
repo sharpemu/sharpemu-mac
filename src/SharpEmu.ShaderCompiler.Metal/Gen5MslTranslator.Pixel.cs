@@ -1426,7 +1426,7 @@ public static partial class Gen5MslTranslator
             var destination = instruction.Destinations[0].Value;
             var sharesVertices = _perVertexSourcedAttributes.TryGetValue(interpolation.Attribute, out var flatSource);
             if (_defaultPixelAttributes.Contains(interpolation.Attribute) ||
-                _perVertexAttributes.Contains(interpolation.Attribute) || IsFlatPackedAttribute(interpolation.Attribute) ||
+                _perVertexAttributes.Contains(interpolation.Attribute) || IsFlatHalfAttribute(interpolation.Attribute) ||
                 (sharesVertices && !flatSource))
             {
                 return TryEmitInterpolationParameter(instruction, interpolation, destination, out error);
@@ -1438,8 +1438,13 @@ public static partial class Gen5MslTranslator
                 : $"{PixelInputField(interpolation.Attribute)}[{interpolation.Channel}]";
             if (IsManuallyInterpolated(interpolation.Attribute))
             {
-                // Only feeds a hand interpolation whose result the host's replaces.
-                StoreVector(destination, AsUInt(channel));
+                // Only feeds a hand interpolation whose result the host's replaces. That of V_INTERP_P2_F16 goes beside
+                // the register's other half, which stays as it is.
+                if (instruction.Opcode != "VInterpP2F16")
+                {
+                    StoreVector(destination, AsUInt(channel));
+                }
+
                 return true;
             }
 
