@@ -400,6 +400,12 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_LABELLED_FLOW=0 leaves them to the dispatcher again; =always writes every program this way.</summary>
     public Gen5MslLabelledFlow LabelledFlow { get; init; } = Gen5MslLabelledFlow.AsLastResort;
 
+    /// <summary>A program with at least this many bindless heap accesses calls functions for the record lookup, the
+    /// element's mark and a load's three numeric classes (Gen5MslTranslator.HeapHelpers.cs) instead of repeating that code
+    /// at every access, which Metal compiles in a fraction of the time. Below it the program is emitted as before.
+    /// SHARPEMU_MSL_HEAP_HELPERS=N sets it; 0 never calls them.</summary>
+    public int HeapHelperThreshold { get; init; } = 32;
+
     public static Gen5MslCodegenOptions FromEnvironment { get; } = new(
         StructuredControlFlow: Environment.GetEnvironmentVariable("SHARPEMU_MSL_STRUCTURED") != "0",
         RegisterAllocation: Environment.GetEnvironmentVariable("SHARPEMU_MSL_REGALLOC") != "0",
@@ -465,6 +471,8 @@ public sealed record Gen5MslCodegenOptions(
         HalfLocalWaveLoops = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_LOOPS") != "0",
         IndexedImageCandidates = Environment.GetEnvironmentVariable("SHARPEMU_MSL_INDEXED_CANDIDATES") != "0",
         SharedCallBodies = Environment.GetEnvironmentVariable("SHARPEMU_METAL_SHARED_CALL_BODIES") != "0",
+        HeapHelperThreshold = int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_MSL_HEAP_HELPERS"), out var heapHelpers)
+            ? Math.Max(heapHelpers, 0) : 32,
         LabelledFlow = Environment.GetEnvironmentVariable("SHARPEMU_MSL_LABELLED_FLOW") switch
         {
             "0" => Gen5MslLabelledFlow.Never,
