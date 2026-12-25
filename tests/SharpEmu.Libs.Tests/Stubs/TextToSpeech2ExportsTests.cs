@@ -7,6 +7,7 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Stubs;
 
+[Collection("TextToSpeech2State")]
 public sealed class TextToSpeech2ExportsTests : IDisposable
 {
     private const ulong MemoryBase = 0x1_0000_0000;
