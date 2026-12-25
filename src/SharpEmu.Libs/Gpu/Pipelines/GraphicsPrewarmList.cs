@@ -455,6 +455,8 @@ public sealed class GraphicsPrewarmList : IDisposable
         (type == typeof(ShaderProgramInfo) &&
             property is nameof(ShaderProgramInfo.HeapImageArrays) or nameof(ShaderProgramInfo.RecordTableSources)
                 or nameof(ShaderProgramInfo.DeviceAddressHandleCount) or nameof(ShaderProgramInfo.DeviceWritesOnlyThroughTables)) ||
+        // Null in a record from before it was kept, which is then planned without the heap, as it was.
+        (type == typeof(ShaderCorpusHostFlags) && property == nameof(ShaderCorpusHostFlags.BindlessHeap)) ||
         // A frontend's own counter of the textures it prepared; no translation reads it.
         (type == typeof(IShaderFrontend) && property == nameof(IShaderFrontend.PreparedTextureVersion));
 
