@@ -419,8 +419,6 @@ its subscribers reset what depends on it there:
 | `SHARPEMU_METAL_V2_DRAW_BUFFER_REPLAY` | `0`, `1` | None needed: asked per draw, and a draw bound either way seals the same state for the next one. |
 | `SHARPEMU_DIRECT_DRAWS` | `0`, `1`, `verify` | Every recipe is dropped, so each arm of a comparison makes its own. On Vulkan it is read at start only. |
 | `SHARPEMU_METAL_V2_INDIRECT_MESHLETS` | `0`, `1` | None needed: decided when a launch is written, and a launch lasts for its render pass. |
-| `SHARPEMU_IDLE_NAP_LENGTH_US` | microseconds | None needed: read at each nap of a guest job worker (`IdleNapExports`). `0` (default) keeps the length the title's patch asks for. |
-| `SHARPEMU_IDLE_NAP_SPIN_US` | microseconds | None needed: how long a worker whose patch asks for a nap goes on spinning first, read at each nap. `0` (default) naps at once. |
 | `SHARPEMU_FRAME_THREAD_POLICY` | `realtime` (the default), `timeshare` (`qos` at start only) | Set on the GPU worker and the program resolver at once (`HostFrameThreads`). A thread that has left its QoS class cannot return to it, so a schedule compares `realtime` with `timeshare` at the same priority. |
 | `SHARPEMU_SHADER_PRECOMPILE_YIELD` | `0`, `1` | None needed: read before each planned unit of the background shader precompile. |
 | `SHARPEMU_ACM_REVERB_THREAD` | `0`, `1` | None needed: read at each job call. A job staged before the switch still runs with its batch. |
