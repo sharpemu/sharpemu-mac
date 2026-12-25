@@ -21,13 +21,13 @@ public sealed class GuestBreakSitesTests
     {
         for (var trap = 1; trap < GuestBreakSites.MaxTrapsPerWindow; trap++)
         {
-            Assert.False(_sites.Record(Helper, Caller, At(trap * 0.0001)).Stuck);
+            Assert.False(_sites.Record(Helper, Caller, At(trap * 0.0001), 0).Stuck);
         }
 
-        var last = _sites.Record(Helper, Caller, At(0.5));
+        var last = _sites.Record(Helper, Caller, At(0.5), 0);
         Assert.True(last.Stuck);
         Assert.Equal(GuestBreakSites.MaxTrapsPerWindow, last.Count);
-        Assert.True(_sites.Record(Helper, Caller, At(3600)).Stuck);
+        Assert.True(_sites.Record(Helper, Caller, At(3600), 0).Stuck);
     }
 
     // One failed check per frame at 60 fps for ten minutes: the game still runs.
@@ -36,10 +36,42 @@ public sealed class GuestBreakSitesTests
     {
         for (var frame = 0; frame < 36_000; frame++)
         {
-            var trap = _sites.Record(Helper, Caller, At(frame / 60.0));
+            var trap = _sites.Record(Helper, Caller, At(frame / 60.0), 0);
             Assert.False(trap.Stuck);
             Assert.Equal(frame + 1, trap.Count);
         }
+    }
+
+    // A failed check for each of 100 objects in every frame: the game still runs.
+    [Fact]
+    public void ABreakForEveryObjectOfAFrameIsNotStuckWhileFramesAreShown()
+    {
+        for (var trap = 0; trap < 120_000; trap++)
+        {
+            Assert.False(_sites.Record(Helper, Caller, At(trap / 6000.0), trap / 100).Stuck);
+        }
+
+        // The frames stop, and the check goes on. A new window may begin on the way.
+        var stuck = false;
+        for (var trap = 0; trap <= 2 * GuestBreakSites.MaxTrapsPerWindow && !stuck; trap++)
+        {
+            stuck = _sites.Record(Helper, Caller, At(20 + trap / 6000.0), 1200).Stuck;
+        }
+
+        Assert.True(stuck);
+    }
+
+    // Another thread keeps the picture up while this one is in an endless loop.
+    [Fact]
+    public void ABreakThatRepeatsWithoutPauseIsStuckEvenWhileFramesAreShown()
+    {
+        var traps = 0;
+        while (!_sites.Record(Helper, Caller, At(traps / 100_000.0), traps / 1666).Stuck)
+        {
+            Assert.True(++traps < GuestBreakSites.MaxTrapsPerWindowWithFrames);
+        }
+
+        Assert.Equal(GuestBreakSites.MaxTrapsPerWindowWithFrames - 1, traps);
     }
 
     // All asserts of a game run one helper: each check counts for itself.
@@ -50,7 +82,7 @@ public sealed class GuestBreakSitesTests
         {
             for (var trap = 1; trap < GuestBreakSites.MaxTrapsPerWindow; trap++)
             {
-                var result = _sites.Record(Helper, Caller + check * 0x10, At(1));
+                var result = _sites.Record(Helper, Caller + check * 0x10, At(1), 0);
                 Assert.False(result.Stuck);
                 Assert.Equal((int)check + 1, result.SiteNumber);
             }
@@ -63,7 +95,7 @@ public sealed class GuestBreakSitesTests
         var stuck = false;
         for (var trap = 0UL; trap < GuestBreakSites.MaxSites + GuestBreakSites.MaxTrapsPerWindow && !stuck; trap++)
         {
-            stuck = _sites.Record(Helper, 0x7_0000_0000 + trap * 8, At(1)).Stuck;
+            stuck = _sites.Record(Helper, 0x7_0000_0000 + trap * 8, At(1), 0).Stuck;
         }
 
         Assert.True(stuck);
@@ -92,6 +124,26 @@ public sealed class GuestBreakSitesTests
         Assert.Equal(4, log.Snapshot().Length);
     }
 
+    // The same poll on many threads is one call that fails, not one for each thread.
+    [Fact]
+    public void FailedImports_CountTheSameCallOfEveryThreadOnce()
+    {
+        var log = new FailedImportLog();
+        log.Record("cause", -1, 0x100, 0, 0, 0, 0, 0, 0);
+        for (var index = 0; index < 8; index++)
+        {
+            var thread = new Thread(() =>
+            {
+                log.Record("poll a", -2, 0x200, 0, 0, 0, 0, 0, 0);
+                log.Record("poll b", -2, 0x300, 0, 0, 0, 0, 0, 0);
+            });
+            thread.Start();
+            thread.Join();
+        }
+
+        Assert.Equal([("cause", 1L), ("poll a", 8L), ("poll b", 8L)], log.Snapshot().Select(entry => (entry.Nid, entry.Count)));
+    }
+
     [Fact]
     public void FailedImports_DropTheOldestWhenFull()
     {
@@ -103,7 +155,7 @@ public sealed class GuestBreakSitesTests
 
         var entries = log.Snapshot();
         Assert.Equal(Enumerable.Range(5, FailedImportLog.Capacity).Select(call => $"import {call}"), entries.Select(entry => entry.Nid));
-        Assert.Equal(["import 35", "import 36"], log.Snapshot(2).Select(entry => entry.Nid));
+        Assert.Equal([$"import {FailedImportLog.Capacity + 3}", $"import {FailedImportLog.Capacity + 4}"], log.Snapshot(2).Select(entry => entry.Nid));
         log.Clear();
         Assert.Empty(log.Snapshot());
     }

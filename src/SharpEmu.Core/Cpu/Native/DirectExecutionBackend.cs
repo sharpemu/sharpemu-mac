@@ -1644,10 +1644,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 				_schedulerBeforeProcess = null;
 			}
 			// Next to the result, because the lines of the single calls are lost when a log is cut to its end.
-			if (_unresolvedImports.Summarize() is { } unresolvedImports)
-			{
-				Console.Error.WriteLine("[LOADER][WARN] " + unresolvedImports);
-			}
+			ReportUnresolvedImports();
 			Console.Error.WriteLine("[LOADER][INFO] === Execute END (LastError: " + (LastError ?? "null") + ") ===");
 		}
 	}
@@ -1682,6 +1679,14 @@ public sealed unsafe partial class DirectExecutionBackend :
 		return false;
 	}
 
+	private void ReportUnresolvedImports()
+	{
+		if (_unresolvedImports.TakeSummary() is { } unresolvedImports)
+		{
+			Console.Error.WriteLine("[LOADER][WARN] " + unresolvedImports);
+		}
+	}
+
 	internal void RequestHostShutdown(string reason)
 	{
 		var requestedReason = string.IsNullOrWhiteSpace(reason)
@@ -1693,6 +1698,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 		Volatile.Write(ref _forcedGuestExit, true);
 		Console.Error.WriteLine($"[LOADER][INFO] {Volatile.Read(ref _hostShutdownReason)}");
 		// Process exit can bypass disposal; finish the retained trace before returning to the caller.
+		ReportUnresolvedImports();
 		WriteGuestFlowTraces();
 		DsTrace.Shutdown();
 	}

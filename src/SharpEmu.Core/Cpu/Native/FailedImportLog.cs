@@ -3,7 +3,7 @@
 
 namespace SharpEmu.Core.Cpu.Native;
 
-/// <summary>One import call that returned an error to the game, with the call that is newest among equal ones.</summary>
+/// <summary>One import call that returned an error to the game, with the thread and arguments of the newest among equal ones.</summary>
 internal readonly record struct FailedImport(
     string Nid,
     int Result,
@@ -21,11 +21,11 @@ internal readonly record struct FailedImport(
 /// <summary>
 /// The last imports that failed, with their arguments. A game that gives up (assert, abort) does so after a result it
 /// did not expect, so a report of the end needs them. The same call failing again only counts up, so a poll that fails
-/// every frame does not push the others out.
+/// every frame, on however many threads, takes one entry.
 /// </summary>
 internal sealed class FailedImportLog
 {
-    internal const int Capacity = 32;
+    internal const int Capacity = 64;
 
     // A report runs in a fault handler: it must come out even if a stopped thread holds the lock.
     private static readonly TimeSpan SnapshotTimeout = TimeSpan.FromMilliseconds(100);
@@ -45,7 +45,7 @@ internal sealed class FailedImportLog
             for (var index = 0; index < _count; index++)
             {
                 ref readonly var entry = ref _entries[index];
-                if (entry.ReturnRip == returnRip && entry.Result == result && entry.ManagedThreadId == thread &&
+                if (entry.ReturnRip == returnRip && entry.Result == result &&
                     string.Equals(entry.Nid, nid, StringComparison.Ordinal))
                 {
                     slot = index;

@@ -9,11 +9,13 @@ namespace SharpEmu.Core.Cpu.Native;
 /// Counts the guest's own breaks (`int 0x41`, what the SDK's assert macros end in) per place. A place is the
 /// instruction and the function that called it, because a game's asserts usually share one helper. A game that skips
 /// past a break now and then keeps running; one that comes back to the same break thousands of times within seconds
-/// waits for something that will not happen, and is told apart here.
+/// waits for something that will not happen, and is told apart here. A game that shows new frames meanwhile may only
+/// check something for each of its objects, so there the limit is far higher.
 /// </summary>
 internal sealed class GuestBreakSites
 {
     internal const int MaxTrapsPerWindow = 4096;
+    internal const int MaxTrapsPerWindowWithFrames = 262_144;
     internal const int MaxSites = 256;
     internal static readonly TimeSpan Window = TimeSpan.FromSeconds(10);
 
@@ -25,7 +27,8 @@ internal sealed class GuestBreakSites
     /// <param name="Elapsed">Time since the current window of this place began.</param>
     internal readonly record struct Trap(long Count, int SiteNumber, bool Stuck, TimeSpan Elapsed);
 
-    internal Trap Record(ulong rip, ulong caller, long timestamp)
+    /// <param name="frames">Frames the game has shown so far.</param>
+    internal Trap Record(ulong rip, ulong caller, long timestamp, long frames)
     {
         lock (_sites)
         {
@@ -41,7 +44,7 @@ internal sealed class GuestBreakSites
 
                 if (!_sites.TryGetValue(key, out site))
                 {
-                    _sites[key] = site = new Site { Number = _sites.Count + 1, WindowStart = timestamp };
+                    _sites[key] = site = new Site { Number = _sites.Count + 1, WindowStart = timestamp, FrameStart = frames };
                 }
             }
 
@@ -51,11 +54,19 @@ internal sealed class GuestBreakSites
             {
                 site.WindowStart = timestamp;
                 site.WindowCount = 0;
+                site.FrameStart = frames;
+                site.CountAtFrame = 0;
                 elapsed = TimeSpan.Zero;
             }
 
             site.WindowCount++;
-            site.Stuck |= site.WindowCount >= MaxTrapsPerWindow;
+            if (frames != site.FrameStart)
+            {
+                site.FrameStart = frames;
+                site.CountAtFrame = site.WindowCount;
+            }
+
+            site.Stuck |= site.WindowCount - site.CountAtFrame >= MaxTrapsPerWindow || site.WindowCount >= MaxTrapsPerWindowWithFrames;
             return new Trap(site.Count, site.Number, site.Stuck, elapsed);
         }
     }
@@ -74,6 +85,8 @@ internal sealed class GuestBreakSites
         public long Count;
         public long WindowStart;
         public int WindowCount;
+        public long FrameStart;
+        public int CountAtFrame;
         public bool Stuck;
     }
 }

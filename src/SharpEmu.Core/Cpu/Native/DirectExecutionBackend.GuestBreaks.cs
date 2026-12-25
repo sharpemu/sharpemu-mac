@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using SharpEmu.HLE;
+using SharpEmu.Libs.VideoOut;
 
 namespace SharpEmu.Core.Cpu.Native;
 
@@ -18,7 +19,7 @@ public sealed partial class DirectExecutionBackend
 	private const byte GuestBreakVector = 0x41;
 	private const int MaxReportedGuestBreakSites = 16;
 	private const int MaxGuestBreakFrames = 12;
-	private const int MaxReportedFailedImports = 16;
+	private const int MaxReportedFailedImports = 32;
 	private const int MaxReportedRecentImports = 12;
 
 	private readonly GuestBreakSites _guestBreaks = new();
@@ -53,7 +54,7 @@ public sealed partial class DirectExecutionBackend
 		}
 
 		var rbp = ReadCtxU64(contextRecord, 160);
-		var trap = _guestBreaks.Record(rip, ReadGuestReturnAddress(rbp), Stopwatch.GetTimestamp());
+		var trap = _guestBreaks.Record(rip, ReadGuestReturnAddress(rbp), Stopwatch.GetTimestamp(), VideoOutExports.CompletedFlips);
 		if (trap.Stuck && !_ignoreGuestInt41WithoutLimit)
 		{
 			Console.Error.WriteLine(

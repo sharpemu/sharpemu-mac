@@ -19,6 +19,7 @@ internal sealed class UnresolvedImportLog
     private const int MaxSummaryImports = 40;
 
     private readonly ConcurrentDictionary<string, Import> _imports = new(StringComparer.Ordinal);
+    private int _summaryTaken;
 
     private sealed class Import(string nid)
     {
@@ -74,7 +75,17 @@ internal sealed class UnresolvedImportLog
         return text.ToString();
     }
 
-    public void Clear() => _imports.Clear();
+    /// <summary>
+    /// <see cref="Summarize"/> for the first caller after a <see cref="Clear"/>, null for the others: a run that is told
+    /// to stop may never return, and one that does return has said it already.
+    /// </summary>
+    public string? TakeSummary() => Interlocked.Exchange(ref _summaryTaken, 1) == 0 ? Summarize() : null;
+
+    public void Clear()
+    {
+        _imports.Clear();
+        Volatile.Write(ref _summaryTaken, 0);
+    }
 
     private static bool IsPowerOfTen(long value)
     {

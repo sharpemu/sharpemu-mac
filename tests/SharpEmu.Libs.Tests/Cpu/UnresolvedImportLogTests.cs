@@ -74,4 +74,18 @@ public sealed class UnresolvedImportLogTests
         Assert.DoesNotContain("(id40)", summary);
         Assert.EndsWith(" and 3 more", summary);
     }
+
+    // A stopped run says it when it is told to stop, because it may never return; the return does not repeat it.
+    [Fact]
+    public void TheSummaryIsTakenOnceForEachRun()
+    {
+        var log = new UnresolvedImportLog();
+        log.Record("first", out _, out _);
+        Assert.NotNull(log.TakeSummary());
+        Assert.Null(log.TakeSummary());
+
+        log.Clear();
+        log.Record("second", out _, out _);
+        Assert.Contains("second", log.TakeSummary());
+    }
 }
