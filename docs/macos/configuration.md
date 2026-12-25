@@ -187,6 +187,8 @@ undoes an optimization to isolate a miscompile:
 | Variable | Default | `0` (or the shown value) does this |
 | --- | --- | --- |
 | `SHARPEMU_MSL_STRUCTURED` | on | Emits a program counter dispatcher instead of structured control flow. |
+| `SHARPEMU_MSL_LABELLED_FLOW` | on | Leaves the programs the structured emitter gives up on to the program counter dispatcher again, instead of writing them with labelled breaks. A large one then takes Metal many times as long to compile. `always` writes every program with labelled breaks. |
+| `SHARPEMU_MSL_HEAP_HELPERS` | `32` | Never calls shared functions for bindless heap accesses. A number sets how many accesses a program needs before it calls them instead of repeating their code. |
 | `SHARPEMU_MSL_REGALLOC` | on | Declares both full guest register files. |
 | `SHARPEMU_MSL_REGINIT` | off | `1` zero-fills every declared register. |
 | `SHARPEMU_MSL_EXECGUARD` | on | Keeps every per-lane EXEC guard. |
