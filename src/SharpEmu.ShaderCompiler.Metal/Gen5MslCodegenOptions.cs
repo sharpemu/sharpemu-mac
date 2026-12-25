@@ -393,7 +393,7 @@ public sealed record Gen5MslCodegenOptions(
 
     /// <summary>An image access over many indirect candidates of one class and form reads its
     /// texture by a runtime element of the class array instead of one case per candidate
-    /// (Gen5MslTranslator.Resources.cs, TryIndexImageCandidates). SHARPEMU_MSL_INDEXED_CANDIDATES=0
+    /// (Gen5MslTranslator.Resources.cs, TryGroupImageCandidates). SHARPEMU_MSL_INDEXED_CANDIDATES=0
     /// keeps the cases.</summary>
     public bool IndexedImageCandidates { get; init; } = true;
 

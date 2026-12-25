@@ -66,6 +66,12 @@ internal static partial class CorpusCommand
         {
             var record = ShaderCorpus.Load(file);
 
+            // SHARPEMU_CORPUS_BINDLESS=1: a record that does not say whether its host had the bindless heap had it.
+            if (record.Host.BindlessHeap is null && Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_BINDLESS") == "1")
+            {
+                record = record with { Host = record.Host with { BindlessHeap = true } };
+            }
+
             // SHARPEMU_CORPUS_MANUAL_INTERP=1: a pixel record taken on the mesh path (its per-vertex values from the
             // primitives) is translated with host interpolants instead, as the hybrid path would now pair it, so a
             // plan the analysis newly finds is translated and compiled before a game reaches it.

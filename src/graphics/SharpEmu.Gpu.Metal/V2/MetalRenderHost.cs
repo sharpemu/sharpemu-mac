@@ -342,7 +342,7 @@ internal sealed partial class MetalRenderHost :
 
     // An argument buffer of tier 2 (every Apple GPU: MTLDevice.argumentBuffersSupport) indexes its texture arrays with a
     // value that differs between lanes, so the translator may read an indirect candidate's texture through one runtime
-    // element instead of one case per candidate (Gen5MslTranslator.Resources.cs, TryIndexImageCandidates; checked on an
+    // element instead of one case per candidate (Gen5MslTranslator.Resources.cs, TryGroupImageCandidates; checked on an
     // M4 by MetalNonUniformTextureIndexTests). The prewarm asks the same answer of the system device.
     internal static bool PrewarmNonUniformSampledImageIndexing => ArgumentBuffersTier2.Value;
 

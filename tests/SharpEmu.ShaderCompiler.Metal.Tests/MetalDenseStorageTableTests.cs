@@ -170,6 +170,56 @@ public sealed partial class MetalDenseStorageTableTests(ITestOutputHelper output
         }
     }
 
+    // Entries of another form (here the flag of a compare the shader does itself, which a store ignores) keep the rest of
+    // the table on one runtime element: every form with enough entries has one store, the others a case per entry. Every
+    // wave still stores to the image its own key names, narrowed to that image's width.
+    [Theory]
+    [InlineData("the last", 2)]
+    [InlineData("the first", 2)]
+    [InlineData("a run in the middle", 2)]
+    [InlineData("four apart", 5)]
+    [InlineData("every third", 2)]
+    public void EntriesOfAnotherFormLeaveTheRestIndexed(string which, int writes)
+    {
+        bool Odd(int entry) => which switch
+        {
+            "the last" => entry == Entries - 1,
+            "the first" => entry == 0,
+            "a run in the middle" => entry is >= 9 and < 19,
+            "four apart" => entry is 4 or 9 or 14 or 19,
+            _ => entry % 3 == 0,
+        };
+        static uint FormatOf(int entry) => entry % 2 == 0 ? Format32Uint : Format8Uint;
+        var materialized = Materialize(true, FormatOf);
+        var images = materialized.Request.Resources.Info.Images;
+        var candidates = images[0].IndirectResources;
+        for (var entry = 0; entry < Entries; entry++)
+        {
+            if (Odd(entry))
+            {
+                images[(int)candidates[entry]].EmulatedCompareFunction = RuntimeDepthCompare.SamplerFunction;
+            }
+        }
+
+        Assert.True(Gen5MslTranslator.TryCompileProgram(materialized.Request, out var shader, out var error), error);
+        Assert.Equal(writes, Writes().Count(shader!.Source));
+        var stored = Dispatch(materialized, static entry => entry % 2 == 0 ? (53u, 4) : (13u, 1), out var ran);
+        if (!ran)
+        {
+            return;
+        }
+
+        for (var wave = 0; wave < Entries; wave++)
+        {
+            var entry = KeyOf(wave);
+            for (var lane = 0; lane < WaveLanes; lane++)
+            {
+                var expected = IsNull(entry) ? 0u : (uint)(wave * WaveLanes + lane + 1) & (entry % 2 == 0 ? uint.MaxValue : 0xFFu);
+                Assert.True(expected == stored[entry][lane], $"entry {entry} (wave {wave}) lane {lane}: {expected} != {stored[entry][lane]}");
+            }
+        }
+    }
+
     // A key that lies between two entries, or outside the table on either side, names entry 0.
     [Theory]
     [InlineData(16u)]

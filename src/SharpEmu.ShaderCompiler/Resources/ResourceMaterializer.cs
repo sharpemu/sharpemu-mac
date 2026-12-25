@@ -3458,7 +3458,7 @@ public static partial class ResourceMaterializer
 
         var limit = ShaderResourceInfo.IndirectImageCandidateLimit(plan.BindlessHeap);
         // A table of IndexedTableCandidates or more is read through one indexed access (the MSL translator's
-        // ImageCandidateGroups), whose code does not grow with the table, so it starts at LargeTableCandidates instead of
+        // TryGroupImageCandidates), whose code does not grow with the table, so it starts at LargeTableCandidates instead of
         // growing through every power of two, each size a program of its own (a 20-40 s compile for one title's
         // lighting programs, five sizes on the way to 64). A smaller table keeps its short case chain.
         var minimum = table.Descriptors.Count >= IndexedTableCandidates ? Math.Min(LargeTableCandidates, limit) : MinIndirectTableCandidates;
