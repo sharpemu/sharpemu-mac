@@ -232,4 +232,59 @@ public sealed class MetalSuperResolutionChoiceTests
         };
         Assert.Equal(mode, MetalSuperResolution.SpatialProcessingMode(format, hdr));
     }
+
+    // PS5-mode upscaling: the scaler stops at the plan's output when the request is the plan's, on both axes.
+    [Theory]
+    [InlineData(1280u, 720u, 3840u, 2160u, 1920u, 1080u)]
+    [InlineData(1920u, 1080u, 3840u, 2160u, 1920u, 1080u)] // DLAA: no upscale before the expansion
+    [InlineData(2560u, 1440u, 3840u, 2160u, 3840u, 2160u)] // renders above the plan's output: not the plan's request
+    [InlineData(1280u, 720u, 1920u, 1080u, 1920u, 1080u)]  // the game outputs the display size itself
+    [InlineData(960u, 540u, 3840u, 1080u, 3840u, 1080u)]   // larger on one axis only
+    public void ARequestOfThePlanIsScaledToThePlansOutput(
+        uint renderWidth, uint renderHeight, uint outputWidth, uint outputHeight, uint scaledWidth, uint scaledHeight)
+    {
+        var dispatch = Dispatch(block =>
+        {
+            UInt(block, 0xF0, renderWidth);
+            UInt(block, 0xF4, renderHeight);
+        });
+        var plan = new SuperResolutionPlan(1280, 720, 1920, 1080);
+        var frame = MetalSuperResolutionFrame.Describe(dispatch, 3840, 2160, outputWidth, outputHeight, plan: plan);
+        Assert.Equal((outputWidth, outputHeight), (frame.OutputWidth, frame.OutputHeight));
+        Assert.Equal((scaledWidth, scaledHeight), (frame.ScaledWidth, frame.ScaledHeight));
+        Assert.Equal((scaledWidth, scaledHeight) != (outputWidth, outputHeight), frame.Expands);
+
+        var unplanned = MetalSuperResolutionFrame.Describe(dispatch, 3840, 2160, outputWidth, outputHeight);
+        Assert.Equal((outputWidth, outputHeight), (unplanned.ScaledWidth, unplanned.ScaledHeight));
+        Assert.False(unplanned.Expands);
+    }
+
+    [Fact]
+    public void ThePlansOutputDecidesTheScaleRangeAndTheScalersInputSize()
+    {
+        var dispatch = Dispatch(block =>
+        {
+            UInt(block, 0xF0, 1280);
+            UInt(block, 0xF4, 720);
+        });
+        MetalSuperResolutionFrame Describe(uint colorWidth, uint colorHeight, SuperResolutionPlan? plan) =>
+            MetalSuperResolutionFrame.Describe(dispatch, colorWidth, colorHeight, 3840, 2160, plan: plan);
+        MetalSuperResolutionFrame WithInputs(MetalSuperResolutionFrame frame) => new()
+        {
+            Depth = 1, Motion = 2, RenderWidth = frame.RenderWidth, RenderHeight = frame.RenderHeight,
+            OutputWidth = frame.OutputWidth, OutputHeight = frame.OutputHeight, ScaledWidth = frame.ScaledWidth, ScaledHeight = frame.ScaledHeight,
+        };
+        var plan = new SuperResolutionPlan(1280, 720, 1920, 1080);
+
+        // 1280 to 3840 is 3x, to the plan's 1920 1.5x.
+        Assert.Equal((MetalSuperResolutionPath.Spatial, MetalSuperResolutionReason.ScaleOutOfRange), MetalSuperResolution.Choose(
+            WithInputs(Describe(3840, 2160, null)), SuperResolutionBackend.MetalFxTemporal, true, true, (1f, 2f)));
+        Assert.Equal((MetalSuperResolutionPath.Temporal, MetalSuperResolutionReason.None), MetalSuperResolution.Choose(
+            WithInputs(Describe(3840, 2160, plan)), SuperResolutionBackend.MetalFxTemporal, true, true, (1f, 2f)));
+
+        // A full-size colour image is staged into textures no larger than the scaler's output, a small one as it is.
+        Assert.Equal((1920u, 1080u), MetalSuperResolution.ScalerInputSize(Describe(3840, 2160, plan)));
+        Assert.Equal((1280u, 720u), MetalSuperResolution.ScalerInputSize(Describe(1280, 720, plan)));
+        Assert.Equal((3840u, 2160u), MetalSuperResolution.ScalerInputSize(Describe(3840, 2160, null)));
+    }
 }

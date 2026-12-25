@@ -13,6 +13,7 @@ using SharpEmu.Core.Memory;
 using SharpEmu.Core.Patches;
 using SharpEmu.HLE;
 using SharpEmu.HLE.Host;
+using SharpEmu.Libs.VideoOut.Upscaling;
 
 namespace SharpEmu.Core.Loader;
 
@@ -222,7 +223,10 @@ public sealed class SelfLoader : ISelfLoader
         if (clearVirtualMemory)
         {
             _activePatches = _patchRepository.LoadActive(applicationInfo.TitleId, applicationInfo.Version,
-                message => Console.Error.WriteLine($"[PATCH][WARN] {message}"));
+                message => Console.Error.WriteLine($"[PATCH][WARN] {message}"),
+                SuperResolutionSettings.Quality is { } quality
+                    ? (width, height) => SuperResolutionSettings.CreatePlan(quality, width, height)
+                    : null);
             SharpEmu.Libs.Kernel.KernelMemoryCompatExports.ResetBackingMappings(virtualMemory as IGuestBackedSpace);
             virtualMemory.Clear();
             _nextTlsModuleId = 1;

@@ -36,6 +36,10 @@ internal static class WindowsExecutionStubs
     [DllImport("kernel32.dll", EntryPoint = "GetCurrentThread")]
     internal static extern nint GetCurrentThread();
 
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool QueryThreadCycleTime(nint hThread, out ulong cycles);
+
     [DllImport("kernel32.dll", EntryPoint = "SetThreadAffinityMask", SetLastError = true)]
     internal static extern nuint SetThreadAffinityMask(nint hThread, nuint dwThreadAffinityMask);
 

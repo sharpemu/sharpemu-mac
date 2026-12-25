@@ -46,8 +46,10 @@ public static class GpuRemoteProtocol
     /// 23: the GPU process's progress in the application block (read by the guest process's stall watchdog) and
     /// <see cref="GpuSplitQuery.StallReport"/>.
     /// 24: <see cref="CpuWriteRequest.Origin"/> and <see cref="CpuWriteRequest.ThreadId"/> (who writes), and
-    /// <see cref="HandledResponse.Again"/> (a managed write that must be announced again before it lands).</remarks>
-    public const uint Version = 24;
+    /// <see cref="HandledResponse.Again"/> (a managed write that must be announced again before it lands).
+    /// 25: <see cref="SplitStartMessage.UpscalingQuality"/> and the upscaling plan after it (PS5-mode upscaling: the GPU
+    /// process scales to the plan's output, and captures without a Pro console).</remarks>
+    public const uint Version = 25;
 
 }
 

@@ -327,7 +327,7 @@ public static partial class PsmlExports
     public static IPssrCaptureRelay? CaptureRelay { get; set; }
 
     // Public for the host window (F10) and the split's GPU process.
-    public static bool CaptureEnabled => ConsoleHardware.IsPro &&
+    public static bool CaptureEnabled => VideoOut.Upscaling.SuperResolutionSettings.Enabled &&
         Environment.GetEnvironmentVariable("SHARPEMU_PSSR_CAPTURE") == "1";
 
     /// <summary>The split's GPU process: a guest request <see cref="CaptureRelay"/> sent from the guest process.</summary>

@@ -119,6 +119,17 @@ public unsafe interface IDirectExecutionPlatform
     /// context-capture stub; false where it has none.
     /// </summary>
     bool TryReadThreadRegisters(uint threadId, Span<ulong> registers) => false;
+
+    /// <summary>
+    /// CPU cycles a thread opened with <see cref="OpenThreadForContext"/> has used so far, in counts of the time stamp
+    /// counter; false where the host keeps no such count.
+    /// </summary>
+    bool TryReadThreadCycles(nint threadHandle, out ulong cycles)
+    {
+        cycles = 0;
+        return false;
+    }
+
     uint GetThreadId(nint threadHandle);
     bool CloseThreadHandle(nint threadHandle);
 

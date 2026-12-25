@@ -251,13 +251,22 @@ public struct SplitStartMessage
     /// <summary><see cref="GpuSplitConsoleFlags"/>: the console model, fixed before guest code runs.</summary>
     public uint ConsoleFlags;
 
-    public uint Reserved;
+    /// <summary>
+    /// PS5-mode upscaling, chosen before the start (protocol 25): 0 off, else <c>SuperResolutionQuality</c> + 1.
+    /// </summary>
+    public uint UpscalingQuality;
 
     /// <summary>
     /// The guest address of the guest allocator arena's view of the backing, which B replicates;
     /// 0 when the arena is not a view of it (IGuestMemorySharing.SharedArenaAddress).
     /// </summary>
     public ulong ArenaAddress;
+
+    /// <summary>The game's <c>SuperResolutionPlan</c>, made when its image was loaded; all 0 without one (protocol 25).</summary>
+    public uint PlanRenderWidth;
+    public uint PlanRenderHeight;
+    public uint PlanOutputWidth;
+    public uint PlanOutputHeight;
 }
 
 [StructLayout(LayoutKind.Sequential)]

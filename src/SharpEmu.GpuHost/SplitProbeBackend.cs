@@ -13,6 +13,7 @@ using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Pad;
 using SharpEmu.Libs.Psml;
 using SharpEmu.Libs.VideoOut;
+using SharpEmu.Libs.VideoOut.Upscaling;
 using SharpEmu.ShaderCompiler;
 
 namespace SharpEmu.GpuHost;
@@ -164,6 +165,8 @@ internal sealed class SplitProbeBackend : IGuestGpuBackend
                 $"probe result={result} request={request} done={done} present={present} next={next} " +
                 $"buffer={buffer}:0x{info.Address:X} events={events} title={title} read=0x{read:X} " +
                 $"pro={ConsoleHardware.IsPro} capture={PsmlExports.CaptureEnabled} " +
+                $"upscaling={SuperResolutionSettings.Quality}:{SuperResolutionSettings.Plan?.RenderWidth}x{SuperResolutionSettings.Plan?.RenderHeight}->" +
+                $"{SuperResolutionSettings.Plan?.OutputWidth}x{SuperResolutionSettings.Plan?.OutputHeight} " +
                 $"allocated={allocated} held_done={heldDone} posted={posted} posted_request={postedRequest} released_done={releasedDone} " +
                 $"agc_safe_before={agcSafeBefore} agc_found={agcFound} agc_released={agcReleased}:{agcFlip.Handle}/{agcFlip.Index}/" +
                 $"{agcFlip.Mode}/{agcFlip.Arg} agc_order={agcOrder} agc_held={agcHeld} agc_older_safe={agcOlderSafe}"));

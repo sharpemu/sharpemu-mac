@@ -138,6 +138,27 @@ public sealed class ScalarValueGraphTests
         Assert.Equal([1u, 1u, 0xFFFFFFFFu, 0xFF0u], result.Dwords);
     }
 
+    [Theory]
+    [InlineData(0u, 0u, 0u, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu)]
+    [InlineData(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu)]
+    [InlineData(0x00018080u, 0u, 0xFFFFFF80u, 0xFFFF8080u, 15u, 47u)]
+    [InlineData(0xFFFE7F7Fu, 0xFFFFFFFFu, 0x7Fu, 0x7F7Fu, 15u, 47u)]
+    [InlineData(0x80000000u, 0xFFFF0000u, 0u, 0u, 1u, 16u)]
+    public void SignExtendAndSignedFindFirstBit(uint low, uint high, uint fromByte, uint fromShort, uint signBit, uint signBit64)
+    {
+        var program = Program(
+            Sop1(0, "SSextI32I8", 4, Gen5Operand.Scalar(0)),
+            Sop1(4, "SSextI32I16", 5, Gen5Operand.Scalar(0)),
+            Sop1(8, "SFlbitI32", 6, Gen5Operand.Scalar(0)),
+            Sop1(12, "SFlbitI32I64", 7, Gen5Operand.Scalar(0)),
+            BufferLoad(16, 4),
+            EndProgram(24));
+        var plan = Extract(program, userDataCount: 2);
+
+        Assert.True(RuntimeValueEvaluator.EvaluateDescriptorSource(plan, plan.Info.Buffers[0].Source, Inputs([low, high]), out var result));
+        Assert.Equal([fromByte, fromShort, signBit, signBit64], result.Dwords);
+    }
+
     [Fact]
     public void LowHalfOfConstantWideShiftNeedsOnlyTheLowWord()
     {

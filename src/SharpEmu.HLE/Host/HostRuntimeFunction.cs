@@ -25,4 +25,6 @@ public enum HostRuntimeFunction
     WriteFile,
     FlushFileBuffers,
     GetSystemTimePreciseAsFileTime,
+    CreateWaitableTimer,
+    SetWaitableTimer,
 }
