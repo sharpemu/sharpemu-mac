@@ -221,6 +221,8 @@ public sealed unsafe partial class DirectExecutionBackend
         if (_cpuContext is { } context && DescribeImportAt(context.Rip) is { } import)
             Console.Error.WriteLine($"[LOADER][{level}] Stall entry import: {import}");
 
+        LogGuestThreads(level);
+
         var held = GuestClockHold.PausedFor;
         Console.Error.WriteLine($"[LOADER][{level}] Stall guest clock: " + (held > TimeSpan.Zero
             ? FormattableString.Invariant($"held for {held.TotalSeconds:F1}s (until it runs again no guest sleep, timed wait or audio push returns)")
