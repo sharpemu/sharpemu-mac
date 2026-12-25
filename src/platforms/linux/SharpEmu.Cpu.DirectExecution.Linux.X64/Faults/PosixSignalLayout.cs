@@ -103,7 +103,8 @@ internal static unsafe class PosixSignalLayout
         *(ulong*)(registers + GregsErrOffset);
 
     // Linux sigcontext_64 and glibc REG_TRAPNO agree on this uint64 slot.
-    // Optional first-entry telemetry only; never a recovery classifier.
+    // For telemetry and, together with the error code, to tell a software interrupt from a page fault. Never a
+    // recovery classifier on its own: the recovery of `int 0x41` reads the instruction.
     internal static ulong GetTrapNumber(byte* registers) =>
         *(ulong*)(registers + GregsTrapNumberOffset);
 

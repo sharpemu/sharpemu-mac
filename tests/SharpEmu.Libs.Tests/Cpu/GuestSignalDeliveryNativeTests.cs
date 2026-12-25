@@ -246,7 +246,7 @@ public sealed class GuestSignalDeliveryNativeTests
         return code.ToArray();
     }
 
-    private sealed class SyntheticGuest : IDisposable
+    internal sealed class SyntheticGuest : IDisposable
     {
         private readonly PhysicalVirtualMemory _memory;
         private readonly CpuDispatcher _dispatcher;

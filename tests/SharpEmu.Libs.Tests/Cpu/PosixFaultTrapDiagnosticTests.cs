@@ -67,6 +67,42 @@ public sealed unsafe class PosixFaultTrapDiagnosticTests
         });
     }
 
+    // Trap 13 with an interrupt-gate error code is an `int N` and touches no memory: its error bits say nothing about
+    // an access. The same bits of a page fault (trap 14), or of a protection fault without the gate bit, still do.
+    [Theory]
+    [InlineData(13, 0x20A, 0)] // int 0x41
+    [InlineData(13, 0x212, 0)] // int 0x42
+    [InlineData(13, 0x22A, 0)] // int 0x45
+    [InlineData(14, 0x20A, 1)]
+    [InlineData(14, 6, 1)]
+    [InlineData(14, 0x15, 8)]
+    [InlineData(14, 4, 0)]
+    [InlineData(13, 6, 1)]
+    public void ASoftwareInterruptIsNotReadAsAPageFault(int trap, uint error, int access)
+    {
+        WithTrace(buffer =>
+        {
+            byte* user = stackalloc byte[512];
+            byte* machine = stackalloc byte[1024];
+            byte* signal = stackalloc byte[128];
+            new Span<byte>(user, 512).Clear();
+            new Span<byte>(machine, 1024).Clear();
+            new Span<byte>(signal, 128).Clear();
+#if SHARPEMU_CPU_MACOS_X64
+            *(byte**)(user + 48) = machine;
+            *(ushort*)machine = (ushort)trap;
+            *(uint*)(machine + 4) = error;
+            *(ulong*)(machine + 144) = 0x1234;
+#else
+            *(ulong*)(user + 40 + 152) = error;
+            *(ulong*)(user + 40 + 160) = (ulong)trap;
+            *(ulong*)(user + 40 + 128) = 0x1234;
+#endif
+            Begin(11, (nint)signal, (nint)user);
+            Assert.Equal(access, Assert.Single(buffer.Snapshot()).Access);
+        });
+    }
+
 #if SHARPEMU_CPU_MACOS_X64
     [Theory]
     [InlineData(false)] [InlineData(true)]

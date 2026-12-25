@@ -1083,6 +1083,7 @@ public sealed partial class DirectExecutionBackend
 			if (!dispatchResolved)
 			{
 				LastError = "Missing HLE export for NID: " + importStubEntry.Nid;
+				_failedImports.Record(importStubEntry.Nid, (int)orbisGen2Result, num7, value, value2, num3, num4, num5, num6);
 				if ((importStubEntry.Traits & ImportTraits.Il2CppExceptionDiagnostic) != 0 &&
 					_logIl2CppException &&
 					Interlocked.Increment(ref _il2CppExceptionDiagnosticCount) <= 4)
@@ -1114,6 +1115,10 @@ public sealed partial class DirectExecutionBackend
 			}
 			else if (orbisGen2Result != OrbisGen2Result.ORBIS_GEN2_OK)
 			{
+				if ((int)orbisGen2Result < 0 && (int)orbisGen2Result != importStubEntry.ExpectedBenignResult)
+				{
+					_failedImports.Record(importStubEntry.Nid, (int)orbisGen2Result, num7, value, value2, num3, num4, num5, num6);
+				}
                 if (ShouldLogImportResult(in importStubEntry, orbisGen2Result, out var mutexOccurrence))
 				{
 					Console.Error.WriteLine(
