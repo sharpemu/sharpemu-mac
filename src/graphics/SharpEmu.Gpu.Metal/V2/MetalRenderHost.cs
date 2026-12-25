@@ -229,6 +229,8 @@ internal sealed partial class MetalRenderHost :
 
     nint IMetalImageCacheOwner.Device => _device;
 
+    bool IMetalImageCacheOwner.UsesMetal4 => _queue.IsMetal4;
+
     ulong IMetalImageCacheOwner.CurrentSerial => SubmissionSerial;
 
     public MetalCommandBuffer CommandBuffer => EnsureCommandBuffer();

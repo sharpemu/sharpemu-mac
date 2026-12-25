@@ -260,6 +260,9 @@ internal static partial class MetalV2Native
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_setAssociatedObject")]
     public static partial void SetAssociatedObject(nint obj, nint key, nint value, nuint policy);
 
+    [LibraryImport(ObjCLibrary, EntryPoint = "objc_getAssociatedObject")]
+    public static partial nint GetAssociatedObject(nint obj, nint key);
+
     // A selector taking one NSRange, which the ABI passes as its two words.
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
     public static partial nint SendRange(nint receiver, nint selector, nuint location, nuint length);

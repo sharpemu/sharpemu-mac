@@ -234,6 +234,8 @@ public sealed unsafe partial class MetalCompressibleTargetTests(ITestOutputHelpe
     private sealed class Owner(MetalTransferHarness harness) : IMetalImageCacheOwner
     {
         public nint Device => harness.Device;
+
+        public bool UsesMetal4 => harness.UsesMetal4;
         public ulong CurrentSerial => harness.SubmissionSerial;
         public ulong CompletedSerial => harness.CompletedSerial;
         public bool IsCompletionThread => false;

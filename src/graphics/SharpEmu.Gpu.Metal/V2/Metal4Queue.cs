@@ -76,6 +76,8 @@ internal sealed unsafe class Metal4Queue
 
     public void AddResidencySet(nint set)
     {
+        // Its owner may let go of it before the queue does, which takes it out again at its end.
+        MetalNative.SendVoid(set, Sel.Retain);
         lock (_gate)
         {
             _residencySets.Add(set);
@@ -202,6 +204,31 @@ internal sealed unsafe class Metal4Queue
         drop?.Dispose();
     }
 
+    /// <summary>
+    /// Frees what is only kept because nothing has needed its place yet: objects their owners have let go of, and command
+    /// memory no recording holds. For when the device has run out.
+    /// </summary>
+    public void ReleaseUnused()
+    {
+        Metal4Commands[] idle;
+        lock (_gate)
+        {
+            idle = [.. _idleCommands];
+            _idleCommands.Clear();
+            foreach (var commands in idle)
+            {
+                _commands.Remove(commands);
+            }
+        }
+
+        foreach (var commands in idle)
+        {
+            commands.Dispose();
+        }
+
+        Resources.ReleaseDropped();
+    }
+
     public Metal4ConstantBlock TakeConstantBlock()
     {
         lock (_gate)
@@ -274,6 +301,12 @@ internal sealed unsafe class Metal4Queue
         foreach (var set in _residencySets)
         {
             MetalNative.SendVoid(_queue, Sel.RemoveResidencySet, set);
+            if (_classicQueue != 0)
+            {
+                MetalNative.SendVoid(_classicQueue, Sel.RemoveResidencySet, set);
+            }
+
+            MetalNative.SendVoid(set, Sel.Release);
         }
 
         Resources.Dispose();
@@ -302,6 +335,7 @@ internal sealed unsafe class Metal4Queue
         public static readonly nint Commit = MetalNative.Selector("commit");
         public static readonly nint AddResidencySet = MetalNative.Selector("addResidencySet:");
         public static readonly nint RemoveResidencySet = MetalNative.Selector("removeResidencySet:");
+        public static readonly nint Retain = MetalNative.Selector("retain");
         public static readonly nint Release = MetalNative.Selector("release");
     }
 }

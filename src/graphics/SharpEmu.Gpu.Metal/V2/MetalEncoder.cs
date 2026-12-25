@@ -364,12 +364,6 @@ internal readonly unsafe struct MetalEncoder : IEquatable<MetalEncoder>
         MetalNative.SendFillBuffer(_handle, Sel.FillBuffer, buffer, range, value);
     }
 
-    public void UpdateTextureMapping(nint texture, nuint mode, MtlRegion region, nuint level, nuint slice)
-    {
-        ThrowIfModern("sparse texture mappings");
-        MetalV2Native.SendUpdateTextureMapping(_handle, Sel.UpdateTextureMapping, texture, mode, region, level, slice);
-    }
-
     // Residency, ordering and lifetime.
 
     public void UseResource(nint resource, nuint usage)
@@ -607,8 +601,6 @@ internal readonly unsafe struct MetalEncoder : IEquatable<MetalEncoder>
             "toTexture:destinationSlice:destinationLevel:destinationOrigin:");
         public static readonly nint CopyTexture2 = MetalNative.Selector("copyFromTexture:toTexture:");
         public static readonly nint FillBuffer = MetalNative.Selector("fillBuffer:range:value:");
-        public static readonly nint UpdateTextureMapping =
-            MetalNative.Selector("updateTextureMapping:mode:region:mipLevel:slice:");
         public static readonly nint UseResource = MetalNative.Selector("useResource:usage:");
         public static readonly nint UseResource2 = MetalNative.Selector("useResource:usage:stages:");
         public static readonly nint UseResources = MetalNative.Selector("useResources:count:usage:");

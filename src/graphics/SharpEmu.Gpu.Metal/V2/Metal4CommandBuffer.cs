@@ -7,7 +7,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 
 /// <summary>A step of a <see cref="Metal4CommandBuffer"/>, in the order the queue takes them.</summary>
 internal readonly record struct Metal4Part(
-    Metal4PartKind Kind, nint Handle, ulong Value = 0, Metal4Commands? Commands = null);
+    Metal4PartKind Kind, nint Handle, ulong Value = 0, Metal4Commands? Commands = null, Metal4Mappings? Mappings = null);
+
+/// <summary>Tiles of a heap that a sparse texture gains or loses in one step.</summary>
+internal sealed record Metal4Mappings(nint Heap, MetalSparseMapping[] Operations);
 
 internal enum Metal4PartKind
 {
@@ -16,6 +19,9 @@ internal enum Metal4PartKind
 
     /// <summary>An MTLCommandBuffer of the classic queue. It waits for the value of the recording's own event and signals the next.</summary>
     Classic,
+
+    /// <summary>Tile mappings of a sparse texture. The queue makes them once the work before them is over.</summary>
+    Mappings,
     Signal,
     Wait,
 }
@@ -144,7 +150,7 @@ internal sealed unsafe class Metal4CommandBuffer
         if (_openClassic != 0)
         {
             var part = Recording.Parts[^1];
-            MetalV2Native.SendEventValue(_openClassic, Sel.EncodeSignal, Recording.ClassicOrder, part.Value + 1);
+            MetalV2Native.SendEventValue(_openClassic, Sel.EncodeSignal, Recording.Order, part.Value + 1);
             _openClassic = 0;
         }
     }
@@ -170,13 +176,24 @@ internal sealed unsafe class Metal4CommandBuffer
                 MetalNative.SendVoid(classic, Sel.UseResidencySet, set);
             }
 
-            var value = Recording.NextClassicOrder();
-            MetalV2Native.SendEventValue(classic, Sel.EncodeWait, Recording.ClassicOrder, value);
+            var value = Recording.NextOrder();
+            MetalV2Native.SendEventValue(classic, Sel.EncodeWait, Recording.Order, value);
             Recording.Parts.Add(new Metal4Part(Metal4PartKind.Classic, classic, value));
             _openClassic = classic;
         }
 
         return new MetalCommandBuffer(_openClassic);
+    }
+
+    /// <summary>Has the queue change what heap tiles a sparse texture has, between the work before and the work after.</summary>
+    public void UpdateTextureMappings(nint texture, nint heap, ReadOnlySpan<MetalSparseMapping> operations)
+    {
+        Close();
+        var recording = Recording;
+        recording.Name(texture, Metal4ResourceKind.Texture);
+        recording.Name(heap, Metal4ResourceKind.Resident);
+        recording.Parts.Add(new Metal4Part(
+            Metal4PartKind.Mappings, texture, recording.NextOrder(), Mappings: new Metal4Mappings(heap, operations.ToArray())));
     }
 
     /// <summary>A compute encoder. Metal 4 has one kind for dispatches and copies; a serial one runs them in turn.</summary>
@@ -265,9 +282,13 @@ internal sealed unsafe class Metal4CommandBuffer
             MetalNative.SendVoid(_open, Sel.UseResidencySet, set);
         }
 
-        if (_openClassic != 0)
+        // The classic ones take it until their commit, which is this one's.
+        foreach (var part in recording.Parts)
         {
-            MetalNative.SendVoid(_openClassic, Sel.UseResidencySet, set);
+            if (part.Kind == Metal4PartKind.Classic)
+            {
+                MetalNative.SendVoid(part.Handle, Sel.UseResidencySet, set);
+            }
         }
     }
 
@@ -289,8 +310,8 @@ internal sealed unsafe class Metal4CommandBuffer
         var recording = Recording;
         Close();
         var parts = recording.Parts;
-        // Something has to report the end, and an event waited for last has to be over by then.
-        if (!parts.Exists(IsWork) || parts[^1].Kind == Metal4PartKind.Wait)
+        // Something has to report the end, and what the queue does last by itself has to be over by then.
+        if (!parts.Exists(IsWork) || parts[^1].Kind is Metal4PartKind.Wait or Metal4PartKind.Mappings)
         {
             Open();
             Close();
@@ -355,10 +376,23 @@ internal sealed unsafe class Metal4CommandBuffer
                 MetalNative.SendVoid(options, Sel.Release);
                 break;
             case Metal4PartKind.Classic:
-                MetalV2Native.SendEventValue(queue, Sel.Signal, recording.ClassicOrder, part.Value);
+                MetalV2Native.SendEventValue(queue, Sel.Signal, recording.Order, part.Value);
                 MetalNative.SendVoid(part.Handle, Sel.AddCompletedHandler, Metal4Feedback.Lend(this));
                 MetalNative.SendVoid(part.Handle, Sel.CommitClassic);
-                MetalV2Native.SendEventValue(queue, Sel.Wait, recording.ClassicOrder, part.Value + 1);
+                MetalV2Native.SendEventValue(queue, Sel.Wait, recording.Order, part.Value + 1);
+                break;
+            case Metal4PartKind.Mappings:
+                // No barrier of an encoder holds the update back, so the queue waits for its own earlier work first. The
+                // encoders after it do so for the update themselves.
+                MetalV2Native.SendEventValue(queue, Sel.Signal, recording.Order, part.Value);
+                MetalV2Native.SendEventValue(queue, Sel.Wait, recording.Order, part.Value);
+                fixed (MetalSparseMapping* operations = part.Mappings!.Operations)
+                {
+                    Metal4Native.SendUpdateTextureMappings(
+                        queue, Sel.UpdateTextureMappings, part.Handle, part.Mappings.Heap, operations,
+                        (nuint)part.Mappings.Operations.Length);
+                }
+
                 break;
             case Metal4PartKind.Signal:
                 MetalV2Native.SendEventValue(queue, Sel.Signal, part.Handle, part.Value);
@@ -522,6 +556,7 @@ internal sealed unsafe class Metal4CommandBuffer
         public static readonly nint Commit = MetalNative.Selector("commit:count:options:");
         public static readonly nint AddCompletedHandler = MetalNative.Selector("addCompletedHandler:");
         public static readonly nint CommitClassic = MetalNative.Selector("commit");
+        public static readonly nint UpdateTextureMappings = MetalNative.Selector("updateTextureMappings:heap:operations:count:");
         public static readonly nint Signal = MetalNative.Selector("signalEvent:value:");
         public static readonly nint Wait = MetalNative.Selector("waitForEvent:value:");
         public static readonly nint SignaledValue = MetalNative.Selector("signaledValue");

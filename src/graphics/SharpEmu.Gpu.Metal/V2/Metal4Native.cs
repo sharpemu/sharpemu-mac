@@ -26,6 +26,14 @@ internal static unsafe partial class Metal4Native
         MetalNative.Class("MTL4ArgumentTableDescriptor") != 0 &&
         MetalNative.SendBool(device, MetalNative.Selector("supportsFamily:"), FamilyMetal4);
 
+    /// <summary>
+    /// Whether the device has textures whose tiles a Metal 4 queue maps. The sparse textures of the classic API are none
+    /// for it: Metal does not keep them resident there, and one left alone for a while reads as zero.
+    /// </summary>
+    public static bool SupportsPlacementSparse(nint device) =>
+        MetalNative.SendBool(device, MetalNative.Selector("respondsToSelector:"), MetalNative.Selector("supportsPlacementSparse")) &&
+        MetalNative.SendBool(device, MetalNative.Selector("supportsPlacementSparse"));
+
     /// <summary>An MTL4Compiler of the device, owned by the caller.</summary>
     public static nint NewCompiler(nint device)
     {
@@ -49,6 +57,11 @@ internal static unsafe partial class Metal4Native
 
     [LibraryImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
     public static partial void SendCommit(nint receiver, nint selector, nint* commandBuffers, nuint count, nint options);
+
+    // -[MTL4CommandQueue updateTextureMappings:heap:operations:count:]
+    [LibraryImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
+    public static partial void SendUpdateTextureMappings(
+        nint receiver, nint selector, nint texture, nint heap, MetalSparseMapping* operations, nuint count);
 
     [LibraryImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
     public static partial void SendDrawIndirect(nint receiver, nint selector, nuint primitive, ulong arguments);

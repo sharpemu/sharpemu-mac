@@ -112,6 +112,11 @@ internal readonly struct MetalQueue : IEquatable<MetalQueue>
         return true;
     }
 
+    /// <summary>
+    /// Frees what the queue keeps although nothing uses it. The classic API's queue frees that by itself.
+    /// </summary>
+    public void ReleaseUnused() => _modern?.ReleaseUnused();
+
     private static class Sel
     {
         public static readonly nint RenderPass = MetalNative.Class("MTLRenderPassDescriptor");

@@ -200,6 +200,8 @@ internal sealed partial class MetalRenderHost
 
         public nint Device => host._device;
 
+        public bool UsesMetal4 => host._queue.IsMetal4;
+
         public ulong SubmissionSerial => host._submissionSerial;
 
         public ulong CompletedSerial => host.CompletedSerial;

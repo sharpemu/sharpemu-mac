@@ -18,6 +18,9 @@ internal interface IMetalImageCacheOwner
 {
     nint Device { get; }
 
+    // Whether transfers are recorded for a Metal 4 queue, which takes another kind of sparse texture.
+    bool UsesMetal4 { get; }
+
     // The serial of the command buffer being recorded, without touching its
     // encoders: noting that an image is GPU-written must not end the render pass.
     ulong CurrentSerial { get; }

@@ -47,6 +47,8 @@ internal sealed unsafe class Metal4Resources
         public nuint Length;
         public int Pins;
         public uint IdleSince;
+        // The entry, from one, of the heap a sparse texture has its tiles in, which this one pins.
+        public int Heap;
         public bool HasValue;
         public bool Resident;
     }
@@ -78,6 +80,15 @@ internal sealed unsafe class Metal4Resources
             {
                 return _index.Count;
             }
+        }
+    }
+
+    /// <summary>Whether an object is held now (tests).</summary>
+    internal bool Holds(nint handle)
+    {
+        lock (_gate)
+        {
+            return _index.ContainsKey(handle);
         }
     }
 
@@ -132,6 +143,14 @@ internal sealed unsafe class Metal4Resources
 
     private int Add(nint handle, Metal4ResourceKind kind)
     {
+        // The tiles of a sparse texture are resident with their heap; without it the GPU faults on them.
+        var heap = 0;
+        if (kind is Metal4ResourceKind.Texture or Metal4ResourceKind.Resident && MetalSparseHeap.Of(handle) is var tiles && tiles != 0)
+        {
+            heap = (_index.TryGetValue(tiles, out var known) ? known : Add(tiles, Metal4ResourceKind.Resident)) + 1;
+            _entries[heap - 1].Pins++;
+        }
+
         if (!_free.TryPop(out var index))
         {
             if (_count == _entries.Length)
@@ -144,7 +163,7 @@ internal sealed unsafe class Metal4Resources
 
         MetalNative.SendVoid(handle, Sel.Retain);
         ref var entry = ref _entries[index];
-        entry = new Entry { Handle = handle };
+        entry = new Entry { Handle = handle, Heap = heap };
         if (kind is Metal4ResourceKind.Resident or Metal4ResourceKind.Buffer or Metal4ResourceKind.Texture)
         {
             entry.Resident = true;
@@ -206,6 +225,28 @@ internal sealed unsafe class Metal4Resources
         }
     }
 
+    /// <summary>Lets go of every object its owner has let go of and no recording names.</summary>
+    public void ReleaseDropped()
+    {
+        lock (_gate)
+        {
+            // Twice: a heap is free to go once the texture on it is, which the set holds until its commit.
+            for (var pass = 0; pass < 2; pass++)
+            {
+                for (var index = 0; index < _count; index++)
+                {
+                    ref var entry = ref _entries[index];
+                    if (entry.Handle != 0 && entry.Pins == 0 && IsDropped(in entry))
+                    {
+                        Evict(index);
+                    }
+                }
+
+                PublishLocked();
+            }
+        }
+    }
+
     private static bool IsDropped(in Entry entry) =>
         MetalV2Native.SendValue(entry.Handle, Sel.RetainCount) <= (entry.Resident ? OwnReferences : OwnReferences - 1);
 
@@ -216,6 +257,13 @@ internal sealed unsafe class Metal4Resources
         {
             MetalNative.SendVoid(_set, Sel.RemoveAllocation, entry.Handle);
             _changed = true;
+        }
+
+        if (entry.Heap != 0)
+        {
+            ref var heap = ref _entries[entry.Heap - 1];
+            heap.Pins--;
+            heap.IdleSince = _completed;
         }
 
         _index.Remove(entry.Handle);

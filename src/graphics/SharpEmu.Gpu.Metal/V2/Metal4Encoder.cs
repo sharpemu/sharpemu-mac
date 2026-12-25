@@ -97,12 +97,13 @@ internal sealed unsafe class Metal4Encoder(Metal4Recording recording)
 
     // Bindings.
 
-    private nint Table(MetalStage stage)
+    // The encoder reads a stage's table at each draw or dispatch once it was given it.
+    private void AttachTable(MetalStage stage)
     {
-        var table = recording.Table(stage);
         if ((_tables & (1 << (int)stage)) == 0)
         {
             _tables |= 1 << (int)stage;
+            var table = recording.Table(stage);
             if (stage == MetalStage.Compute)
             {
                 MetalNative.SendVoid(_encoder, Sel.SetComputeTable, table);
@@ -118,21 +119,31 @@ internal sealed unsafe class Metal4Encoder(Metal4Recording recording)
                 });
             }
         }
-
-        return table;
     }
 
-    public void SetBuffer(MetalStage stage, nint buffer, nuint offset, nuint index) =>
-        Metal4Native.SendSetValue(Table(stage), Sel.SetAddress, recording.BufferAddress(buffer, offset), index);
+    public void SetBuffer(MetalStage stage, nint buffer, nuint offset, nuint index)
+    {
+        AttachTable(stage);
+        recording.SetAddress(stage, recording.BufferAddress(buffer, offset), index);
+    }
 
-    public void SetBytes(MetalStage stage, nint bytes, nuint length, nuint index) =>
-        Metal4Native.SendSetValue(Table(stage), Sel.SetAddress, recording.Constants(bytes, length), index);
+    public void SetBytes(MetalStage stage, nint bytes, nuint length, nuint index)
+    {
+        AttachTable(stage);
+        recording.SetAddress(stage, recording.Constants(bytes, length), index);
+    }
 
-    public void SetTexture(MetalStage stage, nint texture, nuint index) =>
-        Metal4Native.SendSetValue(Table(stage), Sel.SetTexture, recording.ResourceId(texture, Metal4ResourceKind.Texture), index);
+    public void SetTexture(MetalStage stage, nint texture, nuint index)
+    {
+        AttachTable(stage);
+        recording.SetTexture(stage, recording.ResourceId(texture, Metal4ResourceKind.Texture), index);
+    }
 
-    public void SetSamplerState(MetalStage stage, nint sampler, nuint index) =>
-        Metal4Native.SendSetValue(Table(stage), Sel.SetSampler, recording.ResourceId(sampler, Metal4ResourceKind.Sampler), index);
+    public void SetSamplerState(MetalStage stage, nint sampler, nuint index)
+    {
+        AttachTable(stage);
+        recording.SetSampler(stage, recording.ResourceId(sampler, Metal4ResourceKind.Sampler), index);
+    }
 
     /// <summary>Keeps a state object alive that the encoder was just given.</summary>
     public void NameState(nint state)
@@ -276,9 +287,6 @@ internal sealed unsafe class Metal4Encoder(Metal4Recording recording)
             MetalNative.Selector("barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:");
         public static readonly nint SetComputeTable = MetalNative.Selector("setArgumentTable:");
         public static readonly nint SetRenderTable = MetalNative.Selector("setArgumentTable:atStages:");
-        public static readonly nint SetAddress = MetalNative.Selector("setAddress:atIndex:");
-        public static readonly nint SetTexture = MetalNative.Selector("setTexture:atIndex:");
-        public static readonly nint SetSampler = MetalNative.Selector("setSamplerState:atIndex:");
         public static readonly nint DrawIndirect = MetalNative.Selector("drawPrimitives:indirectBuffer:");
         public static readonly nint DrawIndexed = MetalNative.Selector(
             "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:baseVertex:baseInstance:");

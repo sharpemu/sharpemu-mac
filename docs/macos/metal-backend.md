@@ -88,10 +88,14 @@ A resource that no residency set holds reads as zero and swallows writes, withou
 reaches through a pointer (`UseResource`), as the classic API asks too. The guest memory windows come from residency
 sets of each command buffer that uses them, never from the queue's: a queue keeps everything in its sets wired.
 
-Metal 4 has no form of a few things. They run on a classic command buffer inside the submission, ordered against the
-rest by an event (`MetalCommandBuffer.ClassicHandle`): passes with real tessellation, and tile mappings of sparse
-textures. `SHARPEMU_METAL_V2_ENCODER_STATUS=1` keeps the whole backend on the classic API, because Metal 4 does not say
-which encoder failed.
+Metal 4 has no form of real tessellation. Passes with it run on a classic command buffer inside the submission, ordered
+against the rest by an event (`MetalCommandBuffer.ClassicHandle`). `SHARPEMU_METAL_V2_ENCODER_STATUS=1` keeps the whole
+backend on the classic API, because Metal 4 does not say which encoder failed.
+
+Sparse textures are of another kind there (`MetalSparseMapping.cs`). A residency set does not hold a texture of a classic
+sparse heap, which reads as zero once it has been left alone for a few seconds. The Metal 4 side makes placement sparse
+textures instead, picks the heap tiles of each layer itself, and has the queue map them, after waiting for the work before.
+Naming such a texture or a view of it names the heap too: the GPU faults on tiles whose heap is not resident.
 
 Rectangle lists are plain triangles on both APIs: six vertices a rectangle, for which the vertex program runs at the
 rectangle's three guest vertices and derives the fourth corner (`Gen5MslRectangleList`). It fetches the vertex

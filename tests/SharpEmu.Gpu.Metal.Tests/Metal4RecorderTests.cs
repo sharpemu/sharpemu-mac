@@ -225,6 +225,113 @@ public sealed unsafe class Metal4RecorderTests(ITestOutputHelper output)
         Assert.All(Contents(used), value => Assert.Equal(200u, value));
     }
 
+    // The queue lets go of what it kept in passing once it has something else to do. A device that has run out cannot wait
+    // for that, and an idle queue has nothing else to do.
+    [Fact]
+    public void WhatTheHostLetGoOfIsFreedWhenAskedFor()
+    {
+        using var rig = Rig.TryCreate(output);
+        if (rig is null) return;
+
+        var queue = rig.Queue.Modern!;
+        var kept = rig.Buffer(Values * 4);
+        var dropped = new nint[300];
+        var commands = rig.Queue.NewCommandBuffer();
+        rig.Add(commands, kept, 1);
+        var blit = commands.BlitEncoder();
+        for (var index = 0; index < dropped.Length; index++)
+        {
+            dropped[index] = MetalNative.SendNewBuffer(
+                rig.Device, MetalNative.Selector("newBufferWithLength:options:"), 4096, 0);
+            blit.FillBuffer(dropped[index], new NsRange { Location = 0, Length = 16 }, 1);
+        }
+
+        blit.EndEncoding();
+        commands.Commit();
+        commands.WaitUntilCompleted();
+        foreach (var buffer in dropped)
+        {
+            MetalNative.SendVoid(buffer, MetalNative.Selector("release"));
+        }
+
+        Assert.True(queue.Resources.Count > 200, $"{queue.Resources.Count} objects");
+        rig.Queue.ReleaseUnused();
+
+        // The buffer and the pipeline are the host's still.
+        Assert.Equal(2, queue.Resources.Count);
+        Assert.Equal(0, queue.Commands.Kept);
+        var next = rig.Queue.NewCommandBuffer();
+        rig.Add(next, kept, 1);
+        next.Commit();
+        next.WaitUntilCompleted();
+        Assert.All(Contents(kept), value => Assert.Equal(2u, value));
+    }
+
+    // Metal does not keep a set it was given: letting go of it while the queue has it left the queue with a dead one.
+    [Fact]
+    public void AQueueKeepsTheSetsItWasGiven()
+    {
+        using var rig = Rig.TryCreate(output);
+        if (rig is null) return;
+
+        var references = MetalNative.Selector("retainCount");
+        var set = rig.Own(MetalResidencySets.Create(rig.Device, "test"));
+        var before = MetalV2Native.SendValue(set, references);
+        var queue = MetalQueue.Create(rig.Device, metal4: true);
+        Assert.True(queue.TryAddResidencySet(set));
+        // The classic queue beside it is given the set as well.
+        _ = queue.Modern!.ClassicQueue();
+        Assert.True(MetalV2Native.SendValue(set, references) > before, "The queue does not hold the set.");
+        queue.Release();
+        Assert.True(SpinWait.SpinUntil(() => MetalV2Native.SendValue(set, references) == before, 5000), "The queue still holds the set.");
+    }
+
+    // A recording's tables serve one command buffer after another. What an earlier one bound is gone by then, so a program
+    // that looks at a slot nobody bound finds nothing, as with the classic API.
+    [Fact]
+    public void ASlotNobodyBoundIsEmpty()
+    {
+        using var rig = Rig.TryCreate(output);
+        if (rig is null) return;
+
+        if (Environment.GetEnvironmentVariable("MTL_DEBUG_LAYER") == "1")
+        {
+            output.WriteLine("The validation layer ends the process over an empty slot.");
+            return;
+        }
+
+        var result = rig.Buffer(16);
+        var pipeline = rig.Pipeline("slots", """
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void slots(device uint* bound [[buffer(0)]], device ulong* seen [[buffer(1)]], texture2d<float> image [[texture(3)]])
+            {
+                seen[0] = reinterpret_cast<ulong>(bound);
+                seen[1] = is_null_texture(image) ? 0 : 1;
+            }
+            """);
+        foreach (var binds in new[] { true, false })
+        {
+            var commands = rig.Queue.NewCommandBuffer();
+            var encoder = commands.ComputeEncoder();
+            encoder.SetComputePipelineState(pipeline);
+            if (binds)
+            {
+                encoder.SetBuffer(MetalStage.Compute, result, 0, 0);
+                encoder.SetTexture(MetalStage.Compute, rig.Texture(4, 4, 1), 3);
+            }
+
+            encoder.SetBuffer(MetalStage.Compute, result, 0, 1);
+            encoder.DispatchThreads(Threads(1), Threads(1));
+            encoder.EndEncoding();
+            commands.Commit();
+            commands.WaitUntilCompleted();
+            var seen = (ulong*)Pointer(result);
+            Assert.Equal(binds, seen[0] != 0);
+            Assert.Equal(binds ? 1ul : 0ul, seen[1]);
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -252,7 +359,10 @@ public sealed unsafe class Metal4RecorderTests(ITestOutputHelper output)
 
         for (var part = 1ul; part <= 3; part++)
         {
-            var encoder = commands.ComputeEncoder();
+            // One of them in the classic API, whose command buffer has to be told of the set by itself.
+            var encoder = part == 2
+                ? new MetalCommandBuffer(commands.ClassicHandle).ComputeEncoder()
+                : commands.ComputeEncoder();
             encoder.SetComputePipelineState(pipeline);
             encoder.SetBytes(MetalStage.Compute, (nint)(&address), 8, 0);
             encoder.DispatchThreads(Threads(Values), Threads(64));

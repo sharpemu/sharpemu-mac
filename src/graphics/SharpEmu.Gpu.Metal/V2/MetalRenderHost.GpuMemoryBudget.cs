@@ -302,6 +302,8 @@ internal sealed partial class MetalRenderHost
         // The image budget is re-read from the host now, so images past it are evicted at the
         // next use of the cache instead of at the next scheduled evaluation.
         _imageCache.ReevaluateBudgetNow();
+        _queue.ReleaseUnused();
+        _hoistQueue.ReleaseUnused();
         var after = _device == 0 ? 0UL : MetalV2Native.SendValue64(_device, SelDeviceCurrentAllocatedSize);
         return before > after ? before - after : 0;
     }

@@ -137,9 +137,34 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
         return new(MetalNative.Send(_handle, Sel.RenderEncoder, descriptor));
     }
 
-    public MetalEncoder ResourceStateEncoder() => new(MetalNative.Send(ClassicHandle, Sel.ResourceStateEncoder));
-
     // Between encoders.
+
+    /// <summary>
+    /// Gives tiles of a sparse texture's heap to it, or takes them back, after everything recorded before and ahead of
+    /// everything recorded later.
+    /// </summary>
+    public void UpdateTextureMappings(nint texture, nint heap, ReadOnlySpan<MetalSparseMapping> operations)
+    {
+        if (_modern is not null)
+        {
+            _modern.UpdateTextureMappings(texture, heap, operations);
+            return;
+        }
+
+        var encoder = MetalNative.Send(_handle, Sel.ResourceStateEncoder);
+        if (encoder == 0)
+        {
+            throw GpuFatal.Fatal("A Metal resource state encoder could not be created for a sparse texture.");
+        }
+
+        foreach (ref readonly var operation in operations)
+        {
+            MetalV2Native.SendUpdateTextureMapping(
+                encoder, Sel.UpdateTextureMapping, texture, operation.Mode, operation.Region, operation.Level, operation.Slice);
+        }
+
+        MetalNative.SendVoid(encoder, Sel.EndEncoding);
+    }
 
     /// <summary>Has a Metal 4 MetalFX scaler encode itself (<see cref="MetalFxScaler"/>).</summary>
     public void EncodeMetal4Scaler(nint scaler, nint fence, ReadOnlySpan<nint> textures) => (_modern ?? throw GpuFatal.Fatal(
@@ -298,6 +323,8 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
             MetalNative.Selector("computeCommandEncoderWithDispatchType:");
         public static readonly nint RenderEncoder = MetalNative.Selector("renderCommandEncoderWithDescriptor:");
         public static readonly nint ResourceStateEncoder = MetalNative.Selector("resourceStateCommandEncoder");
+        public static readonly nint UpdateTextureMapping = MetalNative.Selector("updateTextureMapping:mode:region:mipLevel:slice:");
+        public static readonly nint EndEncoding = MetalNative.Selector("endEncoding");
         public static readonly nint SignalEvent = MetalNative.Selector("encodeSignalEvent:value:");
         public static readonly nint WaitForEvent = MetalNative.Selector("encodeWaitForEvent:value:");
         public static readonly nint PresentDrawable = MetalNative.Selector("presentDrawable:");

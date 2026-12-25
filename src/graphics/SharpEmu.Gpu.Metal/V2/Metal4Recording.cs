@@ -31,8 +31,17 @@ internal sealed unsafe class Metal4Recording
         public Metal4ResourceKind Kind;
     }
 
+    // The slots of a table that hold something, a bit each.
+    private struct UsedSlots
+    {
+        public ulong Buffers;
+        public UInt128 Textures;
+        public ulong Samplers;
+    }
+
     private readonly Metal4Queue _queue;
     private readonly nint[] _tables = new nint[Enum.GetValues<MetalStage>().Length];
+    private readonly UsedSlots[] _used = new UsedSlots[Enum.GetValues<MetalStage>().Length];
     private readonly List<Metal4ConstantBlock> _blocks = new();
     private Metal4ConstantBlock _block;
     private int _blockUsed = Metal4Queue.ConstantBlockBytes;
@@ -40,8 +49,8 @@ internal sealed unsafe class Metal4Recording
     private uint _generation = 1;
     private int[] _entries = new int[512];
     private int _entryCount;
-    private nint _classicOrder;
-    private ulong _classicOrderValue;
+    private nint _order;
+    private ulong _orderValue;
 
     public Metal4Recording(Metal4Queue queue)
     {
@@ -58,19 +67,22 @@ internal sealed unsafe class Metal4Recording
     /// <summary>Sets the command buffer uses besides the queue's, for as long as it records.</summary>
     public List<nint> ResidencySets { get; } = new();
 
-    /// <summary>Orders the classic parts of the command buffer against the rest: each waits for a value and signals the next.</summary>
-    public nint ClassicOrder => _classicOrder;
+    /// <summary>
+    /// The event that orders the parts of the command buffer which the queue's barriers do not reach, its classic parts and
+    /// its tile mappings, against the rest.
+    /// </summary>
+    public nint Order => _order;
 
-    /// <summary>The value the next classic part waits for.</summary>
-    public ulong NextClassicOrder()
+    /// <summary>The value the next such part waits for. The one after it is the part's to signal.</summary>
+    public ulong NextOrder()
     {
-        if (_classicOrder == 0)
+        if (_order == 0)
         {
-            _classicOrder = Made(MetalNative.Send(_queue.Device, Sel.NewEvent), "event");
+            _order = Made(MetalNative.Send(_queue.Device, Sel.NewEvent), "event");
         }
 
-        _classicOrderValue += 2;
-        return _classicOrderValue - 1;
+        _orderValue += 2;
+        return _orderValue - 1;
     }
 
     /// <summary>Those of <see cref="ResidencySets"/> that parts recorded before they were named need too.</summary>
@@ -92,6 +104,48 @@ internal sealed unsafe class Metal4Recording
         }
 
         return table;
+    }
+
+    public void SetAddress(MetalStage stage, ulong address, nuint index)
+    {
+        _used[(int)stage].Buffers |= 1UL << (int)index;
+        Metal4Native.SendSetValue(Table(stage), Sel.SetAddress, address, index);
+    }
+
+    public void SetTexture(MetalStage stage, ulong id, nuint index)
+    {
+        _used[(int)stage].Textures |= UInt128.One << (int)index;
+        Metal4Native.SendSetValue(Table(stage), Sel.SetTexture, id, index);
+    }
+
+    public void SetSampler(MetalStage stage, ulong id, nuint index)
+    {
+        _used[(int)stage].Samplers |= 1UL << (int)index;
+        Metal4Native.SendSetValue(Table(stage), Sel.SetSampler, id, index);
+    }
+
+    // What the tables name goes with the command buffer. A shader that reads a slot nobody set is to find nothing there, as
+    // in the classic API, rather than an address whose memory is gone.
+    private void ClearTables()
+    {
+        for (var stage = 0; stage < _tables.Length; stage++)
+        {
+            ref var used = ref _used[stage];
+            for (; used.Buffers != 0; used.Buffers &= used.Buffers - 1)
+            {
+                Metal4Native.SendSetValue(_tables[stage], Sel.SetAddress, 0, (nuint)BitOperations.TrailingZeroCount(used.Buffers));
+            }
+
+            for (; used.Textures != 0; used.Textures &= used.Textures - 1)
+            {
+                Metal4Native.SendSetValue(_tables[stage], Sel.SetTexture, 0, (nuint)UInt128.TrailingZeroCount(used.Textures));
+            }
+
+            for (; used.Samplers != 0; used.Samplers &= used.Samplers - 1)
+            {
+                Metal4Native.SendSetValue(_tables[stage], Sel.SetSampler, 0, (nuint)BitOperations.TrailingZeroCount(used.Samplers));
+            }
+        }
     }
 
     private nint NewTable()
@@ -235,6 +289,7 @@ internal sealed unsafe class Metal4Recording
     public void Reset()
     {
         ReleaseUses();
+        ClearTables();
         _queue.ReturnConstantBlocks(_blocks);
         _blockUsed = Metal4Queue.ConstantBlockBytes;
         Parts.Clear();
@@ -252,9 +307,9 @@ internal sealed unsafe class Metal4Recording
             }
         }
 
-        if (_classicOrder != 0)
+        if (_order != 0)
         {
-            MetalNative.SendVoid(_classicOrder, Sel.Release);
+            MetalNative.SendVoid(_order, Sel.Release);
         }
     }
 
@@ -264,6 +319,9 @@ internal sealed unsafe class Metal4Recording
         public static readonly nint Release = MetalNative.Selector("release");
         public static readonly nint NewEvent = MetalNative.Selector("newEvent");
         public static readonly nint NewTable = MetalNative.Selector("newArgumentTableWithDescriptor:error:");
+        public static readonly nint SetAddress = MetalNative.Selector("setAddress:atIndex:");
+        public static readonly nint SetTexture = MetalNative.Selector("setTexture:atIndex:");
+        public static readonly nint SetSampler = MetalNative.Selector("setSamplerState:atIndex:");
         public static readonly nint SetMaxBuffers = MetalNative.Selector("setMaxBufferBindCount:");
         public static readonly nint SetMaxTextures = MetalNative.Selector("setMaxTextureBindCount:");
         public static readonly nint SetMaxSamplers = MetalNative.Selector("setMaxSamplerStateBindCount:");
