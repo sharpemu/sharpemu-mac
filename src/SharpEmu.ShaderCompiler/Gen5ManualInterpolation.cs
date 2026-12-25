@@ -409,7 +409,8 @@ public static class Gen5ManualInterpolation
                 return true;
             }
 
-            if (operand.Kind != Gen5OperandKind.ScalarRegister || operand.Value >= 106)
+            // The SGPRs and VCC, which a program out of masks to keep there uses like two more of them.
+            if (operand.Kind != Gen5OperandKind.ScalarRegister || operand.Value > 107)
             {
                 return false;
             }
@@ -508,11 +509,8 @@ public static class Gen5ManualInterpolation
         {
             yield return (mask, maskRegisters);
         }
-        else if (opcode.StartsWith('V') &&
-            (opcode.StartsWith("VCmp", StringComparison.Ordinal) && !exchanges ||
-             opcode.EndsWith("CoU32", StringComparison.Ordinal) || opcode.EndsWith("CoCiU32", StringComparison.Ordinal)))
+        else if (!exchanges && Gen5SourceOperands.WritesVccUnnamed(instruction))
         {
-            // VOPC compares and the VOP2 carry forms write VCC without listing it (V_COS_F32 is none).
             yield return (106, maskRegisters);
         }
 
@@ -806,6 +804,10 @@ public static class Gen5ManualInterpolation
         // The widest EXEC epoch known in whose lanes each VGPR holds no vertex value (NoEpoch: none). A default written
         // before a narrower EXEC refines it leaves the whole of its own epoch free of one.
         public required int[] Plain;
+        // An epoch whose lanes outside the current EXEC hold no vertex value in each VGPR (NoEpoch: none known). A loop that
+        // drops lanes has it at its head: all the lanes come there at first, and one that left was given another value in
+        // the turns it ran. Known from a join to the next write of EXEC.
+        public required int[] PlainOutside;
         public required uint?[] Scalars;
         // What each SGPR pair (by its low register) is known to hold of EXEC.
         public required ExecFact?[] Facts;
@@ -830,6 +832,7 @@ public static class Gen5ManualInterpolation
             Epochs = (int[])Epochs.Clone(),
             Shadows = (bool[])Shadows.Clone(),
             Plain = (int[])Plain.Clone(),
+            PlainOutside = (int[])PlainOutside.Clone(),
             Scalars = (uint?[])Scalars.Clone(),
             Facts = (ExecFact?[])Facts.Clone(),
             Epoch = Epoch,
@@ -854,6 +857,7 @@ public static class Gen5ManualInterpolation
         // if and its else.
         public int PlainHere(int register) =>
             Covers(Plain[register]) ? Plain[register]
+            : Covers(PlainOutside[register]) ? PlainOutside[register]
             : Rest is { } rest && rest.Taken.Contains(Plain[register]) ? rest.Whole
             : Epoch;
     }
@@ -871,6 +875,29 @@ public static class Gen5ManualInterpolation
     private sealed record ExecFact(int Exact, int[] Within, ExecRest? Rest = null)
     {
         public int[] Containing => Exact < 0 ? Within : Union(Within, [Exact]);
+
+        // What holds of a mask that is one or the other, by the path taken: a mask of live lanes a discard on one of them
+        // narrowed is still inside the EXECs both were inside. An epoch of a loop's body names other lanes in every turn,
+        // but the way into the loop has none of them, so the join at its head leaves it out.
+        public static ExecFact? Common(ExecFact? left, ExecFact? right)
+        {
+            if (left is null || right is null)
+            {
+                return null;
+            }
+
+            if (left.Equals(right))
+            {
+                return left;
+            }
+
+            if (left.Exact >= 0 && left.Exact == right.Exact)
+            {
+                return new ExecFact(left.Exact, Intersect(left.Within, right.Within), Equals(left.Rest, right.Rest) ? left.Rest : null);
+            }
+
+            return Intersect(left.Containing, right.Containing) is { Length: > 0 } both ? new ExecFact(-1, both) : null;
+        }
 
         public bool Equals(ExecFact? other) =>
             other is not null && Exact == other.Exact && Within.AsSpan().SequenceEqual(other.Within) && Equals(Rest, other.Rest);
@@ -1153,6 +1180,7 @@ public static class Gen5ManualInterpolation
                 Epochs = new int[VectorCount],
                 Shadows = new bool[VectorCount],
                 Plain = new int[VectorCount],
+                PlainOutside = Enumerable.Repeat(State.NoEpoch, VectorCount).ToArray(),
                 Scalars = new uint?[ScalarCount],
                 Facts = new ExecFact?[ScalarCount],
             };
@@ -1196,7 +1224,8 @@ public static class Gen5ManualInterpolation
             for (var register = 0; register < VectorCount; register++)
             {
                 if (left.Epochs[register] != right.Epochs[register] || left.Shadows[register] != right.Shadows[register] ||
-                    left.Plain[register] != right.Plain[register] || !left.Vectors[register].Equals(right.Vectors[register]))
+                    left.Plain[register] != right.Plain[register] || left.PlainOutside[register] != right.PlainOutside[register] ||
+                    !left.Vectors[register].Equals(right.Vectors[register]))
                 {
                     return false;
                 }
@@ -1217,6 +1246,7 @@ public static class Gen5ManualInterpolation
                 Epochs = new int[VectorCount],
                 Shadows = new bool[VectorCount],
                 Plain = new int[VectorCount],
+                PlainOutside = new int[VectorCount],
                 Scalars = new uint?[ScalarCount],
                 Facts = new ExecFact?[ScalarCount],
                 Epoch = epoch,
@@ -1241,6 +1271,7 @@ public static class Gen5ManualInterpolation
                 var rightEpoch = incoming.Epochs[register];
                 var shadow = existing.Shadows[register] || incoming.Shadows[register];
                 merged.Plain[register] = MergePlain(existing, incoming, register, epoch);
+                merged.PlainOutside[register] = MergePlainOutside(existing, incoming, register, epoch);
                 // An epoch this join made before (a loop's) names the lanes that arrived then.
                 if (left.Equals(right) && leftEpoch == rightEpoch && (leftEpoch != epoch || Cover(leftEpoch, rightEpoch)))
                 {
@@ -1280,9 +1311,7 @@ public static class Gen5ManualInterpolation
                 merged.Scalars[register] = existing.Scalars[register] == incoming.Scalars[register]
                     ? existing.Scalars[register]
                     : null;
-                merged.Facts[register] = Equals(existing.Facts[register], incoming.Facts[register])
-                    ? existing.Facts[register]
-                    : null;
+                merged.Facts[register] = ExecFact.Common(existing.Facts[register], incoming.Facts[register]);
             }
 
             return merged;
@@ -1316,6 +1345,23 @@ public static class Gen5ManualInterpolation
             return existing.Covers(left) && incoming.Covers(right) ? epoch : State.NoEpoch;
         }
 
+        private static int MergePlainOutside(State existing, State incoming, int register, int epoch)
+        {
+            // Of an epoch's lanes, a path either brings all, or knows those it does not bring (or every one) without a vertex value.
+            bool Holds(State state, int outer) =>
+                state.Epoch == outer || state.PlainOutside[register] == outer || state.Plain[register] == outer || state.Plain[register] == 0;
+            foreach (var outer in (ReadOnlySpan<int>)
+                [existing.PlainOutside[register], incoming.PlainOutside[register], existing.Epoch, incoming.Epoch])
+            {
+                if (outer != State.NoEpoch && outer != epoch && Holds(existing, outer) && Holds(incoming, outer))
+                {
+                    return outer;
+                }
+            }
+
+            return State.NoEpoch;
+        }
+
         // ---- transfer ----
 
         // Takes the state over the instruction, in place.
@@ -1341,6 +1387,7 @@ public static class Gen5ManualInterpolation
                 state.Epoch = 0;
                 state.Within = [];
                 state.Rest = null;
+                Array.Fill(state.PlainOutside, State.NoEpoch);
             }
 
             var opcode = instruction.Opcode;
@@ -2501,6 +2548,7 @@ public static class Gen5ManualInterpolation
             state.Epoch = epoch;
             state.Within = within.Where(value => value != epoch).ToArray();
             state.Rest = rest;
+            Array.Fill(state.PlainOutside, State.NoEpoch);
             // An EXEC restored from a saved mask is the one its epoch names; any other write makes the epoch anew.
             state.Void = epoch == (int)instruction.Pc + 1 ? laneless.Where(value => value != epoch).ToArray() : laneless;
         }

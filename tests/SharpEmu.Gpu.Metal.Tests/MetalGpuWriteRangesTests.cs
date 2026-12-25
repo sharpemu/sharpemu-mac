@@ -27,6 +27,142 @@ public sealed class MetalGpuWriteRangesTests
         Assert.Equal(0UL, ranges.PendingSerial(0x1_1000, 0x1000, completed: 0));
     }
 
+    // The writes over a constant are listed only when each is some program's whole binding of an arena. A write with a range of
+    // its own next to them, whatever made it and wherever it came in the order, is one more reason to wait.
+    [Theory]
+    [InlineData("none", true)]
+    [InlineData("small-store-after", false)]
+    [InlineData("small-store-before", false)]
+    [InlineData("copy", false)]
+    [InlineData("exact-copy", false)]
+    [InlineData("fill", false)]
+    [InlineData("label", false)]
+    [InlineData("writeback", false)]
+    [InlineData("address-store", false)]
+    [InlineData("unbounded", false)]
+    [InlineData("unknown-program", false)]
+    [InlineData("small-store-beside", true)]
+    [InlineData("small-store-landed", true)]
+    public void OnlyWholeBindingsAreListedAsSuch(string other, bool listed)
+    {
+        const ulong arena = 0x100_0000;
+        const ulong constant = arena + 0x1_FD48;
+        var ranges = new MetalGpuWriteRanges { KeepsWholeBindingsApart = true };
+        void Whole(ulong program, ulong serial)
+        {
+            ranges.Writer = program;
+            ranges.Note(arena, 0x20_0000, serial);
+            ranges.Writer = 0;
+        }
+
+        if (other == "small-store-before") Small(constant, 7);
+        if (other == "small-store-landed") Small(constant, 4);
+        Whole(0xA, 7);
+        switch (other)
+        {
+            case "small-store-after": Small(constant, 7); break;
+            case "small-store-beside": Small(constant + 0x100, 7); break;
+            case "copy": ranges.Note(constant, 16, 7, MetalGpuWriteOrigin.Copy); break;
+            case "exact-copy": ranges.Note(constant, 16, 7, MetalGpuWriteOrigin.Copy, exact: true); break;
+            case "fill": ranges.Note(constant - 0x100, 0x200, 7, MetalGpuWriteOrigin.Fill); break;
+            case "label": ranges.Note(constant, 8, 7, MetalGpuWriteOrigin.EndOfPipeLabel); break;
+            case "writeback": ranges.Note(arena, 0x20_0000, 7, MetalGpuWriteOrigin.ImageWriteback); break;
+            case "address-store": ranges.Note(arena, 0x20_0000, 7, MetalGpuWriteOrigin.DeviceAddress); break;
+            case "unbounded": ranges.NoteUnbounded(7); break;
+            case "unknown-program": Whole(0, 7); break;
+        }
+
+        Whole(0xB, 8);
+        var writes = new List<(ulong Writer, ulong Bytes, ulong Serial)>();
+        Assert.Equal(listed, ranges.TryListWholeBindings(constant, 16, completed: 5, writes));
+        Assert.Equal(8UL, ranges.PendingSerial(constant, 16, completed: 5));
+        if (listed)
+        {
+            Assert.Equal([(0xAUL, 0x20_0000UL, 7UL), (0xBUL, 0x20_0000UL, 8UL)], writes);
+        }
+
+        // Everything landed: there is nothing to list, and nothing to wait for.
+        Assert.False(ranges.TryListWholeBindings(constant, 16, completed: 8, writes));
+
+        void Small(ulong address, ulong serial)
+        {
+            ranges.Writer = 0xC;
+            ranges.Note(address, 16, serial);
+            ranges.Writer = 0;
+        }
+    }
+
+    // An answer kept about a range holds until a write that could reach it is recorded; one elsewhere, and one that lands,
+    // leave it.
+    [Fact]
+    public void AWatchedRangeIsToldOfEveryWriteThatCouldReachIt()
+    {
+        var ranges = new MetalGpuWriteRanges { Writer = 0xA };
+        ranges.Note(0x100_0000, 0x20_0000, serial: 3);
+        ranges.Watch(0x110_0000, 0x112_0000);
+        var stamp = ranges.WatchStamp;
+        void Moved(bool moved)
+        {
+            Assert.Equal(moved, ranges.WatchStamp != stamp);
+            stamp = ranges.WatchStamp;
+        }
+
+        ranges.Note(0x112_0000, 0x1000, serial: 4);
+        ranges.Note(0x10F_F000, 0x1000, serial: 4, MetalGpuWriteOrigin.EndOfPipeLabel);
+        Moved(false);
+        ranges.Retire(3);
+        Moved(false);
+        ranges.Note(0x111_FFFF, 1, serial: 4);
+        Moved(true);
+        ranges.Note(0x110_0000, 8, serial: 4, MetalGpuWriteOrigin.EndOfPipeLabel);
+        Moved(true);
+        // The same binding again: its record stays, its order moves.
+        ranges.Note(0x100_0000, 0x20_0000, serial: 5);
+        Moved(true);
+        ranges.Note(0x100_0000, 0x20_0000, serial: 5);
+        Moved(true);
+        ranges.NoteUnbounded(5);
+        Moved(true);
+        ranges.Watch(0, 0x1000);
+        Moved(true);
+    }
+
+    // With the records not kept apart, as they are without the switch, a store taken into an arena's record leaves its mark,
+    // also when the switch is set afterwards.
+    [Fact]
+    public void ARecordThatTookAnotherWriteInIsNoWholeBinding()
+    {
+        var ranges = new MetalGpuWriteRanges { Writer = 0xA };
+        ranges.Note(0x100_0000, 0x20_0000, serial: 7);
+        ranges.Note(0x100_1000, 16, serial: 7);
+        Assert.Equal(1, ranges.Count);
+        ranges.KeepsWholeBindingsApart = true;
+        var writes = new List<(ulong Writer, ulong Bytes, ulong Serial)>();
+        Assert.False(ranges.TryListWholeBindings(0x100_1000, 4, completed: 0, writes));
+
+        ranges.Note(0x100_0000, 0x20_0000, serial: 8);
+        ranges.Note(0x100_0000, 0x20_0000, serial: 8);
+        Assert.Equal(2, ranges.Count);
+        Assert.True(ranges.TryListWholeBindings(0x100_1000, 4, completed: 7, writes));
+        Assert.Equal([(0xAUL, 0x20_0000UL, 8UL)], writes);
+    }
+
+    // Folding the oldest records joins spans of different writes.
+    [Fact]
+    public void AFoldedRecordIsNoWholeBinding()
+    {
+        var ranges = new MetalGpuWriteRanges(FoldCap) { KeepsWholeBindingsApart = true, Writer = 0xA };
+        for (var index = 0; index < FoldCap + 8; index++)
+        {
+            ranges.Note(0x100_0000 + ((ulong)index * 0x20_0000), 0x10_0000, serial: 7);
+        }
+
+        Assert.NotEqual(0, ranges.Folds);
+        var writes = new List<(ulong Writer, ulong Bytes, ulong Serial)>();
+        Assert.False(ranges.TryListWholeBindings(0x100_0000, 4, completed: 0, writes));
+        Assert.True(ranges.TryListWholeBindings(0x100_0000 + ((ulong)(FoldCap + 7) * 0x20_0000), 4, completed: 0, writes));
+    }
+
     // One title's BVH finalize: one submission writes 8 bytes at +0x90 of a header, then rewrites the
     // whole header. The second write widens the first's record; a read below +0x90 must still find it pending,
     // including once older records retire and the bounds shrink to the live ones.

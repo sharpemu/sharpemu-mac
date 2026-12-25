@@ -495,11 +495,8 @@ internal static class MetalV2Diagnostics
     // SHARPEMU_METAL_V2_GPU_DRY_MIN_US of recording plus SHARPEMU_METAL_V2_GPU_DRY_SPLIT_PCT percent of
     // what splitting the open pass costs the GPU, estimated as its attachment bytes stored and loaded
     // once more at SHARPEMU_METAL_V2_GPU_DRY_SPLIT_US_PER_MB microseconds per MB (Demon's Souls: a
-    // 16 MB target loaded and stored in ~0.5 ms, so the 68 MB G-buffer set ~1.6 ms a split).
-    public static readonly int GpuDryMinCommands = PositiveInt("SHARPEMU_METAL_V2_GPU_DRY_MIN_COMMANDS", 64);
-
-    public static readonly int GpuDryMinMicroseconds = PositiveInt("SHARPEMU_METAL_V2_GPU_DRY_MIN_US", 500);
-
+    // 16 MB target loaded and stored in ~0.5 ms, so the 68 MB G-buffer set ~1.6 ms a split). The first two bars are live
+    // switches (LiveSwitches.GpuDryMinCommands, GpuDryMinMicroseconds): gpu_idle on the PERF line says what they hold back.
     public static readonly int GpuDrySplitMicrosecondsPerMb = PositiveInt("SHARPEMU_METAL_V2_GPU_DRY_SPLIT_US_PER_MB", 12);
 
     public static readonly int GpuDrySplitPercent = PositiveInt("SHARPEMU_METAL_V2_GPU_DRY_SPLIT_PCT", 200);

@@ -459,6 +459,8 @@ public static partial class AgcExports
         {
             public long NextSequence() => owner.Producing ? owner.Sink!.NextSequence : 0;
 
+            public bool RecordsAtOnce => !owner.Producing;
+
             public void Record(ResolvedDraw record)
             {
                 owner.LearnDrawWrites(record);

@@ -2832,14 +2832,16 @@ internal sealed partial class MetalRenderHost
 
         // A word a command-processor copy still has to write is one the CPU knows (CapturesCopies): its reads never wait, so
         // the shader keeps it in its table and is not translated again.
+        // Nor is a write a constant read ahead has stood for the wait on (IsAwaitedWrite).
         if (_relay.IsGpuQueueThread)
         {
-            return _gpuWrites.PendingSerial(address, sizeof(uint), CompletedSerial) != 0 &&
-                _gpuWrites.LastMatch.Origin != MetalGpuWriteOrigin.Unbounded && !IsCapturedCopyWord(address);
+            var serial = _gpuWrites.PendingSerial(address, sizeof(uint), CompletedSerial);
+            return serial != 0 && _gpuWrites.LastMatch.Origin != MetalGpuWriteOrigin.Unbounded &&
+                !IsAwaitedWrite(address, serial, worker: true) && !IsCapturedCopyWord(address);
         }
 
         return _gpuWrites.TryPendingSerialSnapshot(address, sizeof(uint), SignaledSerial(), out var pending, includeUnbounded: false) &&
-            pending != 0 && !IsCapturedCopyWordConcurrent(address);
+            pending != 0 && !IsAwaitedWrite(address, pending, worker: false) && !IsCapturedCopyWordConcurrent(address);
     }
 
     // Resource tables are read straight from the backing, so a WRITE_DATA that patched one

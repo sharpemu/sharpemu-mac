@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Numerics;
+
 namespace SharpEmu.ShaderCompiler.Ir;
 
 // The values M0 can hold at each V_MOVREL* instruction, when they follow from
@@ -16,7 +18,16 @@ public static class Gen5MoveRelativeOffsets
     private const uint VectorRegisterCount = 512;
     private const int MaxValues = 64;
     private const int MaxDepth = 8;
+
+    // The deepest chain of the cascade idiom below: a compare picks one of two masks three times over.
+    private const int MaxSelectDepth = 16;
     private const int MaxScanSteps = 4096;
+
+    // What the search across joins may visit in one program: a pathological one stays unbounded instead of slow.
+    private const int MaxSelectSteps = 1 << 22;
+
+    // The SDWA selection of all 32 bits, for which sign extension and the unused-bits rule mean nothing.
+    private const uint WholeDword = 6;
 
     // The program, the branches into each target pc, and whether a vector write at a pc reached every lane active at a
     // later pc (null: no vector register is resolved).
@@ -24,20 +35,34 @@ public static class Gen5MoveRelativeOffsets
         IReadOnlyList<Gen5ShaderInstruction> Instructions,
         Dictionary<uint, int> Targets,
         Dictionary<uint, List<int>> Branches,
-        Func<uint, uint, bool>? WriteCoversRead)
+        Func<uint, uint, bool>? WriteCoversRead,
+        bool Selects)
     {
+        public int MaxDepth => Selects ? MaxSelectDepth : Gen5MoveRelativeOffsets.MaxDepth;
+
         // The loops (head index, register) being checked; see IsLoopKeeping.
         public readonly HashSet<(int Head, uint Register)> Assumed = [];
 
         // The relative moves already analyzed in program order: their M0 values, or null when unbounded.
         public readonly Dictionary<int, uint[]?> Analyzed = [];
+
+        // With Selects, the values of a vector register at an instruction, null when unbounded and while they are being
+        // looked up (a register that depends on itself through a loop); and the instructions left to visit.
+        public readonly Dictionary<(int Index, uint Register), uint[]?> Resolved = [];
+        public int Budget = MaxSelectSteps;
     }
 
     // Maps the pc of every resolved relative move to its sorted M0 values; a move that
     // is missing from the map could not be bounded. writeCoversRead(write pc, read pc) tells
     // whether every lane active at the read was active at the write, so a vector write set
     // the register in each lane the read sees; without it, V_READFIRSTLANE stays unresolved.
-    public static IReadOnlyDictionary<uint, uint[]> Analyze(Gen5ShaderProgram program, Func<uint, uint, bool>? writeCoversRead = null)
+    // selects also follows an index that vector code picks among constants. Compilers choose one of a few
+    // records (a shadow cascade, say) by setting one bit per candidate that passes its test with V_CNDMASK and V_OR,
+    // taking the lowest with V_FFBL and scaling it with V_LSHL_ADD: whatever the tests say, that is one of a few values.
+    public static IReadOnlyDictionary<uint, uint[]> Analyze(
+        Gen5ShaderProgram program,
+        Func<uint, uint, bool>? writeCoversRead = null,
+        bool selects = false)
     {
         var result = new Dictionary<uint, uint[]>();
         var instructions = program.Instructions;
@@ -79,7 +104,7 @@ public static class Gen5MoveRelativeOffsets
             }
         }
 
-        var flow = new Flow(instructions, targets, branches, writeCoversRead);
+        var flow = new Flow(instructions, targets, branches, writeCoversRead, selects);
 
         for (var index = 0; index < instructions.Count; index++)
         {
@@ -113,7 +138,7 @@ public static class Gen5MoveRelativeOffsets
         int depth,
         HashSet<uint> values)
     {
-        if (depth > MaxDepth)
+        if (depth > flow.MaxDepth)
         {
             return false;
         }
@@ -292,7 +317,27 @@ public static class Gen5MoveRelativeOffsets
     // nearest write must set every such lane (WriteCoversRead); a lane it skipped could keep an older value.
     private static bool TryResolveVector(Flow flow, int index, uint register, int depth, HashSet<uint> values)
     {
-        if (flow.WriteCoversRead is not { } writeCoversRead || depth > MaxDepth)
+        // An answer found while a loop is assumed to keep a register (IsLoopKeeping) holds only under that assumption.
+        if (!flow.Selects || flow.Assumed.Count != 0)
+        {
+            return TryResolveVectorCore(flow, index, register, depth, values);
+        }
+
+        if (!flow.Resolved.TryGetValue((index, register), out var known))
+        {
+            flow.Resolved[(index, register)] = null;
+            var found = new HashSet<uint>();
+            known = TryResolveVectorCore(flow, index, register, depth, found) ? [.. found] : null;
+            flow.Resolved[(index, register)] = known;
+        }
+
+        values.UnionWith(known ?? []);
+        return known is not null;
+    }
+
+    private static bool TryResolveVectorCore(Flow flow, int index, uint register, int depth, HashSet<uint> values)
+    {
+        if (flow.WriteCoversRead is not { } writeCoversRead || depth > flow.MaxDepth)
         {
             return false;
         }
@@ -318,7 +363,7 @@ public static class Gen5MoveRelativeOffsets
 
                 if (!fallsThrough || !IsLoopKeeping(flow, at + 1, register, depth))
                 {
-                    return false;
+                    return flow.Selects && TryResolveVectorAcrossJoin(flow, at + 1, index, register, depth, values);
                 }
             }
 
@@ -328,11 +373,63 @@ public static class Gen5MoveRelativeOffsets
                 continue;
             }
 
-            return WritesVectorExactly(instruction, register) && writeCoversRead(instruction.Pc, instructions[index].Pc) &&
+            return WritesVectorExactly(instruction, register, flow.Selects) && writeCoversRead(instruction.Pc, instructions[index].Pc) &&
                 TryEvaluateVector(flow, at, instruction, depth, values);
         }
 
         return false;
+    }
+
+    // The same where paths meet at join: the register holds what the last write on one of them left, so its values are
+    // those of every write some path reaches back to, each of which must set every lane the read sees. A path that
+    // reaches the start of the program brings a value nothing bounds.
+    private static bool TryResolveVectorAcrossJoin(Flow flow, int join, int index, uint register, int depth, HashSet<uint> values)
+    {
+        var instructions = flow.Instructions;
+        var visited = new HashSet<int>();
+        var pending = new Stack<int>();
+        pending.Push(join);
+        while (pending.TryPop(out var at))
+        {
+            // The register's value as the instruction at 'at' starts.
+            while (visited.Add(at))
+            {
+                if (at == 0 || --flow.Budget < 0)
+                {
+                    return false;
+                }
+
+                if (flow.Branches.TryGetValue(instructions[at].Pc, out var sources))
+                {
+                    foreach (var source in sources)
+                    {
+                        pending.Push(source);
+                    }
+                }
+
+                var previous = instructions[at - 1];
+                if (Gen5IrBranchResolver.IsUnconditionalBranch(previous) || Gen5IrBranchResolver.IsTerminator(previous))
+                {
+                    break;
+                }
+
+                if (MayWriteVector(flow, at - 1, register, depth))
+                {
+                    if (!WritesVectorExactly(previous, register, flow.Selects) ||
+                        !flow.WriteCoversRead!(previous.Pc, instructions[index].Pc) ||
+                        !TryEvaluateVector(flow, at - 1, previous, depth, values))
+                    {
+                        return false;
+                    }
+
+                    break;
+                }
+
+                at--;
+            }
+        }
+
+        return values.Count is > 0 and <= MaxValues;
     }
 
     // Whether the join at head is a loop that leaves the register alone: every branch into it comes back from a body
@@ -442,17 +539,23 @@ public static class Gen5MoveRelativeOffsets
         };
     }
 
-    // A 32-bit write of the whole register and nothing else: no modifier, lane selection or partial update.
-    private static bool WritesVectorExactly(Gen5ShaderInstruction instruction, uint register)
+    // A 32-bit write of the whole register and nothing else: no modifier, lane selection or partial update. An SDWA form
+    // that selects whole dwords is one too (compilers use it to name a VOP2's mask register).
+    private static bool WritesVectorExactly(Gen5ShaderInstruction instruction, uint register, bool wholeDwordSdwa)
     {
         var opcode = instruction.Opcode;
         return instruction.Destinations is [{ Kind: Gen5OperandKind.VectorRegister } destination] &&
             destination.Value == register &&
             instruction.Encoding is Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or Gen5ShaderEncoding.Vop3 &&
-            instruction.Control is null or Gen5Vop3Control
+            (instruction.Control is null or Gen5Vop3Control
             {
                 AbsoluteMask: 0, NegateMask: 0, OutputModifier: 0, Clamp: false, OperandSelect: 0,
-            } &&
+            } ||
+             wholeDwordSdwa && instruction.Control is Gen5SdwaControl
+            {
+                DestinationSelect: WholeDword, Source0Select: WholeDword, Source1Select: WholeDword,
+                AbsoluteMask: 0, NegateMask: 0, OutputModifier: 0, Clamp: false,
+            }) &&
             !opcode.Contains("64", StringComparison.Ordinal) &&
             !opcode.Contains("16", StringComparison.Ordinal);
     }
@@ -523,9 +626,55 @@ public static class Gen5MoveRelativeOffsets
 
                 return false;
             }
+            case "VCndmaskB32" when flow.Selects && sources.Count is 2 or 3:
+                // Either source, whichever way the lane's mask bit (VCC, or the third source) goes.
+                return TryResolveLaneOperand(flow, index, sources[0], depth, values) &&
+                    TryResolveLaneOperand(flow, index, sources[1], depth, values);
+            case "VFfblB32" when flow.Selects && sources.Count == 1:
+                return TryCombineLanes(flow, index, sources[0], depth, values,
+                    static value => value == 0 ? uint.MaxValue : (uint)BitOperations.TrailingZeroCount(value));
+            case "VOrB32" when flow.Selects && sources.Count == 2:
+                return TryCombineLanes(flow, index, sources[0], sources[1], depth, values, static (a, b) => a | b);
+            case "VLshlAddU32" when flow.Selects && sources.Count == 3 && TryConstant(sources[1], out var scale):
+                return TryCombineLanes(flow, index, sources[0], sources[2], depth, values,
+                    (a, b) => (a << (int)(scale & 31)) + b);
             default:
                 return false;
         }
+    }
+
+    // Two operands: one register read twice has one value a lane, so its values pair up only with themselves.
+    private static bool TryCombineLanes(
+        Flow flow,
+        int index,
+        Gen5Operand first,
+        Gen5Operand second,
+        int depth,
+        HashSet<uint> values,
+        Func<uint, uint, uint> apply)
+    {
+        if (first == second)
+        {
+            return TryCombineLanes(flow, index, first, depth, values, value => apply(value, value));
+        }
+
+        var left = new HashSet<uint>();
+        var right = new HashSet<uint>();
+        if (!TryResolveLaneOperand(flow, index, first, depth, left) ||
+            !TryResolveLaneOperand(flow, index, second, depth, right))
+        {
+            return false;
+        }
+
+        foreach (var a in left)
+        {
+            foreach (var b in right)
+            {
+                values.Add(unchecked(apply(a, b)));
+            }
+        }
+
+        return values.Count <= MaxValues;
     }
 
     private static bool TryCombineLanes(Flow flow, int index, Gen5Operand operand, int depth, HashSet<uint> values, Func<uint, uint> apply)

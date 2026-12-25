@@ -273,6 +273,11 @@ public static class LiveSwitches
     // The open command buffer is committed once the GPU has run dry (MetalRenderHost.CommitIfGpuDry).
     public static readonly LiveSwitch CommitWhenGpuDry = Add(Flag("SHARPEMU_METAL_V2_COMMIT_WHEN_GPU_DRY"));
 
+    // What the open command buffer must hold for that: draws and dispatches, and microseconds of recording
+    // (MetalRenderHost.GpuDryVerdictFor).
+    public static readonly LiveSwitch GpuDryMinCommands = Add(Bar("SHARPEMU_METAL_V2_GPU_DRY_MIN_COMMANDS", unset: 64));
+    public static readonly LiveSwitch GpuDryMinMicroseconds = Add(Bar("SHARPEMU_METAL_V2_GPU_DRY_MIN_US", unset: 500));
+
     // A GPU-written image publishes only what the loss of part of it needs (MetalImageCache.ReplacedRuns.cs).
     public static readonly LiveSwitch ReplacedRuns = Add(Flag("SHARPEMU_METAL_V2_REPLACED_RUNS"));
 
@@ -378,6 +383,13 @@ public static class LiveSwitches
     // A host read of what a command-processor copy still has to write takes the copy's bytes (MetalRenderHost.CopyReads.cs).
     public static readonly LiveSwitch CaptureCopies = Add(Flag("SHARPEMU_METAL_V2_CAPTURE_COPIES"));
 
+    // Whether a dispatch waits for the GPU before the host reads its constants from its own command memory, when all that is
+    // pending over them is some program's arena-wide binding (MetalRenderHost.ConstantReads.cs): 0 waits, 1 reads them as they
+    // are and has the GPU check them before the dispatch, audit waits and counts how often the wait changed the bytes.
+    public static readonly LiveSwitch ConstantReads = Add(new LiveSwitch("SHARPEMU_METAL_V2_CONSTANT_READS", LiveOwner.Worker, "0|1|audit",
+        ParseConstantReadsEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_CONSTANT_READS")),
+        ParseConstantReads, static value => value switch { 0 => "0", 2 => "audit", _ => "1" }));
+
     // GPU time of every encoder, one line each (MetalRenderHost.PassProfile.cs): on for a few seconds of a long run.
     public static readonly LiveSwitch ProfilePasses = Add(Flag("SHARPEMU_METAL_V2_PROFILE_PASSES", unset: 0));
 
@@ -458,6 +470,16 @@ public static class LiveSwitches
     private static int? ParseOverlayHz(string text) =>
         int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value is >= 1 and <= 60 ? value : null;
 
+    /// <summary>The start value of a limit in whole numbers: <paramref name="unset"/> when unset or not 1 to 100000.</summary>
+    internal static int ParseBarEnvironment(string? value, int unset) => ParseBar(value?.Trim() ?? string.Empty) ?? unset;
+
+    private static int? ParseBar(string text) =>
+        int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value is >= 1 and <= 100_000 ? value : null;
+
+    private static LiveSwitch Bar(string name, int unset) => new(name, LiveOwner.Worker, "1..100000",
+        ParseBarEnvironment(Environment.GetEnvironmentVariable(name), unset),
+        ParseBar, static value => value.ToString(CultureInfo.InvariantCulture));
+
     private static LiveSwitch Microseconds(string name) => new(name, LiveOwner.Immediate, "0..100000",
         ParseMicrosecondsEnvironment(name, Environment.GetEnvironmentVariable(name)),
         ParseMicroseconds, static value => value.ToString(CultureInfo.InvariantCulture));
@@ -483,6 +505,18 @@ public static class LiveSwitches
     /// The start value of a switch that is on, off or checks itself: on when unset, or verify under SHARPEMU_PERF_VERIFY=1;
     /// refused when none of them.
     /// </summary>
+    internal static int ParseConstantReadsEnvironment(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? 1
+        : ParseConstantReads(value.Trim()) ?? throw new InvalidOperationException($"SHARPEMU_METAL_V2_CONSTANT_READS={value} is not 0, 1 or audit.");
+
+    internal static int? ParseConstantReads(string text) => text.ToLowerInvariant() switch
+    {
+        "0" => 0,
+        "1" => 1,
+        "audit" => 2,
+        _ => null,
+    };
+
     internal static int ParseVerifiedEnvironment(string name, string? value, bool verifiesByDefault, int unset = 1) =>
         string.IsNullOrWhiteSpace(value) ? (verifiesByDefault ? 2 : unset)
         : ParseVerified(value.Trim()) ?? throw new InvalidOperationException($"{name}={value} is not 0, 1 or verify.");

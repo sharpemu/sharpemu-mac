@@ -14,8 +14,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// <item>A guest view (MetalGuestMemory.GuestViews.cs) is bound beside the windows: a view of bytes an earlier command buffer
 /// is still writing is bound behind it, and the command buffer after one that stored through a view waits for that one.</item>
 /// </list>
-/// Everything else a shader reaches guest memory through is a window itself or goes through one: image uploads and writebacks,
-/// textures made over a window, the device-address table, fills, copies, labels, and the gathers and writebacks of staged copies.
+/// A texture made over a window (MetalLinearWindowView) keeps that window's buffer, so it is made again over the new one
+/// (MetalImageCache.RenewWindowViews). Everything else a shader reaches guest memory through is a window itself or goes through
+/// one: image uploads and writebacks, the device-address table, fills, copies, labels, and the gathers and writebacks of staged
+/// copies.
 ///
 /// A BVH builder sorts its keys in place, pass after pass; a change of scene uses many ranges for the first time and so moves
 /// cuts. When a command buffer ended between two passes and the next one moved the keys' window, the passes on either side missed
@@ -68,12 +70,39 @@ internal sealed partial class MetalRenderHost
         }
 
         AliasOrder = AliasOrderDefault;
-        _guestMemory.WaitForSubmission = serial =>
-        {
-            Interlocked.Increment(ref _aliasHostWaits);
-            WaitForCommittedSerial(serial, MetalWaitReason.Other);
-        };
+        _guestMemory.WaitForSubmission = WaitForEarlierSubmission;
         _completions.SubmissionFinished = ReleaseAliasOrder;
+    }
+
+    // How long the worker waits for one earlier submission before it goes on without what it wanted.
+    internal int AliasHostWaitMilliseconds { get; set; } = 10_000;
+
+    private const int AliasHostWaitLines = 16;
+    private long _aliasHostWaitsGivenUp;
+
+    /// <summary>Waits of the worker that ended at <see cref="AliasHostWaitMilliseconds"/>.</summary>
+    internal long AliasHostWaitsGivenUp => Interlocked.Read(ref _aliasHostWaitsGivenUp);
+
+    // Waits for the GPU's signal only (MetalGuestMemory.WaitForSubmission says why), and not for ever.
+    private bool WaitForEarlierSubmission(ulong serial, ulong address, ulong size)
+    {
+        Interlocked.Increment(ref _aliasHostWaits);
+        if (_completions.WaitForSignalled(serial, AliasHostWaitMilliseconds))
+        {
+            _guestMemory.NoteCompleted(CompletedSerial);
+            return true;
+        }
+
+        // Stopping the host cuts every wait short; anything else is a GPU that did not get there.
+        if (!_completions.WaitsCancelled && Interlocked.Increment(ref _aliasHostWaitsGivenUp) <= AliasHostWaitLines)
+        {
+            Console.Error.WriteLine(
+                $"[METAL-V2][WARN][ALIAS-HOST-WAIT] The GPU did not finish an earlier submission in {AliasHostWaitMilliseconds} ms, so " +
+                $"the window it uses is not replaced yet: address=0x{address:X16} size=0x{size:X} serial={serial} " +
+                $"completed={CompletedSerial} recording={_submissionSerial} n={AliasHostWaitsGivenUp}.");
+        }
+
+        return false;
     }
 
     private void DisposeAliasOrder()
@@ -121,6 +150,23 @@ internal sealed partial class MetalRenderHost
         OrderBehindSubmission(serial);
     }
 
+    private long _windowsReplacedSeen;
+
+    // As a draw or dispatch begins to be prepared, with its command buffer open and before anything of it is looked up: the
+    // textures over windows that were replaced since the last one are made again. Not where the windows are replaced: that is
+    // as a command buffer opens, which a writeback or an upload does with the image cache's lock held and its lists in use, or
+    // inside a binding. What was recorded in between reads no such texture. A renewal moves the image's binding version, the
+    // binding epoch and the change ring, so memos, bindless tables, the heap, recipes and replays all look again.
+    private void RenewReplacedWindowViews()
+    {
+        var replaced = _guestMemory.WindowsReplaced;
+        if (AliasOrder && replaced != _windowsReplacedSeen)
+        {
+            _windowsReplacedSeen = replaced;
+            _imageCache.RenewWindowViews();
+        }
+    }
+
     /// <summary>
     /// What is recorded from now on runs once the submission has completed, and every one before it. Free when it has, or when
     /// something recorded before already waits that long. Ends the open encoder.
@@ -141,8 +187,7 @@ internal sealed partial class MetalRenderHost
         if (!_completions.WantsCompletionHandler)
         {
             // Nothing would release the event for a buffer that failed.
-            Interlocked.Increment(ref _aliasHostWaits);
-            WaitForCommittedSerial(serial, MetalWaitReason.Other);
+            _ = WaitForEarlierSubmission(serial, 0, 0);
         }
         else
         {
@@ -169,5 +214,7 @@ internal sealed partial class MetalRenderHost
     private string AliasOrderCounters() =>
         $"windows_replaced={_guestMemory.WindowsReplaced} windows_replaced_in_flight={_guestMemory.WindowsReplacedInFlight} " +
         $"window_moves_held={_guestMemory.WindowMovesHeld} alias_orders={Interlocked.Read(ref _aliasOrders)} " +
-        $"alias_orders_inside={Interlocked.Read(ref _aliasOrdersInside)} alias_host_waits={Interlocked.Read(ref _aliasHostWaits)}";
+        $"alias_orders_inside={Interlocked.Read(ref _aliasOrdersInside)} alias_host_waits={Interlocked.Read(ref _aliasHostWaits)} " +
+        $"alias_host_waits_given_up={AliasHostWaitsGivenUp} " +
+        $"window_views_renewed={_imageCache.WindowViewsRenewed}";
 }

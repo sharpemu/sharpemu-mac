@@ -208,6 +208,26 @@ internal sealed class ProgramPermutation
 // One decoded program with its resource plan and every permutation compiled from it.
 internal sealed class ProgramSourceEntry
 {
+    // What this program was planned into again, once it had learned device data loads (ShaderProgramCache.CompleteProgram).
+    private ProgramSourceEntry? _replannedAs;
+
+    /// <summary>The entry this program goes on with: itself, or what it was planned into again, however often.</summary>
+    public ProgramSourceEntry Newest
+    {
+        get
+        {
+            var newest = this;
+            while (Volatile.Read(ref newest._replannedAs) is { } next)
+            {
+                newest = next;
+            }
+
+            return newest;
+        }
+    }
+
+    public void ReplaceWith(ProgramSourceEntry replanned) => Volatile.Write(ref _replannedAs, replanned);
+
     // Replaced once when an indirect image table proves too large to bind (see PreferHeapRecords).
     public required ShaderResourcePlan Plan { get; set; }
 
@@ -975,6 +995,13 @@ internal sealed partial class ShaderProgramCache
 
     private sealed class ShaderProgramPendingException() : Exception("The linked program is still being prepared.");
 
+    // A kept compute program (KeptComputeProgram) hands its entry in again at every dispatch. The entry it was planned into
+    // again only went into the table, so the kept one was planned again at each of them, until its identity recheck looked the
+    // program up (up to 63 dispatches later): a title whose programs learned loads while it ran made some 400 plans a frame
+    // where 100 were due. SHARPEMU_REPLANNED_PROGRAMS_KEPT=0 keeps the old entry again.
+    internal static bool KeepsReplannedPrograms { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_REPLANNED_PROGRAMS_KEPT") != "0";
+
     [ThreadStatic]
     private static ProgramSourceEntry? _lastEntry;
 
@@ -1370,6 +1397,11 @@ internal sealed partial class ShaderProgramCache
         ref uint pushDataCursor, out ShaderStageResources stage, bool deferLinking, ProgramSourceEntry? runtimeFallback = null,
         CallDispatchPreparation? preparation = null, bool replanRetry = false)
     {
+        if (KeepsReplannedPrograms)
+        {
+            entry = entry.Newest;
+        }
+
         if (_dataWritePending is not null && entry.DeviceDataGeneration != DeviceDataLoads.Generation)
         {
             // An earlier bind learned that the GPU writes data words this plan flattened: the
@@ -1390,6 +1422,7 @@ internal sealed partial class ShaderProgramCache
 
                 if (replanned is not null)
                 {
+                    entry.ReplaceWith(replanned);
                     entry = replanned;
                     BuildStaticState(source.Stage, options);
                     key = BuildProgramKey(source);

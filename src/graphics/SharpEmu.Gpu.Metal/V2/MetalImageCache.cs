@@ -1974,7 +1974,57 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// land after the bind: the caller does the full acquire, which lands it. With nothing held: a count read.
     /// </summary>
     private bool WindowViewOwesHeldWrites(MetalCachedImage image) =>
-        image.IsWindowLinearView && _owner.HeldWritesTouch(image.Description.Data.Address, image.Description.Data.Size);
+        image.IsWindowLinearView && ((_guestMemory.OrdersReplacedWindows && image.WindowReplaced) ||
+            _owner.HeldWritesTouch(image.Description.Data.Address, image.Description.Data.Size));
+
+    // The images that were made as window views; those that are none any more leave at the next RenewWindowViews.
+    private readonly List<MetalCachedImage> _windowViews = new();
+    private long _windowViewsRenewed;
+
+    /// <summary>Window views that got their texture again because their window was replaced.</summary>
+    internal long WindowViewsRenewed => Volatile.Read(ref _windowViewsRenewed);
+
+    /// <summary>
+    /// Windows were replaced: every view in one of them gets a texture over the new window, and what holds the old texture's
+    /// handle (memos, bindless tables, the heap) looks again.
+    /// </summary>
+    internal void RenewWindowViews()
+    {
+        using var held = _lock.Hold();
+        for (var index = _windowViews.Count - 1; index >= 0; index--)
+        {
+            var image = _windowViews[index];
+            if (image.Registered && image.IsWindowLinearView)
+            {
+                RenewWindowView(image);
+            }
+
+            if (!image.Registered || !image.IsWindowLinearView)
+            {
+                _windowViews[index] = _windowViews[^1];
+                _windowViews.RemoveAt(_windowViews.Count - 1);
+            }
+        }
+    }
+
+    // Caller holds the lock. An owned texture, filled as any other image's, where its bytes have no one window any more.
+    private void RenewWindowView(MetalCachedImage image)
+    {
+        if (!image.WindowReplaced || !_guestMemory.OrdersReplacedWindows)
+        {
+            return;
+        }
+
+        var shape = _transfer.ShapeFor(image.Description);
+        if (!TryMakeLinearView(in image.Description, ref shape, out var texture, out var window))
+        {
+            PromoteLinearView(image);
+            return;
+        }
+
+        RetireImage(image.RenewWindowView(texture, in shape, window));
+        _windowViewsRenewed++;
+    }
 
     private void OrderWindowViewAfterHeldWrites(MetalCachedImage image)
     {
@@ -2031,6 +2081,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
         else
         {
+            RenewWindowView(image);
             if (image.IsWindowLinearView &&
                 (request.Role != ImageRole.Texture || !image.CanWindowViewServe(request.View)))
             {
@@ -3435,7 +3486,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         var admitted = Admit(in description);
         var shape = firstLevel != 0 ? _transfer.ShapeFor(in admitted, firstLevel) : CreationShape(in admitted, role);
         nint viewTexture = 0;
-        var windowView = sampledOnly && firstLevel == 0 && TryCreateLinearView(in admitted, ref shape, out viewTexture);
+        MetalWindowPartition.Window? viewWindow = null;
+        var windowView = sampledOnly && firstLevel == 0 && TryCreateLinearView(in admitted, ref shape, out viewTexture, out viewWindow);
         if (!windowView && sampledOnly && lossyAllowed)
         {
             shape = LossyShapeFor(in admitted, shape);
@@ -3456,7 +3508,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         AdmitRunSets(image);
         if (windowView)
         {
-            image.MarkWindowLinearView();
+            image.MarkWindowLinearView(viewWindow);
+            _windowViews.Add(image);
             Interlocked.Increment(ref _linearViews);
         }
 
@@ -3515,9 +3568,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     // A sampled-only linear image whose bytes sit in one guest window becomes a texture over
     // those bytes. Caller holds the lock. False leaves the image to the owned-texture path.
-    private bool TryCreateLinearView(in ImageDescription description, ref MetalTextureShape shape, out nint texture)
+    private bool TryCreateLinearView(
+        in ImageDescription description, ref MetalTextureShape shape, out nint texture, out MetalWindowPartition.Window? window)
     {
         texture = 0;
+        window = null;
         if (!MetalLinearWindowView.Enabled || _watchingStopped || description.Data.Size == 0 ||
             description.TileMode != GuestTileMode.Linear || description.Type != GuestImageType.Color2D)
         {
@@ -3532,8 +3587,17 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return false;
         }
 
+        return TryMakeLinearView(in description, ref shape, out texture, out window);
+    }
+
+    // The texture of TryCreateLinearView over the window the image's bytes lie in now.
+    private bool TryMakeLinearView(
+        in ImageDescription description, ref MetalTextureShape shape, out nint texture, out MetalWindowPartition.Window? window)
+    {
+        texture = 0;
+        window = null;
         if (description.IsBlock || !MetalLinearWindowView.SupportsLinearFormat(shape.PixelFormat) ||
-            !_guestMemory.TryResolveInPlace(description.Data.Address, description.Data.Size, out var range) ||
+            !_guestMemory.TryResolveInPlace(description.Data.Address, description.Data.Size, out var range, out _, out window) ||
             !MetalLinearWindowView.Qualifies(
                 in description, in shape, range.Offset, LinearAlignment(shape.PixelFormat), out var bytesPerRow))
         {

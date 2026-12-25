@@ -34,6 +34,8 @@ public sealed class Gen5ExecSubsetAnalysis
     private readonly IReadOnlyList<Gen5ShaderInstruction> _instructions;
     private readonly Dictionary<uint, int> _indexByPc = [];
     private readonly bool _wave32;
+    // A mask is one SGPR, and a compare leaves the next one alone (Gen5ExecFullAnalysis).
+    private readonly bool _singleMasks;
     private readonly bool _valid = true;
     // The SGPRs that equal EXEC when each instruction starts, or null when the program cannot be followed.
     private State[]? _equal;
@@ -41,10 +43,11 @@ public sealed class Gen5ExecSubsetAnalysis
     // Earlier instruction index -> whether each instruction starts with EXEC a subset of its EXEC.
     private readonly Dictionary<int, bool[]?> _subsets = [];
 
-    public Gen5ExecSubsetAnalysis(Gen5ShaderProgram program, bool wave32)
+    public Gen5ExecSubsetAnalysis(Gen5ShaderProgram program, bool wave32, bool singleMasks = false)
     {
         _instructions = program.Instructions;
         _wave32 = wave32;
+        _singleMasks = singleMasks && wave32;
         for (var index = 0; index < _instructions.Count; index++)
         {
             if (_instructions[index].Opcode is "SSetpcB64" or "SSwappcB64" or "SRfeB64")
@@ -164,7 +167,7 @@ public sealed class Gen5ExecSubsetAnalysis
         }
 
         var wide = Gen5ExecFullAnalysis.IsWide(opcode);
-        var written = Gen5ExecFullAnalysis.WrittenScalars(instruction, wide, out var scalarDestination);
+        var written = Gen5ExecFullAnalysis.WrittenScalars(instruction, wide, out var scalarDestination, _singleMasks);
         var copies = input.Copies & ~written;
         if (WritesExec(written))
         {
@@ -202,7 +205,7 @@ public sealed class Gen5ExecSubsetAnalysis
 
         var holds = input.Holds;
         var wide = Gen5ExecFullAnalysis.IsWide(opcode);
-        var written = Gen5ExecFullAnalysis.WrittenScalars(instruction, wide, out var scalarDestination);
+        var written = Gen5ExecFullAnalysis.WrittenScalars(instruction, wide, out var scalarDestination, _singleMasks);
         var copies = input.Copies & ~written;
         var sources = instruction.Sources;
         bool Subset(int source) => source < sources.Count && IsCopy(sources[source], input.Copies, holds);

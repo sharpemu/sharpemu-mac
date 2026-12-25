@@ -449,6 +449,8 @@ public static partial class Gen5MslTranslator
         private int _formatBufferLoads;
         private bool _usesDecodedFormatLoads;
         private bool _usesFormatFetch;
+        // A formatted store that finds its format when it runs: the program carries sharpemu_format_pack.
+        private bool _usesRuntimeFormatStore;
         // A formatted access through a split (GCN) runtime V#: the program carries sharpemu_gcn_split_formats.
         private bool _usesGcnSplitFormats;
         private bool _usesBufferOffset;
@@ -1172,6 +1174,11 @@ public static partial class Gen5MslTranslator
             }
 
             AppendBufferWordConstants(source);
+            if (_usesRuntimeFormatStore)
+            {
+                source.Append(MslTemplates.Render("format_store_prelude"));
+            }
+
             AppendGcnSplitFormats(source);
             EmitHeapFunctions(source);
 
@@ -3198,6 +3205,7 @@ public static partial class Gen5MslTranslator
             var descriptorFormat = specialized.DescriptorFormat;
             var descriptorWord3 = FormatUInt((specialized.DescriptorFormat << 12) | (specialized.DescriptorSwizzle & 0xFFF));
             string? word3Constant = null;
+            var readsFormat = PortableBufferWord.ReadsFormatAtRuntime(specialized);
             if (_request.Bindings is { BufferWordCount: not 0 } portable && (uint)bindingIndex < portable.MemoryOffsetCount)
             {
                 // Portable buffers (PortableBufferWord): the V#'s stride, and the format word
@@ -3212,7 +3220,7 @@ public static partial class Gen5MslTranslator
                         ? BufferWordConstant(bindingIndex, 0, words, out _)
                         : ShaderDataDword(words);
                     stride = Temp("uint", $"({strideWord} & 0x{PortableBufferWord.StrideMask:X}u)");
-                    if (PortableBufferWord.ReadsFormatAtRuntime(specialized))
+                    if (readsFormat)
                     {
                         descriptorWord3 = Temp(
                             "uint",
@@ -3224,7 +3232,7 @@ public static partial class Gen5MslTranslator
                 else
                 {
                     stride = Temp("uint", $"({ShaderDataDword(words)} & 0x{PortableBufferWord.StrideMask:X}u)");
-                    if (PortableBufferWord.ReadsFormatAtRuntime(specialized))
+                    if (readsFormat)
                     {
                         descriptorWord3 = Temp("uint", ShaderDataDword(words + 1));
                     }
@@ -3233,7 +3241,7 @@ public static partial class Gen5MslTranslator
 
             else if (specialized.FormatSlot >= 0 && descriptorFormat == DescriptorConstants.InvalidFormat)
             {
-                // Without portable words a compute program's formatted loads still read word 3 at run time, from the
+                // Without portable words a compute program's formatted accesses still read word 3 at run time, from the
                 // slot the shared plan gave the buffer (BindingLayout.WriteBufferFormats).
                 if (specialized.FormatSlot >= _request.Bindings.BufferFormatCount)
                 {
@@ -3242,6 +3250,10 @@ public static partial class Gen5MslTranslator
                 }
 
                 descriptorWord3 = Temp("uint", ShaderDataDword(_request.Bindings.BufferFormatsDword + (uint)specialized.FormatSlot));
+            }
+            else
+            {
+                readsFormat = false;
             }
 
             var scalarOffset = instruction.Sources.Count > 2
@@ -3277,6 +3289,12 @@ public static partial class Gen5MslTranslator
             var components = FormatComponentCount(instruction.Opcode, control, out var d16);
             if (instruction.Opcode.StartsWith("BufferStoreFormat", StringComparison.Ordinal))
             {
+                if (readsFormat)
+                {
+                    EmitRuntimeBufferFormatStore(bindingIndex, address, control.VectorData, descriptorWord3, components, d16);
+                    return true;
+                }
+
                 if (descriptorFormat == 0)
                 {
                     return true;
@@ -3990,6 +4008,60 @@ public static partial class Gen5MslTranslator
             _indent--;
             Line("}");
             return true;
+        }
+
+        // A formatted store that converts with the descriptor word 3 bound when it runs (format_store_prelude.msl): the bytes
+        // TryEmitBufferFormatStore stores for the same word, and none for a format without components or a null descriptor.
+        private void EmitRuntimeBufferFormatStore(
+            int bindingIndex,
+            BufferAddress byteAddress,
+            uint vectorData,
+            string descriptorWord3,
+            uint transferred,
+            FormatD16 d16)
+        {
+            _usesRuntimeFormatStore = true;
+            var numberFormat = d16.Enabled
+                ? Temp("uint", $"(sharpemu_gfx10_formats[({descriptorWord3} >> 12) & 0x7Fu] >> 8) & 0xFFu")
+                : string.Empty;
+            var registers = Enumerable.Range(0, 4)
+                .Select(component => component < transferred ? FormatStoreComponent(vectorData, (uint)component, d16, numberFormat) : "0u")
+                .ToArray();
+            var values = Temp("uint4", "uint4(0u)");
+            var masks = Temp("uint4", "uint4(0u)");
+            var align = Temp("uint", "0u");
+            var bytes = Temp(
+                "uint",
+                $"sharpemu_format_pack({descriptorWord3}, uint4({string.Join(", ", registers)}), {transferred}u, {values}, {masks}, {align})");
+            var memory = BindingFormatMemory(bindingIndex);
+            var buffer = $"b{bindingIndex}, {BufferBytes(bindingIndex)}";
+            if (byteAddress.Contiguous)
+            {
+                Line($"if ({ExecCondition($"{bytes} != 0u && {memory.ElementInBounds(byteAddress.Base, bytes)}")})");
+                Line("{");
+                Line($"    sharpemu_store_element({buffer}, {byteAddress.Base} & ~{align}, ({bytes} + 3u) >> 2u, {values}, {masks});");
+                Line("}");
+                return;
+            }
+
+            // A placed element's dwords land apart: each has its own range, and merges at its own address.
+            var inBounds = new List<string> { $"{bytes} != 0u" };
+            for (uint dword = 0; dword < transferred; dword++)
+            {
+                var size = Temp("uint", $"min({bytes} - min({bytes}, {dword * sizeof(uint)}u), 4u)");
+                inBounds.Add($"({size} == 0u || {memory.ElementInBounds(byteAddress.At(dword * sizeof(uint)), size)})");
+            }
+
+            Line($"if ({ExecCondition(Temp("bool", string.Join(" && ", inBounds)))})");
+            Line("{");
+            for (uint dword = 0; dword < transferred; dword++)
+            {
+                Line(
+                    $"    sharpemu_store_element({buffer}, {byteAddress.At(dword * sizeof(uint))} & ~{align}, 1u, " +
+                    $"uint4({values}[{dword}], 0u, 0u, 0u), uint4({masks}[{dword}], 0u, 0u, 0u));");
+            }
+
+            Line("}");
         }
 
         // Where a formatted load reads its element's bytes: a host binding, or a V# held in

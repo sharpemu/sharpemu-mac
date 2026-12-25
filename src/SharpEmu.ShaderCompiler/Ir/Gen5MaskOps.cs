@@ -39,8 +39,9 @@ internal readonly record struct Gen5MaskOp(Gen5MaskOperand Destination, Gen5Mask
     /// The mask a scalar operation or a vector compare writes. Only the full wave's width counts: a 32-bit
     /// write in a wave64 keeps the other half. A compare writes 0 for the lanes EXEC has off; one under DPP may
     /// keep a lane's old bit and is not described. SAVEEXEC forms write two masks and are not described either.
+    /// With singleMasks (a 32-lane wave) VCC_HI holds a mask like any SGPR; a pair cannot start there.
     /// </summary>
-    public static bool TryDecode(Gen5ShaderInstruction instruction, bool wave32, out Gen5MaskOp operation)
+    public static bool TryDecode(Gen5ShaderInstruction instruction, bool wave32, out Gen5MaskOp operation, bool singleMasks = false)
     {
         operation = default;
         var opcode = instruction.Opcode;
@@ -58,7 +59,7 @@ internal readonly record struct Gen5MaskOp(Gen5MaskOperand Destination, Gen5Mask
                 Gen5SdwaControl { ScalarDestination: { } sdst } => sdst,
                 _ => Vcc,
             };
-            operation = new Gen5MaskOp(Register(target), Gen5MaskOpKind.Subset, exec, default);
+            operation = new Gen5MaskOp(Register(target, singleMasks), Gen5MaskOpKind.Subset, exec, default);
             return true;
         }
 
@@ -94,20 +95,21 @@ internal readonly record struct Gen5MaskOp(Gen5MaskOperand Destination, Gen5Mask
                 return false;
         }
 
-        operation = new Gen5MaskOp(Register(destination.Value), kind, Operand(sources[0]), sources.Count > 1 ? Operand(sources[1]) : default);
+        operation = new Gen5MaskOp(Register(destination.Value, singleMasks), kind, Operand(sources[0], singleMasks),
+            sources.Count > 1 ? Operand(sources[1], singleMasks) : default);
         return true;
     }
 
     // Inline constant 128 is 0.
-    internal static Gen5MaskOperand Operand(Gen5Operand operand) => operand switch
+    internal static Gen5MaskOperand Operand(Gen5Operand operand, bool singleMasks = false) => operand switch
     {
-        { Kind: Gen5OperandKind.ScalarRegister } => Register(operand.Value),
+        { Kind: Gen5OperandKind.ScalarRegister } => Register(operand.Value, singleMasks),
         { Kind: Gen5OperandKind.EncodedConstant, Value: 128 } => new Gen5MaskOperand(Gen5MaskOperandKind.Zero),
         _ => default,
     };
 
-    private static Gen5MaskOperand Register(uint register) =>
+    private static Gen5MaskOperand Register(uint register, bool singleMasks) =>
         register == ExecLow ? new Gen5MaskOperand(Gen5MaskOperandKind.Exec)
-        : register <= Vcc ? new Gen5MaskOperand(Gen5MaskOperandKind.Sgpr, register)
+        : register <= (singleMasks ? Vcc + 1 : Vcc) ? new Gen5MaskOperand(Gen5MaskOperandKind.Sgpr, register)
         : default;
 }

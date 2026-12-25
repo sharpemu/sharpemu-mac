@@ -512,8 +512,9 @@ internal sealed class MetalCompletionQueue : IDisposable
             ReleaseFailedThrough(serial);
         }
 
-        SubmissionFinished?.Invoke(serial);
         WakeWaiters();
+        // After the wakes: nobody waits for what it does unless this submission failed.
+        SubmissionFinished?.Invoke(serial);
         if (errorCode != 0)
         {
             // An idle worker would otherwise not look again until the guest submits, and a guest
