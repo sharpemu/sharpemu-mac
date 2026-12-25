@@ -6887,6 +6887,15 @@ public sealed unsafe partial class DirectExecutionBackend :
 					default:
 						thread.State = GuestThreadRunState.Faulted;
 						thread.BlockReason = blockReason;
+						if (exitReason == GuestNativeCallExitReason.Exception)
+						{
+							// The game goes on without this thread and may only stop much later, waiting for it.
+							Console.Error.WriteLine(
+								$"[LOADER][ERROR] Guest thread '{thread.Name}' ended by an error of the emulator: {blockReason} " +
+								$"(entry=0x{thread.EntryPoint:X16} imports={Interlocked.Read(ref thread.ImportCount)} " +
+								$"lastNid={Volatile.Read(ref thread.LastImportNid) ?? "none"} " +
+								$"ret=0x{Volatile.Read(ref thread.LastReturnRip):X16})");
+						}
 						break;
 				}
 				if (thread.State is GuestThreadRunState.Exited or GuestThreadRunState.Faulted)
