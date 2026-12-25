@@ -16,6 +16,7 @@ using SharpEmu.Libs.Gpu.Pipelines;
 //   dir=<copy of pipeline_cache/<title>/metal-v2>  (required; the list loader prunes files)
 //   mode=translate|compute|libraries               (default compute)
 //   mode=gpu  synthetic GPU-time benchmark of every translated shader (see GpuBench.cs)
+//   mode=scene  small dispatches of programs that load their V#s at run time (see GpuBench.Scene.cs)
 //   mode=gpureport csv=<gpu-*.csv,...> out=<dir>   ranking and variant A/B tables (GpuBenchReport.cs)
 //   mode=analysis hash=<comma-separated hex hashes> reports graphics IR opportunities only
 //   workers=4 tworkers=4 priority=normal|below limit=0 order=list|bigfirst
@@ -159,6 +160,11 @@ internal static class Program
         if (mode == "gpu")
         {
             return GpuBench.Run(dir, Arg);
+        }
+
+        if (mode == "scene")
+        {
+            return GpuBench.RunScene(dir, Arg);
         }
 
         if (mode == "disasm")

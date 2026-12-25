@@ -35,7 +35,7 @@ using SharpEmu.ShaderCompiler.Metal;
 //   check=1             hash what each variant stores (buffers and colour targets) to find a change of output
 //   alias=<name>        write the base variant under another name (a run under a translator environment variable)
 //   tag=<text> out=<dir> workers=3 limit=0
-internal static unsafe class GpuBench
+internal static unsafe partial class GpuBench
 {
     private const nuint ResourceShared = 0;
     private const nuint UsageRead = 1;
@@ -220,12 +220,25 @@ internal static unsafe class GpuBench
             for (var index = 0; index < computes.Count; index++)
             {
                 var (record, code) = computes[index];
+                if (only.Length > 0 && !only.Any(prefix => $"{record.Hash:X16}".StartsWith(prefix, StringComparison.Ordinal)))
+                {
+                    continue;
+                }
+
                 if (ShaderPrewarmCompiler.TryCompilePrewarm(record, code, compiler,
                         MetalRenderHost.PrewarmSharedInt64Atomics, MetalRenderHost.PrewarmExecGuardElision,
-                        MetalRenderHost.PrewarmSignedZeroInfNanPreserve, out var compiled, out _, out _) &&
+                        MetalRenderHost.PrewarmSignedZeroInfNanPreserve, out var compiled, out _, out var error,
+                        stableImageLimits: MetalStableImageLimits.Of(_device),
+                        runtimeImageSwizzles: MetalRenderHost.PrewarmRuntimeImageSwizzles,
+                        nonUniformSampledImageIndexing: MetalRenderHost.PrewarmNonUniformSampledImageIndexing,
+                        bindlessHeap: MetalRenderHost.BindlessHeapEnabled) &&
                     compiled is MetalCompiledGuestShader metal)
                 {
                     Add(index, record.Hash, new IGuestCompiledShaderAdapter(metal.Shader));
+                }
+                else if (only.Length > 0)
+                {
+                    Console.Error.WriteLine($"not translated: cs=0x{record.Hash:X16} {error}");
                 }
             }
         }
@@ -417,6 +430,10 @@ internal static unsafe class GpuBench
 
     // ---- compile ------------------------------------------------------------------------------
 
+    // A variant's source is named by item index, as dumpmsl= writes it, or by program hash.
+    private static string AltFile(string directory, Item item) =>
+        Path.Combine(directory, $"{item.Hash:X16}.metal") is var named && File.Exists(named) ? named : Path.Combine(directory, $"{item.Index}.metal");
+
     private static Built[] CompileItem(Item item, List<Variant> variants, int workers)
     {
         var result = new Built[variants.Count];
@@ -434,7 +451,7 @@ internal static unsafe class GpuBench
             var pool = MetalNative.objc_autoreleasePoolPush();
             try
             {
-                var source = variant.AltDirectory is { } altDirectory ? File.ReadAllText(Path.Combine(altDirectory, $"{item.Index}.metal")) : variant.Patch(item.Source);
+                var source = variant.AltDirectory is { } altDirectory ? File.ReadAllText(AltFile(altDirectory, item)) : variant.Patch(item.Source);
                 built.Source = source;
                 var t0 = Stopwatch.GetTimestamp();
                 built.Library = CompileLibrary(source, item.Shader.UsesPerVertexInputs, variant.Options, out built.Error);
