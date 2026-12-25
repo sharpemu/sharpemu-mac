@@ -1844,7 +1844,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
                   <StackPanel Classes="optionsSectionHeader">
                     <TextBlock Classes="optionsSectionTitle"
                                Text="{Binding [Options.Pssr.Tab], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
-                    <TextBlock Classes="optionsSectionDesc"
+                    <TextBlock x:Name="PssrPageDescription" Classes="optionsSectionDesc"
                                Text="{Binding [Options.Page.Pssr.Desc], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
                   </StackPanel>
 

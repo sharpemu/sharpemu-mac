@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
+using Avalonia.Controls;
 using SharpEmu.Libs.VideoOut.Upscaling;
 
 namespace SharpEmu.GUI;
@@ -27,7 +28,7 @@ public partial class MainWindow
     [
         LocalizedChoice.FromKey("Off", "Common.Off"),
         LocalizedChoice.FromKey("Quality", "Options.Pssr.Quality.Quality"),
-        LocalizedChoice.FromKey("Dlaa", "Options.Pssr.Quality.Dlaa"),
+        LocalizedChoice.FromKey("Dlaa", OperatingSystem.IsMacOS() ? "Options.Pssr.Quality.Dlaa.Mac" : "Options.Pssr.Quality.Dlaa"),
     ];
 
     private void InitializePssrControls()
@@ -92,6 +93,8 @@ public partial class MainWindow
         PssrXessHeader.IsVisible = PssrXessGroup.IsVisible = vendorRuntimes;
         if (OperatingSystem.IsMacOS())
         {
+            PssrPageDescription.Bind(TextBlock.TextProperty, LocalizedBinding("Options.Page.Pssr.Desc.Mac"));
+            PssrQualityRow.Bind(SettingRow.DescriptionProperty, LocalizedBinding("Options.Pssr.Quality.Desc.Mac"));
             PssrUpscalerRow.Bind(SettingRow.DescriptionProperty, LocalizedBinding("Options.Pssr.Upscaler.Desc.Mac"));
             PssrAutoChoiceRow.Bind(SettingRow.LabelProperty, LocalizedBinding("Options.Pssr.AutoChoice.Label.Mac"));
         }
@@ -164,8 +167,8 @@ public partial class MainWindow
         var localization = Localization.Instance;
         var pro = _settings.ConsoleModel == "PS5Pro";
         PssrQualityBox.IsEnabled = !pro;
-        var backend = SuperResolutionSettings.Choose(
-            SuperResolutionSettings.Parse(_settings.PssrUpscaler), SharpEmu.Logging.HostSystemInfo.GpuVendor);
+        var requested = SuperResolutionSettings.Parse(_settings.PssrUpscaler);
+        var backend = SuperResolutionSettings.Choose(requested, SharpEmu.Logging.HostSystemInfo.GpuVendor);
         var filesFound = backend switch
         {
             SuperResolutionBackend.Dlss => DlssRuntimeFiles.Missing(DlssDirectory()).Count == 0,
@@ -173,17 +176,29 @@ public partial class MainWindow
             SuperResolutionBackend.Xess => XessRuntimeFiles.Missing(XessDirectory()).Count == 0,
             _ => true,
         };
-        var notice = pro ? localization.Get("Options.Pssr.Quality.ProNotice")
-            : _settings.PssrQuality == "Off" ? null
-            : backend == SuperResolutionBackend.Basic ? localization.Get("Options.Pssr.Quality.NeedsUpscaler")
-            : filesFound ? null
-            : localization.Format("Options.Pssr.Quality.FilesMissing", backend switch
+        // Only the missing-files text names the upscaler; the others have no placeholder.
+        var notice = PssrQualityNoticeKey(pro, _settings.PssrQuality, requested, backend, filesFound) is { } key
+            ? localization.Format(key, backend switch
             {
                 SuperResolutionBackend.Dlss => "DLSS", SuperResolutionBackend.Fsr => "FSR", _ => "XeSS",
-            });
+            })
+            : null;
         PssrQualityNotice.Text = notice;
         PssrQualityNotice.IsVisible = notice is not null;
     }
+
+    /// <summary>
+    /// The text under the quality row: why the saved quality has no effect, or null when nothing stands in its way.
+    /// Basic without having been asked for means MetalFX is switched off (macOS).
+    /// </summary>
+    internal static string? PssrQualityNoticeKey(
+        bool pro, string? quality, SuperResolutionUpscaler requested, SuperResolutionBackend backend, bool filesFound) =>
+        pro ? "Options.Pssr.Quality.ProNotice"
+        : PssrQualityChoices.VariableValue(quality) is null ? null
+        : backend == SuperResolutionBackend.Basic
+            ? requested == SuperResolutionUpscaler.Basic ? "Options.Pssr.Quality.NeedsUpscaler" : "Options.Pssr.Quality.MetalFxOff"
+        : filesFound ? null
+        : "Options.Pssr.Quality.FilesMissing";
 
     private string UpscalerExecutableDirectory() =>
         _emulatorExePath is { } executable && Path.GetDirectoryName(executable) is { Length: > 0 } directory

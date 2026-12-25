@@ -86,6 +86,34 @@ public sealed class MacLauncherPortTests
         Assert.Equal(PssrQualityChoices.Variable, SuperResolutionSettings.QualityVariable);
     }
 
+    [Theory]
+    [InlineData(false, "Quality", "Auto", true, null)]
+    [InlineData(false, "Dlaa", "MetalFxSpatial", true, null)]
+    [InlineData(false, "Off", "Basic", true, null)]
+    [InlineData(false, "Off", "Auto", false, null)]
+    [InlineData(false, "Quality", "Basic", true, "Options.Pssr.Quality.NeedsUpscaler")]
+    [InlineData(false, "Quality", "Basic", false, "Options.Pssr.Quality.NeedsUpscaler")]
+    [InlineData(false, "Quality", "Auto", false, "Options.Pssr.Quality.MetalFxOff")]
+    [InlineData(false, "Dlaa", "Dlss", false, "Options.Pssr.Quality.MetalFxOff")]
+    [InlineData(true, "Quality", "Auto", true, "Options.Pssr.Quality.ProNotice")]
+    public void TheQualityNoticeOnMacOSSaysWhatKeepsUpscalingOff(
+        bool pro, string quality, string upscaler, bool metalFxAllowed, string? expected)
+    {
+        var requested = SuperResolutionSettings.Parse(upscaler);
+        var backend = SuperResolutionSettings.Choose(requested, SharpEmu.Logging.HostGpuVendor.Apple, metal: true, metalFxAllowed);
+
+        Assert.Equal(expected, MainWindow.PssrQualityNoticeKey(pro, quality, requested, backend, filesFound: true));
+    }
+
+    [Fact]
+    public void MissingRuntimeFilesAreNamedOnlyWhereARuntimeIsUsed()
+    {
+        Assert.Equal("Options.Pssr.Quality.FilesMissing", MainWindow.PssrQualityNoticeKey(
+            pro: false, "Quality", SuperResolutionUpscaler.Auto, SuperResolutionBackend.Fsr, filesFound: false));
+        Assert.Null(MainWindow.PssrQualityNoticeKey(
+            pro: false, "Quality", SuperResolutionUpscaler.Auto, SuperResolutionBackend.Fsr, filesFound: true));
+    }
+
     [Fact]
     public void TheGameWindowIsTheLargestNormalWindowOfTheEmulatorOrItsGpuHost()
     {
