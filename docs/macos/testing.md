@@ -24,6 +24,7 @@ dotnet test SharpEmu.slnx -c Release
 | `tests/SharpEmu.ShaderCompiler.Metal.Tests` | MSL translation, numerical execution of translated shaders, golden MSL output, an RDNA2 ALU conformance suite, and a sweep of every instruction in several operand forms. macOS only. |
 | `tests/SharpEmu.ShaderCompiler.Tests` | The shared shader decoder and IR. |
 | `tests/SharpEmu.Core.Memory.Tests`, `tests/SharpEmu.Host.Memory.Tests` | Guest memory and the macOS host memory layer. |
+| `tests/SharpEmu.Cpu.Translation.Tests` | The x86-64 to ARM64 translator, compared with Rosetta. Needs an arm64 test process and Rosetta; `SHARPEMU_TEST_REQUIRE_ORACLE=1` fails instead of skipping. |
 | `tests/SharpEmu.Application.Tests`, `tests/SharpEmu.Fonts.Tests`, `tests/SharpEmu.SourceGenerators.Tests` | Launcher logic, fonts, source generators. |
 
 `tests/Fixtures` holds data the tests read, and `tests/SharpEmu.Application.Persistence.Worker`
@@ -70,10 +71,12 @@ about 2,675 tests with 6 skipped) this way. Run the full x64 suites before
 changing the loader, CPU direct execution, the kernel or pthread HLE, or host
 memory.
 
-Variables for the conformance suite and the throughput tests:
+Variables for the conformance suite, the throughput tests and the ARM64 translator:
 
 | Variable | Effect |
 | --- | --- |
+| `SHARPEMU_TEST_GUEST_ELF=<path>` | Compares the translator with Rosetta on the code of this decrypted ELF. |
+| `SHARPEMU_TEST_GUEST_RANGE=<start>-<end>` | Only the code between these two hexadecimal addresses. |
 | `SHARPEMU_CONFORMANCE_REPORT=<dir>` | Writes the per-opcode table and failures of the ALU conformance run. |
 | `SHARPEMU_CONFORMANCE_CATEGORY=<a,b>` | Runs only those opcode categories. |
 | `SHARPEMU_TEST_THROUGHPUT_ROUNDS=<n>` | Repeats the image-transfer throughput measurement. |
@@ -112,6 +115,9 @@ order:
    [Native x64 tests](#native-x64-tests)).
 3. A CLI publish for `osx-x64`, then `scripts/macos/build-app.sh`, and an upload
    of the app bundle zip.
+4. On a second macOS runner, for the native arm64 emulator: the whole of
+   `tests/SharpEmu.Libs.Tests` with `-p:SharpEmuNativeArm64=true`, then
+   `build-app.sh` with `SHARPEMU_MAC_NATIVE_ARM64=1`.
 
 Pushes that only change Markdown or images do not start the workflow. CI does not
 set `SHARPEMU_TEST_REQUIRE_DEVICE`, so the device-gated tests do not exercise the

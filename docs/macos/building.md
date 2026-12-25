@@ -28,14 +28,19 @@ Install Rosetta 2 on Apple Silicon with `softwareupdate --install-rosetta`.
 
 The CPU backend runs the guest's x86-64 code natively, so the host process has
 to be x86-64. On Apple Silicon that means the `osx-x64` build running under
-Rosetta 2. `osx-x64` is the only macOS runtime identifier:
+Rosetta 2. It is the default and the one that ships:
 
 - `Directory.Build.props` pins the macOS runtime identifier of `SharpEmu.CLI`
   to `osx-x64`, whatever the build machine's architecture.
-- Building with `-r osx-arm64` fails with an explicit error
+- Building with `-r osx-arm64` alone fails with an explicit error
   (`src/SharpEmu.CLI/SharpEmu.CLI.csproj`).
 - At start-up the CLI rejects a process that is not x86-64 and prints how to
   install Rosetta (`CheckHostArchitecture` in `src/SharpEmu.CLI/Program.cs`).
+
+`-p:SharpEmuNativeArm64=true` builds the other kind of emulator, a native
+arm64 process that translates the guest's code and needs no Rosetta. It will
+replace the `osx-x64` build once it runs everything as well. See
+[Native arm64 guest execution](arm64-execution.md).
 
 ## Build and test
 
@@ -88,16 +93,22 @@ The script:
 Output goes to `artifacts/macos/`:
 `SharpEmu.app`, the zip, and an optional disk image.
 
+`SHARPEMU_MAC_NATIVE_ARM64=1 scripts/macos/build-app.sh` does the same for the
+native arm64 emulator. That bundle has a single arm64 process, so it carries
+neither a GPU host nor a second launcher. It goes to `artifacts/macos-arm64/`, needs
+macOS 26.5 and is packed as `sharpemu-<version>-osx-arm64-app.zip`.
+
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `SHARPEMU_OUTPUT_DIR` | `artifacts/macos` | Where `SharpEmu.app` is written. |
 | `SHARPEMU_BUNDLE_ID` | `io.github.sharpemu.mac` | `CFBundleIdentifier`. |
+| `SHARPEMU_MAC_NATIVE_ARM64` | `0` | `1` builds the native arm64 emulator. |
 | `SHARPEMU_MIN_MACOS` | `15.0` | `LSMinimumSystemVersion`. |
 | `SHARPEMU_CODESIGN_IDENTITY` | unset (ad-hoc) | Signing identity. |
 | `SHARPEMU_MAC_R2R` | `true` | `false` publishes without ReadyToRun. |
 | `SHARPEMU_MAC_FORBID_SDL` | `1` | `0` allows SDL3 in the output, for bisecting only. |
-| `SHARPEMU_MAC_KEEP_UNIVERSAL` | `0` | `1` keeps arm64 slices in universal libraries. |
-| `SHARPEMU_MAC_DMG` | `0` | `1` also writes `sharpemu-<version>-osx-x64.dmg`. |
+| `SHARPEMU_MAC_KEEP_UNIVERSAL` | `0` | `1` keeps the other architecture's slices in universal libraries. |
+| `SHARPEMU_MAC_DMG` | `0` | `1` also writes a disk image, `sharpemu-<version>-osx-x64.dmg`. |
 | `SHARPEMU_BUILD_WORKERS` | `2` | Maximum MSBuild workers. |
 | `SHARPEMU_MAC_GET_TASK_ALLOW` | `0` | `1` adds `get-task-allow`. For local measurement builds only. |
 
