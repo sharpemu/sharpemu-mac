@@ -80,6 +80,20 @@ public sealed class AprReadAheadTests
     }
 
     [Fact]
+    public void ASubmissionQueuesItsReadsWhileAFileIsOpened()
+    {
+        // Asking for a read may open its file, however long that takes: a submission holds the lock of all priorities then.
+        var queued = false;
+        AmprExports.ReadAheadWindow window = null!;
+        window = new AmprExports.ReadAheadWindow(8 * Block, (_, _, _) =>
+            queued = Task.Run(() => window.Queue(3, 0, 0x1000)).Wait(TimeSpan.FromSeconds(10)));
+        window.Queue(1, 0, 0x1000);
+        window.Queue(2, 0, 0x1000);
+        window.Advance();
+        Assert.True(queued);
+    }
+
+    [Fact]
     public void OnlyTheStartOfALongReadIsAskedForAndItNeedNotFitTheWindow()
     {
         var (window, asked) = Create(blocks: 4);

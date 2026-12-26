@@ -60,31 +60,50 @@ public static partial class AmprExports
         /// <summary>The next read in order has run.</summary>
         public void Executed()
         {
+            List<(uint File, ulong Offset, ulong Size)>? next;
             lock (_gate)
             {
                 _executed = Math.Min(_executed + 1, _lastQueued);
-                AdvanceLocked();
+                next = AdvanceLocked();
             }
+
+            Ask(next);
         }
 
         /// <summary>Every read up to this one has run, or never will: a buffer stops at a command that fails.</summary>
         public void Finished(long number)
         {
+            List<(uint File, ulong Offset, ulong Size)>? next;
             lock (_gate)
             {
                 if (number <= _executed) return;
                 _executed = number;
-                AdvanceLocked();
+                next = AdvanceLocked();
             }
+
+            Ask(next);
         }
 
         public void Advance()
         {
-            lock (_gate) AdvanceLocked();
+            List<(uint File, ulong Offset, ulong Size)>? next;
+            lock (_gate) next = AdvanceLocked();
+            Ask(next);
         }
 
-        private void AdvanceLocked()
+        // Outside the gate: it may open the file, and a submission takes the gate while it holds the one of all priorities.
+        private void Ask(List<(uint File, ulong Offset, ulong Size)>? reads)
         {
+            foreach (var (file, offset, size) in reads ?? [])
+            {
+                prefetch(file, offset, size);
+            }
+        }
+
+        // The reads to ask for now, or null.
+        private List<(uint File, ulong Offset, ulong Size)>? AdvanceLocked()
+        {
+            List<(uint File, ulong Offset, ulong Size)>? next = null;
             while (_asked.TryPeek(out var oldest) && oldest.Number <= _executed)
             {
                 _askedBytes -= _asked.Dequeue().Cost;
@@ -101,12 +120,14 @@ public static partial class AmprExports
 
                 var start = Math.Min(read.Size, (ulong)LongestStart);
                 var cost = ((long)start + BlockBytes - 1) / BlockBytes * BlockBytes;
-                if (_askedBytes != 0 && _askedBytes + cost > windowBytes) return;
+                if (_askedBytes != 0 && _askedBytes + cost > windowBytes) break;
                 _queued.Dequeue();
                 _asked.Enqueue((read.Number, cost));
                 _askedBytes += cost;
-                prefetch(read.File, read.Offset, start);
+                (next ??= []).Add((read.File, read.Offset, start));
             }
+
+            return next;
         }
     }
 
