@@ -81,10 +81,19 @@ public sealed class MetalFrameInterpolatorTests(ITestOutputHelper output)
                         motionScale ?? Vector2.One, DepthReversed: true, reset),
                     View, Frame, Out, Out, SuperResolutionRig.Rgba16Float, hud ? Scene : 0, 1 / 30f),
                 Generated, out refusal);
+            if (View is { } camera)
+            {
+                Assert.Equal(camera, new MetalInterpolationCamera(
+                    Property("nearPlane"), Property("farPlane"), Property("fieldOfView"), Property("aspectRatio")));
+            }
+
             commandBuffer.Commit();
             commandBuffer.WaitUntilCompleted();
             Assert.Equal(4UL, (ulong)commandBuffer.Status());
             return made;
+
+            float Property(string name) =>
+                MetalFxNative.SendFloat(Interpolator.Interpolator, MetalNative.Selector(name), 0);
         }
 
         public float[] Read() => rig.ReadRgba16(Generated, Out, Out);
@@ -249,34 +258,28 @@ public sealed class MetalFrameInterpolatorTests(ITestOutputHelper output)
         Assert.Equal(2, sequence.Interpolator.Builds);
     }
 
-    // A request in the MFSR2 form has no camera: MetalFX then keeps its own values.
-    [Fact]
-    public void TheFrameIsAsGoodWithoutACamera()
+    // A request in the MFSR2 form has no camera, and MetalFX then keeps its own values. That is only right while its picture
+    // does not depend on them: on macOS 27.2 every camera gives the same one, bit for bit.
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(6, false)]
+    [InlineData(6, true)]
+    public void TheFrameIsAsGoodWithoutACamera(int pan, bool hud)
     {
         if (!RequireDevice()) return;
         using var rig = new SuperResolutionRig(Device.Value);
-        foreach (var (scene, pan, hud) in new[] { ("still background", 0, false), ("moving background", 6, false), ("HUD", 6, true) })
+        var none = MoveSquare(rig, hud, out _, camera: null, pan);
+        foreach (var camera in new[] { Camera, new(10, 20, 5, 1), new MetalInterpolationCamera(0.001f, 1e6f, 150, 3) })
         {
-            var reference = MoveSquare(rig, hud, out _, Camera, pan);
-            foreach (var (name, camera) in new (string, MetalInterpolationCamera?)[]
+            var picture = MoveSquare(rig, hud, out _, camera, pan);
+            double worst = 0;
+            for (var at = 0; at < picture.Length; at++)
             {
-                ("the same again", Camera),
-                ("none", null),
-                ("a telephoto lens far away", new MetalInterpolationCamera(10, 20, 5, 1)),
-                ("a wide lens with a far horizon", new MetalInterpolationCamera(0.001f, 1e6f, 150, 3)),
-            })
-            {
-                var picture = MoveSquare(rig, hud, out _, camera, pan);
-                double worst = 0, sum = 0;
-                for (var at = 0; at < picture.Length; at += 4)
-                {
-                    var difference = Math.Abs(picture[at] - reference[at]);
-                    worst = Math.Max(worst, difference);
-                    sum += difference;
-                }
-
-                output.WriteLine($"{scene}, {name}: worst difference {worst:F5}, mean {sum / (picture.Length / 4):F6}");
+                worst = Math.Max(worst, Math.Abs(picture[at] - none[at]));
             }
+
+            output.WriteLine($"{camera}: worst difference {worst:F5}");
+            Assert.True(worst < 0.01, $"the picture depends on the camera: {worst:F5} with {camera}");
         }
     }
 

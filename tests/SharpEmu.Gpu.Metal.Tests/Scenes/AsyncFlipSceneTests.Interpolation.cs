@@ -125,7 +125,10 @@ public sealed partial class AsyncFlipSceneTests
             PssrPacket(session, session.VideoOut.SecondDisplay, withCamera: true),
         ];
         for (var frame = 0; frame < 4; frame++) SubmitFrame(session, pssr[frame % 2], frame, hud: true, buffer: frame % 2);
-        Assert.Equal([false, false, true, true], session.Target.Generated.Select(bytes => bytes is not null));
+        // A buffer is known to be a display buffer once it was shown: the HUD is taken apart from the third flip on, and that
+        // starts over.
+        Assert.Equal([false, false, false, true], session.Target.Generated.Select(bytes => bytes is not null));
+        Assert.Equal(2, session.Rig.Host.InterpolationRefusals(MetalInterpolationRefusal.FirstFrame));
 
         SubmitFrame(session, pssr[1], 4, hud: true, buffer: 0);
         Assert.Null(session.Target.Generated[^1]);

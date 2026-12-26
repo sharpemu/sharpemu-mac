@@ -250,7 +250,7 @@ finished pictures, the depth and motion vectors the temporal scaler was given, a
 view and aspect from the projection, near and far plane). A request in the MFSR2 form has no camera; MetalFX then keeps its
 own values, which the log says once. Motion vectors are in input pixels from the current position to
 the previous one, as for the scaler (pinned by `MetalFrameInterpolatorTests`). MetalFX keeps a history, so the first frame
-after a cut or a gap is encoded too, but not shown.
+after a cut or a gap is encoded too, but not shown. For the next one or two it can still return the newer picture itself.
 
 When the upscaled image is itself a display buffer, what the game draws on it before the flip is its HUD: the picture is
 copied right after the upscale, and MetalFX interpolates that and puts the HUD of the newer frame on top. Otherwise the
