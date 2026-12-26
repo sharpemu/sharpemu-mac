@@ -176,42 +176,57 @@ public sealed partial class AudioOut2QueueTests
         Assert.True(ctx.TryReadUInt64(PollEventHandleSlot, out var flag));
 
         // Another thread sets the flag 5 ms in: the wait ends then, not at the 50 ms cap. A dedicated
-        // thread, not the pool: a busy test host can start a pool task only after the cap.
-        var clock = Stopwatch.StartNew();
-        var setAtMs = -1L;
-        var setResult = -1;
-        var setter = new Thread(() =>
+        // thread, not the pool: a busy test host can start a pool task only after the cap. It can hold either
+        // thread itself for as long, so one try in time is enough; a wait the flag does not end is late in all.
+        const int tries = 20;
+        var late = new List<string>();
+        for (var attempt = 0; attempt < tries; attempt++)
         {
-            Thread.Sleep(5);
-            var setCtx = new CpuContext(_memory, Generation.Gen5) { FsBase = PollFsBase + 0x400 };
-            setCtx[CpuRegister.Rdi] = flag;
-            setCtx[CpuRegister.Rsi] = 1;
-            Volatile.Write(ref setAtMs, clock.ElapsedMilliseconds);
-            setResult = KernelEventFlagCompatExports.KernelSetEventFlag(setCtx);
-        }) { IsBackground = true };
-        setter.Start();
-        _ctx[CpuRegister.Rdi] = context;
-        _ctx[CpuRegister.Rsi] = PollLevelAddress;
-        _ctx[CpuRegister.Rdx] = PollAvailableAddress;
-        Assert.Equal(0, AudioOut2Exports.AudioOut2ContextGetQueueLevel(_ctx));
-        _ctx.FsBase = PollFsBase;
-        Assert.True(_ctx.TryWriteUInt32(PollTimeoutSlot, 0));
-        _ctx[CpuRegister.Rdi] = flag;
-        _ctx[CpuRegister.Rsi] = 1;
-        _ctx[CpuRegister.Rdx] = 0x12;
-        _ctx[CpuRegister.Rcx] = PollResultSlot;
-        _ctx[CpuRegister.R8] = PollTimeoutSlot;
-        Assert.Equal(0, KernelEventFlagCompatExports.KernelWaitEventFlag(_ctx));
-        var endedAtMs = clock.ElapsedMilliseconds;
-        setter.Join();
-        Assert.Equal(0, setResult);
+            var clearCtx = new CpuContext(_memory, Generation.Gen5) { FsBase = PollFsBase };
+            clearCtx[CpuRegister.Rdi] = flag;
+            clearCtx[CpuRegister.Rsi] = 0;
+            Assert.Equal(0, KernelEventFlagCompatExports.KernelClearEventFlag(clearCtx));
 
-        // Measured from the set: a setter the host scheduled only after the cap says nothing.
-        var setAt = Volatile.Read(ref setAtMs);
-        if (setAt >= 0 && setAt < endedAtMs)
-        {
-            Assert.True(endedAtMs - setAt < 35, $"wait ended {endedAtMs - setAt} ms after the flag was set");
+            var clock = Stopwatch.StartNew();
+            var setAtMs = -1L;
+            var setResult = -1;
+            var setter = new Thread(() =>
+            {
+                Thread.Sleep(5);
+                var setCtx = new CpuContext(_memory, Generation.Gen5) { FsBase = PollFsBase + 0x400 };
+                setCtx[CpuRegister.Rdi] = flag;
+                setCtx[CpuRegister.Rsi] = 1;
+                Volatile.Write(ref setAtMs, clock.ElapsedMilliseconds);
+                setResult = KernelEventFlagCompatExports.KernelSetEventFlag(setCtx);
+            }) { IsBackground = true };
+            setter.Start();
+            _ctx[CpuRegister.Rdi] = context;
+            _ctx[CpuRegister.Rsi] = PollLevelAddress;
+            _ctx[CpuRegister.Rdx] = PollAvailableAddress;
+            Assert.Equal(0, AudioOut2Exports.AudioOut2ContextGetQueueLevel(_ctx));
+            _ctx.FsBase = PollFsBase;
+            Assert.True(_ctx.TryWriteUInt32(PollTimeoutSlot, 0));
+            _ctx[CpuRegister.Rdi] = flag;
+            _ctx[CpuRegister.Rsi] = 1;
+            _ctx[CpuRegister.Rdx] = 0x12;
+            _ctx[CpuRegister.Rcx] = PollResultSlot;
+            _ctx[CpuRegister.R8] = PollTimeoutSlot;
+            var waitResult = KernelEventFlagCompatExports.KernelWaitEventFlag(_ctx);
+            var endedAtMs = clock.ElapsedMilliseconds;
+            setter.Join();
+            Assert.Equal(0, setResult);
+
+            var setAt = Volatile.Read(ref setAtMs);
+            if (waitResult == 0 && endedAtMs - setAt < 35)
+            {
+                return;
+            }
+
+            Assert.True(waitResult is 0 or (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT, $"0x{waitResult:X8}");
+            late.Add($"0x{waitResult:X8} at {endedAtMs} ms, set at {setAt} ms");
         }
+
+        Assert.Fail($"no wait ended with the flag: {string.Join("; ", late)}");
     }
 
     // Optional benchmark: SHARPEMU_AUDIO_IDLE_WAIT_BENCH_OUTPUT=<json path>. Run it once as is and once
