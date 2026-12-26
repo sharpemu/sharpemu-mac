@@ -304,12 +304,6 @@ public static class LiveSwitches
     // texture (MetalImageCache.ImageFills).
     public static readonly LiveSwitch ImageFills = Add(Flag("SHARPEMU_METAL_V2_IMAGE_FILLS"));
 
-    // The idle nap of guest job workers (IdleNapExports): its length, and how long a worker that has started to nap goes
-    // on spinning first. 0 = what the title patch asked for.
-    public static readonly LiveSwitch IdleNapLength = Add(Microseconds("SHARPEMU_IDLE_NAP_LENGTH_US"));
-
-    public static readonly LiveSwitch IdleNapSpin = Add(Microseconds("SHARPEMU_IDLE_NAP_SPIN_US"));
-
     // Scheduling of the threads a frame waits on (HostFrameThreads; FrameThreadPolicy order).
     public static readonly LiveSwitch FrameThreadPolicy = Add(new LiveSwitch("SHARPEMU_FRAME_THREAD_POLICY", LiveOwner.Immediate,
         "realtime|timeshare",
@@ -468,14 +462,6 @@ public static class LiveSwitches
         _ => throw new InvalidOperationException($"SHARPEMU_FRAME_THREAD_POLICY={value} is not qos, realtime or timeshare."),
     };
 
-    /// <summary>The start value of a switch in whole microseconds: 0 when unset, refused when not a value the switch takes.</summary>
-    internal static int ParseMicrosecondsEnvironment(string name, string? value) =>
-        string.IsNullOrWhiteSpace(value) ? 0
-        : ParseMicroseconds(value.Trim()) ?? throw new InvalidOperationException($"{name}={value} is not 0 to 100000 microseconds.");
-
-    private static int? ParseMicroseconds(string text) =>
-        int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value <= 100_000 ? value : null;
-
     /// <summary>The start value of the overlay's redraw rate: 10 when unset, refused when not 1 to 60.</summary>
     internal static int ParseOverlayHzEnvironment(string? value) =>
         string.IsNullOrWhiteSpace(value) ? 10
@@ -493,10 +479,6 @@ public static class LiveSwitches
     private static LiveSwitch Bar(string name, int unset) => new(name, LiveOwner.Worker, "1..100000",
         ParseBarEnvironment(Environment.GetEnvironmentVariable(name), unset),
         ParseBar, static value => value.ToString(CultureInfo.InvariantCulture));
-
-    private static LiveSwitch Microseconds(string name) => new(name, LiveOwner.Immediate, "0..100000",
-        ParseMicrosecondsEnvironment(name, Environment.GetEnvironmentVariable(name)),
-        ParseMicroseconds, static value => value.ToString(CultureInfo.InvariantCulture));
 
     /// <summary>The start value of a switch that is on unless turned off, or off unless turned on: refused when neither.</summary>
     internal static int ParseFlagEnvironment(string name, string? value, int unset = 1) =>
