@@ -6,6 +6,8 @@
 
 using System.Buffers.Binary;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 
 namespace SharpEmu.HLE.FileSystem.Pkg;
 
@@ -16,7 +18,7 @@ namespace SharpEmu.HLE.FileSystem.Pkg;
 // checked: corrupt input throws InvalidDataException.
 internal static class Kraken
 {
-    private const int ChunkMax = 0x20000;
+    public const int ChunkMax = 0x20000;
     private const int SeedSize = 8;
     private const uint Chunk0SubLit = 0x01;
     private const uint Chunk0NewLz = 0x02;
@@ -33,9 +35,9 @@ internal static class Kraken
     {
         public readonly uint[] Prefix = new uint[CodePrefixOrg.Length];
         public readonly byte[] Syms = new byte[1280];
-        public readonly HuffLut Lut = new();
-        public readonly HuffLut Rev = new();
+        public readonly ushort[] Lut = new ushort[HuffLutSize];
         public readonly byte[] CodeLen = new byte[512 + 16];
+        public readonly (int Sym, int Count)[] Ranges = new (int Sym, int Count)[128];
         public readonly uint[] U32s = new uint[512];
         public readonly LzTable Table = new();
         public byte[] Lit = [];
@@ -46,6 +48,9 @@ internal static class Kraken
         public int[] Offs = [];
         public int[] Lens = [];
     }
+
+    // Bytes a literal copy may read past the literals, and write past its end when the block has them left.
+    private const int CopySlack = 16;
 
     private static T[] Room<T>(ref T[] buffer, int length)
     {
@@ -68,6 +73,10 @@ internal static class Kraken
 
     private static uint Shr(uint v, long n) => n is >= 0 and < 32 ? v >> (int)n : 0;
 
+    // Whether the block is stored as two chunks. The first decodes alone; the second goes on from the first one's output.
+    public static bool HasTwoChunks(long payloadLength, uint firstChunkComp, long length) =>
+        firstChunkComp != 0 && firstChunkComp < payloadLength && length > ChunkMax;
+
     // Decodes one stored block into `dst` (exactly its uncompressed size).
     public static void DecodeBlock(ReadOnlySpan<byte> payload, uint flags, uint firstChunkComp, Span<byte> dst)
     {
@@ -81,35 +90,30 @@ internal static class Kraken
             return;
         }
 
-        var oneChunk = firstChunkComp == 0 || firstChunkComp >= payload.Length || dst.Length <= ChunkMax;
-        if (oneChunk)
+        if (!HasTwoChunks(payload.Length, firstChunkComp, dst.Length))
         {
             DecodeSubChunk(payload, dst, 0, dst.Length, (flags & Chunk0NewLz) != 0, true, SubLit(flags, Chunk0SubLit));
             return;
         }
 
-        var chunk0Dst = Math.Min(dst.Length, ChunkMax);
-        var chunk1Dst = dst.Length - chunk0Dst;
-        var chunk0Comp = (int)firstChunkComp;
-        var chunk1Comp = payload.Length - chunk0Comp;
-        if (chunk1Dst == 0 && chunk1Comp != 0)
-        {
-            throw Malformed();
-        }
-
-        DecodeSubChunk(payload[..chunk0Comp], dst, 0, chunk0Dst, (flags & Chunk0NewLz) != 0, true, SubLit(flags, Chunk0SubLit));
-        if (chunk1Dst > 0)
-        {
-            DecodeSubChunk(
-                payload[chunk0Comp..],
-                dst,
-                chunk0Dst,
-                chunk1Dst,
-                (flags & Chunk1NewLz) != 0,
-                (flags & Chunk1Restart) != 0,
-                SubLit(flags, Chunk1SubLit));
-        }
+        DecodeFirstChunk(payload[..(int)firstChunkComp], flags, dst);
+        DecodeSecondChunk(payload[(int)firstChunkComp..], flags, dst);
     }
+
+    // The first ChunkMax bytes of a block of two chunks. `dst` is the whole block: a few bytes past the chunk may be written.
+    public static void DecodeFirstChunk(ReadOnlySpan<byte> payload, uint flags, Span<byte> dst) =>
+        DecodeSubChunk(payload, dst, 0, ChunkMax, (flags & Chunk0NewLz) != 0, true, SubLit(flags, Chunk0SubLit));
+
+    // The rest of a block of two chunks, whose first one is in `dst` already and only read here.
+    public static void DecodeSecondChunk(ReadOnlySpan<byte> payload, uint flags, Span<byte> dst) =>
+        DecodeSubChunk(
+            payload,
+            dst,
+            ChunkMax,
+            dst.Length - ChunkMax,
+            (flags & Chunk1NewLz) != 0,
+            (flags & Chunk1Restart) != 0,
+            SubLit(flags, Chunk1SubLit));
 
     private static int SubLit(uint flags, uint bit) => (flags & bit) != 0 ? 0 : 1;
 
@@ -146,7 +150,7 @@ internal static class Kraken
     }
 
     // The streams of one LZ chunk, in the thread's scratch buffers: only the first ...Length entries are the chunk's.
-    private sealed class LzTable
+    internal sealed class LzTable
     {
         public byte[] Lit = [];
         public int LitLength;
@@ -175,13 +179,7 @@ internal static class Kraken
         var table = ReadLzTable(src, ref sp, dstLen);
         var start = dstStart + (withSeed ? SeedSize : 0);
         var end = dstStart + dstLen;
-        var ok = literalMode switch
-        {
-            1 => ProcessType1(table, dst, start, end),
-            0 => ProcessType0(table, dst, start, end),
-            _ => false,
-        };
-        if (!ok)
+        if (!RunCommands(table, dst, start, end, delta: literalMode == 0))
         {
             throw Malformed();
         }
@@ -449,213 +447,161 @@ internal static class Kraken
         return u == u32Len;
     }
 
-    private static int RecentAt(ReadOnlySpan<int> values, int index) => index < values.Length ? values[index] : 0;
-
-    private static bool ProcessType1(LzTable t, Span<byte> dst, int start, int dstEnd)
+    // Runs the commands of one chunk: literals, then a match. With `delta` a literal is the difference to the byte the last
+    // offset back. Every length is checked against its stream and the block before it is used. A copy goes eight bytes at a
+    // time and may write up to CopySlack bytes past its end, inside the block: the next command overwrites them, and the last
+    // literals end exactly at dstEnd.
+    internal static unsafe bool RunCommands(LzTable t, Span<byte> block, int start, int dstEnd, bool delta)
     {
-        ReadOnlySpan<byte> lit = t.Lit.AsSpan(0, t.LitLength), cmd = t.Cmd.AsSpan(0, t.CmdLength);
-        ReadOnlySpan<int> offs = t.Offs.AsSpan(0, t.OffsLength), lens = t.Lens.AsSpan(0, t.LensLength);
+        // The offsets of the last three matches at 3 to 5, and the next new one at 6.
+        var recent = stackalloc int[7] { 0, 0, 0, -8, -8, -8, 0 };
         int cmdI = 0, lenI = 0, litI = 0, offsI = 0;
+        int cmdLength = t.CmdLength, litLength = t.LitLength, offsLength = t.OffsLength, lensLength = t.LensLength;
         var dstPos = start;
-        Span<int> recent = [0, 0, 0, -8, -8, -8, 0];
-        while (cmdI < cmd.Length)
-        {
-            int f = cmd[cmdI++];
-            var litLen = f & 3;
-            var offsIndex = f >> 6;
-            var matchLen = (f >> 2) & 0xF;
-            if (litLen == 3)
-            {
-                if (lenI >= lens.Length || lens[lenI] < 0)
-                {
-                    return false;
-                }
-
-                litLen = lens[lenI++];
-            }
-
-            recent[6] = RecentAt(offs, offsI);
-            if (litLen != 0)
-            {
-                if (litI + litLen > lit.Length || dstPos + litLen > dstEnd)
-                {
-                    return false;
-                }
-
-                lit.Slice(litI, litLen).CopyTo(dst.Slice(dstPos, litLen));
-                dstPos += litLen;
-                litI += litLen;
-            }
-
-            var offset = recent[offsIndex + 3];
-            recent[offsIndex + 3] = recent[offsIndex + 2];
-            recent[offsIndex + 2] = recent[offsIndex + 1];
-            recent[offsIndex + 1] = recent[offsIndex];
-            recent[3] = offset;
-            offsI += ((offsIndex + 1) & 4) >> 2;
-            var from = (long)dstPos + offset;
-            // A match copies bytes already written in this block.
-            if (from < 0 || from >= dstPos)
-            {
-                return false;
-            }
-
-            int actual;
-            if (matchLen != 15)
-            {
-                actual = matchLen + 2;
-            }
-            else
-            {
-                if (lenI >= lens.Length || lens[lenI] < 0)
-                {
-                    return false;
-                }
-
-                actual = 14 + lens[lenI++];
-                if (actual < 0)
-                {
-                    return false;
-                }
-            }
-
-            if (dstPos + actual > dstEnd || from + actual > dst.Length)
-            {
-                return false;
-            }
-
-            CopyMatch(dst, (int)from, dstPos, actual);
-            dstPos += actual;
-        }
-
-        if (offsI != offs.Length || lenI != lens.Length)
-        {
-            return false;
-        }
-
-        var finalLen = dstEnd - dstPos;
-        if (finalLen != lit.Length - litI)
-        {
-            return false;
-        }
-
-        lit[litI..].CopyTo(dst.Slice(dstPos, finalLen));
-        return true;
-    }
-
-    private static void DeltaLiterals(Span<byte> dst, int at, ReadOnlySpan<byte> lit, int lastOffset)
-    {
-        for (var c = 0; c < lit.Length; c++)
-        {
-            var back = (long)at + c + lastOffset;
-            var prev = back >= 0 && back < dst.Length ? dst[(int)back] : (byte)0;
-            dst[at + c] = (byte)(lit[c] + prev);
-        }
-    }
-
-    private static bool ProcessType0(LzTable t, Span<byte> dst, int start, int dstEnd)
-    {
-        ReadOnlySpan<byte> lit = t.Lit.AsSpan(0, t.LitLength), cmd = t.Cmd.AsSpan(0, t.CmdLength);
-        ReadOnlySpan<int> offs = t.Offs.AsSpan(0, t.OffsLength), lens = t.Lens.AsSpan(0, t.LensLength);
-        int cmdI = 0, lenI = 0, litI = 0, offsI = 0;
-        var dstPos = start;
-        Span<int> recent = [0, 0, 0, -8, -8, -8, 0];
         var lastOffset = -8;
-        while (cmdI < cmd.Length)
+        // Where a copy may still write past its end.
+        var roomy = block.Length - CopySlack;
+        fixed (byte* dst = block, cmd = t.Cmd, lit = t.Lit)
+        fixed (int* offs = t.Offs, lens = t.Lens)
         {
-            int f = cmd[cmdI++];
-            var litLen = f & 3;
-            var offsIndex = f >> 6;
-            var matchLen = (f >> 2) & 0xF;
-            if (litLen == 3)
+            while (cmdI < cmdLength)
             {
-                if (lenI >= lens.Length || lens[lenI] < 0)
+                int f = cmd[cmdI++];
+                var litLen = f & 3;
+                var offsIndex = f >> 6;
+                var matchLen = ((f >> 2) & 0xF) + 2;
+                if (litLen == 3)
+                {
+                    if (lenI >= lensLength || lens[lenI] < 0)
+                    {
+                        return false;
+                    }
+
+                    litLen = lens[lenI++];
+                }
+
+                recent[6] = offsI < offsLength ? offs[offsI] : 0;
+                if (litLen > litLength - litI || litLen > dstEnd - dstPos)
                 {
                     return false;
                 }
 
-                litLen = lens[lenI++];
-            }
-
-            recent[6] = RecentAt(offs, offsI);
-            if (litLen != 0)
-            {
-                if (litI + litLen > lit.Length || dstPos + litLen > dstEnd)
+                var literals = lit + litI;
+                var to = dst + dstPos;
+                if (delta)
                 {
-                    return false;
+                    AddLiterals(to, literals, litLen, lastOffset, dstPos + litLen <= roomy);
+                }
+                else if (dstPos + litLen <= roomy)
+                {
+                    // Most runs are a few bytes long.
+                    var at = 0;
+                    do
+                    {
+                        Unsafe.WriteUnaligned(to + at, Unsafe.ReadUnaligned<ulong>(literals + at));
+                        at += 8;
+                    }
+                    while (at < litLen);
+                }
+                else
+                {
+                    Buffer.MemoryCopy(literals, to, litLen, litLen);
                 }
 
-                DeltaLiterals(dst, dstPos, lit.Slice(litI, litLen), lastOffset);
                 dstPos += litLen;
                 litI += litLen;
+
+                var offset = recent[offsIndex + 3];
+                recent[offsIndex + 3] = recent[offsIndex + 2];
+                recent[offsIndex + 2] = recent[offsIndex + 1];
+                recent[offsIndex + 1] = recent[offsIndex];
+                recent[3] = offset;
+                lastOffset = offset;
+                offsI += ((offsIndex + 1) & 4) >> 2;
+                if (matchLen == 17)
+                {
+                    if (lenI >= lensLength || lens[lenI] < 0)
+                    {
+                        return false;
+                    }
+
+                    matchLen = 14 + lens[lenI++];
+                    if (matchLen < 0)
+                    {
+                        return false;
+                    }
+                }
+
+                // A match copies bytes already written in this block.
+                if (offset >= 0 || offset < -dstPos || matchLen > dstEnd - dstPos)
+                {
+                    return false;
+                }
+
+                CopyMatch(dst + dstPos, offset, matchLen, dstPos + matchLen <= roomy);
+                dstPos += matchLen;
             }
 
-            var offset = recent[offsIndex + 3];
-            recent[offsIndex + 3] = recent[offsIndex + 2];
-            recent[offsIndex + 2] = recent[offsIndex + 1];
-            recent[offsIndex + 1] = recent[offsIndex];
-            recent[3] = offset;
-            lastOffset = offset;
-            offsI += ((offsIndex + 1) & 4) >> 2;
-            int actual;
-            if (matchLen != 15)
+            // The remaining literals fill the block exactly; a short stream would leave stale bytes
+            // from the previous block in the reused buffer.
+            if (offsI != offsLength || lenI != lensLength || dstEnd - dstPos != litLength - litI)
             {
-                actual = matchLen + 2;
+                return false;
+            }
+
+            var rest = litLength - litI;
+            if (delta)
+            {
+                AddLiterals(dst + dstPos, lit + litI, rest, lastOffset, roomy: false);
             }
             else
             {
-                if (lenI >= lens.Length || lens[lenI] < 0)
-                {
-                    return false;
-                }
-
-                actual = 14 + lens[lenI++];
-                if (actual < 0)
-                {
-                    return false;
-                }
+                Buffer.MemoryCopy(lit + litI, dst + dstPos, rest, rest);
             }
-
-            if (dstPos + actual > dstEnd)
-            {
-                return false;
-            }
-
-            var from = (long)dstPos + offset;
-            // A match copies bytes already written in this block; one before the start or at or
-            // after the cursor is corrupt data.
-            if (from < 0 || from >= dstPos)
-            {
-                return false;
-            }
-
-            CopyMatch(dst, (int)from, dstPos, actual);
-            dstPos += actual;
         }
 
-        if (offsI != offs.Length || lenI != lens.Length)
-        {
-            return false;
-        }
-
-        // The remaining literals fill the block exactly; a short stream would leave stale bytes
-        // from the previous block in the reused buffer.
-        var rest = lit[litI..];
-        if (dstPos + rest.Length != dstEnd)
-        {
-            return false;
-        }
-
-        DeltaLiterals(dst, dstPos, rest, lastOffset);
         return true;
     }
 
-    // Byte by byte so overlapping matches repeat their pattern.
-    private static void CopyMatch(Span<byte> dst, int from, int to, int len)
+    // to[i] = literals[i] + to[i + offset], in order: a byte may depend on one this call wrote.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe void AddLiterals(byte* to, byte* literals, int length, int offset, bool roomy)
     {
-        for (var c = 0; c < len; c++)
+        var at = 0;
+        if (offset <= -8)
         {
-            dst[to + c] = dst[from + c];
+            // The eight bytes behind are written before they are read.
+            for (var last = roomy ? length - 1 : length - 8; at <= last; at += 8)
+            {
+                var sum = Vector128.CreateScalarUnsafe(Unsafe.ReadUnaligned<ulong>(literals + at)).AsByte() +
+                    Vector128.CreateScalarUnsafe(Unsafe.ReadUnaligned<ulong>(to + at + offset)).AsByte();
+                Unsafe.WriteUnaligned(to + at, sum.AsUInt64().ToScalar());
+            }
+        }
+
+        for (; at < length; at++)
+        {
+            to[at] = (byte)(literals[at] + to[at + offset]);
+        }
+    }
+
+    // An overlapping match repeats its pattern.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe void CopyMatch(byte* to, int offset, int length, bool roomy)
+    {
+        var from = to + offset;
+        var at = 0;
+        if (offset <= -8)
+        {
+            for (var last = roomy ? length - 1 : length - 8; at <= last; at += 8)
+            {
+                Unsafe.WriteUnaligned(to + at, Unsafe.ReadUnaligned<ulong>(from + at));
+            }
+        }
+
+        for (; at < length; at++)
+        {
+            to[at] = from[at];
         }
     }
 
@@ -671,7 +617,7 @@ internal static class Kraken
     private static (int Used, int Length) DecodeBytesPooled(ReadOnlySpan<byte> src, int outputCap, ref byte[] buffer)
     {
         var header = ReadBytesHeader(src, outputCap);
-        var output = Room(ref buffer, header.DstSize).AsSpan(0, header.DstSize);
+        var output = Room(ref buffer, header.DstSize + CopySlack).AsSpan(0, header.DstSize);
         return (DecodeBytesInto(src, header, output), header.DstSize);
     }
 
@@ -779,18 +725,6 @@ internal static class Kraken
         return header.HeaderSize + header.SrcSize;
     }
 
-    private sealed class HuffLut
-    {
-        public readonly byte[] Bits2Len = new byte[2048 + 16];
-        public readonly byte[] Bits2Sym = new byte[2048 + 16];
-
-        public void Clear()
-        {
-            Array.Clear(Bits2Len);
-            Array.Clear(Bits2Sym);
-        }
-    }
-
     private static bool DecodeHuff(ReadOnlySpan<byte> src, Span<byte> output, int typeDiv)
     {
         var scratch = ThreadScratch;
@@ -833,19 +767,9 @@ internal static class Kraken
 
         var sp = (int)spLong;
         var lut = scratch.Lut;
-        lut.Clear();
         if (!HuffMakeLut(prefix, lut, syms))
         {
             return false;
-        }
-
-        var rev = scratch.Rev;
-        rev.Clear();
-        for (var i = 0; i < 2048; i++)
-        {
-            var r = Reverse11((uint)i);
-            rev.Bits2Len[i] = lut.Bits2Len[r];
-            rev.Bits2Sym[i] = lut.Bits2Sym[r];
         }
 
         if (typeDiv == 1)
@@ -857,7 +781,7 @@ internal static class Kraken
 
             var splitMid1 = src[sp] | (src[sp + 1] << 8);
             sp += 2;
-            return DecodeBytesCore(src, output, 0, output.Length, sp, src.Length, sp + splitMid1, rev);
+            return DecodeBytesCore(src, output, 0, output.Length, sp, src.Length, sp + splitMid1, lut);
         }
 
         if (sp + 6 > src.Length)
@@ -887,67 +811,53 @@ internal static class Kraken
             return false;
         }
 
-        return DecodeBytesCore(src, output, 0, half, sp, srcMid, sp + splitLeft, rev)
-            && DecodeBytesCore(src, output, half, output.Length, srcMid + 2, src.Length, srcMid + 2 + splitRight, rev);
+        return DecodeBytesCore(src, output, 0, half, sp, srcMid, sp + splitLeft, lut)
+            && DecodeBytesCore(src, output, half, output.Length, srcMid + 2, src.Length, srcMid + 2 + splitRight, lut);
     }
 
-    private static bool HuffMakeLut(uint[] prefixCur, HuffLut lut, byte[] syms)
-    {
-        var currSlot = 0;
-        for (var i = 1; i < 11; i++)
-        {
-            var start = (int)CodePrefixOrg[i];
-            var count = (int)(prefixCur[i] - CodePrefixOrg[i]);
-            if (count == 0)
-            {
-                continue;
-            }
+    // One entry per value of the next 11 bits, first bit lowest: the code's length, and its symbol in the high byte.
+    internal const int HuffLutSize = 2048;
 
-            var stepSize = 1 << (11 - i);
-            var numToSet = count << (11 - i);
-            if (currSlot + numToSet > 2048)
+    private static readonly ushort[] Reversed11 = MakeReversed11();
+
+    private static ushort[] MakeReversed11()
+    {
+        var reversed = new ushort[HuffLutSize];
+        for (var i = 1; i < reversed.Length; i++)
+        {
+            reversed[i] = (ushort)((reversed[i >> 1] >> 1) | ((i & 1) << 10));
+        }
+
+        return reversed;
+    }
+
+    private static bool HuffMakeLut(uint[] prefixCur, ushort[] lut, byte[] syms)
+    {
+        // Codes are handed out in order of their length, counting up in bits read first bit highest.
+        var slot = 0;
+        for (var length = 1; length <= 11; length++)
+        {
+            var start = (int)CodePrefixOrg[length];
+            var count = (int)(prefixCur[length] - CodePrefixOrg[length]);
+            var step = 1 << (11 - length);
+            if (count > (HuffLutSize - slot) / step)
             {
                 return false;
             }
 
-            Array.Fill(lut.Bits2Len, (byte)i, currSlot, numToSet);
-            var p = currSlot;
             for (var j = 0; j < count; j++)
             {
-                Array.Fill(lut.Bits2Sym, syms[start + j], p, stepSize);
-                p += stepSize;
+                var entry = (ushort)(length | (syms[start + j] << 8));
+                for (int i = Reversed11[slot]; i < lut.Length; i += 1 << length)
+                {
+                    lut[i] = entry;
+                }
+
+                slot += step;
             }
-
-            currSlot += numToSet;
         }
 
-        var numToSet11 = (int)(prefixCur[11] - CodePrefixOrg[11]);
-        if (numToSet11 != 0)
-        {
-            if (currSlot + numToSet11 > 2048)
-            {
-                return false;
-            }
-
-            var start = (int)CodePrefixOrg[11];
-            Array.Fill(lut.Bits2Len, (byte)11, currSlot, numToSet11);
-            Array.Copy(syms, start, lut.Bits2Sym, currSlot, numToSet11);
-            currSlot += numToSet11;
-        }
-
-        return currSlot == 2048;
-    }
-
-    private static int Reverse11(uint v)
-    {
-        uint r = 0;
-        for (var i = 0; i < 11; i++)
-        {
-            r = (r << 1) | (v & 1);
-            v >>= 1;
-        }
-
-        return (int)r;
+        return slot == HuffLutSize;
     }
 
     private static int HuffReadCodeLengthsOld(ref BitReader bits, byte[] syms, uint[] codePrefix)
@@ -1113,7 +1023,7 @@ internal static class Kraken
             runningSum = (uint)((int)runningSum + v);
         }
 
-        var ranges = new (int Sym, int Count)[128];
+        var ranges = ThreadScratch.Ranges;
         var nRanges = HuffConvertToRanges(ranges, numSymbols, fluff, codeLen, numSymbols, ref bits);
         if (nRanges <= 0)
         {
@@ -1426,7 +1336,9 @@ internal static class Kraken
         return true;
     }
 
-    private static bool DecodeBytesCore(
+    // Three streams of one code: forwards from srcOff, backwards from srcEnd0 and forwards from srcMidOrg, where the first
+    // must end; the other two must meet. Their symbols take turns in the output, in that order.
+    internal static bool DecodeBytesCore(
         ReadOnlySpan<byte> src,
         Span<byte> output,
         int outOff,
@@ -1434,7 +1346,7 @@ internal static class Kraken
         int srcOff,
         int srcEnd0,
         int srcMidOrg,
-        HuffLut lut)
+        ushort[] lut)
     {
         var srcI = srcOff;
         uint srcBits = 0;
@@ -1446,11 +1358,13 @@ internal static class Kraken
         uint srcEndBits = 0;
         var srcEndBitPos = 0;
         var dst = outOff;
-        if (srcI > srcMid || srcMid > srcEnd || srcEnd > src.Length || outEnd > output.Length)
+        if (srcI > srcMid || srcMid > srcEnd || srcEnd > src.Length || outEnd > output.Length || lut.Length != HuffLutSize)
         {
             return false;
         }
 
+        DecodeWords(src, output, ref dst, outEnd, lut, ref srcI, ref srcBits, ref srcBitPos, ref srcMid, ref srcMidBits, ref srcMidBitPos,
+            ref srcEnd, ref srcEndBits, ref srcEndBitPos);
         while (dst < outEnd)
         {
             long bp = (uint)srcBitPos & 31;
@@ -1467,10 +1381,10 @@ internal static class Kraken
             }
 
             var k = (int)(srcBits & 0x7FF);
-            int n = lut.Bits2Len[k];
+            int n = (byte)lut[k];
             srcBitPos -= n;
             srcBits = Shr(srcBits, n);
-            output[dst++] = lut.Bits2Sym[k];
+            output[dst++] = (byte)(lut[k] >> 8);
             srcI += (7 - srcBitPos) >> 3;
             srcBitPos &= 7;
             if (dst < outEnd)
@@ -1493,8 +1407,8 @@ internal static class Kraken
                 }
 
                 k = (int)(srcEndBits & 0x7FF);
-                n = lut.Bits2Len[k];
-                output[dst++] = lut.Bits2Sym[k];
+                n = (byte)lut[k];
+                output[dst++] = (byte)(lut[k] >> 8);
                 srcEndBitPos -= n;
                 srcEndBits = Shr(srcEndBits, n);
                 srcEnd -= (7 - srcEndBitPos) >> 3;
@@ -1502,8 +1416,8 @@ internal static class Kraken
                 if (dst < outEnd)
                 {
                     k = (int)(srcMidBits & 0x7FF);
-                    n = lut.Bits2Len[k];
-                    output[dst++] = lut.Bits2Sym[k];
+                    n = (byte)lut[k];
+                    output[dst++] = (byte)(lut[k] >> 8);
                     srcMidBitPos -= n;
                     srcMidBits = Shr(srcMidBits, n);
                     srcMid += (7 - srcMidBitPos) >> 3;
@@ -1519,6 +1433,75 @@ internal static class Kraken
 
         return srcI == srcMidOrg && srcEnd == srcMid;
     }
+
+    // DecodeBytesCore while the streams are far enough apart: five symbols of each per 64-bit read. A symbol takes at most 11
+    // bits, so a round moves a stream by at most 7 bytes. The positions read ahead by up to 7 bytes; 16 bytes between
+    // them therefore leave the byte-wise loop at least the two bytes it looks at, at every one of these symbols, and it would
+    // decode the same ones. The positions and bits handed back are those it would have.
+    private static unsafe void DecodeWords(ReadOnlySpan<byte> source, Span<byte> output, ref int outPos, int outEnd, ushort[] lut,
+        ref int front, ref uint frontBits, ref int frontCount, ref int middle, ref uint middleBits, ref int middleCount,
+        ref int back, ref uint backBits, ref int backCount)
+    {
+        const int Symbols = 15;
+        if (outEnd - outPos < Symbols || middle - front < 16 || back - middle < 16)
+        {
+            return;
+        }
+
+        fixed (byte* src = source, dst = output)
+        fixed (ushort* table = lut)
+        {
+            byte* f = src + front, m = src + middle, b = src + back, to = dst + outPos, last = dst + outEnd - Symbols;
+            ulong fBits = 0, mBits = 0, bBits = 0;
+            uint fCount = 0, mCount = 0, bCount = 0;
+            while (to <= last && m - f >= 16 && b - m >= 16)
+            {
+                fBits |= Word(f) << (int)fCount;
+                f += (63 - fCount) >> 3;
+                fCount |= 56;
+                bBits |= BinaryPrimitives.ReverseEndianness(Word(b - 8)) << (int)bCount;
+                b -= (63 - bCount) >> 3;
+                bCount |= 56;
+                mBits |= Word(m) << (int)mCount;
+                m += (63 - mCount) >> 3;
+                mCount |= 56;
+                for (var end = to + Symbols; to != end; to += 3)
+                {
+                    // The low byte of an entry is the length: a shift looks at its low six bits only, and the counts are
+                    // right in their low byte.
+                    uint entry = table[(uint)fBits & (HuffLutSize - 1)];
+                    fBits >>= (int)entry;
+                    fCount -= entry;
+                    to[0] = (byte)(entry >> 8);
+                    entry = table[(uint)bBits & (HuffLutSize - 1)];
+                    bBits >>= (int)entry;
+                    bCount -= entry;
+                    to[1] = (byte)(entry >> 8);
+                    entry = table[(uint)mBits & (HuffLutSize - 1)];
+                    mBits >>= (int)entry;
+                    mCount -= entry;
+                    to[2] = (byte)(entry >> 8);
+                }
+
+                fCount = (byte)fCount;
+                bCount = (byte)bCount;
+                mCount = (byte)mCount;
+            }
+
+            outPos = (int)(to - dst);
+            front = (int)(f - src) - (int)(fCount >> 3);
+            middle = (int)(m - src) - (int)(mCount >> 3);
+            back = (int)(b - src) + (int)(bCount >> 3);
+            (frontCount, middleCount, backCount) = ((int)(fCount & 7), (int)(mCount & 7), (int)(bCount & 7));
+            frontBits = (uint)fBits & ((1u << frontCount) - 1);
+            middleBits = (uint)mBits & ((1u << middleCount) - 1);
+            backBits = (uint)bBits & ((1u << backCount) - 1);
+        }
+    }
+
+    // The eight bytes at p, first one lowest.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe ulong Word(byte* p) => BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(p, 8));
 
     // A 32-bit window with the next bits at the top, filled forwards from P or backwards from P
     // down to Bound.
