@@ -5,6 +5,7 @@ using System.Globalization;
 using SharpEmu.Gpu.Metal.V2;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.GpuCommands;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -166,6 +167,82 @@ public sealed class MetalGpuDryCommitTests(ITestOutputHelper output)
         {
             commands.SetNow(savedCommands);
             microseconds.SetNow(savedMicroseconds);
+        }
+    }
+
+    // The guest has flushed the buffer and the coalescing limit is far off.
+    [Theory]
+    [InlineData(1, false, true, false, "stream-dry:1")]
+    [InlineData(1, true, true, false, "")]
+    [InlineData(1, false, true, true, "")]
+    [InlineData(1, false, false, false, "")]
+    [InlineData(2, false, false, false, "stream-dry:1")]
+    [InlineData(0, false, true, false, "")]
+    public void AFlushedBufferGoesToADryGpuBeforeTheTimeLimit(int mode, bool gpuBusy, bool drawn, bool passOpen, string commits)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new MetalPassRig(Device.Value, 1024 * 1024);
+        var host = rig.Host;
+        host.CommitWantedWhenGpuDry = mode;
+        host.CommitWhenGpuDry = false;
+        host.AssumeGpuBusy = gpuBusy;
+        host.AssumeStreamBusy = true;
+        host.CoalesceMaxTicks = long.MaxValue / 4;
+        var red = rig.Pipeline([GpuFormat.R8G8B8A8Unorm], ["1.0f, 0.0f, 0.0f, 1.0f"], -1f, 1f);
+        var target = rig.MakeTarget(Address, GpuFormat.R8G8B8A8Unorm, Width, Height);
+        host.FlushCommandBuffer();
+        _ = host.TakeStreamCommitReasons();
+        if (drawn)
+        {
+            using (host.BeginPreparation())
+            {
+                rig.Draw(red, [target]);
+            }
+        }
+
+        if (!passOpen)
+        {
+            host.EndRendering();
+            _ = host.EnsureComputeEncoder();
+        }
+
+        // Nothing is owed before the guest flushes.
+        host.FinishCommandThreadBatch(ran: 1);
+        Assert.Equal("", host.TakeStreamCommitReasons());
+
+        host.NoteStreamSubmission(1, 1);
+        ((ICommandStreamHost)host).Flush();
+        host.FinishCommandThreadBatch(ran: 1);
+        Assert.Equal(commits, host.TakeStreamCommitReasons());
+
+        // Once per flush.
+        host.FinishCommandThreadBatch(ran: 1);
+        Assert.Equal("", host.TakeStreamCommitReasons());
+        host.FlushCommandBuffer();
+        if (drawn)
+        {
+            Assert.Equal(0xFF, rig.Read(Address, Width * Height * 4)[0]);
+        }
+    }
+
+    [Fact]
+    public void TheWantedCommitFollowsItsLiveSwitch()
+    {
+        if (!RequireDevice()) return;
+        var live = LiveSwitches.CommitWantedWhenGpuDry;
+        var previous = live.Value;
+        try
+        {
+            using var rig = new MetalPassRig(Device.Value, 1024 * 1024);
+            foreach (var mode in new[] { 0, 2, 1 })
+            {
+                live.SetNow(mode);
+                Assert.Equal(mode, rig.Host.CommitWantedWhenGpuDry);
+            }
+        }
+        finally
+        {
+            live.SetNow(previous);
         }
     }
 

@@ -263,6 +263,11 @@ public static class LiveSwitches
     // saves is not measured yet (call_reads on the PERF line tells it with the switch off).
     public static readonly LiveSwitch CallReadPosition = Add(Verified("SHARPEMU_METAL_V2_CALL_READ_POSITION", unset: 0));
 
+    // Which calls the stream reads behind the work before them (GpuCommandInterpreter.CallReads.cs). Read by the command thread.
+    public static readonly LiveSwitch CallReadBehind = Add(new LiveSwitch("SHARPEMU_CALL_READ_BEHIND", LiveOwner.Worker, "any|parser|verify|all",
+        ParseCallReadBehindEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_CALL_READ_BEHIND")), ParseCallReadBehind,
+        static value => value switch { 0 => "any", 1 => "parser", 2 => "verify", _ => "all" }));
+
     // A program resolved ahead is taken when the GPU writes recorded since touch only parts of a page (or line) it did not
     // read (MetalRenderHost.TakeReads.cs). What was read is noted whatever the switch says.
     public static readonly LiveSwitch TakeExactReads = Add(Verified("SHARPEMU_TAKE_EXACT_READS"));
@@ -281,6 +286,10 @@ public static class LiveSwitches
     // (MetalRenderHost.GpuDryVerdictFor).
     public static readonly LiveSwitch GpuDryMinCommands = Add(Bar("SHARPEMU_METAL_V2_GPU_DRY_MIN_COMMANDS", unset: 64));
     public static readonly LiveSwitch GpuDryMinMicroseconds = Add(Bar("SHARPEMU_METAL_V2_GPU_DRY_MIN_US", unset: 500));
+
+    // A buffer the guest has flushed goes to a GPU that has run dry without waiting out the coalescing time limit
+    // (MetalRenderHost.WantedCommitGoesToDryGpu): 0 off, 1 with a draw or dispatch in it, 2 always.
+    public static readonly LiveSwitch CommitWantedWhenGpuDry = Add(Count("SHARPEMU_METAL_V2_COMMIT_WANTED_WHEN_GPU_DRY", unset: 1, most: 2));
 
     // How many threads help the worker compare a large texture heap with what it last saw of it (MetalRenderHost.HeapCompare.cs);
     // 0: none.
@@ -537,6 +546,20 @@ public static class LiveSwitches
         "0" => 0,
         "1" => 1,
         "audit" => 2,
+        _ => null,
+    };
+
+    /// <summary>The start value of SHARPEMU_CALL_READ_BEHIND: any when unset; refused when it is none of them.</summary>
+    internal static int ParseCallReadBehindEnvironment(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? 0
+        : ParseCallReadBehind(value.Trim()) ?? throw new InvalidOperationException($"SHARPEMU_CALL_READ_BEHIND={value} is not any, parser, verify or all.");
+
+    private static int? ParseCallReadBehind(string text) => text.ToLowerInvariant() switch
+    {
+        "any" => 0,
+        "parser" => 1,
+        "verify" => 2,
+        "all" => 3,
         _ => null,
     };
 

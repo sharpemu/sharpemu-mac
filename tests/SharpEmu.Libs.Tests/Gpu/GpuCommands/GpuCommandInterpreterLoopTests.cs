@@ -231,6 +231,87 @@ public sealed class GpuCommandInterpreterLoopTests
         Assert.Equal(ordered ? [Nested, second] : [Nested], runner.Host.OperandReads);
     }
 
+    // The engine each packet names, in its own form and as the library wraps it: a wait's operation, an acquire's top bit (clear
+    // for the parser), a write's or copy's top bits, a DMA's lowest.
+    [Theory]
+    [InlineData((byte)CallReadOrder.Parser, PacketOpcode.PfpSyncMe, 0u, 0u)]
+    [InlineData((byte)CallReadOrder.MicroEngine, PacketOpcode.WaitRegisterMemory, 0u, 0x13u, 0u, 0u, 0u, 0u, 0u)]
+    [InlineData((byte)CallReadOrder.Parser, PacketOpcode.WaitRegisterMemory, 0u, 0x113u, 0u, 0u, 0u, 0u, 0u)]
+    [InlineData((byte)CallReadOrder.MicroEngine, PacketOpcode.WaitRegisterMemory64, 0u, 0x13u, 0u, 0u, 0u, 0u, 0u, 0u, 0u)]
+    [InlineData((byte)CallReadOrder.Parser, PacketOpcode.WaitRegisterMemory64, 0u, 0x113u, 0u, 0u, 0u, 0u, 0u, 0u, 0u)]
+    [InlineData((byte)CallReadOrder.MicroEngine, PacketOpcode.Nop, PacketCustomCode.WaitMemory32, 0x1000u, 0u, ~0u, 0x13u, 0x113u)]
+    [InlineData((byte)CallReadOrder.Parser, PacketOpcode.Nop, PacketCustomCode.WaitMemory32, 0x1000u, 0u, ~0u, 0x113u, 0x13u)]
+    [InlineData((byte)CallReadOrder.MicroEngine, PacketOpcode.Nop, PacketCustomCode.WaitMemory32, 0x1000u, 0u, ~0u, 0x113u, 0x13u, 0u)]
+    [InlineData((byte)CallReadOrder.Parser, PacketOpcode.Nop, PacketCustomCode.WaitMemory32, 0x1000u, 0u, ~0u, 0x13u, 0x113u, 0u)]
+    [InlineData((byte)CallReadOrder.MicroEngine, PacketOpcode.Nop, PacketCustomCode.WaitMemory64, 0x1000u, 0u, ~0u, ~0u, 1u, 0u, 0x13u, 0u)]
+    [InlineData((byte)CallReadOrder.Parser, PacketOpcode.Nop, PacketCustomCode.WaitMemory64, 0x1000u, 0u, ~0u, ~0u, 1u, 0u, 0x113u, 0u)]
+    [InlineData((byte)CallReadOrder.MicroEngine, PacketOpcode.AcquireMemory, 0u, 0x8000_0000u, 0u, 0u, 0u, 0u, 0u, 0u)]
+    [InlineData((byte)CallReadOrder.Parser, PacketOpcode.AcquireMemory, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u)]
+    [InlineData((byte)CallReadOrder.MicroEngine, PacketOpcode.Nop, PacketCustomCode.AcquireMemory, 0x8000_0000u, 0u, 0u, 0u, 0u, 0u, 0u)]
+    [InlineData((byte)CallReadOrder.Parser, PacketOpcode.Nop, PacketCustomCode.AcquireMemory, 0u, 0u, 0u, 0u, 0u, 0u, 0u)]
+    [InlineData((byte)CallReadOrder.MicroEngine, PacketOpcode.EventWrite, 0u, 0x407u)]
+    [InlineData((byte)CallReadOrder.MicroEngine, PacketOpcode.WriteData, 0u, 0x500u, 0u, 0u, 0u)]
+    [InlineData((byte)CallReadOrder.Parser, PacketOpcode.WriteData, 0u, 0x4000_0500u, 0u, 0u, 0u)]
+    [InlineData((byte)CallReadOrder.MicroEngine, PacketOpcode.Nop, PacketCustomCode.WriteData, 0x4u, 0u, 0u, 0u)]
+    [InlineData((byte)CallReadOrder.Parser, PacketOpcode.Nop, PacketCustomCode.WriteData, 0x5u, 0u, 0u, 0u)]
+    [InlineData((byte)CallReadOrder.MicroEngine, PacketOpcode.DmaData, 0u, 0x6000_0000u, 0u, 0u, 0u, 0u, 0u)]
+    [InlineData((byte)CallReadOrder.Parser, PacketOpcode.DmaData, 0u, 0x6000_0001u, 0u, 0u, 0u, 0u, 0u)]
+    [InlineData((byte)CallReadOrder.Parser, PacketOpcode.ConditionalExecute, 0u, 0u, 0u, 0u, 0u)]
+    [InlineData((byte)CallReadOrder.Parser, PacketOpcode.Nop, PacketCustomCode.WaitFlipDone, 0u, 0u)]
+    [InlineData((byte)CallReadOrder.None, PacketOpcode.DispatchDirect, 0u, 1u, 1u, 1u, 0x41u)]
+    [InlineData((byte)CallReadOrder.None, PacketOpcode.Nop, PacketCustomCode.ReleaseMemory, 0u, 0u)]
+    public void ACallIsOrderedByTheEngineThePacketHolds(byte order, uint opcode, uint customCode, params uint[] payload)
+    {
+        var header = PacketHeader.Make((uint)payload.Length + 1, opcode, customCode);
+        Assert.Equal((CallReadOrder)order, GpuCommandInterpreter.CallReadOrderOf(opcode, header, payload).Order);
+    }
+
+    // With =parser, a call behind a packet that holds the micro engine alone is fetched as the parser would: at once. One that
+    // holds the parser still counts for the next call, whatever was called in between. A compute queue has one engine.
+    [Theory]
+    [InlineData(GpuCommandInterpreter.CallReadBehindAny, 0, false)]
+    [InlineData(GpuCommandInterpreter.CallReadBehindVerify, 0, false)]
+    [InlineData(GpuCommandInterpreter.CallReadBehindParser, 0, true)]
+    [InlineData(GpuCommandInterpreter.CallReadBehindParser, 1, false)]
+    public void ACallBehindAPacketThatHoldsTheMicroEngineIsReadAtOnceByTheParserRule(int rule, int queue, bool atOnce)
+    {
+        var runner = new StreamRunner(queue);
+        runner.Interpreter.CallReadBehindForTest = rule;
+        ulong Buffer(uint index) => Nested + 0x1000 + (index * 0x100);
+        for (var index = 0u; index < 5; index++) runner.Host.WriteWords(Buffer(index), CreateInstanceCountPacket(index + 1));
+        var flush = StreamRunner.Packet(PacketOpcode.EventWrite, 0x407);
+        var sync = StreamRunner.Packet(PacketOpcode.PfpSyncMe, 0);
+
+        // The first call of a queue is behind whatever ran before it.
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(IndirectBuffer(Buffer(0), 2), flush, IndirectBuffer(Buffer(1), 2),
+            IndirectBuffer(Buffer(2), 2), sync, flush, IndirectBuffer(Buffer(3), 2), IndirectBuffer(Buffer(4), 2)));
+
+        Assert.Equal(5u, runner.Interpreter.InstanceCount);
+        Assert.Equal(atOnce ? [Buffer(0), Buffer(3)] : [Buffer(0), Buffer(1), Buffer(3)], runner.Host.OperandReads);
+    }
+
+    // =verify waits as =any does, and says when the work before a call wrote the buffer though nothing held the parser.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void VerifyComparesACallNothingHoldsTheParserFor(bool written)
+    {
+        var runner = new StreamRunner();
+        runner.Interpreter.CallReadBehindForTest = GpuCommandInterpreter.CallReadBehindVerify;
+        var second = Nested + 0x100;
+        runner.Load(Nested, CreateInstanceCountPacket(5));
+        runner.Host.WriteWords(second, CreateInstanceCountPacket(6));
+        runner.Host.BeforeOperandRead = address =>
+        {
+            if (written && address == second) runner.Host.WriteWords(second, CreateInstanceCountPacket(7));
+        };
+
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(
+            IndirectBuffer(Nested, 2), StreamRunner.Packet(PacketOpcode.EventWrite, 0x407), IndirectBuffer(second, 2)));
+        Assert.Equal(written ? 7u : 6u, runner.Interpreter.InstanceCount);
+        Assert.Equal((1, written ? 1 : 0), runner.Interpreter.CallsCompared);
+    }
+
     // The host is told the whole buffer a call executes, not only what one read of it may bring in: the host decides from that
     // range which of the work it holds may have written it. A call nothing orders asks for nothing, as before.
     [Fact]

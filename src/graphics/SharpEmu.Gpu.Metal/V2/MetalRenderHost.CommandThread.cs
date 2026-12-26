@@ -500,7 +500,8 @@ internal sealed partial class MetalRenderHost
             $"left:{Interlocked.Exchange(ref _callReadLead, 0)},waits:{Interlocked.Exchange(ref _callReadWaits, 0)}" +
             $"(dispatch:{Interlocked.Exchange(ref held[1], 0)},draw:{Interlocked.Exchange(ref held[2], 0)},call:{Interlocked.Exchange(ref held[3], 0)})," +
             $"named:{Interlocked.Exchange(ref _callReadNamed, 0)},images:{Interlocked.Exchange(ref _callReadImages, 0)}," +
-            $"verified:{Interlocked.Exchange(ref _callReadVerified, 0)},differed:{Interlocked.Read(ref _callReadDiffered)}]";
+            $"verified:{Interlocked.Exchange(ref _callReadVerified, 0)},differed:{Interlocked.Read(ref _callReadDiffered)}] " +
+            SharpEmu.Libs.Gpu.GpuCommands.GpuCommandInterpreter.TakeCallReadOrders();
     }
 
     // Where the command thread waited for the worker, by caller, for the PERF line.

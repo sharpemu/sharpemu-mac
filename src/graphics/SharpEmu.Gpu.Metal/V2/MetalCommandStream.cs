@@ -475,7 +475,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     /// <summary>
     /// Every Stream commit by what made it, most first: stream-submissions, stream-encoders and stream-age (the limit
-    /// reached with no pass open), stream-overdue, stream-capped, stream-idle, stream-frame. Worker thread.
+    /// reached with no pass open), stream-overdue, stream-dry (CommitWantedWhenGpuDry), stream-capped, stream-idle, stream-frame. Worker thread.
     /// </summary>
     internal string TakeStreamCommitReasons()
     {
@@ -753,9 +753,21 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // preparation: a submission start and a draw or dispatch about to prepare.
     private void CommitCoalescedIfOverdue()
     {
-        var wanted = System.Diagnostics.Stopwatch.GetTimestamp() - _commitWantedSince;
-        if (_commitWantedSince == 0 || wanted < CoalesceMaxTicks)
+        if (_commitWantedSince == 0)
         {
+            return;
+        }
+
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        var wanted = now - _commitWantedSince;
+        if (wanted < CoalesceMaxTicks)
+        {
+            if (WantedCommitGoesToDryGpu(CommitWantedWhenGpuDry, _renderEncoder != 0, _recordedCommands) &&
+                GpuRanDry(now, Volatile.Read(ref _submittedSerial)))
+            {
+                CommitStream("stream-dry");
+            }
+
             return;
         }
 
@@ -778,6 +790,21 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
         CommitStream(hold == PassHold.Capped ? "stream-capped" : "stream-overdue");
     }
+
+    // The time limit is there to gather work while the GPU has some. A GPU that has finished everything committed waits out
+    // the limit with nothing to do: in a large game, whose guest flushes thousands of times a second and whose worker takes
+    // long over a few dozen dispatches, a fifth of the frame. So a buffer the guest has flushed goes to such a GPU at the
+    // next look, unless a pass is open (the hold and the dry bars below are for that). How often that can happen is
+    // bounded by the GPU: it is dry again only once the buffer has run.
+
+    /// <summary>
+    /// Whether a commit the guest's flush asked for goes to a GPU that has run dry before the time limit: 0 never, 1 with
+    /// a draw or dispatch in the buffer, 2 whatever it holds (labels, copies). Pure, so testable without a device.
+    /// </summary>
+    internal static bool WantedCommitGoesToDryGpu(int mode, bool passOpen, long recordedCommands) =>
+        !passOpen && (mode == 2 || mode == 1 && recordedCommands > 0);
+
+    internal int CommitWantedWhenGpuDry { get; set; } = SharpEmu.HLE.Diagnostics.LiveSwitches.CommitWantedWhenGpuDry.Value;
 
     // ---- committing when the GPU has run dry (SHARPEMU_METAL_V2_COMMIT_WHEN_GPU_DRY) ----
     //
