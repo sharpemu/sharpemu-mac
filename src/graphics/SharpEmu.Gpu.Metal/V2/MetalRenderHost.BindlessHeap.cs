@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Numerics;
+using System.Runtime.InteropServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
@@ -319,6 +320,16 @@ internal sealed partial class MetalRenderHost
     private ulong _heapRevalidatedSerial;
     private bool _heapPrepared;
     private readonly List<HeapEntry> _heapStaleEntries = [];
+
+    // The textures of those that are looked up again, whose memory is watched together first.
+    private readonly List<ResourceSlotIdentifier> _heapWatchTogether = [];
+
+    // SHARPEMU_METAL_V2_HEAP_WATCH_TOGETHER=0 watches each by itself where it is looked up, as before.
+    private static readonly bool HeapWatchTogetherConfigured =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_HEAP_WATCH_TOGETHER") != "0";
+
+    // Tests set it.
+    internal bool HeapWatchTogether { get; set; } = HeapWatchTogetherConfigured;
     // The heap's textures as one bindless device table: Textures names every one for the residency prune, Declared
     // those declared to the encoders.
     private readonly BindlessDeviceTable _heapTextures = new();
@@ -1105,8 +1116,11 @@ internal sealed partial class MetalRenderHost
         }
 
         HeapStale += _heapStaleEntries.Count;
-        foreach (var entry in _heapStaleEntries)
+        _heapWatchTogether.Clear();
+        var kept = 0;
+        for (var index = 0; index < _heapStaleEntries.Count; index++)
         {
+            var entry = _heapStaleEntries[index];
             // An element only the record scan made is good while its texture stays as it was found. No shader has asked for
             // it, and its record may name memory the guest gave to other textures since: looked up again and again, such
             // records replaced each other's images (one title: 13,000 of them, 0.5 fps). A shader that reads the
@@ -1124,6 +1138,20 @@ internal sealed partial class MetalRenderHost
                 continue;
             }
 
+            _heapStaleEntries[kept++] = entry;
+            _heapWatchTogether.Add(entry.Image);
+        }
+
+        _heapStaleEntries.RemoveRange(kept, _heapStaleEntries.Count - kept);
+        if (kept > 1 && HeapWatchTogether)
+        {
+            // Textures the guest wrote are read from its memory again below, each behind a watch on its pages. Guests write
+            // many at once: watched one by one, half of the worker's time went to waiting for the guest process.
+            _imageCache.WatchTogether(CollectionsMarshal.AsSpan(_heapWatchTogether));
+        }
+
+        foreach (var entry in _heapStaleEntries)
+        {
             ResolveHeapEntry(entry);
         }
 
@@ -1354,7 +1382,8 @@ internal sealed partial class MetalRenderHost
             $"unread_dropped={Interlocked.Exchange(ref HeapUnreadDropped, 0)} changed={Interlocked.Exchange(ref HeapRecordsChanged, 0)} " +
             $"retried={Interlocked.Exchange(ref HeapRecordsRetried, 0)} deferred={Interlocked.Exchange(ref HeapPublishesDeferred, 0)} pending={_heapPendingPublish.Count} " +
             $"{FormatHeapCompareCounters()} {FormatHeapWatchCounters()} " +
-            $"stale_by=({Reasons(HeapStaleBy, "EachPass")}) no_stamp_by=({Reasons(HeapNoStampBy, "Dcc")})");
+            $"stale_by=({Reasons(HeapStaleBy, "EachPass")}) no_stamp_by=({Reasons(HeapNoStampBy, "Dcc")}) " +
+            $"many_aliases=({_imageCache.TakeManyAliases()})");
         Array.Clear(HeapStaleBy);
         Array.Clear(HeapNoStampBy);
         Array.Clear(HeapFullBy);

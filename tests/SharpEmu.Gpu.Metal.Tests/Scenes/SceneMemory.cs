@@ -9,11 +9,41 @@ using SharpEmu.HLE.Host;
 
 namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 
-/// <summary>The guest address space a scene's page guard protects: everything succeeds.</summary>
-internal sealed class SceneAddressSpace : IGuestAddressSpace
+/// <summary>
+/// The guest address space a scene's page guard protects: everything succeeds. It counts how often a watch change would
+/// wait for the guest process to take rights away, as the two-process mode does (RemoteGuestAddressSpace).
+/// </summary>
+internal sealed class SceneAddressSpace : IGuestAddressSpace, IProtectionBatchSpace
 {
+    [ThreadStatic] private static int t_depth;
+    [ThreadStatic] private static bool t_unconfirmed;
+    private int _confirmations;
+
+    public int Confirmations => Volatile.Read(ref _confirmations);
+
     public ulong ProtectionPageSize => 4096;
-    public bool TryProtect(ulong address, ulong size, GuestPageProtection protection) => true;
+
+    public bool TryProtect(ulong address, ulong size, GuestPageProtection protection)
+    {
+        if ((protection & GuestPageProtection.Write) == 0)
+        {
+            t_unconfirmed = true;
+        }
+
+        return true;
+    }
+
+    public void BeginProtectionBatch() => t_depth++;
+
+    public void EndProtectionBatch()
+    {
+        if (--t_depth == 0 && t_unconfirmed)
+        {
+            t_unconfirmed = false;
+            Interlocked.Increment(ref _confirmations);
+        }
+    }
+
     public ulong AllocateAt(ulong desiredAddress, ulong size, bool executable = true, bool allowAlternative = true) => throw new NotSupportedException();
     public bool TryBackFixedRange(ulong address, ulong size, bool executable) => throw new NotSupportedException();
     public bool TryAllocateAtOrAbove(ulong desiredAddress, ulong size, bool executable, ulong alignment, out ulong actualAddress) => throw new NotSupportedException();

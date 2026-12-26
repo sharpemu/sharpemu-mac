@@ -241,6 +241,33 @@ internal sealed partial class MetalImageCache
 
     private void WatchImage(ResourceSlotIdentifier imageIdentifier) => WatchImageLocked(_slots[imageIdentifier]);
 
+    /// <summary>
+    /// Watches the guest memory of images that are about to be looked up again, which reads it. In the two-process mode
+    /// each image watched by itself waits for the guest process to protect its pages; together they wait once. The images
+    /// that are watched already, and those gone meanwhile, are left as they are.
+    /// </summary>
+    internal void WatchTogether(ReadOnlySpan<ResourceSlotIdentifier> images)
+    {
+        // The lock is held until the pages are protected, as where one image is watched: another thread that finds an
+        // image watched reads its memory at once.
+        using var held = _lock.Hold();
+        _pages.BeginWatches();
+        try
+        {
+            foreach (var identifier in images)
+            {
+                if (_slots.TryGet(identifier) is { } image)
+                {
+                    WatchImageLocked(image);
+                }
+            }
+        }
+        finally
+        {
+            _pages.EndWatches();
+        }
+    }
+
     private void WatchImageLocked(MetalCachedImage image)
     {
         // A window view reads guest memory in place: a store to it needs no notice.

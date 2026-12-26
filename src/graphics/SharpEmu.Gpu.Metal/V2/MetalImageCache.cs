@@ -3,6 +3,7 @@
 
 using System.Text;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
@@ -1874,14 +1875,41 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         MetalCachedImage[]? Others = null, long OthersVersion = 0, long DepthClears = -1);
 
     // The images over the same bytes a memoised binding can stand beside: past this many the
-    // binding takes the full acquire every time. One title's bindless heap textures sit over more than eight
-    // others (its pooled targets), and at eight nearly every one of their stale heap entries (~42k of ~43k a window) was
-    // refused a stamp and looked up in full each submission; checking a few dozen versions costs far less than that.
-    // SHARPEMU_METAL_V2_MEMO_MAX_ALIASES=<n> sets it (8 as before).
-    private static readonly int MaxMemoAliases =
-        int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_MEMO_MAX_ALIASES"), out var maxAliases) && maxAliases >= 0
-            ? maxAliases
-            : 64;
+    // binding takes the full acquire every time (LiveSwitches.MemoMaxAliases,
+    // SHARPEMU_METAL_V2_MEMO_MAX_ALIASES=<n>). A title that streams its textures through one arena leaves the
+    // images of what lay there before under a large new texture: at eight nearly every one of its stale heap entries (~42k
+    // of ~43k a window) was refused a stamp and looked up in full each submission, and at 64 still up to 50k a window while
+    // it loaded, for as long as 40 seconds. Checking the versions of even a few hundred costs far less than a lookup.
+
+    // Report counters (under the lock): the stamps asked for over more than ManyAliases images, those images, how many of them
+    // the guest had written over (CPU-dirty and not GPU-modified), how many of these no recent frame used, and the most over one.
+    private const int ManyAliases = 64;
+    private long _manyAliasStamps, _manyAliases, _manyAliasesStale, _manyAliasesStaleIdle, _mostAliases;
+
+    private void NoteManyAliases(List<MetalCachedImage> others)
+    {
+        _manyAliasStamps++;
+        _manyAliases += others.Count;
+        _mostAliases = Math.Max(_mostAliases, others.Count);
+        foreach (var other in others)
+        {
+            if (other.IsCpuDirty && !other.IsGpuModified)
+            {
+                _manyAliasesStale++;
+                _manyAliasesStaleIdle += IsUnusedForOverlap(other) ? 1 : 0;
+            }
+        }
+    }
+
+    /// <summary>What was counted of bindings that stand beside many images since the last report.</summary>
+    internal string TakeManyAliases()
+    {
+        using var held = _lock.Hold();
+        var text = string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"stamps:{_manyAliasStamps},images:{_manyAliases},stale:{_manyAliasesStale},stale_idle:{_manyAliasesStaleIdle},most:{_mostAliases}");
+        _manyAliasStamps = _manyAliases = _manyAliasesStale = _manyAliasesStaleIdle = _mostAliases = 0;
+        return text;
+    }
 
     // SHARPEMU_METAL_V2_ALIAS_MEMO=0 memoises only an image alone over its bytes, as before.
     private static readonly bool AliasMemoEnabled =
@@ -1911,7 +1939,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// whose acquire reads guest DCC metadata (a DCC request or image), which changes without the
     /// cache counting it. The stamp then holds while the image's own
     /// <see cref="MetalCachedImage.BindingVersion"/>, the owner lists over those bytes and the stencil
-    /// owners stay as they are and no deferred refresh waits. Up to MaxMemoAliases other images may
+    /// owners stay as they are and no deferred refresh waits. Up to LiveSwitches.MemoMaxAliases other images may
     /// lie over the bytes too (Black Myth: Wukong's pooled transients: about two thirds of its
     /// unmemoised bindings): the acquire just made left them and the image agreeing, the lookup
     /// picks among the same images by their descriptions, and while none of them nor the image's
@@ -1945,13 +1973,18 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             }
 
             if (!AliasMemoEnabled || _slots.TryGet(other) is not { } otherImage ||
-                (others ??= new List<MetalCachedImage>(2)).Count == MaxMemoAliases)
+                (others ??= new List<MetalCachedImage>(2)).Count >= LiveSwitches.MemoMaxAliases.Value)
             {
                 LastStampRefusal = MemoRefusal.Aliases;
                 return null;
             }
 
             others.Add(otherImage);
+        }
+
+        if (others is { Count: > ManyAliases })
+        {
+            NoteManyAliases(others);
         }
 
         if (StencilPlaneOver(start, end - start))
@@ -3332,6 +3365,10 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     private readonly record struct OverlapResolution(ResourceSlotIdentifier Image, int Mip = -1, int Layer = -1);
 
+    // Whether an overlapping cached image may go: neither this frame nor a recurring use, nor the last few ticks, needs it.
+    private bool IsUnusedForOverlap(MetalCachedImage cached) => !UsedThisFrameForOverlap(cached) &&
+        _collectionTick - Math.Min(_collectionTick, cached.LastAccessTick) > TicksBeforeRemoval;
+
     // Resolves a cached image that shares guest bytes with the request. Guest memory
     // is authoritative, so anything the cached image cannot serve is written back and
     // dropped instead of being copied image-to-image.
@@ -3349,8 +3386,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
         ref var cachedInfo = ref cached.Description;
         var role = request.Role;
-        var safeToDelete = !UsedThisFrameForOverlap(cached) &&
-            _collectionTick - Math.Min(_collectionTick, cached.LastAccessTick) > TicksBeforeRemoval;
+        var safeToDelete = IsUnusedForOverlap(cached);
         var requestedBlock = requested.BytesPerBlock * requested.Samples;
         var cachedBlock = cachedInfo.BytesPerBlock * cachedInfo.Samples;
         var requestedExtent = requested.BlockExtent;

@@ -250,6 +250,15 @@ public sealed class PageGuard : IDisposable
         }
     }
 
+    /// <summary>
+    /// Several watch changes of this thread as one: the protections of all of them are confirmed when the outermost
+    /// <see cref="EndWatches"/> returns, so memory they cover may be relied on (and read) only after it. Changes made
+    /// one by one each wait for the other process.
+    /// </summary>
+    public void BeginWatches() => _batchSpace?.BeginProtectionBatch();
+
+    public void EndWatches() => _batchSpace?.EndProtectionBatch();
+
     public void AddWatch(ulong address, ulong size, bool blockReads) =>
         AddWatch(address, size, blockReads, DefaultCause(true, blockReads));
 

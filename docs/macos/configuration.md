@@ -427,6 +427,7 @@ earlier behaviour, for comparisons.
 | `SHARPEMU_METAL_V2_HEAP_INCREMENTAL` | on | The bindless heap's texture list is updated only for the entries that changed since the last bind. `0` counts every entry again after each change. |
 | `SHARPEMU_METAL_V2_HEAP_PARTIAL` | on | A pass looks only at the heap entries whose images changed since it last looked. `0` looks at every entry on every pass; `verify` also checks the entries it skipped and names any that had gone stale; `sample` does that on one pass in 61. |
 | `SHARPEMU_METAL_V2_HEAP_SET_RANGES` | on | When a texture is created or dropped, a pass looks only at the heap entries over that texture's memory. `0` looks at every entry; `SHARPEMU_METAL_V2_HEAP_PARTIAL=verify` checks these passes too. |
+| `SHARPEMU_METAL_V2_HEAP_WATCH_TOGETHER` | on | The memory of the heap textures a pass loads again is watched for guest writes in one step, with one wait for the guest process. `0` watches and waits for each texture. |
 | `SHARPEMU_METAL_V2_HEAP_ONE_COMPARE` | on | The heap's records are compared with guest memory once for everything that depends on them. `0` compares them separately for the resolved entries and for the search for newly written records; `verify` compares every entry again and names any that was missed; `sample` does that after one compare in 61. |
 | `SHARPEMU_METAL_V2_HEAP_WATCH` | off | Experimental. `1` write-protects the memory pages of a large heap that stays in place and compares only the pages something wrote. The whole heap is still compared once a frame, and a write that went unnoticed turns this off for the rest of the run. `verify` protects the pages too, but compares the whole heap every time and names what would have been missed. |
 | `SHARPEMU_METAL_V2_HEAP_ARRAYS` | on | A view of the heap is kept current only for the texture classes the stage's shader reads. `0` makes every class current. |
@@ -434,7 +435,7 @@ earlier behaviour, for comparisons.
 | `SHARPEMU_METAL_V2_HEAP_SCAN_KEEP` | off | `1` looks up again a stale heap entry that only the record scan knows, instead of dropping it. |
 | `SHARPEMU_METAL_V2_HEAP_DEFERRED_PUBLISH` | on | A changed heap entry keeps its old texture until the command buffers committed before the change have completed. `0` writes the new one at once, where a running shader can meet it. |
 | `SHARPEMU_METAL_V2_FINE_STAMP_VERSIONS` | on | What a cached binding depends on is tracked per 64 KiB where images share a 1 MiB page. `0` tracks 1 MiB pages. |
-| `SHARPEMU_METAL_V2_MEMO_MAX_ALIASES=<n>` | 64 | How many images over the same bytes a cached binding may stand beside before it is looked up in full each time. It was 8. |
+| `SHARPEMU_METAL_V2_MEMO_MAX_ALIASES=<n>` | 1024 | How many images over the same bytes a cached binding may stand beside before it is looked up in full each time. It was 8, then 64. |
 | `SHARPEMU_METAL_V2_RECORD_TABLE_REACH` | on | A shader that stores through a table of buffer descriptors is taken to write only what the table's records describe, when that is exact. `0` treats such stores as able to reach any address, which makes later reads wait. |
 | `SHARPEMU_METAL_V2_PROTECTED_READS` | on | A host read of memory the guest never mapped writable for the GPU does not wait for stores without a known destination. `0` waits. Counted as `protected_reads`; in the two-process split `reach_asks=(asked,kept)` counts the questions sent to the guest process and those a kept answer served. |
 | `SHARPEMU_BACKING_DISCARD_GUARD` | on | Guest memory that is released or cleared while unfinished GPU work may still read it keeps its pages (a clear writes zeros in place). `0` empties it at once. Only with `SHARPEMU_GPU_PROCESS=0`: in the two-process split the guest process does not know what the GPU still reads, and empties it at once. |
@@ -518,6 +519,7 @@ its subscribers reset what depends on it there:
 | `SHARPEMU_METAL_V2_COMMIT_WHEN_GPU_DRY` | `0`, `1` | None needed: decided at each draw or dispatch. |
 | `SHARPEMU_METAL_V2_COMMIT_WANTED_WHEN_GPU_DRY` | `0`, `1`, `2` | None needed: decided at each look at a flushed buffer. |
 | `SHARPEMU_METAL_V2_GPU_DRY_MIN_COMMANDS`, `SHARPEMU_METAL_V2_GPU_DRY_MIN_US` | `1` to `100000` | None needed: read at each draw or dispatch. |
+| `SHARPEMU_METAL_V2_MEMO_MAX_ALIASES` | `0` to `65536` | None needed: read as each binding is stamped; the stamps made before the switch stay valid. |
 | `SHARPEMU_METAL_V2_REPLACED_RUNS` | `0`, `1` | None needed: decided at each fill, copy, binding or pass; what an image has published or is stale over means the same either way. |
 | `SHARPEMU_METAL_V2_LAYER_TRACKING` | `0`, `1` | None needed: which layers are stale is kept either way, and the switch is asked at each store, unmap and refresh. |
 | `SHARPEMU_METAL_V2_FETCHED_POSITIONS` | `0`, `1` | None needed: decided when a pass begins. |

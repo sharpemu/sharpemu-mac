@@ -291,6 +291,10 @@ public static class LiveSwitches
     // (MetalRenderHost.WantedCommitGoesToDryGpu): 0 off, 1 with a draw or dispatch in it, 2 always.
     public static readonly LiveSwitch CommitWantedWhenGpuDry = Add(Count("SHARPEMU_METAL_V2_COMMIT_WANTED_WHEN_GPU_DRY", unset: 1, most: 2));
 
+    // How many images over the same bytes a memoised texture binding may stand beside before it is looked up in full each time
+    // (MetalImageCache.TryStampTextureLocked).
+    public static readonly LiveSwitch MemoMaxAliases = Add(Count("SHARPEMU_METAL_V2_MEMO_MAX_ALIASES", unset: 1024, most: 65536));
+
     // How many threads help the worker compare a large texture heap with what it last saw of it (MetalRenderHost.HeapCompare.cs);
     // 0: none.
     public static readonly LiveSwitch HeapCompareThreads = Add(Count("SHARPEMU_METAL_V2_HEAP_COMPARE_THREADS", unset: 2, most: 4));
