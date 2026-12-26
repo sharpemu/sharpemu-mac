@@ -20,7 +20,7 @@ public static partial class Gen5MslTranslator
         /// of the entry EXEC (PixelExecExcludesHelpers), and whole-quad mode brings them back.</summary>
         private void EmitPairLocked(string firstWord, Action body)
         {
-            _usesPairLocks = true;
+            NotePairLock();
             var lockWord = Temp("device atomic_uint*", $"sharpemu_pair_lock({PairLocksExpression}, {firstWord})");
             var sequence = Temp("uint", "0u");
             var tries = Temp("uint", "0u");
@@ -47,7 +47,7 @@ public static partial class Gen5MslTranslator
         /// cannot deadlock each other.</summary>
         private void EmitLdsLocked(string wordIndex, Action body)
         {
-            _usesPairLocks = true;
+            NotePairLock();
             var lockWord = Temp(
                 "device atomic_uint*",
                 $"sharpemu_lds_pair_lock({PairLocksExpression}, sharpemu_group_id, ({wordIndex}) >> 1u)");
@@ -74,7 +74,7 @@ public static partial class Gen5MslTranslator
         /// only for lanes EXEC has set unless the caller already guards on it.</summary>
         private void StorePairLoad(uint destination, string pairExpression, bool guardWithExec = true)
         {
-            _usesPairLocks = true;
+            NotePairLock();
             var pair = Temp("uint2", "uint2(0u)");
             Line(guardWithExec && !_execKnownFull
                 ? $"if (exec) {{ {pair} = {pairExpression}; }}"
@@ -114,6 +114,8 @@ public static partial class Gen5MslTranslator
             Line($"else if ({valid[0]}) {{ {Store(0)} }}");
             Line($"else if ({valid[1]}) {{ {Store(1)} }}");
         }
+
+        private void NotePairLock() => _usesPairLocks = _takesPairLocks = true;
 
         private static string PairLockArguments => $"{PairLocksExpression}, {PairStepReportExpression}";
 

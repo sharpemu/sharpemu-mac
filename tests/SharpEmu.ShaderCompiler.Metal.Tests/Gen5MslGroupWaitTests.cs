@@ -87,7 +87,7 @@ public sealed partial class Gen5MslGroupWaitTests
 
     private static Gen5MslShader Compile(Gen5ComputeFixture fixture, bool reserve = true) =>
         Gen5ComputeFixtures.CompileRequestOrThrow(fixture, waveLaneCount: 64, localSizeX: Threads, localDataShareDwords: 128,
-            options: Gen5MslCodegenOptions.FromEnvironment with { OneWaitingGroupPerCore = reserve });
+            options: Gen5MslCodegenOptions.FromEnvironment with { LimitWaitingGroups = reserve });
 
     [Fact]
     public void OnlyAProgramThatWaitsForAnotherGroupTakesTheCore()
@@ -101,6 +101,29 @@ public sealed partial class Gen5MslGroupWaitTests
         // More than half of the core's 32 KB, or a second group fits; and no more than all of it, or no pipeline is made.
         var dwords = ThreadgroupArrays().Matches(source).Sum(static match => int.Parse(match.Groups[2].Value));
         Assert.InRange(dwords * sizeof(uint), 28 * 1024, 32 * 1024);
+    }
+
+    // A store of a pair waits for the pair's lock: four groups fit on a core, five do not. A group that waits for nobody is not
+    // held back, and neither is one that meets others at a global wave sync resource, which all have to be running.
+    [Theory]
+    [InlineData(0xE0745000, 0xBF800000, true)]  // buffer_store_dwordx2 v[4:5], v1, s[8:11], 0 offen glc; s_nop
+    [InlineData(0xE0741000, 0xBF800000, false)] // the same without glc
+    [InlineData(0xE0745000, 0xD8760000, false)] // with glc; ds_gws_barrier v4 gds
+    public void AProgramThatTakesPairLocksSharesTheCoreWithThreeMore(uint store, uint other, bool limited)
+    {
+        uint[] second = other == 0xD8760000 ? [other, 0x00000004] : [other];
+        var source = Compile(Chain with
+        {
+            Name = $"pair-lock-{store:X}-{other:X}",
+            Words = [0x7E020280, 0x7E080281, 0x7E0A0282, store, 0x80020401, .. second, 0xBF810000],
+        }).Source;
+        var reservation = ThreadgroupArrays().Matches(source).Any(static match => match.Groups[1].Value == "sharpemu_core_reservation");
+        Assert.Equal(limited, reservation);
+        if (limited)
+        {
+            var bytes = sizeof(uint) * ThreadgroupArrays().Matches(source).Sum(static match => int.Parse(match.Groups[2].Value));
+            Assert.InRange(bytes, 32768 / 5 + 1, 32768 / 4);
+        }
     }
 
     // A chain this small finishes without the reservation as well (only a title's own radix scatter was seen to starve), so

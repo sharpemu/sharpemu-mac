@@ -460,6 +460,10 @@ public static partial class Gen5MslTranslator
         private bool _usesDeviceFallbackCalls;
         private bool _usesCoherentDeviceFallbackCalls;
         private bool _usesPairLocks;
+        // The program waits for locks other groups hold (LimitsPairLockGroups); _usesPairLocks also covers what else lies in
+        // that table.
+        private bool _takesPairLocks;
+        private bool _usesGlobalWaveSync;
         // An F64 atomic (FCMPSWAP_X2, FMIN/FMAX_X2, the DS F64 forms) compares on the
         // software binary64 helpers, so the program carries float64_prelude.
         private bool _usesFloat64Atomics;
@@ -5352,7 +5356,7 @@ public static partial class Gen5MslTranslator
                 if (glc && dwordCount is 3 or 4 && byteAddress.Contiguous && LocksPersistentRecords)
                 {
                     // One snapshot of the record (Gen5MslCodegenOptions.PersistentRecordLocks).
-                    _usesPairLocks = true;
+                    NotePairLock();
                     var record = Temp("uint4", "uint4(0u)");
                     var load = $"sharpemu_load_record_coherent(b{bindingIndex}, {BufferBytes(bindingIndex)}, {DwordAddress(0)}, {dwordCount}u, {PairLockArguments})";
                     Line(!_execKnownFull ? $"if (exec) {{ {record} = {load}; }}" : $"{record} = {load};");

@@ -70,7 +70,7 @@ public static partial class Gen5MslTranslator
                 guards.Add("!simd_is_helper_thread()");
             }
 
-            _usesPairLocks = true;
+            NotePairLock();
             Line($"if ({ExecCondition(string.Join(" && ", guards))})");
             Line("{");
             _indent++;

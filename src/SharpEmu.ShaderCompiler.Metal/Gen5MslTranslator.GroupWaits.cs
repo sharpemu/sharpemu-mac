@@ -18,6 +18,12 @@ namespace SharpEmu.ShaderCompiler.Metal;
 // limits that: a core hands out no more than it has, and a group keeps its share until it ends. So such a program takes
 // nearly all a group may have, and does not use it. The same test then sorted right 9,890 times out of 9,890, also with three
 // sorts side by side and other work on the GPU, at 0.7 ms on average.
+//
+// A pair lock (Templates/pair_atomic_prelude.msl) is a wait too, if only for the two stores its holder makes. In a test of 1,024
+// groups of 32 lanes that store 16 scattered pairs each, holders stood still until the lanes that wanted their locks gave up:
+// 700 ms and thousands of lanes out of tries. Neither more slots, nor another memory order, nor pauses between the tries cured
+// that; fewer groups on a core did. With 32 a core it still happened, with 16 or fewer it did not, and four a core were the
+// fastest, at 0.3 ms. One is too few: a pass that stores the boxes of a tree took up to twice as long.
 public static partial class Gen5MslTranslator
 {
     private sealed partial class CompilationContext
@@ -25,16 +31,23 @@ public static partial class Gen5MslTranslator
         // Metal's limit for a threadgroup on every Apple GPU, less room for the alignment of the arrays declared beside it.
         private const uint ThreadgroupMemoryDwords = (32768 - 256) / sizeof(uint);
 
-        /// <summary>Whether the groups of this program must not share a core. A persistent-threads kernel waits too, but for
-        /// work any of its groups can do; the host launches fewer of those instead.</summary>
-        private bool RunsOneGroupPerCore => _options.OneWaitingGroupPerCore && _stage == Gen5MslStage.Compute &&
-            !IsPersistentThreadsKernel() && Ir.Gen5ReadOrderAnalysis.WaitsForAnotherGroup(_request.Program.Instructions);
+        private const uint PairLockGroupsPerCore = 4;
 
-        /// <summary>Takes the threadgroup memory the program's own arrays leave. One write and one read back of it, which the
+        /// <summary>How many groups of this program may share a core, or 0 for as many as the GPU likes. A persistent-threads
+        /// kernel waits too, but for work any of its groups can do; the host launches fewer of those instead. Groups that meet
+        /// at a global wave sync resource need each other running, so nothing holds any of them back.</summary>
+        private uint GroupsPerCoreLimit =>
+            !_options.LimitWaitingGroups || _stage != Gen5MslStage.Compute || IsPersistentThreadsKernel() ? 0
+            : Ir.Gen5ReadOrderAnalysis.WaitsForAnotherGroup(_request.Program.Instructions) ? 1
+            : _takesPairLocks && !_usesGlobalWaveSync ? PairLockGroupsPerCore
+            : 0;
+
+        /// <summary>Takes the threadgroup memory the program's own arrays leave of a group's share. One write and one read back of it, which the
         /// compiler may not drop, keep the array in the pipeline.</summary>
         private void DeclareCoreReservation(StringBuilder source)
         {
-            if (!RunsOneGroupPerCore)
+            var groups = GroupsPerCoreLimit;
+            if (groups == 0)
             {
                 return;
             }
@@ -45,12 +58,13 @@ public static partial class Gen5MslTranslator
                 used += (DeclaresWaveScratch ? ComputeWaveScratchDwords : 0u) + (IsBridgedComputeWaves ? BridgedWavesPerThreadgroup : 0u);
             }
 
-            if (used >= ThreadgroupMemoryDwords)
+            var share = ThreadgroupMemoryDwords / groups;
+            if (used >= share)
             {
                 return;
             }
 
-            var free = ThreadgroupMemoryDwords - used;
+            var free = share - used;
             source.AppendLine($"    threadgroup uint sharpemu_core_reservation[{free}];");
             source.AppendLine($"    ((volatile threadgroup uint*)sharpemu_core_reservation)[sharpemu_local_id.x % {free}u] = 0u;");
             source.AppendLine($"    (void)((volatile threadgroup uint*)sharpemu_core_reservation)[sharpemu_local_id.x % {free}u];");
