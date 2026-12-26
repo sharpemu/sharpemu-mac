@@ -48,8 +48,10 @@ internal sealed class PreparedComputeProgram(Gen5ShaderProgram program, ShaderRe
 // Public for the Metal host, whose prewarm hands it on (no InternalsVisibleTo reaches it); only the program cache fills and takes.
 public sealed class PreparedComputePrograms(long retainedByteLimit)
 {
-    private const long RetainedBytesPerNode = 200;
-    private const long MemoryShare = 32;
+    // What a kept program holds for each instruction and graph value once its planning tables are released: 363 MB for the
+    // 4.03 million of 572 programs, measured on a heap snapshot of a large game's start (773 MB with the tables).
+    private const long RetainedBytesPerNode = 100;
+    private const long MemoryShare = 64;
 
     private readonly ConcurrentDictionary<(ProgramKey Key, uint UserDataBase, bool PreferHeapRecords), PreparedComputeProgram> _programs = new();
     private long _retainedBytes;
@@ -75,6 +77,7 @@ public sealed class PreparedComputePrograms(long retainedByteLimit)
                 return;
             }
 
+            plan.Graph.ReleasePlanningTables();
             var added = new PreparedComputeProgram(program, plan);
             prepared = _programs.GetOrAdd(identity, added);
             if (!ReferenceEquals(prepared, added))
@@ -98,5 +101,5 @@ public sealed class PreparedComputePrograms(long retainedByteLimit)
     }
 
     private static long EstimateBytes(Gen5ShaderProgram program, ShaderResourcePlan plan) =>
-        RetainedBytesPerNode * (program.Instructions.Count + (long)plan.Graph.Values.Count);
+        RetainedBytesPerNode * (program.Instructions.Count + (long)plan.Graph.ValueCount);
 }

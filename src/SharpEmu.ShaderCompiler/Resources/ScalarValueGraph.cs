@@ -17,10 +17,24 @@ public sealed record MemoryAccessBinding(ScalarValue? Handle, ScalarValue? Sampl
 // from, symbolic in user data and in the shader base.
 public sealed partial class ScalarValueGraph
 {
-    private readonly Dictionary<int, int> _interned = [];
-    private readonly List<InternedValue> _internedValues = [];
     private readonly record struct InternedValue(ScalarValue Value, ulong Payload, ulong Identity, int Next);
-    private readonly List<ScalarValue> _values = [];
+
+    // What building the graph and planning from it use; ReleasePlanningTables frees them.
+    private sealed class PlanningTables
+    {
+        public readonly Dictionary<int, int> Interned = [];
+        public readonly List<InternedValue> InternedValues = [];
+        public readonly List<ScalarValue> Values = [];
+        public readonly Dictionary<ScalarValue, (uint Pc, string Opcode)> UndefinedOrigins = [];
+        public readonly Dictionary<ScalarValue, uint> BitScanInstructions = [];
+    }
+
+    private PlanningTables? _planning = new();
+    private ScalarValue[] _userDataLoads = [];
+    private int _releasedValueCount;
+
+    private PlanningTables Planning => _planning ??
+        throw new InvalidOperationException("The planning tables of this value graph were released with its finished plan.");
 
     private ScalarValueGraph(Gen5ShaderProgram program, IrControlFlowGraph controlFlow, MemoryAccessTable memory, uint userDataBase, uint userDataCount,
         uint waveSize, ulong excludedUserDataRegisters, int dynamicUserData)
@@ -67,7 +81,35 @@ public sealed partial class ScalarValueGraph
     // Index-aligned with Memory.Entries; null when the access has no descriptor value.
     public MemoryAccessBinding?[] Accesses { get; private set; } = [];
 
-    public IReadOnlyList<ScalarValue> Values => _values;
+    /// <summary>Every value of the graph, while its planning tables are held.</summary>
+    public IReadOnlyList<ScalarValue> Values => Planning.Values;
+
+    public int ValueCount => _planning is { } planning ? planning.Values.Count : _releasedValueCount;
+
+    /// <summary>
+    /// The scalar loads whose handle takes its low dword from user data, among all values of the graph: what the
+    /// materialization cache needs of <see cref="Values"/>, and all that is left of it after <see cref="ReleasePlanningTables"/>.
+    /// </summary>
+    internal IReadOnlyList<ScalarValue> UserDataLoads => _planning is { } planning ? CollectUserDataLoads(planning) : _userDataLoads;
+
+    private static ScalarValue[] CollectUserDataLoads(PlanningTables planning) => [.. planning.Values.Where(IsUserDataLoad)];
+
+    internal static bool IsUserDataLoad(ScalarValue value) =>
+        value.Kind is ScalarValueKind.ScalarAddressWord or ScalarValueKind.ScalarBufferWord &&
+        value.Operands.Length >= 2 && value.Operands[0].Operands.Length >= 2 && value.Operands[0].Operands[0].Kind == ScalarValueKind.UserData;
+
+    /// <summary>
+    /// Frees the intern table, the list of all values and the origins of undefined values and bit scans, once the plan
+    /// made from the graph is finished. A title keeps the plan of every program it has used, and the values a plan goes on
+    /// with are reachable from the plan itself. No value can be added to the graph afterwards: that throws.
+    /// </summary>
+    public void ReleasePlanningTables()
+    {
+        if (_planning is not { } planning) return;
+        _userDataLoads = CollectUserDataLoads(planning);
+        _releasedValueCount = planning.Values.Count;
+        _planning = null;
+    }
 
     internal Dictionary<uint, ScalarValue> BranchConditions { get; } = [];
 
@@ -124,13 +166,11 @@ public sealed partial class ScalarValueGraph
     /// </remarks>
     internal (uint Pc, string Opcode) BuilderInstruction { get; set; }
 
-    private readonly Dictionary<ScalarValue, (uint Pc, string Opcode)> _undefinedOrigins = [];
-
     /// <summary>
     /// The instruction an undefined value came from, when origins are tracked.
     /// </summary>
     internal bool TryGetUndefinedOrigin(ScalarValue value, out (uint Pc, string Opcode) origin) =>
-        _undefinedOrigins.TryGetValue(value, out origin);
+        Planning.UndefinedOrigins.TryGetValue(value, out origin);
 
     // Undefined nodes are interned per instruction. Revisiting a block reaches
     // the same instruction, so graph values stay stable while resource planning
@@ -144,7 +184,7 @@ public sealed partial class ScalarValueGraph
 
         var instruction = BuilderInstruction;
         var value = Intern(ScalarValueKind.Undefined, type, identity: (1ul << 32) | instruction.Pc);
-        _undefinedOrigins.TryAdd(value, instruction);
+        Planning.UndefinedOrigins.TryAdd(value, instruction);
         return value;
     }
 
@@ -159,7 +199,7 @@ public sealed partial class ScalarValueGraph
     internal ScalarValue SystemRegister(uint register)
     {
         var value = Intern(ScalarValueKind.Undefined, ScalarValueType.U32, identity: (2ul << 32) | register);
-        _undefinedOrigins.TryAdd(value, (register, SystemRegisterOrigin));
+        Planning.UndefinedOrigins.TryAdd(value, (register, SystemRegisterOrigin));
         return value;
     }
 
@@ -174,7 +214,7 @@ public sealed partial class ScalarValueGraph
         // Keep each instruction separate because its input guard can differ from another scan's guard.
         var result = Intern(ScalarValueKind.Operation, ScalarValueType.U32, operation: ScalarOperation.FindLowestBit32,
             operands: [value], identity: (1ul << 32) | instructionAddress);
-        _bitScanInstructions[result] = instructionAddress;
+        Planning.BitScanInstructions[result] = instructionAddress;
         return result;
     }
 
@@ -396,7 +436,7 @@ public sealed partial class ScalarValueGraph
 
         rebuilt = value.Kind switch
         {
-            ScalarValueKind.Operation when _bitScanInstructions.TryGetValue(value, out var instructionAddress) =>
+            ScalarValueKind.Operation when Planning.BitScanInstructions.TryGetValue(value, out var instructionAddress) =>
                 FindLowestSetBit(operands[0], instructionAddress),
             ScalarValueKind.Operation => Operation(value.Operation, value.Type, operands),
             ScalarValueKind.Select => Select(operands[0], operands[1], operands[2]),
@@ -445,10 +485,11 @@ public sealed partial class ScalarValueGraph
         ScalarOperation operation = ScalarOperation.None, ReadOnlySpan<ScalarValue> operands = default, ulong identity = 0)
     {
         var key = InternHash(kind, type, payload, operation, operands, identity);
-        var head = _interned.TryGetValue(key, out var first) ? first : -1;
-        for (var index = head; index >= 0; index = _internedValues[index].Next)
+        var planning = Planning;
+        var head = planning.Interned.TryGetValue(key, out var first) ? first : -1;
+        for (var index = head; index >= 0; index = planning.InternedValues[index].Next)
         {
-            var entry = _internedValues[index];
+            var entry = planning.InternedValues[index];
             var value = entry.Value;
             if (value.Kind == kind && value.Type == type && value.Operation == operation &&
                 entry.Payload == payload && entry.Identity == identity &&
@@ -457,9 +498,9 @@ public sealed partial class ScalarValueGraph
         }
 
         var created = ScalarValue.CreateInterned(kind, type, operation, payload, operands.ToArray());
-        _interned[key] = _internedValues.Count;
-        _internedValues.Add(new(created, payload, identity, head));
-        _values.Add(created);
+        planning.Interned[key] = planning.InternedValues.Count;
+        planning.InternedValues.Add(new(created, payload, identity, head));
+        planning.Values.Add(created);
         return created;
     }
 
@@ -478,7 +519,7 @@ public sealed partial class ScalarValueGraph
 
     private ScalarValue Track(ScalarValue value)
     {
-        _values.Add(value);
+        Planning.Values.Add(value);
         return value;
     }
 }

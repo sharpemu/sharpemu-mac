@@ -2251,8 +2251,9 @@ internal sealed partial class ShaderProgramCache
                 ? ShaderCallLibrary.LinkLeavingOutUnlinkable(caller, ref library, failure => ReportLeftOutCallee(hash, failure))
                 : Gen5ShaderCallLinker.Link(caller, library.Calls, runtimeRecords);
             var linkedProgram = program;
-            ShaderResourcePlan Extract(bool heapRecords, Action<ShaderResourcePlan>? beforeTracking) => WithHostPolicy(
-                ShaderResourcePlan.Extract(linkedProgram, stage, hash, userDataBase, userDataCount,
+            ShaderResourcePlan Extract(bool heapRecords, Action<ShaderResourcePlan>? beforeTracking)
+            {
+                var linked = WithHostPolicy(ShaderResourcePlan.Extract(linkedProgram, stage, hash, userDataBase, userDataCount,
                     beforeResourceTracking: beforeTracking, waveSize: waveSize, bindlessNullDescriptors: BindlessNullDescriptors,
                     bindlessHeap: bindlessHeap, callRecords: runtimeRecords, callMarks: callMarks,
                     normalizeBufferDescriptor: frontend?.NormalizeBufferDescriptor,
@@ -2260,6 +2261,10 @@ internal sealed partial class ShaderProgramCache
                     imageNormalizationVersion: frontend?.ImageNormalizationVersion,
                     runtimeImageSwizzles: RuntimeImageSwizzles(_host),
                     preferHeapRecords: heapRecords));
+                linked.Graph.ReleasePlanningTables();
+                return linked;
+            }
+
             replan = (_, _) => Extract(heapRecords: true, beforeTracking: null);
             try
             {
@@ -2743,6 +2748,7 @@ internal sealed partial class ShaderProgramCache
             preferHeapRecords: preferHeapRecords));
         // An image table too large to enumerate is replanned with heap records (see PreferHeapRecords) before it reads as null.
         plan.ReplanOversizedImageTables = _host.SupportsBindlessHeap;
+        plan.Graph.ReleasePlanningTables();
         return plan;
     }
 

@@ -84,6 +84,67 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
         Assert.Equal(glc && opcode == 0x1Du, TakesPairLock(source));
     }
 
+    // The store runs in a lane that is on and has either word in range. "exec && a || b" would let a lane that is off
+    // store as well: a running sum that stores its subtotal from lane 0 alone then loses it to the other lanes' leftovers.
+    [Theory]
+    [InlineData(1u)]
+    [InlineData(5u)]
+    [InlineData(32u)]
+    public void AGlcDwordx2StoreThroughADescriptorReadFromMemoryLeavesTheLanesThatAreOffAlone(uint lanesOn)
+    {
+        const int lanes = 32, boundBytes = 64, records = 256;
+        const ulong guestBase = 0x4000_0000;
+        var shader = CompileShader(new Gen5ComputeFixture("device-descriptor-store-lanes",
+        [
+            0xE0300000 | (boundBytes - 4), 0x80020300,                          // buffer_load_dword v3, off, s[8:11], 0 offset:60
+            0xBF8C3F70,                                                         // s_waitcnt vmcnt(0)
+            0x7E080503,                                                         // v_readfirstlane_b32 s4, v3
+            0xBE850380,                                                         // s_mov_b32 s5, 0
+            0xF4080302, 0xFA000000,                                             // s_load_dwordx4 s[12:15], s[4:5], 0
+            0xBF8CC07F,                                                         // s_waitcnt lgkmcnt(0)
+            0x34020083,                                                         // v_lshlrev_b32 v1, 3, v0
+            0x7E080300,                                                         // v_mov_b32 v4, v0
+            0x7E0A0301,                                                         // v_mov_b32 v5, v1
+            0x7DA80080 | lanesOn,                                               // v_cmpx_gt_u32 exec, lanesOn, v0
+            0xE0000000u | 0x1Du << 18 | 1u << 12 | Glc, 0x80030401,             // buffer_store_dwordx2 v[4:5], v1, s[12:15], 0 offen glc
+            0xBF810000,                                                         // s_endpgm
+        ], 8, boundBytes), BoundInputs(boundBytes), lanes);
+        Assert.Matches(@"if \(exec && \(\w+ \|\| \w+\)\)", shader.Source);
+        if (!DeviceRequired)
+        {
+            return;
+        }
+
+        var bound = new byte[boundBytes];
+        BinaryPrimitives.WriteUInt32LittleEndian(bound.AsSpan(boundBytes - 4), (uint)guestBase);
+        var guest = SentinelBuffer(1 << DeviceAddressPaging.PageBits);
+        // FORMAT 32_UINT with the identity destination select, OOB_SELECT 3 (raw).
+        uint[] descriptor = [(uint)guestBase + records, 0, lanes * 8, DescriptorConstants.IdentityDestinationSelect | (20u << 12) | (3u << 28)];
+        for (var word = 0; word < descriptor.Length; word++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(guest.AsSpan(word * 4), descriptor[word]);
+        }
+
+        Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var error), error);
+        try
+        {
+            var (tables, _) = MetalNative.CreateGuestMapping(guestBase, guest, 0x1000);
+            Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, bound, new byte[PushData.ByteSize],
+                shader.ArgumentLayout!, lanes, out _, out var stepCapHits, out error, tables: tables), error);
+            Assert.Equal(0u, stepCapHits);
+            var memory = MetalNative.ReadWords(tables[0].Residents[0], guest.Length / 4);
+            for (var lane = 0u; lane < lanes; lane++)
+            {
+                (uint, uint) expected = lane < lanesOn ? (lane, lane * 8) : (Sentinel, Sentinel);
+                Assert.Equal((lane, expected), (lane, (memory[(records / 4) + (lane * 2)], memory[(records / 4) + (lane * 2) + 1])));
+            }
+        }
+        finally
+        {
+            MetalNative.ReleaseCollisionLibrary(library);
+        }
+    }
+
     [Theory]
     [InlineData(0xDC00_8000u, 29u, true)]  // global_store_dwordx2
     [InlineData(0xDC00_8000u, 29u, false)]
