@@ -91,7 +91,8 @@ public sealed partial class DirectExecutionBackend
 			// Before anything that may claim the fault or hand it to the guest: a site being rewritten is no
 			// fault of the guest's, and an access the host's blocked window refused is mapped memory to every
 			// handler below, which would resume into it.
-			if (exceptionCode == StatusIllegalInstruction && TryRedirectPatchedHotSite(contextRecord, rip))
+			if (exceptionCode == StatusIllegalInstruction &&
+				(TryRedirectPatchedHotSite(contextRecord, rip) || TryRedirectChangedCall(contextRecord, rip)))
 			{
 				return -1;
 			}

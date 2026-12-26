@@ -60,6 +60,12 @@ public sealed unsafe class WindowsExecutionPlatform : IDirectExecutionPlatform
 
     public nint GetRuntimeRoutine(HostRuntimeFunction routine)
     {
+        // Emitted code reads the id from the thread block, and sleeps on a waitable timer.
+        if (routine is HostRuntimeFunction.GetCurrentThreadId or HostRuntimeFunction.SleepHundredNanoseconds)
+        {
+            return 0;
+        }
+
         var kernel32 = WindowsExecutionStubs.GetModuleHandle("kernel32.dll");
         if (kernel32 == 0)
         {

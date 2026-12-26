@@ -15,10 +15,10 @@ namespace SharpEmu.Core.Cpu.Native;
 
 public sealed unsafe partial class DirectExecutionBackend
 {
-    private SafeWaitHandle? _mainExecutionThreadHandle;
+    private HostThreadHandle? _mainExecutionThreadHandle;
     private int _mainExecutionThreadId;
 
-    // Suspending another thread is an explicit platform capability. Native
+    // Reading another thread's registers is an explicit platform capability. Native
     // declarations and export resolution belong to the execution package.
     private static bool SupportsThreadContextCapture =>
         (DirectExecutionPlatform.Current.Capabilities & DirectExecutionCapabilities.ThreadContextCapture) != 0;
@@ -51,13 +51,23 @@ public sealed unsafe partial class DirectExecutionBackend
         protected override bool ReleaseHandle() => VirtualFree((void*)handle, 0, 0x8000);
     }
 
-    internal static SafeWaitHandle? OpenThreadForContext(uint threadId)
+    // A thread the execution package opened, and only it can close: not every host's is a wait handle.
+    internal sealed class HostThreadHandle : SafeHandle
+    {
+        public override bool IsInvalid => handle == 0;
+
+        public HostThreadHandle(nint threadHandle) : base(0, ownsHandle: true) => SetHandle(threadHandle);
+
+        protected override bool ReleaseHandle() => ExecutionPlatform.CloseThreadHandle(handle);
+    }
+
+    internal static HostThreadHandle? OpenThreadForContext(uint threadId)
     {
         if (!SupportsThreadContextCapture || RuntimeInformation.ProcessArchitecture != Architecture.X64 || threadId == 0)
             return null;
 
         var threadHandle = ExecutionPlatform.OpenThreadForContext(threadId);
-        return threadHandle == 0 ? null : new SafeWaitHandle(threadHandle, ownsHandle: true);
+        return threadHandle == 0 ? null : new HostThreadHandle(threadHandle);
     }
 
     private static bool TryCaptureHostThreadContext(int threadId, out HostThreadContextSnapshot snapshot)
@@ -66,16 +76,16 @@ public sealed unsafe partial class DirectExecutionBackend
             return TryReadPlatformThreadRegisters(threadId, out snapshot);
 
         using var threadHandle = OpenThreadForContext(unchecked((uint)threadId));
-        return TryCaptureThreadContext(threadHandle, out snapshot);
+        return TryCaptureThreadContext(threadHandle, out snapshot) || TryReadPlatformThreadRegisters(threadId, out snapshot);
     }
 
-    // A host without the context-capture stub (macOS reads them through Mach) hands the
-    // registers over directly.
+    // What a host has for a thread that cannot be captured (macOS reads one that takes no signal through Mach).
     private static bool TryReadPlatformThreadRegisters(int threadId, out HostThreadContextSnapshot snapshot)
     {
         snapshot = default;
         Span<ulong> registers = stackalloc ulong[17];
-        if (threadId == 0 || !ExecutionPlatform.TryReadThreadRegisters(unchecked((uint)threadId), registers))
+        // A thread that suspends itself never reads its registers.
+        if (threadId == 0 || threadId == unchecked((int)GetCurrentThreadId()) || !ExecutionPlatform.TryReadThreadRegisters(unchecked((uint)threadId), registers))
             return false;
 
         // rax rbx rcx rdx rdi rsi rbp rsp r8-r15 rip
@@ -89,7 +99,7 @@ public sealed unsafe partial class DirectExecutionBackend
         return true;
     }
 
-    private static bool TryCaptureThreadContext(SafeWaitHandle? threadHandle, out HostThreadContextSnapshot snapshot)
+    private static bool TryCaptureThreadContext(SafeHandle? threadHandle, out HostThreadContextSnapshot snapshot)
     {
         snapshot = default;
         if (threadHandle is null || !SupportsThreadContextCapture || RuntimeInformation.ProcessArchitecture != Architecture.X64)
@@ -103,17 +113,12 @@ public sealed unsafe partial class DirectExecutionBackend
             var threadId = ExecutionPlatform.GetThreadId(nativeHandle);
             if (threadId == 0 || threadId == GetCurrentThreadId()) return false;
 
-            var captureCode = ThreadCaptureCode.Value;
-            if (captureCode.IsInvalid || captureCode.IsClosed) return false;
-
             byte* contextStorage = stackalloc byte[Win64ContextSize + 15];
             var contextRecord = (void*)(((nuint)contextStorage + 15) & ~(nuint)15);
             new Span<byte>(contextRecord, Win64ContextSize).Clear();
             WriteCtxU32(contextRecord, Win64ContextFlagsOffset, ContextAmd64ControlInteger);
 
-            // One native transition keeps managed work outside the suspended interval.
-            var captured = ((delegate* unmanaged<nint, void*, int>)captureCode.DangerousGetHandle())(nativeHandle, contextRecord);
-            if (captured == 0) return false;
+            if (!TryReadThreadContext(nativeHandle, contextRecord)) return false;
             snapshot = DecodeHostThreadContext(threadId, contextRecord);
             return true;
         }
@@ -125,6 +130,17 @@ public sealed unsafe partial class DirectExecutionBackend
         {
             if (handleReferenced) threadHandle!.DangerousRelease();
         }
+    }
+
+    // Into a cleared CONTEXT record whose ContextFlags say what is wanted.
+    private static bool TryReadThreadContext(nint threadHandle, void* contextRecord)
+    {
+        if (ExecutionPlatform.TryCaptureThreadContext(threadHandle, contextRecord)) return true;
+
+        // One native transition keeps managed work outside the suspended interval.
+        var captureCode = ThreadCaptureCode.Value;
+        return !captureCode.IsInvalid && !captureCode.IsClosed &&
+            ((delegate* unmanaged<nint, void*, int>)captureCode.DangerousGetHandle())(threadHandle, contextRecord) != 0;
     }
 
     private static HostThreadContextSnapshot DecodeHostThreadContext(uint threadId, void* contextRecord) => new(
@@ -165,9 +181,8 @@ public sealed unsafe partial class DirectExecutionBackend
 
     private void LogMainThreadStallContext(string level)
     {
-        if (!(SupportsThreadContextCapture
-                ? TryCaptureThreadContext(Volatile.Read(ref _mainExecutionThreadHandle), out var context)
-                : TryReadPlatformThreadRegisters(Volatile.Read(ref _mainExecutionThreadId), out context))) return;
+        if (!TryCaptureThreadContext(Volatile.Read(ref _mainExecutionThreadHandle), out var context) &&
+            !TryReadPlatformThreadRegisters(Volatile.Read(ref _mainExecutionThreadId), out context)) return;
 
         Console.Error.WriteLine($"[LOADER][{level}] Live hardware context (main thread {context.ThreadId}):");
         Console.Error.WriteLine($"[LOADER][{level}]   RIP=0x{context.Rip:X16} RSP=0x{context.Rsp:X16} RBP=0x{context.Rbp:X16}");
