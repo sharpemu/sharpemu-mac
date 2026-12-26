@@ -3953,28 +3953,15 @@ public static partial class ResourceMaterializer
                 Array.Clear(words);
             }
 
-            var stride = (words[1] >> 16) & 0x3FFF;
-            var swizzleEnabled = (words[1] >> 31) != 0;
-            var indexStride = (words[3] >> 21) & 0x3;
-            var addThreadId = (words[3] >> 23) & 0x1;
-            var packedStride = stride | ((swizzleEnabled ? 1u : 0u) << 14) | (indexStride << 16) | (addThreadId << 20);
-            var swizzle = stride != 0 && ((packedStride >> 14) & 1) != 0;
-            if (stride == 0)
-            {
-                packedStride &= ~((1u << 14) | (3u << 16));
-            }
-            else if (!swizzle)
-            {
-                packedStride &= ~(3u << 16);
-            }
-
             // A buffer whose format the shader reads at run time keeps the invalid format, whatever the dispatch binds.
             var formatted = info.Buffers[index].Formatted && !HasRuntimeFormat(info.Buffers[index], (words[3] >> 12) & 0x7F);
             var specialized = new BufferSpecialization(
-                packedStride,
+                PortableBufferWord.PackedStride(words[1], words[3]),
                 formatted ? (words[3] >> 12) & 0x7F : DescriptorConstants.InvalidFormat,
                 formatted ? words[3] & 0xFFF : DescriptorConstants.IdentityDestinationSelect);
-            buffers.Add(PortableBufferWord.Enabled ? PortableBufferWord.Normalize(specialized, info.Buffers[index]) : specialized);
+            buffers.Add(PortableBufferWord.Enabled
+                ? PortableBufferWord.Normalize(specialized, info.Buffers[index], plan.RuntimeBufferFlags)
+                : specialized);
         }
 
         if (PredictNullBufferFormats && plan.Stage != ShaderStage.Mesh)
@@ -4387,22 +4374,8 @@ public static partial class ResourceMaterializer
                 }
 
                 snapshot.Buffers[bufferCursor + candidate] = words;
-                var stride = (words[1] >> 16) & 0x3FFF;
-                var swizzleEnabled = (words[1] >> 31) != 0;
-                var indexStride = (words[3] >> 21) & 0x3;
-                var addThreadId = (words[3] >> 23) & 0x1;
-                var packedStride = stride | ((swizzleEnabled ? 1u : 0u) << 14) | (indexStride << 16) | (addThreadId << 20);
-                var swizzle = stride != 0 && ((packedStride >> 14) & 1) != 0;
-                if (stride == 0)
-                {
-                    packedStride &= ~((1u << 14) | (3u << 16));
-                }
-                else if (!swizzle)
-                {
-                    packedStride &= ~(3u << 16);
-                }
-
-                var specialized = new BufferSpecialization(packedStride, (words[3] >> 12) & 0x7F, words[3] & 0xFFF);
+                var specialized = new BufferSpecialization(
+                    PortableBufferWord.PackedStride(words[1], words[3]), (words[3] >> 12) & 0x7F, words[3] & 0xFFF);
                 buffers.Add(PortableBufferWord.Enabled ? PortableBufferWord.Normalize(specialized, null) : specialized);
             }
 

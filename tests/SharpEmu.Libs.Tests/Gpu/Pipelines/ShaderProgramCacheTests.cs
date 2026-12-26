@@ -472,6 +472,68 @@ public sealed class ShaderProgramCacheTests : IDisposable
         Assert.Equal(1, _guest.Compiler.Compilations);
     }
 
+    // A program run over buffers of every layout: two patterns of the flags that place a buffer's records are compiled each
+    // for itself, and from the third on the program reads them. A later session has it read them from the start.
+    [Fact]
+    public void ManyPlacementsOfTheBuffersOfAProgramShareOneCompile()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "SharpEmuTests", Guid.NewGuid().ToString("N"));
+        var portable = PortableBufferWord.Enabled;
+        PortableBufferWord.Enabled = true;
+        // Swizzled or not, each index stride, with and without the thread id.
+        static uint[] Placed(bool threadId, uint swizzle)
+        {
+            var words = PipelineTestGuest.BufferDescriptor(DataBase, 16 + swizzle * 4, 4, Format32x4Uint);
+            words[1] |= swizzle != 0 ? 1u << 31 : 0;
+            words[3] |= (threadId ? 1u << 23 : 0) | (swizzle > 1 ? (swizzle - 1) << 21 : 0);
+            return words;
+        }
+
+        uint[][] descriptors =
+        [
+            .. Enumerable.Range(0, 5).Select(swizzle => Placed(threadId: false, (uint)swizzle)),
+            .. Enumerable.Range(0, 5).Select(swizzle => Placed(threadId: true, (uint)swizzle)),
+        ];
+        try
+        {
+            using (var list = ShaderPrewarmList.Open(directory))
+            {
+                _guest.Host.ShaderPrewarm = list;
+                _guest.RegisterProgram(CodeA, HeaderA, PipelineTestGuest.FormatLoadProgram);
+                var ids = descriptors.Select(descriptor => Compile(CodeA, descriptor).Id).ToArray();
+                Assert.Equal(3, ids.Distinct().Count());
+                Assert.Single(ids[2..].Distinct());
+                Assert.Equal(3, _guest.Compiler.Compilations);
+                var entry = Assert.Single(_guest.Programs.Entries);
+                Assert.True(entry.Plan.RuntimeBufferFlags);
+                Assert.Equal(PortableBufferWord.RuntimeFlags, Assert.Single(Assert.Single(entry.Permutations).Specialization.Buffers).PackedStride);
+                // The first pattern again: the program that reads the flags serves it as well.
+                Assert.Equal(ids[^1], Compile(CodeA, descriptors[0]).Id);
+            }
+
+            using var reopened = ShaderPrewarmList.Open(directory);
+            var later = new PipelineTestGuest();
+            later.Host.ShaderPrewarm = reopened;
+            later.RegisterProgram(CodeA, HeaderA, PipelineTestGuest.FormatLoadProgram);
+            foreach (var descriptor in descriptors)
+            {
+                var cursor = 0u;
+                later.Programs.GetOrCompile(later.Source(CodeA, ShaderStage.Compute, descriptor), PipelineTestGuest.ComputeOptions(64), ref cursor, out _);
+            }
+
+            Assert.Equal(1, later.Compiler.Compilations);
+        }
+        finally
+        {
+            PortableBufferWord.Enabled = portable;
+            _guest.Host.ShaderPrewarm = null;
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+    }
+
     [Theory]
     [InlineData(0u)]
     [InlineData(32u)]

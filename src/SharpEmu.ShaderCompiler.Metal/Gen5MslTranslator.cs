@@ -3233,8 +3233,10 @@ public static partial class Gen5MslTranslator
             // INDEX_STRIDE (bits 16-17) and ADD_TID_ENABLE (bit 20); the materializer keeps
             // the swizzle only for a nonzero stride.
             var packedStride = specialized.PackedStride;
-            var addThreadId = (packedStride & (1u << 20)) != 0;
-            if (addThreadId && !HasRealWaveLanes)
+            // The program reads the flags as well (PortableBufferWord.RuntimeFlags).
+            var runtimeFlags = packedStride == PortableBufferWord.RuntimeFlags;
+            var addThreadId = (packedStride & (1u << PortableBufferWord.AddThreadIdBit)) != 0;
+            if ((addThreadId || runtimeFlags) && !HasRealWaveLanes)
             {
                 // ADD_TID_ENABLE adds the lane in the wave to the index; a stage that models
                 // one lane has no lane id to add.
@@ -3246,40 +3248,45 @@ public static partial class Gen5MslTranslator
             var descriptorFormat = specialized.DescriptorFormat;
             var descriptorWord3 = FormatUInt((specialized.DescriptorFormat << 12) | (specialized.DescriptorSwizzle & 0xFFF));
             string? word3Constant = null;
+            string? addThreadIdCondition = addThreadId ? "true" : null;
+            string? runtimeIndexStride = null;
             var readsFormat = PortableBufferWord.ReadsFormatAtRuntime(specialized);
             if (_request.Bindings is { BufferWordCount: not 0 } portable && (uint)bindingIndex < portable.MemoryOffsetCount)
             {
                 // Portable buffers (PortableBufferWord): the V#'s stride, and the format word
-                // of a formatted buffer the program only reads, come from the shader data.
+                // of a formatted buffer the program only reads, come from the shader data,
+                // each a function constant (PortableBufferWord.ConstantsEnabled), declared
+                // only where the program uses it: the stride where an index multiplies it,
+                // word 3 where an untyped formatted load decodes it.
                 var words = portable.FirstBufferWordDword() + (uint)bindingIndex * PortableBufferWord.DwordCount;
-                if (BufferWordConstantsEnabled)
+                var strideWord = BufferWordConstantsEnabled &&
+                    (runtimeFlags || BufferIndex(control, addThreadIdCondition) != "0u")
+                    ? BufferWordConstant(bindingIndex, 0, words, out _)
+                    : ShaderDataDword(words);
+                if (runtimeFlags)
                 {
-                    // Each word a function constant (PortableBufferWord.ConstantsEnabled), declared
-                    // only where the program uses it: the stride where an index multiplies it,
-                    // word 3 where an untyped formatted load decodes it.
-                    var strideWord = BufferIndex(control, addThreadId ? "true" : null) != "0u"
-                        ? BufferWordConstant(bindingIndex, 0, words, out _)
-                        : ShaderDataDword(words);
-                    stride = Temp("uint", $"({strideWord} & 0x{PortableBufferWord.StrideMask:X}u)");
-                    if (readsFormat)
-                    {
-                        descriptorWord3 = Temp(
-                            "uint",
-                            IsFormatBufferLoad(instruction.Opcode) && !control.Typed
-                                ? BufferWordConstant(bindingIndex, 1, words + 1, out word3Constant)
-                                : ShaderDataDword(words + 1));
-                    }
+                    strideWord = Temp("uint", strideWord);
+                    addThreadIdCondition = $"(({strideWord} >> {PortableBufferWord.AddThreadIdBit}u) & 1u) != 0u";
+                    // 0: the records lie one after another.
+                    runtimeIndexStride = Temp("uint",
+                        $"(({strideWord} >> {PortableBufferWord.SwizzleEnableBit}u) & 1u) != 0u ? 8u << (({strideWord} >> {PortableBufferWord.IndexStrideShift}u) & 3u) : 0u");
                 }
-                else
+
+                stride = Temp("uint", $"({strideWord} & 0x{PortableBufferWord.StrideMask:X}u)");
+                if (readsFormat)
                 {
-                    stride = Temp("uint", $"({ShaderDataDword(words)} & 0x{PortableBufferWord.StrideMask:X}u)");
-                    if (readsFormat)
-                    {
-                        descriptorWord3 = Temp("uint", ShaderDataDword(words + 1));
-                    }
+                    descriptorWord3 = Temp(
+                        "uint",
+                        BufferWordConstantsEnabled && IsFormatBufferLoad(instruction.Opcode) && !control.Typed
+                            ? BufferWordConstant(bindingIndex, 1, words + 1, out word3Constant)
+                            : ShaderDataDword(words + 1));
                 }
             }
-
+            else if (runtimeFlags)
+            {
+                error = $"buffer {bindingIndex} reads its placement at run time, but the layout has no word for it";
+                return false;
+            }
             else if (specialized.FormatSlot >= 0 && descriptorFormat == DescriptorConstants.InvalidFormat)
             {
                 // Without portable words a compute program's formatted accesses still read word 3 at run time, from the
@@ -3300,14 +3307,31 @@ public static partial class Gen5MslTranslator
             var scalarOffset = instruction.Sources.Count > 2
                 ? SourceExpression(instruction.Sources[2], instruction)
                 : "0u";
-            var vectorIndex = BufferIndex(control, addThreadId ? "true" : null);
+            var vectorIndex = BufferIndex(control, addThreadIdCondition);
             var vectorOffset = control.OffsetEnabled
                 ? $"v[{control.VectorAddress + (control.IndexEnabled ? 1u : 0u)}]"
                 : "0u";
             BufferAddress address;
-            if ((packedStride & (1u << 14)) != 0)
+            if (runtimeIndexStride is not null)
             {
-                var indexStride = 8u << (int)((packedStride >> 16) & 3);
+                // Both placements: the address a buffer without SWIZZLE_ENABLE has below, and the swizzled one.
+                var linear = Temp("uint", ApplySaturatingByteBias(
+                    bindingIndex,
+                    IndexOffset($"(0x{unchecked((uint)control.OffsetBytes):X}u + {scalarOffset} + {vectorOffset})", vectorIndex, stride)));
+                var swizzled = PlacedBufferAddress(
+                    scalarOffset,
+                    vectorIndex,
+                    $"(0x{unchecked((uint)control.OffsetBytes):X}u + {vectorOffset})",
+                    stride,
+                    runtimeIndexStride,
+                    placed => ApplySaturatingByteBias(bindingIndex, placed));
+                address = new BufferAddress(
+                    swizzled.Base,
+                    distance => Temp("uint", $"{runtimeIndexStride} == 0u ? sharpemu_offset_add({linear}, {distance}) : {swizzled.Place!(distance)}"));
+            }
+            else if ((packedStride & (1u << PortableBufferWord.SwizzleEnableBit)) != 0)
+            {
+                var indexStride = 8u << (int)((packedStride >> PortableBufferWord.IndexStrideShift) & 3);
                 address = PlacedBufferAddress(
                     scalarOffset,
                     vectorIndex,

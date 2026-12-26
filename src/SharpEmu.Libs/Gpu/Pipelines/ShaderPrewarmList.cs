@@ -162,6 +162,8 @@ public sealed class ComputePrewarmRecord
     // The program's image table selects more images than a draw can bind, so its plan reads them from the bindless heap
     // (ShaderProgramCache.PreferHeapRecords). The prewarm plans it the same way, or its compile would never be reused.
     public bool PreferHeapRecords { get; init; }
+    // The program reads from its shader data how its buffers place their records (ShaderResourcePlan.RuntimeBufferFlags).
+    public bool ReadsBufferFlags() => Specialization.Buffers.Exists(static buffer => buffer.PackedStride == PortableBufferWord.RuntimeFlags);
 
     public (ulong Hash, uint CodeSize, ulong Address, ulong ContinuationAddressOffset) CodeKey =>
         (Hash, CodeSize, Address, ContinuationAddressOffset);
@@ -441,6 +443,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
     private readonly ConcurrentDictionary<ulong, bool> _linkedCompiles = new();
     // The programs a record says plan their image tables as heap records, by hash, code size and continuation offset.
     private readonly ConcurrentDictionary<(ulong Hash, uint CodeSize, ulong ContinuationAddressOffset), byte> _heapRecordPrograms = new();
+    private readonly ConcurrentDictionary<(ulong Hash, uint CodeSize, ulong ContinuationAddressOffset), byte> _bufferFlagPrograms = new();
     private readonly HashSet<ulong> _computes = [];
     private readonly ConcurrentDictionary<(ulong Hash, uint CodeSize), byte> _computePrograms = new();
     private readonly Dictionary<ulong, float> _computeFirstUses = new();
@@ -900,6 +903,19 @@ public sealed partial class ShaderPrewarmList : IDisposable
     public bool PrefersHeapRecords(ulong hash, uint codeSize, ulong continuationAddressOffset) =>
         _heapRecordPrograms.ContainsKey((hash, codeSize, continuationAddressOffset));
 
+    // Whether a session found that the compute program's buffers place their records in too many ways to compile it for each
+    // (ShaderResourcePlan.RuntimeBufferFlags), so a later session has it read the flags from the start.
+    public bool ReadsBufferFlags(ulong hash, uint codeSize, ulong continuationAddressOffset) =>
+        _bufferFlagPrograms.ContainsKey((hash, codeSize, continuationAddressOffset));
+
+    private void NoteBufferFlags(ComputePrewarmRecord record)
+    {
+        if (record.ReadsBufferFlags())
+        {
+            _bufferFlagPrograms[(record.Hash, record.CodeSize, record.ContinuationAddressOffset)] = 0;
+        }
+    }
+
     /// <summary>Whether a session dispatched the compute program: the prewarm compiles it as that dispatch asked for it.</summary>
     public bool HasCompute(ulong hash, uint codeSize) => _computePrograms.ContainsKey((hash, codeSize));
 
@@ -914,6 +930,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
     public void RecordCompute(ShaderCodeCapture code, ComputePrewarmRecord record)
     {
         NoteHeapRecords(record.PreferHeapRecords, record.Hash, record.CodeSize, record.ContinuationAddressOffset);
+        NoteBufferFlags(record);
         _computePrograms.TryAdd((record.Hash, record.CodeSize), 0);
         var payload = SerializeCompute(record);
         var identity = Identity(record);
@@ -1236,6 +1253,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
                     // as one.
                     var record = DeserializeCompute(payload);
                     NoteHeapRecords(record.PreferHeapRecords, record.Hash, record.CodeSize, record.ContinuationAddressOffset);
+                    NoteBufferFlags(record);
                     _computePrograms.TryAdd((record.Hash, record.CodeSize), 0);
                     if (_computes.Add(Identity(record)))
                     {

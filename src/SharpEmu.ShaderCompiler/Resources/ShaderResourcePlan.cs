@@ -270,6 +270,11 @@ public sealed partial class ShaderResourcePlan
     // Set by the cache for a host with a bindless heap; NullIncompatibleImageCandidates then restores the null read.
     public bool ReplanOversizedImageTables { get; set; }
 
+    // With portable buffers, the program also reads what else places a buffer's records (SWIZZLE_ENABLE, INDEX_STRIDE,
+    // ADD_TID_ENABLE) from its shader data, so its specialization no longer names them (PortableBufferWord.RuntimeFlags).
+    // Set by the program cache on the plan of a compute program it saw with several patterns of them.
+    public bool RuntimeBufferFlags { get; set; }
+
     public static ShaderResourcePlan Extract(Gen5ShaderProgram program, ShaderStage stage, ulong hash, uint userDataBase, uint userDataCount,
         IReadOnlySet<uint>? fixedFunctionVertexLoads = null, Action<ShaderResourcePlan>? beforeResourceTracking = null, uint waveSize = 64,
         ulong excludedUserDataRegisters = 0, bool bindlessNullDescriptors = false, bool bindlessHeap = false,

@@ -12,6 +12,7 @@ using SharpEmu.Libs.VideoOut;
 using SharpEmu.Logging;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Metal;
+using SharpEmu.ShaderCompiler.Resources;
 
 namespace SharpEmu.Gpu.Metal.V2;
 
@@ -905,12 +906,16 @@ internal static class MetalShaderPrewarm
             .ToList();
     }
 
-    // A record of the plan its program had until a dispatch showed that its image tables must be read as heap records
-    // (ShaderProgramCache.PreferHeapRecords): every later session plans the program so from the start, and nothing asks
-    // for the module this record describes again. One title's list held 205 of them, a third of all it had to compile.
+    // A record of the plan its program had until the game showed it another way: until its image tables proved to need heap
+    // records (ShaderProgramCache.PreferHeapRecords), or its buffers to place their records in several ways
+    // (ShaderProgramCache.ReadBufferFlags). Every later session plans the program the new way from the start, and nothing
+    // asks for the module this record describes again. One title's list held 205 of the first kind, a third of all the source
+    // it had to compile.
     internal static bool IsReplanned(ShaderPrewarmList list, ComputePrewarmRecord record) =>
-        !record.PreferHeapRecords && MetalRenderHost.BindlessHeapEnabled &&
-        list.PrefersHeapRecords(record.Hash, record.CodeSize, record.ContinuationAddressOffset);
+        (!record.PreferHeapRecords && MetalRenderHost.BindlessHeapEnabled &&
+            list.PrefersHeapRecords(record.Hash, record.CodeSize, record.ContinuationAddressOffset)) ||
+        (!record.ReadsBufferFlags() && PortableBufferWord.RuntimeFlagsEnabled &&
+            list.ReadsBufferFlags(record.Hash, record.CodeSize, record.ContinuationAddressOffset));
 
     /// <summary>
     /// Every recorded compute and graphics program holds the guest unless

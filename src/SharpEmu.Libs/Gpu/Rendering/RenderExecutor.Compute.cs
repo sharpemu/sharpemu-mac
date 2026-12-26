@@ -1081,9 +1081,11 @@ public sealed partial class RenderExecutor
     }
 
     // A portable program (PortableBufferWord) keeps only the stride's flags; it reads the stride. A program compiled
-    // with its strides in shader data (PackedStride 0, the SPIR-V translator) was specialized for no stride at all.
+    // with its strides in shader data (PackedStride 0, the SPIR-V translator) was specialized for no stride at all, and one
+    // that reads the flags too for any.
     private static bool SameStride(uint specialized, uint descriptor) =>
-        specialized == 0 || specialized == (PortableBufferWord.Enabled ? descriptor & ~PortableBufferWord.StrideMask : descriptor);
+        specialized is 0 or PortableBufferWord.RuntimeFlags ||
+        specialized == (PortableBufferWord.Enabled ? descriptor & ~PortableBufferWord.StrideMask : descriptor);
 
     private ComputeImageClear? TryDecodeUserDataFill(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)
     {

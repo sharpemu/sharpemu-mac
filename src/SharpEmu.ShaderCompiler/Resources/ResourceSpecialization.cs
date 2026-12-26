@@ -131,6 +131,23 @@ public sealed class ResourceSpecialization : IEquatable<ResourceSpecialization>
             First("samplers", Samplers, other.Samplers) ?? "unequal";
     }
 
+    /// <summary>Whether the two differ in nothing but how the plan's own buffers place their records (their PackedStride).</summary>
+    public bool DiffersOnlyInBufferPlacement(ResourceSpecialization other)
+    {
+        if (Buffers.Count != other.Buffers.Count || Equals(other))
+        {
+            return false;
+        }
+
+        var placedAlike = other.Clone();
+        for (var index = 0; index < Buffers.Count; index++)
+        {
+            placedAlike.Buffers[index] = other.Buffers[index] with { PackedStride = Buffers[index].PackedStride };
+        }
+
+        return Equals(placedAlike);
+    }
+
     public override int GetHashCode()
     {
         var hash = new HashCode();

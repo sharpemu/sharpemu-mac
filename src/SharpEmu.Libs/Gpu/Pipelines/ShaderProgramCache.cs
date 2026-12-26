@@ -1873,7 +1873,7 @@ internal sealed partial class ShaderProgramCache
                 // Layout, translation and module of a new permutation: the guest clock stands still while the stream waits.
                 using var clockHold = GuestClockHold.Scope.Begin();
                 permutation = MakePermutation(source, options, entry, materializedPlan, specialization, pushDataCursor, key, sourceWasCached,
-                    snapshot, deferTranslation: hasShaderCalls && deferLinking);
+                    snapshot, deferTranslation: hasShaderCalls && deferLinking, mayReplan: canRetryReplan);
             }
             catch (ShaderProgramPendingException) when (entry.RuntimeCallRecords)
             {
@@ -1934,7 +1934,7 @@ internal sealed partial class ShaderProgramCache
     // program with shader calls leaves the program pending until its worker is done.
     private ProgramPermutation? MakePermutation(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry,
         ShaderResourcePlan materializedPlan, ResourceSpecialization specialization, uint pushDataCursor, ProgramKey? key, bool sourceWasCached,
-        ResourceSnapshot snapshot, bool deferTranslation)
+        ResourceSnapshot snapshot, bool deferTranslation, bool mayReplan)
     {
         lock (_gate)
         {
@@ -1947,6 +1947,12 @@ internal sealed partial class ShaderProgramCache
             if (FindPermutation(entry, materializedPlan, specialization, pushDataCursor, snapshot) is { } found)
             {
                 return found;
+            }
+
+            // The caller materializes again with the new plan.
+            if (mayReplan && ReadBufferFlags(source, options.Detached(), entry, specialization))
+            {
+                return null;
             }
 
             var programKey = key ?? KeyFor(source, options);
@@ -2835,6 +2841,55 @@ internal sealed partial class ShaderProgramCache
         }
     }
 
+    // So many patterns of a program's flags are compiled each for itself, before it reads them.
+    internal const int BufferFlagPatterns = 2;
+
+    // The programs this session found to need it; an earlier session's are in the prewarm list.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Hash, uint CodeSize, ulong ContinuationAddressOffset), byte> _bufferFlagPrograms = new();
+    private static long _bufferFlagReplans;
+
+    internal static long BufferFlagReplans => Interlocked.Read(ref _bufferFlagReplans);
+
+    private bool ReadsBufferFlags(ShaderSource source) =>
+        source.Stage == ShaderStage.Compute && PortableBufferWord.RuntimeFlagsEnabled &&
+        (_bufferFlagPrograms.ContainsKey((source.Hash, source.CodeSize, source.ContinuationAddressOffset)) ||
+         _host.ShaderPrewarm?.ReadsBufferFlags(source.Hash, source.CodeSize, source.ContinuationAddressOffset) == true);
+
+    // A compute program a title runs over buffers of every layout it has (one skins meshes from up to eight streams, each
+    // swizzled or not, with or without the thread id) was compiled again for each pattern of their flags: 87 modules of one
+    // program, 534 of 48, each a wait the first time a mesh needs it. From the third pattern on the program reads the flags
+    // from its shader data, as it does the strides. Plans it again so; whether the plan was replaced. Called under _gate.
+    private bool ReadBufferFlags(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry, ResourceSpecialization specialization)
+    {
+        if (!PortableBufferWord.RuntimeFlagsEnabled || source.Stage != ShaderStage.Compute || entry.Plan.RuntimeBufferFlags || entry.HasShaderCalls ||
+            entry.RuntimeCallRecords ||
+            entry.PermutationArray.Count(known => known.Specialization.DiffersOnlyInBufferPlacement(specialization)) < BufferFlagPatterns)
+        {
+            return false;
+        }
+
+        ShaderResourcePlan plan;
+        try
+        {
+            plan = ExtractPlan(source, options, entry.Program, fetch: null, entry.Plan.PreferredHeapRecords, dumpPlanning: false);
+        }
+        catch (ResourcePlanException)
+        {
+            return false;
+        }
+
+        plan.RuntimeBufferFlags = true;
+        plan.NullIncompatibleImageCandidates = entry.Plan.NullIncompatibleImageCandidates;
+        _bufferFlagPrograms.TryAdd((source.Hash, source.CodeSize, source.ContinuationAddressOffset), 0);
+        Interlocked.Increment(ref _bufferFlagReplans);
+        Console.Error.WriteLine(
+            $"[GPU][INFO] Shader reads at run time how its buffers place their records: stage={source.Label} hash=0x{source.Hash:X16} " +
+            $"shader=0x{source.Address:X16} buffers={plan.Info.Buffers.Count}.");
+        entry.Plan = plan;
+        entry.ClearPermutations();
+        return true;
+    }
+
     private static void AddTessellationState(Gen5TessellationLaunch? tessellation, List<uint> state)
     {
         if (tessellation is null)
@@ -2917,6 +2972,7 @@ internal sealed partial class ShaderProgramCache
             throw new ShaderProgramRejectedException($"The shader resource plan is invalid: stage={source.Label} hash=0x{source.Hash:X16} shader=0x{source.Address:X16} error={exception.Message}.");
         }
 
+        plan.RuntimeBufferFlags = ReadsBufferFlags(source);
         if (plan.NullBindlessDescriptorPcs.Count != 0)
         {
             Console.Error.WriteLine(
