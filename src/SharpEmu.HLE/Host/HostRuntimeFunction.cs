@@ -32,8 +32,8 @@ public enum HostRuntimeFunction
     GetCurrentThreadId,
 
     /// <summary>
-    /// One short sleep: RCX is its length in units of 100 ns. Only a host whose <see cref="Sleep"/> is finer than a
-    /// timer tick has it; elsewhere a short sleep takes a waitable timer.
+    /// One short sleep: RCX is its length in units of 100 ns, RDX points to a word of the calling thread's own, zero at
+    /// first, where the host keeps what it sleeps on. Only a host that sleeps precisely without a waitable timer has it.
     /// </summary>
     SleepHundredNanoseconds,
 }

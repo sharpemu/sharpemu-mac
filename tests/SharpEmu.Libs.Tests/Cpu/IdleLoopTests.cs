@@ -6,6 +6,7 @@ using Iced.Intel;
 using SharpEmu.Core.Cpu.Native;
 using SharpEmu.Core.Cpu.Native.Platform;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Tests.Shared;
 using Xunit;
@@ -16,6 +17,7 @@ namespace SharpEmu.Libs.Tests.Cpu;
 public sealed unsafe class IdleLoopTests : IDisposable
 {
     private const int CodeBytes = 4096;
+    private const ulong CodeArea = 0x100_0000_0000;
     private const int DataBytes = 4096;
     private const int StackBytes = 8192;
     private const int LockOffset = 0;
@@ -36,7 +38,9 @@ public sealed unsafe class IdleLoopTests : IDisposable
 
     public IdleLoopTests()
     {
-        _code = (byte*)HostMemory.Alloc(null, CodeBytes + DataBytes + StackBytes, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_EXECUTE_READWRITE);
+        // Stubs go within 2 GB of the call they serve. Where the host puts memory on its own there may be no room for them.
+        _code = (byte*)DirectExecutionBackend.TryAllocateNear(CodeArea, CodeBytes + DataBytes + StackBytes);
+        Assert.True(_code != null);
         _data = _code + CodeBytes;
         _stack = _data + DataBytes;
     }
@@ -202,6 +206,33 @@ public sealed unsafe class IdleLoopTests : IDisposable
         var sleeps = IdleWaitHooks.CountSleeps() - before;
         if (worked) Assert.Equal(0, sleeps);
         else Assert.InRange(sleeps, 1, 19);
+    }
+
+    // macOS ends an ordinary 2.5 ms sleep 1.3 ms late, and a parked worker's next job waits for that.
+    [NativeX64Fact]
+    public void AShortSleepIsNotCoalesced()
+    {
+        var routine = DirectExecutionPlatform.Current.GetRuntimeRoutine(HostRuntimeFunction.SleepHundredNanoseconds);
+        if (routine == 0) return;
+        const int microseconds = 2500;
+        // The routine takes RCX and RDX, the fourth and the third argument here.
+        var sleep = (delegate* unmanaged<nint, nint, long*, ulong, void>)routine;
+        long word = 0;
+        var late = new double[40];
+        var queue = 0L;
+        for (var round = 0; round < late.Length; round++)
+        {
+            var start = Stopwatch.GetTimestamp();
+            sleep(0, 0, &word, microseconds * 10);
+            late[round] = Stopwatch.GetElapsedTime(start).TotalMicroseconds - microseconds;
+            if (round == 0) queue = word;
+        }
+
+        Assert.NotEqual(0, queue);
+        Assert.Equal(queue, word);
+        Assert.All(late, static microsecondsLate => Assert.True(microsecondsLate >= 0, $"{microsecondsLate} us"));
+        Array.Sort(late);
+        Assert.True(late[late.Length / 4] < 400, $"a quarter of the sleeps ended {late[late.Length / 4]:F0} us late or later");
     }
 
     [NativeX64Fact]

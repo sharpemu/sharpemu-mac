@@ -300,27 +300,81 @@ internal static unsafe class MacOSExecutionStubs
         return start;
     }
 
+    // void SleepHundredNanoseconds(length in rcx, the thread's word in rdx).
+    // XNU ends the sleeps of usleep, mach_wait_until and kevent's own timeout up to half their length late, to wake for
+    // several timers at once: 500 us took 765 and 2500 us took 3770. A kqueue timer marked critical is 20 us late
+    // (HostPreciseClock waits on the same one). The thread's word keeps its kqueue, plus one.
     private static nint EmitShortSleep(byte* page, ref int offset)
     {
-        // void SleepHundredNanoseconds(rcx) -> usleep(rcx / 10).
-        var usleep = ResolveLibcExport("usleep");
         var start = (nint)(page + offset);
+        Emit(page, ref offset, 0x53);                                               // push rbx
         Emit(page, ref offset, 0x56);                                               // push rsi
         Emit(page, ref offset, 0x57);                                               // push rdi
-        Emit(page, ref offset, 0x48, 0x83, 0xEC, 0x08);                             // sub rsp, 8
-        Emit(page, ref offset, 0x48, 0x89, 0xC8);                                   // mov rax, rcx
+        Emit(page, ref offset, 0x41, 0x54);                                         // push r12
+        Emit(page, ref offset, 0x48, 0x83, 0xEC, 0x78);                             // sub rsp, 120
+        Emit(page, ref offset, 0x48, 0x89, 0xD3);                                   // mov rbx, rdx
+        Emit(page, ref offset, 0x4C, 0x6B, 0xE1, 0x64);                             // imul r12, rcx, 100
+        Emit(page, ref offset, 0x8B, 0x03);                                         // mov eax, [rbx]
+        Emit(page, ref offset, 0x85, 0xC0);                                         // test eax, eax
+        var known = EmitShortJump(page, ref offset, 0x75);                          // jne known
+        EmitMovRaxImm64(page, ref offset, ResolveLibcExport("kqueue"));             // mov rax, imm64
+        Emit(page, ref offset, 0xFF, 0xD0);                                         // call rax
+        Emit(page, ref offset, 0x85, 0xC0);                                         // test eax, eax
+        var noQueue = EmitShortJump(page, ref offset, 0x78);                        // js coarse
+        Emit(page, ref offset, 0xFF, 0xC0);                                         // inc eax
+        Emit(page, ref offset, 0x89, 0x03);                                         // mov [rbx], eax
+        BindShortJump(page, offset, known);
+
+        // struct kevent { ident = rsp, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, ns, 0 } at rsp,
+        // the received one at rsp + 32, and at rsp + 64 a timeout of twice the length should the timer never come.
+        Emit(page, ref offset, 0x8D, 0x78, 0xFF);                                   // lea edi, [rax - 1]
+        Emit(page, ref offset, 0x48, 0x89, 0x24, 0x24);                             // mov [rsp], rsp
+        Emit(page, ref offset, 0xC7, 0x44, 0x24, 0x08, 0xF9, 0xFF, 0x11, 0x00);     // mov dword [rsp + 8], 0x0011FFF9
+        Emit(page, ref offset, 0xC7, 0x44, 0x24, 0x0C, 0x24, 0x00, 0x00, 0x00);     // mov dword [rsp + 12], 0x24
+        Emit(page, ref offset, 0x4C, 0x89, 0x64, 0x24, 0x10);                       // mov [rsp + 16], r12
+        Emit(page, ref offset, 0x48, 0xC7, 0x44, 0x24, 0x18, 0, 0, 0, 0);           // mov qword [rsp + 24], 0
+        Emit(page, ref offset, 0x48, 0xC7, 0x44, 0x24, 0x40, 0, 0, 0, 0);           // mov qword [rsp + 64], 0
+        Emit(page, ref offset, 0x4B, 0x8D, 0x04, 0x24);                             // lea rax, [r12 + r12]
+        Emit(page, ref offset, 0x48, 0x89, 0x44, 0x24, 0x48);                       // mov [rsp + 72], rax
+        Emit(page, ref offset, 0x48, 0x89, 0xE6);                                   // mov rsi, rsp
+        Emit(page, ref offset, 0xBA, 0x01, 0x00, 0x00, 0x00);                       // mov edx, 1
+        Emit(page, ref offset, 0x48, 0x8D, 0x4C, 0x24, 0x20);                       // lea rcx, [rsp + 32]
+        Emit(page, ref offset, 0x41, 0xB8, 0x01, 0x00, 0x00, 0x00);                 // mov r8d, 1
+        Emit(page, ref offset, 0x4C, 0x8D, 0x4C, 0x24, 0x40);                       // lea r9, [rsp + 64]
+        EmitMovRaxImm64(page, ref offset, ResolveLibcExport("kevent"));             // mov rax, imm64
+        Emit(page, ref offset, 0xFF, 0xD0);                                         // call rax
+        Emit(page, ref offset, 0x85, 0xC0);                                         // test eax, eax
+        var ended = EmitShortJump(page, ref offset, 0x7E);                          // jle done: the timeout, or a signal
+        Emit(page, ref offset, 0xF6, 0x44, 0x24, 0x2B, 0x40);                       // test byte [rsp + 43], EV_ERROR >> 8
+        var slept = EmitShortJump(page, ref offset, 0x74);                          // je done
+
+        BindShortJump(page, offset, noQueue);                                       // coarse:
+        Emit(page, ref offset, 0x4C, 0x89, 0xE0);                                   // mov rax, r12
         Emit(page, ref offset, 0x31, 0xD2);                                         // xor edx, edx
-        Emit(page, ref offset, 0xB9, 0x0A, 0x00, 0x00, 0x00);                       // mov ecx, 10
+        Emit(page, ref offset, 0xB9, 0xE8, 0x03, 0x00, 0x00);                       // mov ecx, 1000
         Emit(page, ref offset, 0x48, 0xF7, 0xF1);                                   // div rcx
         Emit(page, ref offset, 0x89, 0xC7);                                         // mov edi, eax
-        EmitMovRaxImm64(page, ref offset, usleep);                                  // mov rax, imm64
+        EmitMovRaxImm64(page, ref offset, ResolveLibcExport("usleep"));             // mov rax, imm64
         Emit(page, ref offset, 0xFF, 0xD0);                                         // call rax
-        Emit(page, ref offset, 0x48, 0x83, 0xC4, 0x08);                             // add rsp, 8
+
+        BindShortJump(page, offset, ended);
+        BindShortJump(page, offset, slept);                                         // done:
+        Emit(page, ref offset, 0x48, 0x83, 0xC4, 0x78);                             // add rsp, 120
+        Emit(page, ref offset, 0x41, 0x5C);                                         // pop r12
         Emit(page, ref offset, 0x5F);                                               // pop rdi
         Emit(page, ref offset, 0x5E);                                               // pop rsi
+        Emit(page, ref offset, 0x5B);                                               // pop rbx
         Emit(page, ref offset, 0xC3);                                               // ret
         return start;
     }
+
+    private static int EmitShortJump(byte* page, ref int offset, byte opcode)
+    {
+        Emit(page, ref offset, opcode, 0);
+        return offset;
+    }
+
+    private static void BindShortJump(byte* page, int target, int from) => page[from - 1] = checked((byte)(sbyte)(target - from));
 
     private static nint ResolveLibcExport(string name) =>
         NativeLibrary.GetExport(NativeLibrary.Load("libSystem.dylib"), name);
