@@ -331,6 +331,40 @@ public sealed unsafe class SplitInProcessTests
         }
     }
 
+    // Several ranges are forgotten in one stop of the worker, more of them than one call holds.
+    [MacOSFact]
+    public void AListOfUnmappedRangesIsUnregisteredOnTheParkedWorkerInOrder()
+    {
+        using var split = new InProcessSplit();
+        using var worker = new ThreadRelay();
+        var address = split.Guest.Address;
+        const ulong Part = 0x1000;
+        const int Count = SpanListRequest.MaxRanges + 1;
+        Assert.True(2 * Count * Part <= SharedGuestMemory.ViewBytes);
+        split.GuestMemory.Register(address, SharedGuestMemory.ViewBytes, ReadWrite);
+        split.GpuMemory.AttachGpuQueue(worker, null);
+        try
+        {
+            var ranges = Enumerable.Range(0, Count).Select(index => new GuestSpan(address + (ulong)(2 * index) * Part, Part)).ToArray();
+            split.GuestMemory.Unregister(ranges);
+
+            var unregistered = split.GpuStore.Calls.Where(call => call.Call == "unregister").ToArray();
+            Assert.Equal(ranges, unregistered.Select(call => new GuestSpan(call.Address, call.Size)));
+            Assert.All(unregistered, call => Assert.Equal(worker.ThreadId, call.ThreadId));
+            foreach (var range in ranges)
+            {
+                Assert.False(split.GpuMemory.Covers(range.Address, 8) || split.GuestMemory.Covers(range.Address, 8));
+                Assert.True(split.GpuMemory.Covers(range.Address + Part, 8) && split.GuestMemory.Covers(range.Address + Part, 8));
+            }
+
+            Assert.True(split.GuestMemory.GpuSideHasItsOwnViews);
+        }
+        finally
+        {
+            split.GpuMemory.AttachGpuQueue(null, null);
+        }
+    }
+
     // The GPU process's image cache tells a level the guest unmapped from memory that was never mapped by these notes.
     [MacOSFact]
     public void MapsAndUnmapsReachTheGpuSidesImageStoreInOrder()

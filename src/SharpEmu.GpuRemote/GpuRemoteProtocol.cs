@@ -52,8 +52,9 @@ public static class GpuRemoteProtocol
     /// 26: <see cref="SubmitCommandStreamMessage.RegionVersion"/> and <see cref="GpuRemoteReverseOpcode.MayGpuWriteSince"/>
     /// (B answers reads no shader store can reach from A's protections).
     /// 27: <see cref="GpuRemoteMessage.CreatedShader"/> (the GPU process's shader precompile hears of the programs the
-    /// guest creates).</remarks>
-    public const uint Version = 27;
+    /// guest creates).
+    /// 28: <see cref="GpuRemoteSyncOpcode.SpanUnregisterList"/> (several unmapped ranges in one call).</remarks>
+    public const uint Version = 28;
 
 }
 
@@ -224,6 +225,9 @@ public enum GpuRemoteSyncOpcode : uint
 
     /// <summary>A PSSR capture request or question of the guest's (<see cref="PssrCaptureRequest"/> → <see cref="ValueResponse"/>).</summary>
     PssrCapture = 13,
+
+    /// <summary><see cref="SpanListRequest"/> and its ranges → nothing: several spans unregistered in A at once.</summary>
+    SpanUnregisterList = 14,
 }
 
 /// <summary>Opcodes of the B → A synchronous call table: what B's GPU code asks of A's video-out state.</summary>

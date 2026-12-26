@@ -373,6 +373,22 @@ public static partial class KernelMemoryCompatExports
         return !GuestGpuMemoryHook.OverlapsRegistered(address, size);
     }
 
+    /// <summary>
+    /// Runs <paramref name="release"/> over a range the GPU side was just told to forget
+    /// (<see cref="GuestGpuMemoryHook.NoteUnmapped(IReadOnlyList{GuestSpan})"/>), beside the GPU worker. What it leaves
+    /// mapped, because it failed or the GPU was given the range again meanwhile, the GPU side knows again afterwards.
+    /// </summary>
+    internal static bool TryReleaseForgottenRange(ulong address, ulong size, Func<int> release)
+    {
+        lock (_memoryGate)
+        {
+            if (TryRunNewMappings(() => !GuestGpuMemoryHook.OverlapsRegistered(address, size), release, out var result) && result == 0)
+                return true;
+            RestoreGpuMappings(GetMappingSlices(address, size));
+            return false;
+        }
+    }
+
     private static MappedRegion[] GetMappingSlices(ulong address, ulong size, bool clip = true)
     {
         var end = address + size;

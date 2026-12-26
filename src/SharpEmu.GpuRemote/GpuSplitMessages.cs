@@ -853,6 +853,27 @@ public struct SpanRequest
     public ulong BracketId;
 }
 
+/// <summary><see cref="GpuRemoteSyncOpcode.SpanUnregisterList"/>: <see cref="Count"/> <see cref="SpanListRange"/> follow.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct SpanListRequest
+{
+    /// <summary>A request, ranges and all, fits a call slot (<c>GpuRemoteLayout.SyncSlotPayloadBytes</c>).</summary>
+    public const int MaxBytes = 512;
+    public const int MaxRanges = (MaxBytes - 16) / 16;
+
+    /// <summary>The bracket the calling thread is inside, or 0.</summary>
+    public ulong BracketId;
+    public uint Count;
+    public uint Reserved;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct SpanListRange
+{
+    public ulong Address;
+    public ulong Size;
+}
+
 /// <summary>
 /// A guest range whose unmapped pages GPU reads see as zero (a PRT aperture or the AMM area), set, moved or dropped
 /// (<see cref="Size"/> 0) by the guest process's kernel: <c>PartiallyResidentRanges</c>.

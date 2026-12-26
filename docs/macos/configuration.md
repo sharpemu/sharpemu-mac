@@ -459,6 +459,7 @@ earlier behaviour, for comparisons.
 | `SHARPEMU_MSL_GROUP_WAITS` | on | Threadgroups of a compute program that wait for each other share a GPU core with few others: one group per core for a program that polls what another group writes, four for one that takes pair locks. `0` lets the GPU pack them, and a waiting group can then keep the one it waits for from running. |
 | `SHARPEMU_APR_READ_AHEAD` | on | The package blocks of the reads a title has queued are decoded ahead on other threads, so its streaming thread finds them done. Every byte, counter and result is still written in submission order. `0` decodes each block when its read runs. |
 | `SHARPEMU_AMM_RELEASE_FIRST` | on | A run of memory commands that both takes pages away and maps others releases the pages first, in a short change of its own, and maps the rest while the GPU worker carries on. `0` stops the worker for the whole run (30 to 80 ms in a title that streams its world). |
+| `SHARPEMU_AMM_RELEASE_BESIDE_WORKER` | on | With the GPU process on, its worker stands still only while it forgets the pages such a run takes; the guest process then unmaps them while the worker carries on. `0` keeps it standing until they are unmapped (about 1 ms a range). |
 | `SHARPEMU_VA_HOLE_BASE=<hex>` | unset | Moves the guest's mappings out of the address range macOS reserves to this base. |
 
 ## Live switches, in-run A/B and the delay probe

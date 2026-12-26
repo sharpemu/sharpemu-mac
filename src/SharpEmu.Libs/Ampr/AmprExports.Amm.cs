@@ -556,6 +556,10 @@ public static partial class AmprExports
     // SHARPEMU_AMM_RELEASE_FIRST=0 applies a prefix that both takes pages and maps some in one change on the GPU worker.
     internal static bool AmmReleasesFirst { get; set; } = Environment.GetEnvironmentVariable("SHARPEMU_AMM_RELEASE_FIRST") != "0";
 
+    // SHARPEMU_AMM_RELEASE_BESIDE_WORKER=0 releases them with the GPU worker parked for all of it.
+    internal static bool AmmReleasesBesideWorker { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_AMM_RELEASE_BESIDE_WORKER") != "0";
+
     private static readonly object _ammPrefixGate = new();
 
     // Only a command that takes pages away needs the GPU worker to stand still; one that maps free pages does not (OnlyAdds).
@@ -597,7 +601,14 @@ public static partial class AmprExports
             if (TakenPagesOf(command).Count != 0) ranges.Add((command.Address, command.Size));
         }
 
-        if (!maps || ranges.Count == 0) return;
+        if (ranges.Count == 0) return;
+        if (AmmReleasesBesideWorker && GuestGpuMemoryHook.Current?.GpuSideHasItsOwnViews == true)
+        {
+            ReleaseBesideTheWorker(ctx, ranges);
+            return;
+        }
+
+        if (!maps) return;
         _ = RunAmmMappingTransaction(
             () =>
             {
@@ -611,6 +622,32 @@ public static partial class AmprExports
             },
             static () => false,
             memory => ranges.TrueForAll(range => memory.IsRangeUncached(range.Address, range.Size)));
+    }
+
+    // A GPU side in another process reads the pages through views of its own, so its worker has to stand still only while it
+    // forgets them: one call for all of them. The host unmaps and the pages' way back to the pool took most of the 35 ms a
+    // streaming game's change kept the worker parked; they follow while it runs on. The prefix's commands then find nothing
+    // to release and run beside the worker as well (OnlyAdds).
+    private static void ReleaseBesideTheWorker(CpuContext ctx, List<(ulong Address, ulong Size)> ranges)
+    {
+        var forgotten = ranges.ConvertAll(range => new GuestSpan(range.Address, range.Size));
+        _ = RunAmmMappingTransaction(
+            () =>
+            {
+                GuestGpuMemoryHook.NoteUnmapped(forgotten);
+                return 0;
+            },
+            static () => false,
+            memory => forgotten.TrueForAll(range => memory.IsRangeUncached(range.Address, range.Size)));
+        foreach (var (address, size) in ranges)
+        {
+            // One range at a time: the GPU worker asks the mapping table questions meanwhile (GpuWriteReachSince).
+            lock (_ammGate)
+            {
+                // A failure is the command's own to report: it releases the range again.
+                _ = KernelMemoryCompatExports.TryReleaseForgottenRange(address, size, () => ReleaseAmmRangeLocked(ctx, address, size));
+            }
+        }
     }
 
     // An earlier buffer's pending read of the pages a command takes lands first.
@@ -1058,8 +1095,8 @@ public static partial class AmprExports
         }
 
         var end = address + size;
-        var first = _ammMappings.FindIndex(mapping => mapping.Address + mapping.Length > address);
-        if (first < 0 || _ammMappings[first].Address >= end)
+        var first = FirstAmmRunEndingAfterLocked(address);
+        if (first == _ammMappings.Count || _ammMappings[first].Address >= end)
         {
             return 0;
         }
@@ -1090,15 +1127,15 @@ public static partial class AmprExports
 
     private static int FirstAmmMappingAtOrAfterLocked(ulong address)
     {
-        var index = _ammMappings.FindIndex(mapping => mapping.Address >= address);
-        return index < 0 ? _ammMappings.Count : index;
+        var index = FirstAmmRunEndingAfterLocked(address);
+        return index < _ammMappings.Count && _ammMappings[index].Address < address ? index + 1 : index;
     }
 
     // Splits the mapping that spans the address in two there.
     private static void SplitAmmMappingAtLocked(ulong address)
     {
-        var index = _ammMappings.FindIndex(mapping => mapping.Address < address && address < mapping.Address + mapping.Length);
-        if (index < 0)
+        var index = FirstAmmRunEndingAfterLocked(address);
+        if (index == _ammMappings.Count || _ammMappings[index].Address >= address)
         {
             return;
         }

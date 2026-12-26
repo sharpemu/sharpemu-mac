@@ -465,6 +465,78 @@ public sealed class AmprAmmTests
         }
     }
 
+    // A GPU side in another process has views of its own: its worker stands still while it forgets the pages a run takes, and
+    // they are unmapped after that. The pool is so small again that the new pages are the released ones.
+    [AmmTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WithTheGpuSideElsewhereTheTakenPagesAreUnmappedAfterItForgotThem(bool besideWorker)
+    {
+        const ulong size = 0x10_0000, unmapped = AreaStart + 0x1300_0000, replaced = unmapped + size, other = unmapped + 4 * size;
+        if (Environment.SystemPageSize != 4096)
+        {
+            throw new AmmAreaUnavailableException("The GPU memory manager needs native 4 KiB page protection.");
+        }
+
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+        amm.Give(2 * size, auto: true);
+        using var memory = new GuestGpuMemory(amm.Kernel.Memory);
+        var changes = new List<string>();
+        var relay = new RecordingRelay(() => changes.Add(
+            $"known={memory.Covers(unmapped, 4)},{memory.Covers(replaced, 4)} mapped={amm.TryRead(unmapped, out _)},{amm.TryRead(replaced, out _)}"));
+        var (previous, setting) = (GuestGpuMemoryHook.Current, AmprExports.AmmReleasesBesideWorker);
+        AmprExports.AmmReleasesBesideWorker = besideWorker;
+        GuestGpuMemoryHook.Attach(memory);
+        memory.AttachGpuQueue(relay, null);
+        memory.AttachSpanObserver(new SilentSpanObserver());
+        try
+        {
+            amm.Record(c => c.Map(unmapped, size, 0, CpuGpuReadWrite));
+            amm.Record(c => c.Map(replaced, size, 0, CpuGpuReadWrite));
+            amm.Submit();
+            Assert.Empty(changes);
+
+            amm.Record(c => c.Unmap(unmapped, size));
+            amm.Record(c => c.Map(replaced, size, 0, CpuGpuReadWrite));
+            amm.Record(c => c.Map(other, size, 0, CpuGpuReadWrite));
+            amm.Submit();
+            Assert.Equal([besideWorker ? "known=False,False mapped=True,True" : "known=False,False mapped=False,False"], changes);
+            Assert.False(memory.Covers(unmapped, 4) || amm.TryRead(unmapped, out _));
+            Assert.True(memory.Covers(replaced, size) && memory.Covers(other, size));
+            amm.Write(replaced + size - 8, 7);
+            amm.Write(other + size - 8, 8);
+
+            // A run that only takes pages.
+            changes.Clear();
+            amm.Record(c => c.Unmap(replaced, size / 2));
+            amm.Record(c => c.Unmap(other, size));
+            amm.Submit();
+            Assert.Equal([$"known=False,False mapped=False,{besideWorker}"], changes);
+            Assert.False(amm.TryRead(replaced, out _) || amm.TryRead(other, out _) || memory.Covers(other, 4));
+            Assert.True(memory.Covers(replaced + size / 2, size / 2) && amm.TryRead(replaced + size - 8, out var kept) && kept == 7);
+
+            // Pages that could not be unmapped are known to the GPU side again.
+            GuestGpuMemoryHook.NoteUnmapped([new GuestSpan(replaced + size / 2, size / 2)]);
+            Assert.False(memory.Covers(replaced + size / 2, 4));
+            Assert.False(KernelMemoryCompatExports.TryReleaseForgottenRange(replaced + size / 2, size / 2, static () => Eagain));
+            Assert.True(memory.Covers(replaced + size / 2, size / 2));
+        }
+        finally
+        {
+            memory.AttachSpanObserver(null);
+            memory.AttachGpuQueue(null, null);
+            GuestGpuMemoryHook.Attach(previous);
+            AmprExports.AmmReleasesBesideWorker = setting;
+        }
+    }
+
+    private sealed class SilentSpanObserver : IGuestSpanObserver
+    {
+        public bool OnSpanRegistered(ulong address, ulong size, GuestPageProtection protection) => false;
+        public bool OnSpanProtected(ulong address, ulong size, GuestPageProtection protection) => false;
+    }
+
     // Runs relayed work at once, as the GPU worker, and calls back at the end of each piece.
     // Calls ran for each change the GPU worker is stopped for. Posted notices do not stop it.
     private sealed class RecordingRelay(Action ran) : IGpuQueueRelay

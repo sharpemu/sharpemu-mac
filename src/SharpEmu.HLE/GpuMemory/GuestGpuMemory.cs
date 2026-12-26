@@ -941,15 +941,34 @@ public sealed class GuestGpuMemory : IDisposable
         address != 0 && size != 0 && new GuestSpan(address, size).IsValid && Buffers?.IsRangeUncached(address, size) == true &&
         Images?.IsRangeUncached(address, size) == true;
 
-    public void Unregister(ulong address, ulong size)
+    /// <summary>
+    /// The GPU side works in another process, over views of its own (the split's guest process, whose spans it follows): the
+    /// views here can go once it has forgotten a range, while its worker runs on.
+    /// </summary>
+    public bool GpuSideHasItsOwnViews => Volatile.Read(ref _spanObserver) is not null;
+
+    public void Unregister(ulong address, ulong size) => Unregister([new GuestSpan(address, size)]);
+
+    /// <summary>Unregisters several ranges in one stop of the GPU worker.</summary>
+    public void Unregister(IReadOnlyList<GuestSpan> ranges)
     {
-        GuestGpuMemoryHook.Trace(address, size, "unmap-request");
+        if (ranges.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var range in ranges)
+        {
+            GuestGpuMemoryHook.Trace(range.Address, range.Size, "unmap-request");
+        }
+
         for (;;)
         {
             var attachment = Volatile.Read(ref _attachment);
             if (attachment?.Scheduler?.InsideTickCallback == true)
             {
-                PageGuard.OnFatal($"Cannot unmap memory from a GPU completion callback: addr=0x{address:X16} size=0x{size:X16}");
+                PageGuard.OnFatal(
+                    $"Cannot unmap memory from a GPU completion callback: addr=0x{ranges[0].Address:X16} size=0x{ranges[0].Size:X16} ranges={ranges.Count}");
                 return;
             }
 
@@ -972,25 +991,34 @@ public sealed class GuestGpuMemory : IDisposable
         void Unmap(IGpuTickScheduler? scheduler)
         {
             if (scheduler is { Active: true } &&
-                !(scheduler.HasOnlyPresentationCompletions && IsRangeUncached(address, size)))
+                !(scheduler.HasOnlyPresentationCompletions && ranges.All(range => IsRangeUncached(range.Address, range.Size))))
             {
                 using var drainScope = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterDrain);
                 scheduler.FinishMemoryAccess();
             }
 
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterBuffers))
-                _ = Buffers?.MarkCpuWrite(address, size);
+            {
+                foreach (var range in ranges)
+                {
+                    _ = Buffers?.MarkCpuWrite(range.Address, range.Size);
+                }
+            }
+
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterImages))
             {
                 if (Images is { } images)
                 {
                     // Only the mapped parts lose backing: releasing a bare reservation unmaps nothing.
-                    foreach (var mapped in RegisteredParts(address, size))
+                    foreach (var range in ranges)
                     {
-                        images.NoteBackingUnmapped(mapped.Address, mapped.Size);
+                        foreach (var mapped in RegisteredParts(range.Address, range.Size))
+                        {
+                            images.NoteBackingUnmapped(mapped.Address, mapped.Size);
+                        }
                     }
 
-                    images.Unregister(address, size);
+                    images.Unregister(ranges);
                 }
             }
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterSpans))
@@ -998,7 +1026,11 @@ public sealed class GuestGpuMemory : IDisposable
                 _spansLock.EnterWriteLock();
                 try
                 {
-                    _spans.Remove(address, size);
+                    foreach (var range in ranges)
+                    {
+                        _spans.Remove(range.Address, range.Size);
+                    }
+
                     Volatile.Write(ref _spanSnapshot, _spans.Snapshot());
                     Interlocked.Increment(ref _spanVersion);
                     Interlocked.Increment(ref _unmapVersion);
@@ -1009,9 +1041,12 @@ public sealed class GuestGpuMemory : IDisposable
                 }
             }
 
-            using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterPermissions))
-                _pages.Permissions.Clear(address, size);
-            GuestGpuMemoryHook.Trace(address, size, "unmap-complete");
+            foreach (var range in ranges)
+            {
+                using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterPermissions))
+                    _pages.Permissions.Clear(range.Address, range.Size);
+                GuestGpuMemoryHook.Trace(range.Address, range.Size, "unmap-complete");
+            }
         }
     }
 

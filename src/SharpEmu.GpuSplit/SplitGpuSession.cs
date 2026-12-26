@@ -471,6 +471,10 @@ public sealed class SplitGpuSession : IDisposable
         where TRequest : unmanaged =>
         Call(opcode, GpuSplitWire.Bytes(in request), Span<byte>.Empty, out _, timeoutNanoseconds);
 
+    /// <summary>A call with a request of its own length, whose answer is only its status.</summary>
+    internal bool Call(GpuRemoteSyncOpcode opcode, ReadOnlySpan<byte> request, long timeoutNanoseconds) =>
+        Call(opcode, request, Span<byte>.Empty, out _, timeoutNanoseconds);
+
     private bool Call(GpuRemoteSyncOpcode opcode, ReadOnlySpan<byte> request, Span<byte> response, out int length, long timeoutNanoseconds)
     {
         length = 0;
