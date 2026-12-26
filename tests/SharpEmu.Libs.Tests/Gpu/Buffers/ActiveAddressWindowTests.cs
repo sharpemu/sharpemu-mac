@@ -21,10 +21,14 @@ public sealed class ActiveAddressWindowTests
     private static Gen5ShaderInstruction Load(uint pc, uint address, uint index, int offset = -4) =>
         GlobalMemory(pc, "GlobalLoadDwordx2", address, index, 30, 0, offset, dwords: 2);
 
-    private static ShaderProgramInfo Module(ShaderResourcePlan plan, uint[]? registers = null, Gen5ComputeSystemRegisters? system = null) =>
-        new() { Stage = ShaderStageKind.Compute, Plan = plan, UserDataCount = 64, ComputeSystemRegisters = system,
+    // With the plan as a program keeps it: what only planning reads is released.
+    private static ShaderProgramInfo Module(ShaderResourcePlan plan, uint[]? registers = null, Gen5ComputeSystemRegisters? system = null)
+    {
+        plan.ReleasePlanningTables();
+        return new() { Stage = ShaderStageKind.Compute, Plan = plan, UserDataCount = 64, ComputeSystemRegisters = system,
             Bindings = new() { UsesFlattenedTable = registers is null, UserDataRegisters = registers ?? [] },
             DeviceAddressReadsWindowed = plan.DeviceAddressReadsWindowed, DeviceAddressWindowBytes = plan.DeviceAddressWindowBytes };
+    }
 
     [Fact]
     public void SnapshotUsesCurrentPackedWordsAndChecksTheExactPointer()

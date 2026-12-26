@@ -77,7 +77,7 @@ public sealed class PreparedComputePrograms(long retainedByteLimit)
                 return;
             }
 
-            plan.Graph.ReleasePlanningTables();
+            plan.ReleasePlanningTables();
             var added = new PreparedComputeProgram(program, plan);
             prepared = _programs.GetOrAdd(identity, added);
             if (!ReferenceEquals(prepared, added))

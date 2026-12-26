@@ -87,7 +87,7 @@ internal static class SnapshotAddressWindows
         var steadyExec = FiniteAddressWindows.HasSteadyExec(plan);
         foreach (var range in plan.DeviceAddressRanges)
         {
-            if (range.Written || range.Bounded || !range.Plannable || range.MemoryIndices.Count is 0 or > 32) continue;
+            if (!ShaderResourcePlan.IsBoundedByTheDraw(range) || range.MemoryIndices.Count is 0 or > 32) continue;
             var accesses = new List<Access>();
             foreach (var index in range.MemoryIndices)
             {

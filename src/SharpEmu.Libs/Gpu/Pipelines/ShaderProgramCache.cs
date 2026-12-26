@@ -2288,7 +2288,9 @@ internal sealed partial class ShaderProgramCache
                     imageNormalizationVersion: frontend?.ImageNormalizationVersion,
                     runtimeImageSwizzles: RuntimeImageSwizzles(_host),
                     preferHeapRecords: heapRecords));
-                linked.Graph.ReleasePlanningTables();
+                // Whoever asked for the plan here writes evidence of a library that cannot be linked, and reads every binding.
+                if (beforeTracking is null) linked.ReleasePlanningTables();
+                else linked.Graph.ReleasePlanningTables();
                 return linked;
             }
 
@@ -2775,7 +2777,7 @@ internal sealed partial class ShaderProgramCache
             preferHeapRecords: preferHeapRecords));
         // An image table too large to enumerate is replanned with heap records (see PreferHeapRecords) before it reads as null.
         plan.ReplanOversizedImageTables = _host.SupportsBindlessHeap;
-        plan.Graph.ReleasePlanningTables();
+        plan.ReleasePlanningTables();
         return plan;
     }
 

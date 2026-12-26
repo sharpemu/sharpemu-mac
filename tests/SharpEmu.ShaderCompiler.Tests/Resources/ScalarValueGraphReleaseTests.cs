@@ -74,7 +74,49 @@ public sealed class ScalarValueGraphReleaseTests
         Assert.Throws<InvalidOperationException>(() => graph.CallRecordArguments);
         Assert.Throws<InvalidOperationException>(() => graph.ConditionalMaskResults);
         Assert.Throws<InvalidOperationException>(() => graph.UnsignedMedianSources);
+        Assert.Throws<InvalidOperationException>(() => graph.ControlFlow);
         GC.KeepAlive(graph);
+    }
+
+    // The bindings of the accesses are most of what a finished plan holds on to, and no draw reads this one.
+    [Fact]
+    public void AFinishedPlanDropsTheBindingsNoDrawReads()
+    {
+        var plan = Plan();
+        var bindings = Bindings(plan);
+        Assert.NotEmpty(bindings);
+
+        plan.ReleasePlanningTables();
+        plan.ReleasePlanningTables();
+        GC.Collect();
+
+        Assert.All(bindings, static binding => Assert.False(binding.IsAlive));
+        Assert.Throws<InvalidOperationException>(() => plan.Accesses);
+        Assert.Throws<InvalidOperationException>(() => plan.RuntimeAccess(0));
+        GC.KeepAlive(plan);
+    }
+
+    // The draw narrows an unbounded range by the offset of its accesses, so that offset stays and the rest of the binding goes.
+    [Fact]
+    public void AFinishedPlanKeepsTheOffsetsThatBoundARangeAtTheDraw()
+    {
+        var plan = Extract(Program(GlobalAccess(0, "GlobalLoadDword", 0, offset: 8, vectorAddress: 0), EndProgram(8)));
+        Assert.True(ShaderResourcePlan.IsBoundedByTheDraw(Assert.Single(plan.DeviceAddressRanges)));
+        var offset = plan.Accesses[0]?.Offset;
+        Assert.NotNull(offset);
+
+        plan.ReleasePlanningTables();
+
+        Assert.Same(offset, plan.RuntimeAccess(0)?.Offset);
+        Assert.Null(plan.RuntimeAccess(0)?.Handle);
+    }
+
+    // Apart from the test, whose frame would keep the binding it looked at.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference[] Bindings(ShaderResourcePlan plan)
+    {
+        Assert.Same(plan.Accesses[0], plan.RuntimeAccess(0));
+        return [.. plan.Accesses.Where(static access => access is not null).Select(static access => new WeakReference(access))];
     }
 
     // Not the access table: the plan keeps the one its own accesses use.

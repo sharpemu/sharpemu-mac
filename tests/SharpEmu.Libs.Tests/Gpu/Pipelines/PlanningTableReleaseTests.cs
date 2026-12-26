@@ -26,6 +26,7 @@ public sealed class PlanningTableReleaseTests
 
         Assert.Same(plan, taken?.Plan);
         Assert.Throws<InvalidOperationException>(() => plan.Graph.Values);
+        Assert.Throws<InvalidOperationException>(() => plan.Accesses);
         Assert.Equal(0, prepared.RetainedBytes);
     }
 

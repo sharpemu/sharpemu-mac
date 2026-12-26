@@ -641,7 +641,7 @@ public sealed class ResourceMaterializationCacheTests
         var (plan, _, _) = Prepare(FlattenedReadReuseTests.RepeatedReadProgram(4), userDataCount: 9);
         var load = plan.Graph.UserDataLoads[0];
         plan.Graph.MemoryRead(load.Kind, load.Operands[0], plan.Graph.UserData(8), load.MemoryIndex);
-        if (released) plan.Graph.ReleasePlanningTables();
+        if (released) plan.ReleasePlanningTables();
 
         var memory = new TestWordMemory { Base = 0x10000, Words = Enumerable.Range(0, 0x1000).Select(index => (uint)(index % 64) * 3 + 1).ToArray() };
         var cache = new ResourceMaterializationCache();

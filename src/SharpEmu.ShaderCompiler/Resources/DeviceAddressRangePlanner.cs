@@ -1368,9 +1368,9 @@ public static class DeviceAddressRangePlanner
         var seen = new HashSet<(ulong Base, ulong Size, bool Written)>();
         foreach (var memory in plan.Memory.Entries)
         {
-            if (!memory.DeviceDescriptor || !plan.Graph.Program.FunctionBufferAccesses.Contains(memory.Pc)) continue;
+            if (!plan.IsFunctionBuffer(memory)) continue;
             if (!plan.Memory.TryGetIndex(memory.Pc, memory.ComponentIndex, out var memoryIndex) ||
-                plan.Accesses[memoryIndex]?.Handle is not { Kind: ScalarValueKind.BufferHandle, Operands.Length: 4 } handle)
+                plan.RuntimeAccess(memoryIndex)?.Handle is not { Kind: ScalarValueKind.BufferHandle, Operands.Length: 4 } handle)
                 throw new ResourcePlanException(MissingFunctionDescriptor);
             var words = new uint[4];
             var resolved = true;

@@ -215,8 +215,84 @@ public sealed partial class ShaderResourcePlan
         }
     }
 
-    // The handles each memory access reads, after flattened reads were replaced.
-    public MemoryAccessBinding?[] Accesses { get; private set; } = [];
+    /// <summary>
+    /// The handles each memory access reads, after flattened reads were replaced. Held until <see cref="ReleasePlanningTables"/>;
+    /// what a draw or dispatch asks for afterwards is <see cref="RuntimeAccess"/>.
+    /// </summary>
+    public MemoryAccessBinding?[] Accesses
+    {
+        get => _accesses ?? throw new InvalidOperationException("The access bindings of this plan were released when it was finished.");
+        private set => _accesses = value;
+    }
+
+    private volatile MemoryAccessBinding?[]? _accesses = [];
+    private Dictionary<int, MemoryAccessBinding> _runtimeAccesses = [];
+
+    /// <summary>
+    /// The values of an access that are read after planning: the V# of a shader function's buffer (<see cref="IsFunctionBuffer"/>)
+    /// and the offset of an access in a range only the draw can bound (<see cref="IsBoundedByTheDraw"/>). Any other access
+    /// throws once the bindings are released.
+    /// </summary>
+    public MemoryAccessBinding? RuntimeAccess(int memoryIndex)
+    {
+        if (_accesses is { } accesses)
+        {
+            return accesses[memoryIndex];
+        }
+
+        return _runtimeAccesses.TryGetValue(memoryIndex, out var kept)
+            ? kept
+            : throw new InvalidOperationException($"The binding of memory access {memoryIndex} of program 0x{Hash:X16} was released with its finished plan.");
+    }
+
+    /// <summary>Whether the host evaluates the V# of this access for a shader function's buffer.</summary>
+    internal bool IsFunctionBuffer(MemoryAccessInfo memory) => memory.DeviceDescriptor && Graph.Program.FunctionBufferAccesses.Contains(memory.Pc);
+
+    /// <summary>Whether a host may narrow the range to what the offsets of its accesses reach in one draw.</summary>
+    public static bool IsBoundedByTheDraw(DeviceAddressRangePlan range) => !range.Bounded && !range.Written && range.Plannable;
+
+    /// <summary>
+    /// Frees what only planning reads (<see cref="ScalarValueGraph.ReleasePlanningTables"/>) and the bindings of the accesses,
+    /// but for those of <see cref="RuntimeAccess"/>. A title keeps the plan of every program it has used, and most values of a
+    /// graph are reachable from these bindings alone.
+    /// </summary>
+    public void ReleasePlanningTables()
+    {
+        if (_accesses is { } accesses)
+        {
+            var kept = new Dictionary<int, MemoryAccessBinding>();
+            if (Graph.Program.FunctionBufferAccesses.Count != 0)
+            {
+                foreach (var memory in Memory.Entries)
+                {
+                    if (IsFunctionBuffer(memory) && Memory.TryGetIndex(memory.Pc, memory.ComponentIndex, out var index))
+                    {
+                        kept[index] = new(accesses[index]?.Handle, null, null);
+                    }
+                }
+            }
+
+            foreach (var range in DeviceAddressRanges)
+            {
+                if (!IsBoundedByTheDraw(range))
+                {
+                    continue;
+                }
+
+                foreach (var index in range.MemoryIndices)
+                {
+                    var scalar = Memory[index].Kind == MemoryResourceKind.ScalarAddress;
+                    kept[index] = new(kept.GetValueOrDefault(index)?.Handle, null, scalar ? accesses[index]?.Read : null,
+                        scalar ? null : accesses[index]?.Offset);
+                }
+            }
+
+            _runtimeAccesses = kept;
+            _accesses = null;
+        }
+
+        Graph.ReleasePlanningTables();
+    }
 
     // The image accesses whose image or sampler is a bindless heap record, and the heap V#s they read.
     public IReadOnlyList<HeapRecordAccess> HeapRecords { get; private set; } = [];
