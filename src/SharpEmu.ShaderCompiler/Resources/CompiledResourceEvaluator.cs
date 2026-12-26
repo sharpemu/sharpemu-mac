@@ -48,11 +48,24 @@ internal sealed class CompiledResourceEvaluator
     private static int _compilerStarted;
 
     /// <summary>
-    /// How often a plan is evaluated before its evaluator is compiled. Compiling one takes the JIT around 100 ms and saves some
-    /// 10 us an evaluation, and until then the plan is interpreted, so a plan of a few frames never pays it back. In a large
-    /// game new plans kept one core at it all the time (870 ms of every second), and their methods were 5 % of the heap.
+    /// How often a plan asks for its evaluator before that is compiled; until then the plan is interpreted. Most of a
+    /// materialization runs the plan's lowered program (<see cref="MaterializationProgram"/>) either way, so a compile saves
+    /// little: over the programs of a large game that ask at all, 64 to 163 ms of compiling per program paid for itself after
+    /// 23,000 uses for vertex programs, 69,000 for pixel programs, and not at all for compute programs. A materialization asks
+    /// 2 to 11 times. SHARPEMU_SRT_COMPILE_USES sets another number.
     /// </summary>
-    internal const int UsesBeforeCompile = 256;
+    internal const int DefaultUsesBeforeCompile = 16_384;
+
+    internal static readonly int UsesBeforeCompile = ParseUses(Environment.GetEnvironmentVariable("SHARPEMU_SRT_COMPILE_USES"));
+
+    internal static int ParseUses(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return DefaultUsesBeforeCompile;
+        if (int.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var uses) && uses > 0)
+            return uses;
+        Console.Error.WriteLine($"[SHADER][WARN] SHARPEMU_SRT_COMPILE_USES={text} is not a number above 0; {DefaultUsesBeforeCompile} it is.");
+        return DefaultUsesBeforeCompile;
+    }
 
     internal static void Enqueue(ShaderResourcePlan plan)
     {

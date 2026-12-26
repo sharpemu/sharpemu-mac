@@ -137,6 +137,9 @@ public sealed partial class ShaderResourcePlan
 
     private int _evaluatorUses;
 
+    /// <summary>Whether the compile was asked for, or is done.</summary>
+    internal bool EvaluatorCompileStarted => Volatile.Read(ref _compiledEvaluatorState) != 0;
+
     internal CompiledResourceEvaluator? CompileEvaluatorNow()
     {
         lock (_compileGate)
