@@ -124,6 +124,7 @@ public sealed class DeferredCommandThreadTests
         DeferredCommandThread producer = null!;
         var moved = new List<(string Item, DeferredCommandThread.StoreSource Source)>();
         var held = new List<(string Item, bool Over, bool Beside)>();
+        using var asked = new ManualResetEventSlim();
         using var done = new ManualResetEventSlim();
         producer = new DeferredCommandThread(queue, host.Memory, _ => { }, null, () => { }, false);
         void Queue(string name, Action enqueue)
@@ -153,6 +154,7 @@ public sealed class DeferredCommandThreadTests
             Named("label", At + 0x20000, address => producer.PostLabel(() => { }, address, 8));
             Named("write", At + 0x30000, address => producer.PostWrite(() => { }, address, new byte[8]));
             Named("store", At + 0x40000, address => producer.PostOwnedWrite(address, new byte[8]));
+            asked.Set();
             producer.RunQueued();
             held.Add(("after", producer.HoldsNamedStore(At - 0x1000, 0x50000), false));
             done.Set();
@@ -160,6 +162,8 @@ public sealed class DeferredCommandThreadTests
         producer.Start();
         try
         {
+            // Nothing runs before the questions about what is queued are answered.
+            Assert.True(asked.Wait(TimeSpan.FromSeconds(10)));
             Assert.True(SpinWait.SpinUntil(() => { producer.RunBatch(long.MaxValue, 64, () => { }); return done.IsSet; }, TimeSpan.FromSeconds(10)));
             producer.ThrowIfFailed();
         }
