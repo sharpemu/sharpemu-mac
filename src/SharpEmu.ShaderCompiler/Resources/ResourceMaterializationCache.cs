@@ -468,7 +468,7 @@ public sealed partial class ResourceMaterializationCache
                         roots.Add(value);
             }
 
-            roots.AddRange(plan.Graph.Values);
+            roots.AddRange(plan.Graph.UserDataLoads);
             var visited = new HashSet<ScalarValue>();
             var pending = new Stack<ScalarValue>(roots);
             while (pending.Count != 0)

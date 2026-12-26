@@ -631,6 +631,25 @@ public sealed class ResourceMaterializationCacheTests
         Assert.Equal(12, cache.Hits);
     }
 
+    // A load at an offset the shader computes, which only the value graph lists: where the pointer's reads end is unknown,
+    // so no moved pointer is taken for the same one, also once the graph has freed its list of values.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ALoadOnlyTheGraphListsKeepsItsPointerFixed(bool released)
+    {
+        var (plan, _, _) = Prepare(FlattenedReadReuseTests.RepeatedReadProgram(4), userDataCount: 9);
+        var load = plan.Graph.UserDataLoads[0];
+        plan.Graph.MemoryRead(load.Kind, load.Operands[0], plan.Graph.UserData(8), load.MemoryIndex);
+        if (released) plan.Graph.ReleasePlanningTables();
+
+        var memory = new TestWordMemory { Base = 0x10000, Words = Enumerable.Range(0, 0x1000).Select(index => (uint)(index % 64) * 3 + 1).ToArray() };
+        var cache = new ResourceMaterializationCache();
+        for (var draw = 0; draw < 16; draw++) Assert.True(RunWords(cache, plan, memory, PointerConstants(draw), out _));
+
+        Assert.Equal((0, 16), (cache.Hits, cache.Misses));
+    }
+
     [Fact]
     public void ARebasedHitLeavesTheCachedSnapshotAlone()
     {
