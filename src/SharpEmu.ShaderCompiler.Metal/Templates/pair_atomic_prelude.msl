@@ -10,7 +10,8 @@
 //   writer: CAS the word from even s to s + 1, fence, run each dword's 32-bit atomic,
 //           fence, store s + 2.
 //   reader: load s1, fence, load both dwords, fence, load s2; keep the pair only if
-//           s1 is even and s1 == s2, otherwise read again.
+//           s1 is even and s1 == s2, otherwise read again. An atomic whose operand leaves
+//           the pair as it is (an OR with 0, a guest's 64-bit atomic read) is a reader too.
 // The fences are seq_cst device-scope fences, at least the acquire/release fences the
 // fence-based seqlock needs (Boehm, "Can seqlocks get along with programming language
 // memory models?", MSPC 2012), so a reader that keeps a pair saw no writer's stores in

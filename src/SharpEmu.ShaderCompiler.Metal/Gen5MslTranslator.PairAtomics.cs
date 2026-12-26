@@ -162,6 +162,23 @@ public static partial class Gen5MslTranslator
             var high = $"(uint)(({source}) >> 32)";
             var lowWord = $"(device atomic_uint*)({first})";
             var highWord = $"(device atomic_uint*)({second})";
+            var unchanged = QwordAtomicThatOnlyReads(name, source, comparator);
+            if (unchanged is not null)
+            {
+                Line($"if ({unchanged})");
+                Line("{");
+                _indent++;
+                _usesPairLocks = true;
+                var pair = Temp("uint2", $"sharpemu_pair_load(sharpemu_pair_lock({PairLocksExpression}, {first}), {first}, {second}, {PairStepReportExpression})");
+                Line($"{originalLow} = {pair}.x;");
+                Line($"{originalHigh} = {pair}.y;");
+                _indent--;
+                Line("}");
+                Line("else");
+                Line("{");
+                _indent++;
+            }
+
             EmitPairLocked(first, () =>
             {
                 switch (name)
@@ -200,7 +217,24 @@ public static partial class Gen5MslTranslator
                 Line($"atomic_store_explicit({lowWord}, (uint){next}, memory_order_relaxed);");
                 Line($"atomic_store_explicit({highWord}, (uint)({next} >> 32), memory_order_relaxed);");
             });
+            if (unchanged is not null)
+            {
+                _indent--;
+                Line("}");
+            }
         }
+
+        /// <summary>The condition under which an X2 atomic leaves the qword as it is, or null for one that may always
+        /// change it. An OR with 0 (or a CMPSWAP of a value with itself) is how a guest reads 64 bits atomically, mostly in
+        /// a loop that waits for another workgroup's write: it then reads as a GLC LOAD_DWORDX2 does, without the pair's
+        /// lock, so the workgroups that wait do not hold the lock the one they wait for needs.</summary>
+        private static string? QwordAtomicThatOnlyReads(string name, string source, string comparator) => name switch
+        {
+            "Or" or "Xor" or "Add" or "Sub" => $"{source} == 0ul",
+            "And" => $"{source} == ~0ul",
+            "Cmpswap" => $"{source} == {comparator}",
+            _ => null,
+        };
 
         /// <summary>The register pair starting at <paramref name="register"/> as a ulong, read now.</summary>
         private string QwordSource(uint register) =>
