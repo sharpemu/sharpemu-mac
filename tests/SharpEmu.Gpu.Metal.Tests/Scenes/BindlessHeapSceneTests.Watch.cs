@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.InteropServices;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
 using Xunit;
 
@@ -185,5 +186,42 @@ public sealed partial class BindlessHeapSceneTests
         WriteRecord(rig, heap, 1, 3);
         AssertPass(rig, heap, LowKeys, key => Expected(key == 1 ? 3 : key), "stopped");
         Assert.False(rig.Host.HeapRecordWatch!.Holds(heap.Table));
+    }
+
+    // The live switch turns the watch of a running host on and off: once it is off no page is held, and a record written
+    // without a notice is found by the compare, as before.
+    [Fact]
+    public void TheWatchFollowsItsLiveSwitch()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var previous = LiveSwitches.HeapWatch.Value;
+        try
+        {
+            LiveSwitches.HeapWatch.SetNow(0);
+            LiveSwitches.HeapWatch.SetNow(2);
+            Assert.True(rig.Host.HeapWatchEnabled && rig.Host.HeapWatchVerify);
+            LiveSwitches.HeapWatch.SetNow(1);
+            Assert.True(rig.Host.HeapWatchEnabled && !rig.Host.HeapWatchVerify);
+            var heap = WatchedLowRecords(rig);
+            Assert.True(rig.Host.HeapRecordWatch!.Holds(heap.Table));
+
+            LiveSwitches.HeapWatch.SetNow(0);
+            Assert.False(rig.Host.HeapWatchEnabled);
+            WriteRecord(rig, heap, 1, 3);
+            AssertPass(rig, heap, LowKeys, key => Expected(key == 1 ? 3 : key), "switched off");
+            Assert.False(rig.Host.HeapRecordWatch!.Holds(heap.Table));
+
+            // One that missed a write stays off, but for the mode that only checks it.
+            rig.Host.HeapWatchMissed = 1;
+            LiveSwitches.HeapWatch.SetNow(1);
+            Assert.False(rig.Host.HeapWatchEnabled);
+            LiveSwitches.HeapWatch.SetNow(2);
+            Assert.True(rig.Host.HeapWatchEnabled);
+        }
+        finally
+        {
+            LiveSwitches.HeapWatch.SetNow(previous);
+        }
     }
 }

@@ -306,6 +306,14 @@ public static class LiveSwitches
     // (MetalRenderHost.HeapOrderPoints.cs).
     public static readonly LiveSwitch HeapOrderPointsCovered = Add(Flag("SHARPEMU_METAL_V2_HEAP_ORDER_POINTS_COVERED"));
 
+    // The record pages of a large texture heap are write-watched, and only written ones compared (MetalRenderHost.HeapWatch.cs).
+    // Off unless it is named: SHARPEMU_PERF_VERIFY=1 arms no page, as before.
+    public static readonly LiveSwitch HeapWatch = Add(new LiveSwitch("SHARPEMU_METAL_V2_HEAP_WATCH", LiveOwner.Worker, "0|1|verify",
+        ParseVerifiedEnvironment("SHARPEMU_METAL_V2_HEAP_WATCH", Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_HEAP_WATCH"),
+            verifiesByDefault: false, unset: 0),
+        ParseVerified,
+        static value => value switch { 0 => "0", 2 => "verify", _ => "1" }));
+
     // A GPU-written image publishes only what the loss of part of it needs (MetalImageCache.ReplacedRuns.cs).
     public static readonly LiveSwitch ReplacedRuns = Add(Flag("SHARPEMU_METAL_V2_REPLACED_RUNS"));
 

@@ -35,6 +35,17 @@ internal sealed partial class MetalRenderHost
         LiveSwitches.CommitWantedWhenGpuDry.Subscribe(this, static (host, value) => host.CommitWantedWhenGpuDry = value);
         LiveSwitches.GpuDryMinCommands.Subscribe(this, static (host, value) => host.GpuDryMinCommands = value);
         LiveSwitches.GpuDryMinMicroseconds.Subscribe(this, static (host, value) => host.GpuDryMinTicks = GpuDryTicks(value));
+        LiveSwitches.HeapWatch.Subscribe(this, static (host, value) =>
+        {
+            // A watch that missed a write is not trusted again (MetalRenderHost.HeapWatch.cs).
+            var refused = value == 1 && host.HeapWatchMissed != 0;
+            host.HeapWatchEnabled = value != 0 && !refused;
+            host.HeapWatchVerify = value == 2;
+            if (refused)
+            {
+                Console.Error.WriteLine($"[METAL-V2][WARN] The bindless heap's write watch stays off: it missed {host.HeapWatchMissed} writes.");
+            }
+        });
         if (LiveAb.Enabled)
         {
             var self = new WeakReference<MetalRenderHost>(this);

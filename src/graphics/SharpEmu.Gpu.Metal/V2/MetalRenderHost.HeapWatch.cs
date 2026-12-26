@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.VideoOut;
 
 namespace SharpEmu.Gpu.Metal.V2;
@@ -25,12 +26,11 @@ internal sealed partial class MetalRenderHost
     // is armed. It is off until runs have cleared it: the first run that armed heap pages ended in the guest calling a pure
     // virtual function, and what led there is not known. =verify (diagnostic) arms the pages too, compares all of the records
     // every time all the same (so it skips nothing: HeapWatchUntouched counts what it would have skipped), counts and names
-    // the records the watch would have missed, and never ends the watch.
-    private static readonly string? HeapWatchSetting = Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_HEAP_WATCH");
-
+    // the records the watch would have missed, and never ends the watch. Live (InitializeLive): a view's pages are let go at
+    // the first compare after it went off, and a watch that missed a write stays ended.
     // Tests set them. A scene's memory is written without page faults: one that turns the watch on tells of each write.
-    internal bool HeapWatchEnabled { get; set; } = HeapWatchSetting is "1" or "verify";
-    internal bool HeapWatchVerify { get; set; } = HeapWatchSetting == "verify";
+    internal bool HeapWatchEnabled { get; set; } = LiveSwitches.HeapWatch.Value != 0;
+    internal bool HeapWatchVerify { get; set; } = LiveSwitches.HeapWatch.Value == 2;
 
     // A view smaller than this costs about as much to ask about as to compare, and one that moves with every frame would
     // only have its pages armed for nothing: a view is watched after this many compares at one place.

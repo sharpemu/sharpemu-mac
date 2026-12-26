@@ -556,6 +556,7 @@ its subscribers reset what depends on it there:
 | `SHARPEMU_METAL_V2_CONSTANT_READS` | `0`, `1`, `audit` | None needed: decided at each read. Writes recorded before the switch may share a record with an arena's binding; a read over such a record waits and is not counted. A dispatch read ahead before the switch is still checked. |
 | `SHARPEMU_METAL_V2_HEAP_COMPARE_THREADS` | `0` to `4` | None needed: read at each comparison. |
 | `SHARPEMU_METAL_V2_HEAP_ORDER_POINTS_COVERED` | `0`, `1` | None needed: decided at each use of a heap; what a comparison stood for is kept either way. |
+| `SHARPEMU_METAL_V2_HEAP_WATCH` | `0`, `1`, `verify` | None needed: pages are protected once a heap was compared 32 times in its place, and let go at its first comparison after `0`. After a missed write `1` is refused, with a warning in the log. |
 | `SHARPEMU_METAL_V2_COMMANDS_APART` | `0`, `1`, `verify` | None needed: read as each write is recorded. One left out before the switch stays so until it completes. Coming from `0`, a submission counts from its next slice. |
 | `SHARPEMU_FRAME_THREAD_POLICY` | `realtime` (the default), `timeshare` (`qos` at start only) | Set on the GPU worker and the program resolver at once (`HostFrameThreads`). A thread that has left its QoS class cannot return to it, so a schedule compares `realtime` with `timeshare` at the same priority. |
 | `SHARPEMU_SHADER_PRECOMPILE_YIELD` | `0`, `1` | None needed: read before each planned unit of the background shader precompile. |
