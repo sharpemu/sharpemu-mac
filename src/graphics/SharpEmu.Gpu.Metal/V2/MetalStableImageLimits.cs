@@ -38,6 +38,10 @@ internal static class MetalStableImageLimits
     internal static bool HeapApartEnabled { get; set; } =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_STABLE_HEAP_IMAGES") != "0";
 
+    // SHARPEMU_METAL_SEPARATE_COMPUTE_SAMPLERS=0 binds equal samplers of a compute program to one slot again.
+    internal static bool SeparateComputeSamplersEnabled { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_SEPARATE_COMPUTE_SAMPLERS") != "0";
+
     internal const uint TexturesPerStage = 1_000_000;
     internal const uint SamplersPerStageApple7 = 996;
     internal const uint SamplersPerStageApple9 = 500_000;
@@ -97,6 +101,11 @@ internal static class MetalStableImageLimits
             // A tier 2 argument buffer indexes its texture arrays, read_write ones included, with any per-lane value.
             DynamicStorageImageIndexing = true,
             NonUniformStorageImageIndexing = true,
+            // A sampler slot is one gpuResourceID in the program's argument buffer, and equal S#s share one MTLSamplerState
+            // whichever slots they are in, so a slot of its own costs 8 bytes a dispatch and no unique sampler. Which S#s are
+            // equal keyed the module before: a program could not be compiled ahead of its first dispatch, and a dispatch that
+            // repeated others compiled it again (120 large programs of one title in one visit, 10-50 s each).
+            IndependentComputeSamplers = SeparateComputeSamplersEnabled,
         };
     }
 
@@ -104,7 +113,7 @@ internal static class MetalStableImageLimits
     internal static string StampPart(StableImageDescriptorLimits limits) =>
         string.Create(CultureInfo.InvariantCulture,
             $"stable_images={limits.SampledImages},{limits.StorageImages},{limits.Samplers},{limits.StorageBuffers},{limits.Resources}" +
-            $"{(limits.NonUniformStorageImageIndexing ? ",storage_index" : "")}{(limits.FitsAlongsideBindlessHeap ? ",heap_apart" : "")}");
+            $"{(limits.NonUniformStorageImageIndexing ? ",storage_index" : "")}{(limits.FitsAlongsideBindlessHeap ? ",heap_apart" : "")}{(limits.IndependentComputeSamplers ? ",samplers_apart" : "")}");
 
     private static StableImageDescriptorLimits Query(nint device)
     {

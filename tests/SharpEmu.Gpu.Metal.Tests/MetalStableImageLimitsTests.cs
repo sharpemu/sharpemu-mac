@@ -27,6 +27,7 @@ public sealed class MetalStableImageLimitsTests
         { FitsAlongsideBindlessHeap = true,
             DynamicStorageImageIndexing = true,
             NonUniformStorageImageIndexing = true,
+            IndependentComputeSamplers = MetalStableImageLimits.SeparateComputeSamplersEnabled,
         }, limits);
     }
 
@@ -51,5 +52,9 @@ public sealed class MetalStableImageLimitsTests
         var limits = MetalStableImageLimits.FromCapabilities(true, true, false, 1024);
         Assert.NotEqual(MetalStableImageLimits.StampPart(limits with { NonUniformStorageImageIndexing = false }),
             MetalStableImageLimits.StampPart(limits));
+
+        // Programs translated while equal samplers shared a slot have another argument buffer.
+        Assert.NotEqual(MetalStableImageLimits.StampPart(limits with { IndependentComputeSamplers = false }),
+            MetalStableImageLimits.StampPart(limits with { IndependentComputeSamplers = true }));
     }
 }

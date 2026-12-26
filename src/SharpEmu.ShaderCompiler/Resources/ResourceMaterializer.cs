@@ -4439,7 +4439,7 @@ public static partial class ResourceMaterializer
             ImageDescriptorGroups = plan.StableImageBindings || plan.FixedDenseStorageTables
                 ? []
                 : DescriptorBindingAliases.Group(snapshot.Images, snapshot.Images.Length, images, info.Images),
-            SamplerDescriptorGroups = plan.FixedDenseStorageTables
+            SamplerDescriptorGroups = plan.FixedDenseStorageTables || plan.ImageLimits.SeparatesSamplers(plan)
                 ? []
                 : DescriptorBindingAliases.Group(snapshot.Samplers, Math.Min(info.Samplers.Count, snapshot.Samplers.Length)),
             Samplers = samplers,
@@ -4796,6 +4796,12 @@ public static partial class ResourceMaterializer
         {
             canonical = canonical.Clone();
             UseIndependentBindings(plan, canonical);
+        }
+        // A record of a session that still keyed the program by its equal samplers.
+        if (canonical.SamplerDescriptorGroups.Count != 0 && plan.ImageLimits.SeparatesSamplers(plan))
+        {
+            if (ReferenceEquals(canonical, specialization)) canonical = canonical.Clone();
+            canonical.SamplerDescriptorGroups.Clear();
         }
         if (canonical.Images.Count > plan.Info.Images.Count &&
             !canonical.Images.Any(image => (image.IndirectMappingOffset & DescriptorConstants.IndirectMapPointer) != 0))

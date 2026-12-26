@@ -183,6 +183,7 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_SHADER_PRECOMPILE_YIELD` | on | The background compile's planned units wait while the game's frames leave no room: the GPU worker's and the GPU's busy time together fill the frame (from 95% on, until below 85%, measured over a second). Programs the game has just created do not wait. `0` compiles all the time (Demon's Souls at 1080p: about 6 ms per frame). A live switch (below). |
 | `SHARPEMU_SHADER_SCAN` | `shaders` | Which game files the background compile scans: `shaders`, `all` or `off`. |
 | `SHARPEMU_SHADER_PRECOMPILE_COMPUTE` | off | `1` includes compute programs in the background compile. |
+| `SHARPEMU_METAL_SEPARATE_COMPUTE_SAMPLERS` | on | A compute program has a binding for each sampler it names, so what it is compiled as does not depend on which of them are equal at a dispatch. `0` gives equal samplers one binding again, and the background compile then misses most compute programs. Needs a GPU with tier 2 argument buffers. |
 | `SHARPEMU_PREWARM_PROGRESS` | on | `0` hides the progress bar drawn over the splash during the prewarm. |
 | `SHARPEMU_SHADER_MAX_STEPS` | `100000` | Step limit per translated shader invocation, so a wrong loop stops instead of hanging the GPU. `0` removes it. |
 | `SHARPEMU_SHADER_MAX_STEPS_GRAPHICS` | off | `1` also applies the limit to loops in structured vertex and pixel programs. |

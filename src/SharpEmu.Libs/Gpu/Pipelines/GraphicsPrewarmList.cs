@@ -224,7 +224,16 @@ public sealed class GraphicsPrewarmList : IDisposable
         ulong identity;
         // The start that replays the list says whether it has the bindless heap (ShaderPrewarmCompiler). In the record it
         // would change every identity, and each title would record all its programs a second time.
-        record = record with { Host = record.Host with { BindlessHeap = null } };
+        // How compute samplers bind (IndependentComputeSamplers) is no part of a graphics program either.
+        record = record with
+        {
+            Host = record.Host with
+            {
+                BindlessHeap = null,
+                ComputeImageLimits = record.Host.ComputeImageLimits with { IndependentComputeSamplers = false },
+                GraphicsImageLimits = record.Host.GraphicsImageLimits with { IndependentComputeSamplers = false },
+            },
+        };
         try
         {
             // The values of the user data are the draw's; the translation reads their count.
@@ -448,7 +457,8 @@ public sealed class GraphicsPrewarmList : IDisposable
         // Dense storage tables are for compute programs; this list holds graphics.
         (type == typeof(StableImageDescriptorLimits) &&
             property is nameof(StableImageDescriptorLimits.DynamicStorageImageIndexing)
-                or nameof(StableImageDescriptorLimits.NonUniformStorageImageIndexing)) ||
+                or nameof(StableImageDescriptorLimits.NonUniformStorageImageIndexing)
+                or nameof(StableImageDescriptorLimits.IndependentComputeSamplers)) ||
         (type == typeof(BindlessHeapDescriptor) &&
             property is nameof(BindlessHeapDescriptor.PointeeOffset) or nameof(BindlessHeapDescriptor.FieldBytes)) ||
         // Never written here (Record).
