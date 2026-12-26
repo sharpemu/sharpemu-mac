@@ -323,6 +323,7 @@ internal static partial class MetalV2Presenter
             MetalTranslationCache.Start(_device);
             // Before the prewarm, whose libraries it may already hold.
             MetalBinaryArchive.Start(_device);
+            ManagedHeapRelief.Shared.Start();
             MetalShaderPrewarm.Start(_device);
             if (HostMainThread.IsAvailable)
             {

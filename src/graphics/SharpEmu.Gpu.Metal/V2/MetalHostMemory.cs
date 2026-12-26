@@ -115,7 +115,7 @@ internal static unsafe partial class MetalHostMemory
         return (usage[2 + 7], usage[2 + 28]);
     }
 
-    private static MetalMemoryPressure ReadPressureLevel()
+    internal static MetalMemoryPressure ReadPressureLevel()
     {
         var level = 0;
         var size = (nuint)sizeof(int);

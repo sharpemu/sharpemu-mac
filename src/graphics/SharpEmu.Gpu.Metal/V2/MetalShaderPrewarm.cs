@@ -974,30 +974,14 @@ internal static class MetalShaderPrewarm
         }
     }
 
-    // Below this the pause of a compaction buys nothing.
-    private const long CompactedHeapBytes = 512L << 20;
-
-    /// <summary>
-    /// Translating a large game's list leaves gigabytes of garbage and of holes between what stays (7 GB of heap for 3 in
-    /// use), and the collector returns to them only every other minute, in the game. So the heap is compacted once here,
-    /// while the game still waits and nobody sees the pause.
-    /// </summary>
+    // Translating a large game's list leaves gigabytes of garbage and holes (7 GB of heap for 3 in use). Gone before the game
+    // goes on, while nobody sees the pause.
     private static void CompactHeap()
     {
-        if (Gate.InBackground || GC.GetTotalMemory(false) < CompactedHeapBytes)
+        if (!Gate.InBackground)
         {
-            return;
+            ManagedHeapRelief.Shared.CompactBeforeTheGame();
         }
-
-        var started = Stopwatch.GetTimestamp();
-        var before = GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes;
-        System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-        Console.Error.WriteLine(string.Create(
-            System.Globalization.CultureInfo.InvariantCulture,
-            $"[LOADER][INFO] Shader prewarm: heap compacted before the game goes on: committed_mb={before >> 20} -> " +
-            $"{GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes >> 20} in_use_mb={GC.GetTotalMemory(false) >> 20} " +
-            $"ms={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0}"));
     }
 
     /// <summary>
