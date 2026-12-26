@@ -6,6 +6,8 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
+using System.Runtime.Intrinsics.X86;
 
 namespace SharpEmu.Libs.Acm;
 
@@ -199,22 +201,86 @@ internal static class AcmConvolution
             throw new ArgumentException("The destination must hold every value.", nameof(destination));
         }
 
-        Span<float> interleaved = values <= 8192 ? stackalloc float[values] : new float[values];
+        ref var source = ref MemoryMarshal.GetReference(spectrum);
+        ref var real = ref MemoryMarshal.GetReference(destination);
+        ref var imaginary = ref Unsafe.Add(ref real, bins);
+        var index = 0;
         if (format == FormatFloat)
         {
-            MemoryMarshal.Cast<byte, float>(spectrum).CopyTo(interleaved);
-        }
-        else
-        {
-            HalfToSingle(spectrum, interleaved);
+            if (CanSplitLanes)
+            {
+                for (; index <= bins - Vector128<float>.Count; index += Vector128<float>.Count)
+                {
+                    var low = FloatBins.Load128(ref source, 2 * index);
+                    var high = FloatBins.Load128(ref source, (2 * index) + Vector128<float>.Count);
+                    EvenLanes(low, high).StoreUnsafe(ref real, (nuint)index);
+                    OddLanes(low, high).StoreUnsafe(ref imaginary, (nuint)index);
+                }
+            }
+
+            for (; index < bins; index++)
+            {
+                Unsafe.Add(ref real, index) = FloatBins.Read(ref source, 2 * index);
+                Unsafe.Add(ref imaginary, index) = FloatBins.Read(ref source, (2 * index) + 1);
+            }
+
+            return;
         }
 
-        for (var bin = 0; bin < bins; bin++)
+        if (Vector128.IsHardwareAccelerated && BitConverter.IsLittleEndian)
         {
-            destination[bin] = interleaved[2 * bin];
-            destination[bins + bin] = interleaved[(2 * bin) + 1];
+            for (; index <= bins - Vector128<uint>.Count; index += Vector128<uint>.Count)
+            {
+                // A bin is one 32-bit lane: the real half below the imaginary one.
+                var pairs = Vector128.LoadUnsafe(ref Unsafe.As<byte, uint>(ref source), (nuint)index);
+                HalfToSingle(pairs & Vector128.Create(0xFFFFu)).StoreUnsafe(ref real, (nuint)index);
+                HalfToSingle(pairs >>> 16).StoreUnsafe(ref imaginary, (nuint)index);
+            }
+        }
+
+        for (; index < bins; index++)
+        {
+            Unsafe.Add(ref real, index) = HalfBins.Read(ref source, 2 * index);
+            Unsafe.Add(ref imaginary, index) = HalfBins.Read(ref source, (2 * index) + 1);
         }
     }
+
+    // The lane moves below exist on both hosts' 128-bit sets; without them the scalar loops run.
+    private static bool CanSplitLanes => Sse2.IsSupported || AdvSimd.Arm64.IsSupported;
+
+    // [a0 a2 b0 b2]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> EvenLanes(Vector128<float> a, Vector128<float> b) =>
+        Sse.IsSupported ? Sse.Shuffle(a, b, 0b10_00_10_00) : AdvSimd.Arm64.UnzipEven(a, b);
+
+    // [a1 a3 b1 b3]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> OddLanes(Vector128<float> a, Vector128<float> b) =>
+        Sse.IsSupported ? Sse.Shuffle(a, b, 0b11_01_11_01) : AdvSimd.Arm64.UnzipOdd(a, b);
+
+    // [a0 b0 a1 b1]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> InterleaveLow(Vector128<float> a, Vector128<float> b) =>
+        Sse.IsSupported ? Sse.UnpackLow(a, b) : AdvSimd.Arm64.ZipLow(a, b);
+
+    // [a2 b2 a3 b3]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> InterleaveHigh(Vector128<float> a, Vector128<float> b) =>
+        Sse.IsSupported ? Sse.UnpackHigh(a, b) : AdvSimd.Arm64.ZipHigh(a, b);
+
+    // [a0 a1 b0 b1]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> LowPairs(Vector128<float> a, Vector128<float> b) =>
+        Sse.IsSupported
+            ? Sse.MoveLowToHigh(a, b)
+            : AdvSimd.Arm64.ZipLow(a.AsDouble(), b.AsDouble()).AsSingle();
+
+    // [a2 a3 b2 b3]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> HighPairs(Vector128<float> a, Vector128<float> b) =>
+        Sse.IsSupported
+            ? Sse.MoveHighToLow(b, a)
+            : AdvSimd.Arm64.ZipHigh(a.AsDouble(), b.AsDouble()).AsSingle();
 
     /// <summary>
     /// <see cref="MultiplyAccumulate(ReadOnlySpan{byte}, uint, ReadOnlySpan{byte}, uint, float, Span{float})"/> on
@@ -519,14 +585,31 @@ internal static class AcmConvolution
         }
 
         Span<float> im = size <= 4096 ? stackalloc float[size] : new float[size];
-        samples[0] = real[0];
+        real.CopyTo(samples);
+        imaginary.CopyTo(im);
         im[0] = 0;
         samples[n] = 0;
         im[n] = 0;
-        for (var k = 1; k < n; k++)
+        // The upper half mirrors the lower one: the same real parts, the imaginary ones negated.
+        var k = 1;
+        if (Vector128.IsHardwareAccelerated)
         {
-            samples[k] = real[k];
-            im[k] = imaginary[k];
+            ref var sourceReal = ref MemoryMarshal.GetReference(real);
+            ref var sourceImaginary = ref MemoryMarshal.GetReference(imaginary);
+            ref var mirrorReal = ref MemoryMarshal.GetReference(samples);
+            ref var mirrorImaginary = ref MemoryMarshal.GetReference(im);
+            var reversed = Vector128.Create(3, 2, 1, 0);
+            for (; k <= n - Vector128<float>.Count; k += Vector128<float>.Count)
+            {
+                var at = (nuint)(size - k - (Vector128<float>.Count - 1));
+                Vector128.Shuffle(Vector128.LoadUnsafe(ref sourceReal, (nuint)k), reversed).StoreUnsafe(ref mirrorReal, at);
+                (Vector128.Shuffle(Vector128.LoadUnsafe(ref sourceImaginary, (nuint)k), reversed) ^ Vector128.Create(-0f))
+                    .StoreUnsafe(ref mirrorImaginary, at);
+            }
+        }
+
+        for (; k < n; k++)
+        {
             samples[size - k] = real[k];
             im[size - k] = -imaginary[k];
         }
@@ -796,24 +879,83 @@ internal static class AcmConvolution
     /// <summary>Writes N interleaved (real, imaginary) bins in the given storage format.</summary>
     internal static void WriteBins(ReadOnlySpan<float> real, ReadOnlySpan<float> imaginary, uint format, Span<byte> destination)
     {
+        var bins = real.Length;
+        if (imaginary.Length != bins || destination.Length != bins * BinBytes(format))
+        {
+            throw new ArgumentException("The destination must hold exactly the bins of both parts.", nameof(destination));
+        }
+
+        ref var r = ref MemoryMarshal.GetReference(real);
+        ref var i = ref MemoryMarshal.GetReference(imaginary);
+        var index = 0;
         if (format == FormatFloat)
         {
             var values = MemoryMarshal.Cast<byte, float>(destination);
-            for (var k = 0; k < real.Length; k++)
+            if (CanSplitLanes)
             {
-                values[2 * k] = real[k];
-                values[(2 * k) + 1] = imaginary[k];
+                ref var target = ref MemoryMarshal.GetReference(values);
+                for (; index <= bins - Vector128<float>.Count; index += Vector128<float>.Count)
+                {
+                    var re = Vector128.LoadUnsafe(ref r, (nuint)index);
+                    var im = Vector128.LoadUnsafe(ref i, (nuint)index);
+                    InterleaveLow(re, im).StoreUnsafe(ref target, (nuint)(2 * index));
+                    InterleaveHigh(re, im).StoreUnsafe(ref target, (nuint)((2 * index) + Vector128<float>.Count));
+                }
+            }
+
+            for (; index < bins; index++)
+            {
+                values[2 * index] = real[index];
+                values[(2 * index) + 1] = imaginary[index];
             }
 
             return;
         }
 
-        var halves = MemoryMarshal.Cast<byte, Half>(destination);
-        for (var k = 0; k < real.Length; k++)
+        if (Vector128.IsHardwareAccelerated && BitConverter.IsLittleEndian)
         {
-            halves[2 * k] = (Half)real[k];
-            halves[(2 * k) + 1] = (Half)imaginary[k];
+            ref var target = ref MemoryMarshal.GetReference(MemoryMarshal.Cast<byte, uint>(destination));
+            for (; index <= bins - Vector128<float>.Count; index += Vector128<float>.Count)
+            {
+                // A bin is one 32-bit lane: the real half below the imaginary one.
+                (SingleToHalf(Vector128.LoadUnsafe(ref r, (nuint)index)) |
+                    (SingleToHalf(Vector128.LoadUnsafe(ref i, (nuint)index)) << 16)).StoreUnsafe(ref target, (nuint)index);
+            }
         }
+
+        var halves = MemoryMarshal.Cast<byte, Half>(destination);
+        for (; index < bins; index++)
+        {
+            halves[2 * index] = (Half)real[index];
+            halves[(2 * index) + 1] = (Half)imaginary[index];
+        }
+    }
+
+    // The largest single that does not round to a half infinity is below this (65504 + half a step).
+    private const float HalfOverflow = 65520f;
+
+    /// <summary>
+    /// Single to half conversion, four lanes, each half in the low bits of its lane: the bits of <c>(Half)float</c>.
+    /// Adding 2^13 times the value's power of two (at least that of the smallest normal half) pushes the bits a half
+    /// does not have out of the sum, rounded the way the thread rounds, as the scalar conversion does it.
+    /// </summary>
+    internal static Vector128<uint> SingleToHalf(Vector128<float> value)
+    {
+        var bits = value.AsUInt32();
+        var sign = (bits & Vector128.Create(0x8000_0000u)) >>> 16;
+        var absolute = bits & Vector128.Create(0x7FFF_FFFFu);
+        // As integers: magnitudes order like their bits, and no flush-to-zero control changes them.
+        var isNaN = Vector128.GreaterThan(absolute.AsInt32(), Vector128.Create(0x7F80_0000)).AsUInt32();
+        var bounded = Vector128.Min(absolute.AsInt32(), Vector128.Create(BitConverter.SingleToInt32Bits(HalfOverflow)));
+        var exponent = Vector128.Max(bounded, Vector128.Create((int)HalfSubnormalBiasBits)).AsUInt32() &
+            Vector128.Create(0x7F80_0000u);
+        var rounded = (bounded.AsSingle() + (exponent + Vector128.Create(0x0680_0000u)).AsSingle()).AsUInt32() -
+            Vector128.Create(0x3F00_0000u);
+        // The sum's exponent bits, moved to a half's, plus its low mantissa bits.
+        var half = (rounded & Vector128.Create(0x0000_FFFFu)) + (rounded >>> 13);
+        // A NaN becomes a quiet one with the top bits of its payload.
+        var nan = ((absolute >>> 13) & Vector128.Create(0x03FFu)) | Vector128.Create(0x7E00u);
+        return Vector128.ConditionalSelect(isNaN, nan, half) | sign;
     }
 
     /// <summary>
@@ -843,7 +985,14 @@ internal static class AcmConvolution
 
         ref var cos = ref MemoryMarshal.GetArrayDataReference(plan.Cos);
         ref var sin = ref MemoryMarshal.GetArrayDataReference(inverse ? plan.InverseSin : plan.Sin);
-        for (var length = 2; length <= size; length <<= 1)
+        var firstLength = 2;
+        if (CanSplitLanes && size >= 2 * Vector128<float>.Count)
+        {
+            FirstTwoStages(ref r, ref i, ref cos, ref sin, size);
+            firstLength = 8;
+        }
+
+        for (var length = firstLength; length <= size; length <<= 1)
         {
             var half = length >> 1;
             // The twiddles of this stage, cos/sin[k * (size / length)] for k < half, start at half - 1.
@@ -895,6 +1044,58 @@ internal static class AcmConvolution
                     imA += ti;
                 }
             }
+        }
+    }
+
+    // The stages of one and two butterflies a group, four butterflies at a time: the scalar loop's operations on each,
+    // with the lanes gathered from two groups of four values and put back.
+    private static void FirstTwoStages(ref float r, ref float i, ref float cos, ref float sin, int size)
+    {
+        var wr1 = Vector128.Create(cos);
+        var wi1 = Vector128.Create(sin);
+        var wr2 = Vector128.Create(Unsafe.Add(ref cos, 1), Unsafe.Add(ref cos, 2), Unsafe.Add(ref cos, 1), Unsafe.Add(ref cos, 2));
+        var wi2 = Vector128.Create(Unsafe.Add(ref sin, 1), Unsafe.Add(ref sin, 2), Unsafe.Add(ref sin, 1), Unsafe.Add(ref sin, 2));
+        for (var start = 0; start < size; start += 2 * Vector128<float>.Count)
+        {
+            var low = (nuint)start;
+            var high = low + (nuint)Vector128<float>.Count;
+            var re0 = Vector128.LoadUnsafe(ref r, low);
+            var re1 = Vector128.LoadUnsafe(ref r, high);
+            var im0 = Vector128.LoadUnsafe(ref i, low);
+            var im1 = Vector128.LoadUnsafe(ref i, high);
+
+            // Values 0 and 1 of each pair.
+            var reA = EvenLanes(re0, re1);
+            var reB = OddLanes(re0, re1);
+            var imA = EvenLanes(im0, im1);
+            var imB = OddLanes(im0, im1);
+            var tr = (reB * wr1) - (imB * wi1);
+            var ti = (reB * wi1) + (imB * wr1);
+            var reSum = reA + tr;
+            var reDifference = reA - tr;
+            var imSum = imA + ti;
+            var imDifference = imA - ti;
+
+            // Lanes [0 1 2 3] of the pairs back in order: [s0 d0 s1 d1] and [s2 d2 s3 d3], then values 0-1 and 2-3 of
+            // each group of four.
+            re0 = InterleaveLow(reSum, reDifference);
+            re1 = InterleaveHigh(reSum, reDifference);
+            im0 = InterleaveLow(imSum, imDifference);
+            im1 = InterleaveHigh(imSum, imDifference);
+            reA = LowPairs(re0, re1);
+            reB = HighPairs(re0, re1);
+            imA = LowPairs(im0, im1);
+            imB = HighPairs(im0, im1);
+            tr = (reB * wr2) - (imB * wi2);
+            ti = (reB * wi2) + (imB * wr2);
+            reSum = reA + tr;
+            reDifference = reA - tr;
+            imSum = imA + ti;
+            imDifference = imA - ti;
+            LowPairs(reSum, reDifference).StoreUnsafe(ref r, low);
+            HighPairs(reSum, reDifference).StoreUnsafe(ref r, high);
+            LowPairs(imSum, imDifference).StoreUnsafe(ref i, low);
+            HighPairs(imSum, imDifference).StoreUnsafe(ref i, high);
         }
     }
 

@@ -484,9 +484,12 @@ internal sealed class AcmSpectrumCache
             var wide = Wide.AsSpan(byteOffset / ValueBytes, raw.Length / ValueBytes);
             AcmConvolution.Deinterleave(raw, Key.Format, wide);
 
-            Finite[partition] = AcmConvolution.IsFiniteSpectrum(raw, Key.Format);
-            Zero[partition] = AcmConvolution.IsZero(wide);
-            MaxMagnitude[partition] = Finite[partition] ? AcmConvolution.MaxMagnitude(wide) : float.PositiveInfinity;
+            // The largest magnitude orders as an integer, infinities and NaNs above every finite value, so it holds
+            // the other two facts.
+            var largest = AcmConvolution.MaxMagnitude(wide);
+            Finite[partition] = float.IsFinite(largest);
+            Zero[partition] = BitConverter.SingleToUInt32Bits(largest) == 0;
+            MaxMagnitude[partition] = Finite[partition] ? largest : float.PositiveInfinity;
         }
 
     }

@@ -799,8 +799,7 @@ public static class AcmExports
                     var slot = (int)((newestBlock + (uint)partition) % partitions);
                     if (planar)
                     {
-                        if (historyEntry!.Zero[slot] &&
-                            CanSkipZeroHistory(partitionGain, filterEntry!.MaxMagnitude[partition], accumulator,
+                        if (CanSkipPartition(historyEntry!, slot, filterEntry!, partition, partitionGain, accumulator,
                                 ref accumulatorHasNegativeZero))
                         {
                             cache!.CountZeroPartitionSkipped();
@@ -1222,8 +1221,7 @@ public static class AcmExports
                 }
 
                 var accumulator = accumulators.Slice(channel * n * 2, n * 2);
-                if (ring.Zero[slot] &&
-                    CanSkipZeroHistory(partitionGain, plans[channel].FilterEntry!.MaxMagnitude[partition], accumulator,
+                if (CanSkipPartition(ring, slot, plans[channel].FilterEntry!, partition, partitionGain, accumulator,
                         ref negativeZero[channel]))
                 {
                     cache.CountZeroPartitionSkipped();
@@ -1409,6 +1407,14 @@ public static class AcmExports
 
         return (int)mixed;
     }
+
+    // A partition of zeros on either side, silence in the ring or in the impulse response: every product is a zero then,
+    // as long as the other side is finite.
+    private static bool CanSkipPartition(
+        AcmSpectrumCache.Entry ring, int slot, AcmSpectrumCache.Entry filter, int partition, float gain,
+        ReadOnlySpan<float> accumulator, ref bool? hasNegativeZero) =>
+        (ring.Zero[slot] && CanSkipZeroHistory(gain, filter.MaxMagnitude[partition], accumulator, ref hasNegativeZero)) ||
+        (filter.Zero[partition] && CanSkipZeroHistory(gain, ring.MaxMagnitude[slot], accumulator, ref hasNegativeZero));
 
     /// <summary>
     /// Whether mixing a history partition of zeros would leave the accumulator bit for bit as it is, so the mix can be
