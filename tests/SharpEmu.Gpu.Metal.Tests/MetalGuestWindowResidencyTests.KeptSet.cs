@@ -43,6 +43,7 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests
                 residencyMode: MetalGuestMemory.ResidencyMode.Split, windowSetsPerCommandBuffer: true);
             Kept = Memory.SubmissionResidency!.Kept!;
             Kept.Clock = () => Now;
+            Kept.RequestTime = static _ => 0;
             Kept.Pressure = () => Level;
         }
 
@@ -167,6 +168,36 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests
         rig.Submission(2, 1, window);
         Assert.Equal((true, 0), rig.Kept.State);
         Assert.Contains("kept_idle_releases=1 ", rig.Counters());
+    }
+
+    // The longer it took to make them resident, the longer they are held without use: bringing 10 GB back from swap took up to
+    // 3 s, for a title that paused a second between its command buffers. What only a replaced set's difference took says nothing.
+    [Theory]
+    [InlineData(1, MetalKeptResidency.IdleMilliseconds)]
+    [InlineData(1200, 4800)]
+    [InlineData(60_000, MetalKeptResidency.MostIdleMilliseconds)]
+    public void WindowsThatWereCostlyToMakeResidentAreHeldLonger(int took, long held)
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var rig = new KeptRig();
+        var (one, two) = (rig.Memory.WindowBuffer(1), rig.Memory.WindowBuffer(2));
+        rig.Kept.RequestTime = _ => took;
+        rig.Submission(1, 0, one);
+        rig.Kept.RequestTime = _ => 0;
+        rig.Submission(2, 1, one, two);
+
+        rig.Now += held - 1;
+        rig.Kept.LetGoWhenIdle();
+        Assert.True(rig.Kept.State.Held);
+        Assert.Contains($"kept_idle_limit_ms={held} ", rig.Counters());
+
+        rig.Now += 1;
+        rig.Kept.LetGoWhenIdle();
+        Assert.False(rig.Kept.State.Held);
     }
 
     // At critical memory pressure the windows are let go at once and not held again for a while; the programs that use them
