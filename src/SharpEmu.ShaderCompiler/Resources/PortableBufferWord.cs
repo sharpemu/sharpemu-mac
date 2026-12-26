@@ -14,7 +14,8 @@ namespace SharpEmu.ShaderCompiler.Resources;
 /// (V# word 1 bits 16-29) and V# word 3. The specialization keeps the flags in
 /// PackedStride above bit 13 (SWIZZLE_ENABLE, INDEX_STRIDE, ADD_TID_ENABLE), which change
 /// the addressing code, and the format of a written formatted buffer, which picks the
-/// store's conversion. A process-wide switch like ResourceMaterializer.RecordMipStatistics:
+/// store's conversion, unless the plan gave the buffer a format slot
+/// (<see cref="ShaderResourcePlan.RuntimeStoreFormatInstructions"/>). A process-wide switch like ResourceMaterializer.RecordMipStatistics:
 /// the backend sets it before anything is translated, and every translation of the
 /// process, a draw's or a precompile's, sees the same value.
 /// </remarks>
@@ -54,7 +55,13 @@ public static class PortableBufferWord
     /// </summary>
     public static string ConstantName(uint index, uint dword) => $"{ConstantNamePrefix}{index}_sd{dword}";
 
-    public static bool ReadsFormatAtRuntime(BufferResource buffer) => buffer.Formatted && !buffer.Written;
+    /// <summary>
+    /// Whether the module of a specialized buffer takes its format from the run-time word: always when the program only
+    /// reads it, and for a written one with a format slot unless the specialization kept a format (one no store can encode,
+    /// which the translation refuses by name).
+    /// </summary>
+    public static bool ReadsFormatAtRuntime(BufferResource buffer) => buffer.Formatted &&
+        (!buffer.Written || (buffer.FormatSlot >= 0 && buffer.DescriptorFormat == DescriptorConstants.InvalidFormat));
 
     /// <summary>The run-time words of one V#: the stride and word 3.</summary>
     public static (uint Stride, uint DescriptorWord3) Pack(ReadOnlySpan<uint> descriptor) =>
@@ -62,7 +69,7 @@ public static class PortableBufferWord
 
     /// <summary>A buffer's specialization with what the program reads at run time left out.</summary>
     public static BufferSpecialization Normalize(BufferSpecialization specialization, BufferResource? buffer) =>
-        buffer is not null && ReadsFormatAtRuntime(buffer)
+        buffer is { Formatted: true, Written: false }
             ? new BufferSpecialization(specialization.PackedStride & ~StrideMask, DescriptorConstants.InvalidFormat,
                 DescriptorConstants.IdentityDestinationSelect)
             : specialization with { PackedStride = specialization.PackedStride & ~StrideMask };

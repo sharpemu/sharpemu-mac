@@ -96,8 +96,22 @@ public sealed class Gen5MslArgumentLayout
     /// four each (sharpemu_gws_resource).</summary>
     public const int GwsResourceWords = 64 * 4;
 
+    /// <summary>The word after the GWS resources counting the threadgroups that took a slot of the compute wave64 bridge
+    /// pool (Gen5MslTranslator's UsesDeviceComputeBridge); the slots follow, four words on.</summary>
+    public const int ComputeBridgeCounterWord = PairLockSlots + GwsResourceWords;
+
+    /// <summary>The first word of the compute wave64 bridge pool's slots.</summary>
+    public const int ComputeBridgeBaseWord = ComputeBridgeCounterWord + 4;
+
+    /// <summary>Slots of the bridge pool, taken in turn: a threadgroup's slot is reused only after this many later
+    /// threadgroups of such programs have started, far more than a GPU keeps resident.</summary>
+    public const int ComputeBridgeSlots = 4096;
+
+    /// <summary>Words of one bridge slot: both exchange sets and the pair counter of each of up to 16 waves.</summary>
+    public const int ComputeBridgeSlotWords = 160;
+
     /// <summary>The whole table the host allocates zeroed for the pair_locks field.</summary>
-    public const int PairLockTableWords = PairLockSlots + GwsResourceWords;
+    public const int PairLockTableWords = ComputeBridgeBaseWord + ComputeBridgeSlots * ComputeBridgeSlotWords;
     private const uint ResourceBytes = 8;
     private const uint WordBytes = 4;
 

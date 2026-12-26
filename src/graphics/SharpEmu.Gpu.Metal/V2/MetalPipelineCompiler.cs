@@ -84,6 +84,10 @@ internal sealed partial class MetalPipelineCompiler : IDisposable
 
     private static readonly nint SelRelease = MetalNative.Selector("release");
 
+    // SHARPEMU_METAL_SLOW_COMPILE_MS (default 20000): a pipeline build at least this long is logged with its label.
+    private static readonly double SlowCompileMilliseconds =
+        double.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_SLOW_COMPILE_MS"), out var slow) && slow > 0 ? slow : 20000;
+
     private readonly ConcurrentDictionary<object, Pending> _pending = new();
     private readonly BlockingCollection<Pending> _queue = new(new CompileQueue());
     private readonly MetalCompileThread[] _threads;
@@ -124,6 +128,22 @@ internal sealed partial class MetalPipelineCompiler : IDisposable
             $"{pair.Value.Label ?? pair.Key.ToString()} queued_ms={(now - pair.Value.StartedTicks) * 1000.0 / Stopwatch.Frequency:F0}" +
             (pair.Value.CompileTicks == 0 && Volatile.Read(ref pair.Value.Claimed) != 0 ? " building" : string.Empty));
         return $"n={waiting.Count} " + string.Join("; ", shown);
+    }
+
+    /// <summary>How long the oldest unfinished compile has been queued, in milliseconds (0 when none).</summary>
+    public double OldestInFlightMilliseconds()
+    {
+        var now = Stopwatch.GetTimestamp();
+        var oldest = 0L;
+        foreach (var pair in _pending)
+        {
+            if (!pair.Value.Work.IsCompleted && (oldest == 0 || pair.Value.StartedTicks < oldest))
+            {
+                oldest = pair.Value.StartedTicks;
+            }
+        }
+
+        return oldest == 0 ? 0 : (now - oldest) * 1000.0 / Stopwatch.Frequency;
     }
 
     /// <summary>How many compiles have been started, finished, and shared.</summary>
@@ -388,6 +408,15 @@ internal sealed partial class MetalPipelineCompiler : IDisposable
         }
 
         pending.CompileTicks = Stopwatch.GetTimestamp() - compileStarted;
+        // A compile long enough to hold a frame back names itself: which shader the stream waited behind.
+        var compileMs = pending.CompileTicks * 1000.0 / Stopwatch.Frequency;
+        if (compileMs >= SlowCompileMilliseconds)
+        {
+            Console.Error.WriteLine(
+                $"[METAL-V2][SLOW-COMPILE] {pending.Label ?? "pipeline"} build_ms={compileMs:F0} " +
+                $"queued_ms={(compileStarted - pending.StartedTicks) * 1000.0 / Stopwatch.Frequency:F0} " +
+                $"thread={Thread.CurrentThread.Name ?? Environment.CurrentManagedThreadId.ToString()}");
+        }
         Volatile.Write(ref pending.FinishedTicks, Stopwatch.GetTimestamp());
         Interlocked.Decrement(ref _running);
         if (failure is null)

@@ -50,6 +50,36 @@ public sealed class Gen5PixelInputMappingTests
         Assert.Equal(0u, Gen5PixelInputMapping.PerVertexParameterMask(program, [0, 1]));
     }
 
+    [Fact]
+    public void AParameterASmoothAndAFlatSlotReadNeedsItsVertices()
+    {
+        // Slots 0 and 3 interpolate param 0, slot 1 is a FLAT_SHADE slot of it; slot 2 reads param 2 alone.
+        var program = Program(
+            Interpolation("VInterpP1F32", 0, 0), Interpolation("VInterpP2F32", 0, 0),
+            Interpolation("VInterpMovF32", 1, 2),
+            Interpolation("VInterpP1F32", 2, 0), Interpolation("VInterpP2F32", 2, 0),
+            Interpolation("VInterpP1F32", 3, 0), Interpolation("VInterpP2F32", 3, 0));
+        uint[] controls = [0, 0x400, 2, 0];
+        var (read, provokingOnly) = Gen5PixelInputMapping.ReadSlots(program);
+        Assert.Equal((0b1111u, 0b0010u), (read, provokingOnly));
+        Assert.Equal(0b1001u, Gen5PixelInputMapping.SmoothSlotsSharingFlatParameter(read, provokingOnly, controls));
+        Assert.Equal(1u, Gen5PixelInputMapping.PerVertexParameterMask(program, controls));
+
+        // A P0 move is flat without FLAT_SHADE as well; a flat slot of another param, or of a default value, shares nothing.
+        Assert.Equal(1u, Gen5PixelInputMapping.PerVertexParameterMask(program, [0, 0, 2, 0]));
+        Assert.Equal(0u, Gen5PixelInputMapping.PerVertexParameterMask(program, [0, 0x401, 2, 0]));
+        Assert.Equal(0u, Gen5PixelInputMapping.PerVertexParameterMask(program, [0, 0x20, 2, 0]));
+    }
+
+    [Theory]
+    [InlineData(1u << 1, 0u, 1)]
+    [InlineData(1u << 1, 1u, 1)]
+    [InlineData((1u << 1) | (1u << 5), 2u, 5)]
+    [InlineData((1u << 3) | (1u << 6), 3u, 6)]
+    [InlineData(1u << 1, 2u, null)]
+    public void BarycentricOfRegister_FollowsTheEnabledInputs(uint inputAddress, uint register, int? barycentric) =>
+        Assert.Equal(barycentric, Gen5PixelInputMapping.BarycentricOfRegister(inputAddress, register));
+
     // SPI_PS_INPUT_CNTL: OFFSET bit 5 without FLAT_SHADE (10) is "no parameter", with it the passthrough read of a
     // custom-interpolated parameter. DEFAULT_VAL is bits 8-9 (0000, 0001, 1110, 1111). With
     // FP16_INTERP_MODE (bit 19) the high halves have their own USE_DEFAULT_ATTR1 (20) and DEFAULT_VAL_ATTR1 (21-22) once
@@ -81,7 +111,7 @@ public sealed class Gen5PixelInputMappingTests
         Assert.Equal(0u, Gen5PixelInputMapping.PerVertexParameterMask(program, controls));
         Assert.Equal(0u, Gen5PixelInputMapping.PackedLocations(program, controls));
         Assert.False(Gen5PixelInputMapping.ReadsVertexOrder(program, controls, 0));
-        Assert.Null(Gen5ManualInterpolation.Analyze(program, controls, 0, 2, out var reason));
+        Assert.Null(Gen5ManualInterpolation.Analyze(program, controls, 0, 2, wave32: false, out var reason));
         Assert.Equal("no per-vertex input", reason);
     }
 

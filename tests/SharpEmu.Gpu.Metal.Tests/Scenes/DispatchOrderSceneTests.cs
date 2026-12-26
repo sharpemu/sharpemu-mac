@@ -11,34 +11,45 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 /// <summary>
 /// Which dispatches of one queue get a barrier between them (DispatchChain.KeepsOverlap, OrderGuestDispatch). Without a
 /// guest wait, two dispatches that share a buffer through their descriptors run beside each other
-/// (SHARPEMU_DISPATCH_OVERLAP_BUFFERS_APART). A pointer read of what the one before wrote, and everything behind a wait,
+/// (SHARPEMU_DISPATCH_OVERLAP_BUFFERS_APART), unless they are two programs that meet as writer and reader
+/// (SHARPEMU_DISPATCH_OVERLAP_PROGRAM_ORDER). A pointer read of what the one before wrote, and everything behind a wait,
 /// is ordered: there the words are checked, elsewhere only the barriers, for the guest left the words open.
 /// </summary>
 public sealed class DispatchOrderSceneTests(ITestOutputHelper output) : SceneTestBase(output), IDisposable
 {
     private const uint Words = 64;
     private readonly int _buffersApart = LiveSwitches.OverlapBuffersApart.Value;
+    private readonly int _programOrder = LiveSwitches.OverlapProgramOrder.Value;
+    private readonly int _sameProgram = LiveSwitches.OverlapSameProgram.Value;
 
     // buffer[group * 64 + thread] = s4.
     private static readonly uint[] StoreUserWord =
         [0x8F068605, 0x4A020006, 0x7E040204, 0xE0702000, 0x80000201, 0xBF810000];
 
-    public void Dispose() => LiveSwitches.OverlapBuffersApart.SetNow(_buffersApart);
+    public void Dispose()
+    {
+        LiveSwitches.OverlapBuffersApart.SetNow(_buffersApart);
+        LiveSwitches.OverlapProgramOrder.SetNow(_programOrder);
+        LiveSwitches.OverlapSameProgram.SetNow(_sameProgram);
+    }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void ADescriptorReadOfWhatTheDispatchBeforeWroteTakesNoBarrierUnlessSwitchedOff(bool apart)
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void ADescriptorReadOfWhatTheDispatchBeforeWroteTakesNoBarrierUnlessSwitchedOff(bool apart, bool programOrder)
     {
         using var rig = CreateRig();
         if (rig is null) return;
         LiveSwitches.OverlapBuffersApart.SetNow(apart ? 1 : 0);
+        LiveSwitches.OverlapProgramOrder.SetNow(programOrder ? 1 : 0);
         var shared = rig.Memory.Allocate(Words * 4, 256);
         var target = rig.Memory.Allocate(Words * 4, 256);
         var (overlapped, barriers) = Run(rig, word => AddLoad(rig, Store(rig, new ScenePm4(), shared, word), shared, target));
 
-        Assert.Equal(apart ? (1, 0) : (0, 1), (overlapped, barriers));
-        if (!apart)
+        var ordered = !apart || programOrder;
+        Assert.Equal(ordered ? (0, 1) : (1, 0), (overlapped, barriers));
+        if (ordered)
         {
             Assert.All(rig.Read<uint>(target, 1), word => Assert.Equal(SecondWord, word));
         }
@@ -85,6 +96,7 @@ public sealed class DispatchOrderSceneTests(ITestOutputHelper output) : SceneTes
         using var rig = CreateRig();
         if (rig is null) return;
         LiveSwitches.OverlapBuffersApart.SetNow(1);
+        LiveSwitches.OverlapProgramOrder.SetNow(0);
         var shared = rig.Memory.Allocate(Words * 4, 256);
         var target = rig.Memory.Allocate(Words * 4, 256);
         var other = rig.Memory.Allocate(Words * 4, 256);
@@ -94,6 +106,44 @@ public sealed class DispatchOrderSceneTests(ITestOutputHelper output) : SceneTes
         Assert.Equal(1, overlapped);
         Assert.True(barriers >= 1, $"barriers={barriers}");
         Assert.All(rig.Read<uint>(other, (int)Words), word => Assert.Equal(SecondWord, word));
+    }
+
+    // One title runs one step of many acceleration structure builds between two waits: one program, each dispatch on
+    // its own part of an arena every descriptor spans to the end. Their footprints meet and their words do not.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RepeatsOfAProgramOverPartsOfAnArenaRunBesideEachOther(bool sameProgram)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        LiveSwitches.OverlapBuffersApart.SetNow(0);
+        LiveSwitches.OverlapSameProgram.SetNow(sameProgram ? 1 : 0);
+        const int parts = 8;
+        const uint partWords = Words * 2;
+        var arena = rig.Memory.Allocate(partWords * parts * 4, 256);
+        uint Value(int part, uint word) => 0x1000u + ((uint)part * partWords) + word;
+        rig.Memory.Write(arena, Enumerable.Range(0, (int)(partWords * parts)).Select(at => at % partWords < Words ? Value((int)(at / partWords), (uint)at % partWords) : 0u).ToArray());
+        var (overlapped, barriers) = Run(rig, _ =>
+        {
+            var pm4 = new ScenePm4();
+            for (var part = 0; part < parts; part++)
+            {
+                var source = arena + ((ulong)part * partWords * 4);
+                var records = (uint)(parts - part) * partWords;
+                rig.Dispatch(pm4, LoadAndStore,
+                    [.. Descriptors.Buffer(source, 4, records), .. Descriptors.Buffer(source + (Words * 4), 4, records - Words)], 1);
+            }
+
+            return pm4;
+        });
+
+        Assert.Equal(sameProgram ? (parts - 1, 0) : (0, parts - 1), (overlapped, barriers));
+        for (var part = 0; part < parts; part++)
+        {
+            var written = rig.Read<uint>(arena + ((ulong)part * partWords * 4) + (Words * 4), (int)Words);
+            Assert.Equal(Enumerable.Range(0, (int)Words).Select(word => Value(part, (uint)word)), written);
+        }
     }
 
     private const uint FirstWord = 0x11;

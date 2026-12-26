@@ -132,6 +132,9 @@ internal sealed unsafe class SceneRig : IDisposable
             }
         }
         Host = new MetalRenderHost(device, _queue, Memory, Memory, _pages, _relay);
+        // Whatever the environment says: Memory.Write changes the scene's bytes without a page fault or a notice, so a scene
+        // that watches its heap's records turns this on and tells of its writes itself.
+        Host.HeapWatchEnabled = false;
         // Each rig learns its device-address reach from nothing: a profile left by earlier scenes or runs would
         // name granules a scene expects to be reached only through what it binds.
         _reachDirectory = Path.Combine(Path.GetTempPath(), $"sharpemu-scene-reach-{Guid.NewGuid():N}");

@@ -17,11 +17,18 @@ namespace SharpEmu.ShaderCompiler.Metal;
 // one dword per slot with constant indices, which the Metal compiler keeps in registers.
 // Black Myth: Wukong's heaviest pixel shader spills five VGPRs that way and was about 40%
 // of the GPU frame with the 8 KB array.
+//
+// "Its own" is about the lanes of one wave: a wave64 program keeps its spills a row of 64 dwords apart, a wave32 one, which
+// has no lane 32, a row of 32.
 public static partial class Gen5MslTranslator
 {
     // SHARPEMU_MSL_LANE_SLOT_LDS=0 keeps the full per-invocation array for every program.
     private static readonly bool LaneSlotLds =
         Environment.GetEnvironmentVariable("SHARPEMU_MSL_LANE_SLOT_LDS") != "0";
+
+    // SHARPEMU_MSL_LANE_SLOT_WAVE32=0 asks for 64 dwords between two slots of a wave32 program too.
+    private static readonly bool LaneSlotWave32 =
+        Environment.GetEnvironmentVariable("SHARPEMU_MSL_LANE_SLOT_WAVE32") != "0";
 
     private sealed partial class CompilationContext
     {
@@ -30,6 +37,11 @@ public static partial class Gen5MslTranslator
         private Dictionary<uint, int>? _ldsLaneSlots;
 
         private int _ldsLaneSlotCount;
+
+        /// <summary>The dwords a row of ADDTID addresses spans: one for each lane of the guest's wave. A vertex program's wave
+        /// size is not carried here, so it counts as 64.</summary>
+        private uint LaneSlotSpanDwords =>
+            LaneSlotWave32 && _stage == Gen5MslStage.Pixel && _request.PixelGuestWave32 ? 32u : 64u;
 
         private void AssignLaneSlotLds(IReadOnlyList<ShaderBlock> blocks)
         {
@@ -90,7 +102,7 @@ public static partial class Gen5MslTranslator
                 }
             }
 
-            if (slotsByPc.Count == 0 || !LaneSlotsApart(slotsByAddress.Keys))
+            if (slotsByPc.Count == 0 || !LaneSlotsApart(slotsByAddress.Keys, LaneSlotSpanDwords))
             {
                 return;
             }
@@ -100,25 +112,24 @@ public static partial class Gen5MslTranslator
         }
 
         /// <summary>
-        /// Whether every two slots are at least a 64-lane row apart, also across the wrap of the
+        /// Whether every two slots are at least a row of lanes apart, also across the wrap of the
         /// array (the SPIR-V translator's LaneLdsSlotsApart). ADDTID lane L of a base touches
         /// dword base + L, so bases closer than that share dwords between lanes: the guest is
         /// exchanging values between lanes through LDS rather than spilling, and the program
         /// keeps the full array.
         /// </summary>
-        private static bool LaneSlotsApart(IEnumerable<uint> slots)
+        private static bool LaneSlotsApart(IEnumerable<uint> slots, uint spanDwords)
         {
-            const uint LaneSpanDwords = 64;
             var ordered = slots.Order().ToArray();
             for (var index = 1; index < ordered.Length; index++)
             {
-                if (ordered[index] - ordered[index - 1] < LaneSpanDwords)
+                if (ordered[index] - ordered[index - 1] < spanDwords)
                 {
                     return false;
                 }
             }
 
-            return ordered.Length < 2 || ordered[0] + PrivateLdsDwordCount - ordered[^1] >= LaneSpanDwords;
+            return ordered.Length < 2 || ordered[0] + PrivateLdsDwordCount - ordered[^1] >= spanDwords;
         }
 
         /// <summary>

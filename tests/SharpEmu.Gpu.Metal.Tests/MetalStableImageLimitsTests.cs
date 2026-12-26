@@ -24,7 +24,7 @@ public sealed class MetalStableImageLimitsTests
     {
         var limits = MetalStableImageLimits.FromCapabilities(tier2, apple7, apple9, uniqueSamplers);
         Assert.Equal(new StableImageDescriptorLimits(1_000_000, 1_000_000, samplers, uint.MaxValue, 1_000_000)
-        {
+        { FitsAlongsideBindlessHeap = true,
             DynamicStorageImageIndexing = true,
             NonUniformStorageImageIndexing = true,
         }, limits);

@@ -293,7 +293,7 @@ internal static partial class GuestRedZonePatcher
         if (CacheLineRewrite.IsRequired && result.CacheLineCandidates != 0)
         {
             Console.Error.WriteLine(
-                $"[LOADER] {hostName} CLZERO/CLWB rewrite: patched={cacheLineRewrites} candidates={result.CacheLineCandidates}.");
+                $"[LOADER] {hostName} CLZERO/CLWB/MONITORX/MWAITX rewrite: patched={cacheLineRewrites} candidates={result.CacheLineCandidates}.");
         }
 
         LogTscRewrite(hostName, tscRewrites, trapped, result.TscCandidates);

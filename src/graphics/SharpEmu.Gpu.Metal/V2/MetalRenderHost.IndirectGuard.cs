@@ -3,6 +3,7 @@
 
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Rendering;
 
 namespace SharpEmu.Gpu.Metal.V2;
@@ -30,12 +31,16 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// Dispatches: the guard is a one-thread kernel on the dispatch's encoder, one group per record, ordered as the dispatch
 /// would be; a concurrent encoder needs a barrier behind it. The later dispatches the stream lets run beside this one
 /// add their records to the same guard, so they still overlap: none of the group writes their records (DispatchChain).
+/// So do those the stream orders, as long as no dispatch or host work wrote their records since the guard
+/// (DispatchChain.HoldsGuardedArguments, LiveSwitches.DispatchGuardsKept): a guard of their own would only add a pass and a
+/// second barrier to each step.
 /// </para>
 /// </remarks>
 internal sealed partial class MetalRenderHost
 {
-    // Records of one guard; its list and header take 3 KiB of ring.
-    private const int GuardBatchRecords = 64;
+    // Records of one guard; its list and header take 6 KiB of ring. A guard that fills up in a row of dispatches that run
+    // beside each other splits the row: the barrier behind the next one is for all of them.
+    private const int GuardBatchRecords = 128;
 
     // The guard's own indirect arguments: a vertex count and MTLDrawPrimitivesIndirectArguments' other three words, or
     // three group counts.
@@ -136,6 +141,9 @@ internal sealed partial class MetalRenderHost
         public long Scope;
         public long Stores;
 
+        // _computeHostWork when a dispatch guard was recorded.
+        public long HostWork;
+
         public void Open(Span<byte> contents)
         {
             contents[..GuardHeaderBytes].Clear();
@@ -184,6 +192,12 @@ internal sealed partial class MetalRenderHost
     // Counts the ordering points between dispatches of a compute encoder: one the stream orders after those before it,
     // and host work recorded between two of them.
     private long _dispatchGroup;
+
+    // Counts the pipelines bound again in a compute encoder that had none: a new encoder, or host work in it.
+    private long _computeHostWork;
+
+    // What the recorder knows of the records written since the last guard, for the dispatch it records now.
+    private IGuardedArguments? _guardedArguments;
 
     private long _drawGuardsRecorded;
     private long _drawGuardRecords;
@@ -359,7 +373,8 @@ internal sealed partial class MetalRenderHost
 
     // The slot DispatchIndirect takes its group counts from. Called with the encoder the dispatch goes into, before its
     // pipeline and bindings are set and before OrderGuestDispatch.
-    internal MetalGuestRange EncodeDispatchGuard(MetalEncoder encoder, in MetalGuestRange record, ReadOnlySpan<int> physicalAxisOfLogical)
+    internal MetalGuestRange EncodeDispatchGuard(MetalEncoder encoder, in MetalGuestRange record, ulong guestAddress,
+        ReadOnlySpan<int> physicalAxisOfLogical)
     {
         if ((record.GpuAddress & 3) != 0)
         {
@@ -372,8 +387,14 @@ internal sealed partial class MetalRenderHost
         NameSubmissionResidents(encoder, stages: 0, ResidentMarkCompute);
         ref var batch = ref _dispatchGuardBatch;
         var overlaps = _computeEncoderConcurrent && _nextDispatchMayOverlap;
+        var arguments = _guardedArguments;
+        _guardedArguments = null;
         // Host work left no pipeline bound: it may have written the record behind the guard.
-        if (!overlaps || !GuardReadsLateRecords || _boundComputePipeline == 0 || batch.Scope != _dispatchGroup || !batch.Takes(1))
+        var joins = GuardReadsLateRecords && _boundComputePipeline != 0 && batch.Takes(1) &&
+            ((overlaps && batch.Scope == _dispatchGroup) ||
+             (LiveSwitches.DispatchGuardsKept.Value != 0 && batch.HostWork == _computeHostWork && arguments is not null &&
+              arguments.HoldsGuardedArguments(guestAddress, 3 * sizeof(uint))));
+        if (!joins)
         {
             if (_computeEncoderConcurrent && _computeBarrierPending && !overlaps)
             {
@@ -386,6 +407,12 @@ internal sealed partial class MetalRenderHost
             batch.SetHeader(1, 1);
             // OrderGuestDispatch starts a group with a dispatch that may not overlap.
             batch.Scope = overlaps ? _dispatchGroup : _dispatchGroup + 1;
+            batch.HostWork = _computeHostWork;
+            if (!overlaps)
+            {
+                arguments?.NoteGuardPass();
+            }
+
             encoder.SetComputePipelineState(DispatchGuardPipeline());
             _boundComputePipeline = _dispatchGuardPipeline;
             // The stage bindings set slots 0 and 1 again.
@@ -418,14 +445,14 @@ internal sealed partial class MetalRenderHost
     private static readonly nint SelBufferGpuAddress = MetalNative.Selector("gpuAddress");
 
     private nint DrawGuardPipeline() =>
-        _drawGuardPipeline != 0 ? _drawGuardPipeline : _drawGuardPipeline = BuildGuardPipeline(DrawGuardFunction, render: true);
+        _drawGuardPipeline != 0 ? _drawGuardPipeline : _drawGuardPipeline = BuildGuardPipeline(IndirectGuardSource, DrawGuardFunction, render: true);
 
     private nint DispatchGuardPipeline() =>
         _dispatchGuardPipeline != 0
             ? _dispatchGuardPipeline
-            : _dispatchGuardPipeline = BuildGuardPipeline(DispatchGuardFunction, render: false);
+            : _dispatchGuardPipeline = BuildGuardPipeline(IndirectGuardSource, DispatchGuardFunction, render: false);
 
-    private nint BuildGuardPipeline(string functionName, bool render)
+    private nint BuildGuardPipeline(string source, string functionName, bool render)
     {
         var pool = MetalNative.objc_autoreleasePoolPush();
         try
@@ -435,7 +462,7 @@ internal sealed partial class MetalRenderHost
             MetalNative.ApplyMslCompileOptions(options);
             nint error = 0;
             var library = MetalNative.Send(
-                _device, MetalNative.Selector("newLibraryWithSource:options:error:"), MetalNative.NsString(IndirectGuardSource), options, ref error);
+                _device, MetalNative.Selector("newLibraryWithSource:options:error:"), MetalNative.NsString(source), options, ref error);
             MetalNative.SendVoid(options, SelRelease);
             if (library == 0)
             {

@@ -543,7 +543,17 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
         }
 
         if (start > offset) ClearCanonicalAlias(offset, start - offset);
-        GuestBackingTelemetry.NoteClear(DiscardCanonicalAlias(start, end - start));
+        if (GuestBackingDiscardGuard.MayEmpty((ulong)AliasBase, start, end - start))
+        {
+            GuestBackingTelemetry.NoteClear(DiscardCanonicalAlias(start, end - start));
+        }
+        else
+        {
+            // GPU work still pending may read these pages: zeros written in place keep them mapped.
+            GuestBackingDiscardGuard.NoteKept(end - start, clear: true);
+            ClearCanonicalAlias(start, end - start);
+        }
+
         if (offset + count > end) ClearCanonicalAlias(end, offset + count - end);
     }
 
@@ -1067,6 +1077,8 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
     }
 
     private int _aliasReports;
+    private const int AliasScanViewLimit = 4096;
+    private static int _aliasScanSkipNoted;
     private static readonly bool TraceAliasedBacking =
         Environment.GetEnvironmentVariable("SHARPEMU_LOG_DIRECT_MEMORY") == "1";
 
@@ -1080,6 +1092,21 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
     // through one address rewrites what the other holds.
     private void WarnOnAliasedBacking(ulong address, ulong size, ulong offset)
     {
+        // The check walks every live view. A title that maps a pool 64 KiB at a time keeps tens of thousands, and
+        // the walk on each map grew with them (one title: most of a millisecond a map): past
+        // AliasScanViewLimit views it runs only when traced, and the first skip says so.
+        if (!TraceAliasedBacking && _views.Count > AliasScanViewLimit)
+        {
+            if (Interlocked.Exchange(ref _aliasScanSkipNoted, 1) == 0)
+            {
+                Console.Error.WriteLine(
+                    $"[LOADER][INFO] backing alias check: past {AliasScanViewLimit} live views it runs only with " +
+                    "SHARPEMU_LOG_DIRECT_MEMORY=1.");
+            }
+
+            return;
+        }
+
         var end = offset + size;
         foreach (var record in _views.Values)
         {
@@ -2283,6 +2310,14 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
                     // The longest run of unmapped chunks from here: one call for all of it.
                     var runEnd = next;
                     while (runEnd < end && _chunkViews[runEnd / chunk] == 0) runEnd = Math.Min(end, runEnd + chunk);
+                    if (!GuestBackingDiscardGuard.MayEmpty((ulong)AliasBase, cursor, runEnd - cursor))
+                    {
+                        // GPU work still pending may read these pages: they stay until a later release empties them.
+                        GuestBackingDiscardGuard.NoteKept(runEnd - cursor, clear: false);
+                        cursor = runEnd;
+                        continue;
+                    }
+
                     var result = DiscardCanonicalAlias(cursor, runEnd - cursor);
                     emptied += result.EmptiedBytes;
                     emptiedChunks += result.EmptiedChunks;

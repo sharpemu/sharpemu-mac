@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using Xunit;
 
@@ -50,6 +51,164 @@ public sealed class DeferredCommandThreadTests
             producer.Stop(() => producer.RunBatch(long.MaxValue, 64, () => { }));
         }
         Assert.False(producer.IsAlive);
+    }
+
+    private sealed record Draw(Action Run, bool Storeless) : AgcExports.DeferredWork
+    {
+        public override bool StoresNoGuestMemory => Storeless;
+    }
+
+    // The producer waits for the last item that may store anywhere and goes on while the draws after it, which store nothing,
+    // still wait: none of them has run when it returns, and nothing was queued for the wait.
+    [Fact]
+    public void WaitingForTheLastStoreRunsTheItemsUpToItAndLeavesTheRestQueued()
+    {
+        var host = new RecordingCommandStreamHost();
+        var queue = new CommandStreamQueue(host);
+        DeferredCommandThread producer = null!;
+        var ran = new List<int>();
+        using var before = new ManualResetEventSlim();
+        using var resumed = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        List<int>? atReturn = null;
+        var waited = (First: false, Again: true, Behind: -1L);
+        producer = new DeferredCommandThread(queue, host.Memory, work => ((Draw)work).Run(), null, () => { }, false);
+        Assert.True(queue.TryEnqueueControlBarrier(() =>
+        {
+            producer.EnqueueDeferred(new Draw(() => ran.Add(1), Storeless: true), isDraw: true);
+            producer.Post(() => ran.Add(2));
+            // The draw behind the last store holds the consumer until the producer has gone on.
+            producer.EnqueueDeferred(new Draw(() => { release.Wait(TimeSpan.FromSeconds(10)); ran.Add(3); }, Storeless: true), isDraw: true);
+            producer.EnqueueDeferred(new Draw(() => ran.Add(4), Storeless: true), isDraw: true);
+            before.Set();
+            var position = producer.StorePosition;
+            waited.First = producer.WaitForPosition(position);
+            atReturn = [.. ran];
+            waited.Behind = producer.Queued(position).Behind;
+            waited.Again = producer.WaitForPosition(position);
+            release.Set();
+            resumed.Set();
+        }, () => { }));
+        producer.Start();
+        try
+        {
+            Assert.True(before.Wait(TimeSpan.FromSeconds(10)));
+            // The producer is asleep by now, not spinning: the item that reaches the position has to wake it.
+            Thread.Sleep(60);
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                producer.RunBatch(long.MaxValue, 64, () => { });
+                return resumed.IsSet;
+            }, TimeSpan.FromSeconds(10)));
+            producer.ThrowIfFailed();
+            Assert.Equal([1, 2], atReturn);
+            Assert.Equal((true, false, 2L), waited);
+            Assert.True(SpinWait.SpinUntil(() => { producer.RunBatch(long.MaxValue, 64, () => { }); return ran.Count == 4; }, TimeSpan.FromSeconds(10)));
+            Assert.Equal([1, 2, 3, 4], ran);
+        }
+        finally
+        {
+            release.Set();
+            producer.Stop(() => producer.RunBatch(long.MaxValue, 64, () => { }));
+        }
+    }
+
+    // What moves the store position: everything that may write where it does not say. What names its range does not, and is
+    // found by the range instead, a label and a store included, until it has run.
+    [Fact]
+    public void AnItemThatDoesNotSayWhereItStoresMovesTheStorePositionAndANamedOneIsFoundByItsRange()
+    {
+        const ulong At = RecordingCommandStreamHost.MemoryBase + 0x2_0000;
+        var host = new RecordingCommandStreamHost();
+        var queue = new CommandStreamQueue(host);
+        DeferredCommandThread producer = null!;
+        var moved = new List<(string Item, DeferredCommandThread.StoreSource Source)>();
+        var held = new List<(string Item, bool Over, bool Beside)>();
+        using var done = new ManualResetEventSlim();
+        producer = new DeferredCommandThread(queue, host.Memory, _ => { }, null, () => { }, false);
+        void Queue(string name, Action enqueue)
+        {
+            var position = producer.StorePosition;
+            enqueue();
+            moved.Add((name, producer.StorePosition == position ? DeferredCommandThread.StoreSource.None : producer.LastStoreSource));
+        }
+
+        void Named(string name, ulong address, Action<ulong> enqueue)
+        {
+            Queue(name, () => enqueue(address));
+            // A range of several pages, as a long called buffer has.
+            held.Add((name, producer.HoldsNamedStore(address - 0x2004, 0x2008), producer.HoldsNamedStore(address + 8, 0x40)));
+        }
+
+        Assert.True(queue.TryEnqueueControlBarrier(() =>
+        {
+            Queue("storeless draw", () => producer.EnqueueDeferred(new Draw(() => { }, Storeless: true), isDraw: true));
+            Queue("draw", () => producer.EnqueueDeferred(new Draw(() => { }, Storeless: false), isDraw: true));
+            Queue("dispatch", () => producer.EnqueueDeferredDispatch(new Draw(() => { }, Storeless: false), hasJob: false));
+            Queue("call", () => producer.Post(() => { }));
+            Queue("ordering", () => producer.PostOrdering(() => { }));
+            Queue("range without a size", () => producer.PostRange(() => { }, At, 0));
+            Named("copy", At, address => producer.PostRange(() => { }, address, 8, ungated: true));
+            Named("fill", At + 0x10000, address => producer.PostFill(() => { }, address, 8, 0));
+            Named("label", At + 0x20000, address => producer.PostLabel(() => { }, address, 8));
+            Named("write", At + 0x30000, address => producer.PostWrite(() => { }, address, new byte[8]));
+            Named("store", At + 0x40000, address => producer.PostOwnedWrite(address, new byte[8]));
+            producer.RunQueued();
+            held.Add(("after", producer.HoldsNamedStore(At - 0x1000, 0x50000), false));
+            done.Set();
+        }, () => { }));
+        producer.Start();
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() => { producer.RunBatch(long.MaxValue, 64, () => { }); return done.IsSet; }, TimeSpan.FromSeconds(10)));
+            producer.ThrowIfFailed();
+        }
+        finally
+        {
+            producer.Stop(() => producer.RunBatch(long.MaxValue, 64, () => { }));
+        }
+
+        const DeferredCommandThread.StoreSource None = DeferredCommandThread.StoreSource.None;
+        Assert.Equal(
+            [("storeless draw", None), ("draw", DeferredCommandThread.StoreSource.Draw), ("dispatch", DeferredCommandThread.StoreSource.Dispatch),
+                ("call", DeferredCommandThread.StoreSource.Call), ("ordering", None), ("range without a size", DeferredCommandThread.StoreSource.Call),
+                ("copy", None), ("fill", None), ("label", None), ("write", None), ("store", None)], moved);
+        Assert.Equal([("copy", true, false), ("fill", true, false), ("label", true, false), ("write", true, false), ("store", true, false), ("after", false, false)], held);
+    }
+
+    // An item before the position fails: the producer stops waiting and throws, instead of waiting for ever.
+    [Fact]
+    public void AFailureBeforeThePositionEndsTheWait()
+    {
+        var host = new RecordingCommandStreamHost();
+        var queue = new CommandStreamQueue(host);
+        DeferredCommandThread producer = null!;
+        using var done = new ManualResetEventSlim();
+        using var queued = new ManualResetEventSlim();
+        Exception? thrown = null;
+        producer = new DeferredCommandThread(queue, host.Memory, _ => { }, null, () => { }, false);
+        Assert.True(queue.TryEnqueueControlBarrier(() =>
+        {
+            producer.Post(() => throw new InvalidDataException("the item fails"));
+            producer.Post(() => { });
+            var position = producer.StorePosition;
+            queued.Set();
+            try { producer.WaitForPosition(position); }
+            catch (Exception exception) { thrown = exception; }
+            done.Set();
+        }, () => { }));
+        producer.Start();
+        try
+        {
+            Assert.True(queued.Wait(TimeSpan.FromSeconds(10)));
+            Assert.Throws<InvalidDataException>(() => producer.RunBatch(long.MaxValue, 64, () => { }));
+            Assert.True(done.Wait(TimeSpan.FromSeconds(10)));
+            Assert.IsType<InvalidDataException>(thrown?.InnerException);
+        }
+        finally
+        {
+            try { producer.Stop(() => { }); } catch (InvalidOperationException) { }
+        }
     }
 
     // A render host stops its command thread when it is disposed, whether or not its worker ever started it: Stop on a

@@ -29,9 +29,12 @@ public static partial class KernelMemoryCompatExports
         {
             set
             {
+                // Journalled after the change (GpuWriteReach): a RegionVersion read before it is older than the entry.
                 var key = new Entry(address, value);
+                MappedRegion? replaced = null;
                 if (_entries.TryGetValue(key, out var existing))
                 {
+                    replaced = existing.Region;
                     RemoveAllocationRange(existing.Region);
                     if (existing.Region.IsDirect)
                         _directMappings.Remove(existing.Region);
@@ -45,6 +48,9 @@ public static partial class KernelMemoryCompatExports
                     _allocationGaps.Set(address, value.Length);
                 else
                     _invalidRangeCount++;
+                if (replaced is { } old)
+                    NoteRegionChangeLocked(old);
+                NoteRegionChangeLocked(value);
             }
         }
 
@@ -82,13 +88,16 @@ public static partial class KernelMemoryCompatExports
 
         public void Remove(ulong address)
         {
-            if (TryGetValue(address, out var region))
+            var found = TryGetValue(address, out var region);
+            if (found)
             {
                 RemoveAllocationRange(region);
                 if (region.IsDirect)
                     _directMappings.Remove(region);
             }
             _entries.Remove(new Entry(address));
+            if (found)
+                NoteRegionChangeLocked(region);
         }
 
         public bool TryFindAvailableAddress(ulong start, ulong size, ulong alignment, out ulong address)
@@ -115,6 +124,7 @@ public static partial class KernelMemoryCompatExports
             _directMappings.Clear();
             _allocationGaps.Clear();
             _invalidRangeCount = 0;
+            NoteEveryRegionChangedLocked();
         }
     }
 }

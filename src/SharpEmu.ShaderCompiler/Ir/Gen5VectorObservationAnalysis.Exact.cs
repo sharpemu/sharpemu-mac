@@ -37,6 +37,39 @@ public static partial class Gen5VectorObservationAnalysis
         return true;
     }
 
+    /// <summary>
+    /// V_MOVRELS_B32: a move from the register M0 selects at run time, (S0 + M0) modulo the register file, into the one its
+    /// destination names. Each running lane reads its own copy of one of the registers <paramref name="offsets"/> (the M0
+    /// values, <see cref="Gen5MoveRelativeOffsets"/>) reach, or of any when they are not known, and all of those count
+    /// as read; the destination is replaced like any move's. <see cref="TryDescribe"/> refuses every relative move, and
+    /// with it the whole program. The forms with a relative destination write a register nothing names, and stay refused.
+    /// </summary>
+    internal static bool TryDescribeRelativeRead(Gen5ShaderInstruction instruction, uint[]? offsets, out Effect effect)
+    {
+        effect = default;
+        if (instruction.Opcode != "VMovrelsB32" || instruction.Control is Gen5DppControl or Gen5Dpp8Control ||
+            instruction.Sources is not [{ Kind: Gen5OperandKind.VectorRegister } source, ..] ||
+            instruction.Destinations is not [{ Kind: Gen5OperandKind.VectorRegister } destination, ..])
+        {
+            return false;
+        }
+
+        var reads = new VectorRegisterSet(UInt128.MaxValue, UInt128.MaxValue);
+        if (offsets is { Length: > 0 })
+        {
+            reads = default;
+            foreach (var offset in offsets)
+            {
+                reads = reads.With((source.Value + offset) & 255);
+            }
+        }
+
+        var written = default(VectorRegisterSet).With(destination.Value);
+        var whole = !KeepsPartOfDestination(instruction);
+        effect = new Effect(whole ? reads : reads.Union(written), default, written, whole ? written : default, DescribeExec(instruction));
+        return true;
+    }
+
     /// <summary>The registers an instruction reads in any lane and those it replaces whole in the lanes it runs, where
     /// <see cref="TryDescribeExact"/> names them rather than bounding them: what a backend's emitted text is checked
     /// against.</summary>
@@ -124,6 +157,13 @@ public static partial class Gen5VectorObservationAnalysis
     private static Effect ExactGlobalLoad(Gen5ShaderInstruction instruction, in Effect effect)
     {
         var reads = VectorSources(instruction);
+        if (instruction.Control is Gen5GlobalMemoryControl { AddThreadId: false } control && (control.UsesFlatAddress || control.ScalarAddress >= 125))
+        {
+            // Without an SADDR the address is a pair of VGPRs, of which the operand names the first (RDNA2 ISA 9.1). Left
+            // out, the backend's check found the second one read and gave up the exact analysis for the whole program.
+            reads = reads.Union(Range(control.VectorAddress, 2));
+        }
+
         return instruction.Opcode.Contains("D16", StringComparison.Ordinal)
             ? effect
             : effect with { Reads = reads, FullWrites = effect.Writes };

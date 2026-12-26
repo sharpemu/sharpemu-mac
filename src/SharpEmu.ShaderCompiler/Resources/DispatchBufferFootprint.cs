@@ -13,8 +13,10 @@ public static partial class DispatchBufferFootprint
         uint ThreadsX, uint ThreadsY, uint ThreadsZ, uint WaveSize, int ThreadIdCount,
         Gen5ComputeSystemRegisters Registers);
 
+    /// <param name="refinedReciprocal">V_RCP_IFLAG_F32 is what the translators emit for it (FloatResults), not any result
+    /// Vulkan's OpFDiv allows.</param>
     public static bool TryEvaluate(Gen5ShaderProgram program, IReadOnlyList<uint> userData, uint userDataBase,
-        Dispatch dispatch, IReadOnlySet<uint> accesses, out Dictionary<uint, Span> spans)
+        Dispatch dispatch, IReadOnlySet<uint> accesses, out Dictionary<uint, Span> spans, bool refinedReciprocal = false)
     {
         spans = [];
         if (program.IsFusedProgram || program.FunctionBufferAccesses.Count != 0 ||
@@ -111,7 +113,7 @@ public static partial class DispatchBufferFootprint
                     }
                     else if (instruction.Encoding is Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or Gen5ShaderEncoding.Vop3 or Gen5ShaderEncoding.Vopc)
                     {
-                        if (!Vector(state, instruction, next, Queue)) return false;
+                        if (!Vector(state, instruction, next, Queue, refinedReciprocal)) return false;
                     }
                     else return false;
                     state.Pc = next;
@@ -205,7 +207,7 @@ public static partial class DispatchBufferFootprint
         return true;
     }
 
-    private static bool Vector(State state, Gen5ShaderInstruction instruction, uint next, Action<State> queue)
+    private static bool Vector(State state, Gen5ShaderInstruction instruction, uint next, Action<State> queue, bool refinedReciprocal)
     {
         var opcode = instruction.Opcode;
         if (opcode.StartsWith("VCmp", StringComparison.Ordinal))
@@ -268,7 +270,7 @@ public static partial class DispatchBufferFootprint
             case "VLshlAddU32": result = Word.Binary("add", Word.Binary("shl", a, b), c); break;
             case "VLshlOrU32": result = Word.Binary("or", Word.Binary("shl", a, b), c); break;
             case "VCvtF32U32": case "VRcpIflagF32": case "VMulF32": case "VCvtU32F32":
-                if (!FloatResults(opcode, a, b, out var first, out var last)) return false;
+                if (!FloatResults(opcode, a, b, refinedReciprocal, out var first, out var last)) return false;
                 // Retain correlation through integer reciprocal/division sequences. An interval here would lose it.
                 for (var bits = first; bits < last; bits++)
                 {
@@ -292,7 +294,7 @@ public static partial class DispatchBufferFootprint
         return true;
     }
 
-    private static bool FloatResults(string opcode, Word a, Word b, out uint first, out uint last)
+    private static bool FloatResults(string opcode, Word a, Word b, bool refinedReciprocal, out uint first, out uint last)
     {
         first = last = 0;
         if (!a.Exact) return false;
@@ -319,7 +321,13 @@ public static partial class DispatchBufferFootprint
             if (left < Math.ScaleB(1, -126) || left > Math.ScaleB(1, 126)) return false;
             exact = 1d / left;
             // Vulkan OpFDiv permits 2.5 ULP. Eight adjacent representations also cover a binade boundary.
-            radius = 8;
+            // Both translators follow the division with one fma Newton step (Gen5MslTranslator.EmitIntegerReciprocal,
+            // Gen5SpirvTranslator's V_RCP_IFLAG_F32), which squares its relative error d: the step rounds (1/x)(1 - d^2),
+            // and d^2 < 2^-40. A power of two has an exact reciprocal, far nearer than any other value, so the result is
+            // that one; any other reciprocal comes out as one of the two values around it. The eight steps let the estimate
+            // of an integer division by a power of two pass the true quotient, which its unsigned corrections turn into a
+            // wild index: a merge sort's pass over a stride of 4 was refused for it, and its count read from memory.
+            radius = !refinedReciprocal ? 8u : BitConverter.SingleToUInt32Bits(left) << 9 == 0 ? 0u : 1u;
         }
         else
         {

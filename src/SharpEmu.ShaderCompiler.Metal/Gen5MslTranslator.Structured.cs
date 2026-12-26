@@ -89,6 +89,9 @@ public static partial class Gen5MslTranslator
         /// place that jumps to it.</summary>
         private const int MaxDuplicatedLatchChars = 2048;
 
+        // SHARPEMU_MSL_STRUCTURE_REPORT: the shape of the block a region re-entered, for the failure line.
+        private string _reentryDetail = string.Empty;
+
         /// <summary>Assembles the structured body, first exactly as before and then, if
         /// that fails, once more with two relaxations for loop bodies that continue from
         /// several places. Persistent-thread kernels (UE5's Nanite culling) have that
@@ -319,6 +322,7 @@ public static partial class Gen5MslTranslator
             }
 
             _structureEmitted = new bool[count];
+            _tailRegionBudget = Math.Max(MinTailRegionBudget, _blockText.Take(count).Sum(static block => (long)block.Length));
             _regionDepth = 0;
             _structureFailed = false;
             _structuredUsesSteps = false;
@@ -439,6 +443,38 @@ public static partial class Gen5MslTranslator
                     AppendIndented(text, "}", indent);
                     node = _blockTerminators[node].TrueTarget;
                     continue;
+                }
+
+                if (!atHeader && _structureEmitted[node] && TryCollectTailRegion(node, follow, out var tailRegion))
+                {
+                    // A shared tail of several blocks (one title's compute shaders: one arm of a branch jumps into
+                    // the middle of the other, and both run the same conditional tail to the join) is emitted again here,
+                    // as a scope of its own, instead of failing the whole shader back to the dispatcher. Node splitting:
+                    // the copy runs exactly the blocks and branches the original does.
+                    var wasEmitted = new bool[tailRegion.Count];
+                    for (var index = 0; index < tailRegion.Count; index++)
+                    {
+                        wasEmitted[index] = _structureEmitted[tailRegion[index]];
+                        _structureEmitted[tailRegion[index]] = false;
+                    }
+
+                    AppendIndented(text, Gen5MslDump.Enabled ? $"{{ // tail region {node}" : "{", indent);
+                    var tailFell = EmitRegion(text, node, follow, indent + 1);
+                    AppendIndented(text, "}", indent);
+                    for (var index = 0; index < tailRegion.Count; index++)
+                    {
+                        _structureEmitted[tailRegion[index]] |= wasEmitted[index];
+                    }
+
+                    return !_structureFailed && tailFell;
+                }
+
+                if (!atHeader && _structureEmitted[node] && StructureReport)
+                {
+                    var term = _blockTerminators[node];
+                    _reentryDetail = $" [len={_blockText[node].Length} term={term.Kind} true={term.TrueTarget} " +
+                        $"false={term.FalseTarget} follow={follow} loop_header={_loopsByHeader.ContainsKey(node)} " +
+                        $"loop_boundary={EnclosesLoopBoundary(node)}]";
                 }
 
                 if (!atHeader && !TryEnterBlock(text, node, indent))
@@ -744,7 +780,7 @@ public static partial class Gen5MslTranslator
 
             if (_structureEmitted[node])
             {
-                FailStructure($"edge back into an emitted region: block {node}");
+                FailStructure($"edge back into an emitted region: block {node}{_reentryDetail}");
                 return false;
             }
 
@@ -779,9 +815,18 @@ public static partial class Gen5MslTranslator
                 counter = "steps";
             }
 
-            AppendIndented(text, $"if (++{counter} >= {MaxDispatcherSteps}u)", indent);
+            AppendIndented(text, $"if ({StepCapCondition(counter, MaxDispatcherSteps)})", indent);
             AppendIndented(text, "{", indent);
-            AppendIndented(text, StepCapReportCode, indent + 1);
+            AppendIndented(text, StepCapReportFor(counter, MaxDispatcherSteps), indent + 1);
+            if (StepCapProbesThisProgram && _options.PerLoopStepCounters)
+            {
+                // Under a step-cap probe the last probe word names the capped loop: its header block, the N of its
+                // sharpemu_loop_steps_N counter.
+                AppendIndented(text,
+                    $"if ({ResourcesName}.{Gen5MslArgumentLayout.StepReportName} != nullptr) {{ atomic_store_explicit({ResourcesName}.{Gen5MslArgumentLayout.StepReportName} + 7, {_openLoops[^1].Header}u, memory_order_relaxed); }}",
+                    indent + 1);
+            }
+
             AppendExit(text, indent + 1);
             AppendIndented(text, "}", indent);
         }
@@ -878,6 +923,82 @@ public static partial class Gen5MslTranslator
             var terminator = _blockTerminators[node];
             return (terminator.Kind == TerminatorKind.Jump || terminator.TrueTarget == terminator.FalseTarget) &&
                 terminator.TrueTarget == follow;
+        }
+
+        // SHARPEMU_MSL_TAIL_REGIONS=0 keeps a re-entered multi-block tail on the dispatcher (TryCollectTailRegion).
+        private static readonly bool TailRegions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_TAIL_REGIONS") != "0";
+        private const int MaxTailRegionBlocks = 64;
+        private const int MaxTailRegionChars = 65536;
+
+        // What the copies of one program may add up to: its own size again, or this much for a small one. A copy can hold
+        // blocks that are copied again inside it: a ladder of branches that only meet at the end doubles with every rung.
+        private const int MinTailRegionBudget = 4 * MaxTailRegionChars;
+        private long _tailRegionBudget;
+
+        /// <summary>Whether the blocks from <paramref name="node"/> up to <paramref name="follow"/> may be emitted again
+        /// where a second region reaches them (the retry only): every path from it reaches the follow or the program's
+        /// end through at most <see cref="MaxTailRegionBlocks"/> blocks of <see cref="MaxTailRegionChars"/> text, none
+        /// of them a loop header, a loop boundary or a mesh barrier, so the copy is acyclic and runs the same blocks.
+        /// <paramref name="region"/> lists them, and their text is taken off what the program's copies may still add.</summary>
+        private bool TryCollectTailRegion(int node, int follow, out List<int> region)
+        {
+            region = [];
+            if (!_relaxedStructure || !TailRegions || node < 0 || node == follow)
+            {
+                return false;
+            }
+
+            var seen = new HashSet<int>();
+            var stack = new Stack<int>();
+            stack.Push(node);
+            var chars = 0;
+            while (stack.Count != 0)
+            {
+                var current = stack.Pop();
+                if (current == follow || current == ExitTarget || current < 0 || !seen.Add(current))
+                {
+                    continue;
+                }
+
+                if (_loopsByHeader.ContainsKey(current) || EnclosesLoopBoundary(current) ||
+                    _meshBarrierBlocks is { } barrierBlocks && barrierBlocks[current] ||
+                    _openLoops.Count != 0 && current == _openLoops[^1].Header)
+                {
+                    return false;
+                }
+
+                chars += _blockText[current].Length;
+                if (seen.Count > MaxTailRegionBlocks || chars > MaxTailRegionChars)
+                {
+                    return false;
+                }
+
+                region.Add(current);
+                var terminator = _blockTerminators[current];
+                stack.Push(terminator.TrueTarget);
+                if (terminator.Kind != TerminatorKind.Jump && terminator.FalseTarget != terminator.TrueTarget)
+                {
+                    stack.Push(terminator.FalseTarget);
+                }
+            }
+
+            // Acyclic: a block reached again from inside the region would be a back edge the copy cannot express.
+            foreach (var block in region)
+            {
+                var terminator = _blockTerminators[block];
+                if (terminator.TrueTarget == node || terminator.FalseTarget == node && terminator.Kind != TerminatorKind.Jump)
+                {
+                    return false;
+                }
+            }
+
+            if (region.Count == 0 || chars > _tailRegionBudget)
+            {
+                return false;
+            }
+
+            _tailRegionBudget -= Math.Max(chars, 1);
+            return true;
         }
 
         /// <summary>The blocks of the innermost open loop's body that <paramref name="start"/>

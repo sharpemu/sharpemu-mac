@@ -19,7 +19,27 @@ public sealed class DeviceRecordCountPlan
         public uint[] UserData { get; } = userData;
         public DispatchBufferFootprint.Dispatch Dispatch { get; } = dispatch;
         public Dictionary<uint, DispatchBufferFootprint.Span>? Spans { get; set; }
+        // Proved only with the reciprocal the translators emit (DispatchBufferFootprint.TryEvaluate, refinedReciprocal).
+        public bool Refined { get; set; }
+        public Dictionary<uint, DispatchBufferFootprint.Span>? Served => Refined && !RefinedReciprocal ? null : Spans;
     }
+
+    /// <summary>
+    /// SHARPEMU_DEVICE_COUNT_REFINED_RECIPROCAL=0 bounds a dispatch only where the proof holds for any reciprocal Vulkan
+    /// allows, and reads the record count from memory for the others, as before. A live switch: both proofs are kept apart
+    /// and the materialization cache asks again at every use (MaterializationRevision).
+    /// </summary>
+    internal static bool RefinedReciprocal => t_refinedOverride ?? SharpEmu.HLE.Diagnostics.LiveSwitches.DeviceCountRefinedReciprocal.Value != 0;
+    // Tests: the calling thread's answer.
+    [ThreadStatic] internal static bool? t_refinedOverride;
+
+    private static long _bounded, _boundedRefined, _countReads, _refusedProofs;
+
+    /// <summary>Evaluations whose ranges a proof bounded (and of them, with the refined reciprocal only), those that read the
+    /// record counts from memory instead, and proofs refused since the last call.</summary>
+    public static string TakeCounters() =>
+        $" record_counts=(bounded={Interlocked.Exchange(ref _bounded, 0)},refined={Interlocked.Exchange(ref _boundedRefined, 0)}," +
+        $"read={Interlocked.Exchange(ref _countReads, 0)},refused_proofs={Interlocked.Exchange(ref _refusedProofs, 0)})";
     private readonly ProofEntry?[] _proofs = new ProofEntry[32];
     private uint[] _inputWords = [];
     private long _proofRevision;
@@ -35,7 +55,7 @@ public sealed class DeviceRecordCountPlan
             {
                 foreach (var entry in _proofs)
                 {
-                    if (entry?.Spans is not { } spans || entry.Dispatch != dispatch ||
+                    if (entry?.Served is not { } spans || entry.Dispatch != dispatch ||
                         entry.UserData.Length != inputs.UserData.Count) continue;
                     var matches = true;
                     for (var index = 0; index < entry.UserData.Length; index++)
@@ -119,6 +139,7 @@ public sealed class DeviceRecordCountPlan
     internal DeviceAddressRange[] Append(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, DeviceAddressRange[] ordinary)
     {
         Dictionary<uint, DispatchBufferFootprint.Span>? spans = null;
+        var refined = false;
         if (inputs.ComputeState is { HasPartialWorkgroups: false, DeviceCountProof: true, Dispatch: { } dispatch })
         {
             // Indexing marks every input in the materialization cache's dependency recorder, even on a proof-cache hit.
@@ -162,12 +183,15 @@ public sealed class DeviceRecordCountPlan
                         Interlocked.Increment(ref _proofRevision);
                     }
                 }
-                spans = cached.Spans;
+                spans = cached.Served;
+                refined = cached.Refined;
             }
         }
         // Use one eligibility state for all selected ranges. Materialization-cache hits check it too,
         // including unmap/remap changes after an immutable mathematical proof was published.
         if (spans is not null && !Mapped(spans, inputs)) spans = null;
+        Interlocked.Increment(ref spans is null ? ref _countReads : ref _bounded);
+        if (spans is not null && refined) Interlocked.Increment(ref _boundedRefined);
         var result = new List<DeviceAddressRange>(ordinary);
         using var scratch = RuntimeEvaluationScratch.Rent();
         var evaluator = new RuntimeValueEvaluator(scratch, plan, inputs);
@@ -211,9 +235,13 @@ public sealed class DeviceRecordCountPlan
     {
         var proved = DispatchBufferFootprint.TryEvaluate(program, pending.UserData, userDataBase,
             pending.Dispatch, _pcs, out var spans);
+        var refined = !proved && DispatchBufferFootprint.TryEvaluate(program, pending.UserData, userDataBase,
+            pending.Dispatch, _pcs, out spans, refinedReciprocal: true);
         lock (_gate)
         {
-            if (!proved || !_proofs.Contains(pending)) return;
+            if (!proved && !refined) Interlocked.Increment(ref _refusedProofs);
+            if ((!proved && !refined) || !_proofs.Contains(pending)) return;
+            pending.Refined = refined;
             pending.Spans = spans;
             // Previously cached exact-count snapshots must discover the new proof on their next use.
             Interlocked.Increment(ref _proofRevision);

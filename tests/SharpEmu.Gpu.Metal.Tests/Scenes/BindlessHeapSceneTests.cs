@@ -93,12 +93,13 @@ public sealed partial class BindlessHeapSceneTests(ITestOutputHelper output) : S
         return [(colour & 0xFF) / 255f, ((colour >> 8) & 0xFF) / 255f, ((colour >> 16) & 0xFF) / 255f, (colour >> 24) / 255f];
     }
 
-    private static Heap Build(SceneRig rig, int textures, int records, int tableRecords)
+    private static Heap Build(SceneRig rig, int textures, int records, int tableRecords, bool ownPage = false)
     {
         var heap = new Heap
         {
             Block = rig.Memory.Allocate(0x100),
-            Table = rig.Memory.Allocate((ulong)tableRecords * RecordBytes),
+            // Apart from everything else a scene writes, for one that counts the writes to the table's page.
+            Table = ownPage ? rig.Memory.Allocate(0x4000, 0x4000) : rig.Memory.Allocate((ulong)tableRecords * RecordBytes),
             Output = rig.Memory.Allocate(KeyOffset + Lanes * 4),
             Textures = new ulong[textures],
         };
@@ -255,6 +256,9 @@ public sealed partial class BindlessHeapSceneTests(ITestOutputHelper output) : S
         using var rig = CreateRig();
         if (rig is null) return;
         rig.Host.HeapBulkReadsOverride = bulkReads;
+        // The entries' own compare, which one compare for them and the record scan leaves out
+        // (BindlessHeapSceneTests.Upkeep.cs).
+        rig.Host.HeapOneCompareEnabled = false;
         // Records resolve when their marks come back, which tells the two sets apart (HeapEagerSceneTests has the eager ones).
         rig.Host.HeapEagerEnabled = false;
         const int textures = 4;

@@ -46,6 +46,10 @@ public readonly record struct BufferResourceInfo(
 public readonly record struct ImageResourceInfo(ImageResourceClass Class, bool Written, bool OwnPixel = false);
 
 // The immutable part of a compiled program the executor and the hosts read.
+/// <summary>A record table read through bound buffer <see cref="BufferIndex"/>: a V# at <see cref="FirstImmediate"/> in each
+/// <see cref="RecordStride"/>-byte record (ShaderProgramInfo.RecordTableSources).</summary>
+public readonly record struct RecordTableSource(int BufferIndex, uint RecordStride, long FirstImmediate);
+
 public class ShaderProgramInfo
 {
     public const int NoScalarRegister = -1;
@@ -89,7 +93,42 @@ public class ShaderProgramInfo
     public Pipelines.BoundedCopy? BoundedCopy { get; init; }
     public Pipelines.HtileMaskedFill? HtileMaskedFill { get; init; }
     public bool StoresUniformValues { get; init; }
+
+    /// <summary>
+    /// The image arrays the program reads each of its heap views through (a bit per BindlessHeap image slot), in the order of
+    /// the snapshot's heaps: a texture of another array cannot reach it. Null when it reads no image from the heap.
+    /// </summary>
+    public uint[]? HeapImageArrays { get; init; }
+
     public BufferResourceInfo[] Buffers { get; init; } = [];
+
+    /// <summary>
+    /// The record tables the program's device-descriptor stores take their V#s from, when every one of its device-descriptor
+    /// tables is such a table read through a buffer the program binds: per table that buffer's index (in <see cref="Buffers"/>
+    /// and the snapshot's), the record stride and the V#'s byte offset in a record. The buffers the records describe are
+    /// then all those stores can reach (the Metal host's record-table reach). Null otherwise.
+    /// </summary>
+    public RecordTableSource[]? RecordTableSources { get; init; }
+
+    /// <summary>
+    /// How many of the snapshot's device-address ranges are the plan's address handles: an unplanned written range past
+    /// them is the one a device-descriptor table that could not be evaluated adds (DeviceAddressRangePlanner.Evaluate).
+    /// -1 when unknown.
+    /// </summary>
+    public int DeviceAddressHandleCount { get; init; } = -1;
+
+    /// <summary>
+    /// Every device-memory store of the program goes through a device-descriptor table the planner evaluates for each
+    /// dispatch (no address handle is written, no store has another V# source, no shader call can reach unseen code). Its
+    /// stores then land only in the buffers the evaluated tables add as written ranges; a dispatch whose tables add none
+    /// (every V# null or empty: the hardware drops those stores) writes no guest memory, though the program writes device
+    /// addresses (ShaderProgramCache.DeviceWritesOnlyThroughTables).
+    /// </summary>
+    public bool DeviceWritesOnlyThroughTables { get; init; }
+
+    // Whether no permutation of the program can store in guest memory (ShaderProgramCache.StoresNoGuestMemory); false when
+    // unknown. Internal, so not a part of the permutation's name (GraphicsPrewarmList).
+    internal bool StoresNoGuestMemory { get; init; }
 
     // Whether any buffer is written (BufferResourceInfo.Written), found once: the executor asks
     // several times a draw, and most programs write none.
@@ -129,6 +168,42 @@ public class ShaderProgramInfo
     }
 
     private int _writesAnyStorageImage;
+
+    /// <summary>
+    /// Whether the host knows a dispatch of the program by what it does and may do, or note, it without running it: a fill, a
+    /// copy, a clear. A method, so not a part of the permutation's name (GraphicsPrewarmList).
+    /// </summary>
+    public bool MayRunOnHost() =>
+        ConstantStoreValue is not null || ConstantFill is not null || BoundedFill is not null || ImageFill is not null ||
+        BoundedCopy is not null || HtileMaskShader is not null || HtileMaskedFill is not null;
+
+    // Whether the program reads buffers through V#s it loads itself (MemoryAccess.DeviceDescriptor), which no snapshot names;
+    // found once. Internal, so not a part of the permutation's name (GraphicsPrewarmList).
+    internal bool LoadsThroughOwnDescriptors
+    {
+        get
+        {
+            var known = Volatile.Read(ref _loadsThroughOwnDescriptors);
+            if (known == 0)
+            {
+                known = 1;
+                for (var index = 0; Plan is { } plan && index < plan.Memory.Count; index++)
+                {
+                    if (plan.Memory[index].DeviceDescriptor)
+                    {
+                        known = 2;
+                        break;
+                    }
+                }
+
+                Volatile.Write(ref _loadsThroughOwnDescriptors, known);
+            }
+
+            return known == 2;
+        }
+    }
+
+    private int _loadsThroughOwnDescriptors;
 
     public int SamplerCount { get; init; }
     public uint WaveSize { get; init; } = 64;

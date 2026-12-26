@@ -416,6 +416,48 @@ public sealed class KernelMemoryValidationTests
         if (!GuestVaHole.SkipsSearch) return;
         // A search does not stop in the room that a native process leaves its own heaps either.
         Assert.Equal(overlaps || (address >= GuestVaHole.End && address < GuestVaHole.SearchEnd) ? GuestVaHole.SearchEnd : address,
-            GuestVaHole.SkipForSearch(address, length));
+            GuestVaHole.SkipForSearch(address, length, avoidShadow: false));
+    }
+
+    /// <summary>
+    /// A title's first AMM call reserves the area at its fixed address, which would replace what the kernel had placed
+    /// there. A native process begins its placements at that very address.
+    /// </summary>
+    [Fact]
+    public void KernelChosenPlacementsLeaveTheAmmAreasFreeWhereTheyWouldBeginInThem()
+    {
+        const ulong AreaStart = 0x80_0000_0000, AreasEnd = 0xC8_0000_0000;
+        using var test = new BackedKernelMemory();
+        GuestVaHole.SkipsSearchOverride = true;
+        GuestVaHole.RelocatesOverride = false;
+        GuestVaHole.AvoidsAmmAreaOverride = true;
+        KernelMemoryCompatExports.Gen5LowPlacementOverride = false;
+        try
+        {
+            Assert.Equal(AreasEnd, GuestVaHole.SkipForSearch(AreaStart, 0x4000));
+            Assert.Equal(AreasEnd, GuestVaHole.SkipForSearch(AreasEnd - 0x4000, 0x4000));
+            Assert.Equal(AreasEnd, GuestVaHole.SkipForSearch(AreasEnd, 0x4000));
+            // With no other room a search may use them after all.
+            Assert.Equal(AreaStart, GuestVaHole.SkipForSearch(AreaStart, 0x4000, avoidShadow: false));
+
+            Assert.True(test.Context.TryWriteUInt64(test.Output, 0));
+            test.Context[CpuRegister.Rdi] = test.Output;
+            test.Context[CpuRegister.Rsi] = 0x8000;
+            test.Context[CpuRegister.Rdx] = 0;
+            test.Context[CpuRegister.Rcx] = 0;
+            Assert.Equal(0, KernelRuntimeCompatExports.KernelReserveVirtualRange(test.Context));
+            Assert.True(test.Context.TryReadUInt64(test.Output, out var address));
+            Assert.True(address + 0x8000 <= AreaStart || address >= AreasEnd, $"0x{address:X}");
+
+            GuestVaHole.AvoidsAmmAreaOverride = false;
+            Assert.Equal(AreaStart, GuestVaHole.SkipForSearch(AreaStart, 0x4000));
+        }
+        finally
+        {
+            KernelMemoryCompatExports.Gen5LowPlacementOverride = null;
+            GuestVaHole.AvoidsAmmAreaOverride = null;
+            GuestVaHole.RelocatesOverride = null;
+            GuestVaHole.SkipsSearchOverride = null;
+        }
     }
 }

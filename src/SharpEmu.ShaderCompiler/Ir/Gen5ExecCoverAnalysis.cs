@@ -24,8 +24,16 @@ internal sealed class Gen5ExecCoverAnalysis
     private readonly Dictionary<uint, int> _masks;
     private readonly int _exec;
 
-    private Gen5ExecCoverAnalysis(ulong[]?[] states, Dictionary<uint, int> masks)
+    // A mask is one SGPR (a 32-lane wave), so a write of the next one leaves it alone.
+    private readonly bool _singleMasks;
+
+    // A compare writes no more than that one either (Gen5ExecFullAnalysis singleMasks).
+    private readonly bool _singleWrites;
+
+    private Gen5ExecCoverAnalysis(ulong[]?[] states, Dictionary<uint, int> masks, bool singleMasks, bool singleWrites)
     {
+        _singleMasks = singleMasks;
+        _singleWrites = singleWrites;
         _states = states;
         _masks = masks;
         _exec = masks.Count;
@@ -37,15 +45,16 @@ internal sealed class Gen5ExecCoverAnalysis
         _states[index] is { } state && _masks.TryGetValue(sgpr, out var mask) && ((state[mask] >> _exec) & 1) != 0;
 
     /// <summary>Null when the program restores EXEC from no mask, or from more than the relation holds.</summary>
-    public static Gen5ExecCoverAnalysis? Analyze(IReadOnlyList<Gen5ShaderInstruction> instructions, int[][] successors, bool wave32)
+    public static Gen5ExecCoverAnalysis? Analyze(IReadOnlyList<Gen5ShaderInstruction> instructions, int[][] successors, bool wave32,
+        bool singleMasks = false, bool singleWrites = false)
     {
-        var masks = RestoredMasks(instructions, wave32);
+        var masks = RestoredMasks(instructions, wave32, singleMasks);
         if (masks.Count is 0 or > MaxMasks)
         {
             return null;
         }
 
-        var analysis = new Gen5ExecCoverAnalysis(new ulong[instructions.Count][], masks);
+        var analysis = new Gen5ExecCoverAnalysis(new ulong[instructions.Count][], masks, singleMasks, singleWrites);
         var entry = new ulong[masks.Count + 1];
         for (var index = 0; index < entry.Length; index++)
         {
@@ -83,7 +92,7 @@ internal sealed class Gen5ExecCoverAnalysis
     }
 
     // The masks EXEC is written from, and those their values are made of.
-    private static Dictionary<uint, int> RestoredMasks(IReadOnlyList<Gen5ShaderInstruction> instructions, bool wave32)
+    private static Dictionary<uint, int> RestoredMasks(IReadOnlyList<Gen5ShaderInstruction> instructions, bool wave32, bool singleMasks)
     {
         var masks = new Dictionary<uint, int>();
         bool Add(Gen5MaskOperand operand) =>
@@ -97,9 +106,9 @@ internal sealed class Gen5ExecCoverAnalysis
             {
                 if (instruction.Opcode.Contains("Saveexec", StringComparison.Ordinal))
                 {
-                    grown |= instruction.Sources.Count > 0 && Add(Gen5MaskOp.Operand(instruction.Sources[0]));
+                    grown |= instruction.Sources.Count > 0 && Add(Gen5MaskOp.Operand(instruction.Sources[0], singleMasks));
                 }
-                else if (Gen5MaskOp.TryDecode(instruction, wave32, out var operation) &&
+                else if (Gen5MaskOp.TryDecode(instruction, wave32, out var operation, singleMasks) &&
                     (operation.Destination.Kind == Gen5MaskOperandKind.Exec ||
                         (operation.Destination.Kind == Gen5MaskOperandKind.Sgpr && masks.ContainsKey(operation.Destination.Sgpr))))
                 {
@@ -130,13 +139,13 @@ internal sealed class Gen5ExecCoverAnalysis
     private ulong[] Step(Gen5ShaderInstruction instruction, ulong[] state, bool wave32)
     {
         var opcode = instruction.Opcode;
-        var written = Gen5LaneObservationAnalysis.ScalarWrites(instruction);
+        var written = Gen5LaneObservationAnalysis.ScalarWrites(instruction, _singleWrites);
         if (opcode.Contains("Saveexec", StringComparison.Ordinal) || opcode.Contains("Wrexec", StringComparison.Ordinal))
         {
             return StepSaveExec(instruction, state, written, wave32);
         }
 
-        if (Gen5MaskOp.TryDecode(instruction, wave32, out var operation) && operation.Destination.Kind != Gen5MaskOperandKind.Unknown)
+        if (Gen5MaskOp.TryDecode(instruction, wave32, out var operation, _singleMasks) && operation.Destination.Kind != Gen5MaskOperandKind.Unknown)
         {
             var next = Forget(state, written, except: operation.Destination.Kind == Gen5MaskOperandKind.Sgpr ? operation.Destination.Sgpr : null);
             var target = IndexOf(operation.Destination);
@@ -152,10 +161,10 @@ internal sealed class Gen5ExecCoverAnalysis
     {
         var opcode = instruction.Opcode;
         var fullWidth = opcode.EndsWith(wave32 ? "B32" : "B64", StringComparison.Ordinal);
-        var source = instruction.Sources.Count > 0 ? Of(state, Gen5MaskOp.Operand(instruction.Sources[0])) : default;
+        var source = instruction.Sources.Count > 0 ? Of(state, Gen5MaskOp.Operand(instruction.Sources[0], _singleMasks)) : default;
         var exec = Of(state, new Gen5MaskOperand(Gen5MaskOperandKind.Exec));
         var saved = fullWidth && opcode.Contains("Saveexec", StringComparison.Ordinal) && instruction.Destinations.Count > 0
-            ? Gen5MaskOp.Operand(instruction.Destinations[0])
+            ? Gen5MaskOp.Operand(instruction.Destinations[0], _singleMasks)
             : default;
         var next = Forget(state, written, except: saved.Kind == Gen5MaskOperandKind.Sgpr ? saved.Sgpr : null);
         var savedIndex = IndexOf(saved);
@@ -165,7 +174,7 @@ internal sealed class Gen5ExecCoverAnalysis
 
             // EXEC's old value, and S0 where the destination overwrote it, are now also below the saved copy.
             exec = new Relation(exec.Above | (1ul << savedIndex), exec.Below | (1ul << savedIndex));
-            var reused = instruction.Sources.Count > 0 && Gen5MaskOp.Operand(instruction.Sources[0]) == saved;
+            var reused = instruction.Sources.Count > 0 && Gen5MaskOp.Operand(instruction.Sources[0], _singleMasks) == saved;
             source = reused
                 ? new Relation(source.Above & ~(1ul << savedIndex), source.Below & ~(1ul << savedIndex))
                 : new Relation(
@@ -249,7 +258,7 @@ internal sealed class Gen5ExecCoverAnalysis
 
         foreach (var (sgpr, index) in _masks)
         {
-            if (sgpr != except && (written & (UInt128.One << (int)sgpr | UInt128.One << (int)(sgpr + 1))) != UInt128.Zero)
+            if (sgpr != except && (written & (UInt128.One << (int)sgpr | (_singleMasks ? UInt128.Zero : UInt128.One << (int)(sgpr + 1)))) != UInt128.Zero)
             {
                 state = Assign(state, index, Gen5MaskOpKind.Copy, default, default);
             }

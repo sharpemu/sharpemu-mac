@@ -79,29 +79,16 @@ public static partial class Gen5MslTranslator
 
                 if (TryGetImageElementCases(instruction, image, out var selector, out var elements, out error))
                 {
-                    if (TryIndexImageCandidates(instruction, selector, elements))
+                    if (!TryGroupImageCandidates(instruction, elements, out var groups))
                     {
-                        var indexed =
-                            TryResolveLayoutImage(instruction, image, out texture, out samplerName, out imageClass, out dstSelect, out mipLevel, out compareFunction, out packedFormat, out samplerInfo, out error, out resourceIndex, elements[0]) &&
-                            EmitImageOperation(instruction, image, texture, samplerName, imageClass, dstSelect, mipLevel, compareFunction, packedFormat, samplerInfo, resourceIndex, out error);
-                        _indexedImageElement = null;
-                        _indexedImageResource = null;
-                        _indexedStoreWidthSlot = null;
-                        return indexed;
+                        return TryEmitImageCases(instruction, image, selector, elements, Enumerable.Range(0, elements.Count), out error);
                     }
 
-                    // One case per descriptor over a constant element, like a switch on the selector.
-                    for (var index = 0; index < elements.Count; index++)
+                    foreach (var group in groups)
                     {
-                        Line($"if ({selector} == {index}u)");
-                        Line("{");
-                        _indent++;
-                        var emitted =
-                            TryResolveLayoutImage(instruction, image, out texture, out samplerName, out imageClass, out dstSelect, out mipLevel, out compareFunction, out packedFormat, out samplerInfo, out error, out resourceIndex, elements[index]) &&
-                            EmitImageOperation(instruction, image, texture, samplerName, imageClass, dstSelect, mipLevel, compareFunction, packedFormat, samplerInfo, resourceIndex, out error);
-                        _indent--;
-                        Line("}");
-                        if (!emitted)
+                        if (!(group.Indexed
+                                ? TryEmitImageCandidateGroup(instruction, image, selector, elements, group, out error)
+                                : TryEmitImageCases(instruction, image, selector, elements, group.Members, out error)))
                         {
                             return false;
                         }
@@ -132,6 +119,34 @@ public static partial class Gen5MslTranslator
             }
 
             return EmitImageOperation(instruction, image, texture, samplerName, imageClass, dstSelect, mipLevel, compareFunction, packedFormat, samplerInfo, resourceIndex, out error);
+        }
+
+        // One case per descriptor over a constant element, like a switch on the selector.
+        private bool TryEmitImageCases(
+            Gen5ShaderInstruction instruction, Gen5ImageControl image, string selector,
+            IReadOnlyList<(uint Resource, uint Element)> elements, IEnumerable<int> cases, out string error)
+        {
+            error = string.Empty;
+            foreach (var index in cases)
+            {
+                Line($"if ({selector} == {index}u)");
+                Line("{");
+                _indent++;
+                var emitted =
+                    TryResolveLayoutImage(instruction, image, out var texture, out var samplerName, out var imageClass, out var dstSelect,
+                        out var mipLevel, out var compareFunction, out var packedFormat, out var samplerInfo, out error, out var resourceIndex,
+                        elements[index]) &&
+                    EmitImageOperation(instruction, image, texture, samplerName, imageClass, dstSelect, mipLevel, compareFunction, packedFormat,
+                        samplerInfo, resourceIndex, out error);
+                _indent--;
+                Line("}");
+                if (!emitted)
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         // One image operation over a resolved texture; its results are register writes.
@@ -1264,10 +1279,9 @@ public static partial class Gen5MslTranslator
             {
                 field = "sharpemu_out.sharpemu_position";
             }
-            else if (export.Target is >= 32 and < 64 &&
-                     _vertexOutputs.Contains(export.Target - 32))
+            else if (export.Target is >= 32 and < 64 && ParameterExportField(export.Target - 32) is { } parameter)
             {
-                field = $"sharpemu_out.param{export.Target - 32}";
+                field = parameter;
             }
             else
             {
@@ -1426,7 +1440,7 @@ public static partial class Gen5MslTranslator
             var destination = instruction.Destinations[0].Value;
             var sharesVertices = _perVertexSourcedAttributes.TryGetValue(interpolation.Attribute, out var flatSource);
             if (_defaultPixelAttributes.Contains(interpolation.Attribute) ||
-                _perVertexAttributes.Contains(interpolation.Attribute) || IsFlatPackedAttribute(interpolation.Attribute) ||
+                _perVertexAttributes.Contains(interpolation.Attribute) || IsFlatHalfAttribute(interpolation.Attribute) ||
                 (sharesVertices && !flatSource))
             {
                 return TryEmitInterpolationParameter(instruction, interpolation, destination, out error);
@@ -1438,8 +1452,13 @@ public static partial class Gen5MslTranslator
                 : $"{PixelInputField(interpolation.Attribute)}[{interpolation.Channel}]";
             if (IsManuallyInterpolated(interpolation.Attribute))
             {
-                // Only feeds a hand interpolation whose result the host's replaces.
-                StoreVector(destination, AsUInt(channel));
+                // Only feeds a hand interpolation whose result the host's replaces. That of V_INTERP_P2_F16 goes beside
+                // the register's other half, which stays as it is.
+                if (instruction.Opcode != "VInterpP2F16")
+                {
+                    StoreVector(destination, IsUnreadInput(interpolation.Attribute) ? "0u" : AsUInt(channel));
+                }
+
                 return true;
             }
 

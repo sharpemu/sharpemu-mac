@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Text.RegularExpressions;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
 using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
@@ -15,8 +16,16 @@ public sealed class ReadProofModeCollection;
 // current without reading a word one by one while every word compares equal; evaluated in full when one changed, is
 // owned, an unreadable one turned readable, or the proof is refused; verify stops on a wrong proof.
 [Collection(nameof(ReadProofModeCollection))]
-public sealed class ReadProofTests
+public sealed class ReadProofTests : IDisposable
 {
+    // These take a proof from a snapshot just materialized: every materialization records one (ReadProofDemandTests has the
+    // default).
+    private readonly int _onDemand = LiveSwitches.ReadProofOnDemand.Value;
+
+    public ReadProofTests() => LiveSwitches.ReadProofOnDemand.SetNow(0);
+
+    public void Dispose() => LiveSwitches.ReadProofOnDemand.SetNow(_onDemand);
+
     // s[0:1] points at a V# the program loads into s[4:7] and reads through: the V# words are the proof's block.
     private static ShaderResourcePlan PointerPlan()
     {

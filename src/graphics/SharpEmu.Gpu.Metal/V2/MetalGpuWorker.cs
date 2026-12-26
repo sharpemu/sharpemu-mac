@@ -279,8 +279,10 @@ internal sealed class MetalCompletionQueue : IDisposable
             var status = commandBuffer.Status();
             if (status == CommandBufferStatusError)
             {
+                var error = commandBuffer.Error();
                 var code = commandBuffer.ErrorCode();
-                RecordFinished(serial, code == 0 ? -1 : code, MetalNative.DescribeError(commandBuffer.Error()));
+                RecordFinished(serial, code == 0 ? -1 : code,
+                    $"{MetalNative.DescribeError(error)}{MetalRenderHost.DescribeEncoderStatus(error)}");
             }
             else
             {
@@ -460,6 +462,9 @@ internal sealed class MetalCompletionQueue : IDisposable
     public bool HasFailuresToTake => !_failures.IsEmpty;
 
 
+    /// <summary>Called for every submission the handler saw finish, completed or failed, on the handler's thread.</summary>
+    public Action<ulong>? SubmissionFinished { get; set; }
+
     /// <summary>
     /// A submission finished: errorCode zero when it completed, otherwise the NSError code
     /// (-1 when Metal gave none). A failed one never signals the shared event, so its serial
@@ -505,6 +510,8 @@ internal sealed class MetalCompletionQueue : IDisposable
         }
 
         WakeWaiters();
+        // After the wakes: nobody waits for what it does unless this submission failed.
+        SubmissionFinished?.Invoke(serial);
         if (errorCode != 0)
         {
             // An idle worker would otherwise not look again until the guest submits, and a guest

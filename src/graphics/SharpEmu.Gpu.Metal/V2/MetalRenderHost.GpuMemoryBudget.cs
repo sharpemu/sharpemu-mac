@@ -280,7 +280,7 @@ internal sealed partial class MetalRenderHost
             {
                 Console.Error.WriteLine(
                     $"[METAL-V2][WARN] Another Metal submission failed: serial={failure.Serial} code={failure.ErrorCode} " +
-                    $"released_mb={released / (1024 * 1024)}.");
+                    $"released_mb={released / (1024 * 1024)}{(EncoderStatusEnabled ? $" {failure.Description}" : string.Empty)}.");
             }
         }
 

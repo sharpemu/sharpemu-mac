@@ -26,7 +26,7 @@ namespace SharpEmu.Gpu.Metal.Tests;
 /// The mesh program honours the draw-info block as a translated one does. Vertex 4c + k is corner k of column c of
 /// eight, and the depth it writes, which the pixel program turns into red, tells meshlets from whole subgroups.
 /// </remarks>
-public sealed class MetalIndirectMeshletTests
+public sealed partial class MetalIndirectMeshletTests
 {
     private const uint Size = 32;
     private const int Columns = 8;
@@ -265,12 +265,14 @@ public sealed class MetalIndirectMeshletTests
         scene.DrawAndExpect(Shared, 0, 2);
     }
 
-    // Launches written ahead for the draws of a pass: each is offered its own range.
-    [Fact]
-    public void LaunchesWrittenAheadAreOfferedTheirOwnRanges()
+    // Launches written ahead for the draws of a pass, or with one point draw in it: each is offered its own range.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LaunchesWrittenAheadAreOfferedTheirOwnRanges(bool inPass)
     {
         if (!RequireDevice()) return;
-        using var scene = new Scene(Device.Value);
+        using var scene = new Scene(Device.Value, inPass);
         scene.Name(first: 0, columns: 2, record: 0);
         scene.Name(first: 3, columns: 1, record: 1);
         scene.Name(first: 6, columns: 2, record: 2);
@@ -290,11 +292,13 @@ public sealed class MetalIndirectMeshletTests
     }
 
     // Between two draws of one pass the GPU fills the indices of a launch written ahead: the pass ends for them.
-    [Fact]
-    public void AFillOfTheIndicesOfALaunchWrittenAheadIsDrawn()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AFillOfTheIndicesOfALaunchWrittenAheadIsDrawn(bool inPass)
     {
         if (!RequireDevice()) return;
-        using var scene = new Scene(Device.Value);
+        using var scene = new Scene(Device.Value, inPass);
         scene.Name(first: 0, columns: 1, record: 0);
         scene.Name(first: 4, columns: 1, record: 1);
         for (var frame = 0; frame < 3; frame++)
@@ -325,13 +329,16 @@ public sealed class MetalIndirectMeshletTests
     // A launch written ahead is for a draw the guest has not submitted yet: it may still write the indices, and no wait
     // tells that it did. The meshlets were built from the bytes before.
     [Theory]
-    [InlineData(Successor.InTheSamePass)]
-    [InlineData(Successor.InAnotherPass)]
-    [InlineData(Successor.DrawnDirectly)]
-    public void IndicesTheGuestRewroteAfterALaunchWasWrittenAheadAreDrawn(Successor successor)
+    [InlineData(Successor.InTheSamePass, true)]
+    [InlineData(Successor.InTheSamePass, false)]
+    [InlineData(Successor.InAnotherPass, true)]
+    [InlineData(Successor.InAnotherPass, false)]
+    [InlineData(Successor.DrawnDirectly, true)]
+    [InlineData(Successor.DrawnDirectly, false)]
+    public void IndicesTheGuestRewroteAfterALaunchWasWrittenAheadAreDrawn(Successor successor, bool inPass)
     {
         if (!RequireDevice()) return;
-        using var scene = new Scene(Device.Value);
+        using var scene = new Scene(Device.Value, inPass);
         scene.LearnTwoRecords();
         scene.Clear();
         scene.Record(0);
@@ -356,11 +363,13 @@ public sealed class MetalIndirectMeshletTests
 
     // The same for a command-processor store that lands on the CPU once its submission completes: nothing pending names
     // it, and the binding of the draw that reads it waits for the landing without ending the pass.
-    [Fact]
-    public void AStoreThatLandsAfterALaunchWasWrittenAheadIsDrawn()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AStoreThatLandsAfterALaunchWasWrittenAheadIsDrawn(bool inPass)
     {
         if (!RequireDevice()) return;
-        using var scene = new Scene(Device.Value);
+        using var scene = new Scene(Device.Value, inPass);
         scene.LearnTwoRecords();
         var host = scene.Host;
         using var release = new ManualResetEventSlim();
@@ -429,17 +438,20 @@ public sealed class MetalIndirectMeshletTests
         private readonly MetalPassRig _rig;
         private readonly PipelineHandle _pipeline;
         private readonly PipelineHandle _clear;
+        private readonly PipelineHandle _clearBoth;
         private readonly MetalPassRig.Target _target;
         private readonly MetalPassRig.Target _other;
 
-        public Scene(nint device)
+        public Scene(nint device, bool inPass = true)
         {
             _rig = new MetalPassRig(device, 0x40000);
+            Host.LaunchesInPass = inPass;
             _target = _rig.MakeTarget(Target, GpuFormat.R8G8B8A8Unorm, Size, Size);
             _other = _rig.MakeTarget(OtherTarget, GpuFormat.R8G8B8A8Unorm, Size, Size);
             _pipeline = _rig.Host.CreateGraphicsPipeline(_rig.PipelineDescription(
                 [GpuFormat.R8G8B8A8Unorm], ["float4(in.position.z, 0, 0, 1)"], meshProgram: (MeshSource, Mesh)));
             _clear = _rig.Pipeline([GpuFormat.R8G8B8A8Unorm], ["float4(0)"]);
+            _clearBoth = _rig.Pipeline([GpuFormat.R8G8B8A8Unorm, GpuFormat.R8G8B8A8Unorm], ["float4(0)", "float4(0)"]);
             WriteIndices(at: 0, fromColumn: 0, Columns);
         }
 
@@ -529,6 +541,9 @@ public sealed class MetalIndirectMeshletTests
 
         public void Clear() => _rig.Draw(_clear, [_target]);
 
+        /// <summary>Clears the target in a pass that has another one behind it.</summary>
+        public void ClearBoth() => _rig.Draw(_clearBoth, [_target, _other]);
+
         /// <summary>Draws a record as the executor does while the GPU may still write it.</summary>
         public void Record(int record)
         {
@@ -540,7 +555,8 @@ public sealed class MetalIndirectMeshletTests
                 {
                     var size = BindIndices(host, IndexBufferColumn + (record * IndexBufferColumns));
                     var range = host.GuestMemory.Resolve(RecordAddress(record), 20);
-                    arguments = new BufferBinding((ulong)range.Buffer, range.Offset);
+                    arguments = host.GuardIndirectIndexedDraw(
+                        new BufferBinding((ulong)range.Buffer, range.Offset), (uint)(size / IndexBytes), []);
                     host.PrepareIndirectDraw(in _pipeline, RecordAddress(record), arguments, indexed: true, (uint)(size / IndexBytes));
                 },
                 draw: host => host.DrawIndexedIndirect(arguments));
@@ -584,7 +600,7 @@ public sealed class MetalIndirectMeshletTests
                 column => pixels[((int)Size / 2 * pitch) + (((column * (int)Size / Columns) + ((int)Size / Columns / 2)) * 4)])];
         }
 
-        private static ulong RecordAddress(int record) => MetalIndirectMeshletTests.Record + ((ulong)record * 32);
+        public static ulong RecordAddress(int record) => MetalIndirectMeshletTests.Record + ((ulong)record * 32);
 
         public void Dispose() => _rig.Dispose();
     }

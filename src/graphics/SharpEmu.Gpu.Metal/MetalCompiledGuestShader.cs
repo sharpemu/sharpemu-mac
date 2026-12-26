@@ -66,7 +66,7 @@ internal sealed class MetalCompiledGuestShader(Gen5MslShader shader, ShaderCompi
     /// like a fresh one's. Null, counted and logged, when the payload is damaged, of another format, or was made
     /// for another stage or program.
     /// </summary>
-    internal static MetalCompiledGuestShader? FromCachePayload(byte[] payload, ShaderCompileRequest request)
+    internal static MetalCompiledGuestShader? FromCachePayload(byte[] payload, ShaderCompileRequest request, uint? inputLocationMask = null)
     {
         string reason;
         if (!Gen5MslShaderPayload.TryRead(payload, out var shader, out var stage, out var hash, out var error))
@@ -79,7 +79,7 @@ internal sealed class MetalCompiledGuestShader(Gen5MslShader shader, ShaderCompi
         }
         else
         {
-            return new MetalCompiledGuestShader(shader, request);
+            return new MetalCompiledGuestShader(shader, request) { _keptInputLocationMask = inputLocationMask };
         }
 
         if (Interlocked.Increment(ref _cachePayloadsRefused) <= 8)
@@ -91,6 +91,13 @@ internal sealed class MetalCompiledGuestShader(Gen5MslShader shader, ShaderCompi
     }
 
     public uint FlattenedTableMinimumWords => Shader.FlattenedTableMinimumWords;
+
+    // The mask the translation disk cache kept beside a cached payload (the payload itself does not carry it).
+    private uint? _keptInputLocationMask;
+
+    /// <summary>A pixel program's param inputs (Gen5MslShader.InputLocationMask): what a paired amplified mesh stage
+    /// must still output.</summary>
+    public uint? InputLocationMask => Shader.InputLocationMask ?? _keptInputLocationMask;
 
     /// <summary>XxHash3 of the UTF-8 <see cref="Payload"/>, computed once and kept.</summary>
     internal ulong PayloadHash

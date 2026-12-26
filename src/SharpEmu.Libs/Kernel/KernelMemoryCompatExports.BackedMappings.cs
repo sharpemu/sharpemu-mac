@@ -738,7 +738,7 @@ public static partial class KernelMemoryCompatExports
         var avoidShadow = requested == 0 || !GuestVaHole.OverlapsShadow(requested, 1);
         if (TrySearchBackingAddress(space, requested, length, alignment, reuseReservation, avoidShadow, searchBase, out address))
             return true;
-        if (avoidShadow && GuestVaHole.Relocates &&
+        if (avoidShadow && GuestVaHole.HasSearchExclusion &&
             TrySearchBackingAddress(space, requested, length, alignment, reuseReservation, avoidShadow: false, searchBase, out address))
             return true;
         // Last, and only for a title whose reservation extended the area (_pastAreaReservation):
@@ -779,6 +779,10 @@ public static partial class KernelMemoryCompatExports
         while (true)
         {
             desired = GuestVaHole.SkipForSearch(desired, length, avoidShadow);
+            // Past the exclusion is past the user range: no room while avoiding it, so the caller searches again
+            // without avoiding it instead of handing out an address the GPU cannot express.
+            if (avoidShadow && GuestVaHole.HasSearchExclusion && desired >= GuestVaHole.UserRangeEnd && requested < GuestVaHole.UserRangeEnd)
+                return false;
             var hintedRegions = reuseReservation && desired == requested && requested != 0
                 ? GetMappingSlices(requested, length) : [];
             var reusableHint = hintedRegions.Length != 0 && requested % alignment == 0 &&

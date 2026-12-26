@@ -83,6 +83,61 @@ internal sealed class MetalImageEpochs
 
     public void NoteBindingChanged() => Interlocked.Increment(ref _binding);
 
+    // The images whose BindingVersion or ContentVersion moved, in order: slot n of the ring names the image of change n. A
+    // reader that holds a set of bindings current asks for the images changed since it last looked and checks only those
+    // (MetalRenderHost.BindlessHeap: a texture heap of thousands of records, looked at thousands of times a frame). A
+    // change is numbered first and its slot written after, so a slot whose number is not the one asked for was not
+    // written yet, or was written over: the reader then checks everything.
+    internal const int ChangeRingSize = 1 << 14;
+    private readonly MetalCachedImage?[] _changedImages = new MetalCachedImage?[ChangeRingSize];
+    private readonly long[] _changeNumbers = new long[ChangeRingSize];
+    private long _changes;
+
+    /// <summary>How many image changes were noted so far.</summary>
+    public long Changes => Volatile.Read(ref _changes);
+
+    /// <summary>The image's BindingVersion or ContentVersion just moved. Any thread.</summary>
+    public void NoteImageChanged(MetalCachedImage image)
+    {
+        var number = Interlocked.Increment(ref _changes);
+        var slot = (int)(number & (ChangeRingSize - 1));
+        // Nobody may take the slot for the change that was in it while the image is replaced.
+        Volatile.Write(ref _changeNumbers[slot], 0);
+        Volatile.Write(ref _changedImages[slot], image);
+        Volatile.Write(ref _changeNumbers[slot], number);
+    }
+
+    /// <summary>
+    /// Adds the images of the changes after <paramref name="after"/> up to <paramref name="last"/> to
+    /// <paramref name="images"/>; false when one of them is not in the ring any more, or not yet.
+    /// </summary>
+    public bool TryGetChangedImages(long after, long last, HashSet<MetalCachedImage> images)
+    {
+        if (last - after > ChangeRingSize / 2)
+        {
+            return false;
+        }
+
+        for (var number = after + 1; number <= last; number++)
+        {
+            var slot = (int)(number & (ChangeRingSize - 1));
+            if (Volatile.Read(ref _changeNumbers[slot]) != number)
+            {
+                return false;
+            }
+
+            var image = Volatile.Read(ref _changedImages[slot]);
+            if (image is null || Volatile.Read(ref _changeNumbers[slot]) != number)
+            {
+                return false;
+            }
+
+            images.Add(image);
+        }
+
+        return true;
+    }
+
     /// <summary>Whether two metadata descriptions are the same field for field.</summary>
     public static bool SameMetadata(in MetadataDescription left, in MetadataDescription right) =>
         left.Range == right.Range &&

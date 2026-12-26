@@ -413,6 +413,13 @@ public sealed partial class GpuCommandInterpreter
             return false;
         }
 
+        // A compute submission walked from its copy (SubmitCapture.CopiesCompute) is looked ahead in from it.
+        if (QueueId != 0 && TrySubmittedWords(address, wordsLeftInBuffer, (uint)destination.Length, (uint)destination.Length, out var submitted))
+        {
+            submitted.CopyTo(destination);
+            return true;
+        }
+
         var block = _lookaheadBlock ??= new uint[LookaheadBlockDwords];
         if (address >= _lookaheadBlockAddress &&
             address + (ulong)destination.Length * sizeof(uint) <= _lookaheadBlockAddress + (ulong)_lookaheadBlockDwords * sizeof(uint))

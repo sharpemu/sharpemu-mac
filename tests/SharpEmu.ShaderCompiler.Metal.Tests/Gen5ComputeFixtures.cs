@@ -274,6 +274,43 @@ internal static class Gen5ComputeFixtures
         StoreScalarResourceBase: 8,
         StoreBackingBytes: 16);
 
+    // A conditional tail both arms of a branch reach, the shape one title's compute shaders have: C0 splits
+    // into A and B, each can leave early for J, A jumps into T and B falls into it, and T branches on s0's parity
+    // before J. Nothing but J post-dominates C0, so T (a region with its own branch) is reached a second time from the
+    // other arm and used to send the whole shader to the dispatcher (J goes on into a loop, so it is no exit tail to
+    // copy). s0 = 1 and 4 leave early (64), 2 runs A and T2 (97), 3 runs A and T1 (81), 5 runs B and T1 (82), 6 runs B
+    // and T2 (98).
+    public static Gen5ComputeFixture SharedConditionalTail(uint selector) => new(
+        $"shared-conditional-tail-{selector}",
+        [
+            0xBE800380 | selector,  // 0x00 s_mov_b32 s0, selector
+            0xBE810380,             // 0x04 s_mov_b32 s1, 0
+            0xBF0A8400,             // 0x08 C0: s_cmp_lt_u32 s0, 4
+            0xBF850011,             // 0x0C s_cbranch_scc1 A
+            0xBF068400,             // 0x10 B0: s_cmp_eq_u32 s0, 4
+            0xBF850006,             // 0x14 s_cbranch_scc1 J
+            0x80018201,             // 0x18 B1: s_add_u32 s1, s1, 2
+            0xBF0C8000,             // 0x1C T0: s_bitcmp0_b32 s0, 0
+            0xBF850002,             // 0x20 s_cbranch_scc1 T2
+            0x80019001,             // 0x24 T1: s_add_u32 s1, s1, 16
+            0xBF820001,             // 0x28 s_branch J
+            0x8001A001,             // 0x2C T2: s_add_u32 s1, s1, 32
+            0x8001C001,             // 0x30 J: s_add_u32 s1, s1, 64
+            0xBE820380,             // 0x34 s_mov_b32 s2, 0
+            0x80028102,             // 0x38 L: s_add_u32 s2, s2, 1
+            0xBF0A8202,             // 0x3C s_cmp_lt_u32 s2, 2
+            0xBF85FFFD,             // 0x40 s_cbranch_scc1 L
+            0x7E020201,             // 0x44 v_mov_b32 v1, s1
+            0xE0700000, 0x80020100, // 0x48 buffer_store_dword v1, off, s[8:11], 0
+            0xBF810000,             // 0x50 s_endpgm
+            0xBF068100,             // 0x54 A: s_cmp_eq_u32 s0, 1
+            0xBF85FFF5,             // 0x58 s_cbranch_scc1 J
+            0x80018101,             // 0x5C s_add_u32 s1, s1, 1
+            0xBF82FFEE,             // 0x60 s_branch T0
+        ],
+        StoreScalarResourceBase: 8,
+        StoreBackingBytes: 16);
+
     // Early outs into one exit tail, the shape Ghost of Tsushima's clustered-light pixel shader has: B1 (inside the
     // branch B0 can skip) and the body of loop L both jump to X, a short block that ends the program, while every other
     // path leaves L for J. Nothing post-dominates B0 and L has two exits, so the arms of B0 used to meet L twice and the
@@ -484,6 +521,75 @@ internal static class Gen5ComputeFixtures
         ],
         StoreScalarResourceBase: 8,
         StoreBackingBytes: 1024);
+
+    // v1 = 3 * thread + 7, then every lane reads lane 63 of its wave; the LDS write makes the program use LDS, so with
+    // a 32 KB allocation the bridge has to live inside it (one title's list builder 0x9EDE70E7901E2979).
+    public static readonly Gen5ComputeFixture Wave64UpperLaneReadWithFullLds = new(
+        "wave64-upper-lane-read-full-lds",
+        [
+            0xD5430001, 0x021D0700, // v_mad_u32_u24 v1, v0, 3, 7
+            0x7E060280,             // v_mov_b32 v3, 0
+            0xD8340000, 0x00000103, // ds_write_b32 v3, v1
+            0xD7600000, 0x00017F01, // v_readlane_b32 s0, v1, 63
+            0x7E040200,             // v_mov_b32 v2, s0
+            0x34080082,             // v_lshlrev_b32 v4, 2, v0
+            0xE0701000, 0x80020204, // buffer_store_dword v2, v4, s[8:11], 0 offen
+            0xBF810000,             // s_endpgm
+        ],
+        StoreScalarResourceBase: 8,
+        StoreBackingBytes: 512);
+
+    // A loop that retires lanes until EXECZ, after a scalar write set the whole EXEC pair: lane l stays for
+    // iterations 0..l-1, so v1 counts to l (one title's list walk 0x9EDE70E7901E2979). The LDS write makes the
+    // program use LDS, so a 32 KB allocation leaves no room for the wave64 bridge.
+    public static readonly Gen5ComputeFixture Wave64ExecLoopAfterFullExecWrite = new(
+        "wave64-exec-loop-after-full-exec-write",
+        [
+            0xBEFE04C1,             // s_mov_b64 exec, -1
+            0x7E020280,             // v_mov_b32 v1, 0
+            0xD8340000, 0x00000101, // ds_write_b32 v1, v1
+            0xBE8C0380,             // s_mov_b32 s12, 0
+            0x7D8C000C,             // loop: v_cmp_ge_u32 vcc, s12, v0
+            0x8AFE6A7E,             // s_andn2_b64 exec, exec, vcc
+            0xBF880003,             // s_cbranch_execz end
+            0x4A020281,             // v_add_nc_u32 v1, 1, v1
+            0x810C810C,             // s_add_i32 s12, s12, 1
+            0xBF82FFFA,             // s_branch loop
+            0xBEFE04C1,             // end: s_mov_b64 exec, -1
+            0x34080082,             // v_lshlrev_b32 v4, 2, v0
+            0xE0701000, 0x80020104, // buffer_store_dword v1, v4, s[8:11], 0 offen
+            0xBF810000,             // s_endpgm
+        ],
+        StoreScalarResourceBase: 8,
+        StoreBackingBytes: 512);
+
+    // The list walk above in two bridged waves (the V_READLANE of lane 63 makes them need whole waves) whose 32 KB of
+    // LDS leaves the bridge no threadgroup memory, and after the loop every lane stores -1 at 32764 - 4 * id: wave 0
+    // leaves first (its lanes retire by 63, wave 1's by 127) and its stores cover the top 64 dwords of the LDS while
+    // wave 1 still exchanges at each trip (one title's 0xE23B9FE882B3462A). Lane l still counts to l.
+    public static readonly Gen5ComputeFixture Wave64LoopBesideTopOfLdsStores = new(
+        "wave64-loop-beside-top-of-lds-stores",
+        [
+            0xBEFE04C1,             // s_mov_b64 exec, -1
+            0x7E020280,             // v_mov_b32 v1, 0
+            0xD7600000, 0x00017F01, // v_readlane_b32 s0, v1, 63
+            0xBE8C0380,             // s_mov_b32 s12, 0
+            0x7D8C000C,             // loop: v_cmp_ge_u32 vcc, s12, v0
+            0x8AFE6A7E,             // s_andn2_b64 exec, exec, vcc
+            0xBF880003,             // s_cbranch_execz end
+            0x4A020281,             // v_add_nc_u32 v1, 1, v1
+            0x810C810C,             // s_add_i32 s12, s12, 1
+            0xBF82FFFA,             // s_branch loop
+            0xBEFE04C1,             // end: s_mov_b64 exec, -1
+            0x34080082,             // v_lshlrev_b32 v4, 2, v0
+            0x4C0A08FF, 0x00007FFC, // v_sub_nc_u32 v5, 0x7ffc, v4
+            0x7E0C02C1,             // v_mov_b32 v6, -1
+            0xD8340000, 0x00000605, // ds_write_b32 v5, v6
+            0xE0701000, 0x80020104, // buffer_store_dword v1, v4, s[8:11], 0 offen
+            0xBF810000,             // s_endpgm
+        ],
+        StoreScalarResourceBase: 8,
+        StoreBackingBytes: 512);
 
     // v1 = 3 * lane + 7; three constant-lane reads in a row: lanes 63 and 5 (one fused
     // exchange) and lane 40 (its own).
@@ -918,7 +1024,8 @@ internal static class Gen5ComputeFixtures
         Gen5TessellationLaunch? tessellation = null, bool pixelEarlyDepth = false, bool supportsDrawParameters = false,
         int baseVertexUserData = -1, int startInstanceUserData = -1,
         bool subgroupArithmetic = false, uint packedParameterMask = 0, Action<ResourceSnapshot>? materializedSnapshot = null,
-        uint localSizeY = 1, uint threadCountX = ShaderCompileRequest.UnboundedThreadCount)
+        uint localSizeY = 1, uint threadCountX = ShaderCompileRequest.UnboundedThreadCount,
+        uint? meshOutputLocationMask = null)
     {
         var plan = ShaderResourcePlan.Extract(program, stage, RequestHash, userDataBase, UserDataCount,
             excludedUserDataRegisters: excludedUserDataRegisters);
@@ -952,6 +1059,7 @@ internal static class Gen5ComputeFixtures
             RequiredVertexOutputCount = requiredVertexOutputCount,
             PrimitiveShader = primitiveShader,
             MeshPerVertexParameterMask = meshPerVertexParameterMask,
+            MeshOutputLocationMask = meshOutputLocationMask,
             PackedParameterMask = packedParameterMask,
             VertexInterpolants = vertexInterpolants ?? [],
             ScratchDwords = scratchDwords,
@@ -975,9 +1083,10 @@ internal static class Gen5ComputeFixtures
 
     public static Gen5MslShader CompileRequestOrThrow(Gen5ComputeFixture fixture, uint waveLaneCount = 32, uint localSizeX = 32,
         uint localDataShareDwords = 0, uint pushDataStartDword = 0, uint floatMode = ShaderCompileRequest.DefaultFloatMode,
-        Gen5MslCodegenOptions? options = null)
+        Gen5MslCodegenOptions? options = null, uint threadCountX = ShaderCompileRequest.UnboundedThreadCount)
     {
-        var request = CreateComputeRequest(fixture, waveLaneCount, localSizeX, localDataShareDwords, pushDataStartDword, floatMode);
+        var request = CreateComputeRequest(fixture, waveLaneCount, localSizeX, localDataShareDwords, pushDataStartDword, floatMode,
+            threadCountX: threadCountX);
         if (!Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, options))
         {
             throw new InvalidOperationException($"[{fixture.Name}] MSL request emit failed: {error}");

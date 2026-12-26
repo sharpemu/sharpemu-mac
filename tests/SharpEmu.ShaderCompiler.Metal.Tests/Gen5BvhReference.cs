@@ -11,8 +11,9 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 // - box nodes: GPURT IntersectCommon.hlsl fast_intersect_bbox / IntersectNodeBvh4, with
 //   HLSL min/max as IEEE minNum/maxNum;
 // - triangle nodes: Mesa intersect_ray_amd_software_tri (watertight, with its edge and
-//   vertex rules), unnormalized; vertex choice and barycentric swizzle from GPURT
-//   CalcTriangleVertexOffsets and SwizzleBarycentrics;
+//   vertex rules), unnormalized; vertex choice per node type and barycentric swizzle from GPURT
+//   (Common.hlsl, SwizzleBarycentrics), types 2 and 3 completing the PS5 RT library's five-vertex
+//   fan around v2 as (v2, v3, v4) and (v2, v4, v0);
 // - type 6, the base PS5's null node: the PSR library's qbvh::NODE_NULL (qbvh_constants.hpp),
 //   which the traversal expects back as four 0xFFFFFFFF.
 internal static class Gen5BvhReference
@@ -50,7 +51,7 @@ internal static class Gen5BvhReference
             return words;
         }
 
-        if (type <= 1 && index <= last)
+        if (type <= 3 && index <= last)
             return Fetch(16) is { } triangle
                 ? Triangle(triangle, type, barycentrics, origin, direction, inverseDirection)
                 : [0x7F80_0000, 0x3F80_0000, 0, 0];
@@ -194,9 +195,9 @@ internal static class Gen5BvhReference
             BitConverter.UInt32BitsToSingle(node[dword + 2]) - origin[2],
         ];
 
-        var a = Relative(type == 1 ? 3 : 0);
-        var b = Relative(type == 1 ? 9 : 3);
-        var c = Relative(6);
+        var a = Relative(type switch { 0 => 0, 1 => 3, _ => 6 });
+        var b = Relative(type switch { 0 => 3, 3 => 12, _ => 9 });
+        var c = Relative(type switch { 2 => 12, 3 => 0, _ => 6 });
 
         var absX = MathF.Abs(direction[0]);
         var absY = MathF.Abs(direction[1]);

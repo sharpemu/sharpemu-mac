@@ -237,7 +237,11 @@ internal sealed partial class MetalRenderHost
             CommitIfGpuDry();
         }
 
+        // Room for the pass this draw may open: made once the draw has taken its resources, it can commit the submission they
+        // were taken in (MetalRenderHost.PreparationCommits.cs), when that submission alone holds every counter batch.
+        NativeOcclusionMakeRoom();
         _ = EnsureCommandBuffer();
+        RenewReplacedWindowViews();
         // The handle holds only the host, and a draw disposes it before the next one begins:
         // one serves them all instead of a new object per draw.
         _preparation ??= SharpEmu.ShaderCompiler.WorkerScratch.Enabled
@@ -835,7 +839,7 @@ internal sealed partial class MetalRenderHost
         prepared.Requests[index] = request;
         prepared.IsStorage[index] = storage;
         prepared.Textures[index] = 0;
-        TraceImageBinding(prepared, index, words, in request, found.Description);
+        TraceImageBinding(prepared, index, words, in request);
     }
 
     // SHARPEMU_TRACE_IMAGE_BINDINGS=<hash>[,...]: what each image of those programs resolves to, once per
@@ -846,7 +850,7 @@ internal sealed partial class MetalRenderHost
     private static readonly int _traceImageBindingsMax =
         int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_TRACE_IMAGE_BINDINGS_MAX"), out var max) && max > 0 ? max : 256;
 
-    private void TraceImageBinding(MetalStageBindings prepared, int index, uint[] words, in ImageRequest request, object description)
+    private void TraceImageBinding(MetalStageBindings prepared, int index, uint[] words, in ImageRequest request)
     {
         if (_traceImageBindingHashes.Count == 0 || !_traceImageBindingHashes.Contains(prepared.Program.Hash) ||
             _tracedImageBindings.Count >= _traceImageBindingsMax || !_tracedImageBindings.Add((prepared.Program.Hash, index, request.Description.Data.Address)))
@@ -915,6 +919,52 @@ internal sealed partial class MetalRenderHost
     // operand. The first element is the base view; each later one needs the view of its
     // own level, or a downsampler that writes a level and the next through one T# writes
     // both into the base and leaves the next level stale.
+    private static int _storageMipsPastChain;
+    // Diagnostic for a storage buffer whose base reads as garbage: with every GPU submission done, the first 0x80 bytes
+    // behind each user-data pointer pair, so a table read too early tells itself from one that never held the base.
+    private void DumpUserDataTableAfterGpu(ResourceSnapshot snapshot)
+    {
+        try
+        {
+            FlushAndWaitForGpu();
+            var userData = snapshot.UserData;
+            for (var word = 0; word + 1 < userData.Length && word < 16; word += 2)
+            {
+                var pointer = userData[word] | ((ulong)userData[word + 1] << 32);
+                if (pointer < 0x1_0000_0000UL || pointer >= 0x100_0000_0000UL)
+                    continue;
+                Span<byte> bytes = stackalloc byte[0x80];
+                var read = TryReadGuest(pointer, bytes);
+                Console.Error.WriteLine(
+                    $"[METAL-V2][TABLE-AFTER-GPU] user_data[{word}]=0x{pointer:X} read={read} " +
+                    $"bytes={(read ? Convert.ToHexString(bytes) : "-")}");
+            }
+        }
+        catch (Exception exception)
+        {
+            Console.Error.WriteLine($"[METAL-V2][TABLE-AFTER-GPU] failed: {exception.GetType().Name}: {exception.Message}");
+        }
+    }
+    private static int _unbackedPrtBufferBinds;
+
+    // A PRT aperture or the AMM area: the kernel's own ranges in a single process, their mirror in the split's GPU process.
+    private static bool InPartiallyResidentRange(ulong address)
+    {
+        foreach (var range in SharpEmu.HLE.GpuMemory.PartiallyResidentRanges.Mirrored)
+        {
+            if (address >= range.Address && address - range.Address < range.Size)
+                return true;
+        }
+
+        foreach (var range in SharpEmu.HLE.GpuMemory.PartiallyResidentRanges.SnapshotPublished())
+        {
+            if (address >= range.Address && address - range.Address < range.Size)
+                return true;
+        }
+
+        return false;
+    }
+
     private void BindStorageMipViews(
         MetalStageBindings stage, ImageResource image, ResourceSlotIdentifier identifier, in ImageRequest request, int index)
     {
@@ -928,12 +978,28 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        var levels = _imageCache.GetImage(identifier).Description.Resources.Levels;
+        var description = _imageCache.GetImage(identifier).Description;
+        var levels = description.Resources.Levels;
         if (request.View.BaseLevel + image.MipCount > levels)
         {
-            throw Fatal(
-                $"A storage image's mips run past its levels: image={index} base={request.View.BaseLevel} " +
-                $"mips={image.MipCount} levels={levels} hash=0x{stage.Program.Hash:X16}.");
+            // Host images drop the levels past the chain's 1x1 level (ImageRequestBuilders.Texture), so only those may
+            // be missing. A downsampler that writes its whole guest chain (one title: 12 levels named for a
+            // 10-level image) writes them from a 1x1 level, which stays the same texel: they share the last level.
+            var host = description.HostExtent;
+            var fullChain = ImageDescription.FullChainLevels(host.Width, host.Height, description.IsVolume ? host.Depth : 1);
+            if (levels < fullChain || request.View.BaseLevel >= levels)
+            {
+                throw Fatal(
+                    $"A storage image's mips run past its levels: image={index} base={request.View.BaseLevel} " +
+                    $"mips={image.MipCount} levels={levels} full_chain={fullChain} hash=0x{stage.Program.Hash:X16}.");
+            }
+
+            if (Interlocked.Increment(ref _storageMipsPastChain) <= 4)
+            {
+                Console.Error.WriteLine(
+                    $"[METAL-V2][WARN] Storage mips past the 1x1 level share the last level: image={index} base={request.View.BaseLevel} " +
+                    $"mips={image.MipCount} levels={levels} extent={host.Width}x{host.Height} hash=0x{stage.Program.Hash:X16}.");
+            }
         }
 
         var textures = stage.MipTextures[index] is { } held && held.Length == extra ? held : new nint[extra];
@@ -942,7 +1008,7 @@ internal sealed partial class MetalRenderHost
         {
             var mipRequest = request with
             {
-                View = request.View with { BaseLevel = request.View.BaseLevel + (uint)mip, LevelCount = 1 },
+                View = request.View with { BaseLevel = Math.Min(request.View.BaseLevel + (uint)mip, levels - 1), LevelCount = 1 },
             };
             textures[mip - 1] = _imageCache.AcquireTextureView(identifier, mipRequest, out ids[mip - 1]);
             NotePendingInputDump(textures[mip - 1], identifier, index, ImageRole.StorageImage);
@@ -1295,10 +1361,10 @@ internal sealed partial class MetalRenderHost
             }
         }
 
-        for (var index = 0; index < stage.BufferCount; index++)
-        {
-            BindStageStorageBuffer(stage, index, info, snapshot);
-        }
+        DumpDispatchInputs(stage, snapshot);
+        BeginWriteWatch(stage, info, snapshot);
+        TraceBufferUsers(stage, info, snapshot);
+        BindStorageBuffers(stage, info, snapshot);
 
         using (var deviceScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.BindingDeviceAddresses))
         {
@@ -1346,6 +1412,7 @@ internal sealed partial class MetalRenderHost
     // One storage buffer of a stage, as BindResources binds it: a read-only range the binding before it answered
     // (MetalRenderHost.ReadBindingMemo.cs), or the whole chain (flush, resolve, and for a written range its
     // invalidation and write record). A replayed dispatch that writes takes it again for every buffer (MetalRenderHost.Replay.cs).
+    // The caller has planned the stage's shared copies (PlanSharedStaging).
     private void BindStageStorageBuffer(MetalStageBindings stage, int index, ShaderResourceInfo info, ResourceSnapshot snapshot)
     {
         var words = snapshot.Buffers[index];
@@ -1368,13 +1435,28 @@ internal sealed partial class MetalRenderHost
 
         var written = info.Buffers[index].Written;
         var computeStage = stage.Program.Stage == ShaderStageKind.Compute;
+        _storageBindHash = stage.Program.Hash;
+        if (written && computeStage && RefusesAfterCap(requested))
+        {
+            BindAsNullAfterCap(stage, index, descriptor.Address, requested);
+            return;
+        }
+
         using var overlapTag = SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Tag(
             written ? SharpEmu.HLE.GpuMemory.OverlapTag.StorageWritten
             : info.Buffers[index].Scalar ? SharpEmu.HLE.GpuMemory.OverlapTag.Constant
             : SharpEmu.HLE.GpuMemory.OverlapTag.StorageRead);
+        // A range that overlaps another of the stage's, with no window for what the stage writes there: a part of the copy
+        // they share (MetalRenderHost.SharedStaging.cs).
+        MetalGuestRange sharedRange = default;
+        var isShared = _spans.Count != 0 && TryBindSharedStaging(descriptor.Address, requested, computeStage, out sharedRange);
         if (written)
         {
             _writtenBufferBinds++;
+        }
+        else if (isShared)
+        {
+            _readOnlyBufferBinds++;
         }
         else
         {
@@ -1405,19 +1487,45 @@ internal sealed partial class MetalRenderHost
             readable = mappedWhole || (inRange && _memory.CanRead(descriptor.Address, 1));
         }
 
+        if (!readable && InPartiallyResidentRange(descriptor.Address))
+        {
+            // An unbacked page of a PRT aperture or the AMM area (one title maps its whole AMM area as PRT and
+            // backs it piece by piece): the GPU reads zeros there and drops stores, as a null descriptor does.
+            if (Interlocked.Increment(ref _unbackedPrtBufferBinds) <= 8)
+            {
+                Console.Error.WriteLine(
+                    $"[METAL-V2][WARN] A storage buffer starts in an unbacked PRT page and binds as null: address=0x{descriptor.Address:X16} " +
+                    $"size=0x{requested:X} written={info.Buffers[index].Written} hash=0x{stage.Program.Hash:X16}.");
+            }
+
+            FreezeDispatchInputs(stage.Program.Hash, $"buffer {index} starts in an unbacked PRT page (0x{descriptor.Address:X})");
+            ReportWritersOfSmallBuffers(stage, snapshot, index, descriptor.Address);
+
+            stage.Buffers[index] = default;
+            stage.BufferLengths[index] = 0;
+            return;
+        }
+
         if (!readable)
         {
+            FreezeDispatchInputs(stage.Program.Hash, $"buffer {index} starts in unmapped memory (0x{descriptor.Address:X})");
+            ReportWritersOfSmallBuffers(stage, snapshot, index, descriptor.Address);
             BindUnmappedBufferAsNull(stage, index, in descriptor, requested, info.Buffers[index], snapshot);
             return;
         }
 
         var size = mappedWhole ? requested : ClampMappedSize(descriptor.Address, requested);
-        var memoStamp = !written && mappedWhole && ReadBindingMemoEnabled ? ReadBindingStamp() : default;
+        var memoed = !written && !isShared && mappedWhole && ReadBindingMemoEnabled;
+        var memoStamp = memoed ? ReadBindingStamp() : default;
         // A command-processor store the CPU lands at completion is in guest memory before the binding reads it.
         OrderAfterCompletionStores(descriptor.Address, size);
         var flushFoundImage = _imageCache.FlushGpuWrites(descriptor.Address, size, MetalWritebackCause.StorageDescriptor, written);
-        var range = ResolveStorageBuffer(descriptor.Address, size, written, computeStage, out var inPlaceAlias, out var inPlaceWindow);
-        if (!written && mappedWhole && ReadBindingMemoEnabled)
+        var inPlaceAlias = 0UL;
+        MetalWindowPartition.Window? inPlaceWindow = null;
+        var range = isShared
+            ? sharedRange
+            : ResolveStorageBuffer(descriptor.Address, size, written, computeStage, out inPlaceAlias, out inPlaceWindow);
+        if (memoed)
         {
             StoreReadBinding(descriptor.Address, size, computeStage, memoStamp, flushFoundImage, inPlaceAlias, inPlaceWindow, range);
         }
@@ -1457,7 +1565,10 @@ internal sealed partial class MetalRenderHost
                     SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.SetWriter(stage.Program.Hash);
                 }
 
+                _gpuWrites.Writer = stage.Program.Hash;
                 NoteGuestMemoryWrite(descriptor.Address, size, MetalGpuWriteOrigin.StorageBuffer);
+                _gpuWrites.Writer = 0;
+                NoteWriteProvenance(descriptor.Address, size, stage.Program.Hash, 0);
             }
         }
 
@@ -1542,7 +1653,12 @@ internal sealed partial class MetalRenderHost
             : [.. snapshot.DeviceAddressRanges, .. stage.CallRecordRanges];
         var unplanned = false;
         var unplannedReach = false;
+        // The unplanned written range a device-descriptor table that could not be evaluated adds, past the address handles.
+        var unplannedTable = false;
+        var handleCount = stage.Program.DeviceAddressHandleCount;
         var declaredWrite = false;
+        // A planned written range left out below (empty, null or starting on an unmapped page).
+        var skippedWrite = false;
         if (SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled && (stage.Program.UsesDeviceAddresses || deviceRanges.Length != 0))
         {
             // An encoder running a device-address program: its reach is evaluated only when every handle is planned.
@@ -1576,13 +1692,22 @@ internal sealed partial class MetalRenderHost
                 // Nothing evaluated this handle, so the store's destination is unknown, and
                 // so is what it reads: every copy still owed lands first.
                 OrderDeviceRange(stage, 0, ulong.MaxValue);
-                unplanned |= range.Written;
+                if (range.Written && handleCount >= 0 && range.Handle >= (uint)handleCount)
+                {
+                    unplannedTable = true;
+                }
+                else
+                {
+                    unplanned |= range.Written;
+                }
+
                 unplannedReach = true;
                 continue;
             }
 
             if (range.Size == 0)
             {
+                skippedWrite |= range.Written;
                 continue;
             }
 
@@ -1598,6 +1723,7 @@ internal sealed partial class MetalRenderHost
             // the access; there is nothing to publish, invalidate or wait for.
             if (!DeviceRangeIsMapped(range.Base))
             {
+                skippedWrite |= range.Written;
                 continue;
             }
 
@@ -1650,6 +1776,7 @@ internal sealed partial class MetalRenderHost
             }
 
             NoteGuestMemoryWrite(range.Base, size, MetalGpuWriteOrigin.DeviceAddress);
+            NoteWriteProvenance(range.Base, size, stage.Program.Hash, 1);
             _slotTrap?.NoteBinding(
                 $"device_address handle={range.Handle} hash=0x{stage.Program.Hash:X16} written",
                 range.Base, size, 0, 0, 0);
@@ -1662,15 +1789,33 @@ internal sealed partial class MetalRenderHost
             NoteUnplannedDeviceAddressReach();
         }
 
-        if (!unplanned && (!info.WritesDeviceAddresses || declaredWrite))
+        if (!unplanned && !unplannedTable && (!info.WritesDeviceAddresses || declaredWrite))
         {
+            return;
+        }
+
+        // Every store goes through a device-descriptor table, every table was evaluated and none added a written range: each
+        // V# the dispatch can select is null or empty, and the hardware drops a store through such a V#. Treating these as
+        // unbounded made every later guest read wait for them (66 of one title's programs, whose tables hold empty V#s).
+        if (!unplanned && !unplannedTable && !declaredWrite && !skippedWrite && stage.Program.DeviceWritesOnlyThroughTables)
+        {
+            _nullTableWriteDispatches++;
             return;
         }
 
         // The program stores through the page table and no evaluated range says where.
         // Conservative is the only correct answer: every later read of any guest address
-        // waits for this submission.
+        // waits for this submission - unless the stores' V#s all come from record tables, whose
+        // described buffers are then all they can reach (MetalRenderHost.RecordTableReach.cs).
         _unboundedProducer = stage.Program.Hash;
+        DumpLargeStageBuffers(stage, snapshot);
+        if (!unplanned && unplannedTable && RecordTableReach(stage, snapshot) is { } reach)
+        {
+            NoteReachUnboundedGuestMemoryWrite(reach);
+            _deviceAddressWrites++;
+            return;
+        }
+
         NoteUnboundedGuestMemoryWrite();
         _deviceAddressWrites++;
         MetalV2Diagnostics.WarnOnce(
@@ -1810,6 +1955,38 @@ internal sealed partial class MetalRenderHost
 
     private static HashSet<ulong> ParseDumpBufferHashes() => ParseDumpBufferHashesFrom("SHARPEMU_METAL_V2_DUMP_BUFFERS");
 
+    // SHARPEMU_METAL_V2_DUMP_BUFFER_AFTER=1 (with DUMP_BUFFER_BIN): each reported binding is written again once its
+    // dispatch has run (<hash>-buf<index>-<n>-after.bin): the dispatch commits and the host waits for the GPU, so the
+    // file holds what the GPU wrote, where the bind-time dump holds what the CPU saw before work still queued ran.
+    private static readonly bool DumpBuffersAfterDispatch =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DUMP_BUFFER_AFTER") == "1";
+
+    private readonly List<(ulong Hash, int Index, ulong Address, ulong Size, int Seen)> _buffersToDumpAfterDispatch = new();
+
+    // After a dispatch whose bindings were noted for an after-dump: wait for the GPU, then write them.
+    private void DumpBuffersAfterGpu()
+    {
+        if (_buffersToDumpAfterDispatch.Count == 0 || _dumpBufferBinDirectory is null)
+        {
+            return;
+        }
+
+        FlushAndWaitForGpu(MetalWaitReason.Other);
+        Directory.CreateDirectory(_dumpBufferBinDirectory);
+        foreach (var (hash, index, address, size, seen) in _buffersToDumpAfterDispatch)
+        {
+            var whole = new byte[(int)Math.Min(size, 64UL << 20)];
+            if (_guestMemory.TryPeek(address, whole))
+            {
+                File.WriteAllBytes(Path.Combine(_dumpBufferBinDirectory, $"{hash:X16}-buf{index}-{seen}-after.bin"), whole);
+            }
+        }
+
+        Console.Error.WriteLine(
+            $"[METAL-V2][BUF] after-dispatch dump of 0x{_buffersToDumpAfterDispatch[0].Hash:X16}: {_buffersToDumpAfterDispatch.Count} binding(s), flip={Interlocked.Read(ref _flips)}");
+        _buffersToDumpAfterDispatch.Clear();
+    }
+
     // A comma-separated list of program hashes (hex, 0x optional) from an environment variable.
     private static HashSet<ulong> ParseDumpBufferHashesFrom(string variable)
     {
@@ -1874,6 +2051,11 @@ internal sealed partial class MetalRenderHost
         }
 
         _dumpedBufferCounts[key] = seen + 1;
+        if (_dumpBufferBinDirectory is not null && DumpBuffersAfterDispatch)
+        {
+            _buffersToDumpAfterDispatch.Add((hash, index, descriptor.Address, size, seen));
+        }
+
         if (_dumpBufferBinDirectory is not null)
         {
             var whole = new byte[(int)Math.Min(size, 64UL << 20)];
@@ -1995,6 +2177,11 @@ internal sealed partial class MetalRenderHost
             }
 
             WriteArgumentBuffer(stage, stageIndex);
+            if (stageIndex == StageCompute)
+            {
+                NoteConstantReader(stage.Program);
+            }
+
             var layout = stage.Program.Bindings!;
             if (layout.UsesPushData)
             {
@@ -3128,6 +3315,8 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
+        // A range allocated for this draw in a submission a host wait flushed is bound in this one (NoteRingBound).
+        _guestMemory.NoteRingBound(buffer);
         var graphicsStage = stage switch
         {
             MetalStage.Vertex => MetalGraphicsBindingStage.Vertex,

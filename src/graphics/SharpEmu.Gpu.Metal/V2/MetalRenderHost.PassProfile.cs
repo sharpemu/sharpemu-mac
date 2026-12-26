@@ -3,6 +3,7 @@
 
 using System.Globalization;
 using System.Runtime.InteropServices;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Rendering;
 
 namespace SharpEmu.Gpu.Metal.V2;
@@ -23,9 +24,19 @@ namespace SharpEmu.Gpu.Metal.V2;
 // completes; scripts aggregate them by frame and by pass.
 internal sealed partial class MetalRenderHost
 {
-    // Settable for the device tests, which turn it on around one host.
-    internal static bool PassProfileEnabled { get; set; } = string.Equals(
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_PROFILE_PASSES"), "1", StringComparison.Ordinal);
+    // A live switch: it changes at a frame boundary, with no encoder open. Settable for the device tests, which turn it on
+    // around one host.
+    internal static bool PassProfileEnabled
+    {
+        get => LiveSwitches.ProfilePasses.Value != 0;
+        set => LiveSwitches.ProfilePasses.SetNow(value ? 1 : 0);
+    }
+
+    // SHARPEMU_METAL_V2_PROFILE_PASSES_MIN_US=<n>: only encoders that ran at least n microseconds get a line (the
+    // submission's summary line still counts every encoder), so a long run can look for the slow ones.
+    private static readonly double PassProfileMinimumMicroseconds =
+        double.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_PROFILE_PASSES_MIN_US"), CultureInfo.InvariantCulture,
+            out var minimum) && minimum > 0 ? minimum : 0;
 
     private const int PassProfileSamples = 4096;
     private static readonly nint SelSampleTimestamps = MetalNative.Selector("sampleTimestamps:gpuTimestamp:");
@@ -367,7 +378,7 @@ internal sealed partial class MetalRenderHost
     }
 
     /// <summary>Opens a sampled compute encoder, or returns 0 to let the caller open a plain one.</summary>
-    private MetalEncoder PassProfileComputeEncoder(MetalCommandBuffer commandBuffer)
+    private MetalEncoder PassProfileComputeEncoder(MetalCommandBuffer commandBuffer, bool concurrent)
     {
         _ppUnlabelled.Clear();
         var record = PassProfileReserve("compute", 2);
@@ -376,7 +387,7 @@ internal sealed partial class MetalRenderHost
             return default;
         }
 
-        var encoder = commandBuffer.ComputeEncoderWithDispatchType(0, PassProfileTimes(record));
+        var encoder = commandBuffer.ComputeEncoderWithDispatchType(concurrent ? DispatchTypeConcurrent : 0, PassProfileTimes(record));
         MetalMemoryTelemetry.ComputeEncoders.Add();
         _ppOpen = record;
         _ppLast = record;
@@ -444,7 +455,7 @@ internal sealed partial class MetalRenderHost
         (record.IndirectSlots ??= new List<int>()).Add(slot);
         // The thread-to-group kernel with one-thread groups on the identity axes copies the
         // three counts as they are.
-        var parameters = stackalloc uint[8];
+        var parameters = stackalloc uint[10];
         parameters[0] = 1;
         parameters[1] = 1;
         parameters[2] = 1;
@@ -453,12 +464,15 @@ internal sealed partial class MetalRenderHost
         parameters[5] = 2;
         parameters[6] = 0;
         parameters[7] = 0;
+        parameters[8] = IndirectGroupCap;
+        parameters[9] = 0;
         encoder.SetComputePipelineState(ThreadDispatchPipeline());
         _boundComputePipeline = _threadDispatchPipeline;
         encoder.SetBuffer(MetalStage.Compute, arguments, (nuint)offset, 0);
         encoder.SetBuffer(MetalStage.Compute, _ppIndirectCounts, (nuint)(slot * 16), 1);
         encoder.SetBuffer(MetalStage.Compute, _ppIndirectCounts, (nuint)(slot * 16), 2);
-        encoder.SetBytes(MetalStage.Compute, (nint)parameters, 8 * sizeof(uint), 3);
+        encoder.SetBytes(MetalStage.Compute, (nint)parameters, 10 * sizeof(uint), 3);
+        BindRefusedGroups(encoder, 4);
         encoder.DispatchThreadgroups(
             new MtlSize { Width = 1, Height = 1, Depth = 1 },
             new MtlSize { Width = 1, Height = 1, Depth = 1 });
@@ -589,7 +603,8 @@ internal sealed partial class MetalRenderHost
     /// <summary>The submission has finished; prints one line per sampled encoder.</summary>
     private void PassProfileResolve(ulong serial, bool completed, double gpuSeconds)
     {
-        if (!PassProfileEnabled || !_ppInFlight.Remove(serial, out var submission))
+        // Submissions recorded before the switch went off still give back their samples.
+        if (_ppInFlight.Count == 0 || !_ppInFlight.Remove(serial, out var submission))
         {
             return;
         }
@@ -666,6 +681,11 @@ internal sealed partial class MetalRenderHost
             sum += microseconds;
             gaps += Math.Max(gap, 0.0);
             kindMicroseconds[record.Kind] = kindMicroseconds.GetValueOrDefault(record.Kind) + microseconds;
+            if (microseconds < PassProfileMinimumMicroseconds)
+            {
+                continue;
+            }
+
             var shaders = record.Shaders is null
                 ? "-"
                 : string.Join(';', record.Shaders.OrderByDescending(pair => pair.Value).Take(6)

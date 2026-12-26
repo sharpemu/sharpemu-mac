@@ -88,6 +88,20 @@ public sealed class IndirectLevelTests
     [Fact]
     public void ALevelReadInOneGroupIsRecordedLikeItsWords()
     {
+        var onDemand = SharpEmu.HLE.Diagnostics.LiveSwitches.ReadProofOnDemand.Value;
+        SharpEmu.HLE.Diagnostics.LiveSwitches.ReadProofOnDemand.SetNow(0);
+        try
+        {
+            CheckLevelReadProofs();
+        }
+        finally
+        {
+            SharpEmu.HLE.Diagnostics.LiveSwitches.ReadProofOnDemand.SetNow(onDemand);
+        }
+    }
+
+    private static void CheckLevelReadProofs()
+    {
         var plan = Extract(Program(ScalarLoad(0, 0, 8, 4), ScalarLoad(8, 2, 12, 4), BufferLoad(16, 8),
             BufferLoad(24, 12), EndProgram(32)), userDataCount: 4);
         MaterializationProgram.ReadProof Record(Reader reader)

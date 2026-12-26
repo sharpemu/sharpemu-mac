@@ -66,6 +66,12 @@ internal static partial class CorpusCommand
         {
             var record = ShaderCorpus.Load(file);
 
+            // SHARPEMU_CORPUS_BINDLESS=1: a record that does not say whether its host had the bindless heap had it.
+            if (record.Host.BindlessHeap is null && Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_BINDLESS") == "1")
+            {
+                record = record with { Host = record.Host with { BindlessHeap = true } };
+            }
+
             // SHARPEMU_CORPUS_MANUAL_INTERP=1: a pixel record taken on the mesh path (its per-vertex values from the
             // primitives) is translated with host interpolants instead, as the hybrid path would now pair it, so a
             // plan the analysis newly finds is translated and compiled before a game reaches it.
@@ -84,14 +90,65 @@ internal static partial class CorpusCommand
                 vertexOptions.MeshPerVertexParameterMask = 0;
                 vertexOptions.VertexInterpolants = interpolants.Split(',').Select(uint.Parse).ToArray();
             }
+
+            // SHARPEMU_CORPUS_PIXEL=<record>: a vertex record is translated for that pixel program as it translates now: the
+            // host interpolants it reads and, for an amplified primitive shader, the params it reads.
+            if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_PIXEL") is { Length: > 0 } pixelFile &&
+                record.Options is { PrimitiveShader: not null } pairedOptions)
+            {
+                if (!ShaderCorpus.TryBuildRequest(ShaderCorpus.Load(pixelFile), out var pixel, out error) || pixel is null ||
+                    !Gen5MslTranslator.TryCompileProgram(pixel, out var pixelShader, out error))
+                {
+                    error = $"the pixel program: {error}";
+                    return false;
+                }
+
+                pairedOptions.VertexInterpolants = SharpEmu.ShaderCompiler.Gen5ManualInterpolation.Analyze(pixel.Program,
+                    pixel.PixelInputCntl?.ToArray() ?? [], pixel.PixelCustomInterpolationMask, pixel.PixelInputAddress,
+                    pixel.PixelGuestWave32, out _)?.EncodedInterpolants(pixel.PixelSampleZeroState) ?? [];
+                pairedOptions.MeshOutputLocationMask =
+                    pairedOptions.PrimitiveShader is { AmplifiedVerticesOut: > 0 } ? pixelShader.InputLocationMask : null;
+            }
+
             if (!ShaderCorpus.TryBuildRequest(record, out var request, out error))
             {
                 return false;
             }
 
+            // SHARPEMU_CORPUS_LIST_OUT=<dir>: each record's instructions by pc, translated or not, for aiming
+            // SHARPEMU_MSL_PC_PROBE.
+            if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_LIST_OUT") is { Length: > 0 } listDirectory)
+            {
+                Directory.CreateDirectory(listDirectory);
+                File.WriteAllLines(Path.Combine(listDirectory, Path.GetFileNameWithoutExtension(file) + ".txt"),
+                    request.Program.Instructions.Select(instruction =>
+                        $"{instruction.Pc:X5} [{string.Join(" ", instruction.Words.Select(word => word.ToString("X8")))}] {instruction.Opcode} {string.Join(",", instruction.Destinations)} <- " +
+                        $"{string.Join(",", instruction.Sources)}{(instruction.Control is { } control ? " " + control : string.Empty)}"));
+            }
+
             if (request is null)
             {
                 return true;
+            }
+
+            // The same for a record taken with flat inputs, where no primitive shader could carry the values.
+            if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_MANUAL_INTERP") == "1" &&
+                request is { Stage: SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel, PixelManualInterpolation: false } &&
+                record.Options is { } flatOptions)
+            {
+                if (SharpEmu.ShaderCompiler.Gen5ManualInterpolation.Analyze(request.Program, request.PixelInputCntl?.ToArray() ?? [],
+                    request.PixelCustomInterpolationMask, request.PixelInputAddress, request.PixelGuestWave32, out var noPlan) is not null)
+                {
+                    flatOptions.ManualInterpolation = true;
+                    if (!ShaderCorpus.TryBuildRequest(record, out request, out error) || request is null)
+                    {
+                        return false;
+                    }
+                }
+                else if (noPlan != "no per-vertex input")
+                {
+                    Console.WriteLine($"no host interpolants for {Path.GetFileNameWithoutExtension(file)}: {noPlan}");
+                }
             }
 
             if (!Gen5MslTranslator.TryCompileProgram(request, out var shader, out error))
@@ -124,7 +181,8 @@ internal static partial class CorpusCommand
             {
                 var controls = request.PixelInputCntl?.ToArray() ?? [];
                 var interpolation = SharpEmu.ShaderCompiler.Gen5ManualInterpolation.Analyze(
-                    request.Program, controls, request.PixelCustomInterpolationMask, request.PixelInputAddress, out var interpReason);
+                    request.Program, controls, request.PixelCustomInterpolationMask, request.PixelInputAddress,
+                    request.PixelGuestWave32, out var interpReason);
                 if (interpReason != "no per-vertex input")
                 {
                     Console.WriteLine($"interp {Path.GetFileNameWithoutExtension(file)}: " +
@@ -138,16 +196,6 @@ internal static partial class CorpusCommand
             {
                 Directory.CreateDirectory(mslDirectory);
                 File.WriteAllText(Path.Combine(mslDirectory, Path.GetFileNameWithoutExtension(file) + ".metal"), shader.Source);
-            }
-
-            // SHARPEMU_CORPUS_LIST_OUT=<dir>: each record's instructions by pc, for aiming SHARPEMU_MSL_PC_PROBE.
-            if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_LIST_OUT") is { Length: > 0 } listDirectory)
-            {
-                Directory.CreateDirectory(listDirectory);
-                File.WriteAllLines(Path.Combine(listDirectory, Path.GetFileNameWithoutExtension(file) + ".txt"),
-                    request.Program.Instructions.Select(instruction =>
-                        $"{instruction.Pc:X5} [{string.Join(" ", instruction.Words.Select(word => word.ToString("X8")))}] {instruction.Opcode} {string.Join(",", instruction.Destinations)} <- " +
-                        $"{string.Join(",", instruction.Sources)}{(instruction.Control is { } control ? " " + control : string.Empty)}"));
             }
 
             // SHARPEMU_CORPUS_PLAN_OUT=<dir>: each record's image plan - class, first use and descriptor source - for

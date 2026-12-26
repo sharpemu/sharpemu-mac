@@ -231,6 +231,27 @@ public sealed class GpuCommandInterpreterLoopTests
         Assert.Equal(ordered ? [Nested, second] : [Nested], runner.Host.OperandReads);
     }
 
+    // The host is told the whole buffer a call executes, not only what one read of it may bring in: the host decides from that
+    // range which of the work it holds may have written it. A call nothing orders asks for nothing, as before.
+    [Fact]
+    public void ACallNamesTheWholeBufferItReadsBehindEarlierWork()
+    {
+        var runner = new StreamRunner();
+        ulong Buffer(uint index) => Nested + 0x1000 + (index * 0x100);
+        for (var index = 0u; index < 3; index++)
+        {
+            runner.Host.WriteWords(Buffer(index), CreateInstanceCountPacket(index + 1));
+        }
+
+        var sync = StreamRunner.Packet(PacketOpcode.PfpSyncMe, 0);
+        var work = StreamRunner.Packet(PacketOpcode.DispatchDirect, 1, 1, 1, 0x41);
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(
+            work, sync, work, IndirectBuffer(Buffer(0), 2), work, IndirectBuffer(Buffer(1), 2), sync, IndirectBuffer(Buffer(2), 2)));
+        Assert.Equal(3u, runner.Interpreter.InstanceCount);
+        Assert.Equal([(Buffer(0), 8UL), (Buffer(2), 8UL)], runner.Host.CalledBuffers);
+        Assert.Equal([Buffer(0), Buffer(2)], runner.Host.OperandReads);
+    }
+
     // A release signals once the work before it is done and a rewind waits for the CPU; the command
     // processor waits for neither, so the next call stays unordered. A wait, a cache acquire or a
     // partial flush orders it.

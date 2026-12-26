@@ -201,6 +201,113 @@ internal sealed partial class MetalRenderHost
         }
     }
 
+    // SHARPEMU_METAL_V2_DUMP_ON_CAP=<dir> with SHARPEMU_METAL_V2_DUMP_ON_CAP_VSHARP=<i> (diagnostic): the probe words i, i+1
+    // and i+2 (0-based, SHARPEMU_MSL_STEPCAP_PROBE order) are a V#'s first three words (base low, base high | stride, records);
+    // the first four capped reports write the guest bytes from that base - max(records x stride, 4 MiB or
+    // SHARPEMU_METAL_V2_DUMP_ON_CAP_MB, for what lies past the V#'s end), at most 16 MiB - to
+    // <dir>/cap-<n>-<base>.bin, so the data a runaway loop walked can be read after the run.
+    private static readonly string? DumpOnCapDirectory = Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DUMP_ON_CAP");
+    private static readonly int DumpOnCapVSharp =
+        int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DUMP_ON_CAP_VSHARP"), out var vsharp) ? vsharp : -1;
+    private static readonly ulong DumpOnCapMinBytes =
+        (ulong.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DUMP_ON_CAP_MB"), out var minimum) && minimum is > 0 and <= 16
+            ? minimum
+            : 4UL) << 20;
+    private int _dumpOnCapCount;
+
+    private void DumpProbedBufferRange(ulong hash, ReadOnlySpan<uint> probe)
+    {
+        if (DumpOnCapDirectory is null || DumpOnCapVSharp < 0 || DumpOnCapVSharp + 2 >= probe.Length || _dumpOnCapCount >= 4)
+        {
+            return;
+        }
+
+        var baseAddress = ((ulong)(probe[DumpOnCapVSharp + 1] & 0xFFFFu) << 32) | probe[DumpOnCapVSharp];
+        var stride = (probe[DumpOnCapVSharp + 1] >> 16) & 0x3FFFu;
+        var size = Math.Min(Math.Max((ulong)probe[DumpOnCapVSharp + 2] * Math.Max(stride, 1u), DumpOnCapMinBytes), 16UL << 20);
+        _dumpOnCapCount++;
+        try
+        {
+            Directory.CreateDirectory(DumpOnCapDirectory);
+            // In 64 KiB pieces: an unmapped piece stays zero instead of failing the whole range.
+            var bytes = new byte[size];
+            var read = 0;
+            for (ulong offset = 0; offset < size; offset += 0x10000)
+            {
+                var piece = bytes.AsSpan((int)offset, (int)Math.Min(0x10000UL, size - offset));
+                if (_memory.TryRead(baseAddress + offset, piece))
+                {
+                    read++;
+                }
+            }
+
+            var path = Path.Combine(DumpOnCapDirectory, $"cap-{_dumpOnCapCount}-{baseAddress:X}.bin");
+            File.WriteAllBytes(path, bytes);
+            Console.Error.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                "[METAL-V2][DUMP-ON-CAP] hash=0x{0:X16} base=0x{1:X} stride={2} records={3} bytes=0x{4:X} pieces_read={5} -> {6}",
+                hash, baseAddress, stride, probe[DumpOnCapVSharp + 2], size, read, path));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"[METAL-V2][DUMP-ON-CAP] cannot write: {error.Message}");
+        }
+    }
+
+    // SHARPEMU_METAL_V2_CAP_GUARD_MB=<n> (unset or 0: off): from the first compute shader that hits the step cap on, a compute
+    // stage's written buffer of at least that many MiB binds as null. A capped invocation returns where it stands, so what
+    // it had yet to store never lands, and the kernels behind it take whatever is there for its result: a BVH header made of
+    // that gave the later passes of its builder, and the refit of every frame after, written buffers of 2.6 and 3.5 GiB over
+    // the guest's heap, where the largest of a healthy frame was 174 MiB. Off by default: other titles bind a whole heap to
+    // every shader, and some have a loop that always ends at the cap.
+    internal ulong CapGuardBytes { get; set; } =
+        ulong.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_CAP_GUARD_MB"), out var guard) ? guard << 20 : 0;
+
+    private bool _computeCapped;
+    private long _capGuardBinds;
+
+    /// <summary>Written buffers bound as null because a compute shader had hit the step cap (<see cref="CapGuardBytes"/>).</summary>
+    internal long CapGuardBinds => _capGuardBinds;
+
+    private bool RefusesAfterCap(ulong size) => CapGuardBytes != 0 && size >= CapGuardBytes && ComputeCapped();
+
+    // The words themselves too: the report of the work a CPU read just waited for is only taken at the next flush.
+    private bool ComputeCapped()
+    {
+        if (_computeCapped || _stepReportContents == 0)
+        {
+            return _computeCapped;
+        }
+
+        var words = StepReportWords;
+        for (var slot = 0; slot < _stepReportUsed && !_computeCapped; slot++)
+        {
+            _computeCapped = Volatile.Read(ref words[slot * StepReportStride]) != 0 && _stepReportStageBySlot[slot] == StepReportStageName(StageCompute);
+        }
+
+        return _computeCapped;
+    }
+
+    private void BindAsNullAfterCap(MetalStageBindings stage, int index, ulong address, ulong size)
+    {
+        stage.Buffers[index] = default;
+        stage.BufferLengths[index] = 0;
+        if (++_capGuardBinds <= 16)
+        {
+            Console.Error.WriteLine(string.Format(
+                CultureInfo.InvariantCulture,
+                "[METAL-V2][CAP-GUARD] A compute shader hit the step cap before, and this written buffer binds as null: " +
+                "address=0x{0:X16} size=0x{1:X} buffer={2} hash=0x{3:X16}{4}",
+                address, size, index, stage.Program.Hash, _capGuardBinds == 16 ? " (further ones suppressed)" : string.Empty));
+        }
+    }
+
+    /// <summary>Test seam: a compute invocation of the program runs out of steps.</summary>
+    internal unsafe void CapComputeForTest(ulong hash)
+    {
+        var offset = StepReportAddress(hash, StageCompute) - _stepReportGpuAddress;
+        ++*(uint*)(_stepReportContents + (nint)offset);
+    }
+
     /// <summary>
     /// Reads back and clears the step-report words. Called once per flush: the counts
     /// may belong to the submission before last, which is immaterial for a diagnostic
@@ -224,10 +331,17 @@ internal sealed partial class MetalRenderHost
             }
 
             words[slot * StepReportStride] = 0;
+            _computeCapped |= _stepReportStageBySlot[slot] == StepReportStageName(StageCompute);
+            NoteStepCapForDispatchInputs(_stepReportHashBySlot[slot], hits);
             var probe = words.Slice(slot * StepReportStride + 1, StepReportStride - 1);
             var probeText = probe.IndexOfAnyExcept(0u) < 0
                 ? string.Empty
                 : " probe=[" + string.Join(" ", probe.ToArray().Select(static word => $"{word:X8}")) + "]";
+            if (probeText.Length != 0)
+            {
+                DumpProbedBufferRange(_stepReportHashBySlot[slot], probe);
+            }
+
             probe.Clear();
             _stepCapTotalBySlot[slot] += hits;
             if (_stepCapReports >= MaxStepCapReports)

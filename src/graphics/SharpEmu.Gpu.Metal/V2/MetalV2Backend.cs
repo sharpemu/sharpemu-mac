@@ -67,7 +67,7 @@ internal sealed class MetalV2Backend : IGuestGpuBackend
     // so one made for another stage or program is a miss. Without the request (the two-argument form) nothing is
     // taken: the shader could not be checked, nor drop its source and translate it again like a fresh one.
     public IGuestCompiledShader? CreateCachedShader(byte[] payload, uint? inputLocationMask, ShaderCompileRequest request) =>
-        MetalCompiledGuestShader.FromCachePayload(payload, request);
+        MetalCompiledGuestShader.FromCachePayload(payload, request, inputLocationMask);
 
     public IGuestCompiledShader GetDepthOnlyFragmentShader() => DepthOnlyFragmentShader;
 
@@ -78,6 +78,8 @@ internal sealed class MetalV2Backend : IGuestGpuBackend
         MetalShaderPrewarm.Gate.Wait("splash screen");
         MetalV2Presenter.HideSplashScreen();
     }
+
+    public bool HoldsAtSplashScreen => MetalShaderPrewarm.Gate.Holds;
 
     public void Submit(byte[] bgraFrame, uint width, uint height) =>
         MetalV2Presenter.Submit(bgraFrame, width, height);

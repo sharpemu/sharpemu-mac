@@ -35,7 +35,7 @@ using SharpEmu.ShaderCompiler.Metal;
 //   check=1             hash what each variant stores (buffers and colour targets) to find a change of output
 //   alias=<name>        write the base variant under another name (a run under a translator environment variable)
 //   tag=<text> out=<dir> workers=3 limit=0
-internal static unsafe class GpuBench
+internal static unsafe partial class GpuBench
 {
     private const nuint ResourceShared = 0;
     private const nuint UsageRead = 1;
@@ -102,7 +102,8 @@ internal static unsafe class GpuBench
         MetalRenderHost.ApplyTranslationSwitches();
         _device = MetalNative.MTLCreateSystemDefaultDevice();
         _queue = MetalNative.Send(_device, MetalNative.Selector("newCommandQueue"));
-        _synth = new Synth(_device, Arg("fill", "zero") == "pattern");
+        _synth = new Synth(_device, Arg("fill", "zero") != "zero",
+            Arg("fill", "zero").StartsWith("random", StringComparison.Ordinal) ? 1u + uint.Parse("0" + Arg("fill", "zero")["random".Length..].TrimStart(':'), CultureInfo.InvariantCulture) : 0);
         var kinds = Arg("kinds", "cs,vs,ms,ps").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet();
         var only = Arg("only", "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(text => text.ToUpperInvariant()).ToArray();
@@ -219,12 +220,25 @@ internal static unsafe class GpuBench
             for (var index = 0; index < computes.Count; index++)
             {
                 var (record, code) = computes[index];
+                if (only.Length > 0 && !only.Any(prefix => $"{record.Hash:X16}".StartsWith(prefix, StringComparison.Ordinal)))
+                {
+                    continue;
+                }
+
                 if (ShaderPrewarmCompiler.TryCompilePrewarm(record, code, compiler,
                         MetalRenderHost.PrewarmSharedInt64Atomics, MetalRenderHost.PrewarmExecGuardElision,
-                        MetalRenderHost.PrewarmSignedZeroInfNanPreserve, out var compiled, out _, out _) &&
+                        MetalRenderHost.PrewarmSignedZeroInfNanPreserve, out var compiled, out _, out var error,
+                        stableImageLimits: MetalStableImageLimits.Of(_device),
+                        runtimeImageSwizzles: MetalRenderHost.PrewarmRuntimeImageSwizzles,
+                        nonUniformSampledImageIndexing: MetalRenderHost.PrewarmNonUniformSampledImageIndexing,
+                        bindlessHeap: MetalRenderHost.BindlessHeapEnabled) &&
                     compiled is MetalCompiledGuestShader metal)
                 {
                     Add(index, record.Hash, new IGuestCompiledShaderAdapter(metal.Shader));
+                }
+                else if (only.Length > 0)
+                {
+                    Console.Error.WriteLine($"not translated: cs=0x{record.Hash:X16} {error}");
                 }
             }
         }
@@ -416,6 +430,10 @@ internal static unsafe class GpuBench
 
     // ---- compile ------------------------------------------------------------------------------
 
+    // A variant's source is named by item index, as dumpmsl= writes it, or by program hash.
+    private static string AltFile(string directory, Item item) =>
+        Path.Combine(directory, $"{item.Hash:X16}.metal") is var named && File.Exists(named) ? named : Path.Combine(directory, $"{item.Index}.metal");
+
     private static Built[] CompileItem(Item item, List<Variant> variants, int workers)
     {
         var result = new Built[variants.Count];
@@ -433,7 +451,7 @@ internal static unsafe class GpuBench
             var pool = MetalNative.objc_autoreleasePoolPush();
             try
             {
-                var source = variant.AltDirectory is { } altDirectory ? File.ReadAllText(Path.Combine(altDirectory, $"{item.Index}.metal")) : variant.Patch(item.Source);
+                var source = variant.AltDirectory is { } altDirectory ? File.ReadAllText(AltFile(altDirectory, item)) : variant.Patch(item.Source);
                 built.Source = source;
                 var t0 = Stopwatch.GetTimestamp();
                 built.Library = CompileLibrary(source, item.Shader.UsesPerVertexInputs, variant.Options, out built.Error);
@@ -786,8 +804,11 @@ internal static unsafe class GpuBench
         public nint Depth;
         public nint SmallTarget;
 
-        public Synth(nint device, bool pattern)
+        private static uint _randomSeed;
+
+        public Synth(nint device, bool pattern, uint randomSeed = 0)
         {
+            _randomSeed = randomSeed;
             _device = device;
             _pattern = pattern;
             for (var i = 0; i < PoolBuffers; i++)
@@ -850,10 +871,30 @@ internal static unsafe class GpuBench
             return buffer;
         }
 
-        // Words of 0..7: small enough that a loop bound or an offset read from memory stays bounded.
+        // Words of 0..7: small enough that a loop bound or an offset read from memory stays bounded. fill=random[:seed] mixes
+        // small counts, offsets, floats of both signs and whole random words instead, for a comparison of outputs (check=1):
+        // lanes of a wave then take different paths, which is where a wrong EXEC guard shows. The step cap bounds its loops.
         private static void Fill(byte* contents, uint bytes)
         {
             var words = (uint*)contents;
+            if (_randomSeed != 0)
+            {
+                var random = new Random((int)_randomSeed);
+                for (uint i = 0; i < bytes / 4; i++)
+                {
+                    words[i] = random.Next(8) switch
+                    {
+                        0 or 1 or 2 => (uint)random.Next(8),
+                        3 => (uint)random.Next(4096),
+                        4 or 5 => BitConverter.SingleToUInt32Bits((float)(random.NextDouble() * 8 - 4)),
+                        6 => (uint)random.Next(1 << 20) * 4,
+                        _ => (uint)random.NextInt64(1L << 32),
+                    };
+                }
+
+                return;
+            }
+
             for (uint i = 0; i < bytes / 4; i++)
             {
                 words[i] = (i * 2654435761u) >> 29;

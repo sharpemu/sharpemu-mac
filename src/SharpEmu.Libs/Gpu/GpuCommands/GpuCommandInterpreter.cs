@@ -586,7 +586,10 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
 
         _callReadsBehindWork = false;
         Span<byte> first = stackalloc byte[sizeof(uint)];
-        _ = _host.TryReadCommandSpan(address, first, CommandSpan(address, BufferEnd(address, dwordCount)), operand: true);
+        var span = CommandSpan(address, BufferEnd(address, dwordCount));
+        _ = CallsReadBehindAllWork
+            ? _host.TryReadCommandSpan(address, first, span, operand: true)
+            : _host.TryReadCalledCommands(address, first, span, (ulong)dwordCount * sizeof(uint));
     }
 
     // The most of a command buffer one read names to the host (ICommandStreamHost.TryReadCommandSpan).
@@ -1233,9 +1236,11 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
         window.Covers(packetAddress, _packetWindowGeneration) ? window : null;
 
     // The dwords from this packet on in which an indexed draw run (TryDrawIndexedRun) is looked for: those of the per-depth
-    // window that still holds it, else those of the command block of this depth (a host that hands over command blocks,
-    // such as the Metal host, has no shared windows), else none, and no run is looked for: a packet behind a ring chunk
-    // advance, where the guest may still be appending, or one served by a one-off read.
+    // window that still holds it, else those the command block of this depth already holds (a host that hands over
+    // command blocks, such as the Metal host, has no shared windows), else none, and no run is looked for: a packet behind
+    // a ring chunk advance, where the guest may still be appending, or one served by a one-off read. The block is never
+    // filled here: the packet's own body is a view of that block's array, and a refill in place would hand the packet's
+    // handler the words of another address.
     private ReadOnlySpan<uint> RunWords(int depth, in PacketCursor cursor, in PacketContext packet)
     {
         if (packet.Remaining < 10)
@@ -1256,7 +1261,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
 
         return cursor.FollowedChunkAdvance
             ? default
-            : BlockWords(depth, packet.PacketAddress, packet.Remaining, 10, Math.Min(packet.Remaining, MaxIndexedRunDraws * 5));
+            : HeldBlockWords(depth, packet.PacketAddress, packet.Remaining, 10, Math.Min(packet.Remaining, MaxIndexedRunDraws * 5));
     }
 
     private PacketWindow? ObtainPacketWindow(int depth, in PacketCursor cursor, ulong packetAddress)

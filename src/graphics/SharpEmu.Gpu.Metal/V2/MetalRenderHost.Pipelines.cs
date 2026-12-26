@@ -339,7 +339,18 @@ internal sealed partial class MetalRenderHost
         var pool = MetalNative.objc_autoreleasePoolPush();
         try
         {
+            // Specializing the function (its function constants) runs the compiler again: a long one names its module.
+            var specializeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+            using var specializeWatch = MetalCompileWatch.Begin($"function specialization hash=0x{module.Hash:X16}");
             var function = NewTranslatedFunction(library, shader, mipStatistics: false, out var specializationError);
+            var specializeMs = System.Diagnostics.Stopwatch.GetElapsedTime(specializeStarted).TotalMilliseconds;
+            if (specializeMs >= 20000)
+            {
+                Console.Error.WriteLine(
+                    $"[METAL-V2][SLOW-COMPILE] function specialization hash=0x{module.Hash:X16} " +
+                    $"source_chars={shader.Source.Length} ms={specializeMs:F0}");
+            }
+
             if (function == 0)
             {
                 ReleaseLibrary(library);
@@ -1874,7 +1885,7 @@ internal sealed partial class MetalRenderHost
         MetalPipelineCompiler.Result? compiled;
         try
         {
-            if (!Compiler.TryTake(program.Id, build, out compiled, $"cs=0x{hash:X16}"))
+            if (!Compiler.TryTake(program.Id, build, out compiled, $"cs=0x{hash:X16} program={program.Id}"))
             {
                 return false;
             }
@@ -1885,7 +1896,7 @@ internal sealed partial class MetalRenderHost
             // dispatch's own compile reports why. A prefetch leaves that compile to the dispatch.
             if (!_prefetchingPipeline)
             {
-                _ = Compiler.TryTake(program.Id, build, out _, $"cs=0x{hash:X16}");
+                _ = Compiler.TryTake(program.Id, build, out _, $"cs=0x{hash:X16} program={program.Id}");
             }
 
             return false;
@@ -1981,7 +1992,7 @@ internal sealed partial class MetalRenderHost
         var build = ComputePipelineBuild(description.Program, hash);
         // True even when the pool is disposed (teardown) and nothing starts: the cache must not then ask
         // TryCreateComputePipeline on this thread, which would build and register here.
-        _ = Compiler.Start(description.Program.Id, () => GpuFatal.Speculatively(build), $"cs=0x{hash:X16}");
+        _ = Compiler.Start(description.Program.Id, () => GpuFatal.Speculatively(build), $"cs=0x{hash:X16} program={description.Program.Id}");
         return true;
     }
 
@@ -2402,7 +2413,7 @@ internal sealed partial class MetalRenderHost
         return false;
     }
 
-    public bool TryReadGuestWord(ulong address, out uint word)
+    private bool TryReadGuestWordCore(ulong address, out uint word)
     {
         if (_concurrentAssumptions is { } assumptions)
         {
@@ -2432,7 +2443,7 @@ internal sealed partial class MetalRenderHost
         return true;
     }
 
-    public bool TryReadCleanGuestWord(ulong address, out uint word)
+    private bool TryReadCleanGuestWordCore(ulong address, out uint word)
     {
         word = 0;
         if (_concurrentAssumptions is { } assumptions)
@@ -2497,7 +2508,7 @@ internal sealed partial class MetalRenderHost
         return true;
     }
 
-    public bool TryReadResidentGuestBytes(ulong address, Span<byte> destination, bool clean)
+    private bool TryReadResidentGuestBytesCore(ulong address, Span<byte> destination, bool clean)
     {
         if (destination.IsEmpty)
         {
@@ -2514,11 +2525,24 @@ internal sealed partial class MetalRenderHost
         // the newest pending writer of each such byte is a command-processor write or a label whose
         // bytes an overlay holds (PendingGpuWriteBytesAnsweredByOverlays), read below as written.
         var size = (ulong)destination.Length;
-        if (_imageCache.HasGpuModifiedImageBytes(address, size) ||
-            (_gpuWrites.MayCover(address, size) && _gpuWrites.PendingSerial(address, size, CompletedSerial) != 0 &&
-             !PendingGpuWriteBytesAnsweredByOverlays(address, size, clean)))
+        if (_imageCache.HasGpuModifiedImageBytes(address, size))
         {
             return false;
+        }
+
+        if (_gpuWrites.MayCover(address, size) && _gpuWrites.PendingSerial(address, size, CompletedSerial) != 0 &&
+            !PendingGpuWriteBytesAnsweredByOverlays(address, size, clean))
+        {
+            // A run of a table a pending copy writes: its words read one by one (TryReadGuestWord, TryReadCleanGuestWord) are
+            // each answered through that copy, after a walk of the write records for each. The run asks once.
+            if (!CapturesCopies || _pendingCopies.Count == 0 || (clean && !CleanReadsLanded) ||
+                !TryReadThroughPendingCopy(address, destination))
+            {
+                return false;
+            }
+
+            NotePendingAnswer(address, destination.Length);
+            return true;
         }
 
         if (!_backing.TryReadBacking(address, destination))
@@ -2734,7 +2758,7 @@ internal sealed partial class MetalRenderHost
     // worker, each range takes the ownership test a word read of it takes, recorded as that read records it
     // (TryCompareGuestWordsConcurrent); on the worker, TryCompareResidentGuestBytes's refusals, under which a word read
     // would read every byte straight from memory.
-    public bool TryCompareGuestWords(ReadOnlySpan<ulong> addresses, ReadOnlySpan<int> lengths, ReadOnlySpan<byte> recorded)
+    private bool TryCompareGuestWordsCore(ReadOnlySpan<ulong> addresses, ReadOnlySpan<int> lengths, ReadOnlySpan<byte> recorded)
     {
         var count = addresses.Length;
         if (lengths.Length != count)
@@ -2783,14 +2807,18 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
+        // A word a command-processor copy still has to write is one the CPU knows (CapturesCopies): its reads never wait, so
+        // the shader keeps it in its table and is not translated again.
+        // Nor is a write a constant read ahead has stood for the wait on (IsAwaitedWrite).
         if (_relay.IsGpuQueueThread)
         {
-            return _gpuWrites.PendingSerial(address, sizeof(uint), CompletedSerial) != 0 &&
-                _gpuWrites.LastMatch.Origin != MetalGpuWriteOrigin.Unbounded;
+            var serial = _gpuWrites.PendingSerial(address, sizeof(uint), CompletedSerial);
+            return serial != 0 && _gpuWrites.LastMatch.Origin != MetalGpuWriteOrigin.Unbounded &&
+                !IsAwaitedWrite(address, serial, worker: true) && !IsCapturedCopyWord(address);
         }
 
         return _gpuWrites.TryPendingSerialSnapshot(address, sizeof(uint), SignaledSerial(), out var pending, includeUnbounded: false) &&
-            pending != 0;
+            pending != 0 && !IsAwaitedWrite(address, pending, worker: false) && !IsCapturedCopyWordConcurrent(address);
     }
 
     // Resource tables are read straight from the backing, so a WRITE_DATA that patched one

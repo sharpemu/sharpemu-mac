@@ -90,6 +90,11 @@ internal readonly unsafe struct MetalEncoder : IEquatable<MetalEncoder>
     {
         if (_modern is not null)
         {
+            if (MetalBufferLiveness.Enabled && buffer != 0)
+            {
+                MetalBufferLiveness.CheckBound(buffer, Sel.SetBuffer[(int)stage], index);
+            }
+
             _modern.SetBuffer(stage, buffer, offset, index);
         }
         else

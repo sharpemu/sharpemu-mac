@@ -116,6 +116,34 @@ public sealed unsafe class GuestMirrorTranslator
     }
 
     /// <summary>
+    /// The guest ranges the owner mapped or unmapped after change number <paramref name="since"/>, and the number they
+    /// bring it to (<see cref="IGuestBackedSpace.TryCollectMappingChanges"/>); false when the ring no longer holds them all
+    /// or the table is incomplete, so every translation must be taken as changed. A lookup made after this call sees
+    /// every change it counted: the owner moves the mapping generation and makes the table's sequence odd before it logs a
+    /// change, so neither a cached range nor a table read from before the change can answer.
+    /// </summary>
+    public bool TryCollectMappingChanges(long since, List<(ulong Address, ulong Size)> changes, out long now)
+    {
+        changes.Clear();
+        var sequence = ChangeSequence;
+        now = (long)sequence;
+        if (since < 0 || since > now || sequence - (ulong)since > (ulong)_logCapacity || !IsComplete) return false;
+        for (var number = (ulong)since; number < sequence; number++)
+        {
+            if (!GuestViewTableReader.TryReadLog(_log, _logCapacity, number, out var change))
+            {
+                changes.Clear();
+                return false;
+            }
+
+            // A protection change leaves every translation as it was.
+            if (change.Kind != GuestViewLogKind.Protect) changes.Add((change.Address, change.Size));
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Whether translations count their cache hits and misses (<see cref="CacheHits"/>,
     /// <see cref="CacheMisses"/>). Off unless SHARPEMU_SPLIT_STATS=1: the worker, the program
     /// resolvers and the ring threads all translate, and a counter they share is a cache line

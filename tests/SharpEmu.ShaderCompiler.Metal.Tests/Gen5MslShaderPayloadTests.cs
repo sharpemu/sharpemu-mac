@@ -52,13 +52,17 @@ public sealed class Gen5MslShaderPayloadTests(ITestOutputHelper output)
         (typeof(Gen5MslShader.BufferWordConstant), ["Dword", "Index"]),
     ];
 
+    // The translation disk cache keeps this one beside the payload (IGuestCompiledShader.InputLocationMask).
+    private static bool IsKeptBesideThePayload(PropertyInfo property) =>
+        property.DeclaringType == typeof(Gen5MslShader) && property.Name == nameof(Gen5MslShader.InputLocationMask);
+
     [Fact]
     public void ThePayloadWritesEveryPropertyOfTheRecordsItHolds()
     {
         foreach (var (type, properties) in PinnedProperties)
         {
             var actual = type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
-                .Where(static property => property.Name != "EqualityContract")
+                .Where(static property => property.Name != "EqualityContract" && !IsKeptBesideThePayload(property))
                 .Select(static property => property.Name).Order(StringComparer.Ordinal).ToArray();
             Assert.Equal(properties.Order(StringComparer.Ordinal).ToArray(), actual);
         }
@@ -279,7 +283,7 @@ public sealed class Gen5MslShaderPayloadTests(ITestOutputHelper output)
 
         foreach (var property in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
         {
-            if (property.Name == "EqualityContract" || property.GetIndexParameters().Length != 0)
+            if (property.Name == "EqualityContract" || IsKeptBesideThePayload(property) || property.GetIndexParameters().Length != 0)
             {
                 continue;
             }
@@ -292,7 +296,7 @@ public sealed class Gen5MslShaderPayloadTests(ITestOutputHelper output)
     {
         foreach (var property in value.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance))
         {
-            if (property.Name == "EqualityContract")
+            if (property.Name == "EqualityContract" || IsKeptBesideThePayload(property))
             {
                 continue;
             }

@@ -11,10 +11,15 @@ namespace SharpEmu.Gpu.Metal.V2;
 // SHARPEMU_METAL_V2_PROFILE_SHADERS=1, the vertex and pixel hashes; otherwise the vertex or compute
 // one), so a submission that faults or hangs names the encoders that did not complete and the
 // pipelines they ran. Metal 4 reports no such thing, so MetalQueue uses the classic API with it.
+// SHARPEMU_METAL_V2_ENCODER_STATUS=split also ends the compute encoder after every dispatch, so the encoder a GPU page
+// fault names holds one dispatch: the faulting program (diagnostic; it changes scheduling).
 internal sealed partial class MetalRenderHost
 {
     internal static readonly bool EncoderStatusEnabled =
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_ENCODER_STATUS") == "1";
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_ENCODER_STATUS") is "1" or "split";
+
+    private static readonly bool EncoderStatusSplit =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_ENCODER_STATUS") == "split";
 
     private const nuint ErrorOptionEncoderExecutionStatus = 1;
     private static readonly Lazy<nint> EncoderStatusDescriptor = new(() =>
@@ -64,7 +69,7 @@ internal sealed partial class MetalRenderHost
     }
 
     // The encoders of a failed submission that did not complete, with their last signposts.
-    private static string DescribeEncoderStatus(nint error)
+    internal static string DescribeEncoderStatus(nint error)
     {
         if (!EncoderStatusEnabled || error == 0)
         {

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
@@ -9,11 +10,24 @@ using SharpEmu.ShaderCompiler.Resources;
 
 namespace SharpEmu.Libs.Gpu.Rendering;
 
+/// <summary>What the recorder knows of the records of indirect dispatches behind the guard a host recorded last.</summary>
+public interface IGuardedArguments
+{
+    /// <summary>Whether no dispatch since the last <see cref="NoteGuardPass"/> can have written these bytes.</summary>
+    bool HoldsGuardedArguments(ulong address, ulong size);
+
+    /// <summary>
+    /// The host records a guard here, ordered after every dispatch so far. Not called for a guard that runs beside the
+    /// dispatches before it: it may copy a record before one of them has written it, so their writes stay noted.
+    /// </summary>
+    void NoteGuardPass();
+}
+
 // Consecutive dispatches whose shader access barriers the host deferred (TryDeferShaderAccessBarrier):
 // a dispatch joins the chain without a hazard barrier when it touches nothing an earlier member
 // wrote and writes nothing an earlier member touched. A host that records every barrier at once
 // resets the chain after each dispatch, so every dispatch with storage writes takes its barrier.
-internal sealed class DispatchChain
+internal sealed class DispatchChain : IGuardedArguments
 {
     private const int MaxSpans = 1024;
     private const ulong IndirectArgumentBytes = 12;
@@ -42,6 +56,8 @@ internal sealed class DispatchChain
     private bool _unknownAccesses;
     private bool _indirect;
     private bool _recordUnknownAccesses;
+    // Not all of its writes are known: more than reads of an unknown place, which _recordUnknownAccesses counts too.
+    private bool _recordUnknownWrites;
     private bool _recordArgumentsGuarded;
     private bool _dropped;
     private bool _guestSynced;
@@ -60,6 +76,8 @@ internal sealed class DispatchChain
     private bool _readImages;
     private bool _wroteImages;
     private bool _recordConservative;
+    // Why this dispatch's accesses are not all known, for the report.
+    private UnknownAccess _recordUnknown;
     private bool _recordReadsImages;
     private bool _recordWritesImages;
     private long _promotions;
@@ -67,28 +85,69 @@ internal sealed class DispatchChain
     private ulong _program;
     private bool _oneProgram;
 
+    /// <summary>What the bindless heap holds, from a host that has one; without it a dispatch that reads the heap is ordered.</summary>
+    public IHeapTextures? HeapTextures { get; init; }
+
     // The chain's distinct spans (tests).
     internal int SpanCount => _read.Count + _written.Count + _atomic.Count;
 
     // The dispatches recorded since the last one the stream ordered (DispatchOverlap): those an overlap-marked dispatch
     // runs beside on a host that honours the mark. Kept apart from the deferred-barrier chain above, which a host that
     // records its barriers at once resets after every dispatch.
-    private readonly List<GuestSpan> _groupTouched = new();
-    private readonly List<GuestSpan> _groupWritten = new();
-    private bool _groupConservative;
+    private readonly OverlapSpans _groupTouched = new();
+    private readonly OverlapSpans _groupWritten = new();
+    // One of them, or this dispatch, may write anywhere, or reads what only an order can keep whole.
+    private bool _groupUnknown;
+    private bool _groupRecordUnknown;
     private bool _groupReadImages;
     private bool _groupWroteImages;
     private bool _groupIndirect;
     // The data each image the group's and this dispatch's shaders use covers (OverlapImageSpans), and whether one of them
     // has none the request builders resolve.
-    private readonly List<GuestSpan> _groupImageRead = new();
-    private readonly List<GuestSpan> _groupImageWritten = new();
+    private readonly OverlapSpans _groupImageRead = new();
+    private readonly OverlapSpans _groupImageWritten = new();
     private bool _groupImagesUnresolved;
     // For the group's checks: the bytes read and written other than by atomics, and those of buffers every access of
-    // which is an atomic (BufferResourceInfo.AtomicOnly), which are both read and written.
-    private readonly List<GuestSpan> _groupRead = new();
-    private readonly List<GuestSpan> _groupPlainWritten = new();
-    private readonly List<GuestSpan> _groupAtomic = new();
+    // which is an atomic (BufferResourceInfo.AtomicOnly), which are both read and written. A read of an arena its dispatch
+    // also writes has the tag ArenaTag.
+    private readonly OverlapSpans _groupRead = new();
+    private readonly OverlapSpans _groupPlainWritten = new();
+    private readonly OverlapSpans _groupAtomic = new();
+    // The one program all dispatches of the group run, 0 when they run several or one without a hash.
+    private ulong _groupProgram;
+    private bool _groupEmpty = true;
+    // Reads whose place nothing here knows (LiveSwitches.OverlapHeap): the heap's textures, by the image arrays they are read
+    // through, and buffers read through pointers without a bound or V#s the shader loads itself. They only read, so only a
+    // write can conflict with them: for the heap one of bytes its textures lie over, for a pointer one of any buffer.
+    private uint _recordHeapArrays;
+    private uint _groupHeapArrays;
+    private bool _recordUnprovenReads;
+    // IHeapTextures.Removals when the group began.
+    private long _groupHeapSince;
+    // What the dispatch writes, as one number, when it reads nothing it writes and either writes an image
+    // (LiveSwitches.OverlapSameOutputs) or is one of an indirect step (LiveSwitches.OverlapIndirectStep), else 0; and that of
+    // the group's dispatches that write buffers, read the heap, or read unproven places.
+    private ulong _recordOutputs;
+    private bool _recordReadsOutputs;
+    // _recordOutputs names an indirect step (StepOutputs), not just a set of outputs.
+    private bool _recordIsStep;
+    // It writes a buffer through a V# without a stride: bytes of a span that may hold more than this output.
+    private bool _recordWritesRawBuffer;
+    // The indirect step the last dispatch with outputs belonged to (StepOutputs): what it writes, where its counts are, and
+    // which step it is.
+    private ulong _stepOutputs;
+    private ulong _stepArguments;
+    private ulong _step;
+    private OutputsOf _groupBufferWriters;
+    private OutputsOf _groupHeapReaders;
+    private OutputsOf _groupUnprovenReaders;
+    // The spans of at least ArenaBytes this dispatch both reads and writes (LiveSwitches.OverlapSharedArena).
+    private readonly List<GuestSpan> _recordArenas = new();
+    // Whether the program loads V#s and reads through them, which no check above sees (report count).
+    private bool _recordHiddenReads;
+    // A program behind an unknown access of the group (trace).
+    private ulong _groupUnknownProgram;
+    private ulong _groupUnprovenProgram;
     // This dispatch's spans for the group's checks, apart from the chain's (_recordRead, _recordWritten, _recordAtomic),
     // which class an atomic binding by any atomic access rather than by atomic-only access.
     private readonly List<GuestSpan> _groupRecordTouched = new();
@@ -102,13 +161,13 @@ internal sealed class DispatchChain
     private GuestSpan _recordIndirect;
     // The accesses of the group and of this dispatch that go through no buffer descriptor: device-address ranges (which
     // all count as reads) and the indirect arguments. They stay ordered when descriptor accesses do not.
-    private readonly List<GuestSpan> _groupAddressed = new();
-    private readonly List<GuestSpan> _groupAddressedWritten = new();
+    private readonly OverlapSpans _groupAddressed = new();
+    private readonly OverlapSpans _groupAddressedWritten = new();
     private readonly List<GuestSpan> _recordAddressed = new();
     private readonly List<GuestSpan> _recordAddressedWritten = new();
     // What the pointers of the group and of this dispatch can read past the ranges above: a handle whose run-time offset
     // nothing bounds (DeviceAddressBands.TryGetTail). One with a proven offset counts with its bands above instead.
-    private readonly List<GuestSpan> _groupPointerTails = new();
+    private readonly OverlapSpans _groupPointerTails = new();
     private readonly List<GuestSpan> _recordPointerTails = new();
     private readonly List<(ulong Start, ulong End)> _addressWindows = new();
     private readonly List<DeviceAddressBands.Entry> _addressBands = new();
@@ -124,8 +183,11 @@ internal sealed class DispatchChain
     /// only where their data does (<see cref="OverlapImageSpans"/>), and two writes of the same buffer or image bytes that
     /// neither reads are not ordered (<see cref="OverlapWritesApart"/>), nor atomics against atomics on buffers both sides access
     /// solely through atomics (<see cref="OverlapAtomicsApart"/>), nor, while <see cref="LiveSwitches.OverlapBuffersApart"/>
-    /// is on and the group used no images and no indirect arguments, any two accesses through buffer descriptors. A pointer reads the bytes its offset is proven to reach, the same
-    /// the host binds, or its whole window without a proof (<see cref="LiveSwitches.OverlapPointerWindow"/>).
+    /// is on and the group used no images and no indirect arguments, any two accesses through buffer descriptors but a read
+    /// and a write by different programs (<see cref="LiveSwitches.OverlapProgramOrder"/>). A pointer reads the bytes its offset
+    /// is proven to reach, the same the host binds, or its whole window without a proof (<see cref="LiveSwitches.OverlapPointerWindow"/>).
+    /// A read of an unknown place - a texture of the bindless heap, a buffer behind a pointer nothing bounds - is ordered against
+    /// writes it can meet only (<see cref="LiveSwitches.OverlapHeap"/>, <see cref="LiveSwitches.OverlapSameOutputs"/>).
     /// SHARPEMU_DISPATCH_OVERLAP_HAZARDS=0 runs every marked dispatch beside the ones before it again.
     /// </summary>
     public bool KeepsOverlap(bool marked)
@@ -137,14 +199,37 @@ internal sealed class DispatchChain
             return marked;
         }
 
-        var unknown = _groupConservative || _recordConservative || _groupTouched.Count > MaxSpans;
+        var unknown = _groupUnknown || _groupRecordUnknown || _groupTouched.Count > MaxSpans;
         var imagesMeet = (_recordReadsImages && _groupWroteImages) || (_recordWritesImages && (_groupWroteImages || _groupReadImages));
         var cause = OverlapCause.None;
+        var unknownBy = UnknownAccess.None;
+        var arenas = false;
+        if (LiveSwitches.OverlapSameProgram.Value != 0 && RepeatsTheGroupsProgram() &&
+            (!imagesMeet || ImageCause() is OverlapCause.None ||
+             // Of a program that reads the heap no image was looked at before LiveSwitches.OverlapHeap: one that cannot be
+             // resolved is no reason to order its repeats now.
+             (_recordHeapArrays != 0 && ImageCause() == OverlapCause.ImageUnresolved)))
+        {
+            DispatchChainTally.NoteOverlapSameProgram();
+            AddToGroup();
+            return true;
+        }
+
         if (unknown)
         {
-            cause = OverlapCause.Unknown;
+            unknownBy = _groupRecordUnknown ? _recordUnknown : _groupUnknown ? UnknownAccess.Before : UnknownAccess.Spans;
         }
-        else if (_recordIndirect.Size != 0 && Overlaps(_recordIndirect, _groupWritten))
+        else
+        {
+            unknownBy = UnprovenReadsMeet();
+        }
+
+        if (unknownBy != UnknownAccess.None)
+        {
+            cause = OverlapCause.Unknown;
+            DispatchChainTally.NoteOverlapUnknown(unknownBy);
+        }
+        else if (_recordIndirect.Size != 0 && _groupWritten.Meets(_recordIndirect))
         {
             cause = OverlapCause.Indirect;
         }
@@ -156,23 +241,37 @@ internal sealed class DispatchChain
             // group that used images or indirect arguments, whose buffers the rules below compare. An access by address is
             // still ordered: a reader ran beside the copy that writes what its pointer names, and read the bytes from
             // before it.
-            cause = Overlaps(_recordAddressed, _groupWritten) || Overlaps(_groupRecordTouched, _groupAddressedWritten)
+            cause = _groupWritten.Meets(_recordAddressed) || _groupAddressedWritten.Meets(_groupRecordTouched)
                     ? OverlapCause.BufferReadAfterWrite
-                : Overlaps(_groupRecordWritten, _groupAddressed) || Overlaps(_recordAddressedWritten, _groupTouched)
+                : _groupAddressed.Meets(_groupRecordWritten) || _groupTouched.Meets(_recordAddressedWritten)
                     ? OverlapCause.BufferWriteAfterRead
                 : OverlapCause.None;
+            if (cause == OverlapCause.None && LiveSwitches.OverlapProgramOrder.Value != 0)
+            {
+                // Two programs that meet as writer and reader look like a producer and its consumer, which the console may
+                // only seem to run together: a short producer is done before the next dispatch starts there. Repeats of one
+                // program share the arenas their descriptors span (a skinning pass, the builds of one step) and are what the
+                // rule is worth having for.
+                cause = _groupPlainWritten.MeetsOtherProgram(_groupRecordRead, _recordProgram) ||
+                        _groupAtomic.MeetsOtherProgram(_groupRecordRead, _recordProgram) ||
+                        _groupPlainWritten.MeetsOtherProgram(_groupRecordAtomic, _recordProgram)
+                        ? OverlapCause.OtherProgramReadAfterWrite
+                    : _groupRead.MeetsOtherProgram(_recordPlainWritten, _recordProgram) ||
+                        _groupAtomic.MeetsOtherProgram(_recordPlainWritten, _recordProgram) ||
+                        _groupRead.MeetsOtherProgram(_groupRecordAtomic, _recordProgram)
+                        ? OverlapCause.OtherProgramWriteAfterRead
+                    : OverlapCause.None;
+            }
         }
-        else if (Overlaps(_groupRecordRead, _groupPlainWritten) || Overlaps(_groupRecordRead, _groupAtomic) ||
-                 Overlaps(_groupRecordAtomic, _groupPlainWritten))
+        else if (ReadsMeetWritten(ref arenas) || _groupAtomic.Meets(_groupRecordRead) || _groupPlainWritten.Meets(_groupRecordAtomic))
         {
             cause = OverlapCause.BufferReadAfterWrite;
         }
-        else if (Overlaps(_recordPlainWritten, _groupRead) || Overlaps(_recordPlainWritten, _groupAtomic) ||
-                 Overlaps(_groupRecordAtomic, _groupRead))
+        else if (WritesMeetRead(ref arenas) || _groupAtomic.Meets(_recordPlainWritten) || _groupRead.Meets(_groupRecordAtomic))
         {
             cause = OverlapCause.BufferWriteAfterRead;
         }
-        else if (Overlaps(_groupRecordAtomic, _groupAtomic))
+        else if (_groupAtomic.Meets(_groupRecordAtomic))
         {
             // Atomics against atomics: the GPU performs each one whole, in whatever order the two dispatches reach the
             // bytes, as the console does with the two running together (an append counter both bump). Nothing else
@@ -186,7 +285,7 @@ internal sealed class DispatchChain
                 cause = OverlapCause.BufferAtomics;
             }
         }
-        else if (Overlaps(_recordPlainWritten, _groupPlainWritten))
+        else if (_groupPlainWritten.Meets(_recordPlainWritten))
         {
             // Writes of the same bytes with no read of them between leave whichever lands last on the console as well:
             // nothing reads a value the order decides, so they stay beside each other (OverlapWritesApart).
@@ -202,13 +301,7 @@ internal sealed class DispatchChain
 
         if (cause == OverlapCause.None && imagesMeet)
         {
-            // Two images meet only where their data does; one whose data is not resolved meets every other. Images both
-            // sides only write meet as two buffer writes do (OverlapWritesApart).
-            cause = !OverlapImageSpans || _recordImagesUnresolved || _groupImagesUnresolved ? OverlapCause.ImageUnresolved
-                : Overlaps(_recordImageRead, _groupImageWritten) || Overlaps(_recordImageWritten, _groupImageRead)
-                    ? OverlapCause.Image
-                : Overlaps(_recordImageWritten, _groupImageWritten) && !OverlapWritesApart ? OverlapCause.ImageWriteAfterWrite
-                : OverlapCause.None;
+            cause = ImageCause();
             if (cause == OverlapCause.None)
             {
                 DispatchChainTally.NoteOverlapImagesApart();
@@ -217,23 +310,302 @@ internal sealed class DispatchChain
 
         if (cause == OverlapCause.None)
         {
+            cause = HeapCause();
+        }
+
+        if (cause == OverlapCause.None)
+        {
             // Last, so that its counts are the orderings nothing else asked for.
-            cause = Overlaps(_recordPointerTails, _groupWritten) ? OverlapCause.PointerWindowReadAfterWrite
-                : Overlaps(_groupRecordWritten, _groupPointerTails) ? OverlapCause.PointerWindowWriteAfterRead
+            cause = _groupWritten.Meets(_recordPointerTails) ? OverlapCause.PointerWindowReadAfterWrite
+                : _groupPointerTails.Meets(_groupRecordWritten) ? OverlapCause.PointerWindowWriteAfterRead
                 : OverlapCause.None;
         }
 
         if (cause != OverlapCause.None)
         {
             DispatchChainTally.NoteOverlapOrdered(cause);
+            if (DispatchChainTally.TracesOverlaps)
+            {
+                TraceOrdered(cause, unknownBy);
+            }
+
             ResetGroup();
             AddToGroup();
             return false;
         }
 
+        NoteFreed(arenas);
         AddToGroup();
         return true;
     }
+
+    // A read of an unknown buffer meets every buffer write, except where the group's writers and this dispatch are
+    // alternatives of one step (_recordOutputs). It does not meet an image write: a written image has storage of its own, and
+    // a buffer sees its texels only after a copy the host records and orders by itself.
+    private UnknownAccess UnprovenReadsMeet() =>
+        _recordUnprovenReads && !_groupBufferWriters.AreAll(_recordOutputs) ? UnknownAccess.Reads
+        : _groupRecordWritten.Count != 0 && !_groupUnprovenReaders.AreAll(_recordOutputs) ? UnknownAccess.ReadsBefore
+        : UnknownAccess.None;
+
+    // Whether a texture of the heap lies over what is written on the other side: an image, or, for a texture that reads the
+    // guest bytes themselves, a buffer. The heap is asked once this dispatch is prepared, so it holds what this dispatch reads;
+    // what it let go of since the group began counts too, for the readers in front.
+    private OverlapCause HeapCause()
+    {
+        if (_recordHeapArrays == 0 && _groupHeapArrays == 0)
+        {
+            return OverlapCause.None;
+        }
+
+        if (HeapTextures is not { } heap)
+        {
+            return OverlapCause.HeapReadAfterWrite;
+        }
+
+        var inPlace = heap.HoldsInPlace(_groupHeapSince);
+        if (_recordHeapArrays != 0)
+        {
+            for (var index = 0; index < _groupImageWritten.Count; index++)
+            {
+                if ((_recordOutputs == 0 || _groupImageWritten.TagAt(index) != _recordOutputs) &&
+                    heap.Meets(_recordHeapArrays, _groupImageWritten[index], _groupHeapSince))
+                {
+                    return OverlapCause.HeapReadAfterWrite;
+                }
+            }
+
+            for (var index = 0; inPlace && index < _groupWritten.Count; index++)
+            {
+                if (heap.MeetsInPlace(_recordHeapArrays, _groupWritten[index], _groupHeapSince))
+                {
+                    return OverlapCause.HeapReadAfterWrite;
+                }
+            }
+
+            if (_groupWroteImages && (_groupImagesUnresolved || !OverlapImageSpans))
+            {
+                return OverlapCause.HeapReadAfterWrite;
+            }
+        }
+
+        if (_groupHeapArrays != 0)
+        {
+            if (!_groupHeapReaders.AreAll(_recordOutputs))
+            {
+                foreach (var span in _recordImageWritten)
+                {
+                    if (heap.Meets(_groupHeapArrays, span, _groupHeapSince))
+                    {
+                        return OverlapCause.HeapWriteAfterRead;
+                    }
+                }
+            }
+
+            if (inPlace)
+            {
+                foreach (var span in _groupRecordWritten)
+                {
+                    if (heap.MeetsInPlace(_groupHeapArrays, span, _groupHeapSince))
+                    {
+                        return OverlapCause.HeapWriteAfterRead;
+                    }
+                }
+            }
+
+            if (_recordWritesImages && (_recordImagesUnresolved || !OverlapImageSpans))
+            {
+                return OverlapCause.HeapWriteAfterRead;
+            }
+        }
+
+        return OverlapCause.None;
+    }
+
+    // Counts what this dispatch, which stays beside the group, would have been ordered for.
+    private void NoteFreed(bool arenas)
+    {
+        if (_groupEmpty)
+        {
+            return;
+        }
+
+        if (arenas)
+        {
+            DispatchChainTally.NoteOverlapArena();
+        }
+
+        if (_recordHiddenReads && _groupWritten.Count != 0)
+        {
+            DispatchChainTally.NoteOverlapHiddenReads();
+        }
+
+        var unproven = (_recordUnprovenReads && _groupBufferWriters.Any) || (_groupUnprovenReaders.Any && _groupRecordWritten.Count != 0);
+        var sampled = _recordIsStep && StepOutputIsInTheHeap();
+        if (_recordIsStep && (unproven || sampled))
+        {
+            // Beside each other by LiveSwitches.OverlapIndirectStep alone.
+            DispatchChainTally.NoteOverlapIndirectStep(sampled);
+        }
+        else if (unproven || (!_recordIsStep && _recordOutputs != 0 && (_recordHeapArrays | _groupHeapArrays) != 0 && _groupHeapReaders.AreAll(_recordOutputs)))
+        {
+            // Beside each other by LiveSwitches.OverlapSameOutputs.
+            DispatchChainTally.NoteOverlapSameOutputs();
+        }
+        else if ((_recordHeapArrays | _groupHeapArrays) != 0)
+        {
+            DispatchChainTally.NoteOverlapHeapApart();
+        }
+        else if (_recordUnprovenReads || _groupUnprovenReaders.Any)
+        {
+            DispatchChainTally.NoteOverlapReadsApart();
+        }
+    }
+
+    // Whether a texture this dispatch or the ones before it can reach through the heap lies over an image their step writes: the
+    // one known read the rule leaves out (HeapCause). Such an output is in the heap for the pass behind the step; a program of
+    // the step itself that sampled it would read what the others are writing.
+    private bool StepOutputIsInTheHeap()
+    {
+        var arrays = _recordHeapArrays | _groupHeapArrays;
+        for (var index = 0; arrays != 0 && HeapTextures is not null && index < _groupImageWritten.Count; index++)
+        {
+            if (_groupImageWritten.TagAt(index) == _recordOutputs && HeapTextures.Meets(arrays, _groupImageWritten[index], _groupHeapSince))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // DispatchChainTally.TracesOverlaps: what this dispatch was ordered for, and the first pair of spans that shows it.
+    private void TraceOrdered(OverlapCause cause, UnknownAccess unknownBy)
+    {
+        var (span, other, program) = cause switch
+        {
+            OverlapCause.Unknown => (default, default, unknownBy == UnknownAccess.Before ? _groupUnknownProgram
+                : unknownBy == UnknownAccess.ReadsBefore ? _groupUnprovenProgram
+                : _groupWritten.Count != 0 ? _groupWritten.ProgramAt(0) : 0),
+            OverlapCause.Indirect => Pair([_recordIndirect], _groupWritten),
+            OverlapCause.BufferReadAfterWrite or OverlapCause.OtherProgramReadAfterWrite => First(Pair(_groupRecordRead, _groupPlainWritten),
+                Pair(_groupRecordRead, _groupAtomic), Pair(_groupRecordAtomic, _groupPlainWritten), Pair(_recordAddressed, _groupWritten)),
+            OverlapCause.BufferWriteAfterRead or OverlapCause.OtherProgramWriteAfterRead => First(Pair(_recordPlainWritten, _groupRead),
+                Pair(_recordPlainWritten, _groupAtomic), Pair(_groupRecordAtomic, _groupRead), Pair(_groupRecordWritten, _groupAddressed)),
+            OverlapCause.BufferWriteAfterWrite => Pair(_recordPlainWritten, _groupPlainWritten),
+            OverlapCause.BufferAtomics => Pair(_groupRecordAtomic, _groupAtomic),
+            OverlapCause.Image => First(Pair(_recordImageRead, _groupImageWritten), Pair(_recordImageWritten, _groupImageRead)),
+            OverlapCause.ImageWriteAfterWrite => Pair(_recordImageWritten, _groupImageWritten),
+            OverlapCause.PointerWindowReadAfterWrite => Pair(_recordPointerTails, _groupWritten),
+            OverlapCause.PointerWindowWriteAfterRead => Pair(_groupRecordWritten, _groupPointerTails),
+            OverlapCause.HeapReadAfterWrite => HeapPair(_recordHeapArrays, _groupImageWritten),
+            OverlapCause.HeapWriteAfterRead => (_recordImageWritten.Find(written => HeapTextures?.Meets(_groupHeapArrays, written, _groupHeapSince) == true),
+                default, _groupProgram),
+            _ => default,
+        };
+        DispatchChainTally.Trace(FormattableString.Invariant(
+            $"cause={cause}{(unknownBy == UnknownAccess.None ? string.Empty : $"/{unknownBy}")} before=0x{program:X16} after=0x{_recordProgram:X16} ") +
+            FormattableString.Invariant($"span=0x{span.Address:X}+0x{span.Size:X} other=0x{other.Address:X}+0x{other.Size:X}"));
+
+        static (GuestSpan Span, GuestSpan Other, ulong Program) First(params ReadOnlySpan<(GuestSpan Span, GuestSpan Other, ulong Program)> pairs)
+        {
+            foreach (var pair in pairs)
+            {
+                if (pair.Span.Size != 0)
+                {
+                    return pair;
+                }
+            }
+
+            return default;
+        }
+
+        static (GuestSpan Span, GuestSpan Other, ulong Program) Pair(List<GuestSpan> spans, OverlapSpans group)
+        {
+            foreach (var span in spans)
+            {
+                if (group.Find(span, 0) is var index and >= 0)
+                {
+                    return (span, group[index], group.ProgramAt(index));
+                }
+            }
+
+            return default;
+        }
+
+        (GuestSpan Span, GuestSpan Other, ulong Program) HeapPair(uint arrays, OverlapSpans written)
+        {
+            for (var index = 0; index < written.Count; index++)
+            {
+                if (HeapTextures?.Meets(arrays, written[index], _groupHeapSince) == true)
+                {
+                    return (default, written[index], written.ProgramAt(index));
+                }
+            }
+
+            return default;
+        }
+    }
+
+    // LiveSwitches.OverlapSharedArena: a V# often spans an arena many dispatches share, each taking its own part at an offset the
+    // shader reads from a record, so all of them read and write one and the same span. A reader of such a span that also
+    // writes it, beside another writer of it, is taken for a job of the same step.
+    internal const ulong ArenaBytes = 1 << 20;
+    private const ulong ArenaTag = 1;
+
+    private bool ReadsMeetWritten(ref bool arenas)
+    {
+        foreach (var read in _groupRecordRead)
+        {
+            for (var index = _groupPlainWritten.Find(read, 0); index >= 0; index = _groupPlainWritten.Find(read, index + 1))
+            {
+                if (_groupPlainWritten[index] != read || !_recordArenas.Contains(read))
+                {
+                    return true;
+                }
+
+                arenas = true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool WritesMeetRead(ref bool arenas)
+    {
+        foreach (var written in _recordPlainWritten)
+        {
+            for (var index = _groupRead.Find(written, 0); index >= 0; index = _groupRead.Find(written, index + 1))
+            {
+                if (_groupRead.TagAt(index) != ArenaTag || _groupRead[index] != written)
+                {
+                    return true;
+                }
+
+                arenas = true;
+            }
+        }
+
+        return false;
+    }
+
+    // Two images meet only where their data does; one whose data is not resolved meets every other. Images both sides only
+    // write meet as two buffer writes do (OverlapWritesApart).
+    private OverlapCause ImageCause() =>
+        !OverlapImageSpans || _recordImagesUnresolved || _groupImagesUnresolved ? OverlapCause.ImageUnresolved
+        : _groupImageWritten.Meets(_recordImageRead) || _groupImageRead.Meets(_recordImageWritten) ? OverlapCause.Image
+        : !OverlapWritesApart && _groupImageWritten.Meets(_recordImageWritten) ? OverlapCause.ImageWriteAfterWrite
+        : OverlapCause.None;
+
+    // SHARPEMU_DISPATCH_OVERLAP_SAME_PROGRAM (live, on by default): whether this dispatch only repeats what the group runs. What
+    // the checks of KeepsOverlap guard against is a dependency the console's timing hides, a short producer that is done
+    // before its consumer starts. Repeats of one program take the same time each, so on the console the next one starts
+    // while the one before still runs, and a guest that needed their order would have had to ask for it. That holds
+    // whether their accesses are known or not, and a game whose buffers come from descriptor tables read in the shader
+    // (one title) has few known ones. Shared data the host keeps in memory, and arguments the group may have
+    // written, are the emulator's to order.
+    private bool RepeatsTheGroupsProgram() =>
+        _recordProgram != 0 && _recordProgram == _groupProgram && _recordUnknown != UnknownAccess.SharedData &&
+        (_recordIndirect.Size == 0 || (!_groupUnknown && !_groupWritten.Meets(_recordIndirect)));
 
     /// <summary>A dispatch recorded without the mark whose own ordering the host decides: kept in the group, never ending it.</summary>
     public void JoinOverlapGroup() => AddToGroup();
@@ -242,8 +614,11 @@ internal sealed class DispatchChain
     // them off, every buffer access is compared as before.
     private static bool BuffersApart => LiveSwitches.OverlapBuffersApart.Value != 0 && OverlapWritesApart && OverlapAtomicsApart;
 
-    internal static bool OverlapHazardsChecked { get; set; } =
-        Environment.GetEnvironmentVariable("SHARPEMU_DISPATCH_OVERLAP_HAZARDS") != "0";
+    internal static bool OverlapHazardsChecked
+    {
+        get => LiveSwitches.OverlapHazards.Value != 0;
+        set => LiveSwitches.OverlapHazards.SetNow(value ? 1 : 0);
+    }
 
     // SHARPEMU_DISPATCH_OVERLAP_IMAGE_SPANS (on by default, =0 off): an image read or written beside one written meets it
     // only where their data meets (the span the request builders resolve, as RenderExecutor.MarkStageWrites marks for a
@@ -272,32 +647,91 @@ internal sealed class DispatchChain
         _groupAddressed.Clear();
         _groupAddressedWritten.Clear();
         _groupPointerTails.Clear();
-        _groupConservative = false;
+        _groupUnknown = false;
         _groupReadImages = false;
         _groupWroteImages = false;
         _groupIndirect = false;
         _groupImageRead.Clear();
         _groupImageWritten.Clear();
         _groupImagesUnresolved = false;
+        _groupProgram = 0;
+        _groupEmpty = true;
+        _groupHeapArrays = 0;
+        _groupBufferWriters = default;
+        _groupHeapReaders = default;
+        _groupUnprovenReaders = default;
+        _groupUnknownProgram = 0;
+        _groupUnprovenProgram = 0;
     }
 
     private void AddToGroup()
     {
-        _groupTouched.AddRange(_groupRecordTouched);
-        _groupWritten.AddRange(_groupRecordWritten);
-        _groupRead.AddRange(_groupRecordRead);
-        _groupPlainWritten.AddRange(_recordPlainWritten);
-        _groupAtomic.AddRange(_groupRecordAtomic);
-        _groupAddressed.AddRange(_recordAddressed);
-        _groupAddressedWritten.AddRange(_recordAddressedWritten);
-        _groupPointerTails.AddRange(_recordPointerTails);
-        _groupConservative |= _recordConservative;
+        if (_groupEmpty)
+        {
+            _groupHeapSince = HeapTextures?.Removals ?? 0;
+        }
+
+        _groupProgram = _groupEmpty || _groupProgram == _recordProgram ? _recordProgram : 0;
+        _groupEmpty = false;
+        _groupTouched.Add(_groupRecordTouched, 0);
+        _groupWritten.Add(_groupRecordWritten, _recordProgram);
+        foreach (var span in _groupRecordRead)
+        {
+            _groupRead.Add(span, _recordProgram, _recordArenas.Count != 0 && _recordArenas.Contains(span) ? ArenaTag : 0);
+        }
+
+        _groupPlainWritten.Add(_recordPlainWritten, _recordProgram);
+        _groupAtomic.Add(_groupRecordAtomic, _recordProgram);
+        _groupAddressed.Add(_recordAddressed, 0);
+        _groupAddressedWritten.Add(_recordAddressedWritten, 0);
+        _groupPointerTails.Add(_recordPointerTails, _recordProgram);
         _groupReadImages |= _recordReadsImages;
         _groupWroteImages |= _recordWritesImages;
         _groupIndirect |= _recordIndirect.Size != 0;
-        _groupImageRead.AddRange(_recordImageRead);
-        _groupImageWritten.AddRange(_recordImageWritten);
+        _groupImageRead.Add(_recordImageRead, _recordProgram);
+        _groupImageWritten.Add(_recordImageWritten, _recordProgram, _recordOutputs);
         _groupImagesUnresolved |= _recordImagesUnresolved;
+        if (_groupRecordUnknown)
+        {
+            _groupUnknown = true;
+            _groupUnknownProgram = _recordProgram;
+        }
+
+        if (_groupRecordWritten.Count != 0)
+        {
+            _groupBufferWriters.Add(_recordOutputs);
+        }
+
+        if (_recordHeapArrays != 0)
+        {
+            _groupHeapArrays |= _recordHeapArrays;
+            _groupHeapReaders.Add(_recordOutputs);
+        }
+
+        if (_recordUnprovenReads)
+        {
+            _groupUnprovenReaders.Add(_recordOutputs);
+            _groupUnprovenProgram = _recordProgram;
+        }
+    }
+
+    // What some dispatches of the group write, while all of them write the same (_recordOutputs).
+    private struct OutputsOf
+    {
+        private bool _mixed;
+        private ulong _outputs;
+
+        public bool Any { get; private set; }
+
+        public void Add(ulong outputs)
+        {
+            _mixed |= outputs == 0 || (Any && _outputs != outputs);
+            _outputs = outputs;
+            Any = true;
+        }
+
+        // Whether each of them, if there is any, writes exactly what a dispatch with these outputs does.
+        public readonly bool AreAll(ulong outputs) => !Any || (!_mixed && outputs != 0 && _outputs == outputs);
     }
 
     public bool NeedsHazardBarrier(ResolvedDispatch record, in ShaderStageResources stage, long promotions, bool argumentsGuarded = false)
@@ -420,7 +854,7 @@ internal sealed class DispatchChain
 
         AddMerged(_writtenSinceGuard, _recordWritten);
         AddMerged(_writtenSinceGuard, _recordAtomic);
-        _unknownSinceGuard = _recordUnknownAccesses || _writtenSinceGuard.Count > MaxSpans;
+        _unknownSinceGuard = _recordUnknownWrites || _writtenSinceGuard.Count > MaxSpans;
     }
 
     public void Commit(bool deferred, long promotions)
@@ -490,40 +924,72 @@ internal sealed class DispatchChain
         _recordAddressedWritten.Clear();
         _recordPointerTails.Clear();
         _recordConservative = false;
+        _recordUnknown = UnknownAccess.None;
         _recordReadsImages = false;
         _recordWritesImages = false;
         _recordImageRead.Clear();
         _recordImageWritten.Clear();
         _recordImagesUnresolved = false;
         _recordIndirect = default;
+        _groupRecordUnknown = false;
+        _recordHeapArrays = 0;
+        _recordUnprovenReads = false;
+        _recordHiddenReads = false;
+        _recordOutputs = 0;
+        _recordReadsOutputs = false;
+        _recordWritesRawBuffer = false;
+        _recordIsStep = false;
+        _recordUnknownWrites = false;
+        _recordArenas.Clear();
         _recordProgram = 0;
         _recordArguments.Clear();
         _recordUnknownAccesses = false;
         if (stage.Program is not { } program)
         {
-            _recordConservative = true;
-            _recordUnknownAccesses = true;
+            NoteUnknown(UnknownAccess.Calls, unknownAccesses: true);
             return;
         }
 
         _recordProgram = program.Hash;
         var resources = stage.Resources;
+        // LiveSwitches.OverlapHeap: a read of a place not known here is only that, a read.
+        // Not of a program that stores by address, unless evaluated tables name every buffer it can store to: an unknown read
+        // is then all that says it has accesses missing here.
+        var readsApart = LiveSwitches.OverlapHeap.Value != 0 && (!program.WritesDeviceAddresses || program.DeviceWritesOnlyThroughTables);
         // Runtime callees and heap accesses can touch resources outside the snapshot below.
         // Keep their barriers until the chain can account for that complete access set.
-        if (program.CallRecordCallees.Count != 0 || program.Bindings is { UsesBindlessHeap: true } ||
-            stage.CallRecordRanges is { Length: > 0 })
+        var readsHeap = program.Bindings is { UsesBindlessHeap: true };
+        if (program.CallRecordCallees.Count != 0 || readsHeap || stage.CallRecordRanges is { Length: > 0 })
         {
+            // The overlap group can: the host knows what the heap holds, and the program's other accesses are in the snapshot.
+            // Not those of callees, whose records name what they like.
+            if (!readsApart || !readsHeap || HeapTextures is null || program.Bindings!.HeapViewCount == 0 ||
+                program.CallRecordCallees.Count != 0 || stage.CallRecordRanges is { Length: > 0 })
+            {
+                NoteUnknown(readsHeap ? UnknownAccess.Heap : UnknownAccess.Calls, unknownAccesses: true);
+                return;
+            }
+
             _recordConservative = true;
             _recordUnknownAccesses = true;
-            return;
+            foreach (var arrays in program.HeapImageArrays ?? [uint.MaxValue])
+            {
+                _recordHeapArrays |= arrays;
+            }
+
+            // Pointers, V#s it loads itself and acceleration structures (DeviceAddressRangePlanner.Plan).
+            _recordUnprovenReads = program.UsesDeviceAddresses && !program.DeviceAddressReadsBounded;
+        }
+        else
+        {
+            _recordHiddenReads = program.LoadsThroughOwnDescriptors;
         }
 
         // Consecutive dispatches of programs whose LDS is in device memory use the same slots (LocalDataShareSpill).
         if (program.Bindings?.Find(DescriptorBindingKind.GlobalDataShare) is not null ||
             program.Bindings?.Find(DescriptorBindingKind.LocalDataShareSpill) is not null)
         {
-            _recordConservative = true;
-            _recordUnknownAccesses = true;
+            NoteUnknown(UnknownAccess.SharedData, unknownAccesses: true);
         }
 
         var buffers = resources.Buffers;
@@ -544,8 +1010,7 @@ internal sealed class DispatchChain
             if (descriptor.Footprint() is not { } footprint || footprint == 0)
             {
                 // No records (a zero footprint): every access is out of range, so loads return zero and stores drop.
-                _recordConservative = true;
-                _recordUnknownAccesses |= descriptor.Footprint() is null;
+                NoteUnknown(UnknownAccess.Records, unknownAccesses: descriptor.Footprint() is null);
                 continue;
             }
 
@@ -576,6 +1041,7 @@ internal sealed class DispatchChain
             if (info.Written)
             {
                 _groupRecordWritten.Add(span);
+                _recordWritesRawBuffer |= descriptor.Stride == 0;
             }
 
             if (info.AtomicOnly)
@@ -587,12 +1053,24 @@ internal sealed class DispatchChain
             if (info.Written)
             {
                 _recordPlainWritten.Add(span);
+                _recordReadsOutputs |= info.Read || info.Atomic || info.Scalar;
             }
 
             // A buffer the shader neither reads nor writes per its info counts as read.
             if (info.Read || info.Atomic || !info.Written)
             {
                 _groupRecordRead.Add(span);
+            }
+        }
+
+        if (LiveSwitches.OverlapSharedArena.Value != 0)
+        {
+            foreach (var written in _recordPlainWritten)
+            {
+                if (written.Size >= ArenaBytes && _groupRecordRead.Contains(written))
+                {
+                    _recordArenas.Add(written);
+                }
             }
         }
 
@@ -619,13 +1097,13 @@ internal sealed class DispatchChain
                 continue;
             }
 
-            if (shapes is not null && index < shapes.Count &&
-                RenderExecutor.TryGetImageData(program, shapes[index], words, index, out var data))
+            if (shapes is not null && index < shapes.Count && TryGetImageData(program, shapes[index], words, index, out var data))
             {
                 // An image the shader only stores to is not read (ImageResource.Read: loads, samples and atomics).
                 if (!written || shapes[index].Read || shapes[index].Atomic)
                 {
                     _recordImageRead.Add(data);
+                    _recordReadsOutputs |= written;
                 }
 
                 if (written)
@@ -633,10 +1111,13 @@ internal sealed class DispatchChain
                     _recordImageWritten.Add(data);
                 }
             }
-            else
+            else if (!readsHeap || shapes is null || index >= shapes.Count)
             {
                 _recordImagesUnresolved = true;
             }
+
+            // Else words the request builders make no image of, which the host binds as null (RenderExecutor.TryGetImageData). A
+            // program that reads the heap binds the T#s of whole tables, unused ones among them.
         }
 
         // Device-address ranges always count as reads; written ones as writes too. They are the ranges the host binds: a
@@ -650,8 +1131,16 @@ internal sealed class DispatchChain
             if (!range.Planned || range.Size == 0)
             {
                 // A read of unknown extent is one more access the guest left unordered; a write may reach indirect arguments.
-                _recordConservative = true;
-                _recordUnknownAccesses |= range.Written;
+                if (readsApart && !range.Written)
+                {
+                    _recordConservative = true;
+                    _recordUnprovenReads = true;
+                }
+                else
+                {
+                    NoteUnknown(UnknownAccess.Addresses, unknownAccesses: range.Written);
+                }
+
                 continue;
             }
 
@@ -676,8 +1165,16 @@ internal sealed class DispatchChain
 
         if (program.UsesDeviceAddresses && resources.DeviceAddressRanges.Length == 0)
         {
-            _recordConservative = true;
-            _recordUnknownAccesses = true;
+            if (readsApart)
+            {
+                _recordConservative = true;
+                _recordUnknownAccesses = true;
+                _recordUnprovenReads = true;
+            }
+            else
+            {
+                NoteUnknown(UnknownAccess.Addresses, unknownAccesses: true);
+            }
         }
 
         if (record.IndirectArgumentsAddress != 0)
@@ -689,6 +1186,134 @@ internal sealed class DispatchChain
             _recordAddressed.Add(_recordIndirect);
             _recordArguments.Add(_recordIndirect);
         }
+
+        if (!_recordReadsOutputs && !_recordImagesUnresolved && _recordAddressedWritten.Count == 0 && !_groupRecordUnknown)
+        {
+            if (LiveSwitches.OverlapSameOutputs.Value != 0 && _recordImageWritten.Count != 0)
+            {
+                _recordOutputs = OutputsHash();
+            }
+            else if (LiveSwitches.OverlapIndirectStep.Value != 0)
+            {
+                _recordOutputs = StepOutputs(record.IndirectArgumentsAddress);
+                _recordIsStep = _recordOutputs != 0;
+            }
+        }
+    }
+
+    // How far apart the counts of two dispatches of one step may be: the table of a step has a record per program.
+    internal const ulong StepTableBytes = 64 << 10;
+
+    // LiveSwitches.OverlapIndirectStep. A renderer that sorts its pixels or rays by material counts each material's work in
+    // one table and launches a program per material from it, with nothing between them: they fill the same arrays, each the
+    // elements of its own work items. Such programs read their geometry through pointers, which nothing here can bound, so
+    // every one of them was ordered after the one before; and each takes as long as its longest thread, whatever its
+    // group count, so a row of 64 cost the sum of 64 latencies.
+    // The console runs the row side by side, and no timing there can hide an order between them (DispatchChain.KeepsOverlap):
+    // they are of one length and store at their end.
+    // Told apart from a chain of steps by all of this: the counts come from one small table, which the row does not write (a
+    // dispatch whose counts the group wrote is ordered for them); each writes exactly the same outputs; none reads one of
+    // them through a descriptor; and every buffer among them is an array of its own (a V# with a stride), not a span of
+    // an arena that may hold a step's input beside its output. Another table or another set of outputs is another step.
+    private ulong StepOutputs(ulong arguments)
+    {
+        if (arguments == 0 || _recordWritesRawBuffer || (_recordImageWritten.Count == 0 && _groupRecordWritten.Count == 0))
+        {
+            return 0;
+        }
+
+        var outputs = OutputsHash();
+        var distance = arguments > _stepArguments ? arguments - _stepArguments : _stepArguments - arguments;
+        if (outputs != _stepOutputs || distance > StepTableBytes)
+        {
+            _step++;
+        }
+
+        _stepOutputs = outputs;
+        _stepArguments = arguments;
+        var step = (outputs ^ (_step * 0x9E37_79B9_7F4A_7C15)) * 0xD6E8_FEB8_6659_FD93;
+        return step == 0 ? 1 : step;
+    }
+
+    // What the dispatch writes, in any order (LiveSwitches.OverlapSameOutputs, StepOutputs). A dispatch that needs a result of one before it
+    // reads that result; it does not write the same images and buffers over it as well. Dispatches that write one and the same
+    // set of them are alternatives of one step, each with its own pixels (one program per material). An image has to be among
+    // them: a buffer V# can span an arena that holds a step's input beside its output.
+    private ulong OutputsHash()
+    {
+        var hash = 0ul;
+        foreach (var span in _recordImageWritten)
+        {
+            hash += Mix(span, 1);
+        }
+
+        foreach (var span in _groupRecordWritten)
+        {
+            hash += Mix(span, 2);
+        }
+
+        return hash == 0 ? 1 : hash;
+
+        static ulong Mix(GuestSpan span, ulong kind)
+        {
+            var value = (span.Address * 0x9E37_79B9_7F4A_7C15) ^ ((span.Size + kind) * 0xC2B2_AE3D_27D4_EB4F);
+            value ^= value >> 29;
+            value *= 0xBF58_476D_1CE4_E5B9;
+            return value ^ (value >> 32);
+        }
+    }
+
+    // An access that may be anywhere, or one only an order keeps whole: this dispatch and the next one keep their barriers.
+    private void NoteUnknown(UnknownAccess by, bool unknownAccesses)
+    {
+        _recordConservative = true;
+        _groupRecordUnknown = true;
+        _recordUnknown = by;
+        _recordUnknownAccesses |= unknownAccesses;
+        _recordUnknownWrites |= unknownAccesses;
+    }
+
+    // RenderExecutor.TryGetImageData, kept by the T#'s words and the shader's view of it: the materials of a pass bind the same
+    // T#s hundreds of times.
+    private struct ImageData
+    {
+        public UInt128 Low;
+        public UInt128 High;
+        public ShaderImageShape Shape;
+        public ulong Domain;
+        public GuestSpan Data;
+        public int Length;
+        public bool Covers;
+    }
+
+    private readonly ImageData[] _imageData = new ImageData[2048];
+
+    private bool TryGetImageData(ShaderProgramInfo program, ImageResource image, uint[] words, int index, out GuestSpan data)
+    {
+        Span<uint> padded = stackalloc uint[8];
+        words.AsSpan(0, Math.Min(words.Length, 8)).CopyTo(padded);
+        var halves = MemoryMarshal.Cast<uint, UInt128>(padded);
+        var shape = ImageRequestBuilders.ShapeOf(image);
+        var domain = program.Frontend?.CacheDomain ?? 0;
+        var hash = (((ulong)padded[1] << 32) | padded[0]) * 0x9E37_79B9_7F4A_7C15 ^ (((ulong)padded[3] << 32) | padded[2]) * 0xC2B2_AE3D_27D4_EB4F;
+        ref var known = ref _imageData[(int)(hash >> 53)];
+        if (known.Length != words.Length || known.Low != halves[0] || known.High != halves[1] || known.Domain != domain || known.Shape != shape)
+        {
+            var covers = RenderExecutor.TryGetImageData(program, image, words, index, out var span);
+            known = new ImageData
+            {
+                Low = halves[0],
+                High = halves[1],
+                Shape = shape,
+                Domain = domain,
+                Data = span,
+                Length = words.Length,
+                Covers = covers,
+            };
+        }
+
+        data = known.Data;
+        return known.Covers;
     }
 
     // Adds the spans, widening an overlapping or adjacent one instead of growing the list, so a long run of dispatches
@@ -761,6 +1386,32 @@ internal enum OverlapCause
     Image,
     ImageWriteAfterWrite,
     ImageUnresolved,
+    OtherProgramReadAfterWrite,
+    OtherProgramWriteAfterRead,
+    // A texture of the bindless heap over what an earlier dispatch wrote, or over what this one writes.
+    HeapReadAfterWrite,
+    HeapWriteAfterRead,
+    Count,
+}
+
+// What keeps a dispatch's accesses from being known (OverlapCause.Unknown).
+internal enum UnknownAccess
+{
+    None,
+    // Its own: a bindless heap view, a run-time callee, shared data in memory, a buffer without records or of unbounded
+    // size, an address range that is not planned.
+    Heap,
+    Calls,
+    SharedData,
+    Records,
+    Addresses,
+    // Those of a dispatch before it in the group.
+    Before,
+    // Its reads of unknown places against the group's buffer writes, and the group's against its own (LiveSwitches.OverlapHeap).
+    Reads,
+    ReadsBefore,
+    // The group reached MaxSpans.
+    Spans,
     Count,
 }
 
@@ -795,6 +1446,77 @@ public static class DispatchChainTally
     private static long _overlapImagesApart;
     private static long _overlapWritesApart;
     private static long _overlapAtomicsApart;
+    private static long _overlapSameProgram;
+
+    private static long _overlapHeapApart;
+    private static long _overlapReadsApart;
+    private static long _overlapSameOutputs;
+    private static long _overlapIndirectStep;
+    private static long _overlapIndirectStepInHeap;
+    private static long _overlapArena;
+    private static long _overlapHiddenReads;
+
+    /// <summary>A marked dispatch kept beside the group although one of them reads the bindless heap: nothing the other side
+    /// writes is under its textures.</summary>
+    internal static void NoteOverlapHeapApart() => Interlocked.Increment(ref _overlapHeapApart);
+
+    /// <summary>A marked dispatch kept beside the group although one of them reads buffers at unknown places: the other side
+    /// writes none.</summary>
+    internal static void NoteOverlapReadsApart() => Interlocked.Increment(ref _overlapReadsApart);
+
+    /// <summary>A marked dispatch kept beside the group because both write the same outputs, whatever they read.</summary>
+    internal static void NoteOverlapSameOutputs() => Interlocked.Increment(ref _overlapSameOutputs);
+
+    /// <summary>A marked dispatch kept beside the group because all of it that it could meet is of its own indirect step;
+    /// and whether a heap texture it can sample lies over an image of that step.</summary>
+    internal static void NoteOverlapIndirectStep(bool inHeap)
+    {
+        Interlocked.Increment(ref _overlapIndirectStep);
+        if (inHeap)
+        {
+            Interlocked.Increment(ref _overlapIndirectStepInHeap);
+        }
+    }
+
+    /// <summary>A marked dispatch kept beside the group because both work in one and the same arena.</summary>
+    internal static void NoteOverlapArena() => Interlocked.Increment(ref _overlapArena);
+
+    /// <summary>A marked dispatch kept beside buffer writes of another program although it reads through V#s it loads itself,
+    /// which no check compares.</summary>
+    internal static void NoteOverlapHiddenReads() => Interlocked.Increment(ref _overlapHiddenReads);
+
+    // SHARPEMU_TRACE_DISPATCH_OVERLAP=1: which pairs of dispatches were ordered and over what, the most frequent first, with
+    // every overlap report.
+    internal static bool TracesOverlaps { get; set; } = Environment.GetEnvironmentVariable("SHARPEMU_TRACE_DISPATCH_OVERLAP") == "1";
+    private const int TracedPairs = 40;
+    private const int MaxTracedPairs = 4096;
+    private static readonly Dictionary<string, int> _ordered = [];
+
+    internal static void Trace(string pair)
+    {
+        lock (_ordered)
+        {
+            if (_ordered.Count < MaxTracedPairs || _ordered.ContainsKey(pair))
+            {
+                _ordered[pair] = _ordered.GetValueOrDefault(pair) + 1;
+            }
+        }
+    }
+
+    internal static string TakeTrace()
+    {
+        lock (_ordered)
+        {
+            var lines = _ordered.OrderByDescending(static pair => pair.Value).Take(TracedPairs)
+                .Select(static pair => $"[GPU][OVERLAP] {pair.Value} {pair.Key}");
+            var text = string.Join(Environment.NewLine, lines);
+            _ordered.Clear();
+            return text;
+        }
+    }
+
+    /// <summary>A marked dispatch kept beside the group because all of it runs its own program.</summary>
+    internal static void NoteOverlapSameProgram() => Interlocked.Increment(ref _overlapSameProgram);
 
     /// <summary>A marked dispatch kept beside the group although both access the same bytes, each solely by atomics.</summary>
     internal static void NoteOverlapAtomicsApart() => Interlocked.Increment(ref _overlapAtomicsApart);
@@ -805,6 +1527,12 @@ public static class DispatchChainTally
     /// <summary>Overlap-marked dispatches ordered after the ones before them (DispatchChain.KeepsOverlap), always counted.</summary>
     public static void NoteOverlapOrdered(bool unknown) =>
         Interlocked.Increment(ref unknown ? ref _overlapsOrderedUnknown : ref _overlapsOrderedHazard);
+
+    private static readonly long[] _overlapUnknown = new long[(int)UnknownAccess.Count];
+
+    internal static void NoteOverlapUnknown(UnknownAccess access) => Interlocked.Increment(ref _overlapUnknown[(int)access]);
+
+    private static long TakeUnknown(UnknownAccess access) => Interlocked.Exchange(ref _overlapUnknown[(int)access], 0);
 
     internal static void NoteOverlapOrdered(OverlapCause cause)
     {
@@ -820,13 +1548,31 @@ public static class DispatchChainTally
         (Interlocked.Read(ref _overlapsOrderedHazard), Interlocked.Read(ref _overlapsOrderedUnknown));
 
     /// <summary>The overlap orderings since the last call, for a backend's report line.</summary>
-    public static string TakeOverlapReport() =>
+    public static string TakeOverlapReport()
+    {
+        if (TracesOverlaps && TakeTrace() is { Length: > 0 } trace)
+        {
+            Console.Error.WriteLine(trace);
+        }
+
+        return TakeOverlapCounts();
+    }
+
+    private static string TakeOverlapCounts() =>
         FormattableString.Invariant($"overlap_ordered=[hazard:{Interlocked.Exchange(ref _overlapsOrderedHazard, 0)},unknown:{Interlocked.Exchange(ref _overlapsOrderedUnknown, 0)}] ") +
         FormattableString.Invariant($"overlap_by=[indirect:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.Indirect], 0)},raw:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.BufferReadAfterWrite], 0)},") +
         FormattableString.Invariant($"war:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.BufferWriteAfterRead], 0)},waw:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.BufferWriteAfterWrite], 0)},") +
         FormattableString.Invariant($"window_raw:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.PointerWindowReadAfterWrite], 0)},window_war:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.PointerWindowWriteAfterRead], 0)},") +
         FormattableString.Invariant($"image:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.Image], 0)},image_waw:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.ImageWriteAfterWrite], 0)},image_unresolved:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.ImageUnresolved], 0)},") +
-        FormattableString.Invariant($"images_apart:{Interlocked.Exchange(ref _overlapImagesApart, 0)},writes_apart:{Interlocked.Exchange(ref _overlapWritesApart, 0)},atomics:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.BufferAtomics], 0)},atomics_apart:{Interlocked.Exchange(ref _overlapAtomicsApart, 0)}]");
+        FormattableString.Invariant($"images_apart:{Interlocked.Exchange(ref _overlapImagesApart, 0)},writes_apart:{Interlocked.Exchange(ref _overlapWritesApart, 0)},atomics:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.BufferAtomics], 0)},atomics_apart:{Interlocked.Exchange(ref _overlapAtomicsApart, 0)},") +
+        FormattableString.Invariant($"program_raw:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.OtherProgramReadAfterWrite], 0)},program_war:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.OtherProgramWriteAfterRead], 0)},same_program:{Interlocked.Exchange(ref _overlapSameProgram, 0)},") +
+        FormattableString.Invariant($"heap_raw:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.HeapReadAfterWrite], 0)},heap_war:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.HeapWriteAfterRead], 0)},") +
+        FormattableString.Invariant($"heap_apart:{Interlocked.Exchange(ref _overlapHeapApart, 0)},reads_apart:{Interlocked.Exchange(ref _overlapReadsApart, 0)},same_outputs:{Interlocked.Exchange(ref _overlapSameOutputs, 0)},") +
+        FormattableString.Invariant($"arena:{Interlocked.Exchange(ref _overlapArena, 0)},hidden_reads:{Interlocked.Exchange(ref _overlapHiddenReads, 0)},") +
+        FormattableString.Invariant($"indirect_step:{Interlocked.Exchange(ref _overlapIndirectStep, 0)},indirect_step_heap:{Interlocked.Exchange(ref _overlapIndirectStepInHeap, 0)}] ") +
+        FormattableString.Invariant($"unknown_by=[heap:{TakeUnknown(UnknownAccess.Heap)},calls:{TakeUnknown(UnknownAccess.Calls)},shared_data:{TakeUnknown(UnknownAccess.SharedData)},records:{TakeUnknown(UnknownAccess.Records)},") +
+        FormattableString.Invariant($"addresses:{TakeUnknown(UnknownAccess.Addresses)},before:{TakeUnknown(UnknownAccess.Before)},spans:{TakeUnknown(UnknownAccess.Spans)},") +
+        FormattableString.Invariant($"reads:{TakeUnknown(UnknownAccess.Reads)},reads_before:{TakeUnknown(UnknownAccess.ReadsBefore)}]");
 
     public static string TakeReport() =>
         FormattableString.Invariant($"chain_open={Interlocked.Exchange(ref _decisions[(int)ChainDecision.Open], 0)} chain_start={Interlocked.Exchange(ref _decisions[(int)ChainDecision.Start], 0)} ") +

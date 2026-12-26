@@ -50,6 +50,74 @@ public sealed class GpuCommandInterpreterLabelTests
             StreamRunner.Low(value), StreamRunner.High(value),
             contextId);
 
+    private static uint[] WritesNoLabel(string packet) => packet switch
+    {
+        "acquire gcr gl2_wb" => StreamRunner.Packet(PacketOpcode.AcquireMemory, 0, 0, 0, 0, 0, 0, 1u << 15),
+        "acquire coher tc_wb" => StreamRunner.Packet(PacketOpcode.AcquireMemory, 1u << 18, 0, 0, 0, 0, 0, 0),
+        "release without data" => ReleaseMemoryNative(0x28, 5, 1u << 9, 0, 0, 0, 0, 0, 0),
+        "acquire gl0 invalidate" => StreamRunner.Packet(PacketOpcode.AcquireMemory, 0, 0, 0, 0, 0, 0, 1u << 8),
+        "release without cache action" => ReleaseMemoryNative(0x28, 5, 0, 0, 0, 0, 0, 0, 0),
+        _ => throw new ArgumentOutOfRangeException(nameof(packet)),
+    };
+
+    // The guest writes the caches back in one packet and signals the CPU in the next: the label stands for the write-back.
+    [Theory]
+    [InlineData("acquire gcr gl2_wb", true)]
+    [InlineData("acquire coher tc_wb", true)]
+    [InlineData("release without data", true)]
+    [InlineData("acquire gl0 invalidate", false)]
+    [InlineData("release without cache action", false)]
+    public void ALabelAfterAWriteBackPacketIsAWriteBackLabel(string packet, bool writesBack)
+    {
+        var runner = new StreamRunner();
+        _ = GpuCommandInterpreter.TakeLabelsCarryingWriteBack();
+
+        // The first label carries it; the second has nothing left to carry.
+        runner.Run(StreamRunner.Concat(
+            WritesNoLabel(packet),
+            ReleaseMemoryNative(0x28, 5, 0, 0, 2, 0, Label, 7, 0),
+            ReleaseMemoryNative(0x28, 5, 0, 0, 1, 0, Label + 8, 8, 0)));
+
+        Assert.Equal(
+            [writesBack ? EndOfPipeWriteKind.WriteBack64 : EndOfPipeWriteKind.Write64, EndOfPipeWriteKind.Write32],
+            runner.Host.EndOfPipeWrites.Select(static write => write.Kind));
+        Assert.Equal(writesBack ? 1L : 0L, GpuCommandInterpreter.TakeLabelsCarryingWriteBack());
+    }
+
+    // A label that writes back itself answers for what was asked before it.
+    [Fact]
+    public void AWriteBackLabelLeavesNothingToTheNextLabel()
+    {
+        var runner = new StreamRunner();
+
+        runner.Run(StreamRunner.Concat(
+            WritesNoLabel("acquire gcr gl2_wb"),
+            ReleaseMemoryNative(0x28, 5, 1u << 9, 0, 2, 0, Label, 7, 0),
+            ReleaseMemoryNative(0x28, 5, 0, 0, 2, 0, Label + 8, 8, 0)));
+
+        Assert.Equal([EndOfPipeWriteKind.WriteBack64, EndOfPipeWriteKind.Write64], runner.Host.EndOfPipeWrites.Select(static write => write.Kind));
+    }
+
+    [Fact]
+    public void TheWriteBackStaysWithItsPacketWhenCarryingIsOff()
+    {
+        var was = GpuCommandInterpreter.LabelWriteBackCarry;
+        GpuCommandInterpreter.LabelWriteBackCarry = false;
+        try
+        {
+            var runner = new StreamRunner();
+
+            runner.Run(StreamRunner.Concat(
+                WritesNoLabel("acquire gcr gl2_wb"), ReleaseMemoryNative(0x28, 5, 0, 0, 2, 0, Label, 7, 0)));
+
+            Assert.Equal(EndOfPipeWriteKind.Write64, Assert.Single(runner.Host.EndOfPipeWrites).Kind);
+        }
+        finally
+        {
+            GpuCommandInterpreter.LabelWriteBackCarry = was;
+        }
+    }
+
     [Fact]
     public void EndOfPipeWrite64_LandsBeforeTheCompletionIsRecorded()
     {

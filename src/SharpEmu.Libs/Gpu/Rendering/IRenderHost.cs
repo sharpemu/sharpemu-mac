@@ -602,6 +602,10 @@ public interface IRenderHost
     // counts (RenderRecorder.TakeFinalRecord). False keeps the draw indirect.
     bool TryReadFinalIndirectRecord(ulong address, Span<byte> record) => false;
 
+    // The same words for a draw that is only asked whether it draws anything (RenderExecutor.TrySkipEmptyAutoDraw). False
+    // when GPU work may still write them, or reading them would first have to bring them up to date.
+    bool TryReadFinalDrawCounts(ulong address, Span<byte> record) => false;
+
     // True when a targetless indirect draw that cannot be retained for replay may keep its
     // counts on the GPU; otherwise every targetless indirect draw is resolved first.
     bool TakesTargetlessIndirectDrawArguments => false;
@@ -642,6 +646,20 @@ public interface IRenderHost
     // stream put no barrier, wait or other ordering between them. Consumed by that dispatch.
     bool NextDispatchMayOverlap { get => false; set { } }
 
+    // A dispatch is about to be resolved and recorded; it was, or was given up. Between the two the host may answer a read of
+    // the dispatch's constants before the GPU is done with everything that could write them: ReadsConstantsAhead. It then
+    // checks them on the GPU in front of the dispatch, which runs nothing if they were not final - so the dispatch has to be
+    // recorded as one, and at once: no host stand-in may take its place.
+    void BeginDispatchResolution() { }
+
+    void EndDispatchResolution() { }
+
+    bool ReadsConstantsAhead => false;
+
+    // The textures shaders reach through the bindless heap, by the bytes they lie over, for the check that decides whether a
+    // dispatch that reads the heap may overlap. Null from a host that does not say: such a dispatch is then ordered.
+    IHeapTextures? HeapTextures => null;
+
     // Clamps and copies GPU-read indirect dispatch arguments into a scratch slot before Compute bindings commit. The slot
     // holds the counts on the physical axes: physicalAxisOfLogical is the group axis order the program was compiled for.
     // Called for every dispatch whose group counts only the GPU knows, whatever GuardsIndirectArguments says: the record's
@@ -649,6 +667,9 @@ public interface IRenderHost
     // DispatchIndirect takes NextDispatchMayOverlap, not a pass recorded here.
     BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
         ReadOnlySpan<int> physicalAxisOfLogical) => default;
+
+    // Before GuardIndirectDispatch, for a host that records one guard for several dispatches.
+    void NoteGuardedArguments(IGuardedArguments arguments) { }
 
     internal BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
         ReadOnlySpan<int> physicalAxisOfLogical, DispatchChain chain) => GuardIndirectDispatch(arguments, argumentsAddress, physicalAxisOfLogical);

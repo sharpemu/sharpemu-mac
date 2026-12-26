@@ -118,6 +118,14 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     // What the producer sleeps on: room in the queue, or its synchronous item.
     private volatile bool _waitingForSpace;
     private volatile bool _waitingForSync;
+    // The position the producer sleeps on (WaitForPosition); long.MaxValue while it does not.
+    private long _waitedPosition = long.MaxValue;
+    // The items ever queued, counted under _lock as they join the queue, and ever run, written by the consumer alone.
+    private long _queuedPosition;
+    private long _ranPosition;
+    // _queuedPosition once the last item that MayStoreAnywhere had joined, and what that item is.
+    private long _storePosition;
+    private StoreSource _storeSource;
     private volatile bool _consumerIdle;
     private volatile bool _stopping;
     private volatile Exception? _failure;
@@ -401,6 +409,130 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         item.Action = action;
         item.Ungated = true;
         Enqueue(item);
+    }
+
+    /// <summary>What the last item that may store anywhere was (<see cref="StorePosition"/>).</summary>
+    public enum StoreSource : byte
+    {
+        None,
+        Dispatch,
+        Draw,
+        // A host call that names no range.
+        Call,
+    }
+
+    /// <summary>
+    /// The queue up to and with the last item that may store in guest memory at an address the queue does not know. Once
+    /// <see cref="WaitForPosition"/> returned for it, what is still queued stores nothing a read can miss but in the ranges
+    /// <see cref="HoldsNamedStore"/> tells (and in the images the draws target). The producer thread.
+    /// </summary>
+    public long StorePosition => Volatile.Read(ref _storePosition);
+
+    public StoreSource LastStoreSource => _storeSource;
+
+    /// <summary>The items queued and not run yet, in all and behind a position (for the reports).</summary>
+    public (long All, long Behind) Queued(long position)
+    {
+        var queued = Volatile.Read(ref _queuedPosition);
+        var ran = Volatile.Read(ref _ranPosition);
+        return (Math.Max(queued - ran, 0), Math.Max(queued - Math.Max(position, ran), 0));
+    }
+
+    // Whether an item may store where nothing it carries says: a dispatch, a draw whose programs are not known to store
+    // nothing (AgcExports.DeferredWork.StoresNoGuestMemory), a host call that only runs an action. A write, a fill, a copy
+    // and a label name their range, and an ungated call without one only orders GPU commands (PostOrdering).
+    private static StoreSource MayStoreAnywhere(Item item) => item.Kind switch
+    {
+        Kind.Write or Kind.SlicePrologue => StoreSource.None,
+        Kind.Deferred => item.Work is { StoresNoGuestMemory: true } ? StoreSource.None : item.IsDraw ? StoreSource.Draw : StoreSource.Dispatch,
+        _ => item.RangeSize != 0 || item.Ungated ? StoreSource.None : StoreSource.Call,
+    };
+
+    /// <summary>
+    /// Whether a queued item that names its range (a store, a fill, a copy, a label) still has to write bytes in this one.
+    /// <see cref="HoldsPendingRange"/> leaves out the stores and the labels, which its callers read around.
+    /// </summary>
+    public bool HoldsNamedStore(ulong address, ulong size)
+    {
+        if ((_pendingRangeCount == 0 && _pendingWriteCount == 0) || size == 0)
+        {
+            return false;
+        }
+
+        // The page index knows no labels (IsIndexed), so the ranges are walked.
+        lock (_writeLock)
+        {
+            foreach (var pending in _pendingRanges)
+            {
+                if (address < pending.Address + pending.RangeSize && pending.Address < address + size)
+                {
+                    return true;
+                }
+            }
+
+            return OverlapsQueuedStoreLocked(null, address, size);
+        }
+    }
+
+    // The first items up to a position run before this returns; those queued after it may still be waiting to run. Nothing is
+    // queued for it, so it holds no resolution of the draws behind it either. The producer thread. Returns whether it waited.
+    public bool WaitForPosition(long position)
+    {
+        if (Volatile.Read(ref _ranPosition) >= position)
+        {
+            return false;
+        }
+
+        Interlocked.Increment(ref _syncRuns);
+        var previous = _producerState;
+        _producerState = ProducerRunWait;
+        var started = Stopwatch.GetTimestamp();
+        try
+        {
+            if (_consumerIdle)
+            {
+                _wakeConsumer();
+            }
+
+            var spinner = new SpinWait();
+            for (var spin = 0; spin < 100 && Volatile.Read(ref _ranPosition) < position; spin++)
+            {
+                spinner.SpinOnce(sleep1Threshold: -1);
+            }
+
+            if (Volatile.Read(ref _ranPosition) < position)
+            {
+                lock (_lock)
+                {
+                    for (;;)
+                    {
+                        // As WaitFor: the flag, a full fence, then the check; the consumer checks the other way round.
+                        Volatile.Write(ref _waitedPosition, position);
+                        Interlocked.MemoryBarrier();
+                        if (Volatile.Read(ref _ranPosition) >= position || _failure is not null)
+                        {
+                            break;
+                        }
+
+                        Monitor.Wait(_lock, 10);
+                    }
+
+                    Volatile.Write(ref _waitedPosition, long.MaxValue);
+                }
+            }
+
+            if (Volatile.Read(ref _ranPosition) < position)
+            {
+                ThrowIfFailed();
+            }
+        }
+        finally
+        {
+            _producerState = previous;
+            Interlocked.Add(ref _syncWaitTicks, Stopwatch.GetTimestamp() - started);
+        }
+
+        return true;
     }
 
     // Every queued item runs before this returns (ICommandStreamHost.SettleDeferredWork on the Metal host).
@@ -1015,6 +1147,12 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             }
 
             _incoming.Add(item);
+            Volatile.Write(ref _queuedPosition, _queuedPosition + 1);
+            if (MayStoreAnywhere(item) is not StoreSource.None and var source)
+            {
+                _storeSource = source;
+                Volatile.Write(ref _storePosition, _queuedPosition);
+            }
         }
 
         Interlocked.Increment(ref _outstanding);
@@ -1132,12 +1270,19 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             }
 
             ran++;
+            Volatile.Write(ref _ranPosition, _ranPosition + 1);
             var outstanding = Interlocked.Decrement(ref _outstanding);
             // One pulse per wait: the producer sets its flag again if it keeps waiting.
             var wakeForSync = item.Sync && _waitingForSync;
             var wakeForSpace = _waitingForSpace && outstanding < _depth / 2;
-            if (wakeForSync || wakeForSpace)
+            var wakeForPosition = Volatile.Read(ref _waitedPosition) <= _ranPosition;
+            if (wakeForSync || wakeForSpace || wakeForPosition)
             {
+                if (wakeForPosition)
+                {
+                    Volatile.Write(ref _waitedPosition, long.MaxValue);
+                }
+
                 if (wakeForSync)
                 {
                     _waitingForSync = false;

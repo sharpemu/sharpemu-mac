@@ -361,21 +361,23 @@ internal sealed class Ps5InnerImage
                 return;
             }
 
-            if (_payload.Length != block.Compressed)
+            // Compressed sizes differ from block to block: the buffer only grows, and each block reads the front of it.
+            if (_payload.Length < block.Compressed)
             {
                 _payload = new byte[block.Compressed];
             }
 
-            _owner._image.ReadExactAt(_payload, block.OnDisk);
-            if (_payload.Length == destination.Length)
+            var payload = _payload.AsSpan(0, (int)block.Compressed);
+            _owner._image.ReadExactAt(payload, block.OnDisk);
+            if (payload.Length == destination.Length)
             {
-                _payload.CopyTo(destination, 0);
+                payload.CopyTo(destination);
                 return;
             }
 
             try
             {
-                Kraken.DecodeBlock(_payload, block.Flags, block.EvenComp, destination);
+                Kraken.DecodeBlock(payload, block.Flags, block.EvenComp, destination);
             }
             catch (InvalidDataException exception)
             {

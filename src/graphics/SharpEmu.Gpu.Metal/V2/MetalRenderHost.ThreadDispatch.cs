@@ -169,6 +169,7 @@ internal sealed partial class MetalRenderHost
             encoder.MemoryBarrier(Mtl.BarrierScopeBuffers);
         }
 
+        CheckGuardedDispatch(encoder, in groups);
         EnsureComputePipelineState(encoder, entry);
         ApplyStageBindings(graphics: false);
         encoder.DispatchIndirect(
@@ -187,6 +188,7 @@ internal sealed partial class MetalRenderHost
             "dispatch-indirect-threads",
             WorkShape.Threads(entry.ThreadsPerThreadgroup));
         CommitAfterWrittenGuestViews();
+        EndWriteWatch("indirect-threads");
         return true;
     }
 

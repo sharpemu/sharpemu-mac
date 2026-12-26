@@ -56,6 +56,11 @@ internal sealed partial class MetalRenderHost
     private readonly MetalWindowSet _deviceAddressNamed = new();
     private readonly MetalWindowSet _deviceAddressNamedWindows = new();
 
+    // The table's granules in the reach set as of this submission, and the table (MetalDeviceAddressTable.Generation)
+    // the named windows were found in.
+    private readonly MetalWindowSet _deviceAddressReached = new();
+    private long _deviceAddressNamedGeneration = -1;
+
     private MetalDeviceAddressReach Reach => _reach ??= OpenReach();
 
     // The title's directory next to its shader cache: the reach profile and the single-copy kill switch.
@@ -97,9 +102,17 @@ internal sealed partial class MetalRenderHost
         if (DeviceAddressReachEnabled)
         {
             Reach.TakeFeedback();
-            _deviceAddressNamed.SetIntersection(table.Granules, Reach.Reached);
-            _deviceAddressNamedWindows.Clear();
-            table.AddWindowsOfGranules(_deviceAddressNamed, _deviceAddressNamedWindows);
+            // The same granules of the same entries lie in the same windows: nearly every submission's, and finding them
+            // walks every entry (~22000 in one title).
+            _deviceAddressReached.SetIntersection(table.Granules, Reach.Reached);
+            if (!DeviceAddressTableMemo || _deviceAddressNamedGeneration != table.Generation ||
+                !_deviceAddressReached.SetEquals(_deviceAddressNamed))
+            {
+                _deviceAddressNamed.CopyFrom(_deviceAddressReached);
+                _deviceAddressNamedWindows.Clear();
+                table.AddWindowsOfGranules(_deviceAddressNamed, _deviceAddressNamedWindows);
+                _deviceAddressNamedGeneration = table.Generation;
+            }
         }
         else
         {
@@ -160,6 +173,7 @@ internal sealed partial class MetalRenderHost
     {
         var (misses, learned) = _reach?.TakeCounters() ?? (0, 0);
         var rangeLearned = _reach?.TakeRangeLearned() ?? 0;
+        var (rebuilds, full, spansResolved) = _deviceAddressTableBuilder.TakeRebuildCounters();
         return string.Create(
             CultureInfo.InvariantCulture,
             $" da_misses={misses} da_learned={learned} da_range_learned={rangeLearned} " +
@@ -168,7 +182,8 @@ internal sealed partial class MetalRenderHost
             $"da_buffer_builds={Interlocked.Exchange(ref _deviceAddressBufferBuilds, 0)} " +
             $"da_buffer_reuses={Interlocked.Exchange(ref _deviceAddressBufferReuses, 0)} " +
             $"da_buffer_lookups={Interlocked.Exchange(ref _deviceAddressBufferLookups, 0)} " +
-            $"da_table_writes={_deviceAddressTableMemo.TakeWrites()} da_table_copies={_deviceAddressTableMemo.TakeCopies()}") +
+            $"da_table_writes={_deviceAddressTableMemo.TakeWrites()} da_table_copies={_deviceAddressTableMemo.TakeCopies()} " +
+            $"da_rebuilds={rebuilds} da_rebuilds_full={full} da_spans_resolved={spansResolved}") +
             TakeDeviceAddressBandCounters();
     }
 

@@ -48,8 +48,10 @@ public static class GpuRemoteProtocol
     /// 24: <see cref="CpuWriteRequest.Origin"/> and <see cref="CpuWriteRequest.ThreadId"/> (who writes), and
     /// <see cref="HandledResponse.Again"/> (a managed write that must be announced again before it lands).
     /// 25: <see cref="SplitStartMessage.UpscalingQuality"/> and the upscaling plan after it (PS5-mode upscaling: the GPU
-    /// process scales to the plan's output, and captures without a Pro console).</remarks>
-    public const uint Version = 25;
+    /// process scales to the plan's output, and captures without a Pro console).
+    /// 26: <see cref="SubmitCommandStreamMessage.RegionVersion"/> and <see cref="GpuRemoteReverseOpcode.MayGpuWriteSince"/>
+    /// (B answers reads no shader store can reach from A's protections).</remarks>
+    public const uint Version = 26;
 
 }
 
@@ -275,6 +277,13 @@ public enum GpuRemoteReverseOpcode : uint
     /// flip at its position; A gives it the next release order (published in the application block) before answering.
     /// </summary>
     ReleaseAgcFlip = 15,
+
+    /// <summary>
+    /// <see cref="GpuWriteReachRequest"/> → <see cref="ValueResponse"/> (1 = a shader store may have reached the range
+    /// since the version, 0 = A's protections kept every store out all along, 2 = A's mapping table was busy):
+    /// KernelMemoryCompatExports.GpuWriteReachSince.
+    /// </summary>
+    MayGpuWriteSince = 16,
 }
 
 /// <summary>Handshake record, sent each way.</summary>

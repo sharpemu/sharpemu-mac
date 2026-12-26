@@ -24,6 +24,9 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
     private const uint ImageData = 10;
     private static readonly uint[] Pairs = [20, 22, 24, Vcc];
 
+    // The masks of a 32-lane wave under singleWrites, neighbours among them: a compare writes VCC_LO and leaves VCC_HI.
+    private static readonly uint[] SingleMasks = [20, 21, Vcc + 1, 22, Vcc];
+
     private enum K
     {
         VAdd, CmpxLe, CmpLeVcc, SaveMov, SaveAnd, SaveAndn2, SaveCsel, SccSet, MaskOr, MaskMov, MaskAndExec,
@@ -33,22 +36,147 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
         ImgLocal, ImgImplicit, MaskAndn2Exec,
         // exactLanes only: loads and DPP operations whose results the translator then leaves unguarded.
         DppZero, DppKeep, DppRows, DppInactive, Dpp8, BufLoad, BufLoadHalf,
+        // spilledMasks only: masks parked in the lanes of v14 and v15 (B the VGPR, C the lane), relative reads and the
+        // entry of a whole-wave section, whose reductions start from an identity in the lanes it woke; EXEC made of two
+        // saved masks; and first-lane reads with the waterfall loops around them.
+        Identity, FirstLane, CmpxEqMask, Scc1,
+        ExecAnd, ExecAndn2, AndSaveexecOf, WholeWave, Park, ParkExec, ParkZero, ParkAnyLane, Reload, ReloadAnyLane, RelRead, RelReadAny,
     }
+
+    // The M0 values the simulator picks from, which the analysis is told for RelRead and not for RelReadAny.
+    private const uint M0 = 124;
+    private static readonly uint[] M0Values = [0, 2];
 
     private sealed record Op(K Kind, uint A = 0, uint B = 0, uint C = 0) { public int Target = -1; }
 
-    private sealed class Gen(Random random, bool exact = false)
+    private sealed class Gen(Random random, bool exact = false, bool spilled = false, bool oneRegister = false)
     {
+        private readonly uint[] _masks = oneRegister ? SingleMasks : Pairs;
         public readonly List<Op> Ops = [];
         private int _counters;
 
         private uint V() => (uint)random.Next(1, 7);
-        private uint P() => Pairs[random.Next(Pairs.Length)];
+        private uint P() => _masks[random.Next(_masks.Length)];
+
+        private uint Lane() => (uint)random.Next(3) * 7;
+
+        private void Spilled(int depth)
+        {
+            var parked = 14u + (uint)random.Next(2);
+            switch (random.Next(depth > 0 ? 21 : 15))
+            {
+                case 0: Ops.Add(new Op(K.Park, P(), parked, Lane())); break;
+                case 1: Ops.Add(new Op(K.Reload, P(), parked, Lane())); break;
+                case 2: Ops.Add(new Op(K.ParkExec, 0, parked, Lane())); break;
+                case 3: Ops.Add(new Op(random.Next(2) == 0 ? K.ParkZero : K.ParkAnyLane, P(), parked, Lane())); break;
+                case 4: Ops.Add(new Op(K.ReloadAnyLane, P(), parked)); break;
+                case 5: Ops.Add(new Op(random.Next(2) == 0 ? K.VAdd : K.RelRead, parked, V() % 4 + 1)); break;
+                case 6: Ops.Add(new Op(K.VAdd, V(), parked)); break;
+                case 7: Ops.Add(new Op(K.RelReadAny, V(), V() % 4 + 1)); break;
+                case 8 or 9: Ops.Add(new Op(K.RelRead, V(), V() % 4 + 1)); break;
+                case 12: Ops.Add(new Op(random.Next(2) == 0 ? K.ExecAnd : K.ExecAndn2, P(), P())); break;
+                case 13 or 14: Ops.Add(new Op(K.FirstLane, P(), V())); break;
+                case 15 or 16 or 17:
+                {
+                    // A waterfall loop over the values of a register: the lanes with the first one's run the body.
+                    var (outer, rest, value, index) = (_masks[0], _masks[1], _masks[3], V());
+                    Ops.Add(new Op(K.SaveMov, outer));
+                    Ops.Add(new Op(K.SaveMov, rest));
+                    var head = Ops.Count;
+                    Ops.Add(new Op(K.FirstLane, value, index));
+                    Ops.Add(new Op(K.CmpxEqMask, value, index));
+                    for (var count = random.Next(1, 5); count > 0; count--)
+                    {
+                        Ops.Add(random.Next(6) == 0 ? new Op(K.FirstLane, value, V()) : new Op(K.VAdd, V(), V()));
+                    }
+
+                    Ops.Add(new Op(K.MaskAndn2Exec, rest, rest));
+                    Ops.Add(new Op(K.Restore, rest));
+                    Ops.Add(new Op(K.Scc1) { Target = head });
+                    Ops.Add(new Op(K.Restore, outer));
+                    break;
+                }
+                case 18 or 19:
+                {
+                    // One where a part of the lanes runs the body, and the loop goes on with the rest.
+                    var (outer, saved, part) = (_masks[0], _masks[1], _masks[3]);
+                    Ops.Add(new Op(K.SaveMov, outer));
+                    var head = Ops.Count;
+                    Ops.Add(new Op(K.CmpLeVcc, (uint)random.Next(0, 8), V()));
+                    Ops.Add(new Op(K.MaskMov, part, Vcc));
+                    Ops.Add(new Op(K.AndSaveexecOf, saved, part));
+                    for (var count = random.Next(1, 5); count > 0; count--)
+                    {
+                        Ops.Add(new Op(random.Next(4) == 0 ? K.BufLoad : K.VAdd, V(), V()));
+                    }
+
+                    Ops.Add(new Op(random.Next(8) == 0 ? K.ExecAnd : K.ExecAndn2, saved, part));
+                    Ops.Add(new Op(K.Execnz) { Target = head });
+                    Ops.Add(new Op(K.Restore, outer));
+                    break;
+                }
+
+                case 10 or 11:
+                {
+                    // A reduction over the whole wave; now and then its saved mask or another one changes in it.
+                    var saved = P();
+                    Ops.Add(new Op(K.WholeWave, saved));
+                    if (random.Next(3) != 0)
+                    {
+                        Ops.Add(new Op(K.Identity, V(), V(), random.Next(8) == 0 ? P() : saved));
+                    }
+
+                    for (var count = random.Next(1, 5); count > 0; count--)
+                    {
+                        Ops.Add(random.Next(8) switch
+                        {
+                            0 => new Op(K.MaskMov, P(), P()),
+                            1 => new Op(K.Park, P(), parked, Lane()),
+                            2 => new Op(K.VAdd, 14u + (uint)random.Next(2), V()),
+                            3 => new Op(K.DppZero, V(), V()),
+                            4 => new Op(K.Reload, P(), parked, Lane()),
+                            5 => new Op(K.VAdd, 9, V()),
+                            _ => new Op(K.VAdd, V(), V()),
+                        });
+                    }
+
+                    Ops.Add(new Op(K.Restore, random.Next(8) == 0 ? P() : saved));
+                    break;
+                }
+
+                default:
+                {
+                    // An if under register pressure: the saved EXEC is parked, its SGPR reused, and reloaded for the
+                    // restore, into another SGPR as a rule.
+                    var saved = _masks[random.Next(3)];
+                    var lane = Lane();
+                    Ops.Add(new Op(K.CmpLeVcc, (uint)random.Next(0, 8), V()));
+                    Ops.Add(new Op(K.AndSaveexec, saved));
+                    Ops.Add(new Op(K.Park, saved, parked, lane));
+                    if (random.Next(3) != 0)
+                    {
+                        Ops.Add(new Op(K.MaskMov, saved, P()));
+                    }
+
+                    Block(depth - 1, random.Next(1, 5));
+                    var loaded = _masks[random.Next(3)];
+                    Ops.Add(new Op(K.Reload, loaded, parked, lane));
+                    Ops.Add(new Op(random.Next(3) switch { 0 => K.Restore, 1 => K.Endif, _ => K.Else }, loaded));
+                    break;
+                }
+            }
+        }
 
         public void Block(int depth, int length)
         {
             for (var i = 0; i < length; i++)
             {
+                if (spilled && random.Next(3) == 0)
+                {
+                    Spilled(depth);
+                    continue;
+                }
+
                 if (exact && random.Next(5) == 0)
                 {
                     Ops.Add(new Op(K.DppZero + random.Next(7), V(), V()));
@@ -123,7 +251,7 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
 
         private void IfElse(int depth)
         {
-            var p = Pairs[random.Next(3)];
+            var p = _masks[random.Next(3)];
             Ops.Add(new Op(K.CmpLeVcc, (uint)random.Next(0, 8), V()));
             Ops.Add(new Op(K.AndSaveexec, p));
             Block(depth - 1, random.Next(1, 4));
@@ -131,7 +259,7 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
             if (Ops[^1].Kind == K.Andn2SaveexecElse)
             {
                 // s[q] = exec; exec = s[p] & ~exec: the join then restores s[p].
-                Ops[^1] = new Op(K.Andn2SaveexecElse, Pairs[(Array.IndexOf(Pairs, p) + 1) % 3], p);
+                Ops[^1] = new Op(K.Andn2SaveexecElse, _masks[(Array.IndexOf(_masks, p) + 1) % 3], p);
             }
 
             Block(depth - 1, random.Next(1, 4));
@@ -146,7 +274,7 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
             }
 
             var counter = 12u + (uint)_counters++;
-            var p = Pairs[random.Next(3)];
+            var p = _masks[random.Next(3)];
             Ops.Add(new Op(K.SaveMov, p));
             var head = Ops.Count;
             Block(depth - 1, random.Next(1, 4));
@@ -184,6 +312,20 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
         new(pc, Gen5ShaderEncoding.Mubuf, opcode, [0u, 0u],
             [Gen5Operand.Vector(o.B), Gen5Operand.Scalar(40)], [Gen5Operand.Vector(o.A)],
             new Gen5BufferMemoryControl(1, o.B, o.A, 40, 0, IndexEnabled: true, OffsetEnabled: false, Glc: false, Slc: false));
+
+    private static readonly Gen5Vop3Control NoModifiers = new(0, 0, 0, false, 0, null);
+
+    private static Gen5ShaderInstruction WriteLane(uint pc, Op o, Gen5Operand value, Gen5Operand lane) =>
+        new(pc, Gen5ShaderEncoding.Vop3, "VWritelaneB32", [0u, 0u], [value, lane], [Gen5Operand.Vector(o.B)], NoModifiers);
+
+    private static Gen5ShaderInstruction ReadLane(uint pc, Op o, Gen5Operand lane) =>
+        new(pc, Gen5ShaderEncoding.Vop3, "VReadlaneB32", [0u, 0u], [Gen5Operand.Vector(o.B), lane], [Gen5Operand.Scalar(o.A)], NoModifiers);
+
+    private static Gen5ShaderInstruction RelativeRead(uint pc, Op o) =>
+        new(pc, Gen5ShaderEncoding.Vop1, "VMovrelsB32", [0u], [Gen5Operand.Vector(o.B), Gen5Operand.Scalar(M0)], [Gen5Operand.Vector(o.A)], null);
+
+    private static Dictionary<uint, uint[]> KnownOffsets(List<Op> ops, uint[] pcs) =>
+        ops.Select((op, index) => (op, index)).Where(item => item.op.Kind == K.RelRead).ToDictionary(item => pcs[item.index], _ => M0Values);
 
     private static (Gen5ShaderInstruction[] Code, uint[] Pcs) Build(List<Op> ops, bool wave32)
     {
@@ -244,6 +386,21 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
                 K.Dpp8 => DppMove(pc, o, new Gen5Dpp8Control(Reverse8, false)),
                 K.BufLoad => BufferLoad(pc, "BufferLoadDword", o),
                 K.BufLoadHalf => BufferLoad(pc, "BufferLoadShortD16", o),
+                K.ExecAnd => Sop2(pc, "SAnd" + w, Exec, S(o.A), S(o.B)),
+                K.ExecAndn2 => Sop2(pc, "SAndn2" + w, Exec, S(o.A), S(o.B)),
+                K.AndSaveexecOf => Sop1(pc, "SAndSaveexec" + w, o.A, S(o.B)),
+                K.Identity => new(pc, Gen5ShaderEncoding.Vop3, "VCndmaskB32", [0u, 0u], [Operand(0), Gen5Operand.Vector(o.B), S(o.C)], [Gen5Operand.Vector(o.A)], NoModifiers),
+                K.FirstLane => new(pc, Gen5ShaderEncoding.Vop1, "VReadfirstlaneB32", [0u], [Gen5Operand.Vector(o.B)], [S(o.A)], null),
+                K.CmpxEqMask => Vopc(pc, "VCmpxEqU32", S(o.A), o.B),
+                K.Scc1 => Branch(pc, "SCbranchScc1", checked((short)(((long)pcs[o.Target] - (pc + 4)) / 4))),
+                K.WholeWave => Sop1(pc, "SOrn2Saveexec" + w, o.A, exec),
+                K.Park => WriteLane(pc, o, S(o.A), Operand(o.C)),
+                K.ParkExec => WriteLane(pc, o, exec, Operand(o.C)),
+                K.ParkZero => WriteLane(pc, o, Operand(0), Operand(o.C)),
+                K.ParkAnyLane => WriteLane(pc, o, S(o.A), S(30)),
+                K.Reload => ReadLane(pc, o, Operand(o.C)),
+                K.ReloadAnyLane => ReadLane(pc, o, S(30)),
+                K.RelRead or K.RelReadAny => RelativeRead(pc, o),
                 _ => throw new InvalidOperationException(),
             };
         }
@@ -291,6 +448,12 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
         }
 
         var s30 = (uint)random.Next(0, 2);
+        var m0 = M0Values[seed & 1];
+        foreach (var p in SingleMasks.Except(Pairs))
+        {
+            m.S[p] = (uint)random.Next() & full;
+        }
+
         var trace = new List<(int, int, uint)>();
         var steps = 0;
         void Set(uint p, ulong value) => m.S[p] = value & full;
@@ -428,6 +591,90 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
 
                     break;
                 }
+                case K.RelRead:
+                case K.RelReadAny:
+                {
+                    var unguarded = plan is not null && plan.UnobservedWrites(pcs[i]).Contains(o.A);
+                    for (var lane = 0; lane < lanes; lane++)
+                    {
+                        if (((e >> lane) & 1) != 0)
+                        {
+                            trace.Add((i, lane, m.V[o.B + m0, lane]));
+                            m.V[o.A, lane] = m.V[o.B + m0, lane];
+                        }
+                        else if (unguarded)
+                        {
+                            m.V[o.A, lane] = Junk + (uint)lane;
+                        }
+                    }
+
+                    break;
+                }
+                case K.ExecAnd: m.ExecMask = m.S[o.A] & m.S[o.B]; break;
+                case K.ExecAndn2: m.ExecMask = m.S[o.A] & ~m.S[o.B] & full; break;
+                case K.AndSaveexecOf: { var part = m.S[o.B]; Set(o.A, e); m.ExecMask = part & e; break; }
+                case K.Identity:
+                {
+                    var unguarded = plan is not null && plan.UnobservedWrites(pcs[i]).Contains(o.A);
+                    var mask = m.S[o.C];
+                    for (var lane = 0; lane < lanes; lane++)
+                    {
+                        if (((e >> lane) & 1) == 0)
+                        {
+                            m.V[o.A, lane] = unguarded ? Junk + (uint)lane : m.V[o.A, lane];
+                            continue;
+                        }
+
+                        // The value a lane does not select plays no part.
+                        var selected = ((mask >> lane) & 1) != 0;
+                        if (selected)
+                        {
+                            trace.Add((i, lane, m.V[o.B, lane]));
+                        }
+
+                        m.V[o.A, lane] = selected ? m.V[o.B, lane] : 0;
+                    }
+
+                    break;
+                }
+                case K.FirstLane:
+                {
+                    // Lane 0 when none is on.
+                    var lane = e == 0 ? 0 : System.Numerics.BitOperations.TrailingZeroCount(e);
+                    trace.Add((i, lane, m.V[o.B, lane]));
+                    Set(o.A, (m.S[o.A] & ~0xFFFF_FFFFul) | m.V[o.B, lane]);
+                    break;
+                }
+                case K.CmpxEqMask:
+                {
+                    ulong equal = 0;
+                    for (var lane = 0; lane < lanes; lane++)
+                    {
+                        if (((e >> lane) & 1) != 0)
+                        {
+                            trace.Add((i, lane, m.V[o.B, lane]));
+                            equal |= m.V[o.B, lane] == (uint)m.S[o.A] ? 1ul << lane : 0;
+                        }
+                    }
+
+                    m.ExecMask = equal;
+                    break;
+                }
+                case K.Scc1: if (m.Scc) next = o.Target; break;
+                case K.WholeWave: Set(o.A, e); m.ExecMask = full; break;
+                case K.Park: m.V[o.B, o.C] = (uint)m.S[o.A]; break;
+                case K.ParkExec: m.V[o.B, o.C] = (uint)e; break;
+                case K.ParkZero: m.V[o.B, o.C] = 0; break;
+                case K.ParkAnyLane: m.V[o.B, s30] = (uint)m.S[o.A]; break;
+                case K.Reload:
+                case K.ReloadAnyLane:
+                {
+                    // One lane, whether it runs or not; the low half of a wave64 mask.
+                    var lane = o.Kind == K.Reload ? o.C : s30;
+                    trace.Add((i, (int)lane, m.V[o.B, lane]));
+                    Set(o.A, (m.S[o.A] & ~0xFFFF_FFFFul) | m.V[o.B, lane]);
+                    break;
+                }
                 case K.CmpxLe:
                 case K.CmpLeVcc:
                 {
@@ -471,6 +718,12 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
                     break;
                 case K.SetHi:
                     // S_MOV_B32 s[p+1], -1: the high half of a wave64 mask; not part of a wave32 mask.
+                    // In wave32 it is the next register, another mask under singleWrites.
+                    if (wave32)
+                    {
+                        Set(o.A + 1, full);
+                    }
+
                     Set(o.A, m.S[o.A] | 0xFFFF_FFFF_0000_0000ul);
                     break;
                 case K.CselOther: Set(o.A, m.Scc ? e : m.S[o.B]); break;
@@ -479,7 +732,7 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
                 case K.MaskXor: Set(o.A, m.S[o.A] ^ m.S[o.B]); break;
                 case K.OrSaveexec: { var src = m.S[o.B]; Set(o.A, e); m.ExecMask = (src | e) & full; break; }
                 case K.Orn2Saveexec: { var src = m.S[o.B]; Set(o.A, e); m.ExecMask = (src | ~e) & full; break; }
-                case K.MaskAndn2Exec: Set(o.A, m.S[o.B] & ~e); break;
+                case K.MaskAndn2Exec: Set(o.A, m.S[o.B] & ~e); m.Scc = m.S[o.A] != 0; break;
                 case K.AndExecNarrow: m.ExecMask = e & m.S[o.A]; break;
                 case K.RestoreLo:
                     // S_MOV_B32 EXEC_LO, s[p]: wave64 keeps EXEC_HI.
@@ -644,6 +897,75 @@ public sealed class Gen5LaneObservationNestedMaskFuzzTests(ITestOutputHelper out
         output.WriteLine($"wave32={wave32}: checked {checkedPrograms} program/input pairs, {planned} planned unobserved writes (nested rules: {nestedPlanned})");
         Assert.True(checkedPrograms > 10000);
         Assert.True(planned > nestedPlanned, "the fuzz must reach writes only the exact rules elide");
+    }
+
+    // The same for spilledMasks: masks parked in VGPR lanes, 32-lane masks taken as one SGPR, and relative reads with
+    // known and unknown M0 values.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RandomProgramsNeverReadAClobberedValue_WithSpilledMasks(bool wave32)
+    {
+        var pairedPlanned = 0L;
+        var (checkedPrograms, planned, unknownPlanned) = OverSeeds(1, 60000, seed =>
+        {
+            var checkedPrograms = 0;
+            var random = new Random(seed ^ 0x3A5E0000);
+            var gen = new Gen(random, exact: true, spilled: true, oneRegister: wave32);
+            if (random.Next(3) != 0)
+            {
+                gen.Ops.Add(new Op(K.CmpxLe, (uint)random.Next(0, 4), 1));
+            }
+
+            gen.Block(3, random.Next(3, 16));
+            var (code, pcs) = Build(gen.Ops, wave32);
+            Gen5VectorObservationPlan? Plan(Dictionary<uint, uint[]>? offsets, bool singleWrites = true) => Gen5LaneObservationAnalysis.Analyze(
+                Program(code), wave32, trackLaneSpills: true, trackWholeWave: true, nestedMasks: true, exactLanes: true,
+                spilledMasks: true, relativeOffsets: offsets, singleWrites: singleWrites);
+
+            var plan = Plan(KnownOffsets(gen.Ops, pcs));
+            var unknown = Plan(null);
+            var paired = Plan(KnownOffsets(gen.Ops, pcs), singleWrites: false);
+            Assert.NotNull(plan);
+            Assert.NotNull(unknown);
+            Assert.NotNull(paired);
+            Interlocked.Add(ref pairedPlanned, paired.WriteCount);
+            foreach (var pc in pcs)
+            {
+                Assert.True(unknown.UnobservedWrites(pc).Except(plan.UnobservedWrites(pc)).IsEmpty, $"seed {seed}: known offsets add a guard at {pc}");
+                Assert.True(paired.UnobservedWrites(pc).Except(plan.UnobservedWrites(pc)).IsEmpty, $"seed {seed}: single writes add a guard at {pc}");
+            }
+
+            for (var input = 0; input < 6; input++)
+            {
+                var reference = Run(gen.Ops, null, pcs, seed * 31 + input, wave32, exact: true);
+                if (reference is null)
+                {
+                    break;
+                }
+
+                var test = Run(gen.Ops, plan, pcs, seed * 31 + input, wave32, exact: true);
+                if (test is null || !reference.SequenceEqual(test))
+                {
+                    var text = new StringBuilder();
+                    for (var i = 0; i < gen.Ops.Count; i++)
+                    {
+                        text.AppendLine($"{pcs[i],4}: {gen.Ops[i].Kind} {gen.Ops[i].A} {gen.Ops[i].B} {gen.Ops[i].C} target={gen.Ops[i].Target} unobserved={plan.UnobservedWrites(pcs[i]).Count}");
+                    }
+
+                    Assert.Fail($"wave32={wave32} seed {seed} input {input}: a lane reads another value\n{text}");
+                }
+
+                checkedPrograms++;
+            }
+
+            return (checkedPrograms, plan.WriteCount, unknown.WriteCount);
+        });
+
+        output.WriteLine($"wave32={wave32}: checked {checkedPrograms} program/input pairs, {planned} planned unobserved writes (M0 unknown: {unknownPlanned}, mask writes as pairs: {pairedPlanned})");
+        Assert.True(checkedPrograms > 10000);
+        Assert.True(planned > unknownPlanned, "the fuzz must reach writes only a bounded M0 frees");
+        Assert.True(wave32 ? planned > pairedPlanned : planned == pairedPlanned, "single writes free some, and only in a 32-lane wave");
     }
 
     // Rule 3's opcode parse agrees with the decoder's flag table for every MIMG opcode: only a sample or gather

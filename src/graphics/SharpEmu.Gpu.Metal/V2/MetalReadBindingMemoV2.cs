@@ -21,7 +21,8 @@ internal sealed class MetalReadBindingMemoV2
     /// <summary>What the image flush over the range was answered by when the entry was stored.</summary>
     internal enum ImageTier : byte
     {
-        /// <summary>No image owns a page of the range: the flush returns at its page test. Checked live.</summary>
+        /// <summary>No image owns a page of the range: the flush returns at its page test. Checked live, or found so since
+        /// the last image was added anywhere (<see cref="Entry.ImageSet"/>, here MetalImageCache.OwnerAdditions).</summary>
         NoOwnerPages,
 
         /// <summary>Owner pages, but no image overlaps the bytes, at image-set version <see cref="Entry.ImageSet"/>.</summary>
@@ -83,6 +84,9 @@ internal sealed class MetalReadBindingMemoV2
     // touch the window in this submission, answered in another submission than the last, answered while fills,
     // label copies or staged copies were pending (all of which the v1 memo refused).
     public long RevalidatedTrap, RevalidatedImageSet, WindowTouches, HitsNewCommandBuffer, HitsWithPending;
+
+    // Entries over pages no image owned whose pages were asked again, and those answered because no image was added since.
+    public long OwnersAsked, OwnersStand;
 
     // Chains whose answer was not kept: an image flushed, not a window, the window left the partition while the
     // chain ran, a range of 4 GiB or more, more than two images over the range.
@@ -215,7 +219,8 @@ internal sealed class MetalReadBindingMemoV2
             $"image_gpu_modified={MissImageGpuModified},stencil_plane={MissStencilPlane}) " +
             $"refused_by=(trace={RefusedTrace},unmapped={RefusedUnmapped},window={RefusedWindow},fill={RefusedFill}," +
             $"label={RefusedLabel},staged={RefusedStaged}) " +
-            $"revalidated=(trap={RevalidatedTrap},image_set={RevalidatedImageSet}) window_touches={WindowTouches} " +
+            $"revalidated=(trap={RevalidatedTrap},image_set={RevalidatedImageSet}) owners=(asked={OwnersAsked},stand={OwnersStand}) " +
+            $"window_touches={WindowTouches} " +
             $"hits_new_cb={HitsNewCommandBuffer} hits_with_pending={HitsWithPending} " +
             $"store_skip=(flushed={StoreSkipFlushed},image_many={StoreSkipImageMany},not_in_place={StoreSkipNotInPlace}," +
             $"retired_after={StoreSkipRetiredAfter},large={StoreSkipLarge},stencil_plane={StoreSkipStencilPlane})";
@@ -224,6 +229,7 @@ internal sealed class MetalReadBindingMemoV2
         MissImagePages = MissImageSet = MissImageGpuModified = MissStencilPlane = 0;
         RefusedTrace = RefusedUnmapped = RefusedWindow = RefusedFill = RefusedLabel = RefusedStaged = 0;
         RevalidatedTrap = RevalidatedImageSet = WindowTouches = HitsNewCommandBuffer = HitsWithPending = 0;
+        OwnersAsked = OwnersStand = 0;
         StoreSkipFlushed = StoreSkipNotInPlace = StoreSkipRetiredAfter = StoreSkipLarge = StoreSkipImageMany = StoreSkipStencilPlane = 0;
         return text;
     }

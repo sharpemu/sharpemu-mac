@@ -104,6 +104,7 @@ internal sealed partial class MetalRenderHost
             return gpuStaged;
         }
 
+        var pending = PendingBeforeStaging(address, size);
         var staging = _guestMemory.Stage(address, size);
         if (!staging.IsValid || _guestMemory.IsInPlace(staging))
         {
@@ -113,9 +114,9 @@ internal sealed partial class MetalRenderHost
             return staging;
         }
 
-        // The CPU staged what guest memory holds now. Bytes the GPU has yet to write
+        // The CPU staged what guest memory held as it read. Bytes the GPU had yet to write
         // there are copied in by the GPU, behind that work.
-        var gathered = PendingSerialHinted(address, size) != 0;
+        var gathered = GathersAfterStaging(pending, address, size);
         if (!written && !gathered)
         {
             return staging;
@@ -153,6 +154,75 @@ internal sealed partial class MetalRenderHost
         staged.Add(address, size, staging, pristine, written);
         return staging;
     }
+
+    /// <summary>When the host asks whether the GPU still writes a range the CPU stages (<see cref="PendingBeforeStaging"/>).</summary>
+    internal enum StagePendingMode
+    {
+        // Only after the CPU has copied it.
+        After,
+
+        // The same, but the copies that go wrong are counted and named.
+        Count,
+
+        // Before the CPU copies it as well.
+        First,
+    }
+
+    // SHARPEMU_METAL_V2_STAGE_PENDING_FIRST=0 asks only afterwards, as before; =count does too, and reports the copies that
+    // were overtaken.
+    internal StagePendingMode StagePending { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_STAGE_PENDING_FIRST") switch
+        {
+            "0" => StagePendingMode.After,
+            "count" => StagePendingMode.Count,
+            _ => StagePendingMode.First,
+        };
+
+    private const int StageOvertakenLines = 64;
+
+    private long _stagesOvertaken;
+
+    // The program whose storage buffers are being bound, for the line below; 0 for a buffer no program names.
+    private ulong _storageBindHash;
+
+    /// <summary>Ranges whose last pending GPU write completed while the CPU was staging them.</summary>
+    internal long StagesOvertaken => Interlocked.Read(ref _stagesOvertaken);
+
+    /// <summary>
+    /// Whether recorded or in-flight GPU work still writes a range the CPU is about to stage. It has to be asked before the
+    /// CPU reads the bytes: work that completes while it reads is no longer pending afterwards, and the copy, which holds
+    /// what was there before that work or half of each, was then taken for what guest memory holds. A BVH built in memory
+    /// just streamed in, whose pages lie scattered over the backing, is where it shows: its keys take eleven bitonic passes
+    /// in place, and when a commit between two of them completes while the next one's keys are staged, that pass sorts keys
+    /// from before the last one. More often than not the tree over them then has cycles, the walks up it run until the step
+    /// cap, and what follows its links stores wherever they point.
+    /// </summary>
+    private bool PendingBeforeStaging(ulong address, ulong size) =>
+        StagePending != StagePendingMode.After && _gpuWrites.MayCover(address, size) && PendingSerialHinted(address, size) != 0;
+
+    // Whether the GPU copies the range in behind the work that writes it. pending: PendingBeforeStaging's answer.
+    private bool GathersAfterStaging(bool pending, ulong address, ulong size) =>
+        PendingSerialHinted(address, size) != 0 || (pending && NoteStageOvertaken(address, size, _storageBindHash));
+
+    // A range's last pending GPU write completed while the CPU was staging it for a program's storage buffer (hash), or for a
+    // vertex stream, an index buffer or an image (0); whether the GPU copies it in again.
+    private bool NoteStageOvertaken(ulong address, ulong size, ulong hash)
+    {
+        var gathers = StagePending == StagePendingMode.First;
+        if (Interlocked.Increment(ref _stagesOvertaken) <= StageOvertakenLines)
+        {
+            Console.Error.WriteLine(
+                $"[METAL-V2][STAGE-OVERTAKEN] A GPU write completed while the CPU staged its range: address=0x{address:X16} " +
+                $"size=0x{size:X} gathered={gathers} binding_hash=0x{hash:X16} serial={_submissionSerial} " +
+                $"completed={CompletedSerialHint} n={StagesOvertaken}.");
+        }
+
+        return gathers;
+    }
+
+    bool IMetalImageCacheOwner.AsksBeforeStaging => StagePending != StagePendingMode.After;
+
+    bool IMetalImageCacheOwner.StageOvertaken(ulong address, ulong size) => NoteStageOvertaken(address, size, 0);
 
     // An image upload's staged source over bytes recorded or in-flight GPU work still writes
     // (MetalImageCache.ResolveUploadSource): the GPU copies them in from the windows, behind that work.
@@ -262,7 +332,8 @@ internal sealed partial class MetalRenderHost
     /// guest memory itself, no copy. Not when this command buffer has recorded a write to any
     /// of the bytes: that write went through another GPU address (a window, a fill, a staged
     /// copy's writeback), and inside one command buffer a read through the view would not see
-    /// it. The staged paths gather such bytes behind the write instead.
+    /// it. The staged paths gather such bytes behind the write instead. A write of an earlier command
+    /// buffer that has not completed is waited for on the GPU (MetalRenderHost.AliasOrder.cs).
     /// </summary>
     private bool TryBindGuestView(ulong address, ulong size, out MetalGuestRange range)
     {
@@ -278,7 +349,41 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
-        return _guestMemory.TryResolveGuestView(address, size, out range);
+        if (!_guestMemory.TryResolveGuestView(address, size, out range))
+        {
+            return false;
+        }
+
+        // Earlier command buffers write these bytes through the windows still.
+        OrderViewBehindWrites(address, size);
+        return true;
+    }
+
+    // The view ranges this command buffer has asked about: what earlier ones write is settled when it opens, so a range they do
+    // not write, or that it already waits for, needs no second look. A frame binds a few views thousands of times, and each
+    // look walks every write record.
+    private readonly HashSet<(ulong Address, ulong Size)> _viewsOrdered = new();
+    private ulong _viewsOrderedSerial;
+
+    // A guest view was resolved over a range: what is recorded next runs behind the earlier submissions that write it.
+    private void OrderViewBehindWrites(ulong address, ulong size)
+    {
+        // Nothing earlier runs beside this command buffer any more: it waits for the one right before it.
+        if (!AliasOrder || _aliasOrderedThrough + 1 >= _submissionSerial)
+        {
+            return;
+        }
+
+        if (_viewsOrderedSerial != _submissionSerial)
+        {
+            _viewsOrderedSerial = _submissionSerial;
+            _viewsOrdered.Clear();
+        }
+
+        if (_viewsOrdered.Add((address, size)) && _gpuWrites.MayCover(address, size))
+        {
+            OrderBehindSubmission(PendingSerialHinted(address, size));
+        }
     }
 
     private string GuestViewCounters()
@@ -288,7 +393,9 @@ internal sealed partial class MetalRenderHost
             $"guest_views_released={v.Released} guest_view_binds={v.Binds} guest_view_bind_mb={v.BindBytes / (1024 * 1024)} " +
             $"guest_view_unmapped={v.Invalidated} guest_view_refused={v.CreateFailures} guest_view_unbacked={v.Unbacked} " +
             $"guest_view_refused_writes={Interlocked.Read(ref _guestViewRefusedWrites)} " +
-            WrittenGuestViewCounters() + " " +
+            WrittenGuestViewCounters() + " " + SharedStagingCounters() + " " + UnmapCounters() + " " +
+            AliasOrderCounters() + " " +
+            $"stages_overtaken={StagesOvertaken} cap_guard_binds={CapGuardBinds} " +
             $"oversized_staged={_guestMemory.OversizedStaged} oversized_prefix={_guestMemory.OversizedInPlace} " +
             $"gpu_staged={Interlocked.Read(ref _wholeGathers)} gpu_staged_mb={Interlocked.Read(ref _wholeGatherBytes) / (1024 * 1024)} " +
             $"pristine_cpu_mb={Interlocked.Read(ref _cpuPristineBytes) / (1024 * 1024)} " +
@@ -354,10 +461,11 @@ internal sealed partial class MetalRenderHost
 
         var size = entry.Size;
         var bytes = new Span<byte>((void*)entry.StagingBuffer!.Contents, checked((int)size));
+        var pending = PendingBeforeStaging(entry.Address, size);
         _guestMemory.ReadForStaging(entry.Address, bytes);
-        if (_gpuWrites.PendingSerial(entry.Address, size, CompletedSerial) != 0)
+        if (GathersAfterStaging(pending, entry.Address, size))
         {
-            // The CPU staged what guest memory holds now. Bytes the GPU has yet to write
+            // The CPU staged what guest memory held as it read. Bytes the GPU had yet to write
             // there are copied in by the GPU, behind that work.
             entry.Gathered = true;
             OrderAfterDeferredCopies(entry.Address, size, LabelLandCause.Gather);

@@ -1281,6 +1281,7 @@ internal sealed partial class MetalRenderHost
         NoteRecordedWork();
         _renderingActive = true;
         _renderPassScope++;
+        _passVertexStores = _vertexStoreDraws;
         _renderingState = opening;
         ForgetEncoderState();
         if (launch is not null)
@@ -1532,11 +1533,12 @@ internal sealed partial class MetalRenderHost
         }
 
         var computeBuffer = EnsureCommandBuffer();
-        _computeEncoder = PassProfileEnabled ? PassProfileComputeEncoder(computeBuffer) : default;
-        _computeEncoderConcurrent = false;
+        _computeEncoderConcurrent = _concurrentDispatchSeen;
+        // Timed encoders run their dispatches as untimed ones do: serial ones hid every overlap from a profiled run, and with
+        // it both its gain and any order it left out.
+        _computeEncoder = PassProfileEnabled ? PassProfileComputeEncoder(computeBuffer, _computeEncoderConcurrent) : default;
         if (_computeEncoder.IsNull)
         {
-            _computeEncoderConcurrent = _concurrentDispatchSeen;
             _computeEncoder = _computeEncoderConcurrent
                 ? computeBuffer.ComputeEncoderWithDispatchType(DispatchTypeConcurrent)
                 : computeBuffer.ComputeEncoder();
@@ -1587,6 +1589,7 @@ internal sealed partial class MetalRenderHost
         {
             // A new encoder, or host work in this one: nothing later joins a guard recorded before it.
             _dispatchGroup++;
+            _computeHostWork++;
         }
 
         var state = _pendingComputeState != 0 && ReferenceEquals(entry, _pendingComputePipeline)
@@ -2125,6 +2128,7 @@ internal sealed partial class MetalRenderHost
         // The guest's argument layout is (vertexCount, instanceCount, firstVertex,
         // firstInstance), which is exactly MTLDrawPrimitivesIndirectArguments.
         EncodeDrawGuard(arguments, indexed: false);
+        EncodeLaunchInPass(arguments);
         ApplyGraphicsState();
         var entry = _boundGraphicsPipeline!;
         if (entry.Mesh is { } mesh)
@@ -2254,6 +2258,7 @@ internal sealed partial class MetalRenderHost
         // The guest's argument layout is (indexCount, instanceCount, firstIndex,
         // vertexOffset, firstInstance), which is exactly MTLDrawIndexedPrimitivesIndirectArguments.
         EncodeDrawGuard(arguments, indexed: true);
+        EncodeLaunchInPass(arguments);
         ApplyGraphicsState();
         var entry = _boundGraphicsPipeline!;
         if (entry.Mesh is { } mesh)
@@ -2344,6 +2349,7 @@ internal sealed partial class MetalRenderHost
         }
 
         var recorded = BindSpillChunk(encoder, entry, groupsX, groupsY, groupsZ, groupBase);
+        NoteDispatchInputGroups(entry.VertexHash, groupsX, groupsY, groupsZ);
         if (entry.PersistentThreads && PersistentThreadGroups != 0 && groupsY <= 1 && groupsZ <= 1 &&
             groupsX > PersistentThreadGroups)
         {
@@ -2360,13 +2366,24 @@ internal sealed partial class MetalRenderHost
             groupsX = PersistentThreadGroups;
         }
 
+        // Resolved with constants read ahead of the writes over them, or behind one that was: its counts are zeroed on the GPU
+        // if they were not final (MetalRenderHost.ConstantReads.cs).
+        var checkedGroups = CheckDispatch(encoder, Math.Max(groupsX, 1), Math.Max(groupsY, 1), Math.Max(groupsZ, 1));
         EnsureComputePipelineState(encoder, entry);
         ApplyStageBindings(graphics: false);
         ApplyHullLaunch(encoder);
         OrderGuestDispatch(encoder);
-        encoder.DispatchThreadgroups(
-            new MtlSize { Width = Math.Max(groupsX, 1), Height = Math.Max(groupsY, 1), Depth = Math.Max(groupsZ, 1) },
-            entry.ThreadsPerThreadgroup);
+        if (checkedGroups.IsValid)
+        {
+            encoder.DispatchIndirect(checkedGroups.Buffer, (nuint)checkedGroups.Offset, entry.ThreadsPerThreadgroup);
+        }
+        else
+        {
+            encoder.DispatchThreadgroups(
+                new MtlSize { Width = Math.Max(groupsX, 1), Height = Math.Max(groupsY, 1), Depth = Math.Max(groupsZ, 1) },
+                entry.ThreadsPerThreadgroup);
+        }
+
         CountDraw(started);
         SharpEmu.Libs.VideoOut.Overlay.OverlayTelemetry.RecordDispatch();
         ProfileWork(
@@ -2377,6 +2394,8 @@ internal sealed partial class MetalRenderHost
         {
             TraceDispatchGds();
             CommitAfterWrittenGuestViews();
+            DumpBuffersAfterGpu();
+            EndWriteWatch($"{groupsX}x{groupsY}x{groupsZ}");
         }
     }
 
@@ -2439,6 +2458,8 @@ internal sealed partial class MetalRenderHost
     private FetchedDispatchArguments? _indirectDispatchFetched;
     private readonly int[] _indirectDispatchAxes = new int[3];
 
+    public void NoteGuardedArguments(IGuardedArguments arguments) => _guardedArguments = arguments;
+
     // Names the counts DispatchIndirect takes. The recorder asks before it commits the bindings; the guard's kernel goes
     // where the dispatch goes and is ordered against earlier writers there (EncodeDispatchGuard).
     public BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
@@ -2500,6 +2521,10 @@ internal sealed partial class MetalRenderHost
         // The GPU reads the group counts where the dispatch sits in the stream.
         OrderAfterDeferredCopies(argumentsAddress, 3 * sizeof(uint), LabelLandCause.Indirect);
         TraceIndirectDispatch(argumentsAddress);
+        if (_pendingComputePipeline is { } traced)
+        {
+            NoteDispatchInputGroups(traced.VertexHash, 0, 0, 0, argumentsAddress);
+        }
         var started = DrawTimingStart();
         var encoder = EncodeStagedLabelReads(EnsureComputeEncoder());
         var entry = _pendingComputePipeline ??
@@ -2510,7 +2535,8 @@ internal sealed partial class MetalRenderHost
         }
 
         RefuseSpilledIndirectDispatch(entry);
-        var groups = EncodeDispatchGuard(encoder, in range, _indirectDispatchAxes);
+        var groups = EncodeDispatchGuard(encoder, in range, argumentsAddress, _indirectDispatchAxes);
+        CheckGuardedDispatch(encoder, in groups);
         EnsureComputePipelineState(encoder, entry);
         ApplyStageBindings(graphics: false);
         OrderGuestDispatch(encoder);
@@ -2530,6 +2556,7 @@ internal sealed partial class MetalRenderHost
             "dispatch-indirect",
             WorkShape.Threads(entry.ThreadsPerThreadgroup));
         CommitAfterWrittenGuestViews();
+        EndWriteWatch($"indirect@0x{argumentsAddress:X}");
     }
 
     // A rectangle list: two triangles per rectangle, through the vertex program's rectangle-list
@@ -2898,10 +2925,12 @@ internal sealed partial class MetalRenderHost
 
         if (!_computeEncoderConcurrent)
         {
+            NoteCapCaptureDispatch(encoder, 'S');
             _nextDispatchMayOverlap = false;
             return;
         }
 
+        NoteCapCaptureDispatch(encoder, !_computeBarrierPending ? 'F' : _nextDispatchMayOverlap ? '-' : 'B');
         if (_computeBarrierPending)
         {
             if (_nextDispatchMayOverlap)

@@ -129,6 +129,7 @@ internal sealed partial class MetalRenderHost
 
         // Kept until its status is read; the queue hands it back autoreleased.
         buffer.Retain();
+        OrderPreludeBehindReplacedWindows(buffer);
         MetalMemoryTelemetry.CommandBuffers.Add();
         // An end-of-pipe completion of the open serial waits for the GPU: the prelude is its work too.
         NoteRecordedWork();

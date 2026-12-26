@@ -1186,10 +1186,60 @@ internal sealed partial class MetalRenderHost
                     }
                 };
                 return true;
+            // Shared-exponent radiance (indirect light): the three 9-bit mantissas times 2^(exponent - 24).
+            case MtlFormat.Rgb9E5Float:
+                sourceBytes = 4;
+                convert = static (source, target) =>
+                {
+                    for (int i = 0; i + 3 < source.Length; i += 4)
+                    {
+                        var packed = BinaryPrimitives.ReadUInt32LittleEndian(source[i..]);
+                        var scale = MathF.Pow(2, (int)(packed >> 27) - 24) * 255f;
+                        for (var c = 0; c < 3; c++)
+                        {
+                            target[i + c] = (byte)Math.Clamp(((packed >> (9 * c)) & 0x1FF) * scale, 0f, 255f);
+                        }
+
+                        target[i + 3] = 255;
+                    }
+                };
+                return true;
+            // Wide integer and float targets (a visibility buffer's draw and primitive numbers, a 16-bit id): the low bytes
+            // of each channel, which tells written from never written and one number from the next. The exact values are
+            // in the raw file (SHARPEMU_METAL_V2_DUMP_RAW_BIN).
+            case MtlFormat.R16Uint:
+                sourceBytes = 2;
+                convert = static (source, target) => SpreadLowBytes(source, target, 2);
+                return true;
+            case MtlFormat.Rg32Uint:
+            case MtlFormat.Rg32Float:
+                sourceBytes = 8;
+                convert = static (source, target) => SpreadLowBytes(source, target, 8);
+                return true;
+            case MtlFormat.Rgba32Uint:
+            case MtlFormat.Rgba32Float:
+                sourceBytes = 16;
+                convert = static (source, target) => SpreadLowBytes(source, target, 16);
+                return true;
             default:
                 sourceBytes = 0;
                 convert = static (_, _) => { };
                 return false;
+        }
+    }
+
+    // A texel's bytes folded into the three colour channels: byte n of the texel into channel n modulo 3.
+    private static void SpreadLowBytes(ReadOnlySpan<byte> source, byte[] target, int texelBytes)
+    {
+        for (int i = 0, o = 0; i + texelBytes <= source.Length; i += texelBytes, o += 4)
+        {
+            target[o] = target[o + 1] = target[o + 2] = 0;
+            for (var n = 0; n < texelBytes; n++)
+            {
+                target[o + (n % 3)] ^= source[i + n];
+            }
+
+            target[o + 3] = 255;
         }
     }
 

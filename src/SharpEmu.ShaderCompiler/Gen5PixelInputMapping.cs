@@ -66,6 +66,35 @@ public static class Gen5PixelInputMapping
     public static bool IsHalfInterpolation(string opcode) =>
         opcode is "VInterpP1llF16" or "VInterpP1lvF16" or "VInterpP2F16";
 
+    /// <summary>
+    /// The FLAT_SHADE slots (one bit each) whose param holds f16 halves: a packed param's, or one an f16 form reads. Their
+    /// P10 and P20 are zero, so every form gives the provoking vertex's value, which a flat input holds. A
+    /// custom-interpolated slot's P10 and P20 are vertex values instead, except a packed one's.
+    /// </summary>
+    public static uint FlatHalfSlots(Gen5ShaderProgram program, ReadOnlySpan<uint> controls, uint customInterpolationMask)
+    {
+        var halves = (uint)program.HalfInterpolationAttributes;
+        if (halves == 0)
+        {
+            return 0;
+        }
+
+        var packed = PackedLocations(program, controls);
+        var slots = 0u;
+        for (var slot = 0; slot < Math.Min(controls.Length, 32); slot++)
+        {
+            var control = controls[slot];
+            var bit = 1u << slot;
+            if ((control & FlatShadeBit) != 0 && !ReadsOnlyDefaults(control) &&
+                ((packed & (1u << (int)(control & 0x1Fu))) != 0 || (halves & bit) != 0 && (customInterpolationMask & bit) == 0))
+            {
+                slots |= bit;
+            }
+        }
+
+        return slots;
+    }
+
     public static uint[] ResolveLocations(
         ReadOnlySpan<uint> controls,
         ReadOnlySpan<uint> activeInputs)
@@ -161,10 +190,142 @@ public static class Gen5PixelInputMapping
     private const uint FlatShadeBit = 1u << 10;
 
     /// <summary>
+    /// SHARPEMU_SMOOTH_FLAT_PARAMS (on unless "0"): a parameter one smooth and one flat slot read reaches both (see
+    /// <see cref="SmoothSlotsSharingFlatParameter"/>). Off: the second slot gets a host location of its own, which no
+    /// vertex stage writes, and reads zero, as before. Process-wide; the translation cache keys it.
+    /// </summary>
+    public static bool SharesSmoothFlatParameters { get; set; } = PerfSwitches.Enabled("SHARPEMU_SMOOTH_FLAT_PARAMS");
+
+    /// <summary>
+    /// The input slots a pixel program reads (one bit each), and those of them it reads only through V_INTERP_MOV P0:
+    /// the provoking vertex, which a flat input gives whatever the slot's control word says.
+    /// </summary>
+    public static (uint Read, uint ProvokingOnly) ReadSlots(Gen5ShaderProgram program)
+    {
+        var read = 0u;
+        var otherwise = 0u;
+        var instructions = program.Instructions;
+        for (var index = 0; index < instructions.Count; index++)
+        {
+            if (instructions[index].Control is not Gen5InterpolationControl control || control.Attribute >= 32u)
+            {
+                continue;
+            }
+
+            read |= 1u << (int)control.Attribute;
+            if (instructions[index].Opcode != "VInterpMovF32" || control.Parameter != ProvokingVertexParameter)
+            {
+                otherwise |= 1u << (int)control.Attribute;
+            }
+        }
+
+        return (read, read & ~otherwise);
+    }
+
+    /// <summary>
+    /// The smooth slots (one bit each) whose parameter export a flat slot of the same program reads too. The hardware has
+    /// one copy of the parameter and interpolates per slot, so the guest compiler packs an interpolated value and a flat
+    /// one (an index, a material number) into one export and reads them through two slots. A host input has one
+    /// interpolation mode, and the vertex stage writes the export at one location: such a slot needs the vertex values, or
+    /// a copy of the export to interpolate.
+    /// </summary>
+    /// <param name="read">The slots the program reads (<see cref="ReadSlots"/>).</param>
+    /// <param name="flat">The slots that are flat whatever their control word says.</param>
+    /// <param name="controls">SPI_PS_INPUT_CNTL per slot.</param>
+    public static uint SmoothSlotsSharingFlatParameter(uint read, uint flat, ReadOnlySpan<uint> controls)
+    {
+        if (!SharesSmoothFlatParameters || System.Numerics.BitOperations.PopCount(read) < 2)
+        {
+            return 0;
+        }
+
+        var smoothParameters = 0u;
+        var flatParameters = 0u;
+        for (var slots = read; slots != 0; slots &= slots - 1)
+        {
+            var slot = System.Numerics.BitOperations.TrailingZeroCount(slots);
+            var control = slot < controls.Length ? controls[slot] : (uint)slot;
+            if (ReadsOnlyDefaults(control))
+            {
+                continue;
+            }
+
+            if ((flat & (1u << slot)) != 0 || (control & FlatShadeBit) != 0)
+            {
+                flatParameters |= 1u << (int)(control & 0x1Fu);
+            }
+            else
+            {
+                smoothParameters |= 1u << (int)(control & 0x1Fu);
+            }
+        }
+
+        var shared = smoothParameters & flatParameters;
+        if (shared == 0)
+        {
+            return 0;
+        }
+
+        var result = 0u;
+        for (var slots = read & ~flat; slots != 0; slots &= slots - 1)
+        {
+            var slot = System.Numerics.BitOperations.TrailingZeroCount(slots);
+            var control = slot < controls.Length ? controls[slot] : (uint)slot;
+            if (!ReadsOnlyDefaults(control) && (control & FlatShadeBit) == 0 && (shared & (1u << (int)(control & 0x1Fu))) != 0)
+            {
+                result |= 1u << slot;
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>The parameter exports (one bit each) the given slots read.</summary>
+    public static uint ParametersOf(uint slots, ReadOnlySpan<uint> controls)
+    {
+        var parameters = 0u;
+        for (; slots != 0; slots &= slots - 1)
+        {
+            var slot = System.Numerics.BitOperations.TrailingZeroCount(slots);
+            var control = slot < controls.Length ? controls[slot] : (uint)slot;
+            parameters |= 1u << (int)(control & 0x1Fu);
+        }
+
+        return parameters;
+    }
+
+    /// <summary>
+    /// The SPI_PS_INPUT_ADDR barycentric (PERSP_SAMPLE 0 ... LINEAR_CENTROID 6) whose I or J an input VGPR holds, null for
+    /// any other VGPR. The hardware lays the enabled ones out in bit order: two VGPRs each, three for PULL_MODEL.
+    /// </summary>
+    public static int? BarycentricOfRegister(uint inputAddress, uint register)
+    {
+        var start = 0u;
+        for (var bit = 0; bit < 7; bit++)
+        {
+            if ((inputAddress & (1u << bit)) == 0)
+            {
+                continue;
+            }
+
+            var count = bit == 3 ? 3u : 2u;
+            if (register >= start && register < start + count)
+            {
+                return bit;
+            }
+
+            start += count;
+        }
+
+        return null;
+    }
+
+    /// <summary>
     /// The parameter exports (SPI_PS_INPUT_CNTL.OFFSET, one bit each) whose three vertex
     /// values a pixel program reads: an input slot it reads with V_INTERP_MOV P10/P20, an
     /// f16 interpolation or modified I/J needs every vertex of the primitive, unlike one it
-    /// reads only through P0 (the provoking vertex, which a flat input gives).
+    /// reads only through P0 (the provoking vertex, which a flat input gives). So does an
+    /// export that a smooth and a flat slot read (<see cref="SmoothSlotsSharingFlatParameter"/>).
     /// </summary>
     public static uint PerVertexParameterMask(Gen5ShaderProgram program, ReadOnlySpan<uint> controls)
     {
@@ -203,7 +364,8 @@ public static class Gen5PixelInputMapping
             }
         }
 
-        return mask;
+        var (read, provokingOnly) = ReadSlots(program);
+        return mask | ParametersOf(SmoothSlotsSharingFlatParameter(read, provokingOnly, controls), controls);
     }
 
     // V_INTERP_MOV's P0 selector.

@@ -16,8 +16,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 // and its mark is read back. A new or moved view of several records takes its current records as the baseline: those
 // resolve when a shader marks them, as before, so a table of thousands of textures does not create an image for each.
 // Cost: one read and one compare of the view's descriptor bytes (at most Records * DescriptorBytes, the view table
-// capping Records) per view, frame and epoch; a record is resolved only when its words changed. All of it runs on the
-// worker, which owns every heap field.
+// capping Records) per view, frame and epoch; a record is resolved only when its words changed. Once the view holds
+// entries, that compare is theirs too (MetalRenderHost.HeapCompare.cs), and a large view that stays where it is makes it
+// only over the pages something wrote (MetalRenderHost.HeapWatch.cs). All of it runs on the worker, which owns every heap
+// field.
 internal sealed partial class MetalRenderHost
 {
     // SHARPEMU_METAL_V2_HEAP_SCAN=0: written records wait for a shader's mark, as before the scan.
@@ -37,6 +39,13 @@ internal sealed partial class MetalRenderHost
         // In a view whose records hold pointers: where each one leads, and the pointer epoch it was read in.
         public ulong[] Pointees = [];
         public long PointerEpoch;
+        // The view's entries hold the words above, but for the listed ones (MetalRenderHost.HeapCompare.cs).
+        public bool EntriesSynced;
+        public readonly List<HeapEntry> Unsynced = [];
+        // The page watch of the records, once they have stayed where they are for a while (MetalRenderHost.HeapWatch.cs).
+        public MetalHeapRecordWatch.View? Watch;
+        public int SettledCompares;
+        public readonly List<HeapWatchSuspect> Suspects = [];
     }
 
     private readonly Dictionary<BindlessHeapViewTable.Region, HeapRecordScan> _heapRecordScans =
@@ -173,6 +182,8 @@ internal sealed partial class MetalRenderHost
             }
         }
 
+        // The entries are looked at again before they share this copy.
+        scan.EntriesSynced &= sameRecords && scan.Words.Length == bytes;
         if (!sameRecords)
         {
             scan.Words = records > 1 ? next.ToArray() : new byte[bytes];
@@ -341,10 +352,12 @@ internal sealed partial class MetalRenderHost
         if (entry.Region is { } region && _heapRegionEntries.TryGetValue(region, out var entries))
         {
             entries.Order.Remove(entry);
+            RemoveFromHeapArray(entry);
         }
 
         _heapMarked[entry.Slot * (int)BindlessHeap.FeedbackWordsPerArray + (int)(entry.Index >> 5)] &= ~(1u << (int)(entry.Index & 31));
         // The element reads null again, and its class is that of what the other arrays hold at the index.
+        ForgetPendingHeapPublish(key);
         WriteHeapImage(entry.Slot, entry.Index, 0);
     }
 

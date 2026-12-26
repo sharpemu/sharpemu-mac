@@ -41,7 +41,9 @@ public static partial class Gen5MslTranslator
         /// <summary>An exchange of a group-uniform block: the bridged wave's halves meet with
         /// every other wave of the group. Spelled apart from S_BARRIER's statement so the
         /// structured body can be checked for a block it emitted twice.</summary>
-        private string GroupWaveBarrier => $"{{ threadgroup_barrier({GroupMemoryFlags}); }}";
+        private string GroupWaveBarrier => UsesDeviceComputeBridge
+            ? "{ threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); }"
+            : $"{{ threadgroup_barrier({GroupMemoryFlags}); }}";
 
         private const int SccSlotIndex = 128;
         private const int UniformSlots = 129;
