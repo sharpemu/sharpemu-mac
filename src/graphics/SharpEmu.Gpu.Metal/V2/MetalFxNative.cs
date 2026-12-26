@@ -12,9 +12,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// has loaded it by path.
 /// </summary>
 /// <remarks>
-/// The classic MTLFXTemporalScaler and MTLFXSpatialScaler are used: this host records on
-/// MTLCommandBuffer, not MTL4CommandBuffer. Their encodeToCommandBuffer: opens and ends
-/// encoders of its own, so it is called between this host's encoders, never inside one.
+/// A scaler's encodeToCommandBuffer: opens and ends encoders of its own, so it is called
+/// between this host's encoders, never inside one (<see cref="MetalFxScaler"/>).
 /// </remarks>
 internal static partial class MetalFxNative
 {
@@ -64,6 +63,8 @@ internal static partial class MetalFxNative
     public static readonly nint SelMaxScale = MetalNative.Selector("supportedInputContentMaxScaleForDevice:");
     public static readonly nint SelNewTemporal = MetalNative.Selector("newTemporalScalerWithDevice:");
     public static readonly nint SelNewSpatial = MetalNative.Selector("newSpatialScalerWithDevice:");
+    public static readonly nint SelNewMetal4Temporal = MetalNative.Selector("newTemporalScalerWithDevice:compiler:");
+    public static readonly nint SelNewMetal4Spatial = MetalNative.Selector("newSpatialScalerWithDevice:compiler:");
     public static readonly nint SelEncode = MetalNative.Selector("encodeToCommandBuffer:");
 
     // Descriptor properties.
@@ -113,6 +114,15 @@ internal static partial class MetalFxNative
 
     public static bool SpatialSupported(nint device) =>
         EnsureLoaded() && MetalNative.SendBool(MetalNative.Class("MTLFXSpatialScalerDescriptor"), SelSupportsDevice, device);
+
+    /// <summary>Whether the device has the scalers that Metal 4 command buffers take.</summary>
+    public static bool Metal4Supported(nint device)
+    {
+        var supports = MetalNative.Selector("supportsMetal4FX:");
+        return EnsureLoaded() &&
+            MetalNative.SendBool(MetalNative.Class("MTLFXTemporalScalerDescriptor"), supports, device) &&
+            MetalNative.SendBool(MetalNative.Class("MTLFXSpatialScalerDescriptor"), supports, device);
+    }
 
     /// <summary>The range of output/input ratios the temporal scaler takes on this device.</summary>
     public static (float Min, float Max) TemporalScaleRange(nint device)

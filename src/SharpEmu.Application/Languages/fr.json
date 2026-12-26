@@ -352,6 +352,8 @@
   "Options.Console.Model.Desc": "PS5 lance chaque jeu comme sur une console standard. PS5 Pro signale une PS5 Pro, ce qui permet aux jeux compatibles d'activer leurs fonctions Pro comme le PSSR. S'applique au prochain lancement d'un jeu.",
   "Options.Console.Model.Ps5": "PS5",
   "Options.Console.Model.Ps5Pro": "PS5 Pro",
+  "Options.Pssr.Interpolation.Label": "Interpolation d'images",
+  "Options.Pssr.Interpolation.Desc": "MetalFX affiche une image générée entre deux images du jeu. Les mouvements paraissent plus fluides, mais chaque image réelle arrive une demi-image plus tard. Fonctionne seulement quand le jeu est mis à l'échelle, sur un écran plus rapide que le jeu. S'applique au prochain lancement du jeu.",
   "Options.Pssr.Quality.Label": "Qualité (mode PS5)",
   "Options.Pssr.Quality.Desc": "Qualité calcule l'image aux deux tiers de la résolution de l'écran et sollicite moins la carte graphique. DLAA la calcule en pleine résolution et offre le meilleur rendu. S'applique au prochain lancement du jeu.",
   "Options.Pssr.Quality.Desc.Mac": "Qualité calcule l'image aux deux tiers de la résolution de l'écran et sollicite moins la carte graphique. Pleine résolution n'utilise MetalFX que pour lisser les contours et offre le meilleur rendu. S'applique au prochain lancement du jeu.",

@@ -34,7 +34,7 @@ internal sealed partial class MetalRenderHost
         state.ColorAttachmentCount > 0 && state.Width == 244 && state.Height == 150;
 
     /// <summary>E2: a clear-only 16x16 pass ahead of a tiny pass, labelled PROBE in the pass profile.</summary>
-    private void EncodeTinyPassProbe(nint commandBuffer)
+    private void EncodeTinyPassProbe(MetalCommandBuffer commandBuffer)
     {
         if (_ppProbeTexture == 0)
         {
@@ -42,9 +42,7 @@ internal sealed partial class MetalRenderHost
                 MtlFormat.Bgra8Unorm, 16, 16, (nuint)Mtl.TextureUsageRenderTarget);
         }
 
-        var descriptor = MetalNative.Send(
-            MetalNative.Send(MetalNative.Class("MTLRenderPassDescriptor"), MetalNative.Selector("alloc")),
-            MetalNative.Selector("init"));
+        var descriptor = _queue.NewRenderPass();
         if (descriptor == 0 || _ppProbeTexture == 0)
         {
             return;
@@ -58,9 +56,10 @@ internal sealed partial class MetalRenderHost
             MetalV2Native.SendVoidValue(slot, SelSetLoadAction, Mtl.LoadActionClear);
             MetalV2Native.SendVoidValue(slot, SelSetStoreAction, Mtl.StoreActionStore);
             MetalNative.SendVoidClearColor(slot, SelSetClearColor, default);
+            var times = default(MetalTimestamps);
             if (PassProfileEnabled)
             {
-                PassProfileAttachRender(descriptor);
+                times = PassProfileRender();
                 if (_ppOpen is { } record)
                 {
                     record.Shape = "PROBE 16x16";
@@ -69,11 +68,11 @@ internal sealed partial class MetalRenderHost
                 }
             }
 
-            var encoder = MetalNative.Send(commandBuffer, SelRenderEncoder, descriptor);
+            var encoder = commandBuffer.RenderEncoder(descriptor, times);
             MetalMemoryTelemetry.RenderEncoders.Add();
-            if (encoder != 0)
+            if (!encoder.IsNull)
             {
-                MetalNative.SendVoid(encoder, SelEndEncoding);
+                encoder.EndEncoding();
             }
 
             PassProfileClose();

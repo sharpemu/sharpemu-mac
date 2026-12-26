@@ -57,7 +57,7 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests
                 Assert.True(Memory.SubmissionResidency!.CurrentContains(window));
             }
 
-            Memory.AttachSubmissionResidency(0);
+            Memory.AttachSubmissionResidency(default);
         }
 
         public string Counters() => Memory.TakeResidencyCounters();
@@ -136,7 +136,7 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests
         // Told that everything completed while it is still recorded: neither set goes.
         rig.Memory.NoteCompleted(1);
         Assert.Equal((true, 1), rig.Kept.State);
-        rig.Memory.AttachSubmissionResidency(0);
+        rig.Memory.AttachSubmissionResidency(default);
         rig.Memory.NoteCompleted(1);
         Assert.Equal((true, 0), rig.Kept.State);
     }

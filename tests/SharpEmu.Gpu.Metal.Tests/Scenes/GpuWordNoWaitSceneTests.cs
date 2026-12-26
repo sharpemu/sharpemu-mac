@@ -20,7 +20,6 @@ public sealed class GpuWordNoWaitSceneTests(ITestOutputHelper output) : SceneTes
 {
     private static readonly nint SelNewSharedEvent = MetalNative.Selector("newSharedEvent");
     private static readonly nint SelSetSignaledValue = MetalNative.Selector("setSignaledValue:");
-    private static readonly nint SelEncodeWaitForEvent = MetalNative.Selector("encodeWaitForEvent:value:");
     private static readonly nint SelRelease = MetalNative.Selector("release");
 
     private const int WatchdogMilliseconds = 30_000;
@@ -45,7 +44,7 @@ public sealed class GpuWordNoWaitSceneTests(ITestOutputHelper output) : SceneTes
         using var watchdog = Watchdog(gate, () => Interlocked.Exchange(ref released, 1));
         try
         {
-            host.WriteFencePlantedHook = buffer => MetalV2Native.SendEventValue(buffer, SelEncodeWaitForEvent, gate, 1);
+            host.WriteFencePlantedHook = buffer => buffer.WaitForEvent(gate, 1);
             RunBoth(rig, writer, consumer);
             host.WriteFencePlantedHook = null;
             Assert.True(host.WriteFenceCounters.Planted > plantedBefore, "a fence was planted after the writer's submission");
@@ -86,7 +85,7 @@ public sealed class GpuWordNoWaitSceneTests(ITestOutputHelper output) : SceneTes
         var released = 0;
         try
         {
-            MetalV2Native.SendEventValue(host.CommandBuffer, SelEncodeWaitForEvent, gate, 1);
+            host.CommandBuffer.WaitForEvent(gate, 1);
             RunBoth(rig, writer, consumer);
             Assert.Equal(plantedBefore, host.WriteFenceCounters.Planted);
             var signaller = new Thread(() =>
@@ -127,7 +126,7 @@ public sealed class GpuWordNoWaitSceneTests(ITestOutputHelper output) : SceneTes
         using var watchdog = Watchdog(gate, () => Interlocked.Exchange(ref released, 1));
         try
         {
-            MetalV2Native.SendEventValue(host.CommandBuffer, SelEncodeWaitForEvent, gate, 1);
+            host.CommandBuffer.WaitForEvent(gate, 1);
             rig.Enqueue(writer);
             rig.RecordPending();
             var waitsBefore = host.HostGpuWaits;
@@ -177,7 +176,7 @@ public sealed class GpuWordNoWaitSceneTests(ITestOutputHelper output) : SceneTes
         var concurrent = (IConcurrentResolveHost)host;
         try
         {
-            MetalV2Native.SendEventValue(host.CommandBuffer, SelEncodeWaitForEvent, gate, 1);
+            host.CommandBuffer.WaitForEvent(gate, 1);
             rig.Enqueue(writer);
             rig.RecordPending();
             var waitsBefore = host.HostGpuWaits;
@@ -248,7 +247,7 @@ public sealed class GpuWordNoWaitSceneTests(ITestOutputHelper output) : SceneTes
         {
             if (queuedBehindHeldWork)
             {
-                MetalV2Native.SendEventValue(host.CommandBuffer, SelEncodeWaitForEvent, gate, 1);
+                host.CommandBuffer.WaitForEvent(gate, 1);
             }
 
             var waitsBefore = host.HostGpuWaits;

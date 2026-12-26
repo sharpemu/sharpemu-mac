@@ -20,12 +20,13 @@ public sealed unsafe partial class MetalGpuMemoryBudgetTests
     // Left to Metal (limit 0, as before the host had its own limit) the worker sits in -commandBuffer, which a stop
     // cannot end: that row holds the old behaviour, and is what the first one did until the worker waited itself.
     [Theory]
-    [InlineData(HostLimit)]
-    [InlineData(0)]
-    public void AStopReachesAWorkerThatWaitsForACommandBuffer(int limit)
+    [InlineData(HostLimit, false)]
+    [InlineData(HostLimit, true)]
+    [InlineData(0, false)]
+    public void AStopReachesAWorkerThatWaitsForACommandBuffer(int limit, bool metal4)
     {
-        if (!RequireDevice()) return;
-        using var rig = new Rig(Device.Value, QueueBuffers);
+        if (!RequireDevice() || SkipWithoutMetal4(metal4)) return;
+        using var rig = new Rig(Device.Value, QueueBuffers, metal4);
         var host = rig.Host;
         host.CommandBufferLimit = limit;
         var gate = rig.HoldQueue();
@@ -62,13 +63,44 @@ public sealed unsafe partial class MetalGpuMemoryBudgetTests
         Assert.Equal(0, host.TrackedCommandBuffers);
     }
 
+    // A Metal 4 queue has no limit of its own: without the host's the worker goes on past any.
+    [Fact]
+    public void AMetal4QueueLeavesTheLimitToTheHost()
+    {
+        if (!RequireDevice() || SkipWithoutMetal4(metal4: true)) return;
+        using var rig = new Rig(Device.Value, QueueBuffers, metal4: true);
+        var host = rig.Host;
+        host.CommandBufferLimit = 0;
+        var gate = rig.HoldQueue();
+        using var safety = SignalAfter(gate, GateSafetyMs);
+        const int Submissions = 3 * QueueBuffers;
+        var worker = Task.Run(() =>
+        {
+            for (var submission = 0; submission < Submissions; submission++)
+            {
+                Assert.True(host.IsRecording);
+                host.FlushCommandBuffer();
+            }
+        });
+        Assert.True(worker.Wait(GateSafetyMs / 2), "The worker waited for a command buffer.");
+        Assert.StartsWith($"in_flight: unfinished={Submissions} limit=0 ", host.DescribeInFlight().First());
+
+        MetalV2Native.SendVoidValue64(gate, SelSetSignaledValue, 1);
+        host.FlushAndWaitForGpu();
+        AssertNothingInFlight(host);
+        Assert.Equal(0L, host.Completions.FailedSubmissions);
+        Assert.Equal(0L, host.CommandBufferWaits.Waits);
+    }
+
     // Many times the limit, with the GPU held at first: the wait is reported while it lasts, ends with the GPU's
     // progress, and every submission's label lands.
-    [Fact]
-    public void SubmissionsPastTheLimitWaitForTheGpuAndGoOnWithIt()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SubmissionsPastTheLimitWaitForTheGpuAndGoOnWithIt(bool metal4)
     {
-        if (!RequireDevice()) return;
-        using var rig = new Rig(Device.Value, QueueBuffers);
+        if (!RequireDevice() || SkipWithoutMetal4(metal4)) return;
+        using var rig = new Rig(Device.Value, QueueBuffers, metal4);
         var host = rig.Host;
         host.CommandBufferLimit = HostLimit;
         host.CommandBufferStallReportMilliseconds = 100;
@@ -94,11 +126,13 @@ public sealed unsafe partial class MetalGpuMemoryBudgetTests
 
     // What the stall report says of the oldest buffer: how far Metal got with it, and how many of its barriers the GPU has
     // passed. The report is read by another thread than the worker, which may be stuck.
-    [Fact]
-    public void TheStallReportSaysWhatTheOldestCommandBuffersAreAt()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheStallReportSaysWhatTheOldestCommandBuffersAreAt(bool metal4)
     {
-        if (!RequireDevice()) return;
-        using var rig = new Rig(Device.Value, QueueBuffers);
+        if (!RequireDevice() || SkipWithoutMetal4(metal4)) return;
+        using var rig = new Rig(Device.Value, QueueBuffers, metal4);
         var host = rig.Host;
         var gate = rig.HoldQueue();
         using var safety = SignalAfter(gate, GateSafetyMs);
@@ -117,7 +151,7 @@ public sealed unsafe partial class MetalGpuMemoryBudgetTests
             "worker=[not waiting for a command buffer]", held);
         var oldest = held.Split('\n').Single(line => line.StartsWith("in_flight[0]: ", StringComparison.Ordinal));
         Assert.Contains($"serial={serials[0]} kind=submission status=[", oldest);
-        Assert.Contains("gpu_started=no", oldest);
+        Assert.Contains(metal4 ? "gpu_started=unknown" : "gpu_started=no", oldest);
         Assert.Contains("cpu_barriers=[passed=0 of=1 ", oldest);
         Assert.Contains($"in_flight[1]: serial={serials[1]} ", held);
         Assert.Contains("memory: device_mb=", held);
@@ -164,6 +198,13 @@ public sealed unsafe partial class MetalGpuMemoryBudgetTests
         Assert.StartsWith("in_flight: unfinished=0 ", Report());
 
         string Report() => host.DescribeInFlight().First();
+    }
+
+    private bool SkipWithoutMetal4(bool metal4)
+    {
+        if (!metal4 || Metal4Native.IsSupportedBy(Device.Value)) return false;
+        output.WriteLine("This device or macOS has no Metal 4; skipped.");
+        return true;
     }
 
     private static Timer SignalAfter(nint gate, int milliseconds) =>

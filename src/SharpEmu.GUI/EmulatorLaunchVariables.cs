@@ -28,6 +28,7 @@ public static class EmulatorLaunchVariables
             [OverlayText.StringsVariable] = EmulatorOverlayText.Strings(settings),
             [SuperResolutionSettings.UpscalerVariable] = PssrUpscalerChoices.VariableValue(settings.PssrUpscaler, macOS),
             [SuperResolutionSettings.QualityVariable] = PssrQualityChoices.VariableValue(settings.PssrQuality),
+            [SuperResolutionSettings.FrameInterpolationVariable] = macOS && settings.FrameInterpolation ? "1" : null,
             [InputSettings.EnvironmentVariable] = settings.Input.ToEnvironment(),
         };
 }

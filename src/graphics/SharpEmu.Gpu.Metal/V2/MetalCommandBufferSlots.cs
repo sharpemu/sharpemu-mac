@@ -24,37 +24,35 @@ internal enum MetalCommandBufferKind : byte
 internal readonly record struct MetalBarrierMarks(nint SharedEvent, ulong SharedBefore, ulong SharedLast, ulong DeviceBarriers);
 
 /// <summary>
-/// The command buffers of one MTLCommandQueue that Metal still counts against the queue's limit: committed and not
-/// finished (or about to be committed), oldest first. The worker adds and drops them; any thread may describe them.
+/// The command buffers of the main queue that are committed and not finished (or about to be committed), oldest first:
+/// those a classic Metal queue counts against its limit. The worker adds and drops them; any thread may describe them.
 /// </summary>
 /// <remarks>
+/// A Metal 4 queue has no limit and never waits by itself. The worker keeps to the same one there: past it a new
+/// submission only takes more memory for the time until the GPU gets to it.
+///
 /// A buffer counts until it has completed, which is later than the shared-event signal at its end. The lock is held for
 /// status reads only, never across a call that can block, so the stall report always gets it.
 /// </remarks>
 internal sealed class MetalCommandBufferSlots
 {
-    /// <summary>The main queue's maxCommandBufferCount: -commandBuffer blocks while this many are unfinished.</summary>
+    /// <summary>
+    /// The classic main queue's maxCommandBufferCount: -commandBuffer blocks while this many are unfinished.
+    /// </summary>
     internal const int QueueLimit = 64;
 
     /// <summary>Buffers kept free below <see cref="QueueLimit"/> for those made beside the one being recorded.</summary>
     internal const int Reserve = 4;
 
-    private const nuint StatusCompleted = 4;
-
-    private static readonly nint SelNewCommandQueue = MetalNative.Selector("newCommandQueueWithMaxCommandBufferCount:");
-    private static readonly nint SelStatus = MetalNative.Selector("status");
     private static readonly nint SelRetain = MetalNative.Selector("retain");
     private static readonly nint SelRelease = MetalNative.Selector("release");
     private static readonly nint SelSignaledValue = MetalNative.Selector("signaledValue");
-    private static readonly nint SelGpuStartTime = MetalNative.Selector("GPUStartTime");
-    private static readonly nint SelKernelStartTime = MetalNative.Selector("kernelStartTime");
-    private static readonly nint SelKernelEndTime = MetalNative.Selector("kernelEndTime");
 
     private static readonly string[] StatusNames = ["not enqueued", "enqueued", "committed", "scheduled", "completed", "error"];
     private static readonly string[] KindNames = ["submission", "upload-prelude", "keep-warm", "hoist-stand-in"];
 
     private readonly record struct Slot(
-        nint Buffer,
+        MetalCommandBuffer Buffer,
         ulong Serial,
         MetalCommandBufferKind Kind,
         long Committed,
@@ -65,10 +63,6 @@ internal sealed class MetalCommandBufferSlots
 
     private readonly object _gate = new();
     private readonly Queue<Slot> _slots = new(QueueLimit);
-
-    /// <summary>A command queue with an explicit limit; zero when Metal refuses.</summary>
-    internal static nint NewQueue(nint device, int maxCommandBuffers = QueueLimit) =>
-        MetalNative.Send(device, SelNewCommandQueue, maxCommandBuffers);
 
     /// <summary>Buffers held here, finished or not.</summary>
     internal int Tracked
@@ -84,11 +78,15 @@ internal sealed class MetalCommandBufferSlots
 
     /// <summary>Adds a buffer that is about to be committed. It and its shared event are kept until it has finished.</summary>
     internal void Track(
-        nint buffer, ulong serial, MetalCommandBufferKind kind, in MetalBarrierMarks barriers = default,
+        MetalCommandBuffer buffer, ulong serial, MetalCommandBufferKind kind, in MetalBarrierMarks barriers = default,
         (ulong Allocations, ulong Bytes) residency = default, string? workKind = null, string? workLabel = null)
     {
-        Retain(buffer);
-        Retain(barriers.SharedEvent);
+        buffer.Retain();
+        if (barriers.SharedEvent != 0)
+        {
+            MetalNative.SendVoid(barriers.SharedEvent, SelRetain);
+        }
+
         lock (_gate)
         {
             _slots.Enqueue(new Slot(buffer, serial, kind, Stopwatch.GetTimestamp(), barriers, residency, workKind, workLabel));
@@ -168,14 +166,17 @@ internal sealed class MetalCommandBufferSlots
 
     private static string Describe(in Slot slot)
     {
-        var status = MetalV2Native.SendValue(slot.Buffer, SelStatus);
+        var status = slot.Buffer.Status();
         var text = new StringBuilder();
         text.Append(CultureInfo.InvariantCulture,
             $"serial={slot.Serial} kind={KindNames[(int)slot.Kind]} " +
             $"status=[{(status < (nuint)StatusNames.Length ? StatusNames[status] : status.ToString(CultureInfo.InvariantCulture))}] " +
-            $"age_s={Stopwatch.GetElapsedTime(slot.Committed).TotalSeconds:F1} " +
-            $"kernel_started={Reached(slot.Buffer, SelKernelStartTime)} kernel_ended={Reached(slot.Buffer, SelKernelEndTime)} " +
-            $"gpu_started={Reached(slot.Buffer, SelGpuStartTime)}");
+            $"age_s={Stopwatch.GetElapsedTime(slot.Committed).TotalSeconds:F1} ");
+        // Metal 4 reports when the GPU started a commit only once it has finished it.
+        text.Append(slot.Buffer.IsMetal4
+            ? "gpu_started=unknown"
+            : $"kernel_started={Reached(slot.Buffer.KernelStartTime())} kernel_ended={Reached(slot.Buffer.KernelEndTime())} " +
+              $"gpu_started={Reached(slot.Buffer.GpuStartTime())}");
         var barriers = slot.Barriers;
         if (barriers.SharedEvent != 0)
         {
@@ -193,22 +194,14 @@ internal sealed class MetalCommandBufferSlots
     }
 
     // Metal gives these times as they are reached and zero before.
-    private static string Reached(nint buffer, nint selector) => MetalNative.SendDouble(buffer, selector) > 0 ? "yes" : "no";
+    private static string Reached(double time) => time > 0 ? "yes" : "no";
 
-    // MTLCommandBufferStatusCompleted, or Error after it.
-    private static bool Finished(in Slot slot) => MetalV2Native.SendValue(slot.Buffer, SelStatus) >= StatusCompleted;
-
-    private static void Retain(nint instance)
-    {
-        if (instance != 0)
-        {
-            MetalNative.SendVoid(instance, SelRetain);
-        }
-    }
+    // Completed, or the error status after it.
+    private static bool Finished(in Slot slot) => slot.Buffer.Status() >= MetalCommandBuffer.StatusCompleted;
 
     private static void Let(in Slot slot)
     {
-        MetalNative.SendVoid(slot.Buffer, SelRelease);
+        slot.Buffer.Release();
         if (slot.Barriers.SharedEvent != 0)
         {
             MetalNative.SendVoid(slot.Barriers.SharedEvent, SelRelease);

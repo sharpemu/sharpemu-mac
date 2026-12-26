@@ -171,6 +171,8 @@
   "Options.Console.Model.Desc": "PS5 her oyunu standart konsoldaki gibi çalıştırır. PS5 Pro, oyunlara PS5 Pro olduğunu bildirir; destekleyen oyunlar PSSR gibi Pro özelliklerini açar. Bir sonraki oyun açılışında geçerli olur.",
   "Options.Console.Model.Ps5": "PS5",
   "Options.Console.Model.Ps5Pro": "PS5 Pro",
+  "Options.Pssr.Interpolation.Label": "Kare ara değerleme",
+  "Options.Pssr.Interpolation.Desc": "MetalFX, oyunun her iki karesi arasında hesaplanmış bir kare gösterir. Hareket daha akıcı görünür, ancak her gerçek kare yarım kare geç gelir. Yalnızca oyun ölçeklenirken ve oyundan daha hızlı yenilenen bir ekranda çalışır. Oyunun bir sonraki başlatılışından itibaren geçerlidir.",
   "Options.Pssr.Quality.Label": "Kalite (PS5 modu)",
   "Options.Pssr.Quality.Desc": "Kalite, ekran çözünürlüğünün üçte ikisinde çizer ve ekran kartını daha az yorar. DLAA tam çözünürlükte çizer ve en iyi görüntüyü verir. Oyunun bir sonraki başlatılışında uygulanır.",
   "Options.Pssr.Quality.Desc.Mac": "Kalite, ekran çözünürlüğünün üçte ikisinde çizer ve ekran kartını daha az yorar. Tam çözünürlük, MetalFX'i yalnızca kenarları yumuşatmak için kullanır ve en iyi görüntüyü verir. Oyunun bir sonraki başlatılışında uygulanır.",

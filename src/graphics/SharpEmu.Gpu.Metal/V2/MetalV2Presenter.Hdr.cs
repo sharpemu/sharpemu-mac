@@ -165,14 +165,11 @@ internal static partial class MetalV2Presenter
             MetalV2HdrOutput.PixelFormat);
 
     /// <summary>Binds the HDR present pipeline and its parameters for one frame.</summary>
-    internal static unsafe void EncodeHdrPresentState(nint encoder, nint pipeline, bool pqSource, double headroom)
+    internal static unsafe void EncodeHdrPresentState(MetalEncoder encoder, nint pipeline, bool pqSource, double headroom)
     {
-        MetalNative.SendVoid(encoder, MetalNative.Selector("setRenderPipelineState:"), pipeline);
+        encoder.SetRenderPipelineState(pipeline);
         var parameters = MetalV2HdrOutput.Parameters(pqSource, headroom);
-        MetalNative.SendSetBytes(
-            encoder,
-            MetalNative.Selector("setFragmentBytes:length:atIndex:"),
-            (nint)(&parameters),
+        encoder.SetBytes(MetalStage.Fragment, (nint)(&parameters),
             (nuint)sizeof(MetalV2HdrOutput.PresentHdrParameters),
             0);
     }

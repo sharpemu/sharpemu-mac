@@ -78,7 +78,7 @@ internal sealed partial class MetalRenderHost
     }
 
     // order: B a barrier before it, - none (the guest marked it), F the first of its encoder or right behind a barrier, S a serial encoder.
-    internal void NoteCapCaptureDispatch(nint encoder, char order)
+    internal void NoteCapCaptureDispatch(MetalEncoder encoder, char order)
     {
         if (!CapCaptureOn)
         {
@@ -86,7 +86,7 @@ internal sealed partial class MetalRenderHost
         }
 
         var text = new StringBuilder(256);
-        text.Append(CultureInfo.InvariantCulture, $"D {_submissionSerial} e{encoder & 0xFFFFFF:X} {order} g={_capCaptureGroups}");
+        text.Append(CultureInfo.InvariantCulture, $"D {_submissionSerial} e{encoder.Handle & 0xFFFFFF:X} {order} g={_capCaptureGroups}");
         _capCaptureGroups = string.Empty;
         var stage = _capCaptureStage;
         _capCaptureStage = null;

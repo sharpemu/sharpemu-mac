@@ -52,7 +52,7 @@ internal static partial class MetalV2Presenter
         millisecondsSinceFilled >= (interactionDrawn ? Math.Min(OverlayInteractionMilliseconds, 1000 / liveHz) : 1000 / liveHz);
 
     // Runs on the window thread, inside the present encoder, after the frame is drawn.
-    private static unsafe void EncodePerfOverlay(nint encoder, double contentsScale)
+    private static unsafe void EncodePerfOverlay(MetalEncoder encoder, double contentsScale)
     {
         _overlayDrawn = false;
         if (!PerfOverlay.Enabled || !PerfOverlay.DrawOnScreen || _drawableWidth < 1 || _drawableHeight < 1)
@@ -124,12 +124,10 @@ internal static partial class MetalV2Presenter
             }
             else
             {
-                MetalNative.SendVoid(encoder, MetalNative.Selector("setRenderPipelineState:"), _overlayPipeline);
+                encoder.SetRenderPipelineState(_overlayPipeline);
             }
 
-            MetalNative.SendVoidViewport(
-                encoder,
-                MetalNative.Selector("setViewport:"),
+            encoder.SetViewport(
                 new MtlViewport
                 {
                     OriginX = 0,
@@ -139,15 +137,11 @@ internal static partial class MetalV2Presenter
                     ZNear = 0,
                     ZFar = 1,
                 });
-            MetalNative.SendSetAtIndex(
-                encoder, MetalNative.Selector("setFragmentTexture:atIndex:"), _overlayTexture, 0);
-            MetalNative.SendSetAtIndex(
-                encoder, MetalNative.Selector("setFragmentSamplerState:atIndex:"), _overlaySampler, 0);
+            encoder.SetTexture(MetalStage.Fragment, _overlayTexture, 0);
+            encoder.SetSamplerState(MetalStage.Fragment, _overlaySampler, 0);
             foreach (var region in frame.Regions)
             {
-                MetalNative.SendVoidScissor(
-                    encoder,
-                    MetalNative.Selector("setScissorRect:"),
+                encoder.SetScissorRect(
                     new MtlScissorRect
                     {
                         X = (nuint)region.Left,
@@ -155,14 +149,11 @@ internal static partial class MetalV2Presenter
                         Width = (nuint)region.Width,
                         Height = (nuint)region.Height,
                     });
-                MetalNative.SendDrawPrimitives(
-                    encoder, MetalNative.Selector("drawPrimitives:vertexStart:vertexCount:"), Mtl.PrimitiveTriangle, 0, 3);
+                encoder.Draw(Mtl.PrimitiveTriangle, 0, 3);
             }
 
             // Later draws in this encoder must not inherit the last region's scissor.
-            MetalNative.SendVoidScissor(
-                encoder,
-                MetalNative.Selector("setScissorRect:"),
+            encoder.SetScissorRect(
                 new MtlScissorRect { X = 0, Y = 0, Width = (nuint)_drawableWidth, Height = (nuint)_drawableHeight });
             _overlayDrawn = true;
         }
@@ -199,6 +190,8 @@ internal static partial class MetalV2Presenter
         var samplerDescriptor = MetalNative.Send(
             MetalNative.Send(MetalNative.Class("MTLSamplerDescriptor"), MetalNative.Selector("alloc")),
             MetalNative.Selector("init"));
+        // Metal 4 binds a sampler by the ID it has only with argument-buffer support.
+        MetalNative.SendVoidBool(samplerDescriptor, MetalNative.Selector("setSupportArgumentBuffers:"), true);
         _overlaySampler = MetalNative.Send(
             _device, MetalNative.Selector("newSamplerStateWithDescriptor:"), samplerDescriptor);
         MetalNative.SendVoid(samplerDescriptor, MetalNative.Selector("release"));

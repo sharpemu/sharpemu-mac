@@ -111,7 +111,7 @@ public sealed partial class MetalImageTransferTests
         var buffer = harness.Buffer(rowBytes * rows);
         harness.Begin();
         var blit = harness.Tiler.BeginBlit(harness);
-        MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+        blit.CopyTextureToBuffer(
             texture, slice, level, default,
             new MtlSize { Width = width, Height = height, Depth = 1 },
             buffer, 0, (nuint)rowBytes, (nuint)(rowBytes * rows), (nuint)MtlBlitOption.None);

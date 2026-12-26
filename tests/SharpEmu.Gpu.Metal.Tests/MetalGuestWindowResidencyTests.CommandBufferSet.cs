@@ -81,10 +81,10 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests
             var results = harness.Buffer(4);
 
             harness.Begin();
-            var encoder = MetalNative.Send(harness.CommandBuffer, MetalNative.Selector("computeCommandEncoder"));
-            MetalNative.SendVoid(encoder, MetalNative.Selector("setComputePipelineState:"), pipeline);
-            MetalNative.SendSetBytes(encoder, MetalNative.Selector("setBytes:length:atIndex:"), (nint)(&address), sizeof(ulong), 0);
-            MetalNative.SendSetBuffer(encoder, MetalNative.Selector("setBuffer:offset:atIndex:"), results, 0, 1);
+            var encoder = harness.CommandBuffer.ComputeEncoder();
+            encoder.SetComputePipelineState(pipeline);
+            encoder.SetBytes(MetalStage.Compute, (nint)(&address), sizeof(ulong), 0);
+            encoder.SetBuffer(MetalStage.Compute, results, 0, 1);
             // The backend's naming under the rule: the submission's list into the command buffer's set, nothing on the encoder.
             var resident = memory.ResidentBuffers.ToArray();
             Assert.NotEmpty(resident);
@@ -99,10 +99,10 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests
             }
 
             Assert.True(memory.SubmissionResidency!.CurrentContains(resident[0]));
-            MetalNative.SendDispatch(encoder, MetalNative.Selector("dispatchThreads:threadsPerThreadgroup:"),
+            encoder.DispatchThreads(
                 new MtlSize { Width = 1, Height = 1, Depth = 1 }, new MtlSize { Width = 1, Height = 1, Depth = 1 });
-            MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
-            memory.AttachSubmissionResidency(attach ? harness.CommandBuffer : 0);
+            encoder.EndEncoding();
+            memory.AttachSubmissionResidency(attach ? harness.CommandBuffer : default);
             harness.Submit();
 
             var value = BitConverter.ToUInt32(harness.Read(results, 0, 4));
@@ -134,12 +134,12 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests
         Assert.True(memory.TryResolveInPlace(GuestBase + 0x1000, 4, out _));
         var named = memory.ResidentBuffers.ToArray();
         memory.NameForCommandBuffer(named);
-        memory.AttachSubmissionResidency(0);
+        memory.AttachSubmissionResidency(default);
 
         memory.BeginSubmission(2, 0);
         Assert.NotEqual(first, sets.Current);
         Assert.True(MetalNative.SendBool(first, MetalNative.Selector("containsAllocation:"), named[0]));
-        memory.AttachSubmissionResidency(0);
+        memory.AttachSubmissionResidency(default);
         Assert.Equal((2L, 2, 0), sets.SetCounts);
 
         // Serial 1 completed: its set is emptied and handed to serial 3.
@@ -169,7 +169,7 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests
         Assert.True(memory.TryResolveInPlace(GuestBase + 0x1000, 4, out _));
         var named = memory.ResidentBuffers.ToArray();
         memory.NameForCommandBuffer(named);
-        memory.AttachSubmissionResidency(0);
+        memory.AttachSubmissionResidency(default);
         memory.BeginSubmission(2, 0);
         Assert.Equal((2L, 1, 0), sets.SetCounts);
 
@@ -202,7 +202,7 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests
         var named = memory.ResidentBuffers.ToArray();
         Assert.NotEmpty(named);
         memory.NameForCommandBuffer(named);
-        memory.AttachSubmissionResidency(0);
+        memory.AttachSubmissionResidency(default);
         Assert.Equal(0, memory.SubmissionResidency!.Current);
 
         // Speculatively: a fatal there throws instead of ending the test process.

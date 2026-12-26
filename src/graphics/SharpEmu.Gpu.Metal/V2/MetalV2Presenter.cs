@@ -29,7 +29,7 @@ internal static partial class MetalV2Presenter
     private static readonly object _frameGate = new();
 
     private static nint _device;
-    private static nint _queue;
+    private static MetalQueue _queue;
     private static MetalRenderHost? _host;
     private static MetalGpuWorkerRelay? _relay;
     private static Thread? _worker;
@@ -53,7 +53,7 @@ internal static partial class MetalV2Presenter
     private static IMetalHostWindow? _hostWindow;
     private static HostVideoOptions _videoOptions = HostVideoOptions.Default;
     private static nint _metalLayer;
-    private static nint _presentQueue;
+    private static MetalQueue _presentQueue;
     private static nint _presentPipeline;
     private static nint _presentLinearPipeline;
     private static nint _presentSampler;
@@ -68,7 +68,7 @@ internal static partial class MetalV2Presenter
     // The frame the next present shows: a guest texture plus the serial it needs.
     // Published flips waiting for their submission and their refresh, oldest first.
     private readonly record struct PendingFrame(
-        nint Texture, uint Width, uint Height, ulong RequestId, ulong Serial, bool IsHdr);
+        nint Texture, uint Width, uint Height, ulong RequestId, ulong Serial, bool IsHdr, nint Generated = 0);
 
     private const int MaxPendingFrames = 4;
     private static readonly Queue<PendingFrame> _pendingFrames = new(MaxPendingFrames);
@@ -283,13 +283,14 @@ internal static partial class MetalV2Presenter
             throw GpuFatal.Fatal("No Metal device is available.");
         }
 
-        _queue = MetalCommandBufferSlots.NewQueue(_device);
-        _presentQueue = MetalNative.Send(_device, MetalNative.Selector("newCommandQueue"));
-        if (_queue == 0 || _presentQueue == 0)
+        _queue = MetalQueue.Create(_device, MetalCommandBufferSlots.QueueLimit);
+        _presentQueue = MetalQueue.Create(_device);
+        if (_queue.IsNull || _presentQueue.IsNull)
         {
             throw GpuFatal.Fatal("A Metal command queue could not be created.");
         }
 
+        Console.Error.WriteLine($"[METAL-V2][INFO] api={(_queue.IsMetal4 ? "metal4" : "classic")}");
         var name = MetalNative.ReadNsString(MetalNative.Send(_device, MetalNative.Selector("name")));
         if (!string.IsNullOrEmpty(name))
         {
@@ -868,18 +869,17 @@ internal static partial class MetalV2Presenter
                 }
 
                 var drawableTexture = MetalNative.Send(drawable, MetalNative.Selector("texture"));
-                var commandBuffer = MetalNative.Send(_presentQueue, MetalNative.Selector("commandBuffer"));
+                var commandBuffer = _presentQueue.NewCommandBuffer();
                 MetalMemoryTelemetry.CommandBuffers.Add();
-                if (drawableTexture == 0 || commandBuffer == 0)
+                if (drawableTexture == 0 || commandBuffer.IsNull)
                 {
                     return;
                 }
 
                 var pass = CreateClearPass(drawableTexture);
-                var encoder = MetalNative.Send(
-                    commandBuffer, MetalNative.Selector("renderCommandEncoderWithDescriptor:"), pass);
+                var encoder = commandBuffer.RenderEncoder(pass);
                 MetalMemoryTelemetry.RenderEncoders.Add();
-                if (encoder == 0)
+                if (encoder.IsNull)
                 {
                     return;
                 }
@@ -891,7 +891,7 @@ internal static partial class MetalV2Presenter
 
                 EncodeOverlayLayers(encoder);
                 EncodePerfOverlay(encoder, window.ContentsScale);
-                MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+                encoder.EndEncoding();
                 if (captureWanted || probeWanted)
                 {
                     // The same frame without the overlays, after the drawable's pass and before the commit below.
@@ -899,9 +899,9 @@ internal static partial class MetalV2Presenter
                         fill: false, probeWanted ? probeSequence : 0, forRequests: captureWanted);
                 }
 
-                MetalNative.SendVoid(commandBuffer, MetalNative.Selector("presentDrawable:"), drawable);
+                commandBuffer.PresentDrawable(drawable);
                 MetalMemoryTelemetry.Commits.Add();
-                MetalNative.SendVoid(commandBuffer, MetalNative.Selector("commit"));
+                commandBuffer.Commit();
                 if (MetalV2Diagnostics.FlipCopies && presented != 0 && texture == presented)
                 {
                     MetalFlipCopyPool.NoteSampled(presented, commandBuffer);
@@ -951,6 +951,8 @@ internal static partial class MetalV2Presenter
             {
                 Interlocked.Increment(ref _adoptionsBlocked);
             }
+
+            ShowHeldFrameIfDueLocked();
         }
     }
 
@@ -968,14 +970,14 @@ internal static partial class MetalV2Presenter
     {
         lock (_frameGate)
         {
-            if (texture == _presentTexture || texture == _encodingTexture)
+            if (texture == _presentTexture || texture == _encodingTexture || texture == _heldFrame?.Texture)
             {
                 return true;
             }
 
             foreach (var frame in _pendingFrames)
             {
-                if (frame.Texture == texture)
+                if (frame.Texture == texture || frame.Generated == texture)
                 {
                     return true;
                 }
@@ -1010,6 +1012,7 @@ internal static partial class MetalV2Presenter
 
             var wakeAt = long.MaxValue;
             var waitingForGpu = false;
+            var heldUntil = long.MaxValue;
             // This thread has no pool: what the promotion and the event read autorelease is
             // freed at the end of each pass, not held for the life of the thread.
             using (MetalAutoreleasePool.Enter())
@@ -1019,6 +1022,9 @@ internal static partial class MetalV2Presenter
                     while (TryPromotePendingLocked())
                     {
                     }
+
+                    ShowHeldFrameIfDueLocked();
+                    heldUntil = _heldFrame?.DueAt ?? long.MaxValue;
 
                     if (_pendingFrames.TryPeek(out var frame))
                     {
@@ -1035,7 +1041,14 @@ internal static partial class MetalV2Presenter
                 }
             }
 
-            if (waitingForGpu)
+            if (heldUntil < wakeAt &&
+                (!waitingForGpu || heldUntil - System.Diagnostics.Stopwatch.GetTimestamp() <
+                    System.Diagnostics.Stopwatch.Frequency * GpuWaitBackstopMilliseconds / 1000))
+            {
+                // The flip behind a generated frame comes before the next one.
+                SleepUntil(heldUntil);
+            }
+            else if (waitingForGpu)
             {
                 // Every finished command buffer signals the pacer (OnGpuCompleted), so
                 // the wait ends when the GPU does. Without the completion handler the
@@ -1140,16 +1153,7 @@ internal static partial class MetalV2Presenter
         }
 
         _ = _pendingFrames.Dequeue();
-        if (_presentTexture != 0)
-        {
-            MetalNative.SendVoid(_presentTexture, MetalNative.Selector("release"));
-        }
-
-        _presentTexture = frame.Texture;
-        _presentWidth = frame.Width;
-        _presentHeight = frame.Height;
-        _presentIsHdr = frame.IsHdr;
-        Interlocked.Increment(ref _adoptedGuestFrameSequence);
+        ShowPromotedLocked(in frame);
         if (Interlocked.Increment(ref _presentedGuestFrames) == 1 && Interlocked.Exchange(ref _firstGuestFrameNoted, 1) == 0)
         {
             MetalShaderPrewarm.NoteFirstGuestFrame();
@@ -1261,7 +1265,7 @@ internal static partial class MetalV2Presenter
     // sdrTarget: the target is a BGRA8 capture texture, whatever the layer is (the HDR pipeline writes extended-range
     // floats). fill: stretch over the whole target, as a paused frame (already composed at a drawable's size) is.
     private static void EncodePresent(
-        nint encoder, nint texture, uint frameWidth, uint frameHeight, bool isHdr, bool sdrTarget = false, bool fill = false)
+        MetalEncoder encoder, nint texture, uint frameWidth, uint frameHeight, bool isHdr, bool sdrTarget = false, bool fill = false)
     {
         if (_layerHdrActive && !sdrTarget)
         {
@@ -1273,13 +1277,11 @@ internal static partial class MetalV2Presenter
             // sRGB-encoded frame only after the encode, as the Vulkan presenter does.
             var format = (ulong)MetalNative.Send(texture, MetalNative.Selector("pixelFormat"));
             var pipeline = NeedsLinearEncode(format, _layerHdrActive) ? _presentLinearPipeline : _presentPipeline;
-            MetalNative.SendVoid(encoder, MetalNative.Selector("setRenderPipelineState:"), pipeline);
+            encoder.SetRenderPipelineState(pipeline);
         }
 
         var viewport = PresentViewportFor(frameWidth, frameHeight, fill);
-        MetalNative.SendVoidViewport(
-            encoder,
-            MetalNative.Selector("setViewport:"),
+        encoder.SetViewport(
             new MtlViewport
             {
                 OriginX = viewport.X,
@@ -1289,12 +1291,9 @@ internal static partial class MetalV2Presenter
                 ZNear = 0,
                 ZFar = 1,
             });
-        MetalNative.SendSetAtIndex(
-            encoder, MetalNative.Selector("setFragmentTexture:atIndex:"), texture, 0);
-        MetalNative.SendSetAtIndex(
-            encoder, MetalNative.Selector("setFragmentSamplerState:atIndex:"), _presentSampler, 0);
-        MetalNative.SendDrawPrimitives(
-            encoder, MetalNative.Selector("drawPrimitives:vertexStart:vertexCount:"), Mtl.PrimitiveTriangle, 0, 3);
+        encoder.SetTexture(MetalStage.Fragment, texture, 0);
+        encoder.SetSamplerState(MetalStage.Fragment, _presentSampler, 0);
+        encoder.Draw(Mtl.PrimitiveTriangle, 0, 3);
     }
 
     internal static bool TryCreatePresentPipeline(
@@ -1415,6 +1414,8 @@ internal static partial class MetalV2Presenter
                 descriptor, MetalNative.Selector("setMinFilter:"), (nuint)Mtl.SamplerFilterLinear);
             MetalV2Native.SendVoidValue(
                 descriptor, MetalNative.Selector("setMagFilter:"), (nuint)Mtl.SamplerFilterLinear);
+            // Metal 4 binds a sampler by the ID it has only with argument-buffer support.
+            MetalNative.SendVoidBool(descriptor, MetalNative.Selector("setSupportArgumentBuffers:"), true);
             return MetalNative.Send(device, MetalNative.Selector("newSamplerStateWithDescriptor:"), descriptor);
         }
         finally
@@ -1457,7 +1458,7 @@ internal static partial class MetalV2Presenter
             $"flip_attempts={flips.Attempts} flip_no_buffer={flips.WithoutBuffer} " +
             $"flip_discarded={flips.Discarded} flip_published={flips.Published} " +
             $"flip_refreshed={flips.Refreshed} {DescribeGpuMemory()} {SharpEmu.Libs.VideoOut.GuestFramePacer.TakeReport()}" +
-            (MetalV2Diagnostics.FlipCopies ? " " + MetalFlipCopyPool.TakeReport() : ""));
+            (MetalV2Diagnostics.FlipCopies ? " " + MetalFlipCopyPool.TakeReport() : "") + TakeGeneratedFrameReport());
     }
 
     private static readonly nint SelCurrentAllocatedSize = MetalNative.Selector("currentAllocatedSize");
@@ -1504,14 +1505,20 @@ internal static partial class MetalV2Presenter
             }
         }
 
-        public void PublishGuestFrame(nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr)
+        public void PublishGuestFrame(
+            nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr, nint generated = 0)
         {
             // The presenter owns one retain per queued or presented frame.
             MetalNative.Send(texture, MetalNative.Selector("retain"));
+            if (generated != 0)
+            {
+                MetalNative.Send(generated, MetalNative.Selector("retain"));
+            }
+
             PerfOverlay.SetRenderResolution(width, height);
             lock (_frameGate)
             {
-                _pendingFrames.Enqueue(new PendingFrame(texture, width, height, requestId, serial, isHdr));
+                _pendingFrames.Enqueue(new PendingFrame(texture, width, height, requestId, serial, isHdr, generated));
                 _ = TryPromotePendingLocked();
                 _splashHidden = true;
             }

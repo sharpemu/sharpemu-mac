@@ -64,6 +64,43 @@ before the next command-stream slice without waiting for the GPU. Each worker
 pass runs inside an autorelease pool (`MetalAutoreleasePool`), because the
 thread has none of its own.
 
+## Metal 4 and the classic API
+
+On macOS 26 and later, on a device of the Metal 4 family, the backend records with the Metal 4 API
+(`MTL4CommandQueue`, `MTL4CommandBuffer`, `MTL4ArgumentTable`). Before that, or with `SHARPEMU_METAL4=0`, it records
+with the classic one. The rest of the backend does not know which: it works with three small values, `MetalQueue`,
+`MetalCommandBuffer` and `MetalEncoder`, which carry either a classic object or its Metal 4 counterpart, and
+`MetalQueue.Create` chooses once per queue.
+
+What the classic API does unasked is this fork's own work on the Metal 4 side:
+
+| Source | Role |
+| --- | --- |
+| `Metal4Queue.cs` | The queue, its residency sets, reusable recordings, memory for small constants. |
+| `Metal4Recording.cs` | What one command buffer needs while it records: one argument table per stage, constants, and every object the work names. |
+| `Metal4Commands.cs` | A native command buffer and its `MTL4CommandAllocator`, pooled by the queue. Every native command buffer takes 0.5 to 2.3 MiB of its own, so each goes back as soon as the GPU is done with it. |
+| `Metal4Resources.cs` | Keeps what recorded work names resident and alive until the GPU is done with it. |
+| `Metal4CommandBuffer.cs` | One submission. Metal 4 events belong to the queue, so an event in the middle splits it into several native command buffers, committed together. |
+| `Metal4Encoder.cs` | Bindings as GPU addresses and resource IDs, and order: every encoder starts with a barrier on everything the queue was given before, and dispatches of a serial encoder have one between them. |
+| `Metal4Feedback.cs` | Completion, GPU times and errors of a commit. |
+
+A resource that no residency set holds reads as zero and swallows writes, without an error, so work must name what it
+reaches through a pointer (`UseResource`), as the classic API asks too. The guest memory windows come from residency
+sets of each command buffer that uses them, never from the queue's: a queue keeps everything in its sets wired.
+
+Metal 4 has no form of real tessellation. Passes with it run on a classic command buffer inside the submission, ordered
+against the rest by an event (`MetalCommandBuffer.ClassicHandle`). `SHARPEMU_METAL_V2_ENCODER_STATUS=1` keeps the whole
+backend on the classic API, because Metal 4 does not say which encoder failed.
+
+Sparse textures are of another kind there (`MetalSparseMapping.cs`). A residency set does not hold a texture of a classic
+sparse heap, which reads as zero once it has been left alone for a few seconds. The Metal 4 side makes placement sparse
+textures instead, picks the heap tiles of each layer itself, and has the queue map them, after waiting for the work before.
+Naming such a texture or a view of it names the heap too: the GPU faults on tiles whose heap is not resident.
+
+Rectangle lists are plain triangles on both APIs: six vertices a rectangle, for which the vertex program runs at the
+rectangle's three guest vertices and derives the fourth corner (`Gen5MslRectangleList`). It fetches the vertex
+attributes itself (`Gen5MslVertexFetch`), converting as Metal's vertex descriptor does.
+
 ## Command processing
 
 `CommandStreamQueue` (`src/SharpEmu.Libs/Gpu/GpuCommands`) holds the guest's
@@ -186,11 +223,15 @@ pass ends (`PassEndCause.SuperResolution`) because MetalFX encodes on the comman
 then takes the first path that fits: MetalFX temporal scaling, MetalFX spatial scaling (on the colour sampled where the
 jitter moved it), upstream's jitter-compensated blit, a plain scaled blit (`MetalJitterBlit.cs`). MetalFX works on
 scaler-owned private textures: a compute pass that waits on the host's encoder fence copies the inputs in, MetalFX's
-encoders follow it through Metal's tracking of those textures, and a second compute pass copies the result into the
-guest output and updates the fence. Scalers are rebuilt when the context, input or output size, colour precision,
+encoders follow it through Metal's tracking of those textures (on Metal 4, through a fence of the scaler's own), and a
+second compute pass copies the result into the guest output and updates the fence. Scalers are rebuilt when the context, input or output size, colour precision,
 exposure mode or reactive mask change, and start without history; they are released after 120 flips without a
 dispatch. MetalFX takes the guest jitter as it is and the guest motion-vector scale as it is (both pinned by
 `MetalSuperResolutionDeviceTests`).
+
+MetalFX has to know whether a larger depth is nearer. The projection in the request says so when there is one. The MFSR2
+form of a request carries none (its matrix and planes are zero); then the direction is the one most of the game's draws
+tested depth with, on a depth buffer of the size of the request's (`DepthTestsRunReversed`).
 
 In PS5 mode with `SHARPEMU_PSSR_QUALITY` the request still names the game's full output, while `SuperResolutionPlan` (from
 the display's size) says how far to scale. When the plan covers the request (`SuperResolutionPlan.Covers`), MetalFX stops
@@ -199,6 +240,27 @@ the game's output (kernel `sr_expand`, which keeps each source pixel sharp and b
 straddle two of them). A dispatch that steps down to a basic path is blitted to the whole output directly. The GPU process gets the quality and the plan in `SplitStart`.
 
 The capture dump (`MetalSuperResolutionCapture.cs`) writes upstream's file layout.
+
+### Frame interpolation
+
+With `SHARPEMU_FRAME_INTERPOLATION=1` a flip that follows a temporal upscale brings a second picture: the frame halfway
+between the previous flip and this one, made by `MTLFXFrameInterpolator` (`MetalFrameInterpolator.cs`). It is encoded at
+the flip (`MetalRenderHost.FrameInterpolation.cs`), after the flip's copy and in the same command buffer, from the two
+finished pictures, the depth and motion vectors the temporal scaler was given, and the camera of the PSSR request (field of
+view and aspect from the projection, near and far plane). A request in the MFSR2 form has no camera; MetalFX then keeps its
+own values, which the log says once. Motion vectors are in input pixels from the current position to
+the previous one, as for the scaler (pinned by `MetalFrameInterpolatorTests`). MetalFX keeps a history, so the first frame
+after a cut or a gap is encoded too, but not shown. For the next one or two it can still return the newer picture itself.
+
+When the upscaled image is itself a display buffer, what the game draws on it before the flip is its HUD: the picture is
+copied right after the upscale, and MetalFX interpolates that and puts the HUD of the newer frame on top. Otherwise the
+HUD is part of the picture and is interpolated with it.
+
+The presenter (`MetalV2Presenter.GeneratedFrames.cs`) shows the generated frame when video-out lets the flip reach the
+display, and the flip itself half of the last flip interval later. The guest is told its flip was shown at the first of the
+two, so its frame rate and buffer use do not change. A flip still waiting when the next one is due is dropped, so the
+frames on screen never go back in time. Every reason for a flip without a generated frame is an entry of
+`MetalInterpolationRefusal`, counted in the `interp=[...]` field of the PERF line.
 
 ## Synchronization
 

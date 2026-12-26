@@ -210,15 +210,11 @@ public sealed unsafe partial class MetalCompressibleTargetTests(ITestOutputHelpe
         public byte[] ReadTexture(nint texture)
         {
             var buffer = Harness.Buffer(ImageSize);
-            var blit = MetalNative.Send(Harness.CommandBuffer, MetalNative.Selector("blitCommandEncoder"));
-            MetalNative.SendCopyTextureToBufferOptions(
-                blit,
-                MetalNative.Selector(
-                    "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-                    "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:"),
+            var blit = Harness.CommandBuffer.BlitEncoder();
+            blit.CopyTextureToBuffer(
                 texture, 0, 0, default, new MtlSize { Width = Side, Height = Side, Depth = 1 },
                 buffer, 0, Side * 4, (nuint)ImageSize, 0);
-            MetalNative.SendVoid(blit, MetalNative.Selector("endEncoding"));
+            blit.EndEncoding();
             Harness.Submit();
             Harness.Begin();
             return Harness.Read(buffer, 0, ImageSize);
@@ -238,6 +234,8 @@ public sealed unsafe partial class MetalCompressibleTargetTests(ITestOutputHelpe
     private sealed class Owner(MetalTransferHarness harness) : IMetalImageCacheOwner
     {
         public nint Device => harness.Device;
+
+        public bool UsesMetal4 => harness.UsesMetal4;
         public ulong CurrentSerial => harness.SubmissionSerial;
         public ulong CompletedSerial => harness.CompletedSerial;
         public bool IsCompletionThread => false;

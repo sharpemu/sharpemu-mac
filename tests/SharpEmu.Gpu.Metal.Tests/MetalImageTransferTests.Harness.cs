@@ -13,29 +13,27 @@ namespace SharpEmu.Gpu.Metal.Tests;
 /// </summary>
 internal sealed unsafe class MetalTransferHarness : IMetalSubmissionContext, IDisposable
 {
-    private static readonly nint SelCommandBuffer = MetalNative.Selector("commandBuffer");
-    private static readonly nint SelCommit = MetalNative.Selector("commit");
-    private static readonly nint SelWait = MetalNative.Selector("waitUntilCompleted");
-    private static readonly nint SelRetain = MetalNative.Selector("retain");
     private static readonly nint SelRelease = MetalNative.Selector("release");
     private static readonly nint SelContents = MetalNative.Selector("contents");
     private static readonly nint SelNewBufferWithBytes = MetalNative.Selector("newBufferWithBytes:length:options:");
     private static readonly nint SelNewBufferWithLength = MetalNative.Selector("newBufferWithLength:options:");
     private static readonly nint SelNewTexture = MetalNative.Selector("newTextureWithDescriptor:");
 
-    private readonly nint _queue;
+    private readonly MetalQueue _queue;
     private readonly List<nint> _owned = [];
 
     public MetalTransferHarness(nint device)
     {
         Device = device;
-        _queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+        _queue = MetalQueue.Create(device);
         Transfer = new MetalImageTransfer(device);
     }
 
     public nint Device { get; }
 
-    public nint CommandBuffer { get; private set; }
+    public bool UsesMetal4 => _queue.IsMetal4;
+
+    public MetalCommandBuffer CommandBuffer { get; private set; }
 
     public ulong SubmissionSerial { get; private set; } = 1;
 
@@ -48,21 +46,21 @@ internal sealed unsafe class MetalTransferHarness : IMetalSubmissionContext, IDi
     /// <summary>The encoders the transfer and the tiler opened through this context.</summary>
     public int EncodersStarted { get; private set; }
 
-    void IMetalSubmissionContext.EncoderStarted(nint encoder, bool render) => EncodersStarted++;
+    void IMetalSubmissionContext.EncoderStarted(MetalEncoder encoder, bool render) => EncodersStarted++;
 
     /// <summary>The encoders ended through this context, where the host updates its encoder fence.</summary>
     public int EncodersEnded { get; private set; }
 
-    void IMetalSubmissionContext.EncoderEnding(nint encoder, bool render) => EncodersEnded++;
+    void IMetalSubmissionContext.EncoderEnding(MetalEncoder encoder, bool render) => EncodersEnded++;
 
-    public void Begin() => CommandBuffer = MetalNative.Send(MetalNative.Send(_queue, SelCommandBuffer), SelRetain);
+    public void Begin() => CommandBuffer = _queue.NewCommandBuffer().Retain();
 
     public void Submit()
     {
-        MetalNative.SendVoid(CommandBuffer, SelCommit);
-        MetalNative.SendVoid(CommandBuffer, SelWait);
-        MetalNative.SendVoid(CommandBuffer, SelRelease);
-        CommandBuffer = 0;
+        CommandBuffer.Commit();
+        CommandBuffer.WaitUntilCompleted();
+        CommandBuffer.Release();
+        CommandBuffer = default;
         CompletedSerial = SubmissionSerial;
         SubmissionSerial++;
     }
@@ -74,7 +72,7 @@ internal sealed unsafe class MetalTransferHarness : IMetalSubmissionContext, IDi
     /// </summary>
     public bool CompleteThrough(ulong serial)
     {
-        if (CompletedSerial < serial && CommandBuffer != 0)
+        if (CompletedSerial < serial && !CommandBuffer.IsNull)
         {
             Submit();
             Begin();
@@ -134,6 +132,12 @@ internal sealed unsafe class MetalTransferHarness : IMetalSubmissionContext, IDi
 
     public void Dispose()
     {
+        // One left open keeps what it names, and the queue, until something collects it.
+        if (!CommandBuffer.IsNull)
+        {
+            Submit();
+        }
+
         Transfer.Dispose();
         foreach (var handle in _owned)
         {
@@ -144,9 +148,9 @@ internal sealed unsafe class MetalTransferHarness : IMetalSubmissionContext, IDi
         }
 
         _owned.Clear();
-        if (_queue != 0)
+        if (!_queue.IsNull)
         {
-            MetalNative.SendVoid(_queue, SelRelease);
+            _queue.Release();
         }
     }
 }

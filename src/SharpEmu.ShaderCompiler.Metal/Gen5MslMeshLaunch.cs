@@ -14,7 +14,7 @@ namespace SharpEmu.ShaderCompiler.Metal;
 /// The kernel writes one launch slot per thread. A slot is <see cref="SlotBytes"/> bytes:
 /// the draw-info block at 0 (or, for a non-indexed rectangle list, Gen5RectDraw), the grid at
 /// <see cref="GridByteOffset"/> - MTLDrawMeshThreadgroupsIndirectArguments, or
-/// MTLDrawPatchIndirectArguments for a rectangle list - and the parameters the host fills at
+/// MTLDrawPrimitivesIndirectArguments for a rectangle list - and the parameters the host fills at
 /// <see cref="ParametersByteOffset"/>. Buffer 0 holds the guest records, buffer 1 the slots,
 /// buffer 2 the index ranges the kernel found in them (<see cref="WriteObservedSlot"/>).
 /// </remarks>
@@ -30,7 +30,7 @@ public static class Gen5MslMeshLaunch
     public const uint ParametersByteOffset = 128;
 
     /// <summary>Dwords of the parameters (see <see cref="WriteMeshParameters"/>).</summary>
-    public const int ParameterDwords = 25;
+    public const int ParameterDwords = 26;
 
     /// <summary>Dwords of one observed index range: the index count and the first index.</summary>
     public const int ObservedDwords = 2;
@@ -169,6 +169,7 @@ public static class Gen5MslMeshLaunch
     /// <paramref name="maxInstances"/> instances, more than <paramref name="maxVertices"/> vertices of a draw without
     /// indices, or more than <paramref name="maxThreadgroups"/> threadgroups are not a real draw: the grid is empty.
     /// <paramref name="packInstances"/> lets small instances share subgroups (<see cref="InstancesPerSubgroup"/>).
+    /// The guest's first index is index <paramref name="indexStart"/> of the buffer the program reads.
     /// </summary>
     public static void WriteMeshParameters(
         Span<uint> parameters,
@@ -181,7 +182,8 @@ public static class Gen5MslMeshLaunch
         ulong maxThreadgroups,
         uint maxInstances,
         uint maxVertices,
-        bool packInstances = false)
+        bool packInstances = false,
+        uint indexStart = 0)
     {
         parameters[..ParameterDwords].Clear();
         parameters[0] = unchecked((uint)argumentsOffset);
@@ -202,6 +204,7 @@ public static class Gen5MslMeshLaunch
         parameters[21] = maxInstances;
         parameters[22] = maxVertices;
         parameters[23] = packInstances ? 1u : 0u;
+        parameters[25] = indexStart;
     }
 
     /// <summary>
@@ -232,7 +235,7 @@ public static class Gen5MslMeshLaunch
 
     /// <summary>
     /// The parameters of one non-indexed rectangle-list slot: the kernel writes Gen5RectDraw
-    /// (vertex_base = base_vertex = firstVertex) and MTLDrawPatchIndirectArguments with one patch per
+    /// (vertex_base = base_vertex = firstVertex) and MTLDrawPrimitivesIndirectArguments with two triangles per
     /// rectangle, as the CPU draw does.
     /// </summary>
     public static void WriteRectangleParameters(
@@ -283,6 +286,7 @@ public static class Gen5MslMeshLaunch
             uint max_vertices;
             uint pack_instances;
             uint instances_per_meshlet;
+            uint index_start;
         };
 
         kernel void {{KernelFunction}}(
@@ -300,18 +304,18 @@ public static class Gen5MslMeshLaunch
             const ulong limit = ulong(p.max_threadgroups_low) | (ulong(p.max_threadgroups_high) << 32);
 
             // A non-indexed rectangle list: Gen5RectDraw (vertex_base, vertex_offset,
-            // index_type, first_index, base_vertex), then (patchCount, instanceCount, patchStart,
-            // baseInstance), one patch per {{Gen5MslRectangleList.VerticesPerRectangle}} vertices.
+            // index_type, first_index, base_vertex), then MTLDrawPrimitivesIndirectArguments (vertexCount,
+            // instanceCount, vertexStart, baseInstance), {{Gen5MslRectangleList.DrawnVerticesPerRectangle}} drawn vertices per {{Gen5MslRectangleList.VerticesPerRectangle}} of the guest's.
             if (p.rectangle_list != 0u)
             {
                 const bool real = arguments[1] != 0u && arguments[1] <= p.max_instances && arguments[0] <= p.max_vertices;
-                const uint patches = real ? arguments[0] / {{Gen5MslRectangleList.VerticesPerRectangle}}u : 0u;
+                const uint rectangles = real ? arguments[0] / {{Gen5MslRectangleList.VerticesPerRectangle}}u : 0u;
                 block[0] = arguments[2];
                 block[1] = 0u;
                 block[2] = 0u;
                 block[3] = 0u;
                 block[4] = arguments[2];
-                grid[0] = ulong(patches) * ulong(arguments[1]) > limit ? 0u : patches;
+                grid[0] = ulong(rectangles) * ulong(arguments[1]) > limit ? 0u : rectangles * {{Gen5MslRectangleList.DrawnVerticesPerRectangle}}u;
                 grid[1] = arguments[1];
                 grid[2] = 0u;
                 grid[3] = arguments[3];
@@ -394,7 +398,7 @@ public static class Gen5MslMeshLaunch
             block[1] = p.primitives_per_subgroup;
             block[2] = p.indexed != 0u ? count : 0u;
             block[3] = p.indexed != 0u ? p.index_type : 0u;
-            block[4] = first_index;
+            block[4] = first_index + p.index_start;
             block[5] = p.indexed != 0u ? base_vertex : arguments[2];
             block[6] = instances;
             block[7] = first_instance;

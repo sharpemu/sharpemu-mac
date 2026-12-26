@@ -23,13 +23,7 @@ public sealed partial class MetalImageTransferTests
             ? rounds
             : 5;
 
-    private static readonly nint SelCopyBufferToTexture = MetalNative.Selector(
-        "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:" +
-        "toTexture:destinationSlice:destinationLevel:destinationOrigin:options:");
 
-    private static readonly nint SelCopyTextureToBuffer = MetalNative.Selector(
-        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-        "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:");
 
     private static List<MetalTileTransfer> PlaneTransfers(uint bytes, uint pitch, uint width, uint height, ulong sliceSize) =>
     [
@@ -136,7 +130,7 @@ public sealed partial class MetalImageTransferTests
         Measure(harness, "blit buffer->depth", depthBytes * 2, () =>
         {
             var blit = harness.Tiler.BeginBlit(harness);
-            MetalNative.SendCopyBufferToTextureOptions(blit, SelCopyBufferToTexture,
+            blit.CopyBufferToTexture(
                 linearDepth, 0, (nuint)((ulong)depthPitch * 4), (nuint)depthBytes, extent,
                 texture, 0, 0, default, (nuint)MtlBlitOption.DepthFromDepthStencil);
             MetalTiler.EndEncoding(blit);
@@ -144,7 +138,7 @@ public sealed partial class MetalImageTransferTests
         Measure(harness, "blit buffer->stencil", stencilBytes * 2, () =>
         {
             var blit = harness.Tiler.BeginBlit(harness);
-            MetalNative.SendCopyBufferToTextureOptions(blit, SelCopyBufferToTexture,
+            blit.CopyBufferToTexture(
                 linearStencil, 0, stencilPitch, (nuint)stencilBytes, extent,
                 texture, 0, 0, default, (nuint)MtlBlitOption.StencilFromDepthStencil);
             MetalTiler.EndEncoding(blit);
@@ -152,7 +146,7 @@ public sealed partial class MetalImageTransferTests
         Measure(harness, "blit depth->buffer", depthBytes * 2, () =>
         {
             var blit = harness.Tiler.BeginBlit(harness);
-            MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+            blit.CopyTextureToBuffer(
                 texture, 0, 0, default, extent,
                 linearDepth, 0, (nuint)((ulong)depthPitch * 4), (nuint)depthBytes,
                 (nuint)MtlBlitOption.DepthFromDepthStencil);
@@ -161,7 +155,7 @@ public sealed partial class MetalImageTransferTests
         Measure(harness, "blit stencil->buffer", stencilBytes * 2, () =>
         {
             var blit = harness.Tiler.BeginBlit(harness);
-            MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+            blit.CopyTextureToBuffer(
                 texture, 0, 0, default, extent,
                 linearStencil, 0, stencilPitch, (nuint)stencilBytes,
                 (nuint)MtlBlitOption.StencilFromDepthStencil);
@@ -208,9 +202,8 @@ public sealed partial class MetalImageTransferTests
             }
         }
 
-        var encoder = MetalNative.Send(harness.CommandBuffer,
-            MetalNative.Selector("renderCommandEncoderWithDescriptor:"), descriptor);
-        Assert.NotEqual(0, encoder);
+        var encoder = harness.CommandBuffer.RenderEncoder(descriptor);
+        Assert.False(encoder.IsNull);
         MetalTiler.EndEncoding(encoder);
     }
 

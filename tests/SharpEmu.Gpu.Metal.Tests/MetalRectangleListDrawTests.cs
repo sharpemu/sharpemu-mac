@@ -73,6 +73,35 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
         AssertHalf(pixels, 1, right);
     }
 
+    // The program reads the index buffer as dwords; a guest's 16-bit one may start two bytes into one.
+    [Theory]
+    [InlineData(false, 0u, false, true)]
+    [InlineData(false, 3u, true, false)]
+    [InlineData(true, 0u, false, true)]
+    [InlineData(true, 3u, true, false)]
+    public void ShortIndicesThatStartInsideADwordNameTheirOwnVertices(bool indirect, uint firstIndex, bool left, bool right)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value, fetched: true);
+        var pixels = rig.Render(host =>
+        {
+            rig.BindIndices(host, [3, 4, 5, 0, 1, 2], skipped: 1);
+            if (!indirect)
+            {
+                ((IRenderHost)host).DrawIndexed(3, 1, firstIndex, 0, 0);
+                return;
+            }
+
+            var record = rig.Record([3, 1, firstIndex, 0, 0]);
+            var pipeline = rig.Pipeline;
+            var guarded = host.GuardIndirectIndexedDraw(record, 6, []);
+            host.PrepareIndirectDraw(in pipeline, 0x1000, guarded, indexed: true, 6);
+            ((IRenderHost)host).DrawIndexedIndirect(guarded);
+        });
+        AssertHalf(pixels, 0, left);
+        AssertHalf(pixels, 1, right);
+    }
+
     [Fact]
     public void FetchedCornersFollowTheFirstVertexAndTheVertexOffset()
     {
@@ -111,7 +140,7 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
     }
 
     // An indexed indirect draw whose counts stay on the GPU: the pass rebases the record's
-    // indices into control points and patch arguments (MetalRenderHost.RectangleRebase.cs).
+    // indices and writes the draw's arguments (MetalRenderHost.RectangleRebase.cs).
     // Only whole rectangles inside the record's count, bounded by the bound index count, are
     // drawn, from its first index and vertex offset, with or without a vertex buffer.
     [Theory]
@@ -174,10 +203,9 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
         AssertHalf(pixels, 1, false);
     }
 
-    // The states for an indexed draw's control points are built by the first draw that uses
-    // them; an automatic rectangle list only ever builds the plain one.
+    // The draw block says whether a draw is indexed and how: one state draws every kind.
     [Fact]
-    public void AnIndexedRectangleStateIsBuiltByTheFirstDrawThatUsesIt()
+    public void AutomaticAndIndexedDrawsShareOneState()
     {
         if (!RequireDevice() || !MetalRenderHost.PipelineDedupe) return;
         using var rig = new Rig(Device.Value, fetched: false);
@@ -197,10 +225,7 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
         var indexed = rig.Render(Indexed);
         AssertHalf(indexed, 0, true);
         AssertHalf(indexed, 1, true);
-        Assert.Equal(2, rig.Host.DedupeCounters.SharedStates);
-
-        rig.Render(Indexed);
-        Assert.Equal(2, rig.Host.DedupeCounters.SharedStates);
+        Assert.Equal(1, rig.Host.DedupeCounters.SharedStates);
     }
 
     // Pipelines that differ only in state Metal sets on the encoder build one descriptor: the
@@ -376,7 +401,7 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
     private sealed class Rig : IDisposable
     {
         private readonly nint _device;
-        private readonly nint _queue;
+        private readonly MetalQueue _queue;
         private readonly AddressSpace _space = new();
         private readonly PageGuard _pages;
         private readonly Backing _backing = new();
@@ -392,7 +417,7 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
             _fetched = fetched;
             _packed = packed;
             _topology = topology;
-            _queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+            _queue = MetalQueue.Create(device);
             _pages = new PageGuard(_space);
             Host = new MetalRenderHost(device, _queue, _backing, _backing, _pages, new MetalGpuWorkerRelay(static () => { }));
         }
@@ -447,12 +472,12 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
             return Host.ObtainBuffer(RecordAddress, (ulong)bytes.Length, isWritten: false);
         }
 
-        public void BindIndices(MetalRenderHost host, ushort[] indices)
+        public void BindIndices(MetalRenderHost host, ushort[] indices, int skipped = 0)
         {
-            var padded = new ushort[(indices.Length + 1) & ~1];
-            indices.CopyTo(padded, 0);
+            var padded = new ushort[(skipped + indices.Length + 1) & ~1];
+            indices.CopyTo(padded, skipped);
             var buffer = Buffer(MemoryMarshal.AsBytes(padded.AsSpan()));
-            host.BindIndexBuffer(new BufferBinding((ulong)buffer, 0), GpuIndexType.Uint16);
+            host.BindIndexBuffer(new BufferBinding((ulong)buffer, (ulong)skipped * sizeof(ushort)), GpuIndexType.Uint16);
         }
 
         private nint Buffer(ReadOnlySpan<byte> contents)
@@ -551,7 +576,7 @@ public sealed unsafe class MetalRectangleListDrawTests(ITestOutputHelper output)
 
             _pages.Dispose();
             _backing.Dispose();
-            MetalNative.SendVoid(_queue, MetalNative.Selector("release"));
+            _queue.Release();
         }
     }
 

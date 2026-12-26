@@ -38,8 +38,6 @@ internal sealed partial class MetalRenderHost
         ulong.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_TRACE_BINDLESS")?.Replace("0x", string.Empty, StringComparison.OrdinalIgnoreCase),
             System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out var traced) ? traced : 0;
 
-    private static readonly nint SelUseResourcesUsage = MetalNative.Selector("useResources:count:usage:");
-    private static readonly nint SelUseResourcesStages = MetalNative.Selector("useResources:count:usage:stages:");
     private static readonly nint SelBindlessContents = MetalNative.Selector("contents");
     private static readonly nint SelBindlessNewBuffer = MetalNative.Selector("newBufferWithLength:options:");
 
@@ -641,13 +639,10 @@ internal sealed partial class MetalRenderHost
         /// <summary>The next <see cref="PruneIfDue"/> prunes (its interval has passed).</summary>
         public bool PruneDue => Stopwatch.GetTimestamp() - _lastPrune >= PruneIntervalTicks;
 
-        public static BindlessTextureResidency? TryCreate(nint device, nint queue)
+        public static BindlessTextureResidency? TryCreate(nint device, MetalQueue queue)
         {
             var create = MetalNative.Selector("newResidencySetWithDescriptor:error:");
-            var attach = MetalNative.Selector("addResidencySet:");
-            var respondsTo = MetalNative.Selector("respondsToSelector:");
-            if (device == 0 || queue == 0 || !MetalNative.SendBool(device, respondsTo, create) ||
-                !MetalNative.SendBool(queue, respondsTo, attach))
+            if (queue.IsNull || !MetalResidencySets.AreSupportedBy(device))
             {
                 return null;
             }
@@ -667,8 +662,13 @@ internal sealed partial class MetalRenderHost
                     return null;
                 }
 
-                MetalNative.SendVoid(queue, attach, set);
-                return new BindlessTextureResidency(set);
+                if (queue.TryAddResidencySet(set))
+                {
+                    return new BindlessTextureResidency(set);
+                }
+
+                MetalNative.SendVoid(set, SelReleaseObject);
+                return null;
             }
             finally
             {
@@ -964,7 +964,7 @@ internal sealed partial class MetalRenderHost
     }
 
     // Each table's textures, declared once per encoder in one message.
-    private unsafe void DeclareBindlessImages(nint encoder, bool graphics, nuint stages)
+    private unsafe void DeclareBindlessImages(MetalEncoder encoder, bool graphics, nuint stages)
     {
         foreach (var device in _bindlessDeclarations)
         {
@@ -984,13 +984,11 @@ internal sealed partial class MetalRenderHost
             {
                 if (graphics)
                 {
-                    MetalNative.SendUseResourcesStages(
-                        encoder, SelUseResourcesStages, textures, (nuint)declared.Length, Mtl.ResourceUsageRead, stages);
+                    encoder.UseResources(textures, (nuint)declared.Length, Mtl.ResourceUsageRead, stages);
                 }
                 else
                 {
-                    MetalNative.SendUseResources(
-                        encoder, SelUseResourcesUsage, textures, (nuint)declared.Length, Mtl.ResourceUsageRead);
+                    encoder.UseResources(textures, (nuint)declared.Length, Mtl.ResourceUsageRead);
                 }
             }
         }

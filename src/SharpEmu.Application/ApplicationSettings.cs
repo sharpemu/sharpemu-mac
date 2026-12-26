@@ -91,6 +91,9 @@ public sealed class ApplicationSettings
 
     public string PssrQuality { get; set; } = "Off";
 
+    /// <summary>MetalFX shows a generated frame between every two frames of a game that is upscaled (macOS only).</summary>
+    public bool FrameInterpolation { get; set; }
+
     /// <summary>Publish launcher/game status to Discord Rich Presence.</summary>
     public bool DiscordRichPresence { get; set; } = true;
 

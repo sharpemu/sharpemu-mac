@@ -97,10 +97,6 @@ internal sealed unsafe partial class MetalTiler : IDisposable
     private static readonly nint SelNewSpecialized = MetalNative.Selector("newFunctionWithName:constantValues:error:");
     private static readonly nint SelNewComputePipeline = MetalNative.Selector("newComputePipelineStateWithFunction:error:");
     private static readonly nint SelSetConstantValue = MetalNative.Selector("setConstantValue:type:atIndex:");
-    private static readonly nint SelComputeEncoder = MetalNative.Selector("computeCommandEncoder");
-    private static readonly nint SelComputeEncoderWithDispatchType =
-        MetalNative.Selector("computeCommandEncoderWithDispatchType:");
-    private static readonly nint SelMemoryBarrierScope = MetalNative.Selector("memoryBarrierWithScope:");
     private const nint DispatchTypeConcurrent = 1;
 
     // Experimental: paired synthetic timings showed several slower writeback shapes,
@@ -108,13 +104,6 @@ internal sealed unsafe partial class MetalTiler : IDisposable
     // enables overlap for further measurements; the dependency barriers stay in place.
     internal static readonly bool ConcurrentDispatch =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_CONCURRENT_TILER") == "1";
-    private static readonly nint SelBlitEncoder = MetalNative.Selector("blitCommandEncoder");
-    private static readonly nint SelEndEncoding = MetalNative.Selector("endEncoding");
-    private static readonly nint SelSetPipeline = MetalNative.Selector("setComputePipelineState:");
-    private static readonly nint SelSetBuffer = MetalNative.Selector("setBuffer:offset:atIndex:");
-    private static readonly nint SelSetBytes = MetalNative.Selector("setBytes:length:atIndex:");
-    private static readonly nint SelDispatch = MetalNative.Selector("dispatchThreadgroups:threadsPerThreadgroup:");
-    private static readonly nint SelSetTexture = MetalNative.Selector("setTexture:atIndex:");
 
     private const uint DataTypeUInt = 33;
     private const uint DataTypeBool = 53;
@@ -221,16 +210,16 @@ internal sealed unsafe partial class MetalTiler : IDisposable
     /// caller that opens one concurrent puts a <see cref="Barrier"/> between a dispatch and
     /// any later one that reads what it wrote.
     /// </summary>
-    public nint BeginCompute(IMetalSubmissionContext context, bool concurrent = false)
+    public MetalEncoder BeginCompute(IMetalSubmissionContext context, bool concurrent = false)
     {
         context.ReleaseSharedEncoder();
         var encoder = MetalRenderHost.PassProfileEnabled
             ? ProfiledEncoder(context, context.CommandBuffer, MetalProfiledEncoder.TilerCompute, null, concurrent && ConcurrentDispatch)
             : concurrent && ConcurrentDispatch
-            ? MetalNative.Send(context.CommandBuffer, SelComputeEncoderWithDispatchType, DispatchTypeConcurrent)
-            : MetalNative.Send(context.CommandBuffer, SelComputeEncoder);
+            ? context.CommandBuffer.ComputeEncoderWithDispatchType(DispatchTypeConcurrent)
+            : context.CommandBuffer.ComputeEncoder();
         MetalMemoryTelemetry.ComputeEncoders.Add();
-        if (encoder == 0)
+        if (encoder.IsNull)
         {
             throw GpuFatal.Fatal("The tiler could not open a compute encoder.");
         }
@@ -244,22 +233,22 @@ internal sealed unsafe partial class MetalTiler : IDisposable
     /// it, in an encoder <see cref="BeginCompute"/> opened concurrent. A serial encoder
     /// already orders them, so there it records nothing.
     /// </summary>
-    public static void Barrier(nint encoder)
+    public static void Barrier(MetalEncoder encoder)
     {
         if (ConcurrentDispatch)
         {
-            MetalV2Native.SendMemoryBarrierScope(encoder, SelMemoryBarrierScope, Mtl.BarrierScopeBuffers);
+            encoder.MemoryBarrier(Mtl.BarrierScopeBuffers);
         }
     }
 
-    public nint BeginBlit(IMetalSubmissionContext context)
+    public MetalEncoder BeginBlit(IMetalSubmissionContext context)
     {
         context.ReleaseSharedEncoder();
         var encoder = MetalRenderHost.PassProfileEnabled
             ? ProfiledEncoder(context, context.CommandBuffer, MetalProfiledEncoder.Blit, null, concurrent: false)
-            : MetalNative.Send(context.CommandBuffer, SelBlitEncoder);
+            : context.CommandBuffer.BlitEncoder();
         MetalMemoryTelemetry.BlitEncoders.Add();
-        if (encoder == 0)
+        if (encoder.IsNull)
         {
             throw GpuFatal.Fatal("The tiler could not open a blit encoder.");
         }
@@ -273,30 +262,30 @@ internal sealed unsafe partial class MetalTiler : IDisposable
     /// context opens timed (named site, or the transfer's cause when null), or the plain one
     /// for a context that records no profile (a prelude buffer, a test harness).
     /// </summary>
-    internal static nint ProfiledEncoder(
-        IMetalSubmissionContext? context, nint commandBuffer, MetalProfiledEncoder kind, string? site, bool concurrent)
+    internal static MetalEncoder ProfiledEncoder(
+        IMetalSubmissionContext? context, MetalCommandBuffer commandBuffer, MetalProfiledEncoder kind, string? site, bool concurrent)
     {
-        var encoder = context?.OpenProfiledEncoder(commandBuffer, kind, site, concurrent) ?? 0;
-        if (encoder != 0)
+        var encoder = context?.OpenProfiledEncoder(commandBuffer, kind, site, concurrent) ?? default;
+        if (!encoder.IsNull)
         {
             return encoder;
         }
 
         return kind == MetalProfiledEncoder.Blit
-            ? MetalNative.Send(commandBuffer, SelBlitEncoder)
+            ? commandBuffer.BlitEncoder()
             : concurrent
-            ? MetalNative.Send(commandBuffer, SelComputeEncoderWithDispatchType, DispatchTypeConcurrent)
-            : MetalNative.Send(commandBuffer, SelComputeEncoder);
+            ? commandBuffer.ComputeEncoderWithDispatchType(DispatchTypeConcurrent)
+            : commandBuffer.ComputeEncoder();
     }
 
     // Ends an encoder outside any ordering (tests that drive the tiler on their own).
-    public static void EndEncoding(nint encoder) => MetalNative.SendVoid(encoder, SelEndEncoding);
+    public static void EndEncoding(MetalEncoder encoder) => encoder.EndEncoding();
 
     // Ends an encoder BeginCompute or BeginBlit opened.
-    public static void EndEncoding(IMetalSubmissionContext context, nint encoder)
+    public static void EndEncoding(IMetalSubmissionContext context, MetalEncoder encoder)
     {
         context.EncoderEnding(encoder, render: false);
-        MetalNative.SendVoid(encoder, SelEndEncoding);
+        encoder.EndEncoding();
     }
 
     private nint Library(TileBlockKind kind, MetalTileDirection direction)
@@ -478,7 +467,7 @@ internal sealed unsafe partial class MetalTiler : IDisposable
     /// placed inside its block exactly as the buffer kernels place it.
     /// </summary>
     public void EncodeTextureBlockCopies(
-        nint encoder, MetalBufferSpan tiled, nint view, List<MetalTileTransfer> transfers, MetalTileDirection direction)
+        MetalEncoder encoder, MetalBufferSpan tiled, nint view, List<MetalTileTransfer> transfers, MetalTileDirection direction)
     {
         if (view == 0 || transfers.Count == 0 || !tiled.IsValid)
         {
@@ -493,8 +482,8 @@ internal sealed unsafe partial class MetalTiler : IDisposable
             throw GpuFatal.Fatal($"The texture tile transfer guest range is not dword aligned: offset=0x{tiled.Offset:x}.");
         }
 
-        MetalV2Native.SendSetResourceAtIndex(encoder, SelSetTexture, view, MetalTilerShaders.TextureIndex);
-        MetalNative.SendSetBuffer(encoder, SelSetBuffer, tiled.Buffer, (nuint)tiledBind,
+        encoder.SetTexture(MetalStage.Compute, view, MetalTilerShaders.TextureIndex);
+        encoder.SetBuffer(MetalStage.Compute, tiled.Buffer, (nuint)tiledBind,
             tile ? MetalTilerShaders.TargetIndex : MetalTilerShaders.SourceIndex);
         var pipelineKind = (TileBlockKind)uint.MaxValue;
         uint pipelineBytes = 0;
@@ -512,23 +501,23 @@ internal sealed unsafe partial class MetalTiler : IDisposable
                 ulong.MaxValue, out _);
             if (pipelineKind != transfer.Kind || pipelineBytes != transfer.BytesPerElement)
             {
-                MetalNative.SendVoid(encoder, SelSetPipeline, TextureCopyPipeline(transfer.Kind, direction, transfer.BytesPerElement));
+                encoder.SetComputePipelineState(TextureCopyPipeline(transfer.Kind, direction, transfer.BytesPerElement));
                 pipelineKind = transfer.Kind;
                 pipelineBytes = transfer.BytesPerElement;
             }
 
             subresource[0] = transfer.Slice;
             subresource[1] = transfer.Level;
-            MetalNative.SendSetBytes(encoder, SelSetBytes, (nint)subresource, (nuint)sizeof(uint) * 2,
+            encoder.SetBytes(MetalStage.Compute, (nint)subresource, (nuint)sizeof(uint) * 2,
                 MetalTilerShaders.SubresourceIndex);
             Dispatch(encoder, arguments, MetalTilerShaders.Threadgroup(transfer.Kind));
         }
     }
 
-    private static void BindTarget(nint encoder, nint buffer, ulong offset)
+    private static void BindTarget(MetalEncoder encoder, nint buffer, ulong offset)
     {
-        MetalNative.SendSetBuffer(encoder, SelSetBuffer, buffer, (nuint)offset, MetalTilerShaders.TargetIndex);
-        MetalNative.SendSetBuffer(encoder, SelSetBuffer, buffer, (nuint)offset, MetalTilerShaders.TargetAtomicIndex);
+        encoder.SetBuffer(MetalStage.Compute, buffer, (nuint)offset, MetalTilerShaders.TargetIndex);
+        encoder.SetBuffer(MetalStage.Compute, buffer, (nuint)offset, MetalTilerShaders.TargetAtomicIndex);
     }
 
     private static uint FoldBase(ulong offset, ulong capacity, out ulong bindOffset, string owner)
@@ -734,19 +723,19 @@ internal sealed unsafe partial class MetalTiler : IDisposable
     private static (uint Width, uint Height) WideGroupOf(in MetalTileTransfer transfer) =>
         MetalTilerShaders.WideGroup(transfer.Kind, transfer.BytesPerElement);
 
-    private static void Dispatch(nint encoder, MetalTileArguments arguments, (uint X, uint Y, uint Z) group) =>
+    private static void Dispatch(MetalEncoder encoder, MetalTileArguments arguments, (uint X, uint Y, uint Z) group) =>
         Dispatch(encoder, arguments, group, (1, 1));
 
     // One thread per element, or per element group when the fast sub-dword variant is
     // bound: the grid shrinks by the group's extent and the kernel scales the index back.
     private static void Dispatch(
-        nint encoder, MetalTileArguments arguments, (uint X, uint Y, uint Z) group, (uint Width, uint Height) wide)
+        MetalEncoder encoder, MetalTileArguments arguments, (uint X, uint Y, uint Z) group, (uint Width, uint Height) wide)
     {
         var threadsX = (arguments.Width + wide.Width - 1) / wide.Width;
         var threadsY = (arguments.Height + wide.Height - 1) / wide.Height;
-        MetalNative.SendSetBytes(encoder, SelSetBytes, (nint)(&arguments),
+        encoder.SetBytes(MetalStage.Compute, (nint)(&arguments),
             (nuint)MetalTilerShaders.ArgumentBytes, MetalTilerShaders.ArgumentIndex);
-        MetalNative.SendDispatch(encoder, SelDispatch,
+        encoder.DispatchThreadgroups(
             new MtlSize
             {
                 Width = (nuint)((threadsX + group.X - 1) / group.X),
@@ -757,18 +746,18 @@ internal sealed unsafe partial class MetalTiler : IDisposable
     }
 
     // Detiles the guest surface into a linear staging range, one dispatch per subresource.
-    public void EncodeDetile(nint encoder, MetalBufferSpan tiled, MetalBufferSpan linear, List<MetalTileTransfer> transfers)
+    public void EncodeDetile(MetalEncoder encoder, MetalBufferSpan tiled, MetalBufferSpan linear, List<MetalTileTransfer> transfers)
     {
         EncodeBlockCopies(encoder, tiled, linear, transfers, tile: false);
     }
 
     // Retiles a linear staging range into the guest surface.
-    public void EncodeTile(nint encoder, MetalBufferSpan linear, MetalBufferSpan tiled, List<MetalTileTransfer> transfers)
+    public void EncodeTile(MetalEncoder encoder, MetalBufferSpan linear, MetalBufferSpan tiled, List<MetalTileTransfer> transfers)
     {
         EncodeBlockCopies(encoder, tiled, linear, transfers, tile: true);
     }
 
-    private void EncodeBlockCopies(nint encoder, MetalBufferSpan tiled, MetalBufferSpan linear, List<MetalTileTransfer> transfers, bool tile)
+    private void EncodeBlockCopies(MetalEncoder encoder, MetalBufferSpan tiled, MetalBufferSpan linear, List<MetalTileTransfer> transfers, bool tile)
     {
         if (transfers.Count == 0 || !tiled.IsValid || !linear.IsValid)
         {
@@ -782,7 +771,7 @@ internal sealed unsafe partial class MetalTiler : IDisposable
         var sourceBind = tile ? linearBind : tiledBind;
         var target = tile ? tiled.Buffer : linear.Buffer;
         var targetBind = tile ? tiledBind : linearBind;
-        MetalNative.SendSetBuffer(encoder, SelSetBuffer, source, (nuint)sourceBind, MetalTilerShaders.SourceIndex);
+        encoder.SetBuffer(MetalStage.Compute, source, (nuint)sourceBind, MetalTilerShaders.SourceIndex);
         BindTarget(encoder, target, targetBind);
 
         var pipelineKind = (TileBlockKind)uint.MaxValue;
@@ -797,7 +786,7 @@ internal sealed unsafe partial class MetalTiler : IDisposable
             var fast = AllowsFastCopy(transfer, arguments, tile);
             if (!bound || pipelineKind != transfer.Kind || pipelineBytes != transfer.BytesPerElement || pipelineFast != fast)
             {
-                MetalNative.SendVoid(encoder, SelSetPipeline, BlockPipeline(transfer.Kind, direction, transfer.BytesPerElement, fast));
+                encoder.SetComputePipelineState(BlockPipeline(transfer.Kind, direction, transfer.BytesPerElement, fast));
                 pipelineKind = transfer.Kind;
                 pipelineBytes = transfer.BytesPerElement;
                 pipelineFast = fast;
@@ -815,7 +804,7 @@ internal sealed unsafe partial class MetalTiler : IDisposable
     // dispatch per transfer, which for a depth surface is one per array layer; the layer
     // rides in surfaceZ, as both the texture slice and the folded address bits.
     public void EncodeDepthTextureWriteback(
-        nint encoder, nint texture, MetalBufferSpan guest, uint elementBytes, bool arrayed, List<MetalTileTransfer> transfers)
+        MetalEncoder encoder, nint texture, MetalBufferSpan guest, uint elementBytes, bool arrayed, List<MetalTileTransfer> transfers)
     {
         if (texture == 0 || transfers.Count == 0 || !guest.IsValid || elementBytes is not (2 or 4))
         {
@@ -830,9 +819,9 @@ internal sealed unsafe partial class MetalTiler : IDisposable
             throw GpuFatal.Fatal($"The depth writeback target is not dword aligned: offset=0x{guest.Offset:x}.");
         }
 
-        MetalV2Native.SendSetResourceAtIndex(encoder, SelSetTexture, texture, MetalTilerShaders.TextureIndex);
+        encoder.SetTexture(MetalStage.Compute, texture, MetalTilerShaders.TextureIndex);
         BindTarget(encoder, guest.Buffer, tiledBind);
-        MetalNative.SendVoid(encoder, SelSetPipeline, DepthWritebackPipeline(arrayed, elementBytes));
+        encoder.SetComputePipelineState(DepthWritebackPipeline(arrayed, elementBytes));
         foreach (ref readonly var transfer in CollectionsMarshal.AsSpan(transfers))
         {
             if (transfer.BytesPerElement != elementBytes || transfer.Kind != TileBlockKind.Depth64KB || transfer.Tail)
@@ -867,7 +856,7 @@ internal sealed unsafe partial class MetalTiler : IDisposable
 
     // Widens 16-bit depth to the 32-bit plane Metal blits, or narrows it back.
     public void EncodeDepthConversion(
-        nint encoder,
+        MetalEncoder encoder,
         MetalBufferSpan source,
         MetalBufferSpan target,
         MetalDepthConversion direction,
@@ -896,8 +885,8 @@ internal sealed unsafe partial class MetalTiler : IDisposable
             : float32 ? MetalTilerShaders.DepthNarrowFloat32 : MetalTilerShaders.DepthNarrowFixed24;
         var sourceBase = FoldBase(source.Offset, source.Size, out var sourceBind, "depth source");
         var targetBase = FoldBase(target.Offset, target.Size, out var targetBind, "depth target");
-        MetalNative.SendVoid(encoder, SelSetPipeline, ConversionPipeline(name));
-        MetalNative.SendSetBuffer(encoder, SelSetBuffer, source.Buffer, (nuint)sourceBind, MetalTilerShaders.SourceIndex);
+        encoder.SetComputePipelineState(ConversionPipeline(name));
+        encoder.SetBuffer(MetalStage.Compute, source.Buffer, (nuint)sourceBind, MetalTilerShaders.SourceIndex);
         BindTarget(encoder, target.Buffer, targetBind);
         for (uint layer = 0; layer < layout.Layers; layer++)
         {
@@ -916,7 +905,7 @@ internal sealed unsafe partial class MetalTiler : IDisposable
     }
 
     // Swaps the 16-bit blue and red channels of a BGRA16 range in place of a copy.
-    public void EncodeSwapBgra16(nint encoder, MetalBufferSpan source, MetalBufferSpan target)
+    public void EncodeSwapBgra16(MetalEncoder encoder, MetalBufferSpan source, MetalBufferSpan target)
     {
         if (source.Size == 0 || source.Size % 8 != 0 || source.Size / 8 > uint.MaxValue || target.Size < source.Size)
         {
@@ -925,8 +914,8 @@ internal sealed unsafe partial class MetalTiler : IDisposable
 
         var sourceBase = FoldBase(source.Offset, source.Size, out var sourceBind, "swap source");
         var targetBase = FoldBase(target.Offset, target.Size, out var targetBind, "swap target");
-        MetalNative.SendVoid(encoder, SelSetPipeline, ConversionPipeline(MetalTilerShaders.SwapBgra16));
-        MetalNative.SendSetBuffer(encoder, SelSetBuffer, source.Buffer, (nuint)sourceBind, MetalTilerShaders.SourceIndex);
+        encoder.SetComputePipelineState(ConversionPipeline(MetalTilerShaders.SwapBgra16));
+        encoder.SetBuffer(MetalStage.Compute, source.Buffer, (nuint)sourceBind, MetalTilerShaders.SourceIndex);
         BindTarget(encoder, target.Buffer, targetBind);
         Dispatch(encoder, new MetalTileArguments
         {
@@ -942,7 +931,7 @@ internal sealed unsafe partial class MetalTiler : IDisposable
     // Metal wants a buffer-texture copy offset and row pitch that are multiples of the
     // texel size, and a guest linear surface is under no such obligation.
     public void EncodeRepackRows(
-        nint encoder,
+        MetalEncoder encoder,
         MetalBufferSpan source,
         MetalBufferSpan target,
         uint rowBytes,
@@ -981,11 +970,11 @@ internal sealed unsafe partial class MetalTiler : IDisposable
             TargetSliceBytes = (uint)targetSliceBytes,
             SourceWords = (uint)((sourceBase + source.Size + 3) / 4),
         };
-        MetalNative.SendVoid(encoder, SelSetPipeline, ConversionPipeline(MetalTilerShaders.RepackRows));
-        MetalNative.SendSetBuffer(encoder, SelSetBuffer, source.Buffer, (nuint)sourceBind, MetalTilerShaders.SourceIndex);
+        encoder.SetComputePipelineState(ConversionPipeline(MetalTilerShaders.RepackRows));
+        encoder.SetBuffer(MetalStage.Compute, source.Buffer, (nuint)sourceBind, MetalTilerShaders.SourceIndex);
         BindTarget(encoder, target.Buffer, targetBind);
-        MetalNative.SendSetBytes(encoder, SelSetBytes, (nint)(&arguments), (nuint)sizeof(MetalRepackArguments), MetalTilerShaders.ArgumentIndex);
-        MetalNative.SendDispatch(encoder, SelDispatch,
+        encoder.SetBytes(MetalStage.Compute, (nint)(&arguments), (nuint)sizeof(MetalRepackArguments), MetalTilerShaders.ArgumentIndex);
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = (nuint)((rowWords + 63) / 64), Height = rows, Depth = slices },
             new MtlSize { Width = 64, Height = 1, Depth = 1 });
     }

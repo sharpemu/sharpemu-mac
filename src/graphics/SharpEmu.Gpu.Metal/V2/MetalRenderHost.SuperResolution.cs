@@ -5,6 +5,7 @@ using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Upscaling;
 using SharpEmu.Libs.Psml;
 using SharpEmu.Libs.VideoOut.Upscaling;
@@ -33,8 +34,8 @@ internal sealed partial class MetalRenderHost
     private const ulong SrTextureType2D = 2;
 
     private MetalSuperResolution? _superResolution;
-    private Action<nint>? _superResolutionEncoderStarted;
-    private Action<nint>? _superResolutionEncoderEnding;
+    private Action<MetalEncoder>? _superResolutionEncoderStarted;
+    private Action<MetalEncoder>? _superResolutionEncoderEnding;
     private long _superResolutionDispatches;
     private long _superResolutionRefusals;
     private long _superResolutionReported;
@@ -189,7 +190,10 @@ internal sealed partial class MetalRenderHost
             MotionScaleY = described.MotionScaleY,
             DisplayMotion = described.DisplayMotion,
             PreExposure = described.PreExposure,
-            DepthReversed = described.DepthReversed,
+            DepthReversed = described.DepthDirectionKnown
+                ? described.DepthReversed
+                : depth is { } d2 && DepthTestsRunReversed(ViewWidth(d2.View), ViewHeight(d2.View)),
+            DepthDirectionKnown = described.DepthDirectionKnown,
             Reset = described.Reset,
             UseExposureTexture = described.UseExposureTexture,
             PassThrough = described.PassThrough,
@@ -228,6 +232,8 @@ internal sealed partial class MetalRenderHost
             // guest compute write does; the copies' rule that a rewrite bumps the content version holds too.
             output.Image.NoteContentChanged();
         }
+
+        NoteUpscaleForInterpolation(dispatch, output.Identifier, output.Image);
 
         if (dump is not null && capture is { } finished)
         {
@@ -299,7 +305,67 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        service.NoteFlipWithoutDispatch();
+        if (service.NoteFlipWithoutDispatch())
+        {
+            ReleaseInterpolation();
+        }
+    }
+
+    // A request may leave out which way its depth runs: the MFSR2 form has no projection. The game's own draws say it, by
+    // the test they fill a depth buffer of that size with: nearer is greater, or nearer is less.
+    private uint _requestDepthWidth;
+    private uint _requestDepthHeight;
+    private int _nearerIsGreater;
+    private int _nearerIsLess;
+    private bool? _depthTestsReversed;
+
+    // Per draw, once a request without a direction was seen.
+    private void NoteDepthDirection(MetalPipelineEntry entry, in DynamicDrawState state)
+    {
+        // A depth buffer can be larger than what the request reads of it, by its alignment.
+        if (_requestDepthWidth == 0 || !entry.HasDepth || !state.DepthTestEnabled || !state.DepthWriteEnabled ||
+            _depthAttachmentWidth - _requestDepthWidth >= 64 || _depthAttachmentHeight - _requestDepthHeight >= 64)
+        {
+            return;
+        }
+
+        switch (state.DepthCompare)
+        {
+            case GpuCompareOp.Greater or GpuCompareOp.GreaterOrEqual:
+                _nearerIsGreater++;
+                break;
+            case GpuCompareOp.Less or GpuCompareOp.LessOrEqual:
+                _nearerIsLess++;
+                break;
+        }
+    }
+
+    // For a request that does not say it: what the draws since the last one did, or what is known from before.
+    private bool DepthTestsRunReversed(uint width, uint height)
+    {
+        var watched = _requestDepthWidth == width && _requestDepthHeight == height;
+        if (_nearerIsGreater != _nearerIsLess)
+        {
+            var reversed = _nearerIsGreater > _nearerIsLess;
+            if (_depthTestsReversed != reversed)
+            {
+                Console.Error.WriteLine(
+                    $"[PSSR][INFO] The request does not say which way its depth runs. The game's depth tests at {width}x{height} do: " +
+                    $"{(reversed ? "nearer is greater (reversed)" : "nearer is less")}, {_nearerIsGreater} draws against {_nearerIsLess}.");
+            }
+
+            _depthTestsReversed = reversed;
+        }
+        else if (watched && _depthTestsReversed is null)
+        {
+            MetalV2Diagnostics.WarnOnce("pssr-depth-direction",
+                $"A PSSR request does not say which way its depth runs, and no draw since the last one fills a depth buffer of its size " +
+                $"({width}x{height}): it is taken as nearer is less, which can leave trails along edges if it is wrong.");
+        }
+
+        (_nearerIsGreater, _nearerIsLess) = (0, 0);
+        (_requestDepthWidth, _requestDepthHeight) = (width, height);
+        return _depthTestsReversed ?? false;
     }
 
     // The PERF line's pssr field, only once a dispatch has been seen.
@@ -312,11 +378,12 @@ internal sealed partial class MetalRenderHost
         }
 
         _superResolutionReported = dispatches;
-        return $" pssr=[dispatches={dispatches} skipped={SuperResolutionRefusals} {_superResolution?.Report()}]";
+        return $" pssr=[dispatches={dispatches} skipped={SuperResolutionRefusals} {_superResolution?.Report()}]" + TakeInterpolationReport();
     }
 
     private void DisposeSuperResolution()
     {
+        DisposeInterpolation();
         _superResolution?.Dispose();
         _superResolution = null;
     }

@@ -1098,7 +1098,7 @@ internal sealed partial class MetalRenderHost
     // The command buffer, the pass and the stages the sealed draw was bound in still stand.
     private bool DrawStands(ReplayCapture capture, out ReplayMiss miss)
     {
-        if (_commandBuffer == 0 || capture.Serial != _submissionSerial)
+        if (_commandBuffer.IsNull || capture.Serial != _submissionSerial)
         {
             miss = ReplayMiss.Serial;
             return false;
@@ -1206,7 +1206,7 @@ internal sealed partial class MetalRenderHost
             return MissDispatch(ReplayMiss.Table);
         }
 
-        if (_commandBuffer == 0 || capture.Serial != _submissionSerial)
+        if (_commandBuffer.IsNull || capture.Serial != _submissionSerial)
         {
             return MissDispatch(ReplayMiss.Serial);
         }

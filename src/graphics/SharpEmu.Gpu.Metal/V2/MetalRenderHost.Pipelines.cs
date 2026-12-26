@@ -50,13 +50,11 @@ internal sealed partial class MetalRenderHost
         // mesh function; the draw then launches threadgroups instead of vertices.
         public Gen5MslMeshInfo? Mesh;
 
-        // Set for a rectangle list: the pipeline state per control-point index type
-        // (none, 16-bit, 32-bit; the indexed ones are built when a draw first uses them,
-        // RectangleState), and the stride of each vertex buffer the patch control
-        // points step through (zero for a per-instance or constant one), which a draw
-        // with a vertex offset rebinds at that offset.
-        public nint[]? RectangleStates;
-        public uint[]? RectangleVertexStrides;
+        // Set for a rectangle list, drawn through its program's rectangle-list form (DrawRectangles).
+        public bool RectangleList;
+
+        // Set for a domain program, drawn as patches through Metal's tessellator (DrawPatches).
+        public bool Tessellated;
 
         // Set when the vertex program picks a viewport per primitive; the draw then
         // fills every viewport slot rather than only the first.
@@ -132,11 +130,12 @@ internal sealed partial class MetalRenderHost
         public long PrewarmWaitTicks;
         public bool Contended;
 
-        // The post-tessellation forms rectangle-list pipelines draw through, one per set of
-        // user locations the pixel program reads flat (Gen5MslRectangleList.FlatLocations:
-        // those outputs take the guest rectangle's first vertex at every corner), each built
-        // the first time a pipeline with that pixel interface uses this vertex program.
-        public Dictionary<uint, RectangleForm>? RectangleForms;
+        // The forms rectangle-list pipelines draw through, one per set of user locations the
+        // pixel program reads flat (Gen5MslRectangleList.FlatLocations: those outputs take the
+        // guest rectangle's first vertex at every corner) and vertex layout (the form fetches the
+        // attributes itself), each built the first time a pipeline with that pixel interface and
+        // layout uses this vertex program.
+        public Dictionary<(uint FlatLocations, string Layout), RectangleForm>? RectangleForms;
 
         // The user locations this pixel program reads flat, read from its source the first
         // time a rectangle-list pipeline uses it.
@@ -154,13 +153,14 @@ internal sealed partial class MetalRenderHost
         public UInt128 PointSourceKey;
 
         // Whether this pixel program reads the primitive index, and the form of this mesh program that writes it
-        // (Gen5MslPrimitiveId), both made the first time a mesh pipeline needs them.
+        // (Gen5MslPrimitiveId), both made the first time a mesh or rectangle-list pipeline needs them.
         public bool? ReadsPrimitiveId;
         public PrimitiveIdForm? PrimitiveIdForm;
 
-        // The pixel function with its colour outputs moved (ColorRemap -> library and function),
-        // built the first time a subset join needs that remap of this program.
-        public Dictionary<(uint Remap, bool LodStatistics), (nint Library, nint Function, UInt128 ArchiveKey)>? RemappedFunctions;
+        // The pixel function with its colour outputs moved (ColorRemap -> library and function), built the first
+        // time a subset join needs that remap of this program, and the one that counts rectangles rather than the
+        // triangles they are drawn as (Gen5MslPrimitiveId).
+        public Dictionary<(uint Remap, bool LodStatistics, bool Rectangles), (nint Library, nint Function, UInt128 ArchiveKey)>? RemappedFunctions;
 
         // The functions specialized with buffer words for variant pipelines, made on the
         // variant builder the first time a variant needs them (RetainSpecializedFunction),
@@ -448,21 +448,22 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    private RectangleForm RequireRectangleForm(MetalShaderModule module, uint flatLocations)
+    private RectangleForm RequireRectangleForm(MetalShaderModule module, uint flatLocations, Gen5MslVertexAttribute[] attributes)
     {
+        var form = (flatLocations, DescribeVertexAttributes(attributes));
         lock (module)
         {
-            if (module.RectangleForms?.TryGetValue(flatLocations, out var existing) == true)
+            if (module.RectangleForms?.TryGetValue(form, out var existing) == true)
             {
                 return existing;
             }
 
             var shader = module.Compiled.AcquireShader();
             var library = CompileLibrary(
-                Gen5MslRectangleList.BuildSource(shader, flatLocations), module.Hash, usesPerVertexInputs: false, prewarmable: true,
+                Gen5MslRectangleList.BuildSource(shader, flatLocations, attributes), module.Hash, usesPerVertexInputs: false, prewarmable: true,
                 out var archiveKey, out var sourceKey, out _);
-            // The post-tessellation form carries the program's declarations: its buffer words
-            // stay generic (MetalRenderHost.BufferWordVariants).
+            // The form carries the program's declarations: its buffer words stay generic
+            // (MetalRenderHost.BufferWordVariants).
             var function = NewTranslatedFunction(
                 library, Gen5MslRectangleList.EntryPoint, null, BufferWordConstantsOf(shader), [], out var error);
             if (function == 0)
@@ -473,11 +474,37 @@ internal sealed partial class MetalRenderHost
                     $" flat=0x{flatLocations:X8}" + (error != 0 ? $" {MetalNative.DescribeError(error)}." : "."));
             }
 
-            var form = new RectangleForm(library, function, archiveKey, sourceKey);
-            (module.RectangleForms ??= []).Add(flatLocations, form);
-            return form;
+            var made = new RectangleForm(library, function, archiveKey, sourceKey);
+            (module.RectangleForms ??= []).Add(form, made);
+            return made;
         }
     }
+
+    // What a rectangle-list form's vertex fetch is written for: the attributes a vertex descriptor would hold.
+    private static Gen5MslVertexAttribute[] RectangleVertexAttributes(GraphicsPipelineDescription description)
+    {
+        var vertexInput = description.VertexInput;
+        var attributes = new List<Gen5MslVertexAttribute>((int)vertexInput.AttributeCount);
+        for (var index = 0; index < vertexInput.AttributeCount; index++)
+        {
+            var binding = vertexInput.Attributes[index].Binding;
+            if (binding < MaxVertexBufferSlots)
+            {
+                attributes.Add(new Gen5MslVertexAttribute(
+                    (uint)index, (uint)VertexFormatOf(description, index, out _), vertexInput.Attributes[index].Offset,
+                    (uint)VertexBufferSlotBase + binding, vertexInput.Bindings[(int)binding].Stride,
+                    vertexInput.Bindings[(int)binding].Instance));
+            }
+        }
+
+        return [.. attributes];
+    }
+
+    private static string DescribeVertexAttributes(Gen5MslVertexAttribute[] attributes) => string.Join(' ', attributes.Select(
+        static attribute => string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"a{attribute.Location}:fmt={attribute.Format}:off={attribute.Offset}:buf={attribute.BufferSlot}") +
+            string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $":stride={attribute.Stride}{(attribute.PerInstance ? ":instance" : string.Empty)}")));
 
     private void ReleaseRectangleForms(MetalShaderModule module)
     {
@@ -959,7 +986,7 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    /// <summary>A rectangle list draws one patch per rectangle, so its count is needed up
+    /// <summary>A rectangle list draws two triangles per rectangle, so its count is needed up
     /// front; see <see cref="DrawRectangles"/>. An indexed one whose counts the GPU writes
     /// is built in the pass instead (<see cref="TakesIndirectIndexedRectangleListArguments"/>).</summary>
     public bool TakesIndirectRectangleListArguments => false;
@@ -1086,9 +1113,7 @@ internal sealed partial class MetalRenderHost
     private static Gen5MslMeshInfo? MeshOf(MetalShaderModule vertexModule) =>
         vertexModule.Shader.Stage == Gen5MslStage.Mesh ? vertexModule.Shader.MeshInfo : null;
 
-    // A rectangle list draws through the program's post-tessellation form (see
-    // Gen5MslRectangleList); the index type of its control points is part of the
-    // pipeline state, so one state is built for each kind of draw.
+    // A rectangle list draws through the program's rectangle-list form (see Gen5MslRectangleList).
     private static bool IsRectangleList(GraphicsPipelineDescription description, Gen5MslMeshInfo? mesh) =>
         mesh is null && description.StaticParameters.Topology == GpuPrimitiveTopology.PatchList;
 
@@ -1126,9 +1151,8 @@ internal sealed partial class MetalRenderHost
         var mesh = MeshOf(vertexModule);
         var rectangleList = IsRectangleList(description, mesh);
         var state = CreateRenderPipelineState(
-            description, vertexModule, pixelModule, mesh, rectangleList, Mtl.ControlPointIndexTypeNone, out var vertexLayout);
-        nint[]? rectangleStates = rectangleList ? [state, 0, 0] : null;
-        return new MetalPipelineCompiler.Result(state, rectangleStates, vertexLayout, ReleaseState);
+            description, vertexModule, pixelModule, mesh, rectangleList, out var vertexLayout);
+        return new MetalPipelineCompiler.Result(state, vertexLayout, ReleaseState);
     }
 
     // PA_SU_SC_MODE_CNTL's polygon mode (the shared key's PolygonMode, upstream 458c18e18): line mode draws triangle
@@ -1189,7 +1213,7 @@ internal sealed partial class MetalRenderHost
             Winding = parameters.FrontFaceClockwise ? Mtl.WindingClockwise : Mtl.WindingCounterClockwise,
             DepthClipMode = parameters.DepthClipEnable ? Mtl.DepthClipModeClip : Mtl.DepthClipModeClamp,
             FillMode = FillModeOf(parameters.PolygonMode),
-            Rewrite = PrimitiveRewriteOf(parameters, mesh is not null || compiled.RectangleStates is not null,
+            Rewrite = PrimitiveRewriteOf(parameters, mesh is not null || rectangleList,
                 PipelineStaticParameters.ProvokingVertexLastOf(parameters) && PixelReadsVertexOrder(pixelModule)),
             PointForm = UsesPointForm(description, vertexModule, mesh, rectangleList),
             Topology = parameters.Topology,
@@ -1197,8 +1221,8 @@ internal sealed partial class MetalRenderHost
             HasDepth = depthFormatOf(description) != MtlFormat.Invalid,
             HasStencil = description.Rendering.StencilFormat != GpuFormat.Undefined,
             Mesh = mesh,
-            RectangleStates = compiled.RectangleStates,
-            RectangleVertexStrides = rectangleList ? RectangleVertexStrides(description.VertexInput) : null,
+            RectangleList = rectangleList,
+            Tessellated = vertexModule.Shader.Tessellation is { Role: Gen5TessellationRole.Domain },
             WritesViewportIndex = vertexModule.Shader.WritesViewportIndex,
             ConstantPositions = mesh is null ? vertexModule.Shader.ConstantPositions : null,
             FetchedPosition = mesh is null ? vertexModule.Shader.FetchedPosition : null,
@@ -1258,7 +1282,6 @@ internal sealed partial class MetalRenderHost
         MetalShaderModule? pixelModule,
         Gen5MslMeshInfo? mesh,
         bool rectangleList,
-        nuint controlPointIndexType,
         out string? vertexLayout,
         BufferWordPipeline? bufferWords = null)
     {
@@ -1276,7 +1299,14 @@ internal sealed partial class MetalRenderHost
         MetalPipelineStateKey? buildingKey = null;
         vertexLayout = null;
         var pointForm = UsesPointForm(description, vertexModule, mesh, rectangleList);
-        var rectangleForm = rectangleList ? RequireRectangleForm(vertexModule, RectangleFlatLocationsOf(pixelModule)) : null;
+        RectangleForm? rectangleForm = null;
+        if (rectangleList)
+        {
+            var attributes = RectangleVertexAttributes(description);
+            vertexLayout = MetalV2Diagnostics.ReportVertexLayout ? DescribeVertexAttributes(attributes) : null;
+            rectangleForm = RequireRectangleForm(vertexModule, RectangleFlatLocationsOf(pixelModule), attributes);
+        }
+
         var primitiveIdForm = UsesPrimitiveIdForm(mesh, pixelModule) ? RequirePrimitiveIdForm(vertexModule, mesh!) : null;
         try
         {
@@ -1291,21 +1321,7 @@ internal sealed partial class MetalRenderHost
                     : vertexModule.Function);
                 MetalV2Native.SendVoidValue(
                     descriptor, MetalNative.Selector("setRasterSampleCount:"), Math.Max(parameters.Samples, 1));
-                if (rectangleList)
-                {
-                    // Every patch is one rectangle tessellated at factor 1: the four corners as
-                    // two triangles. Counter-clockwise output keeps the guest triangle's facing,
-                    // since corners (0,0), (1,0) and (0,1) are its three vertices in order.
-                    MetalV2Native.SendVoidValue(
-                        descriptor, MetalNative.Selector("setTessellationFactorStepFunction:"), Mtl.TessellationFactorStepFunctionConstant);
-                    MetalV2Native.SendVoidValue(
-                        descriptor, MetalNative.Selector("setTessellationPartitionMode:"), Mtl.TessellationPartitionModeInteger);
-                    MetalV2Native.SendVoidValue(
-                        descriptor, MetalNative.Selector("setTessellationOutputWindingOrder:"), (nuint)Mtl.WindingCounterClockwise);
-                    MetalV2Native.SendVoidValue(
-                        descriptor, MetalNative.Selector("setTessellationControlPointIndexType:"), controlPointIndexType);
-                }
-                else if (vertexModule.Shader.Tessellation is { Role: Gen5TessellationRole.Domain } tessellation)
+                if (vertexModule.Shader.Tessellation is { Role: Gen5TessellationRole.Domain } tessellation)
                 {
                     SetTessellatorState(descriptor, tessellation);
                 }
@@ -1349,9 +1365,10 @@ internal sealed partial class MetalRenderHost
                     // Made with the counters in or out as PixelFunctionOf chooses them.
                     pixelFunction = bufferWords.PixelFunction;
                 }
-                else if (description.ColorRemap != 0)
+                else if (description.ColorRemap != 0 || (rectangleList && ReadsPrimitiveId(pixelModule)))
                 {
-                    (pixelFunction, pixelLibraryKey) = RequireRemappedPixelFunction(pixelModule, description.ColorRemap, description.LodStatistics);
+                    (pixelFunction, pixelLibraryKey) = RequireRemappedPixelFunction(
+                        pixelModule, description.ColorRemap, description.LodStatistics, rectangleList && ReadsPrimitiveId(pixelModule));
                 }
                 else
                 {
@@ -1430,10 +1447,11 @@ internal sealed partial class MetalRenderHost
                     descriptor, MetalNative.Selector("setStencilAttachmentPixelFormat:"), (nuint)stencilFormat);
             }
 
-            // A domain program fetches no vertices: its inputs are the tessellator's coordinates.
-            if (mesh is null && description.VertexInput.AttributeCount != 0 && vertexModule.Shader.Tessellation is null)
+            // A domain program fetches no vertices: its inputs are the tessellator's coordinates. A rectangle-list
+            // form fetches its own.
+            if (mesh is null && !rectangleList && description.VertexInput.AttributeCount != 0 && vertexModule.Shader.Tessellation is null)
             {
-                var vertexDescriptor = CreateVertexDescriptor(description, rectangleList, out vertexLayout);
+                var vertexDescriptor = CreateVertexDescriptor(description, out vertexLayout);
                 MetalNative.SendVoid(descriptor, MetalNative.Selector("setVertexDescriptor:"), vertexDescriptor);
                 MetalNative.SendVoid(vertexDescriptor, SelRelease);
             }
@@ -1449,7 +1467,6 @@ internal sealed partial class MetalRenderHost
                     pixelModule?.SourceKey,
                     vertexModule.Shader.WritesLayer || vertexModule.Shader.WritesViewportIndex,
                     rectangleList,
-                    controlPointIndexType,
                     description.LodStatistics && pixelModule is { Shader.UsesMipStatisticsConstant: true },
                     bufferWords?.Values,
                     bufferWords?.VertexCount ?? 0);
@@ -1581,30 +1598,6 @@ internal sealed partial class MetalRenderHost
     // restart, stencil operations) still build the same descriptor, and so share one state.
     private readonly MetalSharedHandleTable<MetalPipelineStateKey> _states = new();
 
-    // The state of a rectangle-list pipeline for an index type of its control points
-    // (0 = non-indexed, 1 = 16-bit, 2 = 32-bit), made by the first draw that needs it. On the
-    // GPU worker, the only thread that draws with or releases a pipeline's states.
-    private nint RectangleState(MetalPipelineEntry entry, int variant)
-    {
-        var states = entry.RectangleStates!;
-        if (states[variant] != 0)
-        {
-            return states[variant];
-        }
-
-        var description = entry.GraphicsDescription ??
-            throw Fatal($"A rectangle-list pipeline has no description to build its indexed state from: pipeline={entry.Id}.");
-        var vertexModule = RequireModule(description.VertexProgram);
-        var pixelModule = description.PixelStage is not null && description.PixelProgram.IsValid
-            ? RequireModule(description.PixelProgram)
-            : null;
-        var state = CreateRenderPipelineState(
-            description, vertexModule, pixelModule, entry.Mesh, true,
-            variant == 2 ? Mtl.ControlPointIndexTypeUInt32 : Mtl.ControlPointIndexTypeUInt16, out _);
-        states[variant] = state;
-        return state;
-    }
-
     // One owner of a shared pipeline state lets go; the state goes with the last.
     private void ReleaseState(nint state)
     {
@@ -1627,7 +1620,6 @@ internal sealed partial class MetalRenderHost
         UInt128? pixelSource,
         bool layered,
         bool rectangleList,
-        nuint controlPointIndexType,
         bool lodStatistics = false,
         uint[]? bufferWords = null,
         int vertexBufferWords = 0)
@@ -1648,7 +1640,6 @@ internal sealed partial class MetalRenderHost
 
         key
             .Add(rectangleList)
-            .Add(rectangleList ? controlPointIndexType : 0)
             .Add(Math.Max(parameters.Samples, 1))
             .Add(layered ? (DrawsPoints(parameters) ? 1u : MetalV2Formats.TopologyClass(parameters.Topology)) : ulong.MaxValue)
             .Add(parameters.AlphaToCoverageEnable)
@@ -1730,17 +1721,6 @@ internal sealed partial class MetalRenderHost
         MtlFormat.Rgba8Uint or MtlFormat.Rgba8Sint or MtlFormat.Rgba16Uint or MtlFormat.Rgba16Sint or
         MtlFormat.Rgba32Uint or MtlFormat.Rgba32Sint or MtlFormat.Rgb10A2Uint;
 
-    private static uint[] RectangleVertexStrides(PipelineVertexInputState vertexInput)
-    {
-        var strides = new uint[Math.Min((int)vertexInput.BindingCount, MaxVertexBufferSlots)];
-        for (var binding = 0; binding < strides.Length; binding++)
-        {
-            strides[binding] = vertexInput.Bindings[binding].Instance ? 0 : vertexInput.Bindings[binding].Stride;
-        }
-
-        return strides;
-    }
-
     // The Metal format of one vertex attribute, narrowed to the components the program fetches.
     private static MtlVertexFormat VertexFormatOf(GraphicsPipelineDescription description, int index, out uint usedComponents)
     {
@@ -1752,10 +1732,8 @@ internal sealed partial class MetalRenderHost
         return MetalV2Formats.VertexFormat(resource.Descriptor, usedComponents);
     }
 
-    // The vertex descriptor: one attribute per fetch, one layout per guest buffer. A
-    // rectangle list steps its per-vertex buffers per patch control point, which is what
-    // hands each corner of the post-tessellation function all three guest vertices.
-    private nint CreateVertexDescriptor(GraphicsPipelineDescription description, bool rectangleList, out string? layoutReport)
+    // The vertex descriptor: one attribute per fetch, one layout per guest buffer.
+    private nint CreateVertexDescriptor(GraphicsPipelineDescription description, out string? layoutReport)
     {
         var report = MetalV2Diagnostics.ReportVertexLayout ? new System.Text.StringBuilder() : null;
         var descriptor = MetalNative.Send(
@@ -1782,8 +1760,7 @@ internal sealed partial class MetalRenderHost
                 MetalNative.Selector("setStepFunction:"),
                 (nuint)(stride == 0
                     ? 0
-                    : vertexInput.Bindings[binding].Instance ? Mtl.StepFunctionPerInstance
-                    : rectangleList ? Mtl.StepFunctionPerPatchControlPoint : Mtl.StepFunctionPerVertex));
+                    : vertexInput.Bindings[binding].Instance ? Mtl.StepFunctionPerInstance : Mtl.StepFunctionPerVertex));
             if (stride == 0)
             {
                 MetalV2Native.SendVoidValue(layout, MetalNative.Selector("setStepRate:"), 0);
@@ -2879,15 +2856,6 @@ internal sealed partial class MetalRenderHost
             if (entry.State != 0)
             {
                 ReleaseState(entry.State);
-            }
-
-            // The first rectangle state is entry.State itself.
-            for (var index = 1; index < (entry.RectangleStates?.Length ?? 0); index++)
-            {
-                if (entry.RectangleStates![index] != 0)
-                {
-                    ReleaseState(entry.RectangleStates[index]);
-                }
             }
         }
 

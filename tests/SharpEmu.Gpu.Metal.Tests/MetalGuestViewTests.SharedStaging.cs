@@ -222,7 +222,7 @@ public sealed unsafe partial class MetalGuestViewTests
         // The next command buffer waits for a gate ahead of everything it runs.
         var gate = MetalNative.Send(Device.Value, MetalNative.Selector("newSharedEvent"));
         var context = ((IMetalImageCacheOwner)host).BeginTransfer(MetalTransferCause.GuestCopy);
-        MetalV2Native.SendEventValue(context.CommandBuffer, MetalNative.Selector("encodeWaitForEvent:value:"), gate, 1);
+        context.CommandBuffer.WaitForEvent(gate, 1);
         host.ArmStagedStoresForTest();
         host.FlushCommandBuffer();
 
@@ -300,7 +300,7 @@ public sealed unsafe partial class MetalGuestViewTests
         try
         {
             var context = ((IMetalImageCacheOwner)host).BeginTransfer(MetalTransferCause.GuestCopy);
-            MetalV2Native.SendEventValue(context.CommandBuffer, MetalNative.Selector("encodeWaitForEvent:value:"), gate, 1);
+            context.CommandBuffer.WaitForEvent(gate, 1);
             host.CopyGuestMemory(address, backing.Base + (70 * piece), 4096, allowHost: false);
             var written = host.SubmissionSerial;
             host.FlushCommandBuffer();
@@ -418,12 +418,11 @@ public sealed unsafe partial class MetalGuestViewTests
     {
         var pipeline = Kernel(FinishNodes, "finish");
         var encoder = host.EnsureComputeEncoder();
-        MetalNative.SendVoid(encoder, MetalNative.Selector("setComputePipelineState:"), pipeline);
-        var setBuffer = MetalNative.Selector("setBuffer:offset:atIndex:");
-        MetalNative.SendSetBuffer(encoder, setBuffer, nodes.Buffer, (nuint)nodes.Offset, 0);
-        MetalNative.SendSetBuffer(encoder, setBuffer, counts.Buffer, (nuint)counts.Offset, 1);
-        MetalNative.SendSetBytes(encoder, MetalNative.Selector("setBytes:length:atIndex:"), (nint)(&count), sizeof(uint), 2);
-        MetalNative.SendDispatch(encoder, MetalNative.Selector("dispatchThreadgroups:threadsPerThreadgroup:"),
+        encoder.SetComputePipelineState(pipeline);
+        encoder.SetBuffer(MetalStage.Compute, nodes.Buffer, (nuint)nodes.Offset, 0);
+        encoder.SetBuffer(MetalStage.Compute, counts.Buffer, (nuint)counts.Offset, 1);
+        encoder.SetBytes(MetalStage.Compute, (nint)(&count), sizeof(uint), 2);
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = (count + 63) / 64, Height = 1, Depth = 1 }, new MtlSize { Width = 64, Height = 1, Depth = 1 });
         MetalNative.SendVoid(pipeline, SelRelease);
     }

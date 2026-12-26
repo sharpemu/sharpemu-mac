@@ -57,7 +57,7 @@ internal sealed partial class MetalRenderHost
     /// </summary>
     private bool TryJoinDepthOnly(in RenderingState state, MetalPipelineEntry? upcoming)
     {
-        if (!MetalV2Diagnostics.JoinDepthOnlyDraws || upcoming is null || !_renderingActive || _renderEncoder == 0)
+        if (!MetalV2Diagnostics.JoinDepthOnlyDraws || upcoming is null || !_renderingActive || _renderEncoder.IsNull)
         {
             return false;
         }
@@ -81,7 +81,7 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
-        if (upcoming.Mesh is not null || upcoming.RectangleStates is not null ||
+        if (upcoming.Mesh is not null || upcoming.RectangleList ||
             upcoming.GraphicsDescription is not { } description || description.Rendering.ColorCount != 0 ||
             description.StaticParameters.Samples != open.Samples)
         {

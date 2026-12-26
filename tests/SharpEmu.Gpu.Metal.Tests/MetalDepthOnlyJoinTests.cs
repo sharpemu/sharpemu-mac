@@ -313,7 +313,7 @@ public sealed unsafe class MetalDepthOnlyJoinTests(ITestOutputHelper output)
 
     private sealed class Rig : IDisposable
     {
-        private readonly nint _queue;
+        private readonly MetalQueue _queue;
         private readonly AddressSpace _space = new();
         private readonly PageGuard _pages;
         private readonly Backing _backing = new();
@@ -321,7 +321,7 @@ public sealed unsafe class MetalDepthOnlyJoinTests(ITestOutputHelper output)
 
         public Rig(nint device)
         {
-            _queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+            _queue = MetalQueue.Create(device);
             _pages = new PageGuard(_space);
             Host = new MetalRenderHost(device, _queue, _backing, _backing, _pages, new MetalGpuWorkerRelay(static () => { }));
             var descriptor = MetalNative.SendTextureDescriptor(
@@ -514,7 +514,7 @@ public sealed unsafe class MetalDepthOnlyJoinTests(ITestOutputHelper output)
             MetalNative.SendVoid(_depth, MetalNative.Selector("release"));
             _pages.Dispose();
             _backing.Dispose();
-            MetalNative.SendVoid(_queue, MetalNative.Selector("release"));
+            _queue.Release();
         }
     }
 

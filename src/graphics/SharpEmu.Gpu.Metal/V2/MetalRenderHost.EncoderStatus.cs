@@ -10,20 +10,18 @@ namespace SharpEmu.Gpu.Metal.V2;
 // every pipeline bind leaves a debug signpost naming its shaders (with
 // SHARPEMU_METAL_V2_PROFILE_SHADERS=1, the vertex and pixel hashes; otherwise the vertex or compute
 // one), so a submission that faults or hangs names the encoders that did not complete and the
-// pipelines they ran. SHARPEMU_METAL_V2_ENCODER_STATUS=split also ends the compute encoder after every dispatch, so the
-// encoder a GPU page fault names holds one dispatch: the faulting program (diagnostic; it changes scheduling).
+// pipelines they ran. Metal 4 reports no such thing, so MetalQueue uses the classic API with it.
+// SHARPEMU_METAL_V2_ENCODER_STATUS=split also ends the compute encoder after every dispatch, so the encoder a GPU page
+// fault names holds one dispatch: the faulting program (diagnostic; it changes scheduling).
 internal sealed partial class MetalRenderHost
 {
-    private static readonly bool EncoderStatusEnabled =
+    internal static readonly bool EncoderStatusEnabled =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_ENCODER_STATUS") is "1" or "split";
 
     private static readonly bool EncoderStatusSplit =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_ENCODER_STATUS") == "split";
 
     private const nuint ErrorOptionEncoderExecutionStatus = 1;
-    private static readonly nint SelCommandBufferWithDescriptor = MetalNative.Selector("commandBufferWithDescriptor:");
-    private static readonly nint SelInsertDebugSignpost = MetalNative.Selector("insertDebugSignpost:");
-    private static readonly nint SelEncoderSetLabel = MetalNative.Selector("setLabel:");
     private static readonly Lazy<nint> EncoderStatusDescriptor = new(() =>
     {
         var descriptor = MetalNative.Send(MetalNative.Class("MTLCommandBufferDescriptor"), MetalNative.Selector("new"));
@@ -33,9 +31,9 @@ internal sealed partial class MetalRenderHost
 
     private static long _labelledEncoders;
 
-    private static void LabelEncoder(nint encoder, string kind)
+    private static void LabelEncoder(MetalEncoder encoder, string kind)
     {
-        if (!EncoderStatusEnabled || encoder == 0)
+        if (!EncoderStatusEnabled || encoder.IsNull)
         {
             return;
         }
@@ -43,8 +41,7 @@ internal sealed partial class MetalRenderHost
         var pool = MetalNative.objc_autoreleasePoolPush();
         try
         {
-            MetalNative.SendVoid(encoder, SelEncoderSetLabel,
-                MetalNative.NsString($"{kind}#{Interlocked.Increment(ref _labelledEncoders)}"));
+            encoder.SetLabel(MetalNative.NsString($"{kind}#{Interlocked.Increment(ref _labelledEncoders)}"));
         }
         finally
         {
@@ -52,9 +49,9 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    private static void SignpostPipeline(nint encoder, MetalPipelineEntry entry)
+    private static void SignpostPipeline(MetalEncoder encoder, MetalPipelineEntry entry)
     {
-        if (!EncoderStatusEnabled || encoder == 0)
+        if (!EncoderStatusEnabled || encoder.IsNull)
         {
             return;
         }
@@ -63,7 +60,7 @@ internal sealed partial class MetalRenderHost
         try
         {
             var text = entry.Profile ?? $"{(entry.Graphics ? "vs" : "cs")}=0x{entry.VertexHash:X16}";
-            MetalNative.SendVoid(encoder, SelInsertDebugSignpost, MetalNative.NsString(text));
+            encoder.InsertDebugSignpost(MetalNative.NsString(text));
         }
         finally
         {

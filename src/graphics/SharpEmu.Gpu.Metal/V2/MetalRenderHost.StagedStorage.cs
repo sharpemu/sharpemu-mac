@@ -98,7 +98,7 @@ internal sealed partial class MetalRenderHost
 
         // The GPU copy is a transfer, which ends an open render pass; the CPU staging only ever
         // did when the GPU still had to write the bytes, so with a pass open it still does.
-        if (written && size >= WholeGatherMinBytes && (_renderEncoder == 0 || PendingSerialHinted(address, size) != 0) &&
+        if (written && size >= WholeGatherMinBytes && (_renderEncoder.IsNull || PendingSerialHinted(address, size) != 0) &&
             StageWrittenOnGpu(address, size) is { IsValid: true } gpuStaged)
         {
             return gpuStaged;
@@ -134,7 +134,7 @@ internal sealed partial class MetalRenderHost
                 context.ProfileEncoded($"stage storage bytes=0x{staging.Size:X}");
             }
         }
-        else if (SnapshotsOnGpu(_renderEncoder != 0, _computeEncoder != 0, staging.Size))
+        else if (SnapshotsOnGpu(!_renderEncoder.IsNull, !_computeEncoder.IsNull, staging.Size))
         {
             pristine = _guestMemory.Allocate(staging.Size, 256, out _);
             SnapshotOnGpu(staging, pristine, null);
@@ -479,7 +479,7 @@ internal sealed partial class MetalRenderHost
         }
         else if (entry.Pristine.IsValid)
         {
-            if (SnapshotsOnGpu(_renderEncoder != 0, _computeEncoder != 0, size))
+            if (SnapshotsOnGpu(!_renderEncoder.IsNull, !_computeEncoder.IsNull, size))
             {
                 SnapshotOnGpu(entry.Staging, entry.Pristine, entry);
             }

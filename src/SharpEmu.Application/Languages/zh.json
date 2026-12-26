@@ -221,6 +221,8 @@
   "Options.Console.Model.Desc": "PS5 会像在标准主机上一样运行每款游戏。PS5 Pro 会向游戏报告为 PS5 Pro，支持的游戏会开启 PSSR 等 Pro 功能。下次启动游戏时生效。",
   "Options.Console.Model.Ps5": "PS5",
   "Options.Console.Model.Ps5Pro": "PS5 Pro",
+  "Options.Pssr.Interpolation.Label": "插帧",
+  "Options.Pssr.Interpolation.Desc": "MetalFX 在游戏的每两帧之间显示一帧生成的画面。运动看起来更流畅，但每个真实帧会晚半帧显示。仅在游戏正在放大画面、且显示器刷新速度高于游戏帧率时有效。从下次启动游戏起生效。",
   "Options.Pssr.Quality.Label": "画质（PS5 模式）",
   "Options.Pssr.Quality.Desc": "“质量”以显示器分辨率的三分之二渲染，显卡负担更小。DLAA 以完整分辨率渲染，画面最佳。下次启动游戏时生效。",
   "Options.Pssr.Quality.Desc.Mac": "“质量”以显示器分辨率的三分之二渲染，显卡负担更小。“完整分辨率”仅用 MetalFX 平滑边缘，画面最佳。下次启动游戏时生效。",

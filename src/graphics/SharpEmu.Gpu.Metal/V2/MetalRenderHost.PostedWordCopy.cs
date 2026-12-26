@@ -228,7 +228,7 @@ internal sealed partial class MetalRenderHost
     // to land, every submission complete, and no recorded write or GPU-modified image over them. Reads by recorded work
     // are not tracked on this host, so only an idle GPU proves it.
     private bool NoGpuWorkCanTouch(ulong address, ulong size) =>
-        _commandBuffer == 0 && _deferredLabelCopies.Count == 0 && _computeEncoder == 0 && _renderEncoder == 0 &&
+        _commandBuffer.IsNull && _deferredLabelCopies.Count == 0 && _computeEncoder.IsNull && _renderEncoder.IsNull &&
         CompletedSerial >= Volatile.Read(ref _submittedSerial) &&
         CanWriteGuestOnHost(address, size);
 

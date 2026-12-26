@@ -38,10 +38,6 @@ public sealed unsafe partial class MetalSingleCopyTests(ITestOutputHelper output
     // Backing offset 1 MiB: its own granule window, with room beside it in that window.
     private const ulong ImageOffset = Mib;
 
-    private static readonly nint SelBlit = MetalNative.Selector("blitCommandEncoder");
-    private static readonly nint SelEnd = MetalNative.Selector("endEncoding");
-    private static readonly nint SelCopy =
-        MetalNative.Selector("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:");
 
     private sealed class AddressSpace : IGuestAddressSpace
     {
@@ -80,6 +76,8 @@ public sealed unsafe partial class MetalSingleCopyTests(ITestOutputHelper output
     private sealed class Owner(MetalTransferHarness harness) : IMetalImageCacheOwner
     {
         public nint Device => harness.Device;
+
+        public bool UsesMetal4 => harness.UsesMetal4;
         public ulong CurrentSerial => harness.SubmissionSerial;
         public ulong CompletedSerial => harness.CompletedSerial;
         public bool IsCompletionThread => false;
@@ -291,9 +289,9 @@ public sealed unsafe partial class MetalSingleCopyTests(ITestOutputHelper output
 
     private static void Copy(MetalTransferHarness harness, nint source, ulong sourceOffset, nint destination, ulong size)
     {
-        var blit = MetalNative.Send(harness.CommandBuffer, SelBlit);
-        MetalNative.SendCopyBuffer(blit, SelCopy, source, (nuint)sourceOffset, destination, 0, (nuint)size);
-        MetalNative.SendVoid(blit, SelEnd);
+        var blit = harness.CommandBuffer.BlitEncoder();
+        blit.CopyBuffer(source, (nuint)sourceOffset, destination, 0, (nuint)size);
+        blit.EndEncoding();
     }
 
     private static long Field(string describe, string name)

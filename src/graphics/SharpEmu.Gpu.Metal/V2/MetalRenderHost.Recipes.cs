@@ -200,7 +200,7 @@ internal sealed partial class MetalRenderHost
     private DrawRecipes.Refusal ConfirmRecipe(KeptDraw kept)
     {
         RecipeProbe?.Invoke();
-        if (_commandBuffer == 0 || !_renderingActive)
+        if (_commandBuffer.IsNull || !_renderingActive)
         {
             return DrawRecipes.Refusal.Rendering;
         }

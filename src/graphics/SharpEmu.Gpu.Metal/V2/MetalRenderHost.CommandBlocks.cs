@@ -70,7 +70,7 @@ internal sealed partial class MetalRenderHost
     private void LeaveSubmission(ulong submissionId)
     {
         CheckCommandBlocks();
-        if (_commandBlocks.Leave(GraphicsQueue, submissionId, _commandBuffer != 0 ? _submissionSerial : _previousSerial))
+        if (_commandBlocks.Leave(GraphicsQueue, submissionId, !_commandBuffer.IsNull ? _submissionSerial : _previousSerial))
         {
             _gpuWrites.ForgetApart();
         }

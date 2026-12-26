@@ -13,8 +13,6 @@ namespace SharpEmu.Gpu.Metal.V2;
 // a guest fill or clear packet turns into.
 internal sealed partial class MetalRenderHost
 {
-    private static readonly nint SelCopyTextureSlice = MetalNative.Selector(
-        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:");
 
     public ResourceSlotIdentifier FindImage(ref ImageRequest request, bool exactFormat)
     {
@@ -434,9 +432,7 @@ internal sealed partial class MetalRenderHost
         var context = ((IMetalImageCacheOwner)this).BeginTransfer(
             MetalTransferCause.ImageCopy, source.Texture, destination.Texture);
         destination.NoteContentChanged();
-        var descriptor = MetalNative.Send(
-            MetalNative.Send(MetalNative.Class("MTLRenderPassDescriptor"), MetalNative.Selector("alloc")),
-            MetalNative.Selector("init"));
+        var descriptor = _queue.NewRenderPass();
         try
         {
             var colors = MetalNative.Send(descriptor, SelColorAttachments);
@@ -452,16 +448,16 @@ internal sealed partial class MetalRenderHost
             MetalV2Native.SendVoidValue(attachment, volume ? SelSetResolveDepthPlane : SelSetResolveSlice, destinationLayer);
             MetalV2Native.SendVoidValue(descriptor, SelSetRenderTargetWidth, width);
             MetalV2Native.SendVoidValue(descriptor, SelSetRenderTargetHeight, height);
-            var encoder = MetalNative.Send(context.CommandBuffer, SelRenderEncoder, descriptor);
+            var encoder = context.CommandBuffer.RenderEncoder(descriptor);
             MetalMemoryTelemetry.RenderEncoders.Add();
-            if (encoder == 0)
+            if (encoder.IsNull)
             {
                 throw Fatal($"A Metal multisample resolve pass could not be encoded: {width}x{height} samples={source.Shape.SampleCount}.");
             }
 
             WaitForPreviousEncoder(encoder, render: true);
             UpdateEncoderFence(encoder, render: true);
-            MetalNative.SendVoid(encoder, SelEndEncoding);
+            encoder.EndEncoding();
         }
         finally
         {
@@ -514,9 +510,9 @@ internal sealed partial class MetalRenderHost
         destination.NoteContentChanged();
         var encoder = PassProfileEnabled
             ? PassProfileOpenEncoder(context.CommandBuffer, MetalProfiledEncoder.Blit, "ImageCopy")
-            : MetalNative.Send(context.CommandBuffer, SelBlitEncoder);
+            : context.CommandBuffer.BlitEncoder();
         MetalMemoryTelemetry.BlitEncoders.Add();
-        if (encoder == 0)
+        if (encoder.IsNull)
         {
             throw Fatal("A Metal blit encoder could not be created for an image copy.");
         }
@@ -528,9 +524,7 @@ internal sealed partial class MetalRenderHost
                 source, destination, in sourceRange, in destinationRange, in extent, out var size, out var sourceLevel, out var destinationLevel);
             for (var layer = 0u; layer < layers; layer++)
             {
-                MetalNative.SendCopyTextureSlice(
-                    encoder,
-                    SelCopyTextureSlice,
+                encoder.CopyTexture(
                     source.Texture,
                     sourceRange.BaseLayer + layer,
                     sourceLevel,
@@ -545,7 +539,7 @@ internal sealed partial class MetalRenderHost
         finally
         {
             UpdateEncoderFence(encoder, render: false);
-            MetalNative.SendVoid(encoder, SelEndEncoding);
+            encoder.EndEncoding();
         }
 
         if (context.WantsEncodedLabels)

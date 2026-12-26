@@ -205,6 +205,22 @@ public sealed partial class MetalIndirectMeshletTests
         scene.DrawAndExpect(Shared, 0, 2);
     }
 
+    // The program reads the index buffer as dwords; a guest's 16-bit one may start two bytes into one.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public void ShortIndicesThatStartInsideADwordNameTheirOwnVertices(int skipped)
+    {
+        if (!RequireDevice()) return;
+        using var scene = new Scene(Device.Value) { Index32 = false, SkippedIndexBytes = skipped, NamesIndexSource = false };
+        scene.WriteIndices(at: 0, fromColumn: 0, Columns);
+        scene.Name(first: 3, columns: 2);
+        scene.DrawAndExpect(Whole, 3, 2);
+        scene.Clear();
+        scene.DrawDirect(first: 5, columns: 1);
+        Assert.Equal([0, 0, 0, 0, 0, Whole, 0, 0], scene.ReadColumns());
+    }
+
     // More records than are remembered: each draw still covers what its record names, and they are learnt once they fit.
     [Fact]
     public void RecordsPastTheLimitAreRelearnt()
@@ -510,7 +526,13 @@ public sealed partial class MetalIndirectMeshletTests
 
         private ulong IndexBytes => Index32 ? 4UL : 2UL;
 
-        public ulong IndexAddress(int column) => Indices + ((ulong)column * IndicesPerColumn * IndexBytes);
+        /// <summary>Where in the guest's memory the index buffer starts, past a multiple of what it is mapped in.</summary>
+        public int SkippedIndexBytes { get; init; }
+
+        /// <summary>Whether draws say where the guest's indices are, without which no meshlets are built of them.</summary>
+        public bool NamesIndexSource { get; init; } = true;
+
+        public ulong IndexAddress(int column) => Indices + (ulong)SkippedIndexBytes + ((ulong)column * IndicesPerColumn * IndexBytes);
 
         public static uint[] ColumnIndices(int fromColumn, int columns)
         {
@@ -601,7 +623,11 @@ public sealed partial class MetalIndirectMeshletTests
             var size = (ulong)columns * IndicesPerColumn * IndexBytes;
             ((IRenderHost)host).BindIndexBuffer(
                 host.ObtainBuffer(IndexAddress(column), size, isWritten: false), Index32 ? GpuIndexType.Uint32 : GpuIndexType.Uint16);
-            ((IRenderHost)host).NoteIndexSource(IndexAddress(column), size);
+            if (NamesIndexSource)
+            {
+                ((IRenderHost)host).NoteIndexSource(IndexAddress(column), size);
+            }
+
             return size;
         }
 

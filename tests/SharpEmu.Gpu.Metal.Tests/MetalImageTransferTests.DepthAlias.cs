@@ -191,7 +191,7 @@ public sealed partial class MetalImageTransferTests
         var blit = harness.Tiler.BeginBlit(harness);
         for (uint layer = 0; layer < layers; layer++)
         {
-            MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+            blit.CopyTextureToBuffer(
                 texture, layer, 0, default,
                 new MtlSize { Width = description.Extent.Width, Height = description.Extent.Height, Depth = 1 },
                 buffer, (nuint)(sliceBytes * layer), (nuint)rowBytes, (nuint)sliceBytes, (nuint)option);
@@ -213,7 +213,7 @@ public sealed partial class MetalImageTransferTests
         var blit = harness.Tiler.BeginBlit(harness);
         for (uint layer = 0; layer < layers; layer++)
         {
-            MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+            blit.CopyTextureToBuffer(
                 texture, layer, 0, default,
                 new MtlSize { Width = description.Extent.Width, Height = description.Extent.Height, Depth = 1 },
                 buffer, (nuint)(sliceBytes * layer), (nuint)rowBytes, (nuint)sliceBytes, (nuint)MtlBlitOption.None);
@@ -234,7 +234,7 @@ public sealed partial class MetalImageTransferTests
         var blit = harness.Tiler.BeginBlit(harness);
         for (uint layer = 0; layer < layers; layer++)
         {
-            MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+            blit.CopyTextureToBuffer(
                 texture, layer, 0, default,
                 new MtlSize { Width = description.Extent.Width, Height = description.Extent.Height, Depth = 1 },
                 buffer, (nuint)(sliceBytes * layer), (nuint)rowBytes, (nuint)sliceBytes,

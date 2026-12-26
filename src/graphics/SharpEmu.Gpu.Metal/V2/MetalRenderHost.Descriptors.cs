@@ -29,7 +29,6 @@ internal sealed partial class MetalRenderHost
     private static readonly nint SelGpuResourceId = MetalNative.Selector("gpuResourceID");
     private static readonly nint SelGpuAddress = MetalNative.Selector("gpuAddress");
     private static readonly nint SelNewSamplerState = MetalNative.Selector("newSamplerStateWithDescriptor:");
-    private static readonly nint SelSetMeshBuffer = MetalNative.Selector("setMeshBuffer:offset:atIndex:");
 
     // The host descriptors of one stage, reused across draws so a draw allocates nothing.
     internal sealed class MetalStageBindings : IPreparedBindings
@@ -229,7 +228,7 @@ internal sealed partial class MetalRenderHost
             CommitIfTransientOverBudget();
             // Not inside a render pass: ending one stores and reloads every attachment,
             // and the pass reaches a boundary of its own soon enough.
-            if (_renderEncoder == 0)
+            if (_renderEncoder.IsNull)
             {
                 CommitCoalescedIfOverdue();
             }
@@ -1080,7 +1079,7 @@ internal sealed partial class MetalRenderHost
             }
         }
 
-        if (_preparation is null && _commandBuffer != 0 && _guestMemory.HasStaleSingleCopyWindows)
+        if (_preparation is null && !_commandBuffer.IsNull && _guestMemory.HasStaleSingleCopyWindows)
         {
             FlushCommandBuffer(MetalFlushCause.Other);
         }
@@ -2903,16 +2902,15 @@ internal sealed partial class MetalRenderHost
             var stages = meshStage
                 ? Mtl.RenderStageMesh | Mtl.RenderStageFragment
                 : Mtl.RenderStageVertex | Mtl.RenderStageFragment;
-            BindStageBuffers(_renderEncoder, StageVertex, meshStage ? SelSetMeshBuffer : SelSetVertexBuffer);
-            BindStageBuffers(_renderEncoder, StageFragment, SelSetFragmentBuffer);
+            BindStageBuffers(_renderEncoder, StageVertex, meshStage ? MetalStage.Mesh : MetalStage.Vertex);
+            BindStageBuffers(_renderEncoder, StageFragment, MetalStage.Fragment);
             NameSubmissionResidents(_renderEncoder, stages, ResidentMarkGraphics);
 
             for (var index = 0; index < _usedResourceCount; index++)
             {
                 if (TryNoteResident(_usedResources[index], _usedResourceUsage[index], stages))
                 {
-                    MetalNative.SendUseResource(
-                        _renderEncoder, SelUseResourceStages, _usedResources[index], _usedResourceUsage[index], stages);
+                    _renderEncoder.UseResource(_usedResources[index], _usedResourceUsage[index], stages);
                 }
             }
 
@@ -2925,15 +2923,14 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        BindStageBuffers(_computeEncoder, StageCompute, SelSetComputeBuffer);
+        BindStageBuffers(_computeEncoder, StageCompute, MetalStage.Compute);
         NameSubmissionResidents(_computeEncoder, stages: 0, ResidentMarkCompute);
 
         for (var index = 0; index < _usedResourceCount; index++)
         {
             if (TryNoteResident(_usedResources[index], _usedResourceUsage[index], stages: 0))
             {
-                MetalNative.SendUseResourceUsage(
-                    _computeEncoder, SelUseResourceUsage, _usedResources[index], _usedResourceUsage[index]);
+                _computeEncoder.UseResource(_usedResources[index], _usedResourceUsage[index]);
             }
         }
 
@@ -2996,7 +2993,7 @@ internal sealed partial class MetalRenderHost
     // a range through them - or, with the reach profile, those holding the granules the
     // title's programs are known to reach. Only that encoder: the rest of the submission
     // names the windows its own bindings resolved.
-    private void NameDeviceAddressWindows(nint encoder, nuint stages)
+    private void NameDeviceAddressWindows(MetalEncoder encoder, nuint stages)
     {
         // The named windows are settled with the submission's table; a program bound
         // without one (nothing read the table field) still names this submission's set.
@@ -3022,7 +3019,7 @@ internal sealed partial class MetalRenderHost
 
     // The device-address windows (a list that is one set while its version holds) named for an encoder that runs a
     // device-address program: in the command buffer's set once per command buffer and version, or on the encoder.
-    private void NameDeviceAddressBuffers(nint encoder, ReadOnlySpan<nint> buffers, long version, nuint stages)
+    private void NameDeviceAddressBuffers(MetalEncoder encoder, ReadOnlySpan<nint> buffers, long version, nuint stages)
     {
         if (_guestMemory.NamesWindowsPerCommandBuffer)
         {
@@ -3118,7 +3115,7 @@ internal sealed partial class MetalRenderHost
     internal long ResidentWalksSkipped => Volatile.Read(ref _residentWalksSkipped);
 
     // The submission's window and ring buffers, named on the encoder once per change of the list.
-    private void NameSubmissionResidents(nint encoder, nuint stages, int markIndex)
+    private void NameSubmissionResidents(MetalEncoder encoder, nuint stages, int markIndex)
     {
         var buffers = _guestMemory.ResidentBuffers;
         var version = _guestMemory.ResidentVersion;
@@ -3176,7 +3173,7 @@ internal sealed partial class MetalRenderHost
     // Names guest windows and resident shared buffers read-write on an encoder, those it has
     // not named yet in one -useResources: message: with granule-sized windows an encoder can name
     // a few hundred buffers, and one message per buffer was most of what that cost.
-    private unsafe int NameResidentBuffers(nint encoder, ReadOnlySpan<nint> buffers, nuint stages)
+    private unsafe int NameResidentBuffers(MetalEncoder encoder, ReadOnlySpan<nint> buffers, nuint stages)
     {
         const nuint usage = Mtl.ResourceUsageRead | Mtl.ResourceUsageWrite;
         var count = 0;
@@ -3204,11 +3201,11 @@ internal sealed partial class MetalRenderHost
         {
             if (stages == 0)
             {
-                MetalNative.SendUseResources(encoder, SelUseResourcesUsage, resources, (nuint)count, usage);
+                encoder.UseResources(resources, (nuint)count, usage);
             }
             else
             {
-                MetalNative.SendUseResourcesStages(encoder, SelUseResourcesStages, resources, (nuint)count, usage, stages);
+                encoder.UseResources(resources, (nuint)count, usage, stages);
             }
         }
 
@@ -3291,48 +3288,52 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    private void BindStageBuffers(nint encoder, int stageIndex, nint setBufferSelector)
+    private void BindStageBuffers(MetalEncoder encoder, int stageIndex, MetalStage stage)
     {
-        if (encoder == 0)
+        if (encoder.IsNull)
         {
             return;
         }
 
         if (_stageArgumentValid[stageIndex])
         {
-            BindStageBuffer(encoder, setBufferSelector, _stageArgumentBuffers[stageIndex],
+            BindStageBuffer(encoder, stage, _stageArgumentBuffers[stageIndex],
                 _stageArgumentOffsets[stageIndex], Gen5MslArgumentLayout.ResourcesBufferIndex);
         }
 
         if (_hasPushData && (_preparedStageMask & (1 << stageIndex)) != 0)
         {
-            BindStageBuffer(encoder, setBufferSelector, _pushBuffer,
+            BindStageBuffer(encoder, stage, _pushBuffer,
                 _pushOffset, Gen5MslArgumentLayout.PushDataBufferIndex);
         }
     }
 
-    private void BindStageBuffer(nint encoder, nint selector, nint buffer, ulong offset, int slot)
+    private void BindStageBuffer(MetalEncoder encoder, MetalStage stage, nint buffer, ulong offset, int slot)
     {
         // Compute utility kernels overwrite their slots independently of this path.
         // Keep their binding calls unchanged, and distinguish physical vertex/mesh state.
-        var stage = selector == SelSetVertexBuffer ? MetalGraphicsBindingStage.Vertex
-            : selector == SelSetMeshBuffer ? MetalGraphicsBindingStage.Mesh
-            : MetalGraphicsBindingStage.Fragment;
-        if (selector != SelSetVertexBuffer && selector != SelSetMeshBuffer && selector != SelSetFragmentBuffer)
+        if (stage == MetalStage.Compute)
         {
-            MetalNative.SendSetBuffer(encoder, selector, buffer, (nuint)offset, (nuint)slot);
+            encoder.SetBuffer(stage, buffer, (nuint)offset, (nuint)slot);
             return;
         }
-        _graphicsBindingAttempts[(int)stage]++;
+
         // A range allocated for this draw in a submission a host wait flushed is bound in this one (NoteRingBound).
         _guestMemory.NoteRingBound(buffer);
-        if (GraphicsBindingReuseEnabled && _graphicsBindings.Matches(stage, selector, slot, buffer, offset))
+        var graphicsStage = stage switch
         {
-            _graphicsBindingSkipped[(int)stage]++;
+            MetalStage.Vertex => MetalGraphicsBindingStage.Vertex,
+            MetalStage.Mesh => MetalGraphicsBindingStage.Mesh,
+            _ => MetalGraphicsBindingStage.Fragment,
+        };
+        _graphicsBindingAttempts[(int)graphicsStage]++;
+        if (GraphicsBindingReuseEnabled && _graphicsBindings.Matches(graphicsStage, slot, buffer, offset))
+        {
+            _graphicsBindingSkipped[(int)graphicsStage]++;
             return;
         }
-        MetalNative.SendSetBuffer(encoder, selector, buffer, (nuint)offset, (nuint)slot);
-        if (GraphicsBindingReuseEnabled) _graphicsBindings.Record(stage, selector, slot, buffer, offset);
+        encoder.SetBuffer(stage, buffer, (nuint)offset, (nuint)slot);
+        if (GraphicsBindingReuseEnabled) _graphicsBindings.Record(graphicsStage, slot, buffer, offset);
     }
 
     // One MTLSamplerState per distinct guest descriptor and view numeric class. The LOD bias (word 2 bits 19:0, both fields)

@@ -118,11 +118,11 @@ internal sealed partial class MetalRenderHost
     }
 
     // As a command buffer is committed, its last act.
-    private void SignalAliasOrder(nint commandBuffer, ulong serial)
+    private void SignalAliasOrder(MetalCommandBuffer commandBuffer, ulong serial)
     {
         if (AliasOrder)
         {
-            MetalV2Native.SendEventValue(commandBuffer, SelEncodeSignalEvent, _aliasEvent, serial);
+            commandBuffer.SignalEvent(_aliasEvent, serial);
         }
     }
 
@@ -178,7 +178,7 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        var inside = _renderEncoder != 0 || _computeEncoder != 0 || _encodersInBuffer != 0 || _recordedCommands != 0;
+        var inside = !_renderEncoder.IsNull || !_computeEncoder.IsNull || _encodersInBuffer != 0 || _recordedCommands != 0;
         if (inside)
         {
             EndEncoders(PassEndCause.Other);
@@ -191,7 +191,7 @@ internal sealed partial class MetalRenderHost
         }
         else
         {
-            MetalV2Native.SendEventValue(EnsureCommandBuffer(), SelEncodeWaitForEvent, _aliasEvent, serial);
+            EnsureCommandBuffer().WaitForEvent(_aliasEvent, serial);
             Interlocked.Increment(ref inside ? ref _aliasOrdersInside : ref _aliasOrders);
             if (!inside)
             {
@@ -203,11 +203,11 @@ internal sealed partial class MetalRenderHost
     }
 
     // An upload prelude is committed ahead of the open command buffer, but reads windows replaced for that one.
-    private void OrderPreludeBehindReplacedWindows(nint prelude)
+    private void OrderPreludeBehindReplacedWindows(MetalCommandBuffer prelude)
     {
         if (_aliasOrderBuffer == _submissionSerial && _aliasOrderAtStart != 0)
         {
-            MetalV2Native.SendEventValue(prelude, SelEncodeWaitForEvent, _aliasEvent, _aliasOrderAtStart);
+            prelude.WaitForEvent(_aliasEvent, _aliasOrderAtStart);
         }
     }
 

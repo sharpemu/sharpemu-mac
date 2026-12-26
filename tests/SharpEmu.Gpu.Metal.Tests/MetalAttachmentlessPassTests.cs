@@ -42,15 +42,15 @@ public sealed class MetalAttachmentlessPassTests(ITestOutputHelper output)
 
             // The encoder the guest's draw needs: before the sample count was set this
             // call did not return.
-            var queue = Native.Send(Device.Value, Native.Selector("newCommandQueue"));
-            var commandBuffer = Native.Send(queue, Native.Selector("commandBuffer"));
-            var encoder = Native.Send(commandBuffer, Native.Selector("renderCommandEncoderWithDescriptor:"), descriptor);
-            Assert.NotEqual(0, encoder);
-            Native.SendVoid(encoder, Native.Selector("endEncoding"));
-            Native.SendVoid(commandBuffer, Native.Selector("commit"));
-            Native.SendVoid(commandBuffer, Native.Selector("waitUntilCompleted"));
+            var queue = MetalQueue.Create(Device.Value);
+            var commandBuffer = queue.NewCommandBuffer();
+            var encoder = commandBuffer.RenderEncoder(descriptor);
+            Assert.False(encoder.IsNull);
+            encoder.EndEncoding();
+            commandBuffer.Commit();
+            commandBuffer.WaitUntilCompleted();
             Native.SendVoid(descriptor, Native.Selector("release"));
-            Native.SendVoid(queue, Native.Selector("release"));
+            queue.Release();
         }
         finally
         {

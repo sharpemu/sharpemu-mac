@@ -269,20 +269,6 @@ internal sealed partial class MetalRenderHost
         // Its variants are built again when draws ask for them.
         ReleaseBufferWordVariants(entry);
         ReleaseState(entry.State);
-        if (entry.RectangleStates is { } rectangles)
-        {
-            // The first rectangle state is entry.State itself.
-            for (var index = 1; index < rectangles.Length; index++)
-            {
-                if (rectangles[index] != 0)
-                {
-                    ReleaseState(rectangles[index]);
-                }
-            }
-
-            Array.Clear(rectangles);
-        }
-
         entry.State = 0;
         Interlocked.Decrement(ref _residentPipelines);
         Interlocked.Increment(ref _pipelineEvictions);
@@ -356,16 +342,8 @@ internal sealed partial class MetalRenderHost
             var pixelModule = description.PixelStage is not null && description.PixelProgram.IsValid
                 ? RequireModule(description.PixelProgram)
                 : null;
-            var rectangleList = entry.RectangleStates is not null;
-            var state = CreateRenderPipelineState(
-                description, vertexModule, pixelModule, entry.Mesh, rectangleList, Mtl.ControlPointIndexTypeNone, out _);
-            if (rectangleList)
-            {
-                // The indexed variants are made again when a draw asks for them.
-                entry.RectangleStates![0] = state;
-            }
-
-            entry.State = state;
+            entry.State = CreateRenderPipelineState(
+                description, vertexModule, pixelModule, entry.Mesh, entry.RectangleList, out _);
         }
         else
         {

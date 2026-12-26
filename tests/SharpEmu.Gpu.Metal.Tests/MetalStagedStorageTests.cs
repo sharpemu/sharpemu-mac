@@ -30,13 +30,8 @@ public sealed unsafe class MetalStagedStorageTests(ITestOutputHelper output)
     private const ulong Address = GuestBase + MappingBytes - (32 * 1024);
     private const ulong Size = 64 * 1024;
 
-    private static readonly nint SelBlit = MetalNative.Selector("blitCommandEncoder");
-    private static readonly nint SelEnd = MetalNative.Selector("endEncoding");
     private static readonly nint SelNewFence = MetalNative.Selector("newFence");
-    private static readonly nint SelUpdateFence = MetalNative.Selector("updateFence:");
-    private static readonly nint SelWaitForFence = MetalNative.Selector("waitForFence:");
     private static readonly nint SelRelease = MetalNative.Selector("release");
-    private static readonly nint SelFill = MetalNative.Selector("fillBuffer:range:value:");
 
     private sealed class ScatteredBacking : IGuestBackedSpace, IDisposable
     {
@@ -162,14 +157,14 @@ public sealed unsafe class MetalStagedStorageTests(ITestOutputHelper output)
 
         // The shader's stores, then the writeback behind them.
         var fence = MetalNative.Send(Device.Value, SelNewFence);
-        var store = MetalNative.Send(harness.CommandBuffer, SelBlit);
+        var store = harness.CommandBuffer.BlitEncoder();
         Fill(store, copy, 0xCD);
-        MetalNative.SendVoid(store, SelUpdateFence, fence);
-        MetalNative.SendVoid(store, SelEnd);
+        store.UpdateFence(fence);
+        store.EndEncoding();
         staged.Arm();
-        var wait = MetalNative.Send(harness.CommandBuffer, SelBlit);
-        MetalNative.SendVoid(wait, SelWaitForFence, fence);
-        MetalNative.SendVoid(wait, SelEnd);
+        var wait = harness.CommandBuffer.BlitEncoder();
+        wait.WaitForFence(fence);
+        wait.EndEncoding();
         Assert.Equal([(Address, Size)], staged.EncodeWritebacks(harness.CommandBuffer));
         staged.MarkWrittenBack();
         harness.Submit();
@@ -206,9 +201,9 @@ public sealed unsafe class MetalStagedStorageTests(ITestOutputHelper output)
 
         // The shader stores into the 4 KiB on either side of the edge only.
         var stored = new MetalGuestRange(copy.Buffer, copy.Offset + (Size / 2) - 4096, 8192, copy.GpuAddress);
-        var store = MetalNative.Send(harness.CommandBuffer, SelBlit);
+        var store = harness.CommandBuffer.BlitEncoder();
         Fill(store, stored, 0xCD);
-        MetalNative.SendVoid(store, SelEnd);
+        store.EndEncoding();
         harness.Submit();
 
         harness.Begin();
@@ -255,9 +250,9 @@ public sealed unsafe class MetalStagedStorageTests(ITestOutputHelper output)
         backing.TryWriteBacking(Address, Enumerable.Repeat((byte)0x22, (int)Size).ToArray());
         harness.Begin();
         var stored = new MetalGuestRange(copy.Buffer, copy.Offset + (Size / 2) - 4096, 8192, copy.GpuAddress);
-        var store = MetalNative.Send(harness.CommandBuffer, SelBlit);
+        var store = harness.CommandBuffer.BlitEncoder();
         Fill(store, stored, 0xCD);
-        MetalNative.SendVoid(store, SelEnd);
+        store.EndEncoding();
         harness.Submit();
 
         harness.Begin();
@@ -306,14 +301,14 @@ public sealed unsafe class MetalStagedStorageTests(ITestOutputHelper output)
 
         harness.Begin();
         var fence = MetalNative.Send(Device.Value, SelNewFence);
-        var write = MetalNative.Send(harness.CommandBuffer, SelBlit);
+        var write = harness.CommandBuffer.BlitEncoder();
         Fill(write, memory.ResolveWritable(Address, Size / 2), 0xAB);
         Fill(write, memory.ResolveWritable(Address + (Size / 2), Size / 2), 0xAB);
-        MetalNative.SendVoid(write, SelUpdateFence, fence);
-        MetalNative.SendVoid(write, SelEnd);
-        var wait = MetalNative.Send(harness.CommandBuffer, SelBlit);
-        MetalNative.SendVoid(wait, SelWaitForFence, fence);
-        MetalNative.SendVoid(wait, SelEnd);
+        write.UpdateFence(fence);
+        write.EndEncoding();
+        var wait = harness.CommandBuffer.BlitEncoder();
+        wait.WaitForFence(fence);
+        wait.EndEncoding();
 
         var copy = memory.Stage(Address, Size);
         var pristine = memory.Allocate(Size, 256, out _);
@@ -366,10 +361,10 @@ public sealed unsafe class MetalStagedStorageTests(ITestOutputHelper output)
         Assert.False(staged.HasRecordedStores);
     }
 
-    private static void Fill(nint encoder, in MetalGuestRange range, byte value)
+    private static void Fill(MetalEncoder encoder, in MetalGuestRange range, byte value)
     {
         Assert.True(range.IsValid);
-        MetalNative.SendFillBuffer(encoder, SelFill, range.Buffer,
+        encoder.FillBuffer( range.Buffer,
             new NsRange { Location = (nuint)range.Offset, Length = (nuint)range.Size }, value);
     }
 

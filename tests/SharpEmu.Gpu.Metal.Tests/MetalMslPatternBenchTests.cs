@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Xunit;
 using Xunit.Abstractions;
+using SharpEmu.Gpu.Metal.V2;
 
 namespace SharpEmu.Gpu.Metal.Tests;
 
@@ -49,7 +50,7 @@ public sealed unsafe partial class MetalMslPatternBenchTests(ITestOutputHelper o
         var specs = ComposeKernels().Select(Parse).Where(s => only is null || only.Contains(s.Group)).ToList();
 
         var device = Device.Value;
-        var queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+        var queue = MetalQueue.Create(device);
         var data = NewBuffer(device, (nuint)DataWords * 4);
         var faults = NewBuffer(device, 1 << 16);
         var ranges = NewBuffer(device, RangeEntries * 24);
@@ -68,7 +69,6 @@ public sealed unsafe partial class MetalMslPatternBenchTests(ITestOutputHelper o
         var results = new List<object>();
         var outputs = new Dictionary<string, uint[]>();
         var failures = new List<string>();
-        var selSetBuffer = MetalNative.Selector("setBuffer:offset:atIndex:");
         foreach (var group in specs.GroupBy(s => s.Group))
         {
             // Compile every variant of the group first, then take the repetitions round-robin
@@ -103,14 +103,14 @@ public sealed unsafe partial class MetalMslPatternBenchTests(ITestOutputHelper o
                     foreach (var item in compiled)
                     {
                         var spec = item.Spec;
-                        var buffer = MetalNative.Send(queue, MetalNative.Selector("commandBuffer"));
-                        var encoder = MetalNative.Send(buffer, MetalNative.Selector("computeCommandEncoder"));
-                        MetalNative.SendVoid(encoder, MetalNative.Selector("setComputePipelineState:"), item.Pso);
-                        MetalNative.SendSetBuffer(encoder, selSetBuffer, data, 0, 0);
-                        MetalNative.SendSetBuffer(encoder, selSetBuffer, item.Out, 0, 1);
-                        MetalNative.SendSetBuffer(encoder, selSetBuffer, ranges, 0, 3);
-                        MetalNative.SendSetBuffer(encoder, selSetBuffer, faults, 0, 4);
-                        MetalNative.SendSetBuffer(encoder, selSetBuffer, data, 0, 5);
+                        var buffer = queue.NewCommandBuffer();
+                        var encoder = buffer.ComputeEncoder();
+                        encoder.SetComputePipelineState(item.Pso);
+                        encoder.SetBuffer(MetalStage.Compute, data, 0, 0);
+                        encoder.SetBuffer(MetalStage.Compute, item.Out, 0, 1);
+                        encoder.SetBuffer(MetalStage.Compute, ranges, 0, 3);
+                        encoder.SetBuffer(MetalStage.Compute, faults, 0, 4);
+                        encoder.SetBuffer(MetalStage.Compute, data, 0, 5);
                         // x: iterations. y/z/w: the guest base (low, high) and range count for the
                         // device-address kernels; y is instead the byte length of the bound buffer
                         // for the buffer-load kernels.
@@ -118,23 +118,23 @@ public sealed unsafe partial class MetalMslPatternBenchTests(ITestOutputHelper o
                         parameters[1] = spec.Group.StartsWith("buf_", StringComparison.Ordinal) ? (uint)(DataWords * 4) : (uint)(GuestBase & 0xFFFFFFFFu);
                         parameters[2] = (uint)(GuestBase >> 32);
                         parameters[3] = RangeEntries;
-                        MetalNative.SendSetBytes(encoder, MetalNative.Selector("setBytes:length:atIndex:"), (nint)parameters, 16, 2);
-                        MetalNative.SendDispatch(encoder, MetalNative.Selector("dispatchThreadgroups:threadsPerThreadgroup:"),
+                        encoder.SetBytes(MetalStage.Compute, (nint)parameters, 16, 2);
+                        encoder.DispatchThreadgroups(
                             new MtlSize { Width = (nuint)(spec.Threads / spec.Tg), Height = 1, Depth = 1 },
                             new MtlSize { Width = (nuint)spec.Tg, Height = 1, Depth = 1 });
-                        MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
-                        MetalNative.SendVoid(buffer, MetalNative.Selector("commit"));
-                        MetalNative.SendVoid(buffer, MetalNative.Selector("waitUntilCompleted"));
+                        encoder.EndEncoding();
+                        buffer.Commit();
+                        buffer.WaitUntilCompleted();
                         // MTLCommandBufferStatusCompleted is 4; a kernel that faulted leaves its output stale.
-                        var status = MetalNative.SendUInteger(buffer, MetalNative.Selector("status"));
+                        var status = buffer.Status();
                         if (status != 4)
                         {
-                            failures.Add($"{spec.Name}: command buffer status {status}: {MetalNative.DescribeError(MetalNative.Send(buffer, MetalNative.Selector("error")))}");
+                            failures.Add($"{spec.Name}: command buffer status {status}: {MetalNative.DescribeError(buffer.Error())}");
                             continue;
                         }
 
-                        var start = MetalNative.SendDouble(buffer, MetalNative.Selector("GPUStartTime"));
-                        var end = MetalNative.SendDouble(buffer, MetalNative.Selector("GPUEndTime"));
+                        var start = buffer.GpuStartTime();
+                        var end = buffer.GpuEndTime();
                         if (rep >= Warmup) item.Samples.Add((end - start) * 1e6);
                     }
                 }

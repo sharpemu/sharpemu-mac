@@ -36,7 +36,7 @@ public sealed class CallerResolutionSceneTests(ITestOutputHelper output) : Scene
         watchdog.Start();
         try
         {
-            MetalV2Native.SendEventValue(host.CommandBuffer, MetalNative.Selector("encodeWaitForEvent:value:"), gate, 1);
+            host.CommandBuffer.WaitForEvent(gate, 1);
             Assert.True(host.DumpOcclusionCounter(0, query, 1, 8));
             var waits = host.HostGpuWaits;
             var concurrent = (IConcurrentResolveHost)host;

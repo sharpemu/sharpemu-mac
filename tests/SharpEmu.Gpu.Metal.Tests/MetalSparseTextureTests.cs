@@ -137,6 +137,94 @@ public sealed unsafe class MetalSparseTextureTests(ITestOutputHelper output)
         }
     }
 
+    // Tiles change hands between two layers in the submission that still reads the first of them, many times over.
+    [Fact]
+    public void TilesAreGivenAwayOnlyOnceTheWorkThatReadsThemIsDone()
+    {
+        if (!RequireDevice()) return;
+        var shape = new ArrayShape(1024, 1024, 16);
+        using var rig = new Rig(Device.Value, shape.Bytes, sparseTextures: true, minimum: 4 * 1024 * 1024);
+        rig.Write(ArrayAddress, Guest(shape, filledLayers: [2, 3, 4]));
+        var request = Request(shape, ImageRole.Texture, 0, shape.Layers);
+        var identifier = rig.Cache.FindImage(ref request);
+        rig.Cache.AcquireTextureView(identifier, in request);
+        var image = rig.Cache.GetImage(identifier);
+        Assert.Equal(4u, image.Sparse!.Capacity);
+        var before = rig.ReadLayer(image.Texture, shape, 2);
+        Assert.Contains(before, value => value != 0);
+
+        var bytes = (ulong)shape.Width * shape.Height * 4;
+        var copy = rig.Harness.Buffer(bytes);
+        var blit = rig.Harness.CommandBuffer.BlitEncoder();
+        for (var round = 0; round < 200; round++)
+        {
+            blit.CopyTextureToBuffer(
+                image.Texture, 2, 0, default, new MtlSize { Width = shape.Width, Height = shape.Height, Depth = 1 },
+                copy, 0, shape.Width * 4, (nuint)bytes, 0);
+        }
+
+        blit.EndEncoding();
+        rig.Write(ArrayAddress, Guest(shape, filledLayers: [5, 6, 7]));
+        rig.Cache.InvalidateMemory(ArrayAddress, shape.Bytes);
+        rig.Cache.AcquireTextureView(identifier, in request);
+        Assert.Same(image.Sparse, rig.Cache.GetImage(identifier).Sparse);
+        Assert.Equal((1L, 0L, 6L, 3L), rig.Cache.TakeSparseCounters());
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+
+        Assert.Equal(before, MemoryMarshal.Cast<byte, float>(rig.Harness.Read(copy, 0, bytes)).ToArray());
+        Assert.All(rig.ReadLayer(image.Texture, shape, 2), value => Assert.Equal(0, value));
+        // The bytes layer 2 had, which another layer has in another order.
+        var given = rig.ReadLayer(image.Texture, shape, 5);
+        Assert.Equal(before.Order(), given.Order());
+        // Work Metal 4 has no form of runs on a queue of the classic API, and reads the same texture there.
+        Assert.Equal(given, rig.ReadLayer(image.Texture, shape, 5, classic: true));
+    }
+
+    // A Metal 4 queue keeps resident what its work names. The tiles are the heap's, which nobody names: without it the GPU
+    // faults on them, and it is asked for by any view of the texture.
+    [Fact]
+    public void TheHeapIsResidentAlongWithAnyViewOfTheTexture()
+    {
+        if (!RequireDevice()) return;
+        var queue = MetalQueue.Create(Device.Value);
+        if (queue.Modern is not { } modern)
+        {
+            queue.Release();
+            return;
+        }
+
+        var shape = new ArrayShape(512, 512, 16);
+        var pool = MetalNative.objc_autoreleasePoolPush();
+        using (var rig = new Rig(Device.Value, shape.Bytes, sparseTextures: true, minimum: 4 * 1024 * 1024))
+        {
+            var request = Request(shape, ImageRole.DepthTarget, 3, 1);
+            var identifier = rig.Cache.FindImage(ref request);
+            var view = rig.Cache.AcquireDepthTargetView(identifier, in request);
+            var image = rig.Cache.GetImage(identifier);
+            Assert.NotEqual(image.Texture, view);
+            // MTLHeapTypePlacement.
+            Assert.Equal(1u, MetalV2Native.SendValue(image.Sparse!.Heap, MetalNative.Selector("type")));
+
+            var commands = queue.NewCommandBuffer();
+            commands.BlitEncoder().EndEncoding();
+            var encoder = commands.ComputeEncoder();
+            encoder.UseResource(view, 1);
+            encoder.EndEncoding();
+            commands.Commit();
+            commands.WaitUntilCompleted();
+            // The view and the heap.
+            Assert.Equal(2, modern.Resources.Count);
+            Assert.True(modern.Resources.Holds(image.Sparse.Heap));
+        }
+
+        MetalNative.objc_autoreleasePoolPop(pool);
+        // The cache and its texture are gone; the queue holds the last of both.
+        queue.ReleaseUnused();
+        Assert.Equal(0, modern.Resources.Count);
+        queue.Release();
+    }
+
     [Fact]
     public void OnlyLargeOneLevelArraysWithoutShaderWriteAreSparse()
     {
@@ -367,19 +455,16 @@ public sealed unsafe class MetalSparseTextureTests(ITestOutputHelper output)
         public void ClearDepth(nint texture, float depth) => Owner.EncodeDepthClear(Harness.CommandBuffer, texture, 0, depth);
 
         // One layer of a Depth32Float array texture, through a buffer.
-        public float[] ReadLayer(nint texture, ArrayShape shape, uint layer)
+        public float[] ReadLayer(nint texture, ArrayShape shape, uint layer, bool classic = false)
         {
             var bytes = (ulong)shape.Width * shape.Height * 4;
             var buffer = Harness.Buffer(bytes);
-            var blit = MetalNative.Send(Harness.CommandBuffer, MetalNative.Selector("blitCommandEncoder"));
-            MetalNative.SendCopyTextureToBufferOptions(
-                blit,
-                MetalNative.Selector(
-                    "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-                    "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:"),
+            var commands = Harness.CommandBuffer;
+            var blit = (classic ? new MetalCommandBuffer(commands.ClassicHandle) : commands).BlitEncoder();
+            blit.CopyTextureToBuffer(
                 texture, layer, 0, default, new MtlSize { Width = shape.Width, Height = shape.Height, Depth = 1 },
                 buffer, 0, shape.Width * 4, (nuint)bytes, 0);
-            MetalNative.SendVoid(blit, MetalNative.Selector("endEncoding"));
+            blit.EndEncoding();
             Harness.Submit();
             Harness.Begin();
             return MemoryMarshal.Cast<byte, float>(Harness.Read(buffer, 0, bytes)).ToArray();
@@ -393,14 +478,14 @@ public sealed unsafe class MetalSparseTextureTests(ITestOutputHelper output)
             var pipeline = MetalGuestWindowResidencyTests.ComputePipeline(SampleKernel, "sample_layers");
             try
             {
-                var encoder = MetalNative.Send(Harness.CommandBuffer, MetalNative.Selector("computeCommandEncoder"));
-                MetalNative.SendVoid(encoder, MetalNative.Selector("setComputePipelineState:"), pipeline);
-                MetalNative.SendSetAtIndex(encoder, MetalNative.Selector("setTexture:atIndex:"), view, 0);
-                MetalNative.SendSetBuffer(encoder, MetalNative.Selector("setBuffer:offset:atIndex:"), buffer, 0, 0);
-                MetalNative.SendDispatch(encoder, MetalNative.Selector("dispatchThreads:threadsPerThreadgroup:"),
+                var encoder = Harness.CommandBuffer.ComputeEncoder();
+                encoder.SetComputePipelineState(pipeline);
+                encoder.SetTexture(MetalStage.Compute, view, 0);
+                encoder.SetBuffer(MetalStage.Compute, buffer, 0, 0);
+                encoder.DispatchThreads(
                     new MtlSize { Width = 64, Height = layers, Depth = 1 },
                     new MtlSize { Width = 64, Height = 1, Depth = 1 });
-                MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+                encoder.EndEncoding();
                 Harness.Submit();
                 Harness.Begin();
             }
@@ -426,6 +511,8 @@ public sealed unsafe class MetalSparseTextureTests(ITestOutputHelper output)
     private sealed class Owner(MetalTransferHarness harness) : IMetalImageCacheOwner
     {
         public nint Device => harness.Device;
+
+        public bool UsesMetal4 => harness.UsesMetal4;
         public ulong CurrentSerial => harness.SubmissionSerial;
         public ulong CompletedSerial => harness.CompletedSerial;
         public bool IsCompletionThread => false;
@@ -450,7 +537,7 @@ public sealed unsafe class MetalSparseTextureTests(ITestOutputHelper output)
             }
         }
 
-        public static void EncodeDepthClear(nint commandBuffer, nint texture, uint slice, float depth)
+        public static void EncodeDepthClear(MetalCommandBuffer commandBuffer, nint texture, uint slice, float depth)
         {
             var descriptor = MetalNative.Send(MetalNative.Class("MTLRenderPassDescriptor"), MetalNative.Selector("renderPassDescriptor"));
             var attachment = MetalNative.Send(descriptor, MetalNative.Selector("depthAttachment"));
@@ -459,9 +546,9 @@ public sealed unsafe class MetalSparseTextureTests(ITestOutputHelper output)
             MetalNative.SendVoidNUInt(attachment, MetalNative.Selector("setLoadAction:"), 2);
             MetalNative.SendVoidNUInt(attachment, MetalNative.Selector("setStoreAction:"), 1);
             MetalNative.SendVoidDouble(attachment, MetalNative.Selector("setClearDepth:"), depth);
-            var encoder = MetalNative.Send(commandBuffer, MetalNative.Selector("renderCommandEncoderWithDescriptor:"), descriptor);
-            Assert.NotEqual(0, encoder);
-            MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+            var encoder = commandBuffer.RenderEncoder(descriptor);
+            Assert.False(encoder.IsNull);
+            encoder.EndEncoding();
         }
     }
 

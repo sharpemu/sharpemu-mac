@@ -150,10 +150,6 @@ internal sealed partial class MetalImageTransfer
         public uint Stencil;
     }
 
-    private static readonly nint SelHtileSetBuffer = MetalNative.Selector("setBuffer:offset:atIndex:");
-    private static readonly nint SelHtileSetBytes = MetalNative.Selector("setBytes:length:atIndex:");
-    private static readonly nint SelHtileSetPipeline = MetalNative.Selector("setComputePipelineState:");
-    private static readonly nint SelHtileDispatch = MetalNative.Selector("dispatchThreadgroups:threadsPerThreadgroup:");
     private nint _htilePipeline;
 
     private nint HtilePipeline(nint device)
@@ -223,13 +219,13 @@ internal sealed partial class MetalImageTransfer
         var extent = new MtlSize { Width = generation.Width, Height = generation.Height, Depth = 1 };
         var hasStencilPlane = MetalGuestFormats.HasStencilPlane((MtlPixelFormat)generation.PixelFormat);
         var blit = _tiler.BeginBlit(context);
-        MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+        blit.CopyTextureToBuffer(
             depthTexture, generation.Slice, 0, default, extent,
             staging.Buffer, (nuint)staging.Offset, (nuint)(generation.Width * generation.DepthBytes), (nuint)depthBytes,
             (nuint)(hasStencilPlane ? MtlBlitOption.DepthFromDepthStencil : MtlBlitOption.None));
         if (generation.Stencil)
         {
-            MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+            blit.CopyTextureToBuffer(
                 depthTexture, generation.Slice, 0, default, extent,
                 staging.Buffer, (nuint)(staging.Offset + stencilOffset), generation.Width, (nuint)texels,
                 (nuint)MtlBlitOption.StencilFromDepthStencil);
@@ -249,11 +245,11 @@ internal sealed partial class MetalImageTransfer
             Stencil = generation.Stencil ? 1u : 0u,
         };
         var encoder = _tiler.BeginCompute(context);
-        MetalNative.SendVoid(encoder, SelHtileSetPipeline, HtilePipeline(context.Device));
-        MetalNative.SendSetBuffer(encoder, SelHtileSetBuffer, staging.Buffer, (nuint)staging.Offset, 0);
-        MetalNative.SendSetBuffer(encoder, SelHtileSetBuffer, destination.Buffer, (nuint)destination.Offset, 1);
-        MetalNative.SendSetBytes(encoder, SelHtileSetBytes, (nint)(&arguments), (nuint)sizeof(HtileArguments), 2);
-        MetalNative.SendDispatch(encoder, SelHtileDispatch,
+        encoder.SetComputePipelineState(HtilePipeline(context.Device));
+        encoder.SetBuffer(MetalStage.Compute, staging.Buffer, (nuint)staging.Offset, 0);
+        encoder.SetBuffer(MetalStage.Compute, destination.Buffer, (nuint)destination.Offset, 1);
+        encoder.SetBytes(MetalStage.Compute, (nint)(&arguments), (nuint)sizeof(HtileArguments), 2);
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = (generation.Width + 63) / 64, Height = (generation.Height + 63) / 64, Depth = 1 },
             new MtlSize { Width = 8, Height = 8, Depth = 1 });
         MetalTiler.EndEncoding(context, encoder);

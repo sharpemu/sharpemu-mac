@@ -149,7 +149,7 @@ internal static partial class MetalV2Presenter
     // Window thread: draws the frame being presented into a capture texture in this command buffer, after the pass that
     // draws it into the drawable and before the commit (so it is always committed), and blits it into a shared buffer the window thread collects later.
     // forRequests: the waiting capture requests get it; probeSequence (not 0): the present probe gets it as that guest frame.
-    private static void StartFrameReadback(nint commandBuffer, nint texture, uint width, uint height, bool pqSource, bool fill,
+    private static void StartFrameReadback(MetalCommandBuffer commandBuffer, nint texture, uint width, uint height, bool pqSource, bool fill,
         long probeSequence = 0, bool forRequests = true)
     {
         long epoch;
@@ -369,19 +369,18 @@ internal static partial class MetalV2Presenter
         }
 
         var drawableTexture = MetalNative.Send(drawable, MetalNative.Selector("texture"));
-        var commandBuffer = MetalNative.Send(_presentQueue, MetalNative.Selector("commandBuffer"));
+        var commandBuffer = _presentQueue.NewCommandBuffer();
         MetalMemoryTelemetry.CommandBuffers.Add();
-        if (drawableTexture == 0 || commandBuffer == 0)
+        if (drawableTexture == 0 || commandBuffer.IsNull)
         {
             return;
         }
 
         var width = (uint)paused.Width;
         var height = (uint)paused.Height;
-        var encoder = MetalNative.Send(
-            commandBuffer, MetalNative.Selector("renderCommandEncoderWithDescriptor:"), CreateClearPass(drawableTexture));
+        var encoder = commandBuffer.RenderEncoder(CreateClearPass(drawableTexture));
         MetalMemoryTelemetry.RenderEncoders.Add();
-        if (encoder == 0)
+        if (encoder.IsNull)
         {
             return;
         }
@@ -389,16 +388,16 @@ internal static partial class MetalV2Presenter
         EncodePresent(encoder, _pausedTexture, width, height, paused.IsHdr, fill: true);
         EncodeOverlayLayers(encoder, systemOnly: true);
         EncodePerfOverlay(encoder, window.ContentsScale);
-        MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+        encoder.EndEncoding();
         if (captureWanted)
         {
             // After the drawable's pass, in the same command buffer, which is always committed below.
             StartFrameReadback(commandBuffer, _pausedTexture, width, height, paused.IsHdr, fill: true);
         }
 
-        MetalNative.SendVoid(commandBuffer, MetalNative.Selector("presentDrawable:"), drawable);
+        commandBuffer.PresentDrawable(drawable);
         MetalMemoryTelemetry.Commits.Add();
-        MetalNative.SendVoid(commandBuffer, MetalNative.Selector("commit"));
+        commandBuffer.Commit();
         _pausedPresentedSignature = signature;
         Interlocked.Increment(ref PausedPresents);
     }
@@ -565,16 +564,16 @@ internal static partial class MetalV2Presenter
     }
 
     /// <summary>Tests: the drawable's frame pass (as PresentFrame encodes it) into <paramref name="encoder"/>.</summary>
-    internal static void EncodeFrameForTests(nint encoder, nint texture, uint width, uint height, bool pqSource, bool fill = false) =>
+    internal static void EncodeFrameForTests(MetalEncoder encoder, nint texture, uint width, uint height, bool pqSource, bool fill = false) =>
         EncodePresent(encoder, texture, width, height, pqSource, fill: fill);
 
     /// <summary>Tests: what PresentFrame encodes for a wanted capture.</summary>
-    internal static void StartFrameReadbackForTests(nint commandBuffer, nint texture, uint width, uint height, bool pqSource) =>
+    internal static void StartFrameReadbackForTests(MetalCommandBuffer commandBuffer, nint texture, uint width, uint height, bool pqSource) =>
         StartFrameReadback(commandBuffer, texture, width, height, pqSource, fill: false);
 
     /// <summary>Tests: what PresentFrame encodes when the present probe wants guest frame <paramref name="sequence"/>.</summary>
     internal static void StartProbeReadbackForTests(
-        nint commandBuffer, nint texture, uint width, uint height, long sequence, bool forRequests) =>
+        MetalCommandBuffer commandBuffer, nint texture, uint width, uint height, long sequence, bool forRequests) =>
         StartFrameReadback(commandBuffer, texture, width, height, pqSource: false, fill: false, sequence, forRequests);
 
     internal static bool ReadbackIdleForTests => ReadbackIdle();
@@ -582,7 +581,7 @@ internal static partial class MetalV2Presenter
     internal static bool CaptureWantedForTests => CaptureWanted();
 
     /// <summary>Tests: the paused frame's pass (texture upload and stretch) as PresentPausedFrame encodes it.</summary>
-    internal static void EncodePausedForTests(nint encoder, PausedFrame paused)
+    internal static void EncodePausedForTests(MetalEncoder encoder, PausedFrame paused)
     {
         if (!EnsurePausedTexture(paused))
         {
@@ -593,11 +592,11 @@ internal static partial class MetalV2Presenter
     }
 
     /// <summary>Tests: a guest frame published as the GPU worker publishes one (the presenter takes the reference).</summary>
-    internal static void PublishGuestFrameForTests(nint texture, uint width, uint height)
+    internal static void PublishGuestFrameForTests(nint texture, uint width, uint height, nint generated = 0)
     {
         lock (_frameGate)
         {
-            _pendingFrames.Enqueue(new PendingFrame(texture, width, height, 0, 0, false));
+            _pendingFrames.Enqueue(new PendingFrame(texture, width, height, 0, 0, false, generated));
             _ = TryPromotePendingLocked();
         }
     }
@@ -635,8 +634,14 @@ internal static partial class MetalV2Presenter
             while (_pendingFrames.TryDequeue(out var frame))
             {
                 MetalNative.SendVoid(frame.Texture, MetalNative.Selector("release"));
+                if (frame.Generated != 0)
+                {
+                    MetalNative.SendVoid(frame.Generated, MetalNative.Selector("release"));
+                }
             }
 
+            DropHeldFrameLocked();
+            _previousPromotion = 0;
             if (_presentTexture != 0)
             {
                 MetalNative.SendVoid(_presentTexture, MetalNative.Selector("release"));
@@ -746,11 +751,12 @@ internal sealed class MetalFrameReadback : IDisposable
     private const nuint CommandBufferError = 5;
     private static long _live;
 
-    private nint _commandBuffer;
+    private MetalCommandBuffer _commandBuffer;
+    private int _disposed;
     private nint _texture;
     private nint _buffer;
 
-    private MetalFrameReadback(nint commandBuffer, nint texture, nint buffer, int width, int height, bool isHdr, float sdrWhiteLevel)
+    private MetalFrameReadback(MetalCommandBuffer commandBuffer, nint texture, nint buffer, int width, int height, bool isHdr, float sdrWhiteLevel)
     {
         _commandBuffer = commandBuffer;
         _texture = texture;
@@ -774,14 +780,14 @@ internal sealed class MetalFrameReadback : IDisposable
     public float SdrWhiteLevel { get; }
 
     public bool IsComplete =>
-        _commandBuffer == 0 || MetalV2Native.SendValue(_commandBuffer, MetalNative.Selector("status")) >= CommandBufferCompleted;
+        _commandBuffer.IsNull || _commandBuffer.Status() >= CommandBufferCompleted;
 
     /// <summary>
     /// Encodes the readback into <paramref name="commandBuffer"/> (not yet committed): a pass that clears the target to
     /// opaque black and runs <paramref name="drawFrame"/>, then the blit. Null, with the reason, when it cannot.
     /// </summary>
-    public static MetalFrameReadback? Encode(nint device, nint commandBuffer, int width, int height, bool isHdr,
-        float sdrWhiteLevel, Action<nint> drawFrame, out string error)
+    public static MetalFrameReadback? Encode(nint device, MetalCommandBuffer commandBuffer, int width, int height, bool isHdr,
+        float sdrWhiteLevel, Action<MetalEncoder> drawFrame, out string error)
     {
         error = string.Empty;
         if (width <= 0 || height <= 0)
@@ -818,8 +824,8 @@ internal sealed class MetalFrameReadback : IDisposable
         MetalV2Native.SendVoidValue(attachment, MetalNative.Selector("setStoreAction:"), Mtl.StoreActionStore);
         MetalNative.SendVoidClearColor(
             attachment, MetalNative.Selector("setClearColor:"), new MtlClearColor { Red = 0, Green = 0, Blue = 0, Alpha = 1 });
-        var encoder = MetalNative.Send(commandBuffer, MetalNative.Selector("renderCommandEncoderWithDescriptor:"), pass);
-        if (encoder == 0)
+        var encoder = commandBuffer.RenderEncoder(pass);
+        if (encoder.IsNull)
         {
             MetalNative.SendVoid(texture, MetalNative.Selector("release"));
             MetalNative.SendVoid(buffer, MetalNative.Selector("release"));
@@ -828,18 +834,14 @@ internal sealed class MetalFrameReadback : IDisposable
         }
 
         drawFrame(encoder);
-        MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
-        var blit = MetalNative.Send(commandBuffer, MetalNative.Selector("blitCommandEncoder"));
-        MetalNative.SendCopyTextureToBufferOptions(
-            blit,
-            MetalNative.Selector(
-                "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-                "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:"),
+        encoder.EndEncoding();
+        var blit = commandBuffer.BlitEncoder();
+        blit.CopyTextureToBuffer(
             texture, 0, 0, default,
             new MtlSize { Width = (nuint)width, Height = (nuint)height, Depth = 1 },
             buffer, 0, (nuint)(width * 4), (nuint)bytes, 0);
-        MetalNative.SendVoid(blit, MetalNative.Selector("endEncoding"));
-        MetalNative.Send(commandBuffer, MetalNative.Selector("retain"));
+        blit.EndEncoding();
+        commandBuffer.Retain();
         return new MetalFrameReadback(commandBuffer, texture, buffer, width, height, isHdr, sdrWhiteLevel);
     }
 
@@ -847,17 +849,17 @@ internal sealed class MetalFrameReadback : IDisposable
     public CapturedFrame? TakeFrame(out string error)
     {
         error = string.Empty;
-        if (_commandBuffer == 0 || _buffer == 0)
+        if (_commandBuffer.IsNull || _buffer == 0)
         {
             error = "the readback was released";
             return null;
         }
 
-        var status = MetalV2Native.SendValue(_commandBuffer, MetalNative.Selector("status"));
+        var status = _commandBuffer.Status();
         if (status != CommandBufferCompleted)
         {
             error = status == CommandBufferError
-                ? $"the command buffer failed: {MetalNative.DescribeError(MetalNative.Send(_commandBuffer, MetalNative.Selector("error")))}"
+                ? $"the command buffer failed: {MetalNative.DescribeError(_commandBuffer.Error())}"
                 : $"the command buffer has not completed (status {status})";
             return null;
         }
@@ -874,17 +876,19 @@ internal sealed class MetalFrameReadback : IDisposable
 
     public void Dispose()
     {
-        var commandBuffer = Interlocked.Exchange(ref _commandBuffer, 0);
-        if (commandBuffer == 0)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
+
+        var commandBuffer = _commandBuffer;
+        _commandBuffer = default;
 
         // The command buffer keeps what it references alive until it completes: releasing ours never frees memory the
         // GPU still writes.
         MetalNative.SendVoid(_texture, MetalNative.Selector("release"));
         MetalNative.SendVoid(_buffer, MetalNative.Selector("release"));
-        MetalNative.SendVoid(commandBuffer, MetalNative.Selector("release"));
+        commandBuffer.Release();
         _texture = 0;
         _buffer = 0;
         Interlocked.Decrement(ref _live);

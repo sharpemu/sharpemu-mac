@@ -31,10 +31,6 @@ public sealed unsafe class MetalChunkedWindowTests(ITestOutputHelper output)
     private const ulong GranuleBytes = Mib;
     private const ulong RequestedMaxWindowBytes = 1024 * Mib;
 
-    private static readonly nint SelBlit = MetalNative.Selector("blitCommandEncoder");
-    private static readonly nint SelEnd = MetalNative.Selector("endEncoding");
-    private static readonly nint SelCopy =
-        MetalNative.Selector("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:");
 
     private sealed class ChunkedBacking : IGuestBackedSpace, IDisposable
     {
@@ -208,9 +204,9 @@ public sealed unsafe class MetalChunkedWindowTests(ITestOutputHelper output)
 
     private static void Copy(MetalTransferHarness harness, in MetalGuestRange range, nint destination, ulong size)
     {
-        var blit = MetalNative.Send(harness.CommandBuffer, SelBlit);
-        MetalNative.SendCopyBuffer(blit, SelCopy, range.Buffer, (nuint)range.Offset, destination, 0, (nuint)size);
-        MetalNative.SendVoid(blit, SelEnd);
+        var blit = harness.CommandBuffer.BlitEncoder();
+        blit.CopyBuffer(range.Buffer, (nuint)range.Offset, destination, 0, (nuint)size);
+        blit.EndEncoding();
     }
 
     private bool RequireDevice()

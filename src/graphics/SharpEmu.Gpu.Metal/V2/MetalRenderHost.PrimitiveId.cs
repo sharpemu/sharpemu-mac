@@ -5,7 +5,8 @@ using SharpEmu.ShaderCompiler.Metal;
 
 namespace SharpEmu.Gpu.Metal.V2;
 
-// The primitive index of the ObjPrimID write on mesh pipelines (Gen5MslPrimitiveId): the mesh function writes it.
+// The primitive index of the ObjPrimID write on mesh pipelines (Gen5MslPrimitiveId): the mesh function writes it. (A
+// rectangle list's pixel function halves its triangles' index instead: RequireRemappedPixelFunction.)
 internal sealed partial class MetalRenderHost
 {
     private static long _geometryPrimitiveIdPipelines;
@@ -18,11 +19,11 @@ internal sealed partial class MetalRenderHost
 
     private static bool UsesPrimitiveIdForm(Gen5MslMeshInfo? mesh, MetalShaderModule? pixelModule)
     {
-        if (mesh is null || pixelModule is null)
-        {
-            return false;
-        }
+        return mesh is not null && pixelModule is not null && ReadsPrimitiveId(pixelModule);
+    }
 
+    private static bool ReadsPrimitiveId(MetalShaderModule pixelModule)
+    {
         lock (pixelModule)
         {
             return pixelModule.ReadsPrimitiveId ??= Gen5MslPrimitiveId.IsRead(pixelModule.Compiled.AcquireShader());

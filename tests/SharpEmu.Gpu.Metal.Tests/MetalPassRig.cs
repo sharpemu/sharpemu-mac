@@ -27,7 +27,7 @@ internal sealed unsafe class MetalPassRig : IDisposable
     public const ulong GuestBase = 0x2_0000_0000;
     public const byte GuestPattern = 0x11;
 
-    private readonly nint _queue;
+    private readonly MetalQueue _queue;
     private readonly AddressSpace _space = new();
     private readonly PageGuard _pages;
     private readonly Backing _backing;
@@ -35,7 +35,7 @@ internal sealed unsafe class MetalPassRig : IDisposable
 
     public MetalPassRig(nint device, ulong guestBytes)
     {
-        _queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+        _queue = MetalQueue.Create(device);
         _pages = new PageGuard(_space);
         _backing = new Backing(guestBytes);
         Host = new MetalRenderHost(device, _queue, _backing, _backing, _pages, new MetalGpuWorkerRelay(static () => { }));
@@ -413,7 +413,7 @@ internal sealed unsafe class MetalPassRig : IDisposable
         Host.Dispose();
         _pages.Dispose();
         _backing.Dispose();
-        MetalNative.SendVoid(_queue, MetalNative.Selector("release"));
+        _queue.Release();
     }
 
     private sealed class AddressSpace : IGuestAddressSpace

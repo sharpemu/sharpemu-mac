@@ -25,9 +25,6 @@ public sealed unsafe partial class MetalImageBudgetTests
     private const ulong CutAddress = GuestBase + 0x100000;
     private const ulong FullAddress = GuestBase + 0x200000;
 
-    private static readonly nint SelCopyLevelToBuffer = MetalNative.Selector(
-        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-        "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:");
 
     // ---- Policy ------------------------------------------------------------------------
 
@@ -316,7 +313,7 @@ public sealed unsafe partial class MetalImageBudgetTests
         var rowBytes = (ulong)width * 4;
         var buffer = rig.Harness.Buffer(rowBytes * height);
         var blit = rig.Harness.Tiler.BeginBlit(rig.Harness);
-        MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyLevelToBuffer,
+        blit.CopyTextureToBuffer(
             texture, 0, level, default, new MtlSize { Width = width, Height = height, Depth = 1 },
             buffer, 0, (nuint)rowBytes, (nuint)(rowBytes * height), (nuint)MtlBlitOption.None);
         MetalTiler.EndEncoding(blit);

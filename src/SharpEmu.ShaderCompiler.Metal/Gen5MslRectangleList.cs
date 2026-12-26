@@ -11,21 +11,23 @@ namespace SharpEmu.ShaderCompiler.Metal;
 // A guest rectangle is three vertices; the rasterizer derives the fourth corner from the
 // three transformed ones (v1 + v2 - v0 about the right-angle corner) and fills the
 // rectangle, with every output extended over it. Metal has no geometry stage and a vertex
-// function sees one vertex, so the corner cannot be made there. A post-tessellation vertex
-// function can: drawn as a three-control-point quad patch with every tessellation factor
-// at 1, the tessellator emits the patch's four corners as two triangles, and each corner
-// invocation gets all three control points - their [[stage_in]] attributes fetched by the
-// vertex descriptor, so a program with vertex buffers works unchanged. Each invocation runs
-// the guest program for the three guest vertices and returns its own corner, except that an
-// output the pixel program reads flat takes the first guest vertex's value at every corner, as
-// upstream's rectangle geometry shader gives it (so the form is per flat-location set).
+// function sees one vertex, so this form reads the vertices itself: it is drawn as two triangles
+// (six vertices, no vertex descriptor) per rectangle, and each invocation runs the guest program
+// for the rectangle's three vertices, whose attributes it fetches from the vertex buffers
+// (Gen5MslVertexFetch) or whose ids it takes from the draw block and the index buffer, and returns
+// its own corner. An output the pixel program reads flat takes the first guest vertex's value at
+// every corner, as upstream's rectangle geometry shader gives it (so the form is per flat-location
+// set, and per vertex layout).
+//
+// It used to be a post-tessellation function drawn as a three-control-point quad patch, whose
+// invocations Metal hands all three control points. Metal 4's encoders draw no patches.
 //
 // The program body is the translated vertex entry turned into a plain function, so this
 // form needs nothing from the translator but its output, and a library is only built for
 // it when a rectangle-list pipeline uses the program.
 public static partial class Gen5MslRectangleList
 {
-    /// <summary>The post-tessellation entry point of the source <see cref="BuildSource"/> returns.</summary>
+    /// <summary>The entry point of the source <see cref="BuildSource"/> returns.</summary>
     public const string EntryPoint = "gen5_vs_rect";
 
     /// <summary>Vertex-stage slot of the per-draw block (see <see cref="DrawInfoByteSize"/>).</summary>
@@ -44,8 +46,10 @@ public static partial class Gen5MslRectangleList
     /// <summary>Guest vertices per rectangle.</summary>
     public const uint VerticesPerRectangle = 3;
 
+    /// <summary>Vertices the form is drawn with per rectangle: two triangles.</summary>
+    public const uint DrawnVerticesPerRectangle = 6;
+
     private const string GuestFunction = "gen5_vs_guest";
-    private const string ControlPoints = "sharpemu_rect_points";
 
     [GeneratedRegex(@"\s*\[\[[^\]]*\]\]")]
     private static partial Regex AttributePattern();
@@ -109,9 +113,11 @@ public static partial class Gen5MslRectangleList
     /// guest rectangle's first vertex's value at all four corners, whichever corner is the right angle and whatever
     /// the provoking-vertex mode (upstream's RectangleGeometryShader: <c>LoadVertex(index, 0)</c> for a flat output
     /// and for built-ins 9 and 10). Every other output takes its own corner's value, and the generated corner
-    /// v1 + v2 - v0 about the right angle.
+    /// v1 + v2 - v0 about the right angle. A program that fetches vertex attributes needs their layout,
+    /// <paramref name="attributes"/>, which a vertex descriptor would hold.
     /// </summary>
-    public static string BuildSource(Gen5MslShader shader, uint flatLocations = 0)
+    public static string BuildSource(
+        Gen5MslShader shader, uint flatLocations = 0, IReadOnlyList<Gen5MslVertexAttribute>? attributes = null)
     {
         if (shader.Stage != Gen5MslStage.Vertex)
         {
@@ -142,6 +148,7 @@ public static partial class Gen5MslRectangleList
         var entryParameters = new List<string>();
         var arguments = new List<string>();
         var readsStageIn = false;
+        string? instance = null;
         for (var index = start + 1; index < open; index++)
         {
             var parameter = lines[index].Trim().TrimEnd(',', ')').Trim();
@@ -156,26 +163,46 @@ public static partial class Gen5MslRectangleList
             if (parameter.Contains("[[stage_in]]", StringComparison.Ordinal))
             {
                 readsStageIn = true;
-                arguments.Add($"{ControlPoints}[corner]");
+                arguments.Add("input");
                 continue;
             }
 
             if (parameter.Contains("[[vertex_id]]", StringComparison.Ordinal))
             {
-                arguments.Add("sharpemu_rect_vertex_id(sharpemu_rect_draw, sharpemu_rect_indices, sharpemu_rect_patch, corner)");
+                arguments.Add("vertex_index");
                 continue;
             }
 
-            // A post-tessellation function has no [[base_vertex]]; the draw block holds the
-            // base the vertex ids above count from.
+            // The draw starts at vertex 0; the draw block holds the base the guest's vertex ids count from.
             if (parameter.Contains("[[base_vertex]]", StringComparison.Ordinal))
             {
                 arguments.Add("sharpemu_rect_base_vertex(sharpemu_rect_draw)");
                 continue;
             }
 
+            if (parameter.Contains("[[instance_id]]", StringComparison.Ordinal))
+            {
+                instance = name;
+            }
+
             entryParameters.Add(parameter);
             arguments.Add(name);
+        }
+
+        if (readsStageIn && attributes is null)
+        {
+            throw new ArgumentException("The vertex program fetches attributes and no vertex layout is given.", nameof(attributes));
+        }
+
+        if (instance is null)
+        {
+            instance = "sharpemu_rect_instance";
+            entryParameters.Add($"uint {instance} [[instance_id]]");
+        }
+
+        if (readsStageIn)
+        {
+            entryParameters.AddRange(Gen5MslVertexFetch.Parameters(attributes!));
         }
 
         var source = new StringBuilder(shader.Source.Length + 4096);
@@ -193,13 +220,12 @@ public static partial class Gen5MslRectangleList
         }
 
         EmitPrelude(source);
-        source.Append("[[patch(quad, 3)]]\n");
-        source.Append("vertex Gen5VsOut ").Append(EntryPoint).Append("(\n");
         if (readsStageIn)
         {
-            source.Append("    patch_control_point<Gen5VsIn> ").Append(ControlPoints).Append(" [[stage_in]],\n");
+            Gen5MslVertexFetch.Emit(source, lines, attributes!);
         }
 
+        source.Append("vertex Gen5VsOut ").Append(EntryPoint).Append("(\n");
         foreach (var parameter in entryParameters)
         {
             source.Append("    ").Append(parameter).Append(",\n");
@@ -207,22 +233,30 @@ public static partial class Gen5MslRectangleList
 
         source.Append($"    constant Gen5RectDraw& sharpemu_rect_draw [[buffer({DrawInfoBufferIndex})]],\n");
         source.Append($"    device const uint* sharpemu_rect_indices [[buffer({IndexBufferIndex})]],\n");
-        source.Append("    uint sharpemu_rect_patch [[patch_id]],\n");
-        source.Append("    float2 sharpemu_rect_uv [[position_in_patch]])\n");
+        source.Append("    uint sharpemu_rect_vertex [[vertex_id]])\n");
         source.Append("{\n");
+        source.Append($"    const uint rectangle = sharpemu_rect_vertex / {DrawnVerticesPerRectangle}u;\n");
+        source.Append($"    const uint drawn = sharpemu_rect_vertex % {DrawnVerticesPerRectangle}u;\n");
         // One call site, so the program is inlined once; every invocation runs all three
         // vertices, which keeps the wave operations inside it in uniform control flow.
         source.Append("    Gen5VsOut guest[3];\n");
         source.Append("    for (uint corner = 0u; corner < 3u; corner++)\n");
         source.Append("    {\n");
+        source.Append("        const uint vertex_index = sharpemu_rect_vertex_id(sharpemu_rect_draw, sharpemu_rect_indices, rectangle, corner);\n");
+        if (readsStageIn)
+        {
+            source.Append("        const Gen5VsIn input = ").Append(Gen5MslVertexFetch.Call(attributes!, "vertex_index", instance)).Append(";\n");
+        }
+
         source.Append("        guest[corner] = ").Append(GuestFunction).Append('(').Append(string.Join(", ", arguments)).Append(");\n");
         source.Append("    }\n\n");
         source.Append("    const uint first = sharpemu_rect_right_angle(guest[0].sharpemu_position, guest[1].sharpemu_position, guest[2].sharpemu_position);\n");
         source.Append("    const Gen5VsOut o0 = guest[first];\n");
         source.Append("    const Gen5VsOut o1 = guest[(first + 1u) % 3u];\n");
         source.Append("    const Gen5VsOut o2 = guest[(first + 2u) % 3u];\n");
-        source.Append("    const bool far_u = sharpemu_rect_uv.x > 0.5f;\n");
-        source.Append("    const bool far_v = sharpemu_rect_uv.y > 0.5f;\n");
+        // The triangles are corners 0, 1, 2 and 2, 1, 3, so both keep the guest triangle's facing.
+        source.Append("    const bool far_u = drawn == 1u || drawn >= 4u;\n");
+        source.Append("    const bool far_v = drawn == 2u || drawn == 3u || drawn == 5u;\n");
         source.Append("    Gen5VsOut corner;\n");
         source.Append("    if (!far_v)\n");
         source.Append("    {\n");
@@ -333,10 +367,10 @@ public static partial class Gen5MslRectangleList
 
             // The guest vertex index of one corner of a rectangle: consecutive vertices from
             // vertex_base for an automatic draw, the index buffer's entry plus the vertex offset
-            // for an indexed one. The control points Metal fetched are the same vertices.
-            static inline uint sharpemu_rect_vertex_id(constant Gen5RectDraw& draw, device const uint* indices, uint patch, uint corner)
+            // for an indexed one.
+            static inline uint sharpemu_rect_vertex_id(constant Gen5RectDraw& draw, device const uint* indices, uint rectangle, uint corner)
             {
-                const uint slot = patch * 3u + corner;
+                const uint slot = rectangle * 3u + corner;
                 if (draw.index_type == 0u)
                 {
                     return draw.vertex_base + slot;

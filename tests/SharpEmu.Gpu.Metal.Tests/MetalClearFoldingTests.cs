@@ -187,7 +187,7 @@ public sealed unsafe partial class MetalClearFoldingTests(ITestOutputHelper outp
 
                 // A dispatch that binds only another texture leaves the clear waiting.
                 host.NoteUsedResource(rig.TextureOf(OtherAddress), 1);
-                Assert.NotEqual(0, host.EnsureComputeEncoder());
+                Assert.False(host.EnsureComputeEncoder().IsNull);
                 Assert.Equal(1, host.PendingClearCount);
             }
 
@@ -201,7 +201,7 @@ public sealed unsafe partial class MetalClearFoldingTests(ITestOutputHelper outp
                     PixelFormatRgba8Unorm);
                 Assert.NotEqual(0, view);
                 host.NoteUsedResource(view, 1);
-                Assert.NotEqual(0, host.EnsureComputeEncoder());
+                Assert.False(host.EnsureComputeEncoder().IsNull);
                 Assert.Equal(0, host.PendingClearCount);
             }
         }
@@ -324,7 +324,7 @@ public sealed unsafe partial class MetalClearFoldingTests(ITestOutputHelper outp
 
     private sealed class Rig : IDisposable
     {
-        private readonly nint _queue;
+        private readonly MetalQueue _queue;
         private readonly AddressSpace _space = new();
         private readonly PageGuard _pages;
         private readonly Backing _backing = new();
@@ -333,7 +333,7 @@ public sealed unsafe partial class MetalClearFoldingTests(ITestOutputHelper outp
         // backing, so a range can cross a window edge; tests in this assembly do not run in parallel.
         public Rig(nint device, int granuleMegabytes = 0)
         {
-            _queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+            _queue = MetalQueue.Create(device);
             _pages = new PageGuard(_space);
             const string granule = "SHARPEMU_METAL_V2_GRANULE_MB";
             var configured = Environment.GetEnvironmentVariable(granule);
@@ -449,7 +449,7 @@ public sealed unsafe partial class MetalClearFoldingTests(ITestOutputHelper outp
             Host.Dispose();
             _pages.Dispose();
             _backing.Dispose();
-            MetalNative.SendVoid(_queue, MetalNative.Selector("release"));
+            _queue.Release();
         }
     }
 

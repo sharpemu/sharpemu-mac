@@ -91,6 +91,9 @@ internal sealed class MetalSuperResolutionFrame
     public bool DisplayMotion { get; init; }
     public float PreExposure { get; init; } = 1;
     public bool DepthReversed { get; init; }
+
+    /// <summary>Whether the request says which way its depth runs, by its flag or its projection.</summary>
+    public bool DepthDirectionKnown { get; init; }
     public bool Reset { get; init; }
     public bool UseExposureTexture { get; init; }
     public bool PassThrough { get; init; }
@@ -124,6 +127,9 @@ internal sealed class MetalSuperResolutionFrame
         var motionSizeX = displayMotion ? outputWidth : renderWidth;
         var motionSizeY = displayMotion ? outputHeight : renderHeight;
         var exposureMode = MetalSuperResolutionTuning.Exposure;
+        var depthReversed = (dispatch.Flags & SuperResolutionFlags.ReverseDepth) != 0
+            ? true
+            : MetalSuperResolutionTuning.InferReverseDepth(MetalSuperResolutionTuning.Projection(dispatch));
         return new MetalSuperResolutionFrame
         {
             ContextId = dispatch.ContextId,
@@ -149,8 +155,8 @@ internal sealed class MetalSuperResolutionFrame
             MotionScaleY = MotionScale(dispatch.MotionVectorScaleY, motionSizeY) * MetalSuperResolutionTuning.MotionSignY,
             DisplayMotion = displayMotion,
             PreExposure = dispatch.PreExposure > 0 ? FiniteOr(dispatch.PreExposure, 1) : 1,
-            DepthReversed = (dispatch.Flags & SuperResolutionFlags.ReverseDepth) != 0 ||
-                MetalSuperResolutionTuning.InferReverseDepth(MetalSuperResolutionTuning.Projection(dispatch)) == true,
+            DepthReversed = depthReversed == true,
+            DepthDirectionKnown = depthReversed is not null,
             Reset = dispatch.Reset,
             UseExposureTexture = exposureWidth == 1 && exposureHeight == 1 && exposureMode != "auto" &&
                 (exposureMode == "texture" || (dispatch.Flags & SuperResolutionFlags.AutoExposure) == 0),
@@ -302,8 +308,6 @@ internal sealed class MetalSuperResolution : IDisposable
     private const ulong UsageShaderWrite = 2;
     private const ulong StorageModePrivate = 2;
 
-    private static readonly nint SelComputeEncoder = MetalNative.Selector("computeCommandEncoder");
-    private static readonly nint SelEndEncoding = MetalNative.Selector("endEncoding");
     private static readonly nint SelRelease = MetalNative.Selector("release");
     private static readonly nint SelTextureDescriptor =
         MetalNative.Selector("texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
@@ -322,6 +326,7 @@ internal sealed class MetalSuperResolution : IDisposable
     private MetalSuperResolutionKernels? _kernels;
     private TemporalState? _temporal;
     private SpatialState? _spatial;
+    private nint _compiler;
     private long _scalerBuilds;
     private long _resets;
     private int _idleFrames;
@@ -352,7 +357,10 @@ internal sealed class MetalSuperResolution : IDisposable
     public long HistoryResets => Interlocked.Read(ref _resets);
 
     // The temporal scaler in use (tests read its properties back).
-    internal nint TemporalScaler => _temporal?.Scaler ?? 0;
+    internal nint TemporalScaler => _temporal?.Scaler.Handle ?? 0;
+
+    /// <summary>What the last dispatch leaves for the frame interpolator; null unless it took the temporal path.</summary>
+    internal MetalInterpolationInputs? LastTemporal { get; private set; }
 
     // Whether resources are held (released after IdleFramesBeforeRelease flips without a dispatch).
     public bool HoldsResources => _temporal is not null || _spatial is not null;
@@ -458,9 +466,10 @@ internal sealed class MetalSuperResolution : IDisposable
     /// orders its own encoders. Returns the path taken; None when the output was not written.
     /// </summary>
     public MetalSuperResolutionPath Encode(
-        nint commandBuffer, MetalSuperResolutionFrame frame, Action<nint>? encoderStarted = null, Action<nint>? encoderEnding = null)
+        MetalCommandBuffer commandBuffer, MetalSuperResolutionFrame frame, Action<MetalEncoder>? encoderStarted = null, Action<MetalEncoder>? encoderEnding = null)
     {
         Volatile.Write(ref _idleFrames, 0);
+        LastTemporal = null;
         var (path, reason) = Choose(frame, _backend, _temporalSupported, _spatialSupported, _scaleRange);
         if (path == MetalSuperResolutionPath.Temporal && !TryEncodeTemporal(commandBuffer, frame, encoderStarted, encoderEnding))
         {
@@ -541,7 +550,7 @@ internal sealed class MetalSuperResolution : IDisposable
     private sealed class TemporalState
     {
         public required TemporalKey Key;
-        public nint Scaler;
+        public required MetalFxScaler Scaler;
         public nint Color;
         public nint Depth;
         public nint Motion;
@@ -555,7 +564,8 @@ internal sealed class MetalSuperResolution : IDisposable
 
         public void Release()
         {
-            foreach (var handle in (ReadOnlySpan<nint>)[Scaler, Color, Depth, Motion, Output, Exposure, Reactive])
+            Scaler.Release();
+            foreach (var handle in (ReadOnlySpan<nint>)[Color, Depth, Motion, Output, Exposure, Reactive])
             {
                 if (handle != 0)
                 {
@@ -577,7 +587,7 @@ internal sealed class MetalSuperResolution : IDisposable
         Math.Max(frame.RenderWidth, Math.Min(frame.ColorWidth, frame.ScaledWidth)),
         Math.Max(frame.RenderHeight, Math.Min(frame.ColorHeight, frame.ScaledHeight)));
 
-    private bool TryEncodeTemporal(nint commandBuffer, MetalSuperResolutionFrame frame, Action<nint>? started, Action<nint>? ending)
+    private bool TryEncodeTemporal(MetalCommandBuffer commandBuffer, MetalSuperResolutionFrame frame, Action<MetalEncoder>? started, Action<MetalEncoder>? ending)
     {
         var useReactive = frame.Reactive != 0;
         var (scalerWidth, scalerHeight) = ScalerInputSize(frame);
@@ -587,7 +597,7 @@ internal sealed class MetalSuperResolution : IDisposable
         {
             _temporal?.Release();
             _temporal = null;
-            state = BuildTemporal(key);
+            state = BuildTemporal(key, commandBuffer.IsMetal4);
             if (state is null)
             {
                 return false;
@@ -657,6 +667,7 @@ internal sealed class MetalSuperResolution : IDisposable
             kernels.Stage(encoder, frame.Reactive, state.Reactive, render, false, inputWidth, inputHeight);
         }
 
+        state.Scaler.InputsWritten(encoder);
         CloseCompute(encoder, ending);
         if (frame.MotionVectorsJittered)
         {
@@ -665,7 +676,7 @@ internal sealed class MetalSuperResolution : IDisposable
                 : "[PSSR][WARN] The guest's motion vectors include the jitter (v900 packet); SHARPEMU_PSSR_MV_JITTER_CANCEL=0 passes them to MetalFX as they are.");
         }
 
-        var scaler = state.Scaler;
+        var scaler = state.Scaler.Handle;
         MetalNative.SendVoid(scaler, MetalFxNative.SelSetColorTexture, state.Color);
         MetalNative.SendVoid(scaler, MetalFxNative.SelSetDepthTexture, state.Depth);
         MetalNative.SendVoid(scaler, MetalFxNative.SelSetMotionTexture, state.Motion);
@@ -691,12 +702,15 @@ internal sealed class MetalSuperResolution : IDisposable
         }
 
         state.Fresh = false;
-        MetalNative.SendVoid(scaler, MetalFxNative.SelEncode, commandBuffer);
+        state.Scaler.Encode(commandBuffer, [state.Color, state.Depth, state.Motion, state.Output, state.Exposure, state.Reactive]);
         CopyOut(commandBuffer, state.Output, frame, started, ending);
+        LastTemporal = new MetalInterpolationInputs(
+            state.Depth, state.Motion, state.Key.InputWidth, state.Key.InputHeight, frame.RenderWidth, frame.RenderHeight,
+            frame.OutputWidth, frame.OutputHeight, jitter, new Vector2(motionScaleX, motionScaleY), frame.DepthReversed, reset);
         return true;
     }
 
-    private TemporalState? BuildTemporal(TemporalKey key)
+    private TemporalState? BuildTemporal(TemporalKey key, bool metal4)
     {
         var descriptor = MetalFxNative.NewDescriptor("MTLFXTemporalScalerDescriptor");
         try
@@ -720,15 +734,17 @@ internal sealed class MetalSuperResolution : IDisposable
                 MetalV2Native.SendVoidValue(descriptor, MetalFxNative.SelSetReactiveFormat, (nuint)MtlFormat.R8Unorm);
             }
 
-            var scaler = MetalNative.Send(descriptor, MetalFxNative.SelNewTemporal, _device);
-            if (scaler == 0)
+            var made = MetalFxScaler.Create(
+                _device, descriptor, MetalFxNative.SelNewTemporal, MetalFxNative.SelNewMetal4Temporal, Compiler(metal4));
+            if (made is null)
             {
                 LogOnce($"temporal-nil-{key}", $"[PSSR][WARN] MetalFX did not create a temporal scaler for {key}.");
                 return null;
             }
 
+            var scaler = made.Handle;
             Interlocked.Increment(ref _scalerBuilds);
-            var state = new TemporalState { Key = key, Scaler = scaler };
+            var state = new TemporalState { Key = key, Scaler = made };
             state.Color = NewTexture(key.ColorFormat, key.InputWidth, key.InputHeight, Usage(scaler, MetalFxNative.SelColorUsage));
             state.Depth = NewTexture(MtlFormat.R32Float, key.InputWidth, key.InputHeight, Usage(scaler, MetalFxNative.SelDepthUsage));
             state.Motion = NewTexture(MtlFormat.Rg16Float, key.InputWidth, key.InputHeight, Usage(scaler, MetalFxNative.SelMotionUsage));
@@ -745,6 +761,24 @@ internal sealed class MetalSuperResolution : IDisposable
         }
     }
 
+    // What makes scalers for Metal 4 command buffers; zero for a classic one, or where MetalFX has none for Metal 4 (the
+    // scaler then runs on a classic part of the command buffer).
+    private nint Compiler(bool metal4)
+    {
+        if (!metal4)
+        {
+            return 0;
+        }
+
+        if (!MetalFxNative.Metal4Supported(_device))
+        {
+            LogOnce("metal4fx", "[PSSR][INFO] MetalFX has no Metal 4 scalers on this device; its classic ones are used.");
+            return 0;
+        }
+
+        return _compiler != 0 ? _compiler : _compiler = Metal4Native.NewCompiler(_device);
+    }
+
     // ---- Spatial ----
 
     private readonly record struct SpatialKey(
@@ -753,13 +787,14 @@ internal sealed class MetalSuperResolution : IDisposable
     private sealed class SpatialState
     {
         public required SpatialKey Key;
-        public nint Scaler;
+        public required MetalFxScaler Scaler;
         public nint Color;
         public nint Output;
 
         public void Release()
         {
-            foreach (var handle in (ReadOnlySpan<nint>)[Scaler, Color, Output])
+            Scaler.Release();
+            foreach (var handle in (ReadOnlySpan<nint>)[Color, Output])
             {
                 if (handle != 0)
                 {
@@ -786,7 +821,7 @@ internal sealed class MetalSuperResolution : IDisposable
         _ => MetalFxNative.SpatialHdr,
     };
 
-    private bool TryEncodeSpatial(nint commandBuffer, MetalSuperResolutionFrame frame, Action<nint>? started, Action<nint>? ending)
+    private bool TryEncodeSpatial(MetalCommandBuffer commandBuffer, MetalSuperResolutionFrame frame, Action<MetalEncoder>? started, Action<MetalEncoder>? ending)
     {
         var (scalerWidth, scalerHeight) = ScalerInputSize(frame);
         var key = new SpatialKey(scalerWidth, scalerHeight, frame.ScaledWidth, frame.ScaledHeight,
@@ -795,7 +830,7 @@ internal sealed class MetalSuperResolution : IDisposable
         {
             _spatial?.Release();
             _spatial = null;
-            state = BuildSpatial(key);
+            state = BuildSpatial(key, commandBuffer.IsMetal4);
             if (state is null)
             {
                 return false;
@@ -811,17 +846,18 @@ internal sealed class MetalSuperResolution : IDisposable
             new Vector2(frame.RenderX, frame.RenderY), Vector2.One, HasJitter(frame) ? new Vector2(frame.JitterX, frame.JitterY) : Vector2.Zero,
             Vector2.One / new Vector2(frame.ColorWidth, frame.ColorHeight), frame.RenderWidth, frame.RenderHeight,
             HasJitter(frame) ? 1u : 0u, 1), false, key.InputWidth, key.InputHeight);
+        state.Scaler.InputsWritten(encoder);
         CloseCompute(encoder, ending);
-        MetalNative.SendVoid(state.Scaler, MetalFxNative.SelSetColorTexture, state.Color);
-        MetalNative.SendVoid(state.Scaler, MetalFxNative.SelSetOutputTexture, state.Output);
-        MetalV2Native.SendVoidValue(state.Scaler, MetalFxNative.SelSetContentWidth, frame.RenderWidth);
-        MetalV2Native.SendVoidValue(state.Scaler, MetalFxNative.SelSetContentHeight, frame.RenderHeight);
-        MetalNative.SendVoid(state.Scaler, MetalFxNative.SelEncode, commandBuffer);
+        MetalNative.SendVoid(state.Scaler.Handle, MetalFxNative.SelSetColorTexture, state.Color);
+        MetalNative.SendVoid(state.Scaler.Handle, MetalFxNative.SelSetOutputTexture, state.Output);
+        MetalV2Native.SendVoidValue(state.Scaler.Handle, MetalFxNative.SelSetContentWidth, frame.RenderWidth);
+        MetalV2Native.SendVoidValue(state.Scaler.Handle, MetalFxNative.SelSetContentHeight, frame.RenderHeight);
+        state.Scaler.Encode(commandBuffer, [state.Color, state.Output]);
         CopyOut(commandBuffer, state.Output, frame, started, ending);
         return true;
     }
 
-    private SpatialState? BuildSpatial(SpatialKey key)
+    private SpatialState? BuildSpatial(SpatialKey key, bool metal4)
     {
         var descriptor = MetalFxNative.NewDescriptor("MTLFXSpatialScalerDescriptor");
         try
@@ -833,18 +869,20 @@ internal sealed class MetalSuperResolution : IDisposable
             MetalV2Native.SendVoidValue(descriptor, MetalFxNative.SelSetOutputWidth, key.OutputWidth);
             MetalV2Native.SendVoidValue(descriptor, MetalFxNative.SelSetOutputHeight, key.OutputHeight);
             MetalV2Native.SendVoidValue(descriptor, MetalFxNative.SelSetColorProcessingMode, key.ProcessingMode);
-            var scaler = MetalNative.Send(descriptor, MetalFxNative.SelNewSpatial, _device);
-            if (scaler == 0)
+            var made = MetalFxScaler.Create(
+                _device, descriptor, MetalFxNative.SelNewSpatial, MetalFxNative.SelNewMetal4Spatial, Compiler(metal4));
+            if (made is null)
             {
                 LogOnce($"spatial-nil-{key}", $"[PSSR][WARN] MetalFX did not create a spatial scaler for {key}.");
                 return null;
             }
 
+            var scaler = made.Handle;
             Interlocked.Increment(ref _scalerBuilds);
             return new SpatialState
             {
                 Key = key,
-                Scaler = scaler,
+                Scaler = made,
                 Color = NewTexture(key.ColorFormat, key.InputWidth, key.InputHeight, Usage(scaler, MetalFxNative.SelColorUsage)),
                 Output = NewTexture(key.ColorFormat, key.OutputWidth, key.OutputHeight, Usage(scaler, MetalFxNative.SelOutputUsage)),
             };
@@ -857,7 +895,7 @@ internal sealed class MetalSuperResolution : IDisposable
 
     // ---- Basic ----
 
-    private void EncodeBlit(nint commandBuffer, MetalSuperResolutionFrame frame, bool jitterCompensated, Action<nint>? started, Action<nint>? ending)
+    private void EncodeBlit(MetalCommandBuffer commandBuffer, MetalSuperResolutionFrame frame, bool jitterCompensated, Action<MetalEncoder>? started, Action<MetalEncoder>? ending)
     {
         var encoder = OpenCompute(commandBuffer, started);
         Kernels().Blit(encoder, frame.Color, frame.Output, MetalBlitParameters.For(
@@ -867,7 +905,7 @@ internal sealed class MetalSuperResolution : IDisposable
         CloseCompute(encoder, ending);
     }
 
-    private void CopyOut(nint commandBuffer, nint scaled, MetalSuperResolutionFrame frame, Action<nint>? started, Action<nint>? ending)
+    private void CopyOut(MetalCommandBuffer commandBuffer, nint scaled, MetalSuperResolutionFrame frame, Action<MetalEncoder>? started, Action<MetalEncoder>? ending)
     {
         var encoder = OpenCompute(commandBuffer, started);
         if (frame.Expands)
@@ -886,10 +924,10 @@ internal sealed class MetalSuperResolution : IDisposable
 
     private MetalSuperResolutionKernels Kernels() => _kernels ??= new MetalSuperResolutionKernels(_device);
 
-    private static nint OpenCompute(nint commandBuffer, Action<nint>? started)
+    internal static MetalEncoder OpenCompute(MetalCommandBuffer commandBuffer, Action<MetalEncoder>? started)
     {
-        var encoder = MetalNative.Send(commandBuffer, SelComputeEncoder);
-        if (encoder == 0)
+        var encoder = commandBuffer.ComputeEncoder();
+        if (encoder.IsNull)
         {
             throw SharpEmu.Libs.Gpu.Scheduling.GpuFatal.Fatal("A Metal compute encoder could not be created for a PSSR dispatch.");
         }
@@ -898,22 +936,24 @@ internal sealed class MetalSuperResolution : IDisposable
         return encoder;
     }
 
-    private static void CloseCompute(nint encoder, Action<nint>? ending)
+    internal static void CloseCompute(MetalEncoder encoder, Action<MetalEncoder>? ending)
     {
         ending?.Invoke(encoder);
-        MetalNative.SendVoid(encoder, SelEndEncoding);
+        encoder.EndEncoding();
     }
 
-    private static ulong Usage(nint scaler, nint selector) =>
+    internal static ulong Usage(nint scaler, nint selector) =>
         MetalV2Native.SendValue(scaler, selector) | UsageShaderRead | UsageShaderWrite;
 
-    private nint NewTexture(ulong format, uint width, uint height, ulong usage)
+    private nint NewTexture(ulong format, uint width, uint height, ulong usage) => NewTexture(_device, format, width, height, usage);
+
+    internal static nint NewTexture(nint device, ulong format, uint width, uint height, ulong usage)
     {
         var descriptor = MetalNative.SendTextureDescriptor(
             MetalNative.Class("MTLTextureDescriptor"), SelTextureDescriptor, (nuint)format, width, height, false);
         MetalV2Native.SendVoidValue(descriptor, SelSetUsage, (nuint)(usage | UsageShaderWrite));
         MetalV2Native.SendVoidValue(descriptor, SelSetStorageMode, (nuint)StorageModePrivate);
-        var texture = MetalNative.Send(_device, SelNewTexture, descriptor);
+        var texture = MetalNative.Send(device, SelNewTexture, descriptor);
         return texture != 0
             ? texture
             : throw SharpEmu.Libs.Gpu.Scheduling.GpuFatal.Fatal($"A PSSR scaler texture could not be created: format={format} {width}x{height}.");
@@ -949,6 +989,7 @@ internal sealed class MetalSuperResolution : IDisposable
     // Command buffers retain what they encoded, so the scalers and textures may go while work using them is in flight.
     public void ReleaseResources()
     {
+        LastTemporal = null;
         _temporal?.Release();
         _temporal = null;
         _spatial?.Release();
@@ -979,5 +1020,10 @@ internal sealed class MetalSuperResolution : IDisposable
         ReleaseResources();
         _kernels?.Dispose();
         _kernels = null;
+        if (_compiler != 0)
+        {
+            MetalNative.SendVoid(_compiler, SelRelease);
+            _compiler = 0;
+        }
     }
 }

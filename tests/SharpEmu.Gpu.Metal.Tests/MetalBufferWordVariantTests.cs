@@ -274,7 +274,7 @@ public sealed unsafe class MetalBufferWordVariantTests(ITestOutputHelper output)
         var source = new UInt128(7, 8);
         MetalPipelineStateKey Key(uint[]? words, int vertexWords = 2) =>
             MetalRenderHost.PipelineStateKeyOf(
-                description, source, source, false, false, 0, bufferWords: words, vertexBufferWords: vertexWords);
+                description, source, source, false, false, bufferWords: words, vertexBufferWords: vertexWords);
 
         Assert.Equal(Key([12, 0x1000]), Key([12, 0x1000]));
         Assert.NotEqual(Key(null, 0), Key([12, 0x1000]));
