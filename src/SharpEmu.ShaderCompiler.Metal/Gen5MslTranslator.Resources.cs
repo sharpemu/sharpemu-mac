@@ -1554,21 +1554,6 @@ public static partial class Gen5MslTranslator
                 return true;
             }
 
-            if (control.Glc && control.DwordCount == 2)
-            {
-                string InRange(uint offset) => Temp("bool", DeviceBufferFits(descriptor, byteOffset.At(offset), "4u"));
-                string Address(uint offset) => Temp("ulong", $"({descriptor.Base} + (ulong){byteOffset.At(offset)}) & {FormatULong(mask & ~3ul)}");
-                var (firstInRange, secondInRange) = (InRange(0), InRange(sizeof(uint)));
-                var (first, second) = (Address(0), Address(sizeof(uint)));
-                Line($"if ({ExecCondition($"{firstInRange} || {secondInRange}")})");
-                Line("{");
-                _indent++;
-                EmitDevicePairStore(first, firstInRange, second, secondInRange, control.VectorData);
-                _indent--;
-                Line("}");
-                return true;
-            }
-
             for (uint index = 0; index < control.DwordCount; index++)
             {
                 var componentOffset = byteOffset.At(index * sizeof(uint));
@@ -1994,10 +1979,6 @@ public static partial class Gen5MslTranslator
                         : $"(v[{control.SourceVectorRegister}] >> {sourceShift})";
                     Line($"sharpemu_store_device_bytes({DeviceArguments}, {address}, {source}, {byteCount}u);");
                 }
-                else if (control.Glc && control.DwordCount == 2)
-                {
-                    EmitDevicePairStore(address, "true", $"{address} + 4ul", "true", control.SourceVectorRegister);
-                }
                 else if (control.Glc)
                 {
                     // A GLC store writes through to where other workgroups' GLC loads read.
@@ -2285,12 +2266,6 @@ public static partial class Gen5MslTranslator
                         control.DestinationVectorRegister,
                         $"sharpemu_load_device_pair_coherent({DeviceArguments}, {aligned}, true, {aligned} + 4ul, true, {PairLockArguments})",
                         guardWithExec: false);
-                    return;
-                }
-
-                if (store && control.Glc && control.DwordCount == 2)
-                {
-                    EmitDevicePairStore(aligned, "true", $"{aligned} + 4ul", "true", control.SourceVectorRegister);
                     return;
                 }
 

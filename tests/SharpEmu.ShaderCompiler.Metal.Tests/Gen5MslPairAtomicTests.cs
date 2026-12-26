@@ -47,12 +47,12 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
         Assert.Contains($"device atomic_uint* {Gen5MslArgumentLayout.PairLocksName}", source, StringComparison.Ordinal);
     }
 
-    // The hardware writes a GLC STORE_DWORDX2 as one access, so it publishes a pair as SWAP_X2 does: it takes the lock the
-    // GLC LOAD_DWORDX2 of another workgroup reads under. A store without GLC promises nothing to a concurrent reader.
+    // A GLC STORE_DWORDX2 writes its two words coherently and never waits: the kernels that build a BVH store their nodes'
+    // bounds with it, and with the pair's lock around the store the trees came out broken (traversal ran into its step cap).
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void OnlyAGlcDwordx2StoreToABoundBufferWritesThePairUnderItsLock(bool glc)
+    public void ADwordx2StoreToABoundBufferTakesNoLock(bool glc)
     {
         var source = CompileBound(new Gen5ComputeFixture("buffer-store-x2",
         [
@@ -62,14 +62,15 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
             0xE0000000u | 0x1Du << 18 | (glc ? Glc : 0u) | 1u << 12, 0x80020401, // buffer_store_dwordx2 v[4:5], v1, s[8:11] offen [glc]
             0xBF810000,                                                         // s_endpgm
         ], 8, 64));
-        Assert.Equal(glc, TakesPairLock(source));
+        Assert.False(TakesPairLock(source));
+        Assert.Equal(glc, CoherentStore(source));
     }
 
     [Theory]
     [InlineData(0x1Du, true)]  // buffer_store_dwordx2
     [InlineData(0x1Du, false)]
-    [InlineData(0x1Cu, true)]  // buffer_store_dword: one word cannot tear
-    public void AGlcDwordx2StoreThroughADescriptorReadFromMemoryTakesThePairLock(uint opcode, bool glc)
+    [InlineData(0x1Cu, true)]  // buffer_store_dword
+    public void AStoreThroughADescriptorReadFromMemoryTakesNoLock(uint opcode, bool glc)
     {
         var source = Compile(new Gen5ComputeFixture("device-descriptor-store",
         [
@@ -81,7 +82,8 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
             0xBF810000,                                                 // s_endpgm
         ], 8, 64), runtimeInputs: null);
         Assert.Contains("sharpemu_ranges", source, StringComparison.Ordinal);
-        Assert.Equal(glc && opcode == 0x1Du, TakesPairLock(source));
+        Assert.False(TakesPairLock(source));
+        Assert.Equal(glc, CoherentStore(source));
     }
 
     [Theory]
@@ -90,17 +92,18 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
     [InlineData(0xDC00_8000u, 28u, true)]  // global_store_dword
     [InlineData(0xDC00_0000u, 29u, true)]  // flat_store_dwordx2
     [InlineData(0xDC00_0000u, 29u, false)]
-    public void AGlcDwordx2StoreToAnAddressTakesThePairLock(uint segment, uint opcode, bool glc)
+    public void AStoreToAnAddressTakesNoLock(uint segment, uint opcode, bool glc)
     {
         // *_store_* v[9:10], v[3:4] [glc]; GLC is bit 16 of a FLAT/GLOBAL word.
         var source = Compile(new Gen5ComputeFixture("address-store",
             [segment | opcode << 18 | (glc ? 1u << 16 : 0u), 0x007D_0309, 0xBF81_0000], 16, 64), runtimeInputs: null);
         Assert.Contains("sharpemu_ranges", source, StringComparison.Ordinal);
-        Assert.Equal(glc && opcode == 29u, TakesPairLock(source));
+        Assert.False(TakesPairLock(source));
+        Assert.Equal(glc, CoherentStore(source));
     }
 
-    // Metal does not define what a helper lane's exchange returns, so a helper must not wait for one. A store alone leaves
-    // the helpers in the entry EXEC, so the lock itself keeps them out.
+    // Metal does not define what a helper lane's exchange returns, so a helper must not wait for one: the lock itself
+    // keeps them out.
     [Theory]
     [InlineData(ShaderStage.Pixel, true)]
     [InlineData(ShaderStage.Pixel, false)]
@@ -108,9 +111,9 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
     public void APixelHelperLaneNeverWaitsForThePairLock(ShaderStage stage, bool bound)
     {
         uint[] words = bound
-            ? [0xE0000000u | 0x1Du << 18 | Glc, 0x80020400, 0xBF810000]      // buffer_store_dwordx2 v[4:5], off, s[8:11], 0 glc
-            : [0xDC00_8000u | 29u << 18 | 1u << 16, 0x007D_0309, 0xBF810000]; // global_store_dwordx2 v[9:10], v[3:4] glc
-        var source = CompileShader(new Gen5ComputeFixture("helper-pair-store", words, 16, 64),
+            ? [0xE0000000u | 0x50u << 18 | Glc, 0x80020400, 0xBF810000]      // buffer_atomic_swap_x2 v[4:5], off, s[8:11], 0 glc
+            : [0xDC00_8000u | 0x50u << 18 | 1u << 16, 0x057D_0309, 0xBF810000]; // global_atomic_swap_x2 v[5:6], v[9:10], v[3:4] glc
+        var source = CompileShader(new Gen5ComputeFixture("helper-pair-swap", words, 16, 64),
             bound ? BoundInputs(64) : null, 32, stage).Source;
         Assert.True(TakesPairLock(source));
         Assert.Equal(stage == ShaderStage.Pixel,
@@ -222,16 +225,13 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
     // (2t+1, 2t+1) and then (2t+2, 2t+2) - and polls its predecessor's slot with a GLC
     // LOAD_DWORDX2 until that slot reaches its final value 2t. Every pair ever published
     // has equal halves, so a poll that sees two different halves saw a torn pair; each
-    // workgroup ORs low ^ high over every poll and stores it. A GLC STORE_DWORDX2 publishes
-    // a pair whole just as the exchange does.
-    [Theory]
-    [InlineData(BufferAtomicSwapX2)]
-    [InlineData(BufferStoreDwordx2Glc)]
-    public void PollersAcrossWorkgroupsNeverSeeATornPublishedPair(uint publish)
+    // workgroup ORs low ^ high over every poll and stores it.
+    [Fact]
+    public void PollersAcrossWorkgroupsNeverSeeATornPublishedPair()
     {
         const uint groups = 64;
         const int bufferBytes = 4096;
-        var shader = CompileBoundShader(LookBackFixture(publish), bufferBytes, localSizeX: 32);
+        var shader = CompileBoundShader(LookBackFixture(), bufferBytes, localSizeX: 32);
         Assert.Contains("sharpemu_load_pair_coherent(b0,", shader.Source, StringComparison.Ordinal);
         Assert.Contains("sharpemu_pair_try_lock(", shader.Source, StringComparison.Ordinal);
         if (!DeviceRequired)
@@ -254,11 +254,7 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
         }
     }
 
-    // Both v[6:7], v2, s[8:11], 0 offen offset:64.
-    private const uint BufferAtomicSwapX2 = 0xE1401040;
-    private const uint BufferStoreDwordx2Glc = 0xE0745040;
-
-    private static Gen5ComputeFixture LookBackFixture(uint publish) =>
+    private static Gen5ComputeFixture LookBackFixture() =>
         new("look-back-pairs",
         [
             0xBEFE0381,                         // s_mov_b32 exec_lo, 1
@@ -270,10 +266,10 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
             0x34180881,                         // v_lshlrev_b32 v12, 1, v4    (2t, the predecessor's final value)
             0x4A0C1881,                         // v_add_nc_u32 v6, 1, v12
             0x7E0E0306,                         // v_mov_b32 v7, v6
-            publish, 0x80020602,                // the pair v[6:7] to v2 + 64
+            0xE1401040, 0x80020602,             // buffer_atomic_swap_x2 v[6:7], v2, s[8:11], 0 offen offset:64
             0x4A0C1882,                         // v_add_nc_u32 v6, 2, v12
             0x7E0E0306,                         // v_mov_b32 v7, v6
-            publish, 0x80020602,                // the pair v[6:7] to v2 + 64
+            0xE1401040, 0x80020602,             // buffer_atomic_swap_x2 v[6:7], v2, s[8:11], 0 offen offset:64
             0x7E160280,                         // v_mov_b32 v11, 0
             0xE0345038, 0x80020802,             // poll: buffer_load_dwordx2 v[8:9], v2, s[8:11], 0 offen offset:56 glc
             0xBF8C3F70,                         // s_waitcnt vmcnt(0)
@@ -318,6 +314,9 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
 
     private static bool CoherentCall(string source) =>
         System.Text.RegularExpressions.Regex.IsMatch(source, @"=[^;\r\n]*sharpemu_load_\w*coherent\(");
+
+    private static bool CoherentStore(string source) =>
+        System.Text.RegularExpressions.Regex.IsMatch(source, @"\n\s+(?:if \([^\r\n]*\) \{ )?sharpemu_store_\w*coherent\([^\r\n]*;");
 
     private static bool TakesPairLock(string source) =>
         System.Text.RegularExpressions.Regex.IsMatch(source, @"if \(sharpemu_pair_try_lock\(");
