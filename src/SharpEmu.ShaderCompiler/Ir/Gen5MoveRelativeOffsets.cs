@@ -15,7 +15,8 @@ namespace SharpEmu.ShaderCompiler.Ir;
 public static class Gen5MoveRelativeOffsets
 {
     private const uint M0Register = 124;
-    private const uint VectorRegisterCount = 512;
+    // A register number wraps at this many (Gen5MslTranslator.TryEmitMoveRelative).
+    internal const uint VectorRegisterCount = 512;
     private const int MaxValues = 64;
     private const int MaxDepth = 8;
 

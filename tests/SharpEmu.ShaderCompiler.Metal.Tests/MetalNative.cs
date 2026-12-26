@@ -249,7 +249,8 @@ internal static partial class MetalNative
         DeviceTable? callFaults = null,
         Func<int, bool>? nullBuffer = null,
         Func<int, nint>? samplerOfElement = null,
-        Func<DescriptorBindingKind, int, nint>? textureOfElement = null)
+        Func<DescriptorBindingKind, int, nint>? textureOfElement = null,
+        uint[]? pairLockWords = null)
     {
         result = [];
         stepCapHits = 0;
@@ -262,7 +263,7 @@ internal static partial class MetalNative
             return ExecuteWithArgumentBuffer(
                 library, entryPoint, bufferContents, pushData, layout, threadsPerThreadgroup, made,
                 out result, out stepCapHits, out error, texture, sampler, threadgroupCount, tables, bindlessTables,
-                textureOfClass, constants, heap, callFaults, nullBuffer, samplerOfElement, textureOfElement);
+                textureOfClass, constants, heap, callFaults, nullBuffer, samplerOfElement, textureOfElement, pairLockWords);
         }
         finally
         {
@@ -383,7 +384,8 @@ internal static partial class MetalNative
         DeviceTable? callFaults,
         Func<int, bool>? nullBuffer,
         Func<int, nint>? samplerOfElement,
-        Func<DescriptorBindingKind, int, nint>? textureOfElement)
+        Func<DescriptorBindingKind, int, nint>? textureOfElement,
+        uint[]? pairLockWords)
     {
         result = [];
         stepCapHits = 0;
@@ -403,8 +405,11 @@ internal static partial class MetalNative
         }
 
         var stepReportAddress = SendULong(stepReport, Selector("gpuAddress"));
-        // The zeroed pair-lock table the v2 host binds for every program.
-        var pairLocks = Made(made, SharedBuffer(new byte[Gen5MslArgumentLayout.PairLockTableWords * sizeof(uint)]));
+        // The pair-lock table the v2 host binds for every program: zeroed, unless the caller gives its words, which then
+        // come back as the program left them.
+        var pairLockBytes = new byte[Gen5MslArgumentLayout.PairLockTableWords * sizeof(uint)];
+        MemoryMarshal.AsBytes(pairLockWords.AsSpan()).CopyTo(pairLockBytes);
+        var pairLocks = Made(made, SharedBuffer(pairLockBytes));
         if (pairLocks == 0)
         {
             error = "failed to create the pair-lock table";
@@ -464,6 +469,13 @@ internal static partial class MetalNative
         }
 
         stepCapHits = unchecked((uint)Marshal.ReadInt32(stepContents));
+        if (pairLockWords is not null)
+        {
+            var left = new int[pairLockWords.Length];
+            Marshal.Copy(Send(pairLocks, Selector("contents")), left, 0, left.Length);
+            MemoryMarshal.Cast<int, uint>(left).CopyTo(pairLockWords);
+        }
+
         return true;
     }
 

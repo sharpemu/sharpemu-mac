@@ -173,43 +173,39 @@ public sealed partial class GpuCommandInterpreter
     // Walks the packet headers memory holds now, from the cursor to the end of its buffer.
     private string DescribeLiveWalk(in PacketCursor cursor)
     {
-        var dwords = Math.Min(cursor.Remaining, LiveWalkDwords);
-        var live = new uint[dwords];
+        var live = new uint[Math.Min(cursor.Remaining, LiveWalkDwords)];
         var start = cursor.Address + ((ulong)cursor.Offset * sizeof(uint));
         if (!_host.TryReadGuest(start, MemoryMarshal.AsBytes(live.AsSpan())))
         {
             return " live_walk=unreadable";
         }
 
-        var index = 0u;
-        var packets = 0;
-        while (index < dwords)
+        var (stop, packets, whole) = CommandStreamCheck.WalkHeaders(live, 0, cursor.Remaining);
+        return whole
+            ? $" live_walk={CommandStreamCheck.DescribeWhole(live.Length, packets, (uint)live.Length == cursor.Remaining)}"
+            : $" live_walk=stops@0x{cursor.Offset + stop:X5}(header=0x{live[stop]:X8} after {packets} packets)" +
+              CommandStreamCheck.DescribeZeros(live, stop, cursor.Remaining, cursor.Offset);
+    }
+
+    // The recorded GPU-side writes (SHARPEMU_GPU_WRITE_RING=1) over the 64 bytes from the packet the walk stopped at, the small
+    // ones first: a range that a dispatch binds whole covers everything.
+    private void DumpWritesOverWalk()
+    {
+        if (!SharpEmu.HLE.GpuWriteRing.Enabled || _execution is not { IsEmpty: false } execution)
         {
-            var header = live[index];
-            if (header == PacketHeader.FillerHeader)
-            {
-                index++;
-                continue;
-            }
-
-            var length = PacketHeader.PacketType(header) == 3 ? PacketHeader.Length(header) : 0;
-            if (length < 2 || length > cursor.Remaining - index)
-            {
-                return $" live_walk=stops@0x{cursor.Offset + index:X5}(header=0x{header:X8} after {packets} packets)";
-            }
-
-            if (length > dwords - index)
-            {
-                break;
-            }
-
-            index += length;
-            packets++;
+            return;
         }
 
-        return dwords == cursor.Remaining
-            ? $" live_walk=to_end({packets} packets)"
-            : $" live_walk=first_{dwords}dw_ok({packets} packets)";
+        const ulong smallWriteBytes = 0x10000;
+        var cursor = execution.At(execution.Depth - 1);
+        var start = cursor.Address + ((ulong)cursor.Offset * sizeof(uint));
+        var small = SharpEmu.HLE.GpuWriteRing.Describe(start, start + 64, byBacking: false, limit: 24, 0, smallWriteBytes);
+        var large = SharpEmu.HLE.GpuWriteRing.Describe(start, start + 64, byBacking: false, limit: 16, smallWriteBytes, ulong.MaxValue);
+        Console.Error.WriteLine($"[GPU][FATAL] Recorded GPU-side writes over 0x{start:X16}+0x40, newest first: small={small.Count} large={large.Count}");
+        foreach (var line in small.Concat(large))
+        {
+            Console.Error.WriteLine($"\t{line}");
+        }
     }
 
     private Exception IndirectInitiatorFatal(ulong packetAddress, uint opcode, uint drawInitiator, bool indexed, ReadOnlySpan<uint> payload)

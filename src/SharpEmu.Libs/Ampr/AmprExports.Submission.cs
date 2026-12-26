@@ -36,6 +36,8 @@ public static partial class AmprExports
         public required ulong DsCaller { get; init; }
         public required ulong DsReturnAddress { get; init; }
         public required long SubmitTimestamp { get; init; }
+        // The number of its last read among the reads of its worker (AprReadAhead).
+        public long LastRead;
 
         // Guarded by _aprGate.
         public bool Done;
@@ -46,6 +48,7 @@ public static partial class AmprExports
     private sealed class AprWorker
     {
         public readonly Queue<AprSubmission> Pending = new();
+        public readonly AprReadAhead ReadAhead = new();
         public SharpEmu.HLE.Host.HostHelperThread? Thread;
     }
 
@@ -111,6 +114,7 @@ public static partial class AmprExports
     private static readonly AprSession _standaloneAprSession = new();
     private static AprSession? _runtimeAprSession;
     [ThreadStatic] private static AprSession? _executingAprSession;
+    [ThreadStatic] private static AprReadAhead? _executingReadAhead;
     private static bool AprExecutionStopping => _executingAprSession?.Stopping == true;
 
     /// <summary>
@@ -215,6 +219,7 @@ public static partial class AmprExports
                 DsReturnAddress = dsReturnAddress,
                 SubmitTimestamp = Stopwatch.GetTimestamp(),
             };
+            AprWorker worker;
             lock (_aprGate)
             {
                 if (session.Stopping) return AprStoppedResult;
@@ -223,8 +228,10 @@ public static partial class AmprExports
                     _aprSubmissions[submissionId] = submission;
                 }
 
-                var worker = session.Workers[(int)Math.Min(priority, AprPriorityCount - 1)];
+                worker = session.Workers[(int)Math.Min(priority, AprPriorityCount - 1)];
                 worker.Pending.Enqueue(submission);
+                submission.LastRead = worker.ReadAhead.Queue(submission.Captured);
+                AprStatistics.Submitted((int)Math.Min(priority, AprPriorityCount - 1), worker.Pending.Count);
                 if (worker.Thread is null)
                 {
                     var index = Array.IndexOf(session.Workers, worker);
@@ -236,6 +243,7 @@ public static partial class AmprExports
 
             }
 
+            worker.ReadAhead.Advance();
             return (int)OrbisGen2Result.ORBIS_GEN2_OK;
         }
         finally
@@ -261,8 +269,16 @@ public static partial class AmprExports
             }
 
             _executingAprSession = session;
+            _executingReadAhead = worker.ReadAhead;
+            var statistics = AprStatistics.Begin(Array.IndexOf(session.Workers, worker), submission.SubmitTimestamp);
             try { CompleteAprSubmission(submission); }
-            finally { _executingAprSession = null; }
+            finally
+            {
+                _executingAprSession = null;
+                _executingReadAhead = null;
+                worker.ReadAhead.Finished(submission.LastRead);
+                AprStatistics.End(statistics);
+            }
         }
     }
 

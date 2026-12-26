@@ -194,6 +194,9 @@ public static partial class AmprExports
             return read;
         }
 
+        // The range will be read soon. Only a file of an archive has bytes to decode ahead of the read.
+        public void Prefetch(long offset, long length) => _archived?.Prefetch(offset, length);
+
         // The executing thread's read (worker 0).
         public int Read(Span<byte> buffer, long offset) => Read(0, buffer, offset);
 
@@ -1350,6 +1353,7 @@ public static partial class AmprExports
                         else
                         {
                             readResult = CompleteReadFileRecord(ctx, commandBuffer, readCommand);
+                            _executingReadAhead?.Executed();
                             SubmissionOrder.Retire(captured.Ordered, next);
                         }
 
@@ -1411,8 +1415,10 @@ public static partial class AmprExports
                         }
 
                         var dsW0 = dsApr ? Stopwatch.GetTimestamp() : 0;
+                        var parked = AprStatistics.Enabled ? Stopwatch.GetTimestamp() : 0;
                         using (SubmissionOrder.Park(captured.Ordered, SubmissionOrder.WaitOn(ctx.Memory, waitCommand)))
                             waitResult = WaitForAddress(ctx, waitCommand);
+                        if (parked != 0) AprStatistics.Parked(Stopwatch.GetTimestamp() - parked);
                         if (dsApr)
                         {
                             DsAprAcc.WaitTicks += Stopwatch.GetTimestamp() - dsW0;
@@ -1438,8 +1444,10 @@ public static partial class AmprExports
                                 return false;
                             }
 
+                            var parked = AprStatistics.Enabled ? Stopwatch.GetTimestamp() : 0;
                             using (SubmissionOrder.Park(captured.Ordered, SubmissionOrder.WaitOn(counterCommand)))
                                 WaitForCounter(counterCommand);
+                            if (parked != 0) AprStatistics.Parked(Stopwatch.GetTimestamp() - parked);
                         }
                     }
                     else
@@ -1577,6 +1585,7 @@ public static partial class AmprExports
         SharpEmu.HLE.GpuWriteRing.RecordHle(destination, bytesRead, fileOffset, "hle:ampr-read", hostPath);
         var ticks = Stopwatch.GetTimestamp() - started;
         IoStats.Read(bytesRead, ticks);
+        AprStatistics.Read(bytesRead, ticks);
         if (_traceAmpr) AmprActivity.Read(bytesRead, ticks);
         TraceAmprRead(ctx, commandBuffer, fileId, destination, size, fileOffset, bytesRead, hostPath, result, ticks);
         if (result != (int)OrbisGen2Result.ORBIS_GEN2_OK)
@@ -1932,7 +1941,9 @@ public static partial class AmprExports
                         {
                             // What the destination holds as the fill starts and as it ends.
                             SharpEmu.HLE.GpuWriteRing.RecordHleSample(state.Address, span, "hle:ampr-fill-start");
+                            var started = AprStatistics.Enabled ? Stopwatch.GetTimestamp() : 0;
                             var read = state.File.Read(span, state.Offset);
+                            if (started != 0) AprStatistics.FileRead(Stopwatch.GetTimestamp() - started);
                             SharpEmu.HLE.GpuWriteRing.RecordHleSample(state.Address, span, "hle:ampr-fill-end");
                             return read;
                         },
@@ -1949,9 +1960,11 @@ public static partial class AmprExports
                 }
 
                 buffer ??= ArrayPool<byte>.Shared.Rent((int)Math.Min((ulong)ChunkSize, size));
+                var started = AprStatistics.Enabled ? Stopwatch.GetTimestamp() : 0;
                 var read = cachedFile.Read(
                     buffer.AsSpan(0, request),
                     unchecked((long)absoluteOffset));
+                if (started != 0) AprStatistics.FileRead(Stopwatch.GetTimestamp() - started);
 
                 if (read <= 0)
                 {

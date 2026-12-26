@@ -128,6 +128,23 @@ public sealed class PatchedApp0Source : IApp0Source
             : _base.Read(inBase, offset, destination);
     }
 
+    public void Prefetch(int file, ulong offset, ulong length)
+    {
+        if (!TryGet(file, out var inBase, out var inPatch))
+        {
+            return;
+        }
+
+        if (inPatch != IApp0Source.InvalidNode)
+        {
+            _patch.Prefetch(inPatch, offset, length);
+        }
+        else
+        {
+            _base.Prefetch(inBase, offset, length);
+        }
+    }
+
     public void Dispose()
     {
         _patch.Dispose();

@@ -775,9 +775,10 @@ internal static class MetalStaticPrecompile
 
     /// <summary>
     /// A vertex function whose outputs are the fragment's interpolated inputs
-    /// (struct Gen5PsIn's user(...) members, as float4, and the position); the fragment-only
-    /// inputs (barycentrics, front facing, sample mask) are left out. Null when the source
-    /// has no such struct.
+    /// (struct Gen5PsIn's user(...) members, in the type the fragment reads them as, which the
+    /// archiver compares: float4, a param's bits as uint4, an interpolant's halves as half4) and
+    /// the position; the fragment-only inputs (barycentrics, front facing, sample mask) are left
+    /// out. Null when the source has no such struct.
     /// </summary>
     internal static string? StubVertexSource(string fragmentSource)
     {
@@ -800,20 +801,23 @@ internal static class MetalStaticPrecompile
                 continue;
             }
 
-            var declaration = line[..attributes].Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            var declaration = line[..attributes].Trim();
             var first = line[(attributes + 2)..end].Split(',')[0].Trim();
-            if (declaration.Length < 2)
+            var nameAt = declaration.LastIndexOf(' ') + 1;
+            if (nameAt == 0)
             {
                 continue;
             }
 
+            var name = declaration[nameAt..];
             if (first.StartsWith("user(", StringComparison.Ordinal))
             {
-                members.Append("    float4 ").Append(declaration[^1]).Append(" [[").Append(first).Append("]];\n");
+                members.Append("    ").Append(VertexOutputType(declaration[..nameAt])).Append(' ').Append(name)
+                    .Append(" [[").Append(first).Append("]];\n");
             }
             else if (first == "position")
             {
-                members.Append("    float4 ").Append(declaration[^1]).Append(" [[position]];\n");
+                members.Append("    float4 ").Append(name).Append(" [[position]];\n");
                 position = true;
             }
         }
@@ -825,6 +829,13 @@ internal static class MetalStaticPrecompile
 
         return "#include <metal_stdlib>\nusing namespace metal;\nstruct SharpEmuStaticVsOut\n{\n" + members +
             "};\nvertex SharpEmuStaticVsOut " + StubEntryPoint + "()\n{\n    return SharpEmuStaticVsOut{};\n}\n";
+    }
+
+    // What a vertex function writes for a fragment input of this type: vertex_value<T> and interpolant<T, ...> read a T.
+    private static string VertexOutputType(string inputType)
+    {
+        var open = inputType.IndexOf('<', StringComparison.Ordinal);
+        return (open < 0 ? inputType : inputType[(open + 1)..inputType.IndexOfAny([',', '>'], open)]).Trim();
     }
 
     // The stub vertex function of a fragment input layout, compiled once and kept (a few

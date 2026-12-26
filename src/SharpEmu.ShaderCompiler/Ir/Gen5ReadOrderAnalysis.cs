@@ -14,7 +14,7 @@ namespace SharpEmu.ShaderCompiler.Ir;
 // to the wait (no VMCNT(0) wait since).
 // A plain load after the wait may be served from the wave's cache, which the wait does not invalidate, so no guest program
 // can read another group's data through it in this order.
-public static class Gen5ReadOrderAnalysis
+public static partial class Gen5ReadOrderAnalysis
 {
     public static IReadOnlySet<uint> AcquireWaits(IReadOnlyList<Gen5ShaderInstruction> instructions)
     {

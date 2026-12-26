@@ -195,6 +195,9 @@ public sealed class CommandSubmission
 
     internal bool DcbHashed { get; set; }
 
+    // SHARPEMU_STREAM_CHECK: whether its buffers were whole packet streams when it was submitted (CommandStreamCheck).
+    internal string? StreamAtSubmit { get; set; }
+
     // SHARPEMU_GPU_CLOBBER_DIAG: host timestamp of the enqueue, for the age at a fatal.
     internal long EnqueuedTicks { get; set; }
 

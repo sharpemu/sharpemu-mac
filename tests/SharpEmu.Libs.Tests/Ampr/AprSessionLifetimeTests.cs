@@ -238,6 +238,92 @@ public sealed class AprSessionLifetimeTests
         }
     }
 
+    // While the worker is held in the first read, the reads queued behind it are asked for, and nothing of them is written.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void QueuedReadsAreAskedForAheadAndStillRunInOrder(bool ahead)
+    {
+        var root = Directory.CreateTempSubdirectory("sharpemu-apr-ahead-").FullName;
+        var bytes = Enumerable.Range(0, 4096).Select(i => (byte)(i * 7 + 1)).ToArray();
+        var source = new RecordingSource("asset.bin", bytes);
+        App0Archive.Mount(source, root);
+        var memory = new ObservedMemory { BlockFill = true };
+        var session = AmprExports.BeginRuntimeSession(memory);
+        var before = AmprExports.AprReadsAhead;
+        AmprExports.AprReadsAhead = ahead;
+        try
+        {
+            var ctx = new CpuContext(memory, Generation.Gen5);
+            var id = AmprFileRegistry.RegisterAprResolvedPath("/app0/" + Guid.NewGuid() + "/asset.bin", Path.Combine(root, "asset.bin"));
+            for (var i = 0; i < 4; i++)
+            {
+                var buffer = BuildBuffer(ctx, 0x100 + (ulong)i * 0x180);
+                ctx[CpuRegister.Rsp] = Base + 0x900;
+                Assert.True(ctx.TryWriteUInt64(Base + 0x908, (ulong)i * 0x100));
+                ctx[CpuRegister.Rdi] = buffer;
+                ctx[CpuRegister.Rcx] = id;
+                ctx[CpuRegister.R8] = Destination + (ulong)i * 0x100;
+                ctx[CpuRegister.R9] = 0x100;
+                Assert.Equal(0, AmprExports.AprCommandBufferReadFile(ctx));
+                if (i == 3) AppendWrite(ctx, buffer, Done, 1);
+                Assert.Equal(0, Submit(ctx, buffer));
+                if (i == 0) Assert.True(memory.Entered.Wait(TimeSpan.FromSeconds(5)));
+            }
+
+            // Submitting asks on the submitting thread, so the list is complete here.
+            Assert.Equal(ahead ? [0x100UL, 0x200UL, 0x300UL] : [], source.Asked.ToArray());
+            Assert.Equal(0UL, Read(ctx, Destination + 0x100));
+            Assert.Equal(0UL, Read(ctx, Done));
+            memory.Release.Set();
+            Assert.True(SpinWait.SpinUntil(() => Read(ctx, Done) == 1, TimeSpan.FromSeconds(5)));
+            var landed = new byte[0x400];
+            Assert.True(memory.TryRead(Destination, landed));
+            Assert.Equal(bytes.AsSpan(0, 0x400).ToArray(), landed);
+            Assert.Equal([0UL, 0x100UL, 0x200UL, 0x300UL], source.Reads.ToArray());
+        }
+        finally
+        {
+            AmprExports.AprReadsAhead = before;
+            memory.Release.Set();
+            session.Dispose();
+            App0Archive.Unmount();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private sealed class RecordingSource(string name, byte[] bytes) : IApp0Source
+    {
+        public readonly System.Collections.Concurrent.ConcurrentQueue<ulong> Asked = new();
+        public readonly System.Collections.Concurrent.ConcurrentQueue<ulong> Reads = new();
+
+        public string Path => name;
+
+        public int LookUp(string path) => path.Trim('/') switch { "" => 0, var file when file == name => 1, _ => IApp0Source.InvalidNode };
+
+        public bool IsFile(int node) => node == 1;
+
+        public bool IsDirectory(int node) => node == 0;
+
+        public ulong GetFileSize(int node) => node == 1 ? (ulong)bytes.Length : 0;
+
+        public IReadOnlyList<ZArchive.Entry> GetEntries(int directory) => [new ZArchive.Entry(name, false, (ulong)bytes.Length)];
+
+        public int Read(int file, ulong offset, Span<byte> destination)
+        {
+            Reads.Enqueue(offset);
+            var count = (int)Math.Min((ulong)destination.Length, (ulong)bytes.Length - offset);
+            bytes.AsSpan((int)offset, count).CopyTo(destination);
+            return count;
+        }
+
+        public void Prefetch(int file, ulong offset, ulong length) => Asked.Enqueue(offset);
+
+        public void Dispose()
+        {
+        }
+    }
+
     private static ulong BuildReadBuffer(CpuContext ctx, string path, int length)
     {
         var buffer = BuildBuffer(ctx, 0x100);

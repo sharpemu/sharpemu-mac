@@ -10,7 +10,7 @@ public static partial class Gen5MslTranslator
         private const string PairLocksExpression = $"{ResourcesName}.{Gen5MslArgumentLayout.PairLocksName}";
         private const string PairStepReportExpression = $"{ResourcesName}.{Gen5MslArgumentLayout.StepReportName}";
 
-        /// <summary>A guest dword-pair write (an *_X2 atomic, a GLC STORE_DWORDX2) under the pair's sequence lock
+        /// <summary>A guest dword-pair atomic (an *_X2 atomic) under the pair's sequence lock
         /// (Templates/pair_atomic_prelude.msl), so a GLC LOAD_DWORDX2 never sees one dword
         /// from before it and one from after. The body runs each dword's 32-bit atomic; it is
         /// emitted inside the branch that took the lock, which is what keeps lanes of one
@@ -20,7 +20,7 @@ public static partial class Gen5MslTranslator
         /// of the entry EXEC (PixelExecExcludesHelpers), and whole-quad mode brings them back.</summary>
         private void EmitPairLocked(string firstWord, Action body)
         {
-            _usesPairLocks = true;
+            NotePairLock();
             var lockWord = Temp("device atomic_uint*", $"sharpemu_pair_lock({PairLocksExpression}, {firstWord})");
             var sequence = Temp("uint", "0u");
             var tries = Temp("uint", "0u");
@@ -47,7 +47,7 @@ public static partial class Gen5MslTranslator
         /// cannot deadlock each other.</summary>
         private void EmitLdsLocked(string wordIndex, Action body)
         {
-            _usesPairLocks = true;
+            NotePairLock();
             var lockWord = Temp(
                 "device atomic_uint*",
                 $"sharpemu_lds_pair_lock({PairLocksExpression}, sharpemu_group_id, ({wordIndex}) >> 1u)");
@@ -74,7 +74,7 @@ public static partial class Gen5MslTranslator
         /// only for lanes EXEC has set unless the caller already guards on it.</summary>
         private void StorePairLoad(uint destination, string pairExpression, bool guardWithExec = true)
         {
-            _usesPairLocks = true;
+            NotePairLock();
             var pair = Temp("uint2", "uint2(0u)");
             Line(guardWithExec && !_execKnownFull
                 ? $"if (exec) {{ {pair} = {pairExpression}; }}"
@@ -114,6 +114,8 @@ public static partial class Gen5MslTranslator
             Line($"else if ({valid[0]}) {{ {Store(0)} }}");
             Line($"else if ({valid[1]}) {{ {Store(1)} }}");
         }
+
+        private void NotePairLock() => _usesPairLocks = _takesPairLocks = true;
 
         private static string PairLockArguments => $"{PairLocksExpression}, {PairStepReportExpression}";
 
@@ -162,6 +164,23 @@ public static partial class Gen5MslTranslator
             var high = $"(uint)(({source}) >> 32)";
             var lowWord = $"(device atomic_uint*)({first})";
             var highWord = $"(device atomic_uint*)({second})";
+            var unchanged = QwordAtomicThatOnlyReads(name, source, comparator);
+            if (unchanged is not null)
+            {
+                Line($"if ({unchanged})");
+                Line("{");
+                _indent++;
+                NotePairLock();
+                var pair = Temp("uint2", $"sharpemu_pair_load(sharpemu_pair_lock({PairLocksExpression}, {first}), {first}, {second}, {PairStepReportExpression})");
+                Line($"{originalLow} = {pair}.x;");
+                Line($"{originalHigh} = {pair}.y;");
+                _indent--;
+                Line("}");
+                Line("else");
+                Line("{");
+                _indent++;
+            }
+
             EmitPairLocked(first, () =>
             {
                 switch (name)
@@ -200,7 +219,24 @@ public static partial class Gen5MslTranslator
                 Line($"atomic_store_explicit({lowWord}, (uint){next}, memory_order_relaxed);");
                 Line($"atomic_store_explicit({highWord}, (uint)({next} >> 32), memory_order_relaxed);");
             });
+            if (unchanged is not null)
+            {
+                _indent--;
+                Line("}");
+            }
         }
+
+        /// <summary>The condition under which an X2 atomic leaves the qword as it is, or null for one that may always
+        /// change it. An OR with 0 (or a CMPSWAP of a value with itself) is how a guest reads 64 bits atomically, mostly in
+        /// a loop that waits for another workgroup's write: it then reads as a GLC LOAD_DWORDX2 does, without the pair's
+        /// lock, so the workgroups that wait do not hold the lock the one they wait for needs.</summary>
+        private static string? QwordAtomicThatOnlyReads(string name, string source, string comparator) => name switch
+        {
+            "Or" or "Xor" or "Add" or "Sub" => $"{source} == 0ul",
+            "And" => $"{source} == ~0ul",
+            "Cmpswap" => $"{source} == {comparator}",
+            _ => null,
+        };
 
         /// <summary>The register pair starting at <paramref name="register"/> as a ulong, read now.</summary>
         private string QwordSource(uint register) =>
