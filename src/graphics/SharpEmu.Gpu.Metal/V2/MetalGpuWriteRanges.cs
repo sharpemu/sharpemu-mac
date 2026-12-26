@@ -120,6 +120,68 @@ internal sealed class MetalGpuWriteRanges
         // WholeBindingBytes, no other write taken in (TryListWholeBindings).
         public ulong Writer;
         public bool WholeBinding;
+
+        // Every write in it is a whole binding of a program that is known to leave command memory alone (MetalCommandBlocks):
+        // over that memory the record stands for no write.
+        public bool Apart;
+    }
+
+    /// <summary>The command memory of the submissions that run, and the programs known to leave it alone.</summary>
+    public MetalCommandBlocks? CommandBlocks { get; init; }
+
+    /// <summary>
+    /// Leaves whole bindings of those programs out of what is pending over command memory. Read as each write is recorded: what
+    /// was left out before stays so.
+    /// </summary>
+    public bool KeepsCommandsApart { get; set; }
+
+    // Whether a record that overlaps [address, end) counts as a write over it. Any thread: when it does not, the blocks it lies
+    // in are watched from before this returns, so the caller may read them.
+    private bool Counts(in Record record, ulong address, ulong end, ulong completed) =>
+        !record.Apart || CommandBlocks is not { } blocks || !blocks.Watch(address, end, record.Writer, record.Serial, completed);
+
+    /// <summary>Whether a write that is left out over command memory is pending. The worker's.</summary>
+    public bool HasApart(ulong completed)
+    {
+        for (var index = 0; index < _count; index++)
+        {
+            if (_records[index].Apart && _records[index].Serial > completed)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Answers that left a write out may not hold any more: command memory became plain memory, or the programs in
+    /// <paramref name="refused"/> are not trusted now. Everything kept from such an answer goes by the version or the stamp.
+    /// </summary>
+    public void ForgetApart(HashSet<ulong>? refused = null)
+    {
+        if (!HasApart(0))
+        {
+            return;
+        }
+
+        BeginMutation();
+        try
+        {
+            for (var index = 0; refused is not null && index < _count; index++)
+            {
+                ref var record = ref _records[index];
+                record.Apart &= !refused.Contains(record.Writer);
+            }
+
+            Array.Clear(_cleanGranules);
+            WatchStamp++;
+        }
+        finally
+        {
+            Version++;
+            EndMutation();
+        }
     }
 
     /// <summary>
@@ -472,14 +534,28 @@ internal sealed class MetalGpuWriteRanges
 
             InvalidateClean(address, end);
             NoteNewest(address, end, serial);
+            var writer = origin == MetalGpuWriteOrigin.StorageBuffer ? Writer : 0;
+            var whole = origin == MetalGpuWriteOrigin.StorageBuffer && !exact && size >= WholeBindingBytes;
+            var apart = false;
+            if (CommandBlocks is { } blocks)
+            {
+                if (whole && writer != 0)
+                {
+                    apart = KeepsCommandsApart && blocks.IsTrusted(writer);
+                    blocks.NoteArenaWrite(writer);
+                }
+                else
+                {
+                    blocks.NoteWrite(address, end, serial);
+                }
+            }
+
             if (origin == MetalGpuWriteOrigin.EndOfPipeLabel)
             {
                 NoteLabel(address, end, serial, sequence);
                 return sequence;
             }
 
-            var writer = origin == MetalGpuWriteOrigin.StorageBuffer ? Writer : 0;
-            var whole = origin == MetalGpuWriteOrigin.StorageBuffer && !exact && size >= WholeBindingBytes;
             // Draws and dispatches bind the same storage range over and over inside one
             // submission, so the newest record almost always absorbs the next one.
             for (var index = _count - 1; index >= 0 && index >= _count - 8; index--)
@@ -499,6 +575,13 @@ internal sealed class MetalGpuWriteRanges
                     }
 
                     candidate.WholeBinding = false;
+                }
+
+                if (candidate.Apart && !apart)
+                {
+                    // The memo may know command memory as clean that the record was left out over.
+                    candidate.Apart = false;
+                    Array.Clear(_cleanGranules);
                 }
 
                 if (address < candidate.Start || end > candidate.End)
@@ -531,7 +614,7 @@ internal sealed class MetalGpuWriteRanges
 
             _records[_count++] = new Record
             {
-                Start = address, End = end, Serial = serial, Sequence = sequence, Origin = origin, Exact = exact, Writer = writer, WholeBinding = whole,
+                Start = address, End = end, Serial = serial, Sequence = sequence, Origin = origin, Exact = exact, Writer = writer, WholeBinding = whole, Apart = apart,
             };
             CountRecordBuckets(address, end, 1);
             _recordsByOrigin[(int)origin]++;
@@ -1022,7 +1105,8 @@ internal sealed class MetalGpuWriteRanges
             for (var index = 0; index < count; index++)
             {
                 var record = records[index];
-                if (record.Serial > completed && record.Serial > found && record.End > address && record.Start < end)
+                if (record.Serial > completed && record.Serial > found && record.End > address && record.Start < end &&
+                    Counts(in record, address, end, completed))
                 {
                     found = record.Serial;
                 }
@@ -1089,7 +1173,7 @@ internal sealed class MetalGpuWriteRanges
                 for (var index = 0; index < count; index++)
                 {
                     var record = records[index];
-                    if (record.Serial > completed && record.End > line && record.Start < end)
+                    if (record.Serial > completed && record.End > line && record.Start < end && Counts(in record, line, end, completed))
                     {
                         mask |= LineWordBits(line, record.Start, record.End);
                     }
@@ -1152,7 +1236,7 @@ internal sealed class MetalGpuWriteRanges
             for (var index = 0; index < count; index++)
             {
                 var record = records[index];
-                if (record.Sequence > found && record.End > address && record.Start < end)
+                if (record.Sequence > found && record.End > address && record.Start < end && Counts(in record, address, end, 0))
                 {
                     found = record.Sequence;
                 }
@@ -1300,7 +1384,7 @@ internal sealed class MetalGpuWriteRanges
         for (var index = 0; index < records; index++)
         {
             ref var record = ref _records[index];
-            if (record.End > address && record.Start < end)
+            if (record.End > address && record.Start < end && Counts(in record, address, end, _retiredSerial))
             {
                 return true;
             }
@@ -1356,7 +1440,7 @@ internal sealed class MetalGpuWriteRanges
         for (var index = 0; index < records; index++)
         {
             ref var record = ref _records[index];
-            if (record.Serial > pending && record.End > address && record.Start < end)
+            if (record.Serial > pending && record.End > address && record.Start < end && Counts(in record, address, end, completed))
             {
                 pending = record.Serial;
                 LastMatch = (record.Start, record.End, record.Serial, record.Origin);
@@ -1514,7 +1598,7 @@ internal sealed class MetalGpuWriteRanges
         for (var index = 0; index < records; index++)
         {
             ref var record = ref _records[index];
-            if (record.End > address && record.Start < end)
+            if (record.End > address && record.Start < end && Counts(in record, address, end, completed))
             {
                 MarkSlices(pending, address, sliceSize, record.Start, record.End);
                 any = true;
@@ -1563,7 +1647,7 @@ internal sealed class MetalGpuWriteRanges
         for (var index = 0; index < records; index++)
         {
             ref var record = ref _records[index];
-            if (record.Sequence > latest && record.End > address && record.Start < end)
+            if (record.Sequence > latest && record.End > address && record.Start < end && Counts(in record, address, end, _retiredSerial))
             {
                 latest = record.Sequence;
             }
@@ -1890,6 +1974,7 @@ internal sealed class MetalGpuWriteRanges
                 last.Fence = 0;
                 last.Exact = false;
                 last.WholeBinding = false;
+                last.Apart = false;
 
                 last.End = Math.Max(last.End, current.End);
                 folded[^1] = last;

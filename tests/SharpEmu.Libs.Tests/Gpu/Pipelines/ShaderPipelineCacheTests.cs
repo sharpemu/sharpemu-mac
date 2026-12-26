@@ -677,6 +677,27 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         Assert.Equal(1u, description.Rendering.ColorCount);
     }
 
+    // An A8 mask: its alpha lies in the host's red channel, so the alpha half of the blend becomes the colour equation.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnAlphaOnlyTargetBlendsWithTheAlphaEquation(bool separate)
+    {
+        var parameters = Describe(banks =>
+        {
+            banks.Context.ColorTargets[0] = banks.Context.ColorTargets[0] with { Info = (1u << 2) | (3u << 11) };
+            banks.Context.BlendControls[0] = new BlendRegisters
+            {
+                Enable = true, ColorSourceFactor = 13, ColorDestinationFactor = 6, ColorFunction = 1,
+                AlphaSourceFactor = 4, AlphaDestinationFactor = 18, AlphaFunction = 2, SeparateAlpha = separate,
+            };
+        }).StaticParameters;
+
+        Assert.False(parameters.GetSeparateAlphaBlend(0));
+        Assert.Equal(separate ? (2, 16, 2) : (19, 8, 1),
+            ((int)parameters.GetColorSourceBlend(0), (int)parameters.GetColorDestinationBlend(0), (int)parameters.GetColorBlendFunction(0)));
+    }
+
     [Fact]
     public void DisableBlending_ClearsTheBlendEnableAndTheFactorsNoBackendReadsWithoutIt()
     {

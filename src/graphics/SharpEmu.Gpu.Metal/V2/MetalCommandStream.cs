@@ -71,6 +71,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     public void BeginSubmission(int queueId, ulong submissionId, object? geometrySnapshots)
     {
         NoteCommandMemory(queueId, submissionId);
+        WalkSubmission(queueId, submissionId);
         if (OnCommandThread)
         {
             // The translation state belongs to the interpreting thread; the command buffer to the worker.
@@ -1115,7 +1116,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         {
 
             var watch = _guard?.Begin(destination, size, "gds-copy") ?? -1;
-            var wrote = _memory.TryWrite(destination, gds.Slice((int)source, (int)size));
+            var wrote = StoreGuest(destination, gds.Slice((int)source, (int)size));
             _guard?.End(watch);
             if (!wrote)
             {
@@ -1413,7 +1414,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         {
             var words = new uint[wordCount];
             GlobalDataShare.ReadWords(_guestMemory.GdsWords(), words, wordOffset, wordCount);
-            if (!_memory.TryWrite(destinationAddress, System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(words)))
+            if (!StoreGuest(destinationAddress, System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(words)))
             {
                 throw Fatal(
                     $"An end-of-pipe GDS store cannot write guest memory: address=0x{destinationAddress:X16} bytes={bytes}.");
@@ -2034,7 +2035,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
         LandOwedStore(store, () =>
         {
-            if (!_memory.TryWrite(store.Address, bytes))
+            if (!StoreGuest(store.Address, bytes))
             {
                 throw Fatal(
                     $"A command-processor write cannot be written to guest memory: address=0x{store.Address:X16} bytes={bytes.Length}.");
@@ -2575,7 +2576,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         var landedKind = CommandProcessorWriteHistory.Enabled ? "early:" + kind : null;
         _completions.Enqueue(gate, () =>
         {
-            if (!_memory.TryWrite(address, bytes))
+            if (!StoreGuest(address, bytes))
             {
                 throw Fatal(
                     $"An early command-processor write cannot be written to guest memory: address=0x{address:X16} bytes={bytes.Length}.");
@@ -2845,7 +2846,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         SupersedeKernelCopyChecks(address, (ulong)source.Length);
         _cpOverlay.Forget(address, (ulong)source.Length);
         _labelOverlay.Forget(address, (ulong)source.Length);
-        return _memory.TryWrite(address, source);
+        return StoreGuest(address, source);
     }
 
     /// <inheritdoc cref="ICommandStreamHost.SettleGuestBytes"/>
@@ -3854,7 +3855,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
         Span<byte> payload = stackalloc byte[8];
         System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(payload, write.Value);
-        if (!_memory.TryWrite(write.Destination, payload[..bytes]))
+        if (!StoreGuest(write.Destination, payload[..bytes]))
         {
             throw Fatal(
                 $"An end-of-pipe label cannot be written to guest memory: " +

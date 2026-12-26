@@ -2413,6 +2413,11 @@ public sealed class CommandStreamQueue
         }
 
         _host.EndSlice();
+        if (complete)
+        {
+            _host.EndSubmission(submission.QueueId, submission.SubmissionId);
+        }
+
         return complete;
     }
 

@@ -63,6 +63,7 @@ internal static class EngineResolution
         Run("KEX", () => KexResolutionPatch.Apply(memory, segments, width, height));
         Run("RAGE", () => RageResolutionPatch.Apply(memory, segments, width, height));
         Run("RAGE", () => RageRenderTargetSize.Apply(memory, segments, width, height));
+        Run("RAGE", () => RageInterfaceScale.Apply(memory, segments, width, height));
         Run("small engine", () => PackedDisplaySizeScanner.Apply(memory, segments, width, height));
     }
 
