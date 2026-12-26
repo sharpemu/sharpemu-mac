@@ -63,7 +63,7 @@ public static partial class Gen5MslTranslator
             var comparator = Temp("uint",
                 image.VectorData + 1 < VectorRegisterFileCount ? $"v[{image.VectorData + 1}] & 255u" : "0u");
             // Spatial x and y only, so every layer and mip view of one texel position shares a lock word.
-            var hash = spatial.Length > 1 ? $"(uint){spatial[0]} + (uint){spatial[1]} * 131u" : $"(uint){spatial[0]}";
+            var key = spatial.Length > 1 ? $"(uint){spatial[0]} + ((uint){spatial[1]} << 16u)" : $"(uint){spatial[0]}";
             // A helper invocation's memory accesses have no effect; it must not spin on the lock either.
             if (_stage == Gen5MslStage.Pixel)
             {
@@ -75,7 +75,7 @@ public static partial class Gen5MslTranslator
             Line("{");
             _indent++;
             var lockWord = Temp("device atomic_uint*",
-                $"{PairLocksExpression} + (({hash}) & {Gen5MslArgumentLayout.PairLockSlots - 1}u)");
+                $"{PairLocksExpression} + sharpemu_pair_lock_slot({key})");
             var sequence = Temp("uint", "0u");
             var tries = Temp("uint", "0u");
             var original = Temp("uint", "0u");
