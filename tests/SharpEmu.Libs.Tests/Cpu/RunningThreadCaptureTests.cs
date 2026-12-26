@@ -58,6 +58,8 @@ public sealed unsafe class RunningThreadCaptureTests : IDisposable
             Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref threadId) != 0, 5000));
             using var handle = DirectExecutionBackend.OpenThreadForContext((uint)threadId);
             Assert.NotNull(handle);
+            // Translated code answers only once the thread is in it, which on a busy machine can be long after its id is known.
+            Assert.True(SpinWait.SpinUntil(() => DirectExecutionBackend.TryCaptureGuestState(handle, new GuestMachineState()), 30_000));
             var seen = new int[instructions.Length];
             var last = 0UL;
             var unanswered = 0;
