@@ -898,6 +898,17 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
     // What a resolution with the pixel stage off returns, when it differs from Graphics.
     public GraphicsPrograms? GraphicsWithoutPixel { get; set; }
 
+    // Whether the bound pixel program has a store instruction, and how often a draw asked.
+    public bool PixelMayStore { get; set; } = true;
+
+    public int PixelStoreQuestions { get; private set; }
+
+    public bool PixelProgramMayStore(RegisterBanks banks)
+    {
+        PixelStoreQuestions++;
+        return PixelMayStore;
+    }
+
     // Stands in for a backend with mesh pipelines (Metal); Vulkan leaves it false.
     public bool SupportsPrimitiveShaderMeshPipelines { get; set; }
 

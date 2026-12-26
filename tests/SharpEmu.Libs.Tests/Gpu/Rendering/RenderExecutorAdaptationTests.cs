@@ -332,6 +332,20 @@ public sealed class RenderExecutorAdaptationTests : IDisposable
         Assert.DoesNotContain(_host.Calls, call => call.StartsWith("retain_targetless", StringComparison.Ordinal));
     }
 
+    // The registers of a targetless draw are not the bound pixel program's own: a program that cannot store is never
+    // compiled with them.
+    [Fact]
+    public void PixelProgramWithoutStoreInstructions_AndNoTarget_IsNotCompiled()
+    {
+        _pipelines.PixelMayStore = false;
+        _executor.DrawAuto(1, PixelStoreBanks(), Auto(3));
+        _executor.DrawAuto(2, PixelStoreBanks(), Auto(3));
+
+        Assert.DoesNotContain(_pipelines.Calls, call => call.Contains("pixelActive=True", StringComparison.Ordinal));
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw", StringComparison.Ordinal));
+        Assert.Equal(1, _pipelines.PixelStoreQuestions);
+    }
+
     [Fact]
     public void PixelProgramSamplingOnly_AndNoTarget_DrawsNothing()
     {

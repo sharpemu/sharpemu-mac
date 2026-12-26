@@ -194,6 +194,11 @@ public interface IShaderPipelineProvider
 
     void DumpRejectedGraphics(RegisterBanks banks, bool autoDraw) { }
 
+    // Whether the bound pixel program has an instruction that can store to memory, read from its code without translating
+    // it. A draw without attachments leaves the last pixel program bound, and that program's input registers may no
+    // longer be its own, so it cannot always be compiled there. True where the provider cannot tell.
+    bool PixelProgramMayStore(RegisterBanks banks) => true;
+
     // The programs of a draw. triangleList: VGT_PRIMITIVE_TYPE is a triangle list; only then can a
     // passthrough primitive shader run as a mesh function that hands its pixel program the three
     // vertex values a host without per-vertex pixel inputs cannot give it. startInstanceUserData:

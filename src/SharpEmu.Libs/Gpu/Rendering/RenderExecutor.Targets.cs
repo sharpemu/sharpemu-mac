@@ -435,8 +435,8 @@ public sealed partial class RenderExecutor
     }
 
     // Whether the pixel program of an attachment-less draw stores to memory. The pixel stage
-    // only decodes once it is active, so the program is compiled to find out; the answer is
-    // remembered per pixel program address because such draws arrive by the thousand. On a
+    // only decodes once it is active, so a program with store instructions is compiled to find out;
+    // the answer is remembered per pixel program address because such draws arrive by the thousand. On a
     // positive answer the pixel stage stays active; otherwise the state is left as it was.
     private bool PixelStageWritesMemory(RegisterBanks banks, ref DrawState state)
     {
@@ -452,6 +452,14 @@ public sealed partial class RenderExecutor
             }
 
             return known;
+        }
+
+        // Most of these programs have no store at all, and the registers that say which inputs a pixel program gets
+        // belong to whatever was drawn since it was bound: compiling it with them can fail where the program is fine.
+        if (!_pipelines.PixelProgramMayStore(banks))
+        {
+            _pixelStoreDecisions[address] = false;
+            return false;
         }
 
         state.PixelActive = true;

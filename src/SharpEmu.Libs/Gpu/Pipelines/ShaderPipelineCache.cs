@@ -2070,6 +2070,22 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         return count == 0 ? [] : count <= shader.InputSemantics.Length ? shader.InputSemantics.AsSpan(0, count).ToArray() : null;
     }
 
+    public bool PixelProgramMayStore(RegisterBanks banks)
+    {
+        // A frontend reads its programs with the draw's user data and names its own instructions.
+        if (_registry.HasFrontend)
+        {
+            return true;
+        }
+
+        var pixel = banks.Shader.Pixel;
+        var ringSize = banks.Context.ShaderInterface.ScratchRingSize;
+        var source = PrepareSource(pixel.Address, ShaderStage.Pixel, "pixel", [], userDataBase: 0, out _,
+            allowRawCode: RawScratchKnown(pixel.Resource2.ScratchEnable, ringSize),
+            rawScratchDwords: RawScratchDwords(pixel.Resource2.ScratchEnable, ringSize));
+        return Gen5MemoryStores.MayStore(_programs.Decode(source));
+    }
+
     // The interpolated attributes a pixel program reads, ascending. A program never changes, and this
     // was rebuilt with LINQ on every draw.
     private sealed record PixelProgramAnalysis(uint[] Attributes, uint PerVertexAttributes, bool HasHalfInterpolation,
