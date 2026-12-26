@@ -1602,6 +1602,8 @@ public static partial class Gen5MslTranslator
                 }
             }
 
+            DeclareCoreReservation(source);
+
             if (_stage == Gen5MslStage.Mesh)
             {
                 // The rendezvous counters and the export allocation have to exist before
