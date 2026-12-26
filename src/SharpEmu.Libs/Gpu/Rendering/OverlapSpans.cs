@@ -122,6 +122,28 @@ internal sealed class OverlapSpans
         return false;
     }
 
+    /// <summary>The same, and whether one that <paramref name="program"/> added itself does.</summary>
+    public bool MeetsOtherTagOrOwnProgram(List<GuestSpan> spans, ulong tag, ulong program)
+    {
+        if (_count == 0)
+        {
+            return false;
+        }
+
+        foreach (var span in spans)
+        {
+            for (var index = Find(span, 0); index >= 0; index = Find(span, index + 1))
+            {
+                if (tag == 0 || _owners[index].Tag != tag || _owners[index].Program == program)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>Whether a span another program added shares bytes with one of <paramref name="spans"/>. A program without a
     /// hash is another one.</summary>
     public bool MeetsOtherProgram(List<GuestSpan> spans, ulong program)

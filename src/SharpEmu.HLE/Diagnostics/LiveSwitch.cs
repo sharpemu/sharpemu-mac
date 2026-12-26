@@ -356,7 +356,8 @@ public static class LiveSwitches
     public static readonly LiveSwitch OverlapIndirectStep = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_INDIRECT_STEP"));
 
     // The programs of such a step may read the images they write, if every one of them reads the same of them: each updates the
-    // pixels of its own work items (DispatchChain.ImageCause). Without it they are ordered for those reads.
+    // pixels of its own work items (DispatchChain.ImageCause). Two dispatches of one program are ordered for those reads all the
+    // same. Without it every program is.
     public static readonly LiveSwitch OverlapStepInPlace = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_STEP_IN_PLACE"));
 
     // An indirect dispatch whose counts are in threads is placed by the stream's mark and the checks of every other dispatch, and

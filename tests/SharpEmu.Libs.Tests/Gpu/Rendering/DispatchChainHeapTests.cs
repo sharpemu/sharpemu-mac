@@ -529,6 +529,24 @@ public sealed class DispatchChainHeapTests : IDisposable
         AssertOverlaps(true, enabled, enabled, false, false, false);
     }
 
+    // A program that runs again over the image it updates is a pass that needs the one before, a mip chain or a filter: it is
+    // ordered, whether it follows itself or another program of the row. The next program is beside it again.
+    [Fact]
+    public void ARepeatOfAProgramThatUpdatesTheStepsImageIsOrdered()
+    {
+        LiveSwitches.OverlapIndirectStep.SetNow(1);
+        LiveSwitches.OverlapStepInPlace.SetNow(1);
+        LiveSwitches.OverlapSameProgram.SetNow(1);
+        Use Update(ulong hash, ulong arguments) => new(Store: ImageA, Sample: ImageA) { Arguments = arguments, Hash = hash };
+        Dispatch(Update(1, CountTable));
+        Dispatch(Update(1, CountTable + 0x20));
+        Dispatch(Update(2, CountTable + 0x40));
+        Dispatch(Update(1, CountTable + 0x60));
+        Dispatch(Update(3, CountTable + 0x80));
+
+        AssertOverlaps(true, false, true, false, true);
+    }
+
     // One program of the row that only writes the image, or updates another one too, is no part of it.
     [Theory]
     [InlineData(false)]
