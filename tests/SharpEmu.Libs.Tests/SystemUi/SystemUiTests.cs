@@ -46,7 +46,7 @@ public sealed class SystemMenuTests : IDisposable
         PresenterFrameCapture.Service = _previous;
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void OpeningCapturesAFramePausesTheGuestAndItsClockAndClosingGivesBothBack()
     {
         Assert.False(GuestClockHold.Paused);
@@ -73,7 +73,7 @@ public sealed class SystemMenuTests : IDisposable
         Assert.True(_presenter.PausedCleared);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void AMenuWhoseCaptureNeverComesOpensOverThePlainBackdropAfterItsTimeout()
     {
         SystemMenu.Toggle();
@@ -85,7 +85,7 @@ public sealed class SystemMenuTests : IDisposable
         Assert.Null(SystemMenu.FrozenFrame);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void HoldingL1R1R3OpensTheMenuAndKeysMoveAndCloseIt()
     {
         SystemMenu.PadStateSource = () => default(PadState) with
@@ -113,7 +113,7 @@ public sealed class SystemMenuTests : IDisposable
         Assert.False(GuestClockHold.Paused);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void TheWindowGoingAwayDuringAQuitStillReleasesTheGuestAndItsClock()
     {
         SystemMenu.Toggle();
@@ -139,7 +139,7 @@ public sealed class SystemMenuTests : IDisposable
         Assert.False(SystemDialogInput.MenuActive);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void ClosingWhileTheCaptureIsOutstandingWithdrawsIt()
     {
         SystemMenu.Toggle();
@@ -149,7 +149,7 @@ public sealed class SystemMenuTests : IDisposable
         Assert.False(SystemMenu.HoldsGuest);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void AScreenshotWithNoFrameIsReportedNotSavedAndTheNextOneAsksAgain()
     {
         _ = Screenshots.TakeCompletedForTests();

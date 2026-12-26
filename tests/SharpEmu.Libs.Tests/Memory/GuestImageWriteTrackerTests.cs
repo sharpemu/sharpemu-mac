@@ -1,7 +1,9 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Memory;
@@ -16,14 +18,11 @@ namespace SharpEmu.Libs.Tests.Memory;
 [Collection("GuestImageWriteTracker")]
 public sealed unsafe class GuestImageWriteTrackerTests
 {
-    // The tracker aligns to the guest's 4 KiB pages; the mprotect underneath
-    // operates on host pages, which are 16 KiB on Apple Silicon (the emulator
-    // itself always runs with 4 KiB host pages under Rosetta, but this test
-    // host may not). Align the allocation to the largest host page size so
-    // the kernel's rounding stays inside memory this test owns instead of
-    // spilling onto neighbouring heap pages.
-    private const nuint TrackedByteCount = 4096;
-    private const nuint HostPageAlignment = 16384;
+    // The tracker watches whole host pages: 4 KiB in the x86-64 process, 16 KiB in
+    // the arm64 one. The allocation is made of whole pages, so the watch stays inside
+    // memory this test owns instead of spilling onto neighbouring heap pages.
+    private const nuint TrackedByteCount = (nuint)HostPage.Bytes;
+    private const nuint AllocatedByteCount = 4 * TrackedByteCount;
 
     // The tests arm the tracker themselves; its warm-up needs the POSIX page protection.
     static GuestImageWriteTrackerTests()
@@ -39,7 +38,7 @@ public sealed unsafe class GuestImageWriteTrackerTests
     {
         allocation = HostMemory.Alloc(
             null,
-            HostPageAlignment,
+            AllocatedByteCount,
             HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE,
             HostMemory.PAGE_READWRITE);
         Assert.NotEqual((nint)0, (nint)allocation);
@@ -73,6 +72,25 @@ public sealed unsafe class GuestImageWriteTrackerTests
             // the rewrite after the first owner consumed the flag.
             Assert.True(GuestImageWriteTracker.TryGetWriteGeneration(address, out generation));
             Assert.Equal(1, generation);
+        }
+        finally
+        {
+            GuestImageWriteTracker.Untrack(address);
+            FreeTrackedPages(allocation);
+        }
+    }
+
+    // A range smaller than a host page, and not at its start, still has the page it lies in watched.
+    [NativePageProtectionFact]
+    public void ARangeInsideAPageIsWatched()
+    {
+        var allocated = AllocateTrackedPages(out var allocation);
+        var address = allocated + (ulong)TrackedByteCount / 4;
+        try
+        {
+            GuestImageWriteTracker.Track(address, 0x200);
+            Assert.True(GuestImageWriteTracker.TryHandleWriteFault(address + 0x10));
+            Assert.True(GuestImageWriteTracker.ConsumeDirty(address));
         }
         finally
         {
@@ -221,7 +239,7 @@ public sealed unsafe class GuestImageWriteTrackerTests
 
         var allocation = HostMemory.Alloc(
             null,
-            HostPageAlignment,
+            AllocatedByteCount,
             HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE,
             HostMemory.PAGE_READWRITE);
         Assert.NotEqual((nint)0, (nint)allocation);
@@ -512,21 +530,23 @@ public sealed unsafe class GuestImageWriteTrackerTests
 
         var allocation = HostMemory.Alloc(
             null,
-            HostPageAlignment,
+            AllocatedByteCount,
             HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE,
             HostMemory.PAGE_EXECUTE_READWRITE);
         Assert.NotEqual((nint)0, (nint)allocation);
         var address = (ulong)allocation;
+        // The arm64 process translates guest code, so its pages are never executable; the watch works all the same.
+        var runsInPlace = RuntimeInformation.ProcessArchitecture == Architecture.X64;
         try
         {
             GuestImageWriteTracker.Track(address, TrackedByteCount);
             Assert.Equal(
-                HostMemory.PAGE_EXECUTE_READ,
+                runsInPlace ? HostMemory.PAGE_EXECUTE_READ : HostMemory.PAGE_READONLY,
                 NativePageProtection.Query(address));
 
             Assert.True(GuestImageWriteTracker.TryHandleWriteFault(address));
             Assert.Equal(
-                HostMemory.PAGE_EXECUTE_READWRITE,
+                runsInPlace ? HostMemory.PAGE_EXECUTE_READWRITE : HostMemory.PAGE_READWRITE,
                 NativePageProtection.Query(address));
         }
         finally

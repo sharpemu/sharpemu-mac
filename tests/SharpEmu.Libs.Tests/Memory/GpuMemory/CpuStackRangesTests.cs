@@ -11,6 +11,7 @@ namespace SharpEmu.Libs.Tests.Memory.GpuMemory;
 public sealed class CpuStackRangesTests : IDisposable
 {
     private const GuestPageProtection ReadWrite = GuestPageProtection.Read | GuestPageProtection.Write;
+    private const ulong Base = 0x10000, Page = TrackerLayout.PageBytes;
 
     private readonly Action<string> _previousFatal = PageGuard.OnFatal;
     private readonly List<string> _fatals = new();
@@ -53,34 +54,34 @@ public sealed class CpuStackRangesTests : IDisposable
     public void Watches_LeaveStackPagesTheGuestAccess()
     {
         using var guard = new PageGuard(_space);
-        guard.Permissions.Set(0x12000, 0x1000, GuestPageProtection.Read);
-        guard.Stacks.Set(1, 0x11000, 0x13000, out _);
+        guard.Permissions.Set(Base + 2 * Page, Page, GuestPageProtection.Read);
+        guard.Stacks.Set(1, Base + Page, Base + 3 * Page, out _);
 
         // The read-only stack page keeps the access it has, so it is not protected again.
-        guard.AddWatch(0x10000, 0x4000, blockReads: false);
+        guard.AddWatch(Base, 4 * Page, blockReads: false);
         Assert.Equal(new[]
         {
-            (0x10000UL, 0x1000UL, GuestPageProtection.Read),
-            (0x11000UL, 0x1000UL, ReadWrite),
-            (0x13000UL, 0x1000UL, GuestPageProtection.Read),
+            (Base, Page, GuestPageProtection.Read),
+            (Base + Page, Page, ReadWrite),
+            (Base + 3 * Page, Page, GuestPageProtection.Read),
         }, _space.Protects);
 
-        guard.AddWatch(0x11000, 0x1000, blockReads: true);
-        Assert.Equal((0x11000UL, 0x1000UL, ReadWrite), _space.Protects[^1]);
+        guard.AddWatch(Base + Page, Page, blockReads: true);
+        Assert.Equal((Base + Page, Page, ReadWrite), _space.Protects[^1]);
 
         guard.Stacks.Remove(1, out _);
-        guard.Reapply(0x10000, 0x4000);
+        guard.Reapply(Base, 4 * Page);
         // A run of pages ends where the guest's own access changes, as each run is applied with it.
         Assert.Equal(new[]
         {
-            (0x10000UL, 0x1000UL, GuestPageProtection.Read),
-            (0x11000UL, 0x1000UL, GuestPageProtection.None),
-            (0x12000UL, 0x1000UL, GuestPageProtection.Read),
-            (0x13000UL, 0x1000UL, GuestPageProtection.Read),
+            (Base, Page, GuestPageProtection.Read),
+            (Base + Page, Page, GuestPageProtection.None),
+            (Base + 2 * Page, Page, GuestPageProtection.Read),
+            (Base + 3 * Page, Page, GuestPageProtection.Read),
         }, _space.Protects.GetRange(_space.Protects.Count - 4, 4));
 
-        guard.RemoveWatch(0x11000, 0x1000, blockReads: true);
-        guard.RemoveWatch(0x10000, 0x4000, blockReads: false);
+        guard.RemoveWatch(Base + Page, Page, blockReads: true);
+        guard.RemoveWatch(Base, 4 * Page, blockReads: false);
         Assert.Empty(_fatals);
     }
 
@@ -91,24 +92,24 @@ public sealed class CpuStackRangesTests : IDisposable
     {
         var store = new RecordingStore();
         using var memory = new GuestGpuMemory(_space);
-        memory.Register(0x10000, 0x4000, ReadWrite);
+        memory.Register(Base, 4 * Page, ReadWrite);
         memory.AttachStores(store, null);
-        memory.Pages.AddWatch(0x10000, 0x4000, blockReads: false);
+        memory.Pages.AddWatch(Base, 4 * Page, blockReads: false);
         _space.Protects.Clear();
 
-        memory.NoteStack(1, 0x11010, 0x1FF0);
-        Assert.Equal(new[] { (0x11000UL, 0x2000UL, ReadWrite) }, _space.Protects);
-        memory.NoteStack(1, 0x11000, 0x2000);
+        memory.NoteStack(1, Base + Page + 0x10, 2 * Page - 0x10);
+        Assert.Equal(new[] { (Base + Page, 2 * Page, ReadWrite) }, _space.Protects);
+        memory.NoteStack(1, Base + Page, 2 * Page);
         Assert.Single(_space.Protects);
         Assert.Empty(store.Writes);
 
         memory.NoteStackReleased(1);
-        Assert.Equal(new[] { (0x11000UL, 0x2000UL) }, store.Writes);
-        Assert.Equal((0x11000UL, 0x2000UL, GuestPageProtection.Read), _space.Protects[^1]);
+        Assert.Equal(new[] { (Base + Page, 2 * Page) }, store.Writes);
+        Assert.Equal((Base + Page, 2 * Page, GuestPageProtection.Read), _space.Protects[^1]);
         memory.NoteStackReleased(1);
         Assert.Single(store.Writes);
 
-        memory.Pages.RemoveWatch(0x10000, 0x4000, blockReads: false);
+        memory.Pages.RemoveWatch(Base, 4 * Page, blockReads: false);
         Assert.Empty(_fatals);
     }
 
@@ -117,7 +118,7 @@ public sealed class CpuStackRangesTests : IDisposable
     [Fact]
     public void ThreadStacks_KeepTheirAccessWithoutBeingRegistered()
     {
-        const ulong before = 0xF_6000_0000, after = before - 0x100_0000;
+        ulong before = GuestMemoryLayout.GuestThreadStackSlot, after = before - 0x100_0000;
         using var memory = new GuestGpuMemory(_space);
         var previous = GuestGpuMemoryHook.Current;
         GuestGpuMemoryHook.Attach(null);
@@ -153,7 +154,7 @@ public sealed class CpuStackRangesTests : IDisposable
     {
         if (!OperatingSystem.IsMacOS())
             return;
-        const ulong stack = 0xF_6000_0000, mapped = 0xC_0000_0000;
+        ulong stack = GuestMemoryLayout.GuestThreadStackSlot, mapped = GuestMemoryLayout.StackAreaStart + 0xA000_0000;
         var store = new RecordingStore();
         using var memory = new GuestGpuMemory(_space);
         memory.AttachStores(store, null);
@@ -167,7 +168,7 @@ public sealed class CpuStackRangesTests : IDisposable
         store.Writes.Clear();
         using (memory.BeginManagedWrite(mapped, 8)) { }
         Assert.NotEmpty(store.Writes);
-        Assert.All(store.Writes, static write => Assert.Equal(mapped, write.Address));
+        Assert.All(store.Writes, write => Assert.Equal(mapped, write.Address));
     }
 
     private sealed class RecordingStore : IGuestBufferStore

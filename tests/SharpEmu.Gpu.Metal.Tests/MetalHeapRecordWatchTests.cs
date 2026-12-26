@@ -15,7 +15,7 @@ namespace SharpEmu.Gpu.Metal.Tests;
 public sealed class MetalHeapRecordWatchTests
 {
     private const ulong Base = 0x4_0000_0000;
-    private const ulong PageBytes = 4096;
+    private const ulong PageBytes = SharpEmu.HLE.GpuMemory.TrackerLayout.PageBytes;
 
     private readonly PageGuard _pages = new(new SceneAddressSpace());
     private readonly MetalHeapRecordWatch _watch;
@@ -246,6 +246,7 @@ public sealed class MetalHeapRecordWatchTests
     [InlineData(0u, 32)]
     [InlineData(16u, 32)]
     [InlineData(0x7F0u, 16)]
+    [InlineData(0x3FF0u, 32)]
     [InlineData(4080u, 32)]
     public void ThePagesOfAViewHoldEveryRecordThatTouchesThem(uint offset, int recordBytes)
     {
@@ -253,7 +254,7 @@ public sealed class MetalHeapRecordWatchTests
         var view = _watch.Add(Base + offset, (ulong)(records * recordBytes));
         for (var page = 0; page < view.Pages.Length; page++)
         {
-            var low = Base + (ulong)page * PageBytes;
+            var low = view.FirstPageAddress + (ulong)page * PageBytes;
             var touching = Enumerable.Range(0, records).Where(record =>
                 Base + offset + (ulong)(record * recordBytes) < low + PageBytes &&
                 Base + offset + (ulong)((record + 1) * recordBytes) > low).ToArray();

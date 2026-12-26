@@ -8,6 +8,9 @@ namespace SharpEmu.Libs.Tests.Memory.GpuMemory;
 
 public sealed class PageMaskTests
 {
+    private const int LastPage = TrackerLayout.PagesPerBlock - 1;
+    private const int HighPage = TrackerLayout.PagesPerBlock * 175 / 256;
+
     [Fact]
     public void CombinedRangeUpdateMatchesSeparateUpdates()
     {
@@ -18,7 +21,7 @@ public sealed class PageMaskTests
             var first = new PageMask();
             var second = new PageMask();
             var third = new PageMask();
-            for (var page = 0; page < 1024; page++)
+            for (var page = 0; page < TrackerLayout.PagesPerBlock; page++)
             {
                 if (random.Next(2) != 0) target.Set(page);
                 if (random.Next(2) != 0) first.Set(page);
@@ -29,8 +32,8 @@ public sealed class PageMaskTests
             var expectedFirst = first;
             var expectedSecond = second;
             var expectedThird = third;
-            var start = iteration == 0 ? 0 : random.Next(1024);
-            var end = iteration == 0 ? 1024 : random.Next(start, 1025);
+            var start = iteration == 0 ? 0 : random.Next(TrackerLayout.PagesPerBlock);
+            var end = iteration == 0 ? TrackerLayout.PagesPerBlock : random.Next(start, TrackerLayout.PagesPerBlock + 1);
             expectedTarget.SetRange(start, end);
             expectedFirst.UnsetRange(start, end);
             expectedSecond.UnsetRange(start, end);
@@ -68,7 +71,7 @@ public sealed class PageMaskTests
     public void RangeQueryMatchesCopiedMasksAcrossAllPageBoundaries()
     {
         var mask = new PageMask();
-        foreach (var page in new[] { 0, 63, 64, 127, 512, 700, 1023 }) mask.Set(page);
+        foreach (var page in new[] { 0, 63, 64, 127, TrackerLayout.PagesPerBlock / 2, HighPage, LastPage }) mask.Set(page);
         for (var start = 0; start <= TrackerLayout.PagesPerBlock; start++)
         {
             for (var end = start; end <= TrackerLayout.PagesPerBlock; end++)
@@ -86,12 +89,12 @@ public sealed class PageMaskTests
         mask.Set(0);
         mask.Set(63);
         mask.Set(64);
-        mask.Set(1023);
+        mask.Set(LastPage);
 
         Assert.True(mask.Get(0));
         Assert.True(mask.Get(63));
         Assert.True(mask.Get(64));
-        Assert.True(mask.Get(1023));
+        Assert.True(mask.Get(LastPage));
         Assert.False(mask.Get(1));
         Assert.False(mask.Get(65));
     }
@@ -117,9 +120,9 @@ public sealed class PageMaskTests
     {
         var mask = new PageMask();
         mask.SetRange(5, 5);
-        mask.SetRange(10, 1025);
+        mask.SetRange(10, TrackerLayout.PagesPerBlock + 1);
 
-        Assert.Equal((1024, 1024), mask.FindFirstSetRange());
+        Assert.Equal((TrackerLayout.PagesPerBlock, TrackerLayout.PagesPerBlock), mask.FindFirstSetRange());
         Assert.Equal((0, 0), mask.FindLastSetRange());
     }
 
@@ -128,13 +131,13 @@ public sealed class PageMaskTests
     {
         var mask = new PageMask();
         mask.SetRange(2, 4);
-        mask.SetRange(700, 1024);
+        mask.SetRange(HighPage, TrackerLayout.PagesPerBlock);
 
         Assert.Equal((2, 4), mask.FindFirstSetRange());
-        Assert.Equal((700, 1024), mask.FindFirstSetRangeFrom(4));
-        Assert.Equal((700, 1024), mask.FindLastSetRange());
-        Assert.Equal((2, 4), mask.FindLastSetRangeBefore(700));
-        Assert.Equal((1024, 1024), mask.FindFirstSetRangeFrom(1024));
+        Assert.Equal((HighPage, TrackerLayout.PagesPerBlock), mask.FindFirstSetRangeFrom(4));
+        Assert.Equal((HighPage, TrackerLayout.PagesPerBlock), mask.FindLastSetRange());
+        Assert.Equal((2, 4), mask.FindLastSetRangeBefore(HighPage));
+        Assert.Equal((TrackerLayout.PagesPerBlock, TrackerLayout.PagesPerBlock), mask.FindFirstSetRangeFrom(TrackerLayout.PagesPerBlock));
         Assert.Equal((0, 0), mask.FindLastSetRangeBefore(2));
     }
 }

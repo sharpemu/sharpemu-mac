@@ -2287,6 +2287,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         var sliceSize = description.DccSliceSize;
         var view = request.View;
         var layers = description.TransferLayers;
+        WatchOpenedMetadataLocked(metadataAddress, sliceSize * layers);
         for (var layer = view.BaseLayer; layer < view.BaseLayer + view.LayerCount && layer < layers; layer++)
         {
             // A tracked clear only counts when it was a clear to zero: every other code

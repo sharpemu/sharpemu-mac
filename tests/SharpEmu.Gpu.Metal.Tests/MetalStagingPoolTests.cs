@@ -144,7 +144,8 @@ public sealed unsafe class MetalStagingPoolTests(ITestOutputHelper output)
         var idle = MetalStagingPool.SetPurgeableState(first.Buffer, 1);
         Assert.Contains(idle, new[] { MetalStagingPool.PurgeableVolatile, MetalStagingPool.PurgeableEmpty });
 
-        // An unpurged volatile slab comes back as itself, one the host emptied is replaced.
+        // An unpurged volatile slab comes back as itself, one the host emptied is replaced. The host may still
+        // empty it after the question above, so the pool's own count says which of the two it was.
         var again = pool.Acquire(2, 1, 2 * MiB);
         var purgedByTheHost = pool.SlabsPurged;
         Assert.InRange(purgedByTheHost, idle == MetalStagingPool.PurgeableEmpty ? 1 : 0, 1);

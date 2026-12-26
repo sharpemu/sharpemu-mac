@@ -788,6 +788,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
             {
                 var dormant = HostManagedWriteIntervals.IsDormant(interval);
                 CopyToCanonicalAlias(firstTarget, first, dormant);
+                Volatile.WriteBarrier(); // Two ordinary writes would land in this order for every thread.
                 CopyToCanonicalAlias(secondTarget, second, dormant);
                 succeeded = true;
                 return true;

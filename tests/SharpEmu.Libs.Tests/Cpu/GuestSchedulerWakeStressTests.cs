@@ -32,7 +32,7 @@ public sealed class GuestSchedulerWakeStressTests
     private static readonly int Ok = (int)OrbisGen2Result.ORBIS_GEN2_OK;
     private static readonly int TimedOut = (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT;
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void SemaphoreProducersAndTimedConsumersLoseNoWakeups()
     {
         using var harness = new Harness();
@@ -84,7 +84,7 @@ public sealed class GuestSchedulerWakeStressTests
         Assert.Equal(consumers * perConsumer, consumed);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void BlockingPingPongPairsLoseNoWakeups()
     {
         using var harness = new Harness();
@@ -116,7 +116,7 @@ public sealed class GuestSchedulerWakeStressTests
         Assert.Equal(pairs * rounds * 2, completed);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void ContendedMutexCounterStaysExactWhileOwnersPark()
     {
         using var harness = new Harness();
@@ -163,7 +163,7 @@ public sealed class GuestSchedulerWakeStressTests
         Assert.Equal(threads * iterations, Interlocked.Read(ref counter));
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void UltMutexAndQueueWakeOnlyTheirOwnWaiters()
     {
         using var harness = new Harness();

@@ -578,13 +578,16 @@ public static class KernelSystemInfoExports
         ExportName = "sceKernelGetCurrentCpu",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
-    public static int KernelGetCurrentCpu(CpuContext ctx)
+    public static int KernelGetCurrentCpu(CpuContext ctx) => ReturnInt(ctx, (int)CurrentGuestCpu());
+
+    /// <summary>The console CPU the calling guest thread counts as running on, also for rdtscp and rdpid.</summary>
+    internal static uint CurrentGuestCpu()
     {
         // EA's job system indexes per-core queues with it, so the value must be a CPU the
         // thread may run on: the stable per-thread index is folded onto the set bits of the
         // thread's affinity mask (CPUs 0-6 unless the title chose others).
         var mask = KernelPthreadExtendedCompatExports.GetThreadAffinityMask(KernelPthreadState.GetCurrentThreadHandle());
-        return ReturnInt(ctx, KernelCpuExports.GuestCpuOf(mask, GetCurrentCpu()));
+        return (uint)KernelCpuExports.GuestCpuOf(mask, GetCurrentCpu());
     }
 
     // ---- thread names -----------------------------------------------------

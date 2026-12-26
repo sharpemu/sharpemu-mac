@@ -104,6 +104,7 @@ internal sealed partial class MetalImageCache
         _cmaskRanges[mask.Address] = range;
         Volatile.Write(ref _cmaskRangeCount, _cmaskRanges.Count);
         // A CPU store into the mask ends what a fill still in flight says about it (OnMetadataCpuWriteLocked).
+        WatchOpenedMetadataLocked(mask.Address, range.Size);
         WatchMetadataLocked(mask.Address, range.Size);
     }
 

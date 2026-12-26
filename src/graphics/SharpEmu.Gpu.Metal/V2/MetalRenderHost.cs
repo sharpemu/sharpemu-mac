@@ -3661,6 +3661,8 @@ internal sealed partial class MetalRenderHost :
             $"dcc_clears_dropped={_imageCache.TakeDccClearsDropped()} dcc_late_skipped={_imageCache.TakeDccLateClearsSkipped()} dcc_block_expansions={_imageCache.TakeDccBlockExpansions()} " +
             $"cmask_clears={_imageCache.TakeCmaskClears()} cmask_dropped={_imageCache.TakeCmaskClearsDropped()} " +
             $"cmask_unsettled={_imageCache.TakeCmaskUnsettled()} cmask_waits={_imageCache.TakeCmaskWaits()} " +
+            // Watches on fast-clear keys that a CPU store beside them opened (host pages wider than 4 KiB).
+            $"metadata_watches_opened={_imageCache.TakeMetadataWatchesOpened()} " +
             $"depth_clear_loads_ro={_imageCache.TakeReadOnlyDepthClearLoads()} stencil_planes_moved={_imageCache.TakeMovedStencilPlanes()} " +
             // Shaders whose control flow the structured emitter could express, against
             // the ones that fell back to the PC dispatcher: a dispatcher shader keeps the

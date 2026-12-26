@@ -276,7 +276,7 @@ public sealed class PthreadCondClockWaitTests
         }
     }
 
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]
@@ -351,7 +351,7 @@ public sealed class PthreadCondClockWaitTests
         }
     }
 
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData(0UL, false)]
     [InlineData(0x400900000UL, false)]
     [InlineData(0x400810100UL, true)]

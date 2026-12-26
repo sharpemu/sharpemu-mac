@@ -29,6 +29,7 @@ public sealed class SplitHookCollection
 public sealed class SplitHookTests : IDisposable
 {
     private const GuestPageProtection ReadWrite = GuestPageProtection.Read | GuestPageProtection.Write;
+    private const ulong Page = TrackerLayout.PageBytes;
 
     private readonly Action<string> _previousFatal = PageGuard.OnFatal;
     private readonly List<string> _fatals = new();
@@ -53,20 +54,20 @@ public sealed class SplitHookTests : IDisposable
         var space = new ObservedAddressSpace();
         using var guard = new PageGuard(space);
 
-        guard.AddWatch(0x10000, 0x2000, blockReads: false);
-        guard.AddWatch(0x10000, 0x1000, blockReads: true);
-        guard.RemoveWatch(0x10000, 0x1000, blockReads: false);
-        guard.RemoveWatch(0x10000, 0x1000, blockReads: true);
-        guard.RemoveWatch(0x11000, 0x1000, blockReads: false);
+        guard.AddWatch(0x10000, 2 * Page, blockReads: false);
+        guard.AddWatch(0x10000, Page, blockReads: true);
+        guard.RemoveWatch(0x10000, Page, blockReads: false);
+        guard.RemoveWatch(0x10000, Page, blockReads: true);
+        guard.RemoveWatch(0x10000 + Page, Page, blockReads: false);
 
         Assert.Equal(
             new[]
             {
-                "watch 0x10000 True", "watch 0x11000 True", "protect 0x10000+0x2000 Read",
+                "watch 0x10000 True", $"watch 0x{0x10000 + Page:X} True", $"protect 0x10000+0x{2 * Page:X} Read",
                 // The read watch joins a watched page and leaves it watched: no summary change.
-                "protect 0x10000+0x1000 None",
-                "watch 0x10000 False", "protect 0x10000+0x1000 Read, Write",
-                "watch 0x11000 False", "protect 0x11000+0x1000 Read, Write",
+                $"protect 0x10000+0x{Page:X} None",
+                "watch 0x10000 False", $"protect 0x10000+0x{Page:X} Read, Write",
+                $"watch 0x{0x10000 + Page:X} False", $"protect 0x{0x10000 + Page:X}+0x{Page:X} Read, Write",
             },
             space.Events);
         Assert.Empty(_fatals);
@@ -108,15 +109,15 @@ public sealed class SplitHookTests : IDisposable
         var observer = new RecordingSpanObserver { Applies = true };
         memory.AttachSpanObserver(observer);
 
-        memory.Register(0x400000, 0x2000, ReadWrite);
-        Assert.True(memory.NoteProtected(0x400000, 0x1000, GuestPageProtection.Read));
+        memory.Register(0x400000, 2 * Page, ReadWrite);
+        Assert.True(memory.NoteProtected(0x400000, Page, GuestPageProtection.Read));
         Assert.Empty(space.Protects);
         Assert.Equal(GuestPageProtection.Read, memory.Pages.Permissions.Lookup(0x400000));
 
         // One that does not (a failed call) leaves them to the guard, as without an observer.
         observer.Applies = false;
-        memory.Register(0x500000, 0x1000, ReadWrite);
-        Assert.Equal(new[] { (0x500000UL, 0x1000UL, ReadWrite) }, space.Protects);
+        memory.Register(0x500000, Page, ReadWrite);
+        Assert.Equal(new[] { (0x500000UL, Page, ReadWrite) }, space.Protects);
     }
 
     [Fact]
@@ -235,7 +236,7 @@ public sealed class SplitHookTests : IDisposable
     {
         public List<string> Events { get; } = new();
 
-        public ulong ProtectionPageSize => 4096;
+        public ulong ProtectionPageSize => TrackerLayout.PageBytes;
 
         public void OnPageWatchChanged(ulong page, bool watched) => Events.Add($"watch 0x{page:X} {watched}");
 

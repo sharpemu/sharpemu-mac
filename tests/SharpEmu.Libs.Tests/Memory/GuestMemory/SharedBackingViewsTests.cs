@@ -309,6 +309,7 @@ public sealed class SharedBackingViewsTests
             return;
         }
 
+        const ulong Page = HostPage.Bytes;
         var host = HostViewMemory.Create();
         using var store = new SharedBackingViews(host, BackingSize);
         var hole = HoleSize(host);
@@ -319,8 +320,8 @@ public sealed class SharedBackingViewsTests
         // read-write.
         for (var segment = 0UL; segment < 3; segment++)
         {
-            Assert.True(host.ChangeAccess(baseAddress + segment * Segment + 0x1000, 0x1000, HostPageProtection.NoAccess));
-            Assert.True(host.ChangeAccess(baseAddress + segment * Segment + 0x2000, 0x1000, HostPageProtection.ReadOnly));
+            Assert.True(host.ChangeAccess(baseAddress + segment * Segment + Page, Page, HostPageProtection.NoAccess));
+            Assert.True(host.ChangeAccess(baseAddress + segment * Segment + 2 * Page, Page, HostPageProtection.ReadOnly));
         }
 
         var gone = baseAddress + (ulong)unmapped * Segment;
@@ -337,9 +338,9 @@ public sealed class SharedBackingViewsTests
 
             var step = $"segment {segment} after unmapping segment {unmapped}";
             NativePageProtection.Expect(HostMemory.PAGE_READWRITE, start, step);
-            NativePageProtection.Expect(HostMemory.PAGE_NOACCESS, start + 0x1000, step);
-            NativePageProtection.Expect(HostMemory.PAGE_READONLY, start + 0x2000, step);
-            NativePageProtection.Expect(HostMemory.PAGE_READWRITE, start + Segment - 0x1000, step);
+            NativePageProtection.Expect(HostMemory.PAGE_NOACCESS, start + Page, step);
+            NativePageProtection.Expect(HostMemory.PAGE_READONLY, start + 2 * Page, step);
+            NativePageProtection.Expect(HostMemory.PAGE_READWRITE, start + Segment - Page, step);
         }
 
         Assert.True(store.TryMapReservedRange(gone, Segment, (ulong)unmapped * Segment, HostPageProtection.ReadWrite, out _));

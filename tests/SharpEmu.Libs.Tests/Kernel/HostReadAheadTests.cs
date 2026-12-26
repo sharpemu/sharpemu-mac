@@ -57,6 +57,24 @@ public sealed class HostReadAheadTests : IDisposable
         }
     }
 
+    // The hint reaches the kernel through a variadic call, which arm64 passes differently. A wrong one is refused, and
+    // nothing but this counter says so.
+    [Fact]
+    public void Advise_IsAcceptedByTheKernel()
+    {
+        if (!HostReadAhead.Enabled) return;
+        using var handle = File.OpenHandle(_path, FileMode.Open, FileAccess.Read);
+        var accepted = false;
+        for (var attempt = 0; attempt < 10 && !accepted; attempt++)
+        {
+            // Other tests read files at the same time, and one refused hint of theirs may come in between.
+            HostReadAhead.Advise(handle, 0, 64 * 1024);
+            accepted = HostReadAhead.ConsecutiveFailures == 0;
+        }
+
+        Assert.True(accepted);
+    }
+
     [Theory]
     [InlineData(0, 0)]              // nothing to prefetch
     [InlineData(-1, 4096)]          // negative offset

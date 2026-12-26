@@ -53,9 +53,9 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.mov(r10, r9);
 		a.shr(r10, (byte)System.Numerics.BitOperations.Log2(TrackerLayout.SpaceBytes));
 		a.jnz(original);
-		a.shr(r9, 12);
+		a.shr(r9, ReadOnlyPageMap.PageShift);
 		a.mov(r10, rdi);
-		a.shr(r10, 12);
+		a.shr(r10, ReadOnlyPageMap.PageShift);
 		a.Label(ref scan);
 		a.mov(r11, r10);
 		a.shr(r11, 6);

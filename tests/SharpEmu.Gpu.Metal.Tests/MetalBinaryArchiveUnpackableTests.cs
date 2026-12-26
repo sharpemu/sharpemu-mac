@@ -175,6 +175,7 @@ public sealed class MetalBinaryArchiveUnpackableTests(ITestOutputHelper output) 
         using (var writing = MetalBinaryArchive.Open(_root, Device.Value, Translator, Budget))
         {
             Assert.True(writing.WaitLoaded(TimeSpan.FromSeconds(10)));
+            writing.PeriodicFlush = TimeSpan.MaxValue; // the writes counted are the ones asked for
             Note(writing, library, MixedSet[..3]);
             Assert.True(writing.Flush(wait: true, Timeout.InfiniteTimeSpan));
             writing.RefusedByArchiver = _ => true;
@@ -199,6 +200,7 @@ public sealed class MetalBinaryArchiveUnpackableTests(ITestOutputHelper output) 
         {
             using var writing = MetalBinaryArchive.Open(_root, Device.Value, Translator, Budget);
             Assert.True(writing.WaitLoaded(TimeSpan.FromSeconds(10)));
+            writing.PeriodicFlush = TimeSpan.MaxValue; // the writes counted are the ones asked for
             seam(writing);
             Note(writing, library, shapes);
             Assert.True(writing.Flush(wait: true, Timeout.InfiniteTimeSpan));

@@ -951,29 +951,38 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
             return;
         }
 
-        foreach (var (address, size) in ExcludeDriverAperture(UserAddressStart, UserAddressEnd))
+        // Programs and the stacks of guest threads are in the application area on a host that keeps their usual addresses.
+        // They are mapped at an address of their own, which has to be free then.
+        var images = new HostAddressRange(GuestMemoryLayout.ImageBase, GuestMemoryLayout.ImageAreaBytes);
+        var stacks = new HostAddressRange(GuestMemoryLayout.StackAreaStart, GuestMemoryLayout.StackAreaBytes);
+        foreach (var (address, size) in ExcludeDriverAperture(UserAddressStart, UserAddressEnd)
+                     .SelectMany(range => Exclude(images, range.Address, range.Address + range.Size))
+                     .SelectMany(range => Exclude(stacks, range.Address, range.Address + range.Size)))
         {
             ReserveFreeRanges(address, address + size);
         }
     }
 
-    private IEnumerable<(ulong Address, ulong Size)> ExcludeDriverAperture(ulong start, ulong end)
+    private IEnumerable<(ulong Address, ulong Size)> ExcludeDriverAperture(ulong start, ulong end) =>
+        Exclude(_driverAperture, start, end);
+
+    private static IEnumerable<(ulong Address, ulong Size)> Exclude(HostAddressRange? excluded, ulong start, ulong end)
     {
-        if (_driverAperture is not { } aperture || aperture.Address >= end || aperture.Address + aperture.Size <= start)
+        if (excluded is not { } hole || hole.Address >= end || hole.Address + hole.Size <= start)
         {
             yield return (start, end - start);
             yield break;
         }
 
-        if (aperture.Address > start)
+        if (hole.Address > start)
         {
-            yield return (start, aperture.Address - start);
+            yield return (start, hole.Address - start);
         }
 
-        var apertureEnd = aperture.Address + aperture.Size;
-        if (apertureEnd < end)
+        var holeEnd = hole.Address + hole.Size;
+        if (holeEnd < end)
         {
-            yield return (apertureEnd, end - apertureEnd);
+            yield return (holeEnd, end - holeEnd);
         }
     }
 

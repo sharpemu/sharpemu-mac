@@ -51,6 +51,7 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_COPY_WATCH_TEST` | on | `0` lets the native `memcpy`, `memmove` and `memset` stubs run into every page a GPU cache watches for writes. By default a copy or fill of 4 KiB or more first tests the watched-page map (the one the GPU process keeps in shared memory, or the page guard's own in one process) and, when a page under its destination is watched, goes to the managed export, which reports the whole range once. Where the guest's own protection does not let it write a page of the destination or read one of the source, the stub makes the copy itself, so the guest gets its fault. Without the test each such page takes a signal and a blocking call to the GPU process (about 50 us each). Shorter copies are never tested. |
 | `SHARPEMU_HLE_FAST_MUTEX` | on | `0` disables the native lock and unlock stubs for `scePthreadMutexLock`/`Unlock` and `pthread_mutex_lock`/`unlock` (upstream's switch). By default a free mutex is taken, and a mutex the thread holds once is released, in guest code; recursion, contention, queued waiters and every other case go to the managed export. The stubs find the thread through the `SHARPEMU_HLE_FAST_PATH` block, so they are off with it, and while pthread tracing or `SHARPEMU_PERF_MUTEX` is on. |
 | `SHARPEMU_AGC_STUB_WRITER` | on | `0` stops the native sceAgc packet stubs that advance a command buffer's cursor (`SHARPEMU_AGC_PACKET_STUBS`) from recording which guest thread wrote the buffer. By default each records the buffer and the thread in a host table after its stores, and `sceAgcDcbPushMarker`/`PopMarker`/`SetMarker` (and the Acb forms) from another thread skip that buffer (null result, `[AGC][WARN] Marker on command buffer ... skipped`, first 4 logged), as they already do when a managed export wrote it last; an ordinary export from another thread takes the buffer over. Without the record such a marker could take space inside the stub's packet. |
+| `SHARPEMU_GUEST_LOW_ADDRESSES` | on | Native arm64 build only. `0` leaves the addresses below `0xF_C000_0000` to macOS, which is what always happens on macOS 26: programs are loaded at `0x7E_0000_0000` instead of `0x8_0000_0000`, the stacks of guest threads go right below them, and the kernel places a title's memory from `0x80_0000_0000`. |
 | `SHARPEMU_GUEST_TSC` | on | `0` keeps the guest TSC at the host counter's rate. By default, when the host reports BMI2, guest `RDTSC`/`RDTSCP` and `sceKernelReadTsc` count at the console's 1,594,023,850 Hz, which `sceKernelGetTscFrequency` reports. Rosetta 2 reports BMI2 only when SharpEmu starts with `ROSETTA_ADVERTISE_AVX=1`; without it the log shows `Guest TSC unavailable` and titles read Rosetta's counter (about 1 GHz) with that rate reported, as with `0`. |
 | `SHARPEMU_TITLE_SCENE_RESOLUTION` | unset | Demon's Souls only (known build). Caps the game's internal scene size below the display: `900p`, `720p`, `540p` (any `<height>p`, 16:9) or `WIDTHxHEIGHT`, at least 640x360. The game renders the scene at that size and upscales it itself; the output, display buffers and UI keep their sizes. Lowers image quality for frame time: on a base M4 at a 1080p display, about 78 ms per frame uncapped, 69 ms at `900p`, 63 ms at `720p`, 55 ms at `540p`. Below `540p` the picture breaks and nothing more is gained. |
 | `SHARPEMU_ROSETTA_SAFE_FLUSH` | on | `0` keeps .NET's own process-wide memory barrier in the x86-64 process. By default (`RosettaSafeFlush`) the GC's barrier suspends and resumes each thread instead of asking Rosetta for its registers, which can freeze the process in the middle of a GC. The start-up line `[HOST] FlushProcessWriteBuffers: ...` says whether it is bound. |
@@ -226,6 +227,20 @@ undoes an optimization to isolate a miscompile:
 | --- | --- | --- |
 | `SHARPEMU_HOLD_SLEEPS_DURING_COMPILES` | on | While the GPU worker waits for a shader translation, library or pipeline compile of 50 ms or more, and for 5 s after the last such wait, a guest sleep of 100 ms or more (`sceKernelUsleep`, `nanosleep`, `sceKernelSleep`) that has run its time does not return yet, so a game's watchdog sees one long sleep instead of a hang; each held sleep returns after at most 5 s all the same. The launcher's banner follows the `[KERNEL][INFO][COMPILE_HOLD]` held/released lines. Under the two-process split the waits are in the GPU process and the sleeps in the guest process: the GPU process publishes its waits in the shared block and the guest process holds its sleeps and writes the lines (`split-protocol.md`, application block). The GPU process inherits the variable. `0` turns both halves off. |
 
+## Guest threads that wait
+
+A guest thread that waits in a loop with a `pause` instruction has a core for itself on the console. Here it takes one
+from the emulator, so after a while it naps between two rounds of the loop. In the x64 build the loader patches the
+`pause` instructions of the executable; in the native arm64 build the translator handles those of all guest code.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `SHARPEMU_SPIN_NAP` | on | `0` lets such threads spin. |
+| `SHARPEMU_SPIN_NAP_IDLE_US` | `500` | How long a thread waits awake before a nap. |
+| `SHARPEMU_SPIN_NAP_US` | `250` | How long a nap is. |
+| `SHARPEMU_SPIN_NAP_GAP_US` | `50` | A longer time between two `pause` instructions begins a new wait. A nap is such a time. |
+| `SHARPEMU_SPIN_NAP_AB_S=<seconds>` | unset | Naps only in every other period of this length, to compare the two in one run. |
+
 ## GPU command stream
 
 | Variable | Default | Effect |
@@ -332,7 +347,8 @@ line. See [Metal backend](metal-backend.md#pssr-super-resolution).
 The emulator (x86-64, workstation GC, non-concurrent under Rosetta) and the GPU host (arm64, server GC with 4 heaps)
 are separate .NET processes. The runtime matches `DOTNET_` names case-sensitively on macOS: the gen0 cap is
 `DOTNET_GCGen0MaxBudget` (the older `DOTNET_GCgen0MaxBudget` spelling is ignored by the runtime; `run-game.sh` and the
-GPU host launcher still pass a value set under it on under the right name).
+GPU host launcher still pass a value set under it on under the right name). The native arm64 build is one process with
+the GPU host's settings: server GC, 4 heaps, full collections in the background (`DOTNET_gcConcurrent=0` turns that off).
 
 | Variable | Default | Effect |
 | --- | --- | --- |
@@ -340,6 +356,8 @@ GPU host launcher still pass a value set under it on under the right name).
 | `DOTNET_GCGen0MaxBudget` | `0x4000000` (same places) | Maximum gen0 budget per heap. `0` lets the runtime grow it (to 130-145 MB a heap in the GPU host in Demon's Souls: same total pause, worst host pause 50 instead of 21 ms, ~410 MB more committed). |
 | `DOTNET_gcServer`, `DOTNET_GCHeapCount` | `1`, `4` in the GPU host | Server GC for the GPU host; a value set in the environment is kept. |
 | `SHARPEMU_GPU_HOST_DOTNET_<name>=<value>` | unset | Starts the GPU host with `DOTNET_<name>=<value>` in place of what the emulator has, leaving the emulator's own runtime alone (plain `DOTNET_` variables reach both processes). An empty value drops the inherited variable, so the host default applies. |
+| `SHARPEMU_GUEST_PROFILE=<seconds>` | unset | Native arm64 build only. Every interval, one `[CPU][PROFILE]` line for each of the five threads that ran the most guest code: how busy it was, how much of that was guest code, and the guest instructions it was found at most. |
+| `SHARPEMU_LOG_TRANSLATION` | unset | Native arm64 build only: `1` logs every 2 s what translating guest code has cost (`[CPU][TRANSLATION] regions= instructions= ms= longest_ms= allocated_mb= code_mb= moved_sites= split_sites= crossings= naps= live_mb= dropped_mb= dropped_for= starts= detours= largest=`), if there was any. `ms` adds up all threads. `moved_sites` counts the instructions that faulted at an address in the blocked window, `split_sites` those that crossed a 16-byte boundary, `crossings` the faults the latter took, and `naps` those of waiting threads. The rest says what the code memory holds: code in use and dropped code, why it was dropped, and the guest addresses whose translations take the most room. |
 | `SHARPEMU_GC_PAUSES` | unset | `1` logs every collection that paused a process for 10 ms or more (`[GC-PAUSE] pid= unix_us= gen= pause_ms=`); `2` adds one `[GC-DETAIL]` line per such collection (start_unix_us, reason, suspension, mark and promotion figures, budget `desired_kb`). Both processes. |
 | `SHARPEMU_ALLOC_PROFILE=<seconds>` | unset | One `[ALLOC-PROFILE]` line per interval per process: collections, pause, MB allocated, heap and committed size. `SHARPEMU_ALLOC_PROFILE_TYPES=1` adds sampled allocation by type and by thread (named on macOS); it costs allocation itself, so leave it off for frame-time measurements. |
 

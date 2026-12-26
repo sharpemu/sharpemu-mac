@@ -77,7 +77,8 @@ public sealed unsafe partial class GuestSpaceOwnerTests
 
     private static bool ExpectExecutableViews(bool? chunked)
     {
-        if (!OperatingSystem.IsMacOS()) return true;
+        // Where guest code is translated, "executable" is only the guest's own protection, which any view can have.
+        if (!OperatingSystem.IsMacOS() || GuestExecution.IsTranslated) return true;
         var usesChunked = chunked ?? !string.Equals(
             Environment.GetEnvironmentVariable("SHARPEMU_GUEST_BACKING"), "shm", StringComparison.OrdinalIgnoreCase);
         return usesChunked && RuntimeInformation.ProcessArchitecture == Architecture.X64;

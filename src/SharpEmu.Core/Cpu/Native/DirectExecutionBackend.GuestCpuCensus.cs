@@ -111,7 +111,7 @@ public sealed unsafe partial class DirectExecutionBackend
         }
     }
 
-    private static string DescribeCensusAddress(ulong address) => address is >= GuestImageBase and < GuestImageLimit
+    private static string DescribeCensusAddress(ulong address) => address >= GuestImageBase && address < GuestImageLimit
         ? $"0x{address:X}(app+0x{address - GuestImageBase:X})"
         : $"0x{address:X}";
 }

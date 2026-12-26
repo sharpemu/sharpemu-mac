@@ -12,6 +12,7 @@ using SharpEmu.Core.Cpu;
 using SharpEmu.Core.Memory;
 using SharpEmu.Core.Patches;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.VideoOut.Upscaling;
 
 namespace SharpEmu.Core.Loader;
@@ -28,7 +29,7 @@ public sealed class SelfLoader : ISelfLoader
     private const ushort ElfTypePs5Executable = 0xFE10;
     private const ushort ElfTypePs5Module = 0xFE18;
     private const ulong SelfSegmentFlag = 0x800;
-    private const int PageSize = 0x1000;
+    private const int PageSize = (int)HostPage.Bytes;
     private const ulong ImportStubBaseAddress = 0x0000_7000_0000_0000UL;
     private const ulong ImportStubAddressStride = 0x0000_0000_0100_0000UL;
     private const ulong ImportStubSlotSize = 0x10;
@@ -108,10 +109,8 @@ public sealed class SelfLoader : ISelfLoader
     private const uint RelocationTypeSize32 = 32;
     private const uint RelocationTypeSize64 = 33;
     private const uint RelocationTypeRelative64 = 38;
-    private const ulong Ps5MainImageBase = 0x0000000800000000UL;
     private const ulong Ps4MainImageBase = 0x0000000000400000UL;
-    private const ulong Ps5ModuleSearchStart = 0x0000000804000000UL;
-    private const ulong Ps5ModuleSearchEnd = 0x0000000900000000UL;
+    private const ulong Ps5ModuleSearchOffset = 0x0000000004000000UL;
     private const ulong Ps4ModuleSearchStart = 0x0000000002000000UL;
     private const ulong Ps4ModuleSearchEnd = 0x0000000040000000UL;
     private const ulong ModulePlacementStep = 0x00200000UL;
@@ -407,7 +406,7 @@ public sealed class SelfLoader : ISelfLoader
         if (virtualMemory is PhysicalVirtualMemory patchableMemory)
         {
             // Reserved first: see GuestRedZonePatcher.ReserveSpinNapArena.
-            var spinNapArena = SpinNapRuntime.IsEnabled
+            var spinNapArena = PatchesSpinLoops
                 ? GuestRedZonePatcher.ReserveSpinNapArena(patchableMemory, imageBase, totalImageSize)
                 : null;
             // Built once from the code before the red-zone pass rewrites it, and shared: both passes see the same
@@ -723,6 +722,9 @@ public sealed class SelfLoader : ISelfLoader
         }
     }
 
+    /// <summary>Translated code finds the loops itself (<see cref="SpinNapRuntime.NapTranslated"/>).</summary>
+    private static bool PatchesSpinLoops => SpinNapRuntime.IsEnabled && RuntimeInformation.ProcessArchitecture == Architecture.X64;
+
     /// <summary>The executable's function boundaries for the red-zone and spin-nap passes, when the spin-nap pass
     /// will run on this host (see <see cref="GuestRedZonePatcher.FunctionMap"/>).</summary>
     private static GuestRedZonePatcher.FunctionMap? BuildFunctionMap(
@@ -730,7 +732,7 @@ public sealed class SelfLoader : ISelfLoader
         IReadOnlyList<ProgramHeader> programHeaders,
         ulong imageBase)
     {
-        if (!SpinNapRuntime.IsEnabled || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!PatchesSpinLoops)
         {
             return null;
         }
@@ -764,7 +766,7 @@ public sealed class SelfLoader : ISelfLoader
         GuestRedZonePatcher.SpinNapArena? reservedArena,
         GuestRedZonePatcher.FunctionMap? functionMap)
     {
-        if (!SpinNapRuntime.IsEnabled)
+        if (!PatchesSpinLoops)
         {
             return;
         }
@@ -2495,7 +2497,7 @@ public sealed class SelfLoader : ISelfLoader
     {
         if (clearVirtualMemory)
         {
-            return isNextGen ? Ps5MainImageBase : Ps4MainImageBase;
+            return isNextGen ? GuestMemoryLayout.ImageBase : Ps4MainImageBase;
         }
 
         var (searchStart, searchEnd) = GetModuleSearchRange(isNextGen);
@@ -2619,7 +2621,7 @@ public sealed class SelfLoader : ISelfLoader
         }
 
         return isNextGen
-            ? (Ps5ModuleSearchStart, Ps5ModuleSearchEnd)
+            ? (GuestMemoryLayout.ImageBase + Ps5ModuleSearchOffset, GuestMemoryLayout.ImageBase + GuestMemoryLayout.ImageAreaBytes)
             : (Ps4ModuleSearchStart, Ps4ModuleSearchEnd);
     }
 

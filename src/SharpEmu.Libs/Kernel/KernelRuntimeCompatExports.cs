@@ -50,8 +50,7 @@ public static partial class KernelRuntimeCompatExports
     private const ulong ModuleInfoExSegmentsOffset = 0x160;
     private const ulong ModuleInfoExSegmentCountOffset = 0x1A0;
     private const int ModuleInfoSegmentSize = 16;
-    private const ulong GuestExecutableAddressFloor = 0x0000000800000000UL;
-    private const ulong GuestExecutableAddressCeiling = 0x0000000880000000UL;
+    private const ulong GuestExecutableAddressBytes = 0x0000000080000000UL;
     private const ulong HostUnwindBoundarySize = 0x10_0000UL;
     private const ulong DefaultKernelTscFrequency = 10_000_000UL;
     internal const ulong GuestTscFrequency = 1_594_023_850UL;
@@ -664,15 +663,15 @@ public static partial class KernelRuntimeCompatExports
     /// </summary>
     internal static string DescribeGuestTsc(string? setting, ulong multiplier, bool hostTscIsRdtsc, ulong hostFrequency, string evidence)
     {
+        if (multiplier != 0)
+        {
+            return $"[LOADER][INFO] Guest TSC: {GuestTscFrequency} Hz from the host counter at {hostFrequency} Hz (BMI2: {evidence}).";
+        }
+
         if (!hostTscIsRdtsc)
         {
             return $"[LOADER][INFO] Guest TSC: not applicable here, this process has no RDTSC and runs no guest code; " +
                 $"its own clock reads count at {hostFrequency} Hz.";
-        }
-
-        if (multiplier != 0)
-        {
-            return $"[LOADER][INFO] Guest TSC: {GuestTscFrequency} Hz from the host counter at {hostFrequency} Hz (BMI2: {evidence}).";
         }
 
         return string.Equals(setting, "0", StringComparison.Ordinal)
@@ -1476,8 +1475,7 @@ public static partial class KernelRuntimeCompatExports
 
         if (!KernelModuleRegistry.TryGetModuleByAddress(queriedAddress, out var module))
         {
-            if (queriedAddress >= GuestExecutableAddressFloor &&
-                queriedAddress < GuestExecutableAddressCeiling)
+            if (queriedAddress - GuestMemoryLayout.ImageBase < GuestExecutableAddressBytes)
             {
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
             }

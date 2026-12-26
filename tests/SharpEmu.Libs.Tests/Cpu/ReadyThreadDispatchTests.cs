@@ -16,7 +16,7 @@ public sealed class ReadyThreadDispatchCollection;
 [Collection("ReadyThreadDispatch")]
 public sealed class ReadyThreadDispatchTests
 {
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData(false)]
     [InlineData(true)]
     public void ReadyNotificationWorksBeforeOrAfterDispatcherWait(bool enqueueBeforeStart)
@@ -34,7 +34,7 @@ public sealed class ReadyThreadDispatchTests
         harness.AssertCompleted(1);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void ActiveExecutorReleaseWakesDispatcherWithoutAnotherGuestCall()
     {
         using var harness = new DispatchHarness();
@@ -50,7 +50,7 @@ public sealed class ReadyThreadDispatchTests
         harness.AssertCompleted(2);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void NotificationsSurviveRepeatedIdleTransitionsAndCompetingDrains()
     {
         using var harness = new DispatchHarness();
@@ -66,7 +66,7 @@ public sealed class ReadyThreadDispatchTests
         harness.AssertCompleted(Enumerable.Range(10, 32).Select(value => (ulong)value).ToArray());
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void StopWakesIdleDispatcherAndAllowsRestart()
     {
         using var harness = new DispatchHarness();
@@ -82,7 +82,7 @@ public sealed class ReadyThreadDispatchTests
         harness.AssertCompleted(50);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void CompetingClaimsCannotAssignTheSameExecutorTwice()
     {
         using var harness = new DispatchHarness();

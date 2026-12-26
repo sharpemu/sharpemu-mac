@@ -157,7 +157,7 @@ internal static unsafe class SandboxProbe
         Expect("shm.new", false, () =>
         {
             var name = regionName + "n";
-            var descriptor = shm_open(name, 0x0200 | 0x0002, 0x180); // O_CREAT | O_RDWR
+            var descriptor = OpenSharedMemory(name);
             if (descriptor < 0)
             {
                 throw new UnauthorizedAccessException($"shm_open errno {Marshal.GetLastPInvokeError()}");
@@ -267,7 +267,7 @@ internal static unsafe class SandboxProbe
     private static nint CreateSplitRegion(out string name)
     {
         name = $"/sharpemu-sbprobe-{Environment.ProcessId}";
-        var descriptor = shm_open(name, 0x0200 | 0x0002, 0x180);
+        var descriptor = OpenSharedMemory(name);
         if (descriptor < 0 || ftruncate(descriptor, 1 << 14) != 0)
         {
             throw new IOException($"shm_open/ftruncate failed before the profile: errno {Marshal.GetLastPInvokeError()}");
@@ -396,8 +396,21 @@ internal static unsafe class SandboxProbe
 
     private static bool NoStackBounds(ulong address, ulong* low, ulong* high) => false;
 
+    // The mode is variadic: on arm64 it is on the stack, which the ninth integer argument is the first to use.
+    private static int OpenSharedMemory(string name)
+    {
+        const int flags = 0x0200 | 0x0002, mode = 0x180; // O_CREAT | O_RDWR
+        return RuntimeInformation.ProcessArchitecture == Architecture.Arm64
+            ? shm_open_arm64(name, flags, 0, 0, 0, 0, 0, 0, mode)
+            : shm_open(name, flags, mode);
+    }
+
     [DllImport("libc", SetLastError = true)]
     private static extern int shm_open([MarshalAs(UnmanagedType.LPUTF8Str)] string name, int flags, int mode);
+
+    [DllImport("libc", EntryPoint = "shm_open", SetLastError = true)]
+    private static extern int shm_open_arm64([MarshalAs(UnmanagedType.LPUTF8Str)] string name, int flags,
+        nint x2, nint x3, nint x4, nint x5, nint x6, nint x7, int mode);
 
     [DllImport("libc", SetLastError = true)]
     private static extern int shm_unlink([MarshalAs(UnmanagedType.LPUTF8Str)] string name);

@@ -27,7 +27,7 @@ public sealed unsafe class InlineTlsLoadTests : IDisposable
         HostMemory.Free(_block, 0, HostMemory.MEM_RELEASE);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void TheLoadStaysOneInstructionInItsPlace()
     {
         // mov rax, fs:[0]; mov r9, fs:[0]; mov rax, r9; ret
@@ -46,7 +46,7 @@ public sealed unsafe class InlineTlsLoadTests : IDisposable
         Assert.Equal((ulong)_block, Run());
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void EachThreadReadsItsOwnPointer()
     {
         Patch([0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0, 0xC3]);
@@ -55,14 +55,14 @@ public sealed unsafe class InlineTlsLoadTests : IDisposable
         {
             Assert.True(DirectExecutionPlatform.Current.SetTlsValue(Slot, (nint)(_block + index * 64)));
             Thread.Sleep(5);
-            seen[index] = ((delegate* unmanaged<ulong>)_code)();
+            seen[index] = Call();
         })).ToArray();
         foreach (var thread in threads) thread.Start();
         foreach (var thread in threads) thread.Join();
         Assert.Equal(Enumerable.Range(0, seen.Length).Select(index => (ulong)(_block + index * 64)), seen);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void ALoadOfAFieldKeepsTheFlagsAndTheRedZone()
     {
         *(ulong*)(_block + 0x30) = 0x1122_3344_5566_7788;
@@ -93,12 +93,15 @@ public sealed unsafe class InlineTlsLoadTests : IDisposable
             .Invoke(_backend, [(ulong)_code, (ulong)_code + BlockBytes]);
     }
 
+    private ulong Call() => EmittedCode.Call(
+        _backend, (nint)_code, new CpuContext(new FakeCpuMemory(0x1_0000_0000, 0x1000), Generation.Gen5), 0);
+
     private ulong Run()
     {
         Assert.True(DirectExecutionPlatform.Current.SetTlsValue(Slot, (nint)_block));
         try
         {
-            return ((delegate* unmanaged<ulong>)_code)();
+            return Call();
         }
         finally
         {

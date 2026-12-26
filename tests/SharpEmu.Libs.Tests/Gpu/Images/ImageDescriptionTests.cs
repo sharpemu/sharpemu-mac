@@ -398,8 +398,9 @@ public sealed class ImageDescriptionTests
     {
         Assert.True(GuestRangeOverlap.Bytes(0x1000, 0x100, 0x10ff, 1));
         Assert.False(GuestRangeOverlap.Bytes(0x1000, 0x100, 0x1100, 1));
-        Assert.True(GuestRangeOverlap.Pages(0x1000, 0x100, 0x1f00, 0x10));
-        Assert.False(GuestRangeOverlap.Pages(0x1000, 0x100, 0x2000, 1));
+        const ulong page = TrackerLayout.PageBytes;
+        Assert.True(GuestRangeOverlap.Pages(page, 0x100, page + 0xf00, 0x10));
+        Assert.False(GuestRangeOverlap.Pages(page, 0x100, 2 * page, 1));
         Assert.True(GuestRangeOverlap.Bytes(new GuestSpan(0x1000, 0x100), new GuestSpan(0x10ff, 1)));
 
         using var fatal = new FatalScope();

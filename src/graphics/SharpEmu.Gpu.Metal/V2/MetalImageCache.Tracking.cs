@@ -395,7 +395,10 @@ internal sealed partial class MetalImageCache
         var fenced = publish && Volatile.Read(ref _fencedWritebackCount) != 0 && WaitForFencedWritebacks(address, size);
 
         // A cached staged copy over the page is stale from here; the store may land once its watch is gone.
-        var stagedHit = StagedRanges?.OnCpuWrite(address, size) ?? false;
+        var stagedHit = StagedRanges is { } staged && staged.MayCover(address, size) &&
+            (publish
+                ? staged.OnCpuWrite(address, size)
+                : staged.OnPreciseCpuWrite(address, size, _guestMemory.IsBacked(address, size)));
         // So is what the bindless heap compared of its records there. A write that has landed did so past the watch.
         if (HeapRecords is { } records)
         {
@@ -405,12 +408,18 @@ internal sealed partial class MetalImageCache
         var mayOwn = _pageOwners.MayHaveOwners(address, size);
         // A depth image's stencil plane is not in the page index (MetalImageCache.StencilPlaneWrites.cs).
         var planes = MayHaveStencilPlane(address, size);
-        if (!mayOwn && !planes && !MetadataWatchOverlaps(address, size) && !_dccKeyFills.MayTouchPages(address, size))
+        if (!mayOwn && !planes && !MayReachMetadataWatch(address, size, faulted: publish) &&
+            !_dccKeyFills.MayTouchPages(address, size))
         {
             return stagedHit | fenced;
         }
 
         CountLockedCpuWrite(mayOwn);
+        // A fault names a page, so every image on the page is taken as written. A write that has landed names the bytes
+        // it wrote, and an image that only shares their page still holds what the GPU drew: dropping that here, where
+        // nothing may be published any more, would lose it. Demon's Souls keeps a pool of labels in the page its video
+        // planes start in, and each label took the planes' pixels with it.
+        var exact = !publish && _guestMemory.IsBacked(address, size);
         var told = !publish && IsToldStoreLanding(address, size);
         StoreFallback? fallback = null;
         bool hit;
@@ -428,8 +437,8 @@ internal sealed partial class MetalImageCache
                 NoteStencilPlanesCpuWrittenLocked(address, size);
             }
 
-            var metadataHit = OnMetadataCpuWriteLocked(address, size);
-            var imageHit = mayOwn && !told && InvalidateAliases(address, size, mapped);
+            var metadataHit = OnMetadataCpuWriteLocked(address, size, exact);
+            var imageHit = mayOwn && !told && InvalidatePreciseWrite(address, size, exact, mapped);
             CountOwnerCpuWriteOutcome(mayOwn, imageHit);
             hit = imageHit | metadataHit;
         }
@@ -490,13 +499,14 @@ internal sealed partial class MetalImageCache
 
         var mayOwn = _pageOwners.MayHaveOwners(address, size);
         var planes = MayHaveStencilPlane(address, size);
-        if (!mayOwn && !planes && !MetadataWatchOverlaps(address, size) && !_dccKeyFills.MayTouchPages(address, size))
+        if (!mayOwn && !planes && !MayReachMetadataWatch(address, size, faulted: false) &&
+            !_dccKeyFills.MayTouchPages(address, size))
         {
             return stagedHit;
         }
 
         CountLockedCpuWrite(mayOwn);
-        var backed = mayOwn && _guestMemory.IsBacked(address, size);
+        var backed = _guestMemory.IsBacked(address, size);
         // A store the cache was told of at its packet has nothing left to publish or to mark (LandToldStore).
         var told = IsToldStoreLanding(address, size);
         StoreFallback? fallback = null;
@@ -516,7 +526,7 @@ internal sealed partial class MetalImageCache
                 NoteStencilPlanesCpuWrittenLocked(address, size);
             }
 
-            var metadataHit = OnMetadataCpuWriteLocked(address, size);
+            var metadataHit = OnMetadataCpuWriteLocked(address, size, backed);
             var imageHit = mayOwn && !told && InvalidatePreciseWrite(address, size, backed);
             CountOwnerCpuWriteOutcome(mayOwn, imageHit);
             hit = imageHit | metadataHit;
@@ -609,11 +619,11 @@ internal sealed partial class MetalImageCache
     // A write that goes through the guest mapping needs the watch gone first, and an
     // image already without one, or with bytes only its texture holds, is handled as a
     // fault is: the whole image is refreshed.
-    private bool InvalidatePreciseWrite(ulong address, ulong size, bool backed)
+    private bool InvalidatePreciseWrite(ulong address, ulong size, bool backed, bool mapped = false)
     {
         if (!backed)
         {
-            return InvalidateAliases(address, size);
+            return InvalidateAliases(address, size, mapped);
         }
 
         var covered = false;
@@ -741,6 +751,8 @@ internal sealed partial class MetalImageCache
         }
 
         _metadataWatches.Clear();
+        _openedMetadata.Clear();
+        Volatile.Write(ref _openedMetadataCount, 0);
         PublishMetadataWatchesLocked();
         var watched = new List<ResourceSlotIdentifier>();
         _slots.ForEach((imageIdentifier, image) =>
@@ -1870,7 +1882,7 @@ internal sealed partial class MetalImageCache
         _dccKeyFills.Note(address, size, MetalCachedImage.CurrentGpuWriteSequence);
 
     // A CPU write over keys a host fill wrote makes them the CPU's, so their clear is current at the next lookup. The
-    // write leaves its whole page writable without another notification, so the records end on that page.
+    // write leaves its unit writable without another notification, so the records end on that unit.
     private void ForgetDccKeyFillsForCpuWriteLocked(ulong address, ulong size)
     {
         if (_dccKeyFills.Count == 0)
@@ -1878,22 +1890,18 @@ internal sealed partial class MetalImageCache
             return;
         }
 
-        const ulong Page = TrackerLayout.PageBytes;
-        var first = address & ~(Page - 1);
-        var end = (address + Math.Max(size, 1UL) + Page - 1) & ~(Page - 1);
+        var (first, end) = MetadataReach(address, Math.Max(size, 1UL), exact: true);
         _dccKeyFills.Forget(first, end - first);
     }
 
     private void WatchMetadataLocked(ulong address, ulong size)
     {
-        const ulong Page = TrackerLayout.PageBytes;
-        if (_watchingStopped || size == 0 || address > ulong.MaxValue - size - Page)
+        if (_watchingStopped || size == 0 || address > ulong.MaxValue - size - MetadataUnitBytes)
         {
             return;
         }
 
-        var begin = address & ~(Page - 1);
-        var end = (address + size + Page - 1) & ~(Page - 1);
+        var (begin, end) = MetadataReach(address, size, exact: true);
         // Pages the watches already cover, as one watch or several side by side, are watched: a
         // claim taken again over a slice whose watch stands no longer scans every watch for one
         // that holds it whole.
@@ -1944,18 +1952,19 @@ internal sealed partial class MetalImageCache
     }
 
     // A CPU store reached a watched metadata range: the claims over it are forgotten
-    // and the watch is released so the store can land.
-    private bool OnMetadataCpuWriteLocked(ulong address, ulong size)
+    // and the watch is released so the store can land. An exact store lands without the
+    // page being opened; any other opens it, for the watches beside it too
+    // (MetalImageCache.MetadataPages.cs).
+    private bool OnMetadataCpuWriteLocked(ulong address, ulong size, bool exact)
     {
         ForgetDccKeyFillsForCpuWriteLocked(address, size);
-        const ulong Page = TrackerLayout.PageBytes;
         if (_metadataWatches.Count == 0 || size == 0)
         {
             return false;
         }
 
-        var begin = address & ~(Page - 1);
-        var end = (address + size + Page - 1) & ~(Page - 1);
+        var (writtenBegin, writtenEnd) = MetadataReach(address, size, exact: true);
+        var (begin, end) = MetadataReach(address, size, exact);
         var hit = false;
         // The union snapshot answers a store that meets no watch; the rest scan the dictionary
         // into the reused list (see WatchMetadataLocked).
@@ -1976,11 +1985,14 @@ internal sealed partial class MetalImageCache
 
         foreach (var (watchBegin, watchSize) in scratch)
         {
-            ReArmMaterializedDccLocked(watchBegin, watchSize);
-            CutRecordedDccFillsLocked(watchBegin, watchSize);
-            _pages.RemoveWatch(watchBegin, watchSize, blockReads: false);
-            _metadataWatches.Remove(watchBegin);
             hit = true;
+            if (watchBegin >= writtenEnd || writtenBegin >= watchBegin + watchSize)
+            {
+                OpenMetadataWatchLocked(watchBegin, watchSize, begin, end);
+                continue;
+            }
+
+            EndMetadataWatchLocked(watchBegin, watchSize);
         }
 
         if (hit)
@@ -2500,6 +2512,7 @@ internal sealed partial class MetalImageCache
             return;
         }
 
+        WatchOpenedMetadata(range.Address, range.Size);
         var sliceSize = range.Size / layers;
         // Slices whose claim stands are repeats before anything is read: no pending-write
         // query and no read of their bytes (see _standingDccClaims). Under the verify mode

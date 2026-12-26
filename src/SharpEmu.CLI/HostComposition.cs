@@ -55,4 +55,12 @@ internal static class HostComposition
 #error No SHARPEMU_HOST_* symbol was defined. SharpEmu.CLI.csproj selects the host package from the target RuntimeIdentifier; an unrecognized RID leaves the application with no host OS backend.
 #endif
     }
+
+    /// <summary>Called early in a process that is going to run a title.</summary>
+    public static void PrepareGuestAddresses()
+    {
+#if SHARPEMU_HOST_MACOS
+        SharpEmu.Host.MacOS.MacOSHost.PrepareGuestAddresses();
+#endif
+    }
 }

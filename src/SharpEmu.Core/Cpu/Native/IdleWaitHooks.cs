@@ -76,6 +76,11 @@ internal static unsafe class IdleWaitHooks
     private static int* _attachedCells;
     private static uint _cellSlot;
 
+    // What the rdtsc of a stub counts at: translated code gets the console's clock.
+    private static readonly ulong _counterFrequency = DirectExecutionBackend.TranslatesGuestCode
+        ? KernelRuntimeCompatExports.TscFrequency
+        : KernelRuntimeCompatExports.HostTscFrequency;
+
     internal static bool IsSupported { get; } = TryInitialize();
 
     internal static bool IsInUse => CellsInUse != 0;
@@ -277,12 +282,12 @@ internal static unsafe class IdleWaitHooks
 
     private static int AwakeLoopBit(int identifier) => identifier % 64;
 
-    private static ulong Ticks(double microseconds) => (ulong)(microseconds * KernelRuntimeCompatExports.HostTscFrequency / 1_000_000);
+    private static ulong Ticks(double microseconds) => (ulong)(microseconds * _counterFrequency / 1_000_000);
 
     private static void WritePolicy(ulong address, in Policy policy)
     {
         Volatile.Write(ref *(ulong*)(address + ScaleOffset),
-            (ulong)(10_000_000.0 / KernelRuntimeCompatExports.HostTscFrequency / policy.WaitedPerSlept * ulong.MaxValue));
+            (ulong)(10_000_000.0 / _counterFrequency / policy.WaitedPerSlept * ulong.MaxValue));
         Volatile.Write(ref *(ulong*)(address + MinimumOffset), (ulong)(policy.MinimumSleepMicroseconds * 10));
         Volatile.Write(ref *(ulong*)(address + MaximumOffset), (ulong)(policy.MaximumSleepMicroseconds * 10));
         Volatile.Write(ref *(ulong*)(address + SleepOffset), Ticks(policy.SleepAfterMicroseconds));
@@ -300,8 +305,8 @@ internal static unsafe class IdleWaitHooks
         var platform = DirectExecutionPlatform.Current;
         if ((platform.Capabilities & inlineSlots) == 0 ||
             (platform.Capabilities & DirectExecutionCapabilities.ThreadContextCapture) == 0 ||
-            RuntimeInformation.ProcessArchitecture != Architecture.X64 ||
-            !platform.ExecutesAvx || !KernelRuntimeCompatExports.HostTscIsRdtsc)
+            !DirectExecutionBackend.RunsEmittedGuestCode ||
+            !platform.ExecutesAvx || !(KernelRuntimeCompatExports.HostTscIsRdtsc || DirectExecutionBackend.TranslatesGuestCode))
         {
             return false;
         }
@@ -601,7 +606,11 @@ internal static unsafe class IdleWaitHooks
     }
 
     private static bool HasRoutine(HostRuntimeFunction routine) =>
-        DirectExecutionPlatform.Current.GetRuntimeRoutine(routine) != 0;
+        AddressOf(routine) != 0;
+
+    internal static ulong AddressOf(HostRuntimeFunction routine) => DirectExecutionBackend.TranslatesGuestCode
+        ? GuestTranslation.RoutineAddress(routine)
+        : (ulong)DirectExecutionPlatform.Current.GetRuntimeRoutine(routine);
 
     private static void EmitReadCell(Assembler a, byte prefix, byte register)
     {
@@ -611,7 +620,7 @@ internal static unsafe class IdleWaitHooks
 
     private static void EmitCall(Assembler a, HostRuntimeFunction routine)
     {
-        a.mov(rax, (ulong)DirectExecutionPlatform.Current.GetRuntimeRoutine(routine));
+        a.mov(rax, AddressOf(routine));
         a.call(rax);
     }
 

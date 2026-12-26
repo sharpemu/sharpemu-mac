@@ -22,7 +22,7 @@ public static partial class KernelMemoryCompatExports
     // macOS reserves 0x10_0000_0000..0x70_0000_0000 for graphics memory (see
     // DefaultMapSearchBase), so sparse reservations start above that window there.
     private static ulong SparseReservationBase =>
-        GuestVaHole.SkipsSearch || GuestVaHole.BlocksFixed ? GuestVaHole.End : 0x40_0000_0000UL;
+        GuestVaHole.SkipsSearch || GuestVaHole.BlocksFixed ? GuestVaHole.SearchEnd : 0x40_0000_0000UL;
     private const ulong UserAddressLimit = GuestMemoryLayout.UserAreaEnd;
 
     // The span of the reservations that had to be placed past the console's application area,
@@ -738,7 +738,7 @@ public static partial class KernelMemoryCompatExports
         var avoidShadow = requested == 0 || !GuestVaHole.OverlapsShadow(requested, 1);
         if (TrySearchBackingAddress(space, requested, length, alignment, reuseReservation, avoidShadow, searchBase, out address))
             return true;
-        if (avoidShadow && GuestVaHole.Relocates &&
+        if (avoidShadow && GuestVaHole.HasSearchExclusion &&
             TrySearchBackingAddress(space, requested, length, alignment, reuseReservation, avoidShadow: false, searchBase, out address))
             return true;
         // Last, and only for a title whose reservation extended the area (_pastAreaReservation):
@@ -781,7 +781,7 @@ public static partial class KernelMemoryCompatExports
             desired = GuestVaHole.SkipForSearch(desired, length, avoidShadow);
             // Past the exclusion is past the user range: no room while avoiding it, so the caller searches again
             // without avoiding it instead of handing out an address the GPU cannot express.
-            if (avoidShadow && GuestVaHole.Relocates && desired >= GuestVaHole.UserRangeEnd && requested < GuestVaHole.UserRangeEnd)
+            if (avoidShadow && GuestVaHole.HasSearchExclusion && desired >= GuestVaHole.UserRangeEnd && requested < GuestVaHole.UserRangeEnd)
                 return false;
             var hintedRegions = reuseReservation && desired == requested && requested != 0
                 ? GetMappingSlices(requested, length) : [];

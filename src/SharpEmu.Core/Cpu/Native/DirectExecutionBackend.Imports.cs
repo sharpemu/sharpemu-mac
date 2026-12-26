@@ -29,6 +29,10 @@ public sealed partial class DirectExecutionBackend
 	// lets the managed gateway observe AL (the variadic vector-argument count)
 	// and all eight vector argument registers without changing the return-slot
 	// offsets used by the guest scheduler.
+	//
+	// Translated code has no trampoline: the pack is then in host memory, and what
+	// the guest's stack held at the call is copied behind it (CallImport). So the
+	// guest's stack pointer comes from ImportStackPointer, never from argPackPtr.
 	private const int ImportSavedRaxOffset = -176;
 	private const int ImportSavedR10Offset = -168;
 	private const int ImportSavedR11Offset = -160;
@@ -38,6 +42,12 @@ public sealed partial class DirectExecutionBackend
 	private const int ImportVectorRegisterCount = 8;
 	private const ulong StackCheckGuardValue = 0xC0DEC0DECAFEBA00UL;
 	private static long _canaryReturnRecoveries;
+
+	/// <summary>The guest's rsp at the import, which is the address of the return address.</summary>
+	private static unsafe ulong ImportStackPointer(nint argPackPtr) =>
+		RuntimeInformation.ProcessArchitecture == Architecture.X64
+			? (ulong)argPackPtr + 96uL
+			: *(ulong*)(argPackPtr + ImportPackStackPointerOffset);
 
 	private readonly object _importResultLogSampleGate = new();
 	private readonly Dictionary<string, int> _importResultLogSamples = new(StringComparer.Ordinal);
@@ -226,7 +236,7 @@ public sealed partial class DirectExecutionBackend
 				DsTrace.Intern(importStubEntry.Export?.Name ?? importStubEntry.Nid),
 				returnRip,
 				cpuContext[CpuRegister.Rbp],
-				(ulong)argPackPtr + 96);
+				ImportStackPointer(argPackPtr));
 		}
 	}
 
@@ -362,7 +372,7 @@ public sealed partial class DirectExecutionBackend
 				$"[LOADER][TRACE] import-return-address-probe " +
 				$"thread=0x{GuestThreadExecution.CurrentGuestThreadHandle:X16} " +
 				$"nid={importStubEntry.Nid} ret=0x{returnAddress:X16} " +
-				$"rsp=0x{(ulong)argumentPacket + 96:X16} rbp=0x{savedFramePointer:X16} " +
+				$"rsp=0x{ImportStackPointer(argumentPacket):X16} rbp=0x{savedFramePointer:X16} " +
 				$"saved_rbp=0x{frameValue:X16} saved_ret=0x{frameReturn:X16} " +
 				$"sample={probeSequence} rdi=0x{savedRdi:X16} rsi=0x{savedRsi:X16} " +
 				$"rbx=0x{savedRbx:X16} r12=0x{savedR12:X16} r13=0x{savedR13:X16} " +
@@ -370,7 +380,7 @@ public sealed partial class DirectExecutionBackend
 			if (probeSequence == 1 || savedR14 != _previousProbeRegister14)
 			{
 				_previousProbeRegister14 = savedR14;
-				TraceImportProbeRegion(cpuContext, probeSequence, "stack", address: (ulong)argumentPacket + 96, length: 512);
+				TraceImportProbeRegion(cpuContext, probeSequence, "stack", address: ImportStackPointer(argumentPacket), length: 512);
 				TraceImportProbeRegion(cpuContext, probeSequence, "r15", address: savedR15, length: 128);
 				TraceImportProbePointers(cpuContext, probeSequence, savedR15);
 				if (_probeImportRootAddress != 0)
@@ -504,8 +514,6 @@ public sealed partial class DirectExecutionBackend
 
 	private unsafe ulong DispatchImportCore(int importIndex, nint argPackPtr)
 	{
-		// Any HLE entry ends this thread's polling streak in the spin-nap locked-op probe.
-		SharpEmu.Core.Loader.SpinNapRuntime.NoteHleEntry(argPackPtr);
 		var guestState = GuestThreadExecution.State;
 		long num = NextImportDispatchIndex(guestState);
 		if ((num & 0x3F) == 0)
@@ -523,6 +531,8 @@ public sealed partial class DirectExecutionBackend
 			LastError = $"Import dispatch index out of range: {importIndex}";
 			return 18446744071562199042uL;
 		}
+		// Any HLE entry ends this thread's polling streak in the spin-nap locked-op probe.
+		SharpEmu.Core.Loader.SpinNapRuntime.NoteHleEntry((nint)ImportStackPointer(argPackPtr));
 		// Every managed import path, including leaves, is a shutdown safe point.
 		// The full-path check below remains for a request racing this earlier check.
 		if (Volatile.Read(ref _forcedGuestExit) && TryEndGuestSliceForShutdown(argPackPtr))
@@ -721,7 +731,7 @@ public sealed partial class DirectExecutionBackend
 			value6,
 			value7,
 			value8,
-			(ulong)argPackPtr + 96uL);
+			ImportStackPointer(argPackPtr));
 		// Read once and reuse: the guest-thread snapshot below wanted the same
 		// six slots, and recomputing them there read the guest stack twice per
 		// dispatch.
@@ -989,7 +999,7 @@ public sealed partial class DirectExecutionBackend
 					$"[LOADER][TRACE] stack_chk_diag#{num}: ret=0x{num7:X16} " +
 					$"rbx=0x{value3:X16}:{(rbxGuardKnown ? $"0x{rbxGuardValue:X16}" : "?")} " +
 					$"r12=0x{value5:X16}:{(r12GuardKnown ? $"0x{r12GuardValue:X16}" : "?")} " +
-					$"rbp=0x{value4:X16} rsp=0x{((ulong)argPackPtr + 96uL):X16}");
+					$"rbp=0x{value4:X16} rsp=0x{ImportStackPointer(argPackPtr):X16}");
 
 				// Stack-protector layouts vary by compiler and function. Emit the
 				// bounded caller-frame tail instead of assuming a fixed canary
@@ -1020,7 +1030,7 @@ public sealed partial class DirectExecutionBackend
 			bool dispatchResolved = true;
 			var previousImportCallFrame = guestState.EnterImportCallFrame(
 				num7,
-				(ulong)argPackPtr + 104uL,
+				ImportStackPointer(argPackPtr) + 8,
 				ActiveGuestReturnSlotAddress);
 			try
 			{
@@ -1228,7 +1238,7 @@ public sealed partial class DirectExecutionBackend
 					$"[LOADER][TRACE] import-return-address-probe-exit " +
 					$"thread=0x{GuestThreadExecution.CurrentGuestThreadHandle:X16} " +
 					$"nid={importStubEntry.Nid} original=0x{num7:X16} " +
-					$"final=0x{finalReturnSlot:X16} rsp=0x{(ulong)argPackPtr + 96:X16} " +
+					$"final=0x{finalReturnSlot:X16} rsp=0x{ImportStackPointer(argPackPtr):X16} " +
 					$"yield={ActiveGuestThreadYieldRequested}");
 			}
 			if (_activeGuestThreadState is { } completedGuestThreadState)
@@ -1732,12 +1742,17 @@ public sealed partial class DirectExecutionBackend
 	{
 		// AMD64 returns scalar/vector floating-point values in XMM0 and may use
 		// XMM1 for the second eightbyte of a classified aggregate.
+		//
+		// Only what changed is written. On x64 the block is on the guest's stack, and a GPU cache
+		// may have begun to watch that page during the call: .NET cannot resolve the fault of a
+		// managed store there, and most imports return nothing in these registers. One that does
+		// can still meet such a page.
 		for (var registerIndex = 0; registerIndex < 2; registerIndex++)
 		{
 			cpuContext.GetXmmRegister(registerIndex, out var low, out var high);
-			var registerAddress = argPackPtr + ImportSavedXmmOffset + (registerIndex * 16);
-			*(ulong*)registerAddress = low;
-			*(ulong*)(registerAddress + 8) = high;
+			var saved = (ulong*)(argPackPtr + ImportSavedXmmOffset + (registerIndex * 16));
+			if (saved[0] != low) saved[0] = low;
+			if (saved[1] != high) saved[1] = high;
 		}
 	}
 
@@ -1789,12 +1804,19 @@ public sealed partial class DirectExecutionBackend
 
 	private unsafe static ulong ReadImportStackArgument(nint argPackPtr, int index)
 	{
-		var address = checked((ulong)argPackPtr + 104UL + (ulong)index * sizeof(ulong));
+		var returnSlot = ImportStackPointer(argPackPtr);
+		var address = checked(returnSlot + 8 + (ulong)index * sizeof(ulong));
+		if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+		{
+			return index < *(int*)(argPackPtr + ImportPackArgumentsOffset)
+				? *(ulong*)(argPackPtr + 104 + (index * sizeof(ulong)))
+				: NoteUnreadableImportStackArgument(argPackPtr, index, address);
+		}
+
 		// The guest's call wrote the return slot just below the arguments, so the page
 		// holding it is mapped and readable. An argument on that page needs no host region
 		// query: on a fiber's stack the thread-stack shortcut misses, and the query takes
 		// the host mapping lock that every protection change also holds.
-		var returnSlot = (ulong)argPackPtr + 96UL;
 		const ulong PageMask = ~0xFFFUL;
 		if ((address & PageMask) == (returnSlot & PageMask) && (address & 0xFFFUL) <= 0x1000UL - sizeof(ulong))
 		{
@@ -1806,12 +1828,17 @@ public sealed partial class DirectExecutionBackend
 			return value;
 		}
 
+		return NoteUnreadableImportStackArgument(argPackPtr, index, address);
+	}
+
+	private unsafe static ulong NoteUnreadableImportStackArgument(nint argPackPtr, int index, ulong address)
+	{
 		// How many arguments an import takes is not known here, so the slots of a call close to the end of its
 		// stack are asked for too. An import that does take them gets a wrong answer.
 		if (Interlocked.Increment(ref _unreadableImportStackArguments) == 1)
 		{
 			Console.Error.WriteLine(
-				$"[LOADER][WARN] Stack argument {index} at 0x{address:X} of the import called from 0x{*(ulong*)returnSlot:X} cannot be read; " +
+				$"[LOADER][WARN] Stack argument {index} at 0x{address:X} of the import called from 0x{*(ulong*)(argPackPtr + 96):X} cannot be read; " +
 				"the import sees 0. Harmless if it takes no such argument. Further ones are only counted.");
 		}
 
@@ -1829,8 +1856,8 @@ public sealed partial class DirectExecutionBackend
 		ulong returnRip) =>
 		new(
 			Rip: returnRip,
-			Rsp: (ulong)argPackPtr + 104UL,
-			ReturnSlotAddress: (ulong)argPackPtr + 96UL,
+			Rsp: ImportStackPointer(argPackPtr) + 8,
+			ReturnSlotAddress: ImportStackPointer(argPackPtr),
 			Rflags: context.Rflags,
 			FsBase: context.FsBase,
 			GsBase: context.GsBase,
@@ -1905,7 +1932,7 @@ public sealed partial class DirectExecutionBackend
 		var leafGuestState = GuestThreadExecution.State;
 		var arg0 = *(ulong*)argPackPtr;
 		var returnRip = *(ulong*)(argPackPtr + 96);
-		var leafStackPointer = (ulong)argPackPtr + 96UL;
+		var leafStackPointer = ImportStackPointer(argPackPtr);
 		var probeLeafReturn = _logAllImports &&
 			string.Equals(importStubEntry.Nid, "2Z+PpY6CaJg", StringComparison.Ordinal) &&
 			leafStackPointer >= FocusedTraceStackBase + GuestThreadStackSize - 0x1000UL &&
@@ -1931,7 +1958,7 @@ public sealed partial class DirectExecutionBackend
 		cpuContext[CpuRegister.R13] = *(ulong*)(argPackPtr + 72);
 		cpuContext[CpuRegister.R14] = *(ulong*)(argPackPtr + 80);
 		cpuContext[CpuRegister.R15] = *(ulong*)(argPackPtr + 88);
-		cpuContext[CpuRegister.Rsp] = (ulong)argPackPtr + 96uL;
+		cpuContext[CpuRegister.Rsp] = ImportStackPointer(argPackPtr);
 		cpuContext.SetImportStackArguments(
 			ReadImportStackArgument(argPackPtr, 0),
 			ReadImportStackArgument(argPackPtr, 1),
@@ -1984,7 +2011,7 @@ public sealed partial class DirectExecutionBackend
 		{
 			var previousImportCallFrame = leafGuestState.EnterImportCallFrame(
 				returnRip,
-				(ulong)argPackPtr + 104uL,
+				ImportStackPointer(argPackPtr) + 8,
 				ActiveGuestReturnSlotAddress);
 			try
 			{
@@ -2147,7 +2174,7 @@ public sealed partial class DirectExecutionBackend
 		cpuContext[CpuRegister.Rcx] = *(ulong*)(argPackPtr + 24);
 		cpuContext[CpuRegister.R8] = *(ulong*)(argPackPtr + 32);
 		cpuContext[CpuRegister.R9] = *(ulong*)(argPackPtr + 40);
-		cpuContext[CpuRegister.Rsp] = (ulong)argPackPtr + 96uL;
+		cpuContext[CpuRegister.Rsp] = ImportStackPointer(argPackPtr);
 		cpuContext.ClearRaxWriteFlag();
 		cpuContext.GuestCallbackDeclined = false;
 		cpuContext.DeclineGuestCallbacks = true;

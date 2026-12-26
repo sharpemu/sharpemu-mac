@@ -300,7 +300,7 @@ public static class GuestSlotTrap
     private static readonly ulong[] ReportedRips = new ulong[MaxReports];
     private static int _fixedAdopted;
 
-    private const ulong PageBytes = 4096;
+    private const ulong PageBytes = TrackerLayout.PageBytes;
 
     private static readonly ulong[] BlockBases = new ulong[MaxBlocks];
     private static readonly bool[] BlockArmed = new bool[MaxBlocks];

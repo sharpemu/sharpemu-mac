@@ -3,7 +3,11 @@
 
 using System.Runtime.InteropServices;
 
+#if SHARPEMU_CPU_MACOS_ARM64
+namespace SharpEmu.Cpu.DirectExecution.MacOS.Arm64;
+#else
 namespace SharpEmu.Cpu.DirectExecution.MacOS.X64;
+#endif
 
 /// <summary>
 /// Reads host memory for fault diagnostics through Mach, so an unmapped or

@@ -859,6 +859,9 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             }
         }
 
+        // An item of this list may have run and been emptied for its next use since: then its bytes are there, and the
+        // caller's read of them has to come after the fields read here.
+        Volatile.ReadBarrier();
         return false;
     }
 

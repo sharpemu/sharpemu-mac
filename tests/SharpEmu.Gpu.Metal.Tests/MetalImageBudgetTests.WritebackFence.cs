@@ -139,6 +139,47 @@ public sealed partial class MetalImageBudgetTests
         Assert.Equal(reused, rig.ReadGuest(GuestBase, ImageSize));
     }
 
+    // The fence watches whole pages, so a store beside the writeback's bytes faults on it as well and waits
+    // like one into them. Host pages are 16 KiB in the arm64 process: a video decoder's own data shares one
+    // with the planes the GPU writes, and a store answered as unrelated there gave the plane to guest memory
+    // before the writeback had reached it.
+    [Fact]
+    public void AGuestStoreBesideARecordedWritebackInItsPageWaitsForItsSubmission()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        const ulong address = GuestBase + 0x1000;
+        var (_, written) = ReleaseAGpuWrittenImage(rig, address);
+        var writebackSerial = rig.Harness.SubmissionSerial;
+        using var waiting = new ManualResetEventSlim();
+        using var completed = new ManualResetEventSlim();
+        ulong waitedFor = 0;
+        rig.CacheOwner.WaitOffWorker = (serial, timeout) =>
+        {
+            waitedFor = serial;
+            waiting.Set();
+            return completed.Wait(timeout) && rig.Harness.CompletedSerial >= serial;
+        };
+        rig.Cache.WritebackFenceTimeoutMilliseconds = 10_000;
+
+        // The last bytes of the image's last page: past the image wherever a page is larger than 4 KiB.
+        var beside = ((address + ImageSize - 1) | (TrackerLayout.PageBytes - 1)) - 7;
+        Assert.False(rig.Pages.Allows(beside, FaultKind.Write));
+        var store = Task.Run(() => ((IGuestImageStore)rig.Cache).MarkCpuWrite(beside, 8));
+        Assert.True(waiting.Wait(TimeSpan.FromSeconds(10)));
+        Assert.Equal(writebackSerial, waitedFor);
+        Assert.False(store.Wait(TimeSpan.FromMilliseconds(100)));
+
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+        completed.Set();
+        Assert.True(store.Wait(TimeSpan.FromSeconds(10)));
+        Assert.True(store.Result);
+        Assert.Equal(0, rig.Cache.FencedWritebackCount);
+        Assert.True(rig.Pages.Allows(beside, FaultKind.Write));
+        Assert.Equal(written, rig.ReadGuest(address, ImageSize));
+    }
+
     // A managed write never faults, so it waits before it lands: the writeback recorded
     // before it completes first, and the write lands over the GPU's bytes and stays there.
     [Fact]
@@ -874,16 +915,17 @@ public sealed partial class MetalImageBudgetTests
     private static void RestorePageGuardFatals(Action<string> previous) => PageGuardFatal.SetValue(null, previous);
 
     // A GPU-written image retired with its writeback recorded into the open submission.
-    private static (ResourceSlotIdentifier Identifier, byte[] Written) ReleaseAGpuWrittenImage(Rig rig)
+    private static (ResourceSlotIdentifier Identifier, byte[] Written) ReleaseAGpuWrittenImage(
+        Rig rig, ulong address = GuestBase)
     {
         rig.Configure(retireFrames: 2, retireSeconds: 1);
         var written = MetalTileOracle.Pattern((int)ImageSize, 0x5A);
-        rig.WriteGuest(GuestBase, written);
-        var identifier = rig.Acquire(GuestBase, ImageRole.ColorTarget);
+        rig.WriteGuest(address, written);
+        var identifier = rig.Acquire(address, ImageRole.ColorTarget);
         Assert.True(rig.Cache.GetImage(identifier).IsGpuModified);
         rig.Harness.Submit();
         rig.Harness.Begin();
-        rig.WriteGuest(GuestBase, MetalTileOracle.Pattern((int)ImageSize, 0xC3));
+        rig.WriteGuest(address, MetalTileOracle.Pattern((int)ImageSize, 0xC3));
         for (var frame = 0; frame < 4 && rig.Cache.TryGetImage(identifier, out _); frame++)
         {
             rig.Frame(seconds: 1, submit: false);

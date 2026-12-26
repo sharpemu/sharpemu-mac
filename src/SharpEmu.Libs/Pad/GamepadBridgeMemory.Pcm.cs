@@ -77,6 +77,8 @@ internal sealed unsafe partial class GamepadBridgeMemory
         while (remaining > 0)
         {
             var chunk = Math.Min(remaining, PcmWriteChunkBytes);
+            // The reader counts on seeing the previous chunk's end before this chunk's bytes.
+            Volatile.WriteBarrier();
             CopyIntoRing(ring, written, pcm.Slice(offset, chunk));
             written += (ulong)chunk;
             Volatile.Write(ref *(ulong*)(control + PcmWrittenOffset), written);

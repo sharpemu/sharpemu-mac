@@ -8,8 +8,9 @@ namespace SharpEmu.Libs.Tests.Memory.HostViews;
 
 internal static class HostViewTestSupport
 {
-    public const ulong Segment = 0x4000;
-    public const ulong BackingSize = 1UL << 20;
+    // Four pages, so that parts of a segment can be protected on their own: 0x4000 where pages have 4 KiB.
+    public const ulong Segment = 4 * SharpEmu.HLE.Host.HostPage.Bytes;
+    public const ulong BackingSize = 64 * Segment;
     public const ulong Marker = 0x5348_5250_5649_4557;
 
     public static bool Supported => OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();

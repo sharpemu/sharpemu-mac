@@ -38,7 +38,7 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
     private const uint PAGE_EXECUTE_READ = 0x20;
     private const uint PAGE_EXECUTE_READWRITE = 0x40;
 
-    private const ulong PageSize = 0x1000;
+    private const ulong PageSize = HostPage.Bytes;
 
     public ulong AllocateRaw(ulong desiredAddress, ulong size, uint allocationType, uint rawProtection) =>
         (ulong)Darwin.Alloc((void*)desiredAddress, (nuint)size, allocationType, rawProtection);
@@ -125,11 +125,18 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
         uint rawProtection,
         out uint rawOldProtection)
     {
-        return Darwin.Protect(
-            (void*)address,
-            (nuint)size,
-            rawProtection,
-            out rawOldProtection);
+        if (!Darwin.Protect((void*)address, (nuint)size, rawProtection, out rawOldProtection))
+        {
+            return false;
+        }
+
+        if ((rawProtection & (HostMemory.PAGE_EXECUTE | HostMemory.PAGE_EXECUTE_READ | HostMemory.PAGE_EXECUTE_READWRITE)) != 0)
+        {
+            // This is how a writer of code ends, the guest's own included.
+            HostMemory.OnCodeChanged(address, size);
+        }
+
+        return true;
     }
 
     public bool WriteCode(ulong address, ReadOnlySpan<byte> code) => Darwin.WriteCode(address, code);
@@ -166,9 +173,8 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
     {
         _ = address;
         _ = size;
-        // The supported macOS process is x86-64 (including Rosetta 2), whose
-        // instruction cache is coherent. A future arm64 backend must call
-        // sys_icache_invalidate here.
+        // Nothing to do: the instruction cache of an x86-64 process is coherent, and in an arm64 process no memory
+        // from here is executable (ToPosixProtect).
     }
 
     private static uint ToNativeProtection(HostPageProtection protection) => protection switch
@@ -308,55 +314,29 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
                 }
 
                 nint result;
-                var usesMachAllocation = false;
                 if (address != null)
                 {
                     // Win32 maps at exactly the requested address or fails
                     // without touching existing mappings. Fail up front on
-                    // any overlap we track, then place the mapping. Darwin
-                    // lacks MAP_FIXED_NOREPLACE and plain MAP_FIXED would
-                    // silently clobber untracked host memory (dyld, the
-                    // runtime's JIT heap, Rosetta), so pass the address as a
-                    // hint instead -- the kernel honors it when the range is
-                    // free and relocates the mapping otherwise, which we
-                    // treat as failure.
+                    // any overlap we track, then place the mapping.
+                    // mach_vm_allocate with fixed placement and no overwrite
+                    // flag maps exactly the requested range, or fails if any
+                    // host mapping already owns it. Unlike MAP_FIXED, it
+                    // cannot clobber CLR, dyld, JIT, or Rosetta memory that is
+                    // absent from our shadow table. An mmap hint would do for a
+                    // free range, but for any other one the kernel maps the
+                    // memory at the next free address, where it is in the way
+                    // of other threads until it is unmapped again: for a hint
+                    // inside the range macOS blocks, right above that range.
                     if (OverlapsTrackedRegionLocked((ulong)address, alignedSize))
                     {
                         Trace($"exact overlap: addr=0x{(ulong)address:X16} size=0x{alignedSize:X}");
                         return null;
                     }
 
-                    result = mmap((nint)address, (nuint)alignedSize, posixProtect, flags, -1, 0);
-                    if (result != MAP_FAILED && (ulong)result != (ulong)address)
-                    {
-                        munmap(result, (nuint)alignedSize);
-                        result = MAP_FAILED;
-                    }
-
+                    result = AllocateDarwinFixed((nint)address, alignedSize, posixProtect);
                     if (result == MAP_FAILED)
                     {
-                        // The hint-only attempt above didn't land at the requested
-                        // address. mach_vm_allocate with fixed placement and no
-                        // overwrite flag atomically maps the requested range or
-                        // fails if any host mapping already owns it. Unlike
-                        // MAP_FIXED, it cannot clobber CLR, dyld, JIT, or Rosetta
-                        // memory that is absent from our shadow table.
-                        Trace($"exact mmap hint failed, retrying with fixed Mach allocation: addr=0x{(ulong)address:X16}");
-                        result = AllocateDarwinFixed(
-                            (nint)address,
-                            alignedSize,
-                            posixProtect);
-                        usesMachAllocation = result != MAP_FAILED;
-                    }
-
-                    if (result == MAP_FAILED || (ulong)result != (ulong)address)
-                    {
-                        Trace($"exact mmap failed: addr=0x{(ulong)address:X16} got=0x{(ulong)result:X16} size=0x{alignedSize:X} errno={Marshal.GetLastPInvokeError()}");
-                        if (result != MAP_FAILED)
-                        {
-                            munmap(result, (nuint)alignedSize);
-                        }
-
                         return null;
                     }
                 }
@@ -376,7 +356,7 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
                     Base = (ulong)result,
                     Size = alignedSize,
                     DefaultProtect = protect,
-                    UsesMachAllocation = usesMachAllocation,
+                    UsesMachAllocation = address != null,
                 };
 
                 return (void*)result;
@@ -655,9 +635,16 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
                 PAGE_NOACCESS => PROT_NONE,
                 PAGE_READONLY => PROT_READ,
                 PAGE_READWRITE => PROT_READ | PROT_WRITE,
+#if SHARPEMU_NATIVE_ARM64
+                // This is x86-64 code, which the CPU cannot run. The translator reads it, and macOS would refuse
+                // memory that is writable and executable.
+                PAGE_EXECUTE or PAGE_EXECUTE_READ => PROT_READ,
+                PAGE_EXECUTE_READWRITE => PROT_READ | PROT_WRITE,
+#else
                 PAGE_EXECUTE => PROT_READ | PROT_EXEC,
                 PAGE_EXECUTE_READ => PROT_READ | PROT_EXEC,
                 PAGE_EXECUTE_READWRITE => PROT_READ | PROT_WRITE | PROT_EXEC,
+#endif
                 _ => PROT_READ | PROT_WRITE
             };
         }

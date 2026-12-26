@@ -177,6 +177,9 @@ jobs:
       # generation regression on macOS surfaces here.
       - name: Run tests
         timeout-minutes: 25
+        env:
+          # The runner has Rosetta: a missing x86 oracle must fail the translator's tests, not skip them.
+          SHARPEMU_TEST_REQUIRE_ORACLE: "1"
         run: >
           dotnet test SharpEmu.slnx -c Release --no-build --verbosity normal
           --logger "trx;LogFilePrefix=test-results"
@@ -256,6 +259,52 @@ jobs:
           name: sharpemu-osx-x64-app-${{ needs.init.outputs.short-sha }}
           path: artifacts/macos/sharpemu-*-osx-x64-app.zip
           if-no-files-found: error
+
+  # The native arm64 emulator (docs/macos/arm64-execution.md) compiles another
+  # page size and another CPU backend into assemblies that the shipping build
+  # shares, so it needs a build and a run of the emulator's tests of its own.
+  # The translator's tests are part of the solution and run above.
+  build-native-arm64:
+    name: Build osx-arm64
+    needs:
+      - init
+      - reuse
+    if: needs.init.outputs.code-changed == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 40
+    env:
+      DOTNET_NOLOGO: true
+      NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+      TEST_RESULTS_DIR: ${{ github.workspace }}/artifacts/test-results
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.103
+          cache: true
+          cache-dependency-path: |
+            Directory.Packages.props
+            Directory.Build.props
+
+      - name: Run the emulator's tests natively
+        timeout-minutes: 25
+        run: >
+          dotnet test tests/SharpEmu.Libs.Tests -c Release -p:SharpEmuNativeArm64=true
+          --blame-hang --blame-hang-timeout 4min --blame-hang-dump-type none
+          --logger "trx;LogFilePrefix=test-results-native-arm64"
+          --results-directory "$TEST_RESULTS_DIR"
+
+      - name: Summarize test results
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/trx-summary.py "$TEST_RESULTS_DIR" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build the native app bundle
+        env:
+          SHARPEMU_MAC_NATIVE_ARM64: "1"
+        run: scripts/macos/build-app.sh
 
   release:
     name: Publish GitHub Release

@@ -27,7 +27,7 @@ public sealed unsafe partial class DirectExecutionBackend
 	{
 		address = 0;
 		if (fallbackTrampoline == 0 ||
-			RuntimeInformation.ProcessArchitecture != Architecture.X64 ||
+			!RunsEmittedGuestCode ||
 			_logAllImports ||
 			!string.IsNullOrEmpty(_importFilter) ||
 			GuestWriteWatch.Armed)

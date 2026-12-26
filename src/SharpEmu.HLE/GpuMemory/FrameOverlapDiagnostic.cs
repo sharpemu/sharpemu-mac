@@ -4,6 +4,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using SharpEmu.HLE.Host;
 
 namespace SharpEmu.HLE.GpuMemory;
 
@@ -335,11 +336,11 @@ public static class FrameOverlapDiagnostic
     public static string? TakeWindowLine() => InFlight?.TakeWindowLine() ?? Tracker?.TakeWindowLine();
 }
 
-/// <summary>The guest pages of one frame, one bit per 4 KiB page in 4 MiB blocks.</summary>
+/// <summary>The guest pages of one frame, one bit per tracked page in 4 MiB blocks.</summary>
 internal sealed class OverlapPageSet
 {
     private const int BlockShift = 22;
-    private const int PageShift = 12;
+    private const int PageShift = HostPage.Shift;
     private const int WordsPerBlock = TrackerLayout.PagesPerBlock / 64;
     private readonly Dictionary<ulong, ulong[]> _blocks = new();
 
@@ -402,7 +403,7 @@ internal sealed class OverlapPageSet
             return false;
         }
 
-        for (var page = address & ~0xFFFUL; page < address + size; page += 0x1000)
+        for (var page = address & ~(HostPage.Bytes - 1); page < address + size; page += HostPage.Bytes)
         {
             if (Contains(page))
             {
@@ -1376,7 +1377,7 @@ public sealed class FrameOverlapTracker : IDisposable
             var window = _window;
             window.Frames++;
             window.InPlacePages.Add(frame.ReadInPlace.Count);
-            window.InPlaceMb.Add(frame.ReadInPlace.Count * 4096.0 / 1048576.0);
+            window.InPlaceMb.Add(frame.ReadInPlace.Count * (double)HostPage.Bytes / 1048576.0);
             window.StagedMb.Add(frame.StagedBytes / 1048576.0);
             window.UploadMb.Add(frame.UploadBytes / 1048576.0);
             window.DaPages.Add(frame.DeviceAddress.Count);

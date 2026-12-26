@@ -1398,7 +1398,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 	// Fabricated signal-frame tests need initialized recovery state without installing process-wide handlers.
 	internal unsafe DirectExecutionBackend(IModuleManager moduleManager, bool installFaultHandling)
 	{
-		if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+		if (RuntimeInformation.ProcessArchitecture != Architecture.X64 && !TranslatesGuestCode)
 		{
 			throw new PlatformNotSupportedException("Native guest execution requires an x64 process.");
 		}
@@ -1421,7 +1421,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 		// returns the kernel32 export where there is one and an equivalent
 		// stub where there is not, so the emission code is identical everywhere.
 		_tlsGetValueAddress = ExecutionPlatform.GetRuntimeRoutine(HostRuntimeFunction.TlsGetValue);
-		if (_tlsGetValueAddress == 0)
+		if (_tlsGetValueAddress == 0 && !TranslatesGuestCode)
 		{
 			throw new InvalidOperationException(
 				$"The {ExecutionPlatform.Name} execution platform provides no Win64 TlsGetValue routine.");
@@ -1441,7 +1441,8 @@ public sealed unsafe partial class DirectExecutionBackend :
 			throw new OutOfMemoryException("Failed to allocate host stack slot storage");
 		}
 		_unresolvedReturnStub = CreateUnresolvedReturnStub();
-		_guestReturnStub = CreateGuestReturnStub();
+		_translation = TranslatesGuestCode ? new GuestTranslation() : null;
+		_guestReturnStub = _translation is null ? CreateGuestReturnStub() : (nint)_translation.ReturnAddress;
 		if (_guestReturnStub == 0)
 		{
 			throw new OutOfMemoryException("Failed to allocate guest return stub");
@@ -1615,11 +1616,14 @@ public sealed unsafe partial class DirectExecutionBackend :
 				result = OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
 				return false;
 			}
-			if (!carriesThreads)
+			if (_translation is null)
 			{
-				CreateTlsHandler();
+				if (!carriesThreads)
+				{
+					CreateTlsHandler();
+				}
+				PatchTlsPatterns();
 			}
-			PatchTlsPatterns();
             _nativeFunctionTrace ??= NativeFunctionTrace.FromEnvironment();
 			var completed = ExecuteEntry(context, entryPoint, executionOptions.ModuleStart, out result);
 			_moduleStartLeftThreads = completed && executionOptions.ModuleStart && HasGuestThreads();
@@ -2728,6 +2732,11 @@ public sealed unsafe partial class DirectExecutionBackend :
 
 	private unsafe nint GetOrCreateGuestContextTransferStub()
 	{
+		if (_translation is not null)
+		{
+			return (nint)_translation.ContextTransferAddress;
+		}
+
 		if (Volatile.Read(ref _guestContextTransferStub) != 0)
 		{
 			return _guestContextTransferStub;
@@ -2855,6 +2864,11 @@ public sealed unsafe partial class DirectExecutionBackend :
 
 	private unsafe nint CreateImportHandlerTrampolineCore(int importIndex)
 	{
+		if (_translation is not null)
+		{
+			return (nint)_translation.ImportAddress(importIndex);
+		}
+
 		const uint stubSize = 1024u;
 		void* ptr = VirtualAlloc(null, stubSize, 12288u, 64u);
 		if (ptr == null)
@@ -6874,6 +6888,15 @@ public sealed unsafe partial class DirectExecutionBackend :
 					default:
 						thread.State = GuestThreadRunState.Faulted;
 						thread.BlockReason = blockReason;
+						if (exitReason == GuestNativeCallExitReason.Exception)
+						{
+							// The game goes on without this thread and may only stop much later, waiting for it.
+							Console.Error.WriteLine(
+								$"[LOADER][ERROR] Guest thread '{thread.Name}' ended by an error of the emulator: {blockReason} " +
+								$"(entry=0x{thread.EntryPoint:X16} imports={Interlocked.Read(ref thread.ImportCount)} " +
+								$"lastNid={Volatile.Read(ref thread.LastImportNid) ?? "none"} " +
+								$"ret=0x{Volatile.Read(ref thread.LastReturnRip):X16})");
+						}
 						break;
 				}
 				if (thread.State is GuestThreadRunState.Exited or GuestThreadRunState.Faulted)
@@ -7109,6 +7132,10 @@ public sealed unsafe partial class DirectExecutionBackend :
 			reason = "guest thread stack pointer is zero";
 			return GuestNativeCallExitReason.Exception;
 		}
+		if (_translation is not null)
+		{
+			return ExecuteTranslatedSlice(_translation, context, entryPoint, returnSlotAddress: 0, out reason);
+		}
 		const uint stubSize = 512u;
 		void* ptr = VirtualAlloc(null, stubSize, 12288u, 4u);
 		if (ptr == null)
@@ -7343,6 +7370,15 @@ public sealed unsafe partial class DirectExecutionBackend :
 		if (context[CpuRegister.Rsp] == 0)
 		{
 			reason = "guest thread stack pointer is zero";
+			return GuestNativeCallExitReason.Exception;
+		}
+		if (_translation is not null)
+		{
+			if (returnSlotAddress != 0)
+			{
+				return ExecuteTranslatedSlice(_translation, context, entryPoint, returnSlotAddress, out reason);
+			}
+			reason = "guest continuation has no return slot";
 			return GuestNativeCallExitReason.Exception;
 		}
 		if (_sharedResumeStub && !SupportsSwappableStackBounds && !RoutesGuestThreadToNativeWorker(name))
@@ -8062,7 +8098,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 				Volatile.Write(ref _hostShutdownEntryInFlight, 1);
 				try
 				{
-					num6 = CallNativeEntry(ptr);
+					num6 = _translation is null ? CallNativeEntry(ptr) : RunTranslatedEntry(_translation, context, entryPoint);
 					nativeReturned = true;
 				}
 				finally { Volatile.Write(ref _hostShutdownEntryInFlight, 0); }
@@ -9050,9 +9086,10 @@ public sealed unsafe partial class DirectExecutionBackend :
 		}
 		if (_guestReturnStub != 0)
 		{
-			VirtualFree((void*)_guestReturnStub, 0u, 32768u);
+			if (_translation is null) VirtualFree((void*)_guestReturnStub, 0u, 32768u);
 			_guestReturnStub = 0;
 		}
+		_translation?.Dispose();
 		if (_workerAbortStub != 0)
 		{
 			VirtualFree((void*)_workerAbortStub, 0u, 32768u);

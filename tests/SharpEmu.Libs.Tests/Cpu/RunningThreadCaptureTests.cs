@@ -39,19 +39,27 @@ public sealed unsafe class RunningThreadCaptureTests : IDisposable
     private readonly byte* _code = (byte*)HostMemory.Alloc(
         null, CodeBytes, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_EXECUTE_READWRITE);
 
-    public void Dispose() => HostMemory.Free(_code, 0, HostMemory.MEM_RELEASE);
+    private readonly EmittedCodeCaller _caller = new();
 
-    [NativeX64Fact]
+    public void Dispose()
+    {
+        _caller.Dispose();
+        HostMemory.Free(_code, 0, HostMemory.MEM_RELEASE);
+    }
+
+    [GuestExecutionFact]
     public void ACaptureIsTheStateBetweenTwoInstructions()
     {
         var instructions = AssembleCounter();
         var threadId = 0;
-        var worker = StartWorker(() => ((delegate* unmanaged<void>)(nint)_code)(), id => Volatile.Write(ref threadId, id));
+        var worker = StartWorker(() => _caller.Call((nint)_code), id => Volatile.Write(ref threadId, id));
         try
         {
             Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref threadId) != 0, 5000));
             using var handle = DirectExecutionBackend.OpenThreadForContext((uint)threadId);
             Assert.NotNull(handle);
+            // Translated code answers only once the thread is in it, which on a busy machine can be long after its id is known.
+            Assert.True(SpinWait.SpinUntil(() => DirectExecutionBackend.TryCaptureGuestState(handle, new GuestMachineState()), 30_000));
             var seen = new int[instructions.Length];
             var last = 0UL;
             var unanswered = 0;
@@ -87,8 +95,8 @@ public sealed unsafe class RunningThreadCaptureTests : IDisposable
                 last = round;
             }
 
-            // Captures that never leave one instruction would prove nothing.
-            Assert.True(seen.Count(static count => count != 0) >= 3, string.Join(',', seen));
+            // Captures that never leave one instruction would prove nothing. Translated code answers where the loop begins.
+            Assert.True(seen.Count(static count => count != 0) >= (GuestExecution.IsTranslated ? 1 : 3), string.Join(',', seen));
         }
         finally
         {
@@ -138,12 +146,12 @@ public sealed unsafe class RunningThreadCaptureTests : IDisposable
         AThreadThatSleepsAnswersAndOneThatEndedDoesNot();
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void TheCensusSeesWhereAThreadRuns()
     {
         AssembleCounter();
         var threadId = 0;
-        var worker = StartWorker(() => ((delegate* unmanaged<void>)(nint)_code)(), id => Volatile.Write(ref threadId, id));
+        var worker = StartWorker(() => _caller.Call((nint)_code), id => Volatile.Write(ref threadId, id));
         try
         {
             Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref threadId) != 0, 5000));
@@ -159,7 +167,7 @@ public sealed unsafe class RunningThreadCaptureTests : IDisposable
         }
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void OnlyTheThreadThatRunsUsesCycles()
     {
         int busyId = 0, idleId = 0, stop = 0;

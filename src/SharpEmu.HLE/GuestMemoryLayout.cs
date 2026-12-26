@@ -18,6 +18,29 @@ public static class GuestMemoryLayout
     public const ulong AllocatorArenaAddress = 0x00006000_0000_0000;
     public const ulong AllocatorArenaBytes = 0x2000_0000;
 
+    // Where the console loads a PS5 program; its modules follow, all within one 4 GiB area.
+    public const ulong ConsoleImageBase = 0x8_0000_0000;
+    public const ulong ImageAreaBytes = 0x1_0000_0000;
+
+    /// <summary>
+    /// Where this process loads a PS5 program. PS5 programs are position independent, so a host that needs the
+    /// console's addresses for itself gives them others (<see cref="MoveLowAddresses"/>).
+    /// </summary>
+    public static ulong ImageBase { get; private set; } = ConsoleImageBase;
+
+    /// <summary>
+    /// Whether the addresses below the application area are the guest's. They are not on a host that has its own memory
+    /// among them; the kernel then places a title's mappings above the host's instead of between them.
+    /// </summary>
+    public static bool LowAddressesAreGuests => ImageBase == ConsoleImageBase;
+
+    /// <summary>
+    /// Called by the host at start-up, before a program is loaded, when it keeps the low addresses: where programs and the
+    /// stacks of guest threads go instead. Both stay below <see cref="HostPlacementStart"/>.
+    /// </summary>
+    public static void MoveLowAddresses(ulong imageBase, ulong stackAreaStart) =>
+        (ImageBase, StackAreaStart) = (imageBase, stackAreaStart);
+
     // The PS5 application area, where a title's mappings and reservations live.
     public const ulong UserAreaStart = 0x10_0000_0000;
     public const ulong UserAreaEnd = 0xFC_0000_0000;
@@ -28,12 +51,16 @@ public static class GuestMemoryLayout
     // fails. No title maps this range: the console keeps [0x8_0000_0000, 0x10_0000_0000) for images and the system,
     // modules and the code generated next to them end far below, and GuestAddressWindow starts at the end.
     // macOS only: Windows holds the range for images, and Linux still has its stacks at 47-bit addresses.
-    public const ulong StackAreaStart = 0xB_6000_0000;
-    public const ulong StackAreaEnd = 0xF_8000_0000;
+    // A host that keeps the low addresses has them elsewhere in the console's address space (MoveLowAddresses).
+    public const ulong UsualStackAreaStart = 0xB_6000_0000;
+    public const ulong StackAreaBytes = 0x4_2000_0000;
+
+    public static ulong StackAreaStart { get; private set; } = UsualStackAreaStart;
+    public static ulong StackAreaEnd => StackAreaStart + StackAreaBytes;
 
     // The main thread's stack goes down from the first slot, the others start 256 MiB below it.
-    public const ulong MainThreadStackSlot = 0xF_7000_0000;
-    public const ulong GuestThreadStackSlot = 0xF_6000_0000;
+    public static ulong MainThreadStackSlot => StackAreaEnd - 0x1000_0000;
+    public static ulong GuestThreadStackSlot => StackAreaEnd - 0x2000_0000;
 
     public static bool HostKeepsStacksInTheArea => OperatingSystem.IsMacOS();
 
@@ -41,11 +68,13 @@ public static class GuestMemoryLayout
         HostKeepsStacksInTheArea && address >= StackAreaStart && address < StackAreaEnd && size <= StackAreaEnd - address;
 
     // A kernel-chosen address is never between the stacks. The search goes on behind the area, and behind the blocked
-    // window where the host has one: the part of the window's granule below it would need translation.
+    // window where the host has one: the part of the window's granule below it would need translation. Moved stacks have
+    // the moved programs right behind them, so there it goes on where the kernel's own placements begin.
     public static bool OverlapsStackArea(ulong address, ulong size) =>
         HostKeepsStacksInTheArea && address < StackAreaEnd && size > StackAreaStart - Math.Min(address, StackAreaStart);
 
-    public static ulong SearchStartPastStacks => HostBlocksUserAreaStart ? HostBlockedWindowEnd : StackAreaEnd;
+    public static ulong SearchStartPastStacks =>
+        !LowAddressesAreGuests ? HostPlacementStart : HostBlocksUserAreaStart ? HostBlockedWindowEnd : StackAreaEnd;
 
     // macOS 27 keeps [0xF_C000_0000, 0x70_0000_0000) to itself (Libs GuestVaHole): the first
     // 0x60_0000_0000 bytes of the application area cannot be mapped there. A title that asks the
@@ -55,10 +84,25 @@ public static class GuestMemoryLayout
     // Everything that covers "all guest addresses" (the address ranges held at startup, the GPU
     // memory trackers, the GPU process's replica) reaches at least this far.
     public const ulong HostBlockedWindowEnd = 0x70_0000_0000;
-    public const ulong ShiftedUserAreaEnd = HostBlockedWindowEnd + (UserAreaEnd - UserAreaStart);
+
+    // Where the addresses begin that the kernel gives a title above the window. A native arm64 process
+    // has its own heaps (malloc, the GC's ranges) right behind the window, from a random address on. The
+    // kernel leaves them the first 64 GiB, so what it answers does not depend on where they are. A title
+    // that insists on an address in there gets it if the host has nothing at it, and is refused otherwise.
+#if SHARPEMU_NATIVE_ARM64
+    public const ulong HostPlacementStart = 0x80_0000_0000;
+#else
+    public const ulong HostPlacementStart = HostBlockedWindowEnd;
+#endif
+    public const ulong ShiftedUserAreaEnd = HostPlacementStart + (UserAreaEnd - UserAreaStart);
 
     // The one place that says which hosts those are (GuestVaHole.BlocksFixed reads it).
+    // A native arm64 process has the blocked range on every macOS, one under Rosetta since macOS 27.
+#if SHARPEMU_NATIVE_ARM64
+    public static bool HostBlocksUserAreaStart => OperatingSystem.IsMacOS();
+#else
     public static bool HostBlocksUserAreaStart => OperatingSystem.IsMacOSVersionAtLeast(27);
+#endif
 
     // How far the application area can reach on this host.
     public static ulong HostUserAreaEnd => HostBlocksUserAreaStart ? ShiftedUserAreaEnd : UserAreaEnd;
