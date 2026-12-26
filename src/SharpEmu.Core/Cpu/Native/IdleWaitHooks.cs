@@ -470,6 +470,7 @@ internal static unsafe class IdleWaitHooks
         if (HasRoutine(HostRuntimeFunction.SleepHundredNanoseconds))
         {
             a.mov(rcx, rdx);
+            a.lea(rdx, __[rbx + TimerOffset]);
             EmitCall(a, HostRuntimeFunction.SleepHundredNanoseconds);
         }
         else
