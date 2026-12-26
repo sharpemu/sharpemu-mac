@@ -616,9 +616,10 @@ internal static class MetalStaticPrecompile
             }
 
             var started = Stopwatch.GetTimestamp();
+            var crashes = false;
             try
             {
-                if (!Process(planner, archive, device, compiler, job))
+                if (!Process(planner, archive, device, compiler, job, out crashes))
                 {
                     break;
                 }
@@ -643,8 +644,9 @@ internal static class MetalStaticPrecompile
                 Interlocked.Add(ref _extraMs, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             }
 
-            // A compute's file may be gone by the next session, which creates the program again: it then looks again.
-            MarkDone(job.Id, remember: hold || !compute);
+            // A compute's file may be gone by the next session, which creates the program again: it then looks again. One the
+            // compiler goes away on is never tried again: it stops every other compile while it is.
+            MarkDone(job.Id, remember: hold || !compute || crashes);
             Interlocked.Increment(ref _jobsDone);
             if (_phase)
             {
@@ -659,9 +661,12 @@ internal static class MetalStaticPrecompile
         }
     }
 
-    // False when the session's end interrupted the unit: it is not done, and the next session takes it again.
-    private static bool Process(StaticShaderPlanner planner, MetalBinaryArchive archive, nint device, IGuestGpuBackend compiler, in StaticShaderJob job)
+    // False when the session's end interrupted the unit: it is not done, and the next session takes it again. crashes: the
+    // Metal compiler service goes away on it.
+    private static bool Process(StaticShaderPlanner planner, MetalBinaryArchive archive, nint device, IGuestGpuBackend compiler,
+        in StaticShaderJob job, out bool crashes)
     {
+        crashes = false;
         var compute = job.Kind == StaticShaderKind.Compute;
         if (!planner.TryBuild(job, out var build, out _))
         {
@@ -716,10 +721,12 @@ internal static class MetalStaticPrecompile
                 }
                 else
                 {
-                    NoteCompute(compute, job, "refused");
+                    // It was tried alone (MetalCompilerService), so the program itself is what the service goes away on.
+                    crashes |= MetalCompilerService.IsFailure(error);
+                    NoteCompute(compute, job, crashes ? "crashes_compiler" : "refused");
                     if (error is not null)
                     {
-                        NoteFailure(error);
+                        NoteFailure($"{job.Kind} 0x{job.CodeHash:X16}: {error}");
                     }
                 }
             }

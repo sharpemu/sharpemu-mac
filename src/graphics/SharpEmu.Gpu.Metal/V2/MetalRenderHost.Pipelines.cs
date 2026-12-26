@@ -728,11 +728,11 @@ internal sealed partial class MetalRenderHost
                 }
 
                 nint compileError = 0;
-                var library = MetalNative.Send(
-                    device,
-                    MetalNative.Selector("newLibraryWithSource:options:error:"),
-                    MetalNative.NsString(source),
-                    options,
+                var text = MetalNative.NsString(source);
+                var library = MetalCompilerService.Run(
+                    (ref nint next) => MetalNative.Send(
+                        device, MetalNative.Selector("newLibraryWithSource:options:error:"), text, options, ref next),
+                    $"a library of {source.Length} characters",
                     ref compileError);
                 if (library == 0)
                 {
@@ -1512,20 +1512,11 @@ internal sealed partial class MetalRenderHost
             {
                 // A variant's builder takes a compile slot of the variants' lane only now.
                 bufferWords?.Build.EnterCompile(pipeline: true);
-                state = NewRenderPipelineState(descriptor, mesh is not null, 0, ref error);
-                if (state == 0)
-                {
-                    var meshPipeline = mesh is not null;
-                    state = RetryAfterCompilerServiceFailure(
-                        () =>
-                        {
-                            nint next = 0;
-                            var built = NewRenderPipelineState(descriptor, meshPipeline, 0, ref next);
-                            return (built, next);
-                        },
-                        $"render pipeline vertex=0x{description.VertexStage.Hash:X16}",
-                        ref error);
-                }
+                var meshPipeline = mesh is not null;
+                state = MetalCompilerService.Run(
+                    (ref nint next) => NewRenderPipelineState(descriptor, meshPipeline, 0, ref next),
+                    $"render pipeline vertex=0x{description.VertexStage.Hash:X16} pixel=0x{description.PixelStage?.Hash ?? 0:X16}",
+                    ref error);
             }
 
             Interlocked.Add(ref _pipelineTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
@@ -2046,10 +2037,10 @@ internal sealed partial class MetalRenderHost
         nint error = 0;
         using var runtime = variant is not null ? default : MetalCompileScheduler.Shared.Runtime();
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        var state = NewComputePipelineState(function, archiveKey, ref error, variant);
+        var state = NewComputePipelineState(function, archiveKey, hash, ref error, variant);
         if (state == 0)
         {
-            state = RecoverComputePipelineState(function, archiveKey, hash, ref error, emptyKernel: variant is null);
+            state = RecoverComputePipelineState(hash, error, emptyKernel: variant is null);
         }
 
         if (variant is null)
@@ -2070,7 +2061,7 @@ internal sealed partial class MetalRenderHost
 
     // A compute library's archive file holds its pipeline's binary too: that is asked
     // first, and a pipeline compiled here is stored with the library.
-    private nint NewComputePipelineState(nint function, UInt128 archiveKey, ref nint error, BufferWordBuild? variant = null)
+    private nint NewComputePipelineState(nint function, UInt128 archiveKey, ulong hash, ref nint error, BufferWordBuild? variant = null)
     {
         var archive = MetalBinaryArchive.For(_device);
         var stored = archive?.OpenLibraryArchive(archiveKey) ?? 0;
@@ -2115,10 +2106,10 @@ internal sealed partial class MetalRenderHost
         }
 
         variant?.EnterCompile(pipeline: true);
-        var compiled = MetalNative.Send(
-            _device,
-            MetalNative.Selector("newComputePipelineStateWithFunction:error:"),
-            function,
+        var compiled = MetalCompilerService.Run(
+            (ref nint next) => MetalNative.Send(
+                _device, MetalNative.Selector("newComputePipelineStateWithFunction:error:"), function, ref next),
+            $"compute pipeline 0x{hash:X16}",
             ref error);
         if (compiled != 0)
         {
@@ -2140,10 +2131,10 @@ internal sealed partial class MetalRenderHost
         // load phase this is tens to hundreds of milliseconds per new shader.
         using var runtime = MetalCompileScheduler.Shared.Runtime();
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        var state = NewComputePipelineState(module.Function, module.ArchiveKey, ref error);
+        var state = NewComputePipelineState(module.Function, module.ArchiveKey, description.Stage.Hash, ref error);
         if (state == 0)
         {
-            state = RecoverComputePipelineState(module.Function, module.ArchiveKey, description.Stage.Hash, ref error);
+            state = RecoverComputePipelineState(description.Stage.Hash, error);
         }
 
         NoteSlowCompile("compute pipeline", description.Stage.Hash, started, compute: true);

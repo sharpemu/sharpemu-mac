@@ -4,21 +4,13 @@
 namespace SharpEmu.Gpu.Metal.V2;
 
 /// <summary>
-/// macOS turns a function into a GPU binary in a separate process, MTLCompilerService. When that
-/// process goes away mid-compile (jetsam under memory pressure, or a crash on one shader), Metal
-/// restarts it and tries again a few times, then fails the pipeline with
-/// XPC_ERROR_CONNECTION_INTERRUPTED. AI LIMIT hit this in game on compute 0x78D69BF917444167
-/// with about 5.9 GB of GPU allocations, and the fatal ended the process.
-///
-/// Now the build is tried again after a pause, a few times. If a compute pipeline still cannot be
-/// built, it becomes an empty kernel: its dispatches write nothing, and the title keeps running
-/// instead of aborting. A render pipeline only gets the retries. Set
-/// SHARPEMU_METAL_V2_COMPILER_FAILURE_FATAL=1 to keep the old fatal.
+/// What a compute pipeline the compiler service cannot build turns into, after <see cref="MetalCompilerService"/> has
+/// tried it alone: an empty kernel. Its dispatches write nothing, and the title keeps running instead of aborting (AI LIMIT
+/// hit this in game on compute 0x78D69BF917444167 with about 5.9 GB of GPU allocations). A render pipeline has no such
+/// stand-in. Set SHARPEMU_METAL_V2_COMPILER_FAILURE_FATAL=1 to keep the old fatal.
 /// </summary>
 internal sealed partial class MetalRenderHost
 {
-    private static readonly int[] CompilerRetryDelaysMs = [250, 1000, 3000];
-
     private static readonly bool CompilerFailureFatal =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_COMPILER_FAILURE_FATAL") == "1";
 
@@ -28,75 +20,23 @@ internal sealed partial class MetalRenderHost
     private nint _emptyKernelFunction;
     private int _emptyKernelPipelines;
 
-    /// <summary>Whether a Metal error says the compiler service went away, rather than that the
-    /// shader is invalid.</summary>
-    internal static bool IsCompilerServiceFailure(string description) =>
-        description.Contains("XPC_ERROR_CONNECTION_INTERRUPTED", StringComparison.Ordinal) ||
-        description.Contains("XPC_ERROR_CONNECTION_INVALID", StringComparison.Ordinal) ||
-        description.Contains("interrupted connection", StringComparison.OrdinalIgnoreCase);
-
     /// <summary>
-    /// Builds again after each pause while the last failure (<paramref name="error"/>) was the
-    /// compiler service going away. Returns the state, or 0 with <paramref name="error"/> set to
-    /// the last failure. Any other kind of failure returns 0 at once.
+    /// The empty kernel for a compute pipeline the compiler service kept going away from, or 0 when the failure is a
+    /// different kind, with <c>SHARPEMU_METAL_V2_COMPILER_FAILURE_FATAL=1</c>, or without <paramref name="emptyKernel"/>
+    /// (a buffer-word variant, whose generic pipeline computes the same).
     /// </summary>
-    private static nint RetryAfterCompilerServiceFailure(Func<(nint State, nint Error)> build, string what, ref nint error)
+    private nint RecoverComputePipelineState(ulong hash, nint error, bool emptyKernel = true)
     {
-        for (var attempt = 0; attempt < CompilerRetryDelaysMs.Length; attempt++)
+        if (!emptyKernel || CompilerFailureFatal || error == 0 || !MetalCompilerService.IsFailure(MetalNative.DescribeError(error)))
         {
-            if (error == 0 || !IsCompilerServiceFailure(MetalNative.DescribeError(error)))
-            {
-                return 0;
-            }
-
-            var delay = CompilerRetryDelaysMs[attempt];
-            Console.Error.WriteLine(
-                $"[METAL-V2][WARN] The Metal compiler service went away while building {what}; " +
-                $"trying again in {delay} ms (attempt {attempt + 2} of {CompilerRetryDelaysMs.Length + 1}).");
-            Thread.Sleep(delay);
-            var (state, next) = build();
-            if (state != 0)
-            {
-                Console.Error.WriteLine($"[METAL-V2][INFO] {what} built after the compiler service came back.");
-                return state;
-            }
-
-            error = next;
+            return 0;
         }
 
-        return 0;
-    }
-
-    /// <summary>
-    /// What a failed compute build turns into: the same build tried again while the compiler
-    /// service keeps going away, then an empty kernel. Returns 0 when the failure is a different
-    /// kind, or when <c>SHARPEMU_METAL_V2_COMPILER_FAILURE_FATAL=1</c> is set after the retries,
-    /// or without <paramref name="emptyKernel"/> (a buffer-word variant, whose generic pipeline
-    /// computes the same) after the retries.
-    /// </summary>
-    private nint RecoverComputePipelineState(nint function, UInt128 archiveKey, ulong hash, ref nint error, bool emptyKernel = true)
-    {
-        var what = $"compute pipeline 0x{hash:X16}";
-        var state = RetryAfterCompilerServiceFailure(
-            () =>
-            {
-                nint next = 0;
-                var built = NewComputePipelineState(function, archiveKey, ref next);
-                return (built, next);
-            },
-            what,
-            ref error);
-        if (state != 0 || !emptyKernel || CompilerFailureFatal || error == 0 ||
-            !IsCompilerServiceFailure(MetalNative.DescribeError(error)))
-        {
-            return state;
-        }
-
-        state = NewEmptyComputePipelineState();
+        var state = NewEmptyComputePipelineState();
         if (state != 0)
         {
             Console.Error.WriteLine(
-                $"[METAL-V2][ERROR] {what} could not be built ({MetalNative.DescribeError(error)}); " +
+                $"[METAL-V2][ERROR] compute pipeline 0x{hash:X16} could not be built ({MetalNative.DescribeError(error)}); " +
                 $"its dispatches run an empty kernel and write nothing (empty pipelines so far: " +
                 $"{Interlocked.Increment(ref _emptyKernelPipelines)}). " +
                 "Set SHARPEMU_METAL_V2_COMPILER_FAILURE_FATAL=1 to stop here instead.");

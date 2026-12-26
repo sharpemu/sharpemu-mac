@@ -441,7 +441,7 @@ earlier behaviour, for comparisons.
 | `SHARPEMU_BACKING_DISCARD_GUARD` | on | Guest memory that is released or cleared while unfinished GPU work may still read it keeps its pages (a clear writes zeros in place). `0` empties it at once. Only with `SHARPEMU_GPU_PROCESS=0`: in the two-process split the guest process does not know what the GPU still reads, and empties it at once. |
 | `SHARPEMU_METAL_STABLE_HEAP_IMAGES` | on | Programs that read the bindless heap also get stable image binding slots, so their Metal source is the same on every start and the pipeline archive serves it. `0` packs their slots. |
 | `SHARPEMU_PREFETCH_COMPUTE_COMPILES` | off | `1` starts to compile a compute pipeline as soon as its dispatch is resolved ahead of time. By default the look ahead of a worker that waits for a compile starts them. |
-| `SHARPEMU_METAL_V2_COMPILE_WORKERS=<n>` | by core count | Number of shader compile threads, at most one per core. |
+| `SHARPEMU_METAL_V2_COMPILE_WORKERS=<n>` | three fifths of the cores | Number of shader compile threads, at most one per core. The default stops at 6, or at one for each 4 GB of memory where that is more. |
 | `SHARPEMU_METAL_SLOW_COMPILE_MS=<ms>` | 20000 | Pipeline builds that take at least this long are logged. |
 | `SHARPEMU_NULL_SLOT_PERMUTATIONS` | on | A compiled program also serves draws that leave some of its image slots null. `0` compiles one for every pattern of null slots. |
 | `SHARPEMU_INDIRECT_CANDIDATE_ORDER` | on | The images an indirect table names are ordered by their properties, so the same images named in another order use the same program. `0` keeps the order they were named in. |

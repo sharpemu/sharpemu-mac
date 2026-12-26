@@ -464,7 +464,15 @@ internal static class MetalShaderPrewarm
     internal static int WorkerCount { get; } =
         int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_COMPILE_WORKERS"), out var workers) && workers > 0
             ? Math.Min(workers, Environment.ProcessorCount)
-            : Math.Clamp(Environment.ProcessorCount * 3 / 5, 1, 6);
+            : DefaultWorkerCount(Environment.ProcessorCount, MetalHostMemory.Physical);
+
+    /// <summary>
+    /// Three fifths of the cores, as measured above. Six at most was the measured machine's: one with more cores and the
+    /// memory for it runs more, a compile for each four gigabytes (a library of a few megabytes of MSL takes the compiler
+    /// service about one).
+    /// </summary>
+    internal static int DefaultWorkerCount(int processors, ulong memoryBytes) =>
+        Math.Clamp(processors * 3 / 5, 1, Math.Max(6, (int)Math.Min(memoryBytes >> 32, 64)));
 
     /// <summary>The list the shader cache records into; null while prewarm is off.</summary>
     public static ShaderPrewarmList? List => Volatile.Read(ref _list);
@@ -1407,7 +1415,11 @@ internal static class MetalShaderPrewarm
             }
 
             nint pipelineError = 0;
-            state = MetalNative.Send(device, SelNewComputePipelineState, function, ref pipelineError);
+            var entry = function;
+            state = MetalCompilerService.Run(
+                (ref nint next) => MetalNative.Send(device, SelNewComputePipelineState, entry, ref next),
+                $"compute pipeline 0x{record.Hash:X16}",
+                ref pipelineError);
             if (state == 0)
             {
                 NoteFailure(record, MetalNative.DescribeError(pipelineError));

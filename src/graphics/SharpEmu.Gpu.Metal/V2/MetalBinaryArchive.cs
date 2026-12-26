@@ -1640,7 +1640,10 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             _ => "addRenderPipelineFunctionsWithDescriptor:error:",
         };
         nint error = 0;
-        if (SendBoolError(archive, MetalNative.Selector(selector), descriptor, ref error))
+        if (MetalCompilerService.Run(
+                (ref nint next) => SendBoolError(archive, MetalNative.Selector(selector), descriptor, ref next) ? 1 : 0,
+                $"a {kind} pipeline for the archive",
+                ref error) != 0)
         {
             return true;
         }

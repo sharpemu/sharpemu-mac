@@ -12,6 +12,19 @@ namespace SharpEmu.Gpu.Metal.Tests;
 // and a prewarm held back for the starvation limit still gets one compile through at a time.
 public sealed class MetalCompileSchedulerTests
 {
+    // Six on the ten-core machine it was measured on, whatever its memory; more only with the cores and the memory for them.
+    [Theory]
+    [InlineData(10, 24, 6)]
+    [InlineData(10, 16, 6)]
+    [InlineData(8, 8, 4)]
+    [InlineData(14, 24, 6)]
+    [InlineData(14, 48, 8)]
+    [InlineData(18, 64, 10)]
+    [InlineData(32, 512, 19)]
+    [InlineData(1, 8, 1)]
+    public void CompileThreadsFollowTheCoresAndTheMemory(int processors, int gigabytes, int threads) =>
+        Assert.Equal(threads, MetalShaderPrewarm.DefaultWorkerCount(processors, (ulong)gigabytes << 30));
+
     private static readonly TimeSpan Held = TimeSpan.FromMilliseconds(150);
     private static readonly TimeSpan Released = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan Forever = TimeSpan.FromHours(1);
