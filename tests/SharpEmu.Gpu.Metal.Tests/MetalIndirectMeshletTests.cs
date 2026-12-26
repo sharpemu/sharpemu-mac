@@ -395,6 +395,7 @@ public sealed partial class MetalIndirectMeshletTests
         Copy,
         Fill,
         Store,
+        Atomic,
     }
 
     // A small copy, fill or store of a queue that writes as it is parsed is the CPU's, and no recorded write names it: a
@@ -403,6 +404,7 @@ public sealed partial class MetalIndirectMeshletTests
     [InlineData(HostWrite.Copy)]
     [InlineData(HostWrite.Fill)]
     [InlineData(HostWrite.Store)]
+    [InlineData(HostWrite.Atomic)]
     public void IndicesTheHostWroteBetweenTwoDrawsOfASubmissionAreDrawn(HostWrite write)
     {
         if (!RequireDevice()) return;
@@ -419,6 +421,11 @@ public sealed partial class MetalIndirectMeshletTests
                 break;
             case HostWrite.Fill:
                 host.FillGuestMemory(scene.IndexAddress(0), bytes, 0);
+                break;
+            case HostWrite.Atomic:
+                // An atomic or semaphore packet settles its bytes and then changes them itself.
+                ((SharpEmu.Libs.Gpu.GpuCommands.ICommandStreamHost)host).SettleGuestBytes(scene.IndexAddress(0), bytes);
+                scene.WriteIndices(0, 5, 1);
                 break;
             default:
                 Assert.True(host.TryWriteGuest(scene.IndexAddress(0), MemoryMarshal.AsBytes(Scene.ColumnIndices(5, 1).AsSpan())));

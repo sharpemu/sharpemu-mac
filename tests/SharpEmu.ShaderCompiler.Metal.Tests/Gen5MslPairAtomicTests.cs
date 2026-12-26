@@ -99,6 +99,24 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
         Assert.Equal(glc && opcode == 29u, TakesPairLock(source));
     }
 
+    // Metal does not define what a helper lane's exchange returns, so a helper must not wait for one. A store alone leaves
+    // the helpers in the entry EXEC, so the lock itself keeps them out.
+    [Theory]
+    [InlineData(ShaderStage.Pixel, true)]
+    [InlineData(ShaderStage.Pixel, false)]
+    [InlineData(ShaderStage.Compute, true)]
+    public void APixelHelperLaneNeverWaitsForThePairLock(ShaderStage stage, bool bound)
+    {
+        uint[] words = bound
+            ? [0xE0000000u | 0x1Du << 18 | Glc, 0x80020400, 0xBF810000]      // buffer_store_dwordx2 v[4:5], off, s[8:11], 0 glc
+            : [0xDC00_8000u | 29u << 18 | 1u << 16, 0x007D_0309, 0xBF810000]; // global_store_dwordx2 v[9:10], v[3:4] glc
+        var source = CompileShader(new Gen5ComputeFixture("helper-pair-store", words, 16, 64),
+            bound ? BoundInputs(64) : null, 32, stage).Source;
+        Assert.True(TakesPairLock(source));
+        Assert.Equal(stage == ShaderStage.Pixel,
+            System.Text.RegularExpressions.Regex.IsMatch(source, @"bool (\w+) = simd_is_helper_thread\(\);\s*while \(!\1\)"));
+    }
+
     [Theory]
     [InlineData(0x08u, true)]  // buffer_load_ubyte
     [InlineData(0x08u, false)]
@@ -308,19 +326,25 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
 
     private static Gen5MslShader CompileBoundShader(Gen5ComputeFixture fixture, uint bytes, uint localSizeX = 32)
     {
+        return CompileShader(fixture, BoundInputs(bytes), localSizeX);
+    }
+
+    private static ResourceRuntimeInputs BoundInputs(uint bytes)
+    {
         var userData = new uint[16];
         userData[8] = 0x200000;
         userData[10] = bytes;
         userData[11] = DescriptorConstants.IdentityDestinationSelect;
-        return CompileShader(fixture, new ResourceRuntimeInputs { UserData = userData }, localSizeX);
+        return new ResourceRuntimeInputs { UserData = userData };
     }
 
     private static string Compile(Gen5ComputeFixture fixture, ResourceRuntimeInputs? runtimeInputs) =>
         CompileShader(fixture, runtimeInputs, 1).Source;
 
-    private static Gen5MslShader CompileShader(Gen5ComputeFixture fixture, ResourceRuntimeInputs? runtimeInputs, uint localSizeX)
+    private static Gen5MslShader CompileShader(Gen5ComputeFixture fixture, ResourceRuntimeInputs? runtimeInputs, uint localSizeX,
+        ShaderStage stage = ShaderStage.Compute)
     {
-        var request = Gen5ComputeFixtures.RequestOrThrow(Gen5ComputeFixtures.DecodeOrThrow(fixture), ShaderStage.Compute,
+        var request = Gen5ComputeFixtures.RequestOrThrow(Gen5ComputeFixtures.DecodeOrThrow(fixture), stage,
             localSizeX: localSizeX, runtimeInputs: runtimeInputs);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         if (DeviceRequired)

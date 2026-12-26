@@ -14,14 +14,17 @@ public static partial class Gen5MslTranslator
         /// (Templates/pair_atomic_prelude.msl), so a GLC LOAD_DWORDX2 never sees one dword
         /// from before it and one from after. The body runs each dword's 32-bit atomic; it is
         /// emitted inside the branch that took the lock, which is what keeps lanes of one
-        /// SIMD-group that contend for a slot from waiting on each other.</summary>
+        /// SIMD-group that contend for a slot from waiting on each other. A pixel helper lane
+        /// writes nothing, and Metal does not define what its exchange returns: it could try for
+        /// ever, so it counts as done from the start. A store alone does not take the helpers out
+        /// of the entry EXEC (PixelExecExcludesHelpers), and whole-quad mode brings them back.</summary>
         private void EmitPairLocked(string firstWord, Action body)
         {
             _usesPairLocks = true;
             var lockWord = Temp("device atomic_uint*", $"sharpemu_pair_lock({PairLocksExpression}, {firstWord})");
             var sequence = Temp("uint", "0u");
             var tries = Temp("uint", "0u");
-            var done = Temp("bool", "false");
+            var done = Temp("bool", _stage == Gen5MslStage.Pixel ? "simd_is_helper_thread()" : "false");
             Line($"while (!{done})");
             Line("{");
             _indent++;
