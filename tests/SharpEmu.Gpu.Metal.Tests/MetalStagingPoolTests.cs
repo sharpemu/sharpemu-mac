@@ -134,12 +134,13 @@ public sealed unsafe class MetalStagingPoolTests(ITestOutputHelper output)
         // may have emptied it already, which is what a volatile slab allows.
         var idle = MetalStagingPool.SetPurgeableState(first.Buffer, 1);
         Assert.Contains(idle, new[] { MetalStagingPool.PurgeableVolatile, MetalStagingPool.PurgeableEmpty });
-        var purgedByTheHost = idle == MetalStagingPool.PurgeableEmpty ? 1L : 0L;
 
-        // An unpurged volatile slab comes back as itself, one the host emptied is replaced.
+        // An unpurged volatile slab comes back as itself, one the host emptied is replaced. The host may still
+        // empty it after the question above, so the pool's own count says which of the two it was.
         var again = pool.Acquire(2, 1, 2 * MiB);
+        var purgedByTheHost = pool.SlabsPurged;
+        Assert.InRange(purgedByTheHost, idle == MetalStagingPool.PurgeableEmpty ? 1 : 0, 1);
         if (purgedByTheHost == 0) Assert.Equal(first.Buffer, again.Buffer);
-        Assert.Equal(purgedByTheHost, pool.SlabsPurged);
         Assert.Equal(MetalStagingPool.PurgeableNonVolatile, MetalStagingPool.SetPurgeableState(again.Buffer, 1));
 
         // Volatile again, then emptied the way the OS empties it under pressure.
