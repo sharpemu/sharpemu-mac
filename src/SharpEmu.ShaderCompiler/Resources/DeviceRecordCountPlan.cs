@@ -14,14 +14,18 @@ public sealed class DeviceRecordCountPlan
     private readonly HashSet<ScalarValue> _skipCounts;
     private readonly HashSet<uint> _pcs;
     private readonly object _gate = new();
-    private sealed class ProofEntry(uint[] userData, DispatchBufferFootprint.Dispatch dispatch)
+    // What was found for one shape: the words of the user data the footprint depends on, and the dispatch.
+    private sealed class ProofEntry(long id, uint[] words, DispatchBufferFootprint.Dispatch dispatch)
     {
-        public uint[] UserData { get; } = userData;
+        // Never given twice: a materialization made with one entry's answer is not taken for another's.
+        public long Id { get; } = id;
+        public uint[] Words { get; } = words;
         public DispatchBufferFootprint.Dispatch Dispatch { get; } = dispatch;
-        public Dictionary<uint, DispatchBufferFootprint.Span>? Spans { get; set; }
+        public long LastUse { get; set; }
+        public Dictionary<uint, DispatchBufferFootprint.Analysis.Bound>? Bounds { get; set; }
         // Proved only with the reciprocal the translators emit (DispatchBufferFootprint.TryEvaluate, refinedReciprocal).
         public bool Refined { get; set; }
-        public Dictionary<uint, DispatchBufferFootprint.Span>? Served => Refined && !RefinedReciprocal ? null : Spans;
+        public Dictionary<uint, DispatchBufferFootprint.Analysis.Bound>? Served => Refined && !RefinedReciprocal ? null : Bounds;
     }
 
     /// <summary>
@@ -33,53 +37,168 @@ public sealed class DeviceRecordCountPlan
     // Tests: the calling thread's answer.
     [ThreadStatic] internal static bool? t_refinedOverride;
 
-    private static long _bounded, _boundedRefined, _countReads, _refusedProofs;
+    private static long _bounded, _boundedRefined, _countReads, _refusedProofs, _proofsAtOnce, _proofsQueued, _proofTicks;
 
     /// <summary>Evaluations whose ranges a proof bounded (and of them, with the refined reciprocal only), those that read the
-    /// record counts from memory instead, and proofs refused since the last call.</summary>
+    /// record counts from memory instead, and proofs refused since the last call; the proofs made at once and those queued, with
+    /// the time they took.</summary>
     public static string TakeCounters() =>
         $" record_counts=(bounded={Interlocked.Exchange(ref _bounded, 0)},refined={Interlocked.Exchange(ref _boundedRefined, 0)}," +
-        $"read={Interlocked.Exchange(ref _countReads, 0)},refused_proofs={Interlocked.Exchange(ref _refusedProofs, 0)})";
-    private readonly ProofEntry?[] _proofs = new ProofEntry[32];
-    private uint[] _inputWords = [];
+        $"read={Interlocked.Exchange(ref _countReads, 0)},refused_proofs={Interlocked.Exchange(ref _refusedProofs, 0)}," +
+        $"at_once={Interlocked.Exchange(ref _proofsAtOnce, 0)},queued={Interlocked.Exchange(ref _proofsQueued, 0)}," +
+        FormattableString.Invariant($"proof_ms={Interlocked.Exchange(ref _proofTicks, 0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1})");
+
+    /// <summary>The shapes kept. A frame may dispatch one program with far more of them than the 32 kept before.</summary>
+    internal const int MaxProofs = 256;
+    // A proof this short is made where it is asked for; reading the count instead can wait for the GPU, for milliseconds.
+    internal const int StepsAtOnce = 8192;
+    private const int MaxTriesAtOnce = 4;
+
+    private readonly Dictionary<ulong, ProofEntry> _proofs = [];
+    private readonly Gen5ShaderProgram _program;
+    private readonly uint _userDataBase;
+    private DispatchBufferFootprint.Analysis? _analysis;
+    private int _analyzedWords = -1;
+    private int _exhaustedAtOnce;
+    private long _uses, _entries, _unadmitted;
     private long _proofRevision;
+    /// <summary>The proofs published.</summary>
     internal long ProofRevision => Volatile.Read(ref _proofRevision);
     // Tests can control completion without timing races. Production always uses the bounded worker.
     internal Func<Action, bool> QueueProof { get; set; } = DeviceCountProofWorker.TryQueue;
+    // Tests: 0 leaves every proof to QueueProof.
+    internal int StepsBeforeQueueing { get; set; } = StepsAtOnce;
 
+    // Says which answer a materialization was made with: a proof's id when its ranges serve, minus the id of the shape while
+    // they do not.
     internal long MaterializationRevision(ResourceRuntimeInputs inputs)
     {
+        if (inputs.ComputeState is not { HasPartialWorkgroups: false, DeviceCountProof: true, Dispatch: { } dispatch })
+        {
+            return 0;
+        }
+
         lock (_gate)
         {
-            if (inputs.ComputeState is { DeviceCountProof: true, Dispatch: { } dispatch })
-            {
-                foreach (var entry in _proofs)
-                {
-                    if (entry?.Served is not { } spans || entry.Dispatch != dispatch ||
-                        entry.UserData.Length != inputs.UserData.Count) continue;
-                    var matches = true;
-                    for (var index = 0; index < entry.UserData.Length; index++)
-                        if (entry.UserData[index] != inputs.UserData[index]) { matches = false; break; }
-                    if (matches) return Mapped(spans, inputs) ? _proofRevision : -_proofRevision;
-                }
-                // Eviction by pending/refused shapes need not publish a new proof. A previously proved
-                // materialization must still stop serving until this exact input is proved and mapped again.
-                return -_proofRevision;
-            }
-            return _proofRevision;
+            // Not admitted: the cached count must try again, even when its word stays the same.
+            if (Find(inputs.UserData, dispatch) is not { } entry) return long.MinValue + ++_unadmitted;
+            return entry.Served is { } bounds && Mapped(bounds, inputs) ? entry.Id : -entry.Id;
         }
     }
 
-    private static bool Mapped(Dictionary<uint, DispatchBufferFootprint.Span> spans, ResourceRuntimeInputs inputs)
+    // The entry of a shape, proved here if that is short and by the worker otherwise. Null: the worker's queue is full, and a
+    // later dispatch asks again. Under _gate.
+    private ProofEntry? Find(IReadOnlyList<uint> userData, DispatchBufferFootprint.Dispatch dispatch)
     {
-        foreach (var span in spans.Values)
-            if (inputs.IsRangeMapped?.Invoke(span.Base, span.Size) != true) return false;
+        if (_analyzedWords != userData.Count)
+        {
+            _analysis = DispatchBufferFootprint.Analysis.TryCreate(_program, _userDataBase, userData.Count, _pcs);
+            _analyzedWords = userData.Count;
+            _proofs.Clear();
+        }
+
+        if (_analysis is { } known && !known.ReadsGroup(dispatch) && dispatch.GroupsX is > 1 and <= 256)
+        {
+            dispatch = dispatch with { GroupsX = 1 };
+        }
+
+        // Indexing marks a word in the materialization cache's dependency recorder, even when the proof is known.
+        ReadOnlySpan<int> keyed = _analysis is { } analysis ? analysis.KeyWords : [];
+        Span<uint> words = stackalloc uint[keyed.Length];
+        var hash = (ulong)(uint)dispatch.GetHashCode();
+        for (var index = 0; index < keyed.Length; index++)
+        {
+            words[index] = userData[keyed[index]];
+            hash = (System.Numerics.BitOperations.RotateLeft(hash, 23) ^ words[index]) * 0x9E3779B97F4A7C15ul;
+        }
+
+        if (_proofs.TryGetValue(hash, out var entry) && entry.Dispatch == dispatch && words.SequenceEqual(entry.Words))
+        {
+            entry.LastUse = ++_uses;
+            return entry;
+        }
+
+        entry = new(++_entries, words.ToArray(), dispatch) { LastUse = ++_uses };
+        if (_analysis is not { } current || !DispatchBufferFootprint.Analysis.Supports(dispatch))
+        {
+            Interlocked.Increment(ref _refusedProofs);
+        }
+        else
+        {
+            // It owns only immutable analysis inputs, never readers, mappings or GPU state.
+            uint[] values = [.. Enumerable.Repeat(0u, userData.Count)];
+            for (var index = 0; index < keyed.Length; index++) values[keyed[index]] = words[index];
+            var pending = entry;
+            if (_exhaustedAtOnce >= MaxTriesAtOnce || !TryProve(current, values, pending, StepsBeforeQueueing))
+            {
+                if (!QueueProof(() => TryProve(current, values, pending, DispatchBufferFootprint.Analysis.MaxSteps))) return null;
+                Interlocked.Increment(ref _proofsQueued);
+            }
+            else
+            {
+                Interlocked.Increment(ref _proofsAtOnce);
+            }
+        }
+
+        if (_proofs.Count >= MaxProofs && !_proofs.ContainsKey(hash))
+        {
+            // A bounded set retains alternating dispatch shapes and refusals. It stores only mathematics: current mappings and
+            // the actual count fallback are still checked on every evaluation.
+            foreach (var old in _proofs.OrderBy(static pair => pair.Value.LastUse).Take(MaxProofs / 4).ToArray()) _proofs.Remove(old.Key);
+        }
+
+        _proofs[hash] = entry;
+        return entry;
+    }
+
+    // False: not finished within the steps, and nothing published.
+    private bool TryProve(DispatchBufferFootprint.Analysis analysis, uint[] values, ProofEntry entry, int maxSteps)
+    {
+        if (maxSteps == 0) return false;
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var bounds = new Dictionary<uint, DispatchBufferFootprint.Analysis.Bound>();
+        var proved = analysis.TryEvaluate(values, entry.Dispatch, refinedReciprocal: false, maxSteps, bounds, out var exhausted);
+        var refined = false;
+        if (!proved && !exhausted)
+        {
+            refined = analysis.TryEvaluate(values, entry.Dispatch, refinedReciprocal: true, maxSteps, bounds, out exhausted);
+        }
+
+        Interlocked.Add(ref _proofTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+        lock (_gate)
+        {
+            if (exhausted)
+            {
+                _exhaustedAtOnce++;
+                return false;
+            }
+
+            if (!proved && !refined)
+            {
+                Interlocked.Increment(ref _refusedProofs);
+                return true;
+            }
+
+            entry.Refined = refined;
+            // Previously cached exact-count snapshots must discover the new proof on their next use (MaterializationRevision).
+            entry.Bounds = bounds;
+            Interlocked.Increment(ref _proofRevision);
+            return true;
+        }
+    }
+
+    private static bool Mapped(Dictionary<uint, DispatchBufferFootprint.Analysis.Bound> bounds, ResourceRuntimeInputs inputs)
+    {
+        foreach (var bound in bounds.Values)
+            if (!bound.TryResolve(inputs.UserData, out var span) || inputs.IsRangeMapped?.Invoke(span.Base, span.Size) != true) return false;
         return true;
     }
 
     private DeviceRecordCountPlan(ScalarValueGraph graph, Dictionary<int, ScalarValue> handles)
     {
         _handles = handles;
+        _program = graph.Program;
+        _userDataBase = graph.UserDataBase;
         _skipCounts = handles.Values.ToHashSet();
         _pcs = handles.Keys.Select(index => graph.Memory[index].Pc).ToHashSet();
     }
@@ -138,60 +257,24 @@ public sealed class DeviceRecordCountPlan
 
     internal DeviceAddressRange[] Append(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, DeviceAddressRange[] ordinary)
     {
-        Dictionary<uint, DispatchBufferFootprint.Span>? spans = null;
+        Dictionary<uint, DispatchBufferFootprint.Analysis.Bound>? bounds = null;
         var refined = false;
         if (inputs.ComputeState is { HasPartialWorkgroups: false, DeviceCountProof: true, Dispatch: { } dispatch })
         {
-            // Indexing marks every input in the materialization cache's dependency recorder, even on a proof-cache hit.
             lock (_gate)
             {
-                if (_inputWords.Length != inputs.UserData.Count) _inputWords = new uint[inputs.UserData.Count];
-                for (var index = 0; index < inputs.UserData.Count; index++)
-                    _inputWords[index] = inputs.UserData[index];
-                bool Matches(ProofEntry? entry) => entry is not null && entry.Dispatch == dispatch &&
-                    _inputWords.AsSpan().SequenceEqual(entry.UserData);
-                var cached = _proofs[0];
-                if (!Matches(cached))
+                if (Find(inputs.UserData, dispatch) is { } entry)
                 {
-                    cached = null;
-                    for (var index = 1; index < _proofs.Length; index++)
-                    {
-                        var entry = _proofs[index];
-                        if (!Matches(entry)) continue;
-                        cached = entry;
-                        Array.Copy(_proofs, 0, _proofs, 1, index);
-                        _proofs[0] = entry;
-                        break;
-                    }
+                    bounds = entry.Served;
+                    refined = entry.Refined;
                 }
-                if (cached is null)
-                {
-                    // A bounded LRU retains alternating dispatch shapes and refusals. It stores only mathematics;
-                    // current mappings and the actual count fallback are still checked below on every evaluation.
-                    var userData = (uint[])_inputWords.Clone();
-                    cached = new(userData, dispatch);
-                    Array.Copy(_proofs, 0, _proofs, 1, _proofs.Length - 1);
-                    _proofs[0] = cached;
-                    var pending = cached;
-                    // The closure owns only immutable analysis inputs, never readers, mappings or GPU state.
-                    var program = plan.Graph.Program;
-                    var userDataBase = plan.Graph.UserDataBase;
-                    if (!QueueProof(() => PrepareProof(program, userDataBase, pending)))
-                    {
-                        _proofs[0] = null; // Queue pressure is temporary: retry on a later dispatch.
-                        // The cached fallback must retry admission too, even when its count word stays unchanged.
-                        Interlocked.Increment(ref _proofRevision);
-                    }
-                }
-                spans = cached.Served;
-                refined = cached.Refined;
             }
         }
         // Use one eligibility state for all selected ranges. Materialization-cache hits check it too,
         // including unmap/remap changes after an immutable mathematical proof was published.
-        if (spans is not null && !Mapped(spans, inputs)) spans = null;
-        Interlocked.Increment(ref spans is null ? ref _countReads : ref _bounded);
-        if (spans is not null && refined) Interlocked.Increment(ref _boundedRefined);
+        if (bounds is not null && !Mapped(bounds, inputs)) bounds = null;
+        Interlocked.Increment(ref bounds is null ? ref _countReads : ref _bounded);
+        if (bounds is not null && refined) Interlocked.Increment(ref _boundedRefined);
         var result = new List<DeviceAddressRange>(ordinary);
         using var scratch = RuntimeEvaluationScratch.Rent();
         var evaluator = new RuntimeValueEvaluator(scratch, plan, inputs);
@@ -206,11 +289,11 @@ public sealed class DeviceRecordCountPlan
                 throw new ResourcePlanException("The device-count buffer uses unsupported swizzling or thread indices.");
             ulong size;
             var memory = plan.Memory[index];
-            if (spans is not null && !spans.ContainsKey(memory.Pc)) // All paths proved inactive.
+            if (bounds is not null && !bounds.ContainsKey(memory.Pc)) // All paths proved inactive.
             {
                 continue;
             }
-            if (spans is not null && spans.TryGetValue(memory.Pc, out var span) && span.Base == address &&
+            if (bounds is not null && bounds.TryGetValue(memory.Pc, out var bound) && bound.TryResolve(inputs.UserData, out var span) && span.Base == address &&
                 inputs.IsRangeMapped?.Invoke(address, span.Size) == true)
             {
                 size = span.Size;
@@ -229,22 +312,5 @@ public sealed class DeviceRecordCountPlan
             if (seen.Add((address, size, written))) result.Add(new((uint)result.Count, address, size, true, written));
         }
         return result.ToArray();
-    }
-
-    private void PrepareProof(Gen5ShaderProgram program, uint userDataBase, ProofEntry pending)
-    {
-        var proved = DispatchBufferFootprint.TryEvaluate(program, pending.UserData, userDataBase,
-            pending.Dispatch, _pcs, out var spans);
-        var refined = !proved && DispatchBufferFootprint.TryEvaluate(program, pending.UserData, userDataBase,
-            pending.Dispatch, _pcs, out spans, refinedReciprocal: true);
-        lock (_gate)
-        {
-            if (!proved && !refined) Interlocked.Increment(ref _refusedProofs);
-            if ((!proved && !refined) || !_proofs.Contains(pending)) return;
-            pending.Refined = refined;
-            pending.Spans = spans;
-            // Previously cached exact-count snapshots must discover the new proof on their next use.
-            Interlocked.Increment(ref _proofRevision);
-        }
     }
 }

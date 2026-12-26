@@ -35,6 +35,7 @@ public sealed class DeviceRecordCountTests
         var plan = Plan(CountProgram());
         var jobs = new Queue<Action>();
         var counts = plan.DeviceRecordCounts!;
+        counts.StepsBeforeQueueing = 0;
         counts.QueueProof = action => { jobs.Enqueue(action); return true; };
         var reads = 0;
         bool Read(ulong address, out uint value) { reads++; value = 7; return true; }
@@ -62,11 +63,12 @@ public sealed class DeviceRecordCountTests
         Assert.Equal(oldReads, reads);
         Assert.Empty(jobs);
         Assert.True(cache.Materialize(plan, InputsFor(Read, mapped: false), Resident, ref snapshot, ref specialization, out _));
+        // The materialization with the exact count, from before the proof, serves again: its count is compared, not read.
         Assert.Equal(112ul, Assert.Single(snapshot.DeviceAddressRanges).Size);
-        Assert.Equal(oldReads + 1, reads);
+        Assert.Equal(oldReads, reads);
         Assert.True(cache.Materialize(plan, inputs, Resident, ref snapshot, ref specialization, out _));
         Assert.Equal(256ul, Assert.Single(snapshot.DeviceAddressRanges).Size);
-        Assert.Equal(oldReads + 1, reads);
+        Assert.Equal(oldReads, reads);
     }
 
     [Fact]
@@ -83,14 +85,15 @@ public sealed class DeviceRecordCountTests
         Assert.Equal(256ul, Assert.Single(snapshot.DeviceAddressRanges).Size);
         var revision = plan.DeviceRecordCounts!.ProofRevision;
         var jobs = new Queue<Action>();
+        plan.DeviceRecordCounts.StepsBeforeQueueing = 0;
         plan.DeviceRecordCounts.QueueProof = action => { jobs.Enqueue(action); return true; };
-        for (uint groups = 3; groups <= 34; groups++)
-            DeviceAddressRangePlanner.Evaluate(plan, InputsFor(Read, groups: groups));
+        for (uint threads = 9; threads < 9 + DeviceRecordCountPlan.MaxProofs; threads++)
+            DeviceAddressRangePlanner.Evaluate(plan, InputsFor(Read, threads: threads));
         Assert.Equal(revision, plan.DeviceRecordCounts.ProofRevision);
-        Assert.Equal(32, jobs.Count);
+        Assert.Equal(DeviceRecordCountPlan.MaxProofs, jobs.Count);
         Assert.True(cache.Materialize(plan, InputsFor(Read, mapped: false), Resident, ref snapshot, ref specialization, out _));
         Assert.Equal(112ul, Assert.Single(snapshot.DeviceAddressRanges).Size);
-        Assert.Equal(33, jobs.Count);
+        Assert.Equal(DeviceRecordCountPlan.MaxProofs + 1, jobs.Count);
     }
 
     [Fact]
@@ -102,7 +105,8 @@ public sealed class DeviceRecordCountTests
         var cache = new ResourceMaterializationCache();
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
-        plan.DeviceRecordCounts!.QueueProof = _ => false;
+        plan.DeviceRecordCounts!.StepsBeforeQueueing = 0;
+        plan.DeviceRecordCounts.QueueProof = _ => false;
         Assert.True(cache.Materialize(plan, InputsFor(Read), Resident, ref snapshot, ref specialization, out _));
         Assert.Equal(112ul, Assert.Single(snapshot.DeviceAddressRanges).Size);
         plan.DeviceRecordCounts.QueueProof = action => { action(); return true; };
@@ -110,13 +114,97 @@ public sealed class DeviceRecordCountTests
         Assert.Equal(256ul, Assert.Single(snapshot.DeviceAddressRanges).Size);
     }
 
-    private static ResourceRuntimeInputs InputsFor(GuestWordReader reader, uint groups = 2, bool mapped = true, bool proof = true) => new()
+    // A title that allocates its buffers linearly moves them with every dispatch: the proof for one base is the proof for all.
+    [Fact]
+    public void AProofHoldsForEveryBaseAddress()
     {
-        UserData = UserData, ShaderBase = 0x8000, ReadMemory = reader, ReadCleanMemory = reader,
+        var plan = Plan(CountProgram());
+        var counts = plan.DeviceRecordCounts!;
+        var reads = 0;
+        bool Read(ulong address, out uint value) { reads++; value = 7; return true; }
+        static bool Resident(ulong address, Span<byte> destination, bool clean) => false;
+        var cache = new ResourceMaterializationCache();
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        for (var move = 0u; move < 40; move++)
+        {
+            uint[] userData = [UserData[0] + (move * 0x100), .. UserData[1..]];
+            Assert.True(cache.Materialize(plan, InputsFor(Read, userData: userData), Resident, ref snapshot, ref specialization, out _));
+            var range = Assert.Single(snapshot.DeviceAddressRanges);
+            Assert.Equal(((ulong)userData[0], 256ul), (range.Base, range.Size));
+        }
+
+        Assert.Equal(1, counts.ProofRevision);
+        Assert.Equal(0, reads);
+
+        // One that ends past the guest's addresses is no range of this proof, whatever it was for the others.
+        uint[] last = [0xFFFFFFC0, UserData[1] | 0xFFFF, .. UserData[2..]];
+        Assert.ThrowsAny<Exception>(() => DeviceAddressRangePlanner.Evaluate(plan, InputsFor(LargeCount, userData: last)));
+        static bool LargeCount(ulong address, out uint value) { value = 1 << 20; return true; }
+    }
+
+    // What the range depends on is part of the shape: the stride, and whatever the index is made from.
+    [Fact]
+    public void AWordTheRangeDependsOnGetsAProofOfItsOwn()
+    {
+        var plan = Plan(CountProgram());
+        static bool Read(ulong address, out uint value) { value = 7; return true; }
+        ulong Size(uint stride)
+        {
+            uint[] userData = [UserData[0], stride << 16, .. UserData[2..]];
+            return Assert.Single(DeviceAddressRangePlanner.Evaluate(plan, InputsFor(Read, userData: userData))).Size;
+        }
+
+        var narrow = Size(UserData[1] >> 16);
+        var wide = Size((UserData[1] >> 16) * 2);
+        Assert.True(wide > narrow, $"narrow={narrow} wide={wide}");
+        Assert.Equal(2, plan.DeviceRecordCounts!.ProofRevision);
+        Assert.Equal(narrow, Size(UserData[1] >> 16));
+        Assert.Equal(2, plan.DeviceRecordCounts.ProofRevision);
+    }
+
+    [Fact]
+    public void AProofTooLongToWaitForIsLeftToTheWorker()
+    {
+        var plan = Plan(CountProgram());
+        var counts = plan.DeviceRecordCounts!;
+        var jobs = new Queue<Action>();
+        counts.QueueProof = action => { jobs.Enqueue(action); return true; };
+        static bool Read(ulong address, out uint value) { value = 7; return true; }
+        ulong Size() => Assert.Single(DeviceAddressRangePlanner.Evaluate(plan, InputsFor(Read))).Size;
+        counts.StepsBeforeQueueing = 3;
+        Assert.Equal(112ul, Size());
+        Assert.Single(jobs);
+        Assert.Equal(0, counts.ProofRevision);
+        jobs.Dequeue()();
+        Assert.Equal(256ul, Size());
+        Assert.Empty(jobs);
+    }
+
+    // The evaluation leaves out what no address, branch or EXEC depends on. What does stays, through a copy and a loop.
+    [Fact]
+    public void ACopiedBaseIsFollowedAndAChangedOneIsNot()
+    {
+        uint[] userData = [0x1000, 4u << 16, 100, 0x16204];
+        var copied = Program(Sop1(0, "SMovB64", 8, Gen5Operand.Scalar(0)), Sop1(4, "SMovB64", 10, Gen5Operand.Scalar(2)),
+            BufferAccess(8, "BufferStoreDword", 8, indexEnabled: true, vectorAddress: 0), EndProgram(16));
+        Assert.True(DispatchBufferFootprint.TryEvaluate(copied, userData, 0, Dispatch, new HashSet<uint> { 8 }, out var spans));
+        Assert.Equal(new DispatchBufferFootprint.Span(0x1000, 32), spans[8]);
+
+        var changed = Program(Sop2(0, "SAddU32", 0, Gen5Operand.Scalar(0), Operand(16)),
+            BufferAccess(4, "BufferStoreDword", 0, indexEnabled: true, vectorAddress: 0), EndProgram(12));
+        Assert.True(DispatchBufferFootprint.TryEvaluate(changed, userData, 0, Dispatch, new HashSet<uint> { 4 }, out spans));
+        Assert.Equal(new DispatchBufferFootprint.Span(0x1010, 32), spans[4]);
+    }
+
+    private static ResourceRuntimeInputs InputsFor(GuestWordReader reader, uint groups = 2, bool mapped = true, bool proof = true,
+        uint threads = 8, uint[]? userData = null) => new()
+    {
+        UserData = userData ?? UserData, ShaderBase = 0x8000, ReadMemory = reader, ReadCleanMemory = reader,
         IsRangeMapped = (_, _) => mapped,
         ComputeState = new(64, 8, 1, 1, false, 0, 1)
         {
-            Dispatch = Dispatch with { GroupsX = groups }, DeviceCountProof = proof,
+            Dispatch = Dispatch with { GroupsX = groups, ThreadsX = threads }, DeviceCountProof = proof,
         },
     };
 
