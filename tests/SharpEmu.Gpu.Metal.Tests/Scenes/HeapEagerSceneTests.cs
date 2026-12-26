@@ -127,6 +127,78 @@ public sealed partial class BindlessHeapSceneTests
         Assert.Equal(pending ? 1 : 0, rig.Host.HeapForks);
     }
 
+    // A camera turns away from records 4 to 7 for a while, their textures are uploaded again, and it turns back. A small view
+    // has every record resolved before its first read, so they are kept however long nothing reads them; without the eager
+    // records they are given up and read null once more.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ARecordOfASmallViewNothingReadsForAWhileKeepsItsTexture(bool eager)
+    {
+        using var rig = CreateRig(ownMemory: true);
+        if (rig is null) return;
+        rig.Host.HeapEagerEnabled = eager;
+        var heap = Build(rig, textures: 8, records: 8, tableRecords: 8);
+        _ = Pass(rig, heap, EightKeys);
+        AssertPass(rig, heap, EightKeys, key => Expected(key), "all read");
+        rig.Host.HeapReadPeriodEndsForTest = true;
+        for (var pass = 0; pass < 4; pass++)
+        {
+            AssertPass(rig, heap, LowKeys, key => Expected(key), "half read");
+        }
+
+        for (var texture = 4; texture < 8; texture++) UploadAgain(rig, heap, texture);
+        AssertPass(rig, heap, LowKeys, key => Expected(key), "uploaded again");
+        Assert.Equal(eager, rig.Host.HeapUnreadDropped + rig.Host.HeapScanStaleDropped == 0);
+        AssertPass(rig, heap, HighKeys, key => eager ? Expected(key) : Zero, "read again");
+        AssertPass(rig, heap, HighKeys, key => Expected(key), "read twice");
+    }
+
+    private static void UploadAgain(SceneRig rig, Heap heap, int texture) =>
+        rig.WriteGuest(heap.Textures[texture], System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(
+            Enumerable.Repeat(Colour(texture), TextureBytes / 4).ToArray()));
+
+    // A record's new texture is shown once the commands from before it are done. The same texture looked up again meanwhile
+    // waits for the same commands: one that is looked up by every submission would never be shown otherwise.
+    [Fact]
+    public void ATextureLookedUpAgainWhileItWaitsWaitsNoLonger()
+    {
+        using var rig = CreateRig(ownMemory: true);
+        if (rig is null) return;
+        rig.Host.HeapEagerEnabled = false;
+        var heap = Build(rig, textures: 4, records: 8, tableRecords: 8);
+        _ = Pass(rig, heap, LowKeys);
+        AssertPass(rig, heap, LowKeys, key => Expected(key), "held");
+        var region = Assert.Single(rig.Host.HeapImageViews.Regions);
+        var slot = System.Numerics.BitOperations.TrailingZeroCount(region.Slots);
+        var element = region.View.First + 1;
+
+        rig.Host.HeapCompletedSerialForTest = 0;
+        WriteRecord(rig, heap, 1, 3);
+        _ = Pass(rig, heap, LowKeys);
+        var waitsFor = rig.Host.HeapPublishAfterForTest(slot, element);
+        Assert.NotNull(waitsFor);
+        for (var pass = 0; pass < 3; pass++)
+        {
+            var stale = rig.Host.HeapStale;
+            UploadAgain(rig, heap, 3);
+            _ = Pass(rig, heap, LowKeys);
+            Assert.True(rig.Host.HeapStale > stale, "the texture was looked up again");
+            Assert.Equal(waitsFor, rig.Host.HeapPublishAfterForTest(slot, element));
+        }
+
+        // Another texture is not resident for the commands since: it waits for them.
+        WriteRecord(rig, heap, 1, 2);
+        _ = Pass(rig, heap, LowKeys);
+        Assert.True(rig.Host.HeapPublishAfterForTest(slot, element) > waitsFor);
+
+        rig.Host.HeapCompletedSerialForTest = null;
+        _ = Pass(rig, heap, LowKeys);
+        AssertPass(rig, heap, LowKeys, key => Expected(key == 1 ? 2 : key), "shown");
+        Assert.Null(rig.Host.HeapPublishAfterForTest(slot, element));
+        Assert.Empty(rig.Fatals);
+    }
+
     // The waterfall over a table of 8-byte pointers: s_lshl_b32 s100, s100, 3; s_buffer_load_dwordx2 s[12:13], s[8:11], s100;
     // s_load_dwordx8 s[12:19], s[12:13], 0x20; the loop's branch goes three words further back.
     private const uint PointeeOffset = 0x20;

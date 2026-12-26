@@ -131,6 +131,20 @@ public static class PartiallyResidentRanges
         return false;
     }
 
+    /// <summary>The GPU process: whether a range with that id is mirrored.</summary>
+    public static bool Mirrors(int id)
+    {
+        foreach (var range in Volatile.Read(ref _mirrored))
+        {
+            if (range.Id == id)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>Tests: forgets the mirrored ranges (a process with a kernel never has any).</summary>
     public static void ResetMirror()
     {

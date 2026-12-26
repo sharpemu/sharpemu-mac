@@ -10,6 +10,16 @@ public interface IGuestBackedSpace
     // Concurrent reads and writes at disjoint offsets within 4 KiB pages cannot alias.
     bool SupportsDisjointPageOffsetAccess => false;
 
+    // The ranges the mapping changes after a version touched (GuestSpaceOwner.TryCollectMappingChanges), for a reader
+    // that keeps something derived from the backing; false when unknown, so everything is taken as changed. Start from
+    // the version a successful call returned (the first call: from long.MinValue, which answers false).
+    bool TryCollectMappingChanges(long since, List<(ulong Address, ulong Size)> changes, out long now)
+    {
+        changes.Clear();
+        now = long.MinValue;
+        return false;
+    }
+
     bool TryHoldRange(ulong address, ulong size);
     bool TryHoldRangeAtOrAbove(ulong searchStart, ulong size, ulong alignment, out ulong address);
     bool TryHoldAvailableRange(ulong searchStart, ulong size, ulong alignment, out ulong address) =>

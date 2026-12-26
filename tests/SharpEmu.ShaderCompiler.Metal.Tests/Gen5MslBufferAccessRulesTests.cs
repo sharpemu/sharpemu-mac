@@ -294,6 +294,56 @@ public sealed class Gen5MslBufferAccessRulesTests(ITestOutputHelper output)
         }
     }
 
+    // A structured access whose index * stride passes 2^32 is past num_records: the store is dropped. In 32 bits
+    // index 0xFFFFFFFF ("no record") * stride 64 wraps to -64, so offset 64 + n lands on byte n of record 0;
+    // One title's BVH build stores a root's parent link that way and overwrote its buffer's header.
+    // Lanes 0-15 store at index 0xFFFFFFFF, lanes 16-31 at index 0, both at offset 64 + (lane % 16) * 4.
+    [Fact]
+    public void AStructuredStorePastTwoToTheThirtyTwoBytesIsDropped()
+    {
+        var request = StructuredRequest(new Gen5ComputeFixture("buffer-index-wrap",
+        [
+            0x2C020084,                     // v_lshrrev_b32 v1, 4, v0
+            0x4A0202C1,                     // v_add_nc_u32 v1, -1, v1
+            0x3604008F,                     // v_and_b32 v2, 15, v0
+            0x34040482,                     // v_lshlrev_b32 v2, 2, v2
+            0x380800FF, 0xC0DE0000,         // v_or_b32 v4, 0xc0de0000, v0
+            0xE0703040, 0x80020401,         // buffer_store_dword v4, v[1:2], s[8:11], 0 idxen offen offset:64
+            0xBF810000,                     // s_endpgm
+        ], 8, BufferBytes));
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.Contains("sharpemu_index_offset(", shader!.Source, StringComparison.Ordinal);
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        var input = Input();
+        var result = Execute(shader, input, tables: null);
+        for (var word = 0; word < 16; word++)
+        {
+            Assert.True(Word(input, word) == Word(result, word),
+                $"dword {word} of record 0 became 0x{Word(result, word):X8}: the index 0xFFFFFFFF store wrapped");
+        }
+
+        for (var lane = 16; lane < Lanes; lane++)
+        {
+            Assert.Equal(0xC0DE_0000u + (uint)lane, Word(result, lane));
+        }
+    }
+
+    // The bound V# at s[8:11] with stride 64 (BufferBytes / 64 records), OOB_SELECT 1 (index checked against num_records).
+    private static ShaderCompileRequest StructuredRequest(Gen5ComputeFixture fixture)
+    {
+        var userData = new uint[16];
+        userData[8] = 0x200000;
+        userData[9] = 64u << 16;
+        userData[10] = BufferBytes / 64;
+        userData[11] = DescriptorConstants.IdentityDestinationSelect | (20u << 12) | (1u << 28);
+        return Gen5ComputeFixtures.RequestOrThrow(Gen5ComputeFixtures.DecodeOrThrow(fixture), ShaderStage.Compute,
+            localSizeX: Lanes, runtimeInputs: new ResourceRuntimeInputs { UserData = userData });
+    }
+
     private static uint Mode(uint mode) => (RawWord3 & ~(3u << 28)) | mode << 28;
 
     private static Gen5ComputeFixture OobProgram(uint soffset, uint instructionOffset) => new("buffer-oob",

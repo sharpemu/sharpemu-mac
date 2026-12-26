@@ -189,7 +189,12 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         var culture = System.Globalization.CultureInfo.InvariantCulture;
         var (synchronous, synchronousMs) = RenderExecutor.TakeSynchronousResolveCounters();
         var (carried, carryRefused) = RenderExecutor.TakeProgramCarryCounters();
-        var own = $"own={synchronous} own_ms={synchronousMs.ToString("F1", culture)} carried={carried} carry_refused={carryRefused}";
+        var (carrySame, carryDifferent) = RenderExecutor.TakeProgramCarryVerifyCounters();
+        var (emptySkipped, emptyConfirmed, emptyWrong, emptyUnread) = RenderExecutor.TakeEmptyDrawCounters();
+        var (emptyJobs, emptyJobsAsked) = _translation?.Prefetch?.TakeEmptyJobCounters() ?? default;
+        var own = $"own={synchronous} own_ms={synchronousMs.ToString("F1", culture)} carried={carried} carry_refused={carryRefused} " +
+            $"carry_verify=(same={carrySame},differed={carryDifferent}) " +
+            $"empty_draws=(skipped={emptySkipped},jobs={emptyJobs},jobs_asked={emptyJobsAsked},verified={emptyConfirmed},verified_wrong={emptyWrong},verified_unread={emptyUnread})";
         if (_translation?.Prefetch is not { } prefetch)
         {
             return own;
@@ -208,7 +213,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         var dispatches = $" dispatch_jobs={computeSubmitted} dispatch_taken={computeTaken} dispatch_refused=(abandoned={computeRefused[(int)ParallelProgramPrefetch.ComputeRefusal.Abandoned]}," +
             $"provider={computeRefused[(int)ParallelProgramPrefetch.ComputeRefusal.Provider]}{FormatProviderRefusals(prefetch.TakeProviderRefusals())},inputs={computeRefused[(int)ParallelProgramPrefetch.ComputeRefusal.Inputs]}," +
             $"ownership={computeRefused[(int)ParallelProgramPrefetch.ComputeRefusal.Ownership]},effects={computeRefused[(int)ParallelProgramPrefetch.ComputeRefusal.Effects]},replanned={computeRefused[(int)ParallelProgramPrefetch.ComputeRefusal.Replanned]}) {prefetch.TakeComputeReport()} " +
-            $"{FormatTakeRecheckCounters()} write_log_refusals={Interlocked.Exchange(ref _writeLogRefusals, 0)} superseded_verifies={Interlocked.Exchange(ref _supersededVerifies, 0)} owned_now_clean_refusals={Interlocked.Exchange(ref _ownedNowCleanRefusals, 0)} clean_under_write=(landed={Interlocked.Exchange(ref _cleanReadsLanded, 0)},copied={Interlocked.Exchange(ref _cleanReadsCopied, 0)},abandoned={Interlocked.Exchange(ref _cleanReadsAbandoned, 0)},guard_refused={Interlocked.Exchange(ref _guardReadsRefused, 0)}) dispatch_wait_ms={computeWaitMs.ToString("F1", culture)} " +
+            $"{FormatTakeRecheckCounters()} {TakeExactReadCounters()} write_log_refusals={Interlocked.Exchange(ref _writeLogRefusals, 0)} superseded_verifies={Interlocked.Exchange(ref _supersededVerifies, 0)} owned_now_clean_refusals={Interlocked.Exchange(ref _ownedNowCleanRefusals, 0)} clean_under_write=(landed={Interlocked.Exchange(ref _cleanReadsLanded, 0)},copied={Interlocked.Exchange(ref _cleanReadsCopied, 0)},abandoned={Interlocked.Exchange(ref _cleanReadsAbandoned, 0)},guard_refused={Interlocked.Exchange(ref _guardReadsRefused, 0)}) dispatch_wait_ms={computeWaitMs.ToString("F1", culture)} " +
             $"dispatch_saved_ms={computeSavedMs.ToString("F1", culture)}";
         return $"resolved={resolved} abandoned={abandoned} abandoned_by=({TakeAbandonCauses()}) abandoned_verify={GpuFatal.TakeSpeculativeVerifyFailures()} taken={taken} refused={refused} drains={drains} drained={drained} deferred_barriers={deferredBarriers} operand_reads_kept={operandReadsKept} " +
             $"wait_ms={waitMs.ToString("F1", culture)} resolve_ms={prefetch.TakeResolveMilliseconds().ToString("F1", culture)} " +
@@ -419,7 +424,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         return builder.Append(",mask_verify_failed=").Append(Interlocked.Read(ref _lineMaskVerifyFailed)).Append(')').ToString();
     }
 
-    internal sealed class ConcurrentAssumptions(
+    internal sealed partial class ConcurrentAssumptions(
         (long Overlay, long Labels, ulong GpuWrites, long Images, long GpuModified) versions, Func<ulong> signaled)
         : ConcurrentOwnerScope(signaled)
     {
@@ -503,6 +508,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         {
             Answers.Clear();
             CopiedThrough.Clear();
+            ResetReads();
             ReliesOnOwned = false;
             OwnedLapsesUnseen = false;
             TakenByShortcut = false;
@@ -561,29 +567,36 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         {
             var slot = _nextLine;
             _lines[slot] = line | (ulong)query | (owned ? LineOwnedBit : 0);
+            _lineReads[slot] = owned ? -1 : AddReads(query, line, ConcurrentWordLineBytes, blocks: 0);
             _lineSummaries[slot] = summary;
             _nextLine = (_nextLine + 1) & (_lines.Length - 1);
             return slot;
         }
 
-        public bool IsCleanPage(ConcurrentQuery query, ulong page)
+        public bool IsCleanPage(ConcurrentQuery query, ulong page) => FindCleanPage(query, page) >= 0;
+
+        // The page's slot in the ring, or -1.
+        public int FindCleanPage(ConcurrentQuery query, ulong page)
         {
             var key = page | (ulong)query;
-            foreach (var clean in _cleanPages)
+            for (var slot = 0; slot < _cleanPages.Length; slot++)
             {
-                if (clean == key)
+                if (_cleanPages[slot] == key)
                 {
-                    return true;
+                    return slot;
                 }
             }
 
-            return false;
+            return -1;
         }
 
-        public void NoteCleanPage(ConcurrentQuery query, ulong page)
+        public int NoteCleanPage(ConcurrentQuery query, ulong page)
         {
-            _cleanPages[_nextCleanPage] = page | (ulong)query;
+            var slot = _nextCleanPage;
+            _cleanPages[slot] = page | (ulong)query;
+            _cleanPageReads[slot] = AddReads(query, page, ConcurrentPageBytes, blocks: 0);
             _nextCleanPage = (_nextCleanPage + 1) & (_cleanPages.Length - 1);
+            return slot;
         }
 
         // Drops the owned answer recorded for this range before index `before` (the answers recorded
@@ -620,6 +633,16 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
             }
 
             Answers.Add((query, address, size, owned));
+        }
+
+        // A range answered by a test of itself, not by its page or line: all of it was read (AddReads).
+        public void RecordItself(ConcurrentQuery query, ulong address, ulong size, bool owned)
+        {
+            Record(query, address, size, owned);
+            if (!owned && size is ConcurrentPageBytes or ConcurrentWordLineBytes)
+            {
+                AddReads(query, address, size, ulong.MaxValue);
+            }
         }
     }
 
@@ -870,7 +893,8 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
 
     // Prefetch verify (IConcurrentResolveHost.TakeVerifies): a take the shortcut above decided, under its =verify.
     bool IConcurrentResolveHost.TakeVerifies(object assumptions) =>
-        TakeOwnedShortcut == OwnedShortcutMode.Verify && assumptions is ConcurrentAssumptions { TakenByShortcut: true };
+        assumptions is ConcurrentAssumptions taken &&
+        ((TakeOwnedShortcut == OwnedShortcutMode.Verify && taken.TakenByShortcut) || (LiveSwitches.TakeExactReads.Value == 2 && taken.TakenByReads));
 
     // SHARPEMU_TAKE_WRITE_LOG_RECHECK=0 re-tests every answer of a take whenever any ownership version moved; =verify
     // re-tests the takes the write log accepts too and counts those the re-test would refuse (take_recheck verify_differed).
@@ -933,11 +957,17 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         scope.ForgetSerial();
         try
         {
-            foreach (var (_, address, size, owned) in assumptions.Answers)
+            foreach (var (query, address, size, owned) in assumptions.Answers)
             {
                 scope.Count(OwnerTestCounter.Recheck);
                 if ((ConcurrentOwner(address, size, scope) != AbandonCause.None) != owned)
                 {
+                    if (!owned && OwnersMissReads(assumptions, query, address, size, scope))
+                    {
+                        continue;
+                    }
+
+                    NoteTakeRefusal(owned ? TakeRefusal.NowClean : TakeRefusal.Owned, address, size);
                     if (owned)
                     {
                         // A refused read would now be answered: the resolution kept what a read now prunes.
@@ -1053,10 +1083,12 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     // through a copy.
     private bool LoggedWriteCoversRead(ConcurrentAssumptions assumptions)
     {
-        foreach (var (_, address, size, owned) in assumptions.Answers)
+        foreach (var (query, address, size, owned) in assumptions.Answers)
         {
-            if (_gpuWrites.LoggedWriteSince(assumptions.WriteLogVersion, address, size))
+            if (_gpuWrites.LoggedWriteSince(assumptions.WriteLogVersion, address, size) &&
+                (owned || !LoggedWritesMissReads(assumptions, query, address, size)))
             {
+                NoteTakeRefusal(owned ? TakeRefusal.OwnedRange : TakeRefusal.Read, address, size);
                 return true;
             }
         }
@@ -1065,6 +1097,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         {
             if (_gpuWrites.LoggedWriteSince(assumptions.WriteLogVersion, start, end - start))
             {
+                NoteTakeRefusal(TakeRefusal.Copied, start, end - start);
                 return true;
             }
         }
@@ -1142,12 +1175,14 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
             try
             {
                 var savedLine = assumptions.WordLine;
+                var savedReads = assumptions.WordLineReads;
                 var savedCopy = assumptions.CopyLine;
                 assumptions.WordLine = ulong.MaxValue;
                 assumptions.CopyLine = ulong.MaxValue;
                 builder.Append(TryReadGuestWordConcurrentTested(address, out var tested, assumptions)
                     ? FormattableString.Invariant($"tested_read=0x{tested:X8} ") : "tested_read=refused ");
                 assumptions.WordLine = savedLine;
+                assumptions.WordLineReads = savedReads;
                 assumptions.CopyLine = savedCopy;
             }
             catch (GpuFatal.AbandonedWorkException)
@@ -1191,12 +1226,15 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     private bool IsOwnedRecorded(ConcurrentQuery query, ulong address, ulong size, ConcurrentAssumptions assumptions)
     {
         assumptions.LastMaskSlot = -1;
+        assumptions.LastReads = -1;
         var page = address & ~(ConcurrentPageBytes - 1);
         var withinPage = size != 0 && size <= ConcurrentPageBytes && address - page <= ConcurrentPageBytes - size;
         if (withinPage)
         {
-            if (assumptions.IsCleanPage(query, page))
+            var cleanSlot = assumptions.FindCleanPage(query, page);
+            if (cleanSlot >= 0)
             {
+                assumptions.NotePageRead(cleanSlot, address, size);
                 return false;
             }
 
@@ -1206,7 +1244,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
                 if (CrossDrawCleanPages && IsCrossDrawClean(query, page, assumptions.Versions))
                 {
                     assumptions.Record(query, page, ConcurrentPageBytes, false);
-                    assumptions.NoteCleanPage(query, page);
+                    assumptions.NotePageRead(assumptions.NoteCleanPage(query, page), address, size);
                     return false;
                 }
 
@@ -1214,7 +1252,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
                 if (ConcurrentOwner(page, ConcurrentPageBytes, assumptions) == AbandonCause.None)
                 {
                     assumptions.Record(query, page, ConcurrentPageBytes, false);
-                    assumptions.NoteCleanPage(query, page);
+                    assumptions.NotePageRead(assumptions.NoteCleanPage(query, page), address, size);
                     if (CrossDrawCleanPages)
                     {
                         NoteCrossDrawClean(query, page, assumptions.Versions);
@@ -1260,6 +1298,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
 
                 if (!lineOwned)
                 {
+                    assumptions.NoteLineRead(slot, address, size);
                     return false;
                 }
 
@@ -1268,7 +1307,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
                     _lastConcurrentOwner = maskOwner;
                     assumptions.LastMaskSlot = slot;
                     var maskOwned = maskOwner != AbandonCause.None;
-                    assumptions.Record(query, address, size, maskOwned);
+                    assumptions.RecordItself(query, address, size, maskOwned);
                     return maskOwned;
                 }
             }
@@ -1283,7 +1322,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
             assumptions.OwnedLapsesUnseen = true;
         }
 
-        assumptions.Record(query, address, size, owned);
+        assumptions.RecordItself(query, address, size, owned);
         return owned;
     }
 
@@ -1506,6 +1545,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         {
             word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(
                 assumptions.WordLineBytes.AsSpan((int)(address & lineMask), sizeof(uint)));
+            assumptions.NoteRead(assumptions.WordLineReads, address, sizeof(uint));
             return true;
         }
 
@@ -1578,12 +1618,13 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         // this word. The line lies within the page, which an aligned line of a power of two below the page size
         // always does.
         var line = address & ~lineMask;
-        if (ConcurrentWordLines && (address & 3) == 0 &&
+        if (ConcurrentWordLines && (address & 3) == 0 && assumptions.LastReads >= 0 &&
             (assumptions.IsCleanPage(ConcurrentQuery.Word, address & ~(ConcurrentPageBytes - 1)) ||
              (ConcurrentOwnedLines && assumptions.LineOwned(ConcurrentQuery.Word, line) == false)) &&
             TryReadBackingLine(line, assumptions.WordLineBytes))
         {
             assumptions.WordLine = line;
+            assumptions.WordLineReads = assumptions.LastReads;
             word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(
                 assumptions.WordLineBytes.AsSpan((int)(address & lineMask), sizeof(uint)));
             return true;

@@ -41,6 +41,63 @@ public sealed class MetalImageEpochTests
         public static Counts Of(MetalImageEpochs epochs) => new(epochs.Shape, epochs.GpuModified, epochs.Dcc, epochs.Binding);
     }
 
+    // A holder of many bindings checks only those of the images named here: every move of a version has to name its image.
+    [Fact]
+    public void EveryVersionChangeNamesItsImage()
+    {
+        var epochs = new MetalImageEpochs();
+        MetalCachedImage[] images = [CreateImage(epochs), CreateImage(epochs), CreateImage(epochs)];
+        var random = new Random(1224);
+        static long Version(MetalCachedImage image) => image.BindingVersion + image.ContentVersion;
+        for (var round = 0; round < 2000; round++)
+        {
+            var before = images.Select(Version).ToArray();
+            var after = epochs.Changes;
+            for (var step = random.Next(1, 4); step > 0; step--)
+            {
+                var image = images[random.Next(images.Length)];
+                var start = (ulong)random.Next(0, 15) * 0x1000;
+                var end = start + (ulong)random.Next(1, 4) * 0x1000;
+                switch (random.Next(6))
+                {
+                    case 0: image.MarkCpuDirty(MetalImageDirtyCause.CpuWrite, start, Math.Min(end, Size)); break;
+                    case 1: image.RefreshComplete(start, Math.Min(end, Size)); break;
+                    case 2: image.RefreshComplete(); break;
+                    case 3: image.MarkGpuModified(); break;
+                    case 4: image.ClearGpuModified(); break;
+                    default: image.NoteContentChanged(); break;
+                }
+            }
+
+            var named = new HashSet<MetalCachedImage>();
+            Assert.True(epochs.TryGetChangedImages(after, epochs.Changes, named));
+            for (var index = 0; index < images.Length; index++)
+            {
+                Assert.Equal(Version(images[index]) != before[index], named.Contains(images[index]));
+            }
+        }
+    }
+
+    [Fact]
+    public void ChangesPastTheRingAreNotKnown()
+    {
+        var epochs = new MetalImageEpochs();
+        var image = CreateImage(epochs);
+        var after = epochs.Changes;
+        for (var change = 0; change < MetalImageEpochs.ChangeRingSize * 2; change++)
+        {
+            image.NoteContentChanged();
+        }
+
+        var named = new HashSet<MetalCachedImage>();
+        Assert.False(epochs.TryGetChangedImages(after, epochs.Changes, named));
+        Assert.True(epochs.TryGetChangedImages(epochs.Changes - 10, epochs.Changes, named));
+        Assert.Same(image, Assert.Single(named));
+        named.Clear();
+        Assert.True(epochs.TryGetChangedImages(epochs.Changes, epochs.Changes, named));
+        Assert.Empty(named);
+    }
+
     [Fact]
     public void CpuDirtyCountsTheTransitionAndAWiderRange()
     {

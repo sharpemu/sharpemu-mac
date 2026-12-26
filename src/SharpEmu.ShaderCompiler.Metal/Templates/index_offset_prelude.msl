@@ -1,0 +1,18 @@
+// Buffer byte offsets do not wrap. The hardware forms a buffer address in 48 bits, so a
+// structured access whose index * stride passes 2^32 is past num_records and out of
+// range (RDNA2 ISA 8.1.5, OOB_SELECT 0 and 1 check index against num_records): its
+// store is dropped and its load reads zero. In 32 bits the product wraps back into the
+// buffer; index 0xFFFFFFFF, the "no record" index, at stride 64 plus offset 88 lands at
+// byte 24, over the next record. An offset that would pass 2^32 is 0xFFFFFFFF here, past
+// every buffer the host binds (buffer_bytes is at most 0xFFFFFFFF), so the bounds check
+// rejects it.
+static inline uint sharpemu_offset_add(uint a, uint b)
+{
+    uint total = a + b;
+    return total < a ? 0xFFFFFFFFu : total;
+}
+
+static inline uint sharpemu_index_offset(uint offset, uint index, uint stride)
+{
+    return mulhi(index, stride) != 0u ? 0xFFFFFFFFu : sharpemu_offset_add(offset, index * stride);
+}

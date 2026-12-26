@@ -36,6 +36,11 @@ public sealed record ShaderCorpusHostFlags
     // IShaderPipelineHost.NonUniformSampledImageIndexingEnabled: the translator reads indirect candidates through one
     // runtime element with it. A record without it was taken with none.
     public bool NonUniformSampledImageIndexing { get; init; }
+    // IShaderPipelineHost.SupportsBindlessHeap: the plan reads heap records with it, so its image list is another one.
+    // Null in a record taken before this was kept; the replay then plans without the heap. The graphics prewarm list
+    // never keeps it (GraphicsPrewarmList.Record).
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? BindlessHeap { get; init; }
 }
 
 // One program as the translator was about to see it. Options is null when the guest code did not

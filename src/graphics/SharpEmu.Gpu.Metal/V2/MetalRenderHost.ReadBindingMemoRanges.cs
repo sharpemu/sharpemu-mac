@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.Diagnostics;
+
 namespace SharpEmu.Gpu.Metal.V2;
 
 /// <summary>
@@ -17,7 +19,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// <item>Deferred fills, held label copies and staged copies: the hit misses only when one is over the range, which is
 /// exactly when the chain would land or order it, or answer with the staged copy (a span test first, so the common
 /// case costs no walk).</item>
-/// <item>Images: the flush finds nothing when no image owns a page of the range (checked live), or when the images
+/// <item>Images: the flush finds nothing when no image owns a page of the range (checked live, or not again while no image
+/// was added since the last check, SHARPEMU_METAL_V2_READ_BINDING_OWNER_STAMP), or when the images
 /// overlapping it are the ones the entry was stored with - none added or dropped over the range since (the image-set
 /// change ring, up to MetalImageCache.ImageSetWalkCap changes back) - and none of them is GPU-modified now (up to two
 /// held by the entry, checked live). An image's guest range never changes in place. A range over a depth image's stencil
@@ -100,7 +103,7 @@ internal sealed partial class MetalRenderHost
         // it are those the entry was stored with (none added or dropped over it since) and none is GPU-modified now.
         if (entry.Tier == MetalReadBindingMemoV2.ImageTier.NoOwnerPages)
         {
-            if (_imageCache.MayOwn(address, size))
+            if (MayOwnSinceStored(ref entry, address, size, memo))
             {
                 return MissReadBinding(ref memo.MissImagePages);
             }
@@ -178,6 +181,30 @@ internal sealed partial class MetalRenderHost
         return true;
     }
 
+    // Whether an image may own a page of a range none owned when the entry was last asked. Asking walks the range's 64 KiB
+    // pages, thousands of them for the arenas a program reads its records from, and a frame makes tens of thousands of these
+    // bindings for each image it adds.
+    private bool MayOwnSinceStored(ref MetalReadBindingMemoV2.Entry entry, ulong address, ulong size, MetalReadBindingMemoV2 memo)
+    {
+        // Read before the pages are asked: an image counted after that moves it again.
+        var additions = _imageCache.OwnerAdditions;
+        if (entry.ImageSet == additions && LiveSwitches.ReadBindingOwnerStamp.Value != 0)
+        {
+            memo.OwnersStand++;
+            // A depth image can be bound with its stencil plane somewhere else without being added again.
+            return _imageCache.MayHaveStencilPlaneUnder(address, size);
+        }
+
+        memo.OwnersAsked++;
+        if (_imageCache.MayOwn(address, size))
+        {
+            return true;
+        }
+
+        entry.ImageSet = additions;
+        return false;
+    }
+
     // After the full chain of a read-only binding: kept when the flush found no image over the range and the range
     // resolved in place to a window that is still in the partition. The stamps are those read before the chain, so
     // anything that moved while it ran makes the entry miss.
@@ -221,7 +248,7 @@ internal sealed partial class MetalRenderHost
         MetalCachedImage? first = null;
         MetalCachedImage? second = null;
         var count = 0;
-        var imageSet = 0L;
+        var imageSet = _imageCache.OwnerAdditions;
         if (_imageCache.MayOwn(address, size))
         {
             if (_imageCache.MayHaveStencilPlaneUnder(address, size))

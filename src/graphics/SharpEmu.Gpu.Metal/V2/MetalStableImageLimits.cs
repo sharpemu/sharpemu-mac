@@ -34,6 +34,10 @@ internal static class MetalStableImageLimits
     internal static bool Enabled { get; set; } =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_STABLE_IMAGE_BINDINGS") != "0";
 
+    // SHARPEMU_METAL_STABLE_HEAP_IMAGES=0 keeps the images of programs that read the bindless heap compact.
+    internal static bool HeapApartEnabled { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_STABLE_HEAP_IMAGES") != "0";
+
     internal const uint TexturesPerStage = 1_000_000;
     internal const uint SamplersPerStageApple7 = 996;
     internal const uint SamplersPerStageApple9 = 500_000;
@@ -85,6 +89,11 @@ internal static class MetalStableImageLimits
         var samplers = (uint)Math.Min(apple9 ? SamplersPerStageApple9 : SamplersPerStageApple7, maxUniqueSamplers);
         return new StableImageDescriptorLimits(TexturesPerStage, TexturesPerStage, samplers, uint.MaxValue, TexturesPerStage)
         {
+            // The heap's elements are gpuResourceIDs in a buffer the shader indexes (MetalRenderHost.BindlessHeap), there for a
+            // heap program under either binding policy, so they take nothing from this budget. Without this a heap program kept
+            // compact bindings, and every partition of equal descriptors among its images was a program of its own (one
+            // title's lighting programs: 5 MB of MSL each, compiled again at every start).
+            FitsAlongsideBindlessHeap = HeapApartEnabled,
             // A tier 2 argument buffer indexes its texture arrays, read_write ones included, with any per-lane value.
             DynamicStorageImageIndexing = true,
             NonUniformStorageImageIndexing = true,
@@ -95,7 +104,7 @@ internal static class MetalStableImageLimits
     internal static string StampPart(StableImageDescriptorLimits limits) =>
         string.Create(CultureInfo.InvariantCulture,
             $"stable_images={limits.SampledImages},{limits.StorageImages},{limits.Samplers},{limits.StorageBuffers},{limits.Resources}" +
-            $"{(limits.NonUniformStorageImageIndexing ? ",storage_index" : "")}");
+            $"{(limits.NonUniformStorageImageIndexing ? ",storage_index" : "")}{(limits.FitsAlongsideBindlessHeap ? ",heap_apart" : "")}");
 
     private static StableImageDescriptorLimits Query(nint device)
     {

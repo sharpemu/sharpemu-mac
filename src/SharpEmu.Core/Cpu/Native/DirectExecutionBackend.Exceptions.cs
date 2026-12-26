@@ -1301,14 +1301,16 @@ public sealed partial class DirectExecutionBackend
 	private void DumpFaultExpressions(Dictionary<string, ulong> registers)
 	{
 		var spec = Environment.GetEnvironmentVariable("SHARPEMU_FAULT_DUMP");
-		if (string.IsNullOrWhiteSpace(spec))
+		if (string.IsNullOrWhiteSpace(spec) && !SharpEmu.HLE.GpuWriteRing.Enabled && !SharpEmu.HLE.GpuWriteRing.HleEnabled)
 		{
 			return;
 		}
 
-		var entries = spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+		var entries = (spec ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 		var ranges = new List<(ulong Start, ulong Size, string Label)>();
 		DumpFaultExpressionPass("now", entries, registers, ranges);
+		// The write ring is asked about the registers and the stack too (DirectExecutionBackend.FaultRing.cs).
+		ReportFaultRingRanges(registers, ranges);
 		// SHARPEMU_GPU_WRITE_RING=1: which recorded host/GPU writes covered the dumped bytes, by
 		// guest address and by the backing bytes those addresses map now (a write recorded for an
 		// address the guest has since moved lands in the backing, under whatever maps it next).

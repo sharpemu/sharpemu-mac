@@ -293,6 +293,7 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
 
         using (EnterMappingLock())
         {
+            NoteMappingChange(address, size);
             if (_disposed || OverlapsOwnedLocked(address, size) || _host.ReserveHole(address, size) != address)
             {
                 return false;
@@ -316,6 +317,7 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
 
         using (EnterMappingLock())
         {
+            NoteMappingChange(address, size);
             List<(ulong Address, ulong Size)> additions;
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.ReservationSearch))
             {
@@ -439,6 +441,7 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
 
         using (EnterMappingLock())
         {
+            NoteMappingChange(address, size);
             return SetAccessLocked(address, size, protection);
         }
     }
@@ -493,6 +496,64 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
         if (!IsValidRange(address, size) || address % _host.PageSize != 0 || size % _host.PageSize != 0) return false;
         using var protectionScope = new ProtectionRangeScope(_protectionLocks, address, size);
         return SetAccessLocked(address, size, derivedHostAccess, guestAccess, ordinaryEnrollment);
+    }
+
+    // The ranges the mapping changes touched, by mapping version (EnterMappingLock bumps it): what a reader that keeps
+    // something derived from the views (the Metal device-address table's runs) looks at again. A version with no range
+    // noted (a change under the lock that names none: ReleaseAddressRanges, disposal) makes the changes since it
+    // unknown, as does one the journal no longer holds, and the reader starts over.
+    private const int MappingJournalLength = 8192;
+    private readonly (long Version, ulong Address, ulong Size)[] _mappingJournal = new (long, ulong, ulong)[MappingJournalLength];
+    private long _mappingJournalCount;
+
+    // Caller holds the mapping lock.
+    private void NoteMappingChange(ulong address, ulong size)
+    {
+        _mappingJournal[(int)(_mappingJournalCount % MappingJournalLength)] = (_mappingVersion, address, size);
+        _mappingJournalCount++;
+    }
+
+    /// <summary>
+    /// The ranges the mapping changes after <paramref name="since"/> touched, and the version they bring it to; false
+    /// when a change in between noted none or is no longer held, so everything must be taken as changed.
+    /// </summary>
+    public bool TryCollectMappingChanges(long since, List<(ulong Address, ulong Size)> changes, out long now)
+    {
+        changes.Clear();
+        lock (_mappingLock)
+        {
+            now = _mappingVersion;
+            if (since == now)
+            {
+                return true;
+            }
+
+            if (since > now)
+            {
+                return false;
+            }
+
+            var next = since + 1;
+            for (var entry = Math.Max(0, _mappingJournalCount - MappingJournalLength); entry < _mappingJournalCount; entry++)
+            {
+                var (version, address, size) = _mappingJournal[(int)(entry % MappingJournalLength)];
+                if (version <= since)
+                {
+                    continue;
+                }
+
+                // Entries are in version order; a version none was noted for is a change of unknown range.
+                if (version > next)
+                {
+                    return false;
+                }
+
+                changes.Add((address, size));
+                next = version + 1;
+            }
+
+            return next > now;
+        }
     }
 
     private MappingLockScope EnterMappingLock()
@@ -605,16 +666,26 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
             return false;
         }
 
+        var lockProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.BackingMapLock);
         using (EnterMappingLock())
         {
-            if (_disposed || !TryTakeFreeRange(address, size))
+            NoteMappingChange(address, size);
+            lockProfile.Dispose();
+            bool taken;
+            using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.BackingMapTakeFree))
+                taken = !_disposed && TryTakeFreeRange(address, size);
+            if (!taken)
             {
                 failure = HostViewFailure.AddressUnavailable;
                 return false;
             }
 
-            if (_views.TryMapReservedRange(address, size, offset, GetBackingProtection(protection), out failure))
+            bool mapped;
+            using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.BackingMapHost))
+                mapped = _views.TryMapReservedRange(address, size, offset, GetBackingProtection(protection), out failure);
+            if (mapped)
             {
+                using var recordProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.BackingMapRecord);
                 if (!TryAddMappedRange(address, size, RangeKind.Backed))
                 {
                     OnFatal($"Cannot map shared backing. A mapped range overlaps 0x{address:X16}.");
@@ -638,6 +709,7 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
 
         using (EnterMappingLock())
         {
+            NoteMappingChange(address, size);
             if (_disposed || !HasOnlyRangeKind(address, size, RangeKind.Backed))
             {
                 return false;
@@ -671,6 +743,7 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
 
         using (EnterMappingLock())
         {
+            NoteMappingChange(address, size);
             if (_disposed || !TryTakeFreeRange(address, size))
             {
                 return false;
@@ -700,6 +773,7 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
 
         using (EnterMappingLock())
         {
+            NoteMappingChange(address, size);
             if (_disposed || !HasOnlyRangeKind(address, size, RangeKind.Private))
             {
                 return false;
@@ -792,6 +866,7 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
 
         using (EnterMappingLock())
         {
+            NoteMappingChange(apertureAddress, apertureSize);
             if (_disposed)
             {
                 return false;

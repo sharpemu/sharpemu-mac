@@ -68,8 +68,8 @@ public sealed class RuntimeBufferFormatTests
         Assert.Equal(Materialize(plan, R32Uint), ResourceMaterializer.CanonicalPrewarm(plan, recorded));
     }
 
-    // Formatted stores and graphics stages keep the format in the module: a store converts through its own code per
-    // format, and a vertex or mesh stage's loads feed fixed-function or specialized paths.
+    // The formatted stores of a program of ordinary size and graphics stages keep the format in the module: a store converts
+    // through its own code per format, and a vertex or mesh stage's loads feed fixed-function or specialized paths.
     [Fact]
     public void FormattedStoresAndGraphicsStagesKeepTheirFormat()
     {
@@ -79,6 +79,53 @@ public sealed class RuntimeBufferFormatTests
         var pixel = Plan(ShaderStage.Pixel);
         Assert.Equal(-1, pixel.Info.Buffers[0].FormatSlot);
         Assert.NotEqual(Materialize(pixel, Rgba32Float), Materialize(pixel, R32Uint));
+    }
+
+    // A pass over a null output buffer and passes over ones of two formats share one module of a large program.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheStoresOfALargeProgramReadTheirFormatWhenTheyRun(bool predictNullFormats)
+    {
+        var plan = LargeStore(ShaderResourcePlan.RuntimeStoreFormatInstructions);
+        Assert.True(Assert.Single(plan.Info.Buffers) is { Written: true, FormatSlot: 0 });
+        uint[][] formats = [[0x2000, 0, 64, (20u << 12) | 0x204], [0x2000, 0, 64, (13u << 12) | 0x204], [0, 0, 0, 0]];
+        var specializations = WithPrediction(predictNullFormats, () => formats.Select(words => Materialize(plan, words)).ToArray());
+        Assert.All(specializations, specialization => Assert.Equal(specializations[0], specialization));
+        Assert.Equal(DescriptorConstants.InvalidFormat, specializations[0].Buffers[0].DescriptorFormat);
+        // A record written with a format baked in translates the same module.
+        var recorded = new ResourceSpecialization { BaseBufferCount = 1, Buffers = [new BufferSpecialization(20, 0x204)] };
+        Assert.Equal(specializations[0], ResourceMaterializer.CanonicalPrewarm(plan, recorded));
+
+        var (_, layout) = Compile(plan, specializations[0]);
+        var data = new uint[layout.ShaderDataDwordCount];
+        layout.WriteBufferFormats(data, ResourceMaterializer.ApplyTo(plan, specializations[0]).Info.Buffers, [formats[0]]);
+        Assert.Equal(formats[0][3], data[layout.BufferFormatsDword]);
+    }
+
+    // A format no store can encode stays in the specialization, so the translation still refuses it by name.
+    [Fact]
+    public void AFormatNoStoreEncodesIsStillRefused()
+    {
+        var plan = LargeStore(ShaderResourcePlan.RuntimeStoreFormatInstructions);
+        var unknown = Enumerable.Range(1, 127).Select(format => (uint)format)
+            .First(format => !Gfx10UnifiedFormat.TryDecodeBuffer(format, out _, out _));
+        var specialization = Materialize(plan, [0x2000, 0, 64, (unknown << 12) | 0x204]);
+        Assert.Equal(unknown, specialization.Buffers[0].DescriptorFormat);
+        var resource = ResourceMaterializer.ApplyTo(plan, specialization).Info.Buffers[0];
+        Assert.False(PortableBufferWord.ReadsFormatAtRuntime(resource));
+        Assert.Equal(unknown, PortableBufferWord.Normalize(specialization.Buffers[0], plan.Info.Buffers[0]).DescriptorFormat);
+    }
+
+    [Fact]
+    public void AProgramOneInstructionShorterKeepsItsStoreFormat() =>
+        Assert.Equal(-1, Assert.Single(LargeStore(ShaderResourcePlan.RuntimeStoreFormatInstructions - 1).Info.Buffers).FormatSlot);
+
+    private static ShaderResourcePlan LargeStore(int instructions)
+    {
+        var filler = Enumerable.Range(0, instructions - 2).Select(index => Nop((uint)index * 4)).ToArray();
+        var store = (uint)filler.Length * 4;
+        return Extract(Program([.. filler, BufferStore(store, 0, dwords: 4, formatted: true), EndProgram(store + 8)]), userDataCount: 8);
     }
 
     // The decode functions leave inlining to the driver: NVIDIA compiles a large compute program that calls no function

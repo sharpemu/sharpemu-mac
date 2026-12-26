@@ -27,6 +27,10 @@ public sealed class LoopBindlessImageTests
     private const int MinCandidates = 8;
     private const uint MappingSearchIterations = 6;
 
+    // The search steps of a mapping of this many entries, at least ResourceMaterializer.MinimumMappingCapacity.
+    private static uint SearchIterationsFor(uint capacity) =>
+        (uint)System.Numerics.BitOperations.Log2(Math.Max(capacity, (uint)ResourceMaterializer.MinimumMappingCapacity)) + 1;
+
     private static short Back(uint from, uint to) => (short)(((int)to - (int)from - 4) / 4);
 
     // The material table is s[0:3] and the heap s[4:7]. The descriptor s[16:23] is fetched in the loop body, or
@@ -226,7 +230,8 @@ public sealed class LoopBindlessImageTests
         var applied = ResourceMaterializer.ApplyTo(plan, specialization);
         Assert.Equal(1 + MinCandidates, applied.Info.Images.Count);
         Assert.All(applied.Info.Images, image => Assert.Equal(0u, image.IndirectRoot));
-        Assert.Equal(MappingSearchIterations, applied.Info.Images[0].IndirectSearchIterations);
+        // The shared key capacity, or the mapping's minimum capacity where that is larger (ResourceMaterializer.MappingCapacity).
+        Assert.Equal(SearchIterationsFor(1u << ((int)MappingSearchIterations - 1)), applied.Info.Images[0].IndirectSearchIterations);
         // Key 0 and the three keys that read a volume: the keys that read the empty entry are left out.
         Assert.Equal(4u, snapshot.FlattenedResourceTable[(int)applied.Info.Images[0].IndirectMappingOffset]);
     }
@@ -361,7 +366,8 @@ public sealed class LoopBindlessImageTests
                 if (index == 1)
                 {
                     if (firstModule is null) firstOffset = map;
-                    else Assert.NotEqual(firstOffset, map);
+                    // Both counts are below the capacity every key mapping takes at least (MinimumMappingCapacity).
+                    else Assert.Equal(firstOffset, map);
                 }
                 Assert.Equal(count + 1, table[map]);
                 for (uint row = 1; row <= count; row++)
@@ -513,7 +519,7 @@ public sealed class LoopBindlessImageTests
 
         // Key 0 and the 40 keys take a 64-entry mapping, which a binary search of seven steps covers.
         var applied = ResourceMaterializer.ApplyTo(plan, specialization);
-        Assert.Equal(MappingSearchIterations + 1, applied.Info.Images[0].IndirectSearchIterations);
+        Assert.Equal(SearchIterationsFor(1u << (int)MappingSearchIterations), applied.Info.Images[0].IndirectSearchIterations);
         Assert.Equal(41u, snapshot.FlattenedResourceTable[(int)applied.Info.Images[0].IndirectMappingOffset]);
     }
 

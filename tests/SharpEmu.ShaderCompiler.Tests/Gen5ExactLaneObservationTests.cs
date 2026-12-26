@@ -202,6 +202,26 @@ public sealed class Gen5ExactLaneObservationTests
         Assert.Equal(free, Unobserved(write, 10));
     }
 
+    // Without an SADDR (null, or a FLAT form) the address is a pair of VGPRs and the operand names the first; with one it is
+    // a single offset, so the next register is free.
+    [Theory]
+    [InlineData(125u, false)]
+    [InlineData(127u, false)]
+    [InlineData(40u, true)]
+    public void AGlobalLoadWithoutAScalarAddress_ReadsBothAddressRegisters(uint scalarAddress, bool free)
+    {
+        Save(20);
+        Narrow();
+        var low = Write(4);
+        var high = Write(5);
+        Restore(20);
+        var load = GlobalMemory(0, "GlobalLoadDword", scalarAddress, 4, 10, 0);
+        Add(load with { Sources = [Gen5Operand.Vector(4), Gen5Operand.Scalar(scalarAddress)] });
+
+        Assert.False(Unobserved(low, 4));
+        Assert.Equal(free, Unobserved(high, 5));
+    }
+
     // A load's own result under a narrowed EXEC is planned like an ALU write.
     [Fact]
     public void ALoadsResultNoOtherLaneReads_IsUnobserved_AndAMergedOneIsNot()

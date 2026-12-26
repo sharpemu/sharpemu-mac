@@ -635,8 +635,12 @@ internal sealed unsafe class ShmScatteredBacking : IGuestBackedSpace, ICpuMemory
         }
 
         new ReadOnlySpan<byte>((void*)virtualAddress, destination.Length).CopyTo(destination);
+        AfterRead?.Invoke(virtualAddress, destination.Length);
         return true;
     }
+
+    /// <summary>Runs once a read has its bytes, as what the GPU does in the meantime would.</summary>
+    public Action<ulong, int>? AfterRead { get; set; }
 
     public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source)
     {

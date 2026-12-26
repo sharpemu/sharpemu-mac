@@ -34,8 +34,10 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         internal long Index;
         // The resolver shard whose queue holds it (ResolveShards): its resolution runs under that shard's state.
         internal int Shard;
-        // 0 queued, 1 resolved, 2 abandoned.
+        // 0 queued, 1 resolved, 2 abandoned, 3 nothing resolved because the draw draws nothing (DrawsNothing).
         internal volatile int State;
+        // A non-indexed indirect draw's record, or 0.
+        internal ulong CountsAddress;
         // The resolving thread (or the caller) has taken it from the queue; it found its gate still closed when it got to it.
         internal volatile bool Started;
         internal volatile bool GateWaited;
@@ -420,6 +422,21 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
     private long _droppedCount;
 
+    public void DropGraphics(RegisterBanks banks)
+    {
+        if (Current is { Compute: null } job && ReferenceEquals(job.Banks, banks))
+        {
+            Drop(job);
+        }
+    }
+
+    // Draw jobs left without programs because the draw's counts were zero (DrawsNothing), and those of them whose draw
+    // asked for programs after all (its counts changed meanwhile, or SHARPEMU_SKIP_EMPTY_DRAWS did).
+    private long _emptyJobs, _emptyJobsAsked;
+
+    public (long Left, long Asked) TakeEmptyJobCounters() =>
+        (Interlocked.Exchange(ref _emptyJobs, 0), Interlocked.Exchange(ref _emptyJobsAsked, 0));
+
     // Jobs given up by draws that took no resolution (Drop), since the last call.
     public long TakeDroppedCount() => Interlocked.Exchange(ref _droppedCount, 0);
 
@@ -460,6 +477,17 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     // =verify: taken dispatch jobs the worker resolved again and compared (VerifyCompute), those whose difference the
     // moved answers excuse (refused, the dispatch resolves itself), and those that differed under answers that held.
     private long _computeVerified, _computeVerifyRaced, _computeVerifyFailed;
+
+    // SHARPEMU_PREFETCH_COMPUTE_COMPILES=1: a dispatch job's resolution starts its pipeline's compile
+    // (RenderExecutor.StartComputePipelineAhead), before the dispatch is reached at all. Off by default: the look ahead of a
+    // worker that waits for a compile (RenderExecutor.PipelinesAhead) starts the ones behind it, and finds nothing left to
+    // start with this on. compiles_ahead= on the prefetch line counts the starts.
+    private static readonly bool ComputeCompilesAheadDefault =
+        Environment.GetEnvironmentVariable("SHARPEMU_PREFETCH_COMPUTE_COMPILES") == "1";
+
+    internal bool ComputeCompilesAhead { get; set; } = ComputeCompilesAheadDefault;
+
+    private long _computeCompilesAhead;
 
     private long _computeSubmitted;
     private long _computeTaken;
@@ -667,7 +695,9 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
     // A draw's job whose resolution may start once the first gate items ran, before the rest up to fullGate (dispatches
     // and collector calls only, the sink's DispatchGate) did; with gate == fullGate, Submit.
-    public Job SubmitDrawAhead(RegisterBanks banks, long gate, long fullGate, bool indexed = false, int startInstanceUserData = -1)
+    // countsAddress: the record of a non-indexed indirect draw (Job.CountsAddress).
+    public Job SubmitDrawAhead(RegisterBanks banks, long gate, long fullGate, bool indexed = false, int startInstanceUserData = -1,
+        ulong countsAddress = 0)
     {
         fullGate = Math.Max(gate, fullGate);
         // The command thread alone submits draws with a gate.
@@ -677,7 +707,10 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         }
 
         _lastDrawGate = fullGate;
-        return Enqueue(new Job(banks, gate, indexed, startInstanceUserData) { FullGate = fullGate, LastCollectGate = _lastCollectGate });
+        return Enqueue(new Job(banks, gate, indexed, startInstanceUserData)
+        {
+            FullGate = fullGate, LastCollectGate = _lastCollectGate, CountsAddress = countsAddress,
+        });
     }
 
     private Job Enqueue(Job job)
@@ -868,6 +901,11 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             {
                 Interlocked.Increment(ref _collectLookaheadJobs);
             }
+        }
+
+        if (job.State == 3)
+        {
+            Interlocked.Increment(ref _emptyJobsAsked);
         }
 
         if (job.State != 1)
@@ -1184,6 +1222,11 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             Interlocked.Increment(ref _computeTakenOver);
         }
         // =verify keeps a taken job's assumptions to its comparison (VerifyCompute), as for a draw's look-ahead.
+        if (refusal == ComputeRefusal.Ownership)
+        {
+            _concurrent.NoteTakeRefused(job.ComputeResult!.Input.Stage.Program?.Hash ?? 0);
+        }
+
         var verifies = refusal == ComputeRefusal.Count && (LookaheadMode == DrawLookaheadMode.Verify || TakeVerifies(job) || ClearVerifies(job));
         if (!verifies)
         {
@@ -1303,9 +1346,13 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     public string TakeComputeReport()
     {
         var verify = TakeComputeVerifyCounters();
+        var ahead = _executor.TakeAheadCompileCounters();
         return $"effects_window=(mode={(ComputeEffectsFromStart ? "started" : "gate")},gate={Interlocked.Exchange(ref _computeEffectsByGate, 0)}," +
             $"started={Interlocked.Exchange(ref _computeEffectsByStart, 0)},taken_over={Interlocked.Exchange(ref _computeTakenOver, 0)}) " +
-            $"{TakeDispatchEffectReport()} " +
+            $"compiles_ahead={Interlocked.Exchange(ref _computeCompilesAhead, 0)} " +
+            $"ahead_compiles=(used={ahead.Used},unused={ahead.Unused},pending={ahead.Pending}) " +
+            $"null_slot_programs={SharpEmu.Libs.Gpu.Pipelines.ShaderProgramCache.TakeNullSlotPermutations()} " +
+            $"amm_cache_bypasses={SharpEmu.Libs.Gpu.Pipelines.ShaderProgramCache.TakeAmmTableBypasses()} {TakeDispatchEffectReport()} " +
             $"dispatch_verify=(verified={verify.Verified},raced={verify.Raced},failed={verify.Failed})";
     }
 
@@ -1830,6 +1877,13 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     {
         // Read before the host's state: the items counted had run before anything the resolution reads.
         job.ExecutedAtStart = Volatile.Read(ref _executedGate);
+        if (job.CountsAddress != 0 && DrawsNothing(job))
+        {
+            Interlocked.Increment(ref _emptyJobs);
+            job.State = 3;
+            return;
+        }
+
         _concurrent.BeginConcurrentResolve();
         _resolvingJob = job.Index + 1;
         SharpEmu.HLE.GuestMemory.GuestReadContext.SetJob(job.Index);
@@ -1852,9 +1906,16 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
                 job.Assumptions = _concurrent.EndConcurrentResolve();
                 mark = MarkAllocation(AllocationStep.Assumptions, mark);
-                // The dispatch's binding decode joins its resolution (IConcurrentResolveHost.PrepareBindingsAhead).
+                // The dispatch's binding decode joins its resolution (IConcurrentResolveHost.PrepareBindingsAhead), and its
+                // pipeline starts compiling here, ahead of the worker (RenderExecutor.StartComputePipelineAhead).
                 if (job.ComputeResult is { Available: true, Consumed: false, ImageCopy: null } resolved)
                 {
+                    if (ComputeCompilesAhead &&
+                        _executor.StartComputePipelineAhead(resolved, compute.GroupsX, compute.GroupsY, compute.GroupsZ, compute.Indirect))
+                    {
+                        Interlocked.Increment(ref _computeCompilesAhead);
+                    }
+
                     _concurrent.PrepareBindingsAhead(resolved.Input.Stage, dispatch: true);
                 }
 
@@ -1912,6 +1973,21 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             _resolvingJob = 0;
             SharpEmu.HLE.GuestMemory.GuestReadContext.SetJob(-1);
         }
+    }
+
+    // The draw will find that it draws nothing and ask for no programs (RenderExecutor.TrySkipEmptyAutoDraw). Only once
+    // everything ahead of the draw ran: a dispatch that has not may be the one that writes the counts. Under =verify the
+    // draw resolves as usual, so its job does too.
+    private bool DrawsNothing(Job job)
+    {
+        if (LiveSwitches.SkipEmptyDraws.Value != 1 || job.ExecutedAtStart < job.FullGate || !_executor.ReadsCountsOnCpu(job.Banks))
+        {
+            return false;
+        }
+
+        Span<uint> words = stackalloc uint[(int)(RenderExecutor.AutoIndirectArgumentsSize / sizeof(uint))];
+        return _concurrent.TryReadFinalDrawCounts(job.CountsAddress, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words)) &&
+            RenderExecutor.DrawsNothing(words);
     }
 
     // The vertex (or mesh) stage's and the active pixel stage's binding decode, after their programs resolved.

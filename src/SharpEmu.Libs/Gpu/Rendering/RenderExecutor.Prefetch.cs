@@ -103,6 +103,10 @@ public interface IConcurrentResolveHost
     // On the render thread.
     bool IsStillCurrent(object assumptions);
 
+    // On the resolving thread, outside a resolution: the words of an indirect draw's record, when no recorded GPU work can
+    // still write them (IRenderHost.TryReadFinalDrawCounts asked from this thread). A hint: the draw asks again.
+    bool TryReadFinalDrawCounts(ulong address, Span<byte> record) => false;
+
     // Dispatches resolve while the dispatches just before them run (ParallelProgramPrefetch.SubmitCompute): with it
     // off, a dispatch resolves its program itself, as before; with CrossDispatches off, its resolution still waits
     // for every non-draw item before it, as a draw's does.
@@ -141,6 +145,12 @@ public interface IConcurrentResolveHost
     // IsStillCurrentAcrossDispatches asked again for a take already checked (a verify path telling a race from a hole
     // after a difference): the same answer, without counting the take a second time in the host's diagnostics.
     bool StillHoldsUncounted(object assumptions) => IsStillCurrentAcrossDispatches(assumptions);
+
+    // On the render thread, right after IsStillCurrentAcrossDispatches refused a dispatch's resolution, with the program it
+    // had resolved to: for the host's diagnostics (which programs are resolved twice, and for what).
+    void NoteTakeRefused(ulong program)
+    {
+    }
 
     // On the render thread, once a taken resolution's assumptions were checked: the host may reuse
     // them for a later resolution.
@@ -188,6 +198,11 @@ public enum DispatchEffectKind : byte
 public interface IProgramPrefetch
 {
     bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs);
+
+    // The draw running now needs no programs: its job, if it has one, is given up where the draw runs.
+    void DropGraphics(RegisterBanks banks)
+    {
+    }
 
     // A dispatch takes the program its job resolved from the same banks and arguments, or resolves it itself.
     bool TryTakeCompute(RegisterBanks banks, uint dispatchInitiator, uint groupsX, uint groupsY, uint groupsZ, bool indirect,

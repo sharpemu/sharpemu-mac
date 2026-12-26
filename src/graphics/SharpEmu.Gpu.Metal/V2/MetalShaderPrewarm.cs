@@ -322,6 +322,24 @@ internal sealed class MetalShaderPrewarmGate(bool disabled, SharpEmu.HLE.GuestGp
         }
     }
 
+    /// <summary>Whether <see cref="Wait(string)"/> would hold its caller now (the split's guest polls it while the GPU
+    /// process holds the splash screen, so the guest waits inside its own call as it does in one process).</summary>
+    public bool Holds
+    {
+        get
+        {
+            if (disabled || _released)
+            {
+                return false;
+            }
+
+            lock (_sync)
+            {
+                return HoldingLocked(static () => HostSessionControl.IsShutdownRequested);
+            }
+        }
+    }
+
     private bool HoldingLocked(Func<bool> shutdownRequested) =>
         _started && (!_decided || _running) && !_cancelled && !_early && !shutdownRequested();
 }
@@ -440,7 +458,12 @@ internal static class MetalShaderPrewarm
     /// <summary>Programs that failed to compile this start, for the warm-up panel.</summary>
     internal static int FailedPrograms => Volatile.Read(ref _failed) + Volatile.Read(ref _graphicsFailed);
 
-    internal static int WorkerCount { get; } = Math.Clamp(Environment.ProcessorCount * 3 / 5, 1, 6);
+    // SHARPEMU_METAL_V2_COMPILE_WORKERS=<n> overrides it (also the library compile pool, MetalLibraryCompilePool): a title
+    // with thousands of large programs to compile cold (one title, ~150 KB of MSL each) keeps more cores busy.
+    internal static int WorkerCount { get; } =
+        int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_COMPILE_WORKERS"), out var workers) && workers > 0
+            ? Math.Min(workers, Environment.ProcessorCount)
+            : Math.Clamp(Environment.ProcessorCount * 3 / 5, 1, 6);
 
     /// <summary>The list the shader cache records into; null while prewarm is off.</summary>
     public static ShaderPrewarmList? List => Volatile.Read(ref _list);
@@ -531,7 +554,11 @@ internal static class MetalShaderPrewarm
             return false;
         }
 
-        var pending = PendingComputes(list, stamp, out var resumed);
+        // Progress is kept under the translation cache's stamp, not the prewarm stamp alone: a program finished under
+        // another build of this backend was translated into that build's translations folder (MetalTranslationCache),
+        // and resuming past it would leave it untranslated in this build's until the next full prewarm.
+        var progressStamp = MetalTranslationCache.Stamp(compiler, device);
+        var pending = PendingComputes(list, progressStamp, out var resumed);
         var started = Stopwatch.GetTimestamp();
         if (pending.Count == 0 && graphics.Count == 0)
         {
@@ -688,7 +715,7 @@ internal static class MetalShaderPrewarm
 
                     if (Interlocked.Increment(ref done) % PrewarmProgressBatch == 0)
                     {
-                        FlushProgress(list, stamp);
+                        FlushProgress(list, progressStamp);
                     }
                 }
 
@@ -697,7 +724,7 @@ internal static class MetalShaderPrewarm
                     _turnedAway = true;
                 }
 
-                FlushProgress(list, stamp);
+                FlushProgress(list, progressStamp);
                 if (Interlocked.Decrement(ref remaining) == 0)
                 {
                     Finish(list, stamp, started);
@@ -789,11 +816,12 @@ internal static class MetalShaderPrewarm
     private static void PrewarmGraphicsLibrary(in GraphicsPrewarmList.Item item, IGuestGpuBackend compiler)
     {
         if (!ShaderPrewarmCompiler.TryCompileGraphicsPrewarm(
-                item, compiler, _stableImageLimits, out var compiled, out var error, out var stale))
+                item, compiler, _stableImageLimits, out var compiled, out var error, out var stale, MetalRenderHost.BindlessHeapEnabled))
         {
+            // Recorded by a session under the other image binding policy (another budget, or a plan the admission rule now
+            // decides the other way); the session records this one's anew.
             if (stale)
             {
-                // Recorded by a session under the other image binding policy; the session records this one's anew.
                 Interlocked.Increment(ref _graphicsStale);
                 return;
             }

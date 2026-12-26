@@ -434,6 +434,15 @@ public interface IShaderPipelineProvider
     void StartComputePipeline(ComputeInputInfo input, ShaderProgram program)
     {
     }
+
+    // As StartComputePipeline, from a thread that resolved the dispatch ahead of the worker (ParallelProgramPrefetch):
+    // only queues the compile, and never builds or registers a pipeline on the calling thread. True when a compile was
+    // queued or one for the program was already pending; false when the pipeline exists or nothing could start.
+    bool TryStartComputePipelineAhead(ComputeInputInfo input, ShaderProgram program) => false;
+
+    // Of the compiles TryStartComputePipelineAhead started: those a dispatch took since the last call, those none took
+    // within two minutes, and those still waiting for one.
+    (long Used, long Unused, int Pending) TakeAheadCompileCounters() => default;
 }
 
 /// <summary>See <see cref="IShaderPipelineProvider.ProgramState"/>.</summary>

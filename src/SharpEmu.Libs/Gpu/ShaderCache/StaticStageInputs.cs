@@ -247,7 +247,7 @@ internal static class StaticStageInputs
         }
 
         derived = new DerivedPixel(record, attributeCount, perVertexParameters,
-            manual is null ? [] : manual.Interpolants.Select(static interpolant => interpolant.Encoded).ToArray(), pushEnd);
+            manual is null ? [] : manual.EncodedInterpolants(options.PixelSampleZeroState), pushEnd);
         reason = string.Empty;
         return true;
     }
@@ -459,7 +459,8 @@ internal static class StaticStageInputs
         var mode = ShaderPipelineCache.PerVertexMode;
         if (mode == ShaderPipelineCache.PerVertexInputMode.Hybrid)
         {
-            manual = Gen5ManualInterpolation.Analyze(program, controls, info.CustomInterpolationMask, pixelInputAddress, out _);
+            manual = Gen5ManualInterpolation.Analyze(program, controls, info.CustomInterpolationMask, pixelInputAddress,
+                info.GuestWave32, out _);
             if (manual is not null && manual.Interpolants.Count + (int)attributeCount > MaxPixelInputVectors)
             {
                 manual = null;

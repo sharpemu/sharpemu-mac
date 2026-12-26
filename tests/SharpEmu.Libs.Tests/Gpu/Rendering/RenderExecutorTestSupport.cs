@@ -589,6 +589,11 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public bool TakesTargetlessIndirectDrawArguments { get; set; }
 
+    /// <summary>Whether no GPU work can still write a draw record (IRenderHost.TryReadFinalDrawCounts).</summary>
+    public bool DrawCountsAreFinal { get; set; } = true;
+
+    public bool TryReadFinalDrawCounts(ulong address, Span<byte> record) => DrawCountsAreFinal && GuestMemory.TryRead(address, record);
+
     public void NoteIndirectArgumentsReadOnCpu(ulong address, ulong size) => Calls.Add($"indirect_cpu {address:X} {size}");
 
     // A host that rewrites the vertex order of last-provoking draws on the CPU (Metal), and what NoteVertexOrderRead answers
@@ -617,6 +622,21 @@ internal sealed class RecordingRenderHost : IRenderHost
     public List<bool> DispatchOverlaps { get; } = new();
 
     public bool NextDispatchMayOverlap { get; set; }
+
+    /// <summary>The dispatch being resolved was given constants the host has yet to check.</summary>
+    public bool ReadsConstantsAhead { get; set; }
+
+    /// <summary>Dispatch resolutions begun and not ended, and all begun.</summary>
+    public (int Open, int Begun) DispatchResolutions { get; private set; }
+
+    public void BeginDispatchResolution() => DispatchResolutions = (DispatchResolutions.Open + 1, DispatchResolutions.Begun + 1);
+
+    public void EndDispatchResolution() => DispatchResolutions = (DispatchResolutions.Open - 1, DispatchResolutions.Begun);
+
+    /// <summary>What the bindless heap holds, for a dispatch that reads it; null: this host does not say.</summary>
+    public HeapTextureSpans? Heap { get; init; }
+
+    IHeapTextures? IRenderHost.HeapTextures => Heap;
 
     // The slots one binding holds (LocalDataShareSpill.Capacity of the device's maxStorageBufferRange).
     public uint LocalDataShareSpillCapacity { get; set; } = SharpEmu.ShaderCompiler.LocalDataShareSpill.MaxSlots;
@@ -919,6 +939,19 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
         Interlocked.Increment(ref ComputeAheadResolutions);
         refusal = AheadRefusal;
         return refusal == ComputePrefetchRefusal.None ? Compute : null;
+    }
+
+    // TryStartComputePipelineAhead: the programs a resolving thread started compiles for, with the thread each started on.
+    public List<(ulong ProgramId, int Thread)> ComputeStartsAhead { get; } = new();
+
+    public bool TryStartComputePipelineAhead(ComputeInputInfo input, ShaderProgram program)
+    {
+        lock (ComputeStartsAhead)
+        {
+            ComputeStartsAhead.Add((program.Id, Environment.CurrentManagedThreadId));
+        }
+
+        return true;
     }
 
     public List<string> Calls { get; } = new();

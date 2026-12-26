@@ -459,7 +459,22 @@ internal static partial class MetalNative
     public static partial nuint SendUInteger(nint receiver, nint selector);
 
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
-    public static partial void SendSetBuffer(nint receiver, nint selector, nint buffer, nuint offset, nuint index);
+    private static partial void SendSetBufferNative(nint receiver, nint selector, nint buffer, nuint offset, nuint index);
+
+    /// <summary>
+    /// setBuffer:offset:atIndex: and its stage forms. Under SHARPEMU_METAL_V2_BUFFER_LIVENESS=1 a buffer whose memory is
+    /// already freed is reported with where it was released (MetalBufferLiveness) before the driver's retain of it
+    /// crashes.
+    /// </summary>
+    public static void SendSetBuffer(nint receiver, nint selector, nint buffer, nuint offset, nuint index)
+    {
+        if (MetalBufferLiveness.Enabled && buffer != 0)
+        {
+            MetalBufferLiveness.CheckBound(buffer, selector, index);
+        }
+
+        SendSetBufferNative(receiver, selector, buffer, offset, index);
+    }
 
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
     public static partial void SendFillBuffer(nint receiver, nint selector, nint buffer, NsRange range, byte value);

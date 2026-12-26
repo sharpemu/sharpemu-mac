@@ -84,7 +84,8 @@ public sealed class Gen5MslDeviceBufferTests
             BufferAccess(16, "BufferStoreDwordx4", resourceRegister: 8, dwords: 4),
             End(24));
 
-        Assert.Equal(4, CountOccurrences(source, " + sharpemu_buffer_offset("));
+        // Each dword placed on its own, the SGPR offset added without wrapping (sharpemu_offset_add).
+        Assert.Equal(4, CountOccurrences(source, ", sharpemu_buffer_offset("));
         Assert.Contains("sharpemu_swizzled_footprint(", source, StringComparison.Ordinal);
         Assert.Matches(@"bool t\d+ = \(t\d+ >> 31u\) != 0u && t\d+ != 0u;", source);
         Assert.Matches(@"uint t\d+ = t\d+ \? \(8u << \(\(t\d+ >> 21u\) & 3u\)\) : 0u;", source);

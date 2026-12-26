@@ -177,6 +177,15 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost, ICommandS
         return operand ? TryReadGuestOperand(address, destination) : TryReadGuest(address, destination);
     }
 
+    // The called buffers read behind earlier work, with their whole length (TryReadCalledCommands).
+    public List<(ulong Address, ulong Bytes)> CalledBuffers { get; } = new();
+
+    public bool TryReadCalledCommands(ulong address, Span<byte> destination, ulong spanBytes, ulong bufferBytes)
+    {
+        CalledBuffers.Add((address, bufferBytes));
+        return TryReadCommandSpan(address, destination, spanBytes, operand: true);
+    }
+
     // Deterministically inject a completion after the predicate bytes were copied, before requeue.
     public Action<ulong>? AfterWaitOperandRead { get; set; }
 

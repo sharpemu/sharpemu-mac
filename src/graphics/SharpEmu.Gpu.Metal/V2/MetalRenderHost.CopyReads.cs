@@ -22,6 +22,14 @@ namespace SharpEmu.Gpu.Metal.V2;
 // dispatch's storage binding notes the destination write: the record carries that
 // write's sequence. The executor resets the bindings after every dispatch, which
 // disarms a copy whose dispatch never bound its destination.
+//
+// A copy the command processor makes (DMA_DATA, COPY_DATA) is one as well. Its source is read when it is recorded
+// (CaptureCopySource) and the record keeps those bytes, so the read needs nothing of the source later: a title copies its
+// constant tables out of an upload ring, and may reuse the ring once it sees a label the copy's submission wrote, which
+// can be before that submission has completed. For the same reason the destination's bytes are kept as well: a byte that
+// memory holds as neither what was there nor what is copied there was written by the CPU since, and the read then waits
+// and takes memory's (TryTakeCaptured). One title updates constant buffers this way; the materializer's first
+// read of one in a frame waited for everything the GPU still had to run (~45 ms).
 internal sealed partial class MetalRenderHost
 {
     private const int MaxPendingCopies = 1024;
@@ -37,6 +45,15 @@ internal sealed partial class MetalRenderHost
         public ulong Source;
         public ulong Period;
         public ulong Words;
+
+        // What a command-processor copy writes, read from its source when it was recorded: Words dwords that no later
+        // write to the source changes. Null for a copy kernel, whose source is read when a read goes through the copy.
+        public byte[]? Captured;
+
+        // With Captured: what the destination held then, and what the writes recorded before the copy still had to put there
+        // (null when none was pending, or when what they write is not known).
+        public byte[]? Baseline;
+        public byte[]? Prior;
 
         public readonly ulong DestinationEnd => Destination + Words * sizeof(uint);
     }
@@ -91,6 +108,11 @@ internal sealed partial class MetalRenderHost
         var copy = _armedCopy;
         copy.Serial = serial;
         copy.Sequence = sequence;
+        AddPendingCopy(in copy);
+    }
+
+    private void AddPendingCopy(in PendingCopy copy)
+    {
         // Changed under the lock while the resolve thread reads it (its abandons under the dry run,
         // its copy reads under parallel resolve); the worker alone changes the list, so its own
         // reads take no lock.
@@ -104,10 +126,12 @@ internal sealed partial class MetalRenderHost
         {
             if (_pendingCopies.Count >= MaxPendingCopies)
             {
+                _capturedCopyBytes -= _pendingCopies[0].Captured?.Length ?? 0;
                 _pendingCopies.RemoveAt(0);
             }
 
             _pendingCopies.Add(copy);
+            _capturedCopyBytes += copy.Captured?.Length ?? 0;
         }
         finally
         {
@@ -149,11 +173,15 @@ internal sealed partial class MetalRenderHost
 
         try
         {
-            for (var index = kept + 1; index < _pendingCopies.Count; index++)
+            for (var index = kept; index < _pendingCopies.Count; index++)
             {
                 if (_pendingCopies[index].Serial > completed)
                 {
                     _pendingCopies[kept++] = _pendingCopies[index];
+                }
+                else
+                {
+                    _capturedCopyBytes -= _pendingCopies[index].Captured?.Length ?? 0;
                 }
             }
 
@@ -321,6 +349,19 @@ internal sealed partial class MetalRenderHost
     {
         var size = (ulong)destination.Length;
         var end = address + size;
+        if (copy.Captured is not null)
+        {
+            // The bytes the copy writes, whatever its source holds by now: no answer of the source's to record.
+            if (!TryTakeCaptured(in copy, address, destination))
+            {
+                return false;
+            }
+
+            AuditCopyRead("concurrent", copy, address, destination);
+            Interlocked.Increment(ref _concurrentCopyReads);
+            assumptions.NoteCopiedThrough(address, size);
+            return true;
+        }
 
         var firstWord = (address - copy.Destination) / sizeof(uint);
         var lastWord = (end - 1 - copy.Destination) / sizeof(uint);
@@ -395,6 +436,21 @@ internal sealed partial class MetalRenderHost
         var end = Math.Min(lineEnd, copy.DestinationEnd);
         ulong words = 0;
         var at = start;
+        if (copy.Captured is not null)
+        {
+            // A command-processor copy's words come from its record, so no source word is left out.
+            var run = assumptions.CopyLineBytes.AsSpan((int)(start - line), (int)(end - start));
+            if (!TryTakeCaptured(in copy, start, run))
+            {
+                return;
+            }
+
+            AuditCopyRead("line", copy, start, run);
+            var runWords = (int)((end - start) / sizeof(uint));
+            words = (runWords >= 64 ? ulong.MaxValue : (1UL << runWords) - 1) << (int)((start - line) / sizeof(uint));
+            at = end;
+        }
+
         while (at < end)
         {
             // A run of words whose source words follow each other, up to the end of the copy's period.
@@ -409,6 +465,7 @@ internal sealed partial class MetalRenderHost
                 AuditCopyRead("line", copy, at, assumptions.CopyLineBytes.AsSpan((int)(at - line), (int)runBytes));
                 var first = (int)((at - line) / sizeof(uint));
                 words |= (runWords >= 64 ? ulong.MaxValue : (1UL << (int)runWords) - 1) << first;
+                assumptions.NoteCleanPagesRead(ConcurrentQuery.Word, source, runBytes);
             }
 
             at += runBytes;
@@ -527,6 +584,17 @@ internal sealed partial class MetalRenderHost
     {
         var copy = _pendingCopies[copyIndex];
         var size = (ulong)destination.Length;
+        if (copy.Captured is not null)
+        {
+            if (!TryTakeCaptured(in copy, address, destination))
+            {
+                return false;
+            }
+
+            AuditCopyRead("worker", copy, address, destination);
+            return true;
+        }
+
         var firstWord = (address - copy.Destination) / sizeof(uint);
         var lastWord = (address + size - 1 - copy.Destination) / sizeof(uint);
         var wordCount = lastWord - firstWord + 1;
@@ -604,9 +672,162 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
+        if (earlier.Captured is not null)
+        {
+            return TryTakeCaptured(in earlier, address, destination);
+        }
+
         var source = earlier.Source + ((address - earlier.Destination) / sizeof(uint) % earlier.Period) * sizeof(uint);
         return IsCopySourceFinal(source, sizeof(uint), completed) && _memory.TryRead(source, destination);
     }
+
+    /// <summary>
+    /// SHARPEMU_METAL_V2_CAPTURE_COPIES=0 makes a host read of what a command-processor copy still has to write wait for its
+    /// submission, as before. Otherwise a copy of up to <see cref="MaxCapturedCopyBytes"/> whose source nothing recorded
+    /// still writes is kept with its bytes, and the read takes them from there while the copy is the last write over them.
+    /// The GPU makes the copy as before. A live switch (LiveSwitches.CaptureCopies); a copy kept before a change still answers.
+    /// </summary>
+    internal bool CapturesCopies
+    {
+        get => _capturesCopiesOverride ?? SharpEmu.HLE.Diagnostics.LiveSwitches.CaptureCopies.Value != 0;
+        set => _capturesCopiesOverride = value;
+    }
+
+    private bool? _capturesCopiesOverride;
+
+    // The largest copy worth keeping: constant and descriptor tables, not the texture and geometry data a title streams.
+    internal const ulong MaxCapturedCopyBytes = 64 * 1024;
+
+    // What the copies of all unfinished submissions may hold together; past it a copy is recorded without its bytes.
+    private const long MaxCapturedCopyTotalBytes = 16 * 1024 * 1024;
+
+    private long _capturedCopyBytes;
+    private long _copiesCaptured;
+    private long _copiesNotCapturedPending;
+    private long _copiesNotCapturedOther;
+    private long _capturedCopiesRewritten;
+
+    // The bytes a command-processor copy recorded now will write, or null where a read of them has to wait: a source the
+    // GPU still writes, a copy too large to keep, a destination the word reads cannot index. Read where the copy sits in
+    // the stream, before it is recorded, and never after a wait (TryReadGuestIfLanded: bytes an earlier command-processor
+    // write or copy still owes the source are read as written). Not for surface metadata, whose bytes a later pass changes
+    // without a write recorded over them, and not for a copy onto itself, whose result depends on how the GPU makes it.
+    private PendingCopy? CaptureCopySource(ulong destination, ulong source, ulong size)
+    {
+        if (!CapturesCopies || !MetalV2Diagnostics.CopyReadThrough || ConservativeReads)
+        {
+            return null;
+        }
+
+        var bytes = size & ~3UL;
+        if (bytes == 0 || bytes > MaxCapturedCopyBytes || (destination & 3) != 0 ||
+            _capturedCopyBytes + (long)bytes > MaxCapturedCopyTotalBytes ||
+            (source < destination + size && destination < source + size) || _imageCache.OverlapsSurfaceMetadata(destination, size))
+        {
+            _copiesNotCapturedOther++;
+            return null;
+        }
+
+        var captured = GC.AllocateUninitializedArray<byte>((int)bytes);
+        if (!TryReadGuestIfLanded(source, captured))
+        {
+            _copiesNotCapturedPending++;
+            return null;
+        }
+
+        var baseline = GC.AllocateUninitializedArray<byte>((int)bytes);
+        if (!_backing.TryReadBacking(destination, baseline))
+        {
+            _copiesNotCapturedOther++;
+            return null;
+        }
+
+        // The same table copied again before its last copy has landed: memory goes through that copy's bytes first.
+        byte[]? prior = null;
+        if (_gpuWrites.MayCover(destination, bytes) && _gpuWrites.PendingSerial(destination, bytes, CompletedSerial) != 0)
+        {
+            prior = GC.AllocateUninitializedArray<byte>((int)bytes);
+            if (!TryReadGuestIfLanded(destination, prior))
+            {
+                prior = null;
+            }
+        }
+
+        _copiesCaptured++;
+        var words = bytes / sizeof(uint);
+        return new PendingCopy
+        {
+            Destination = destination,
+            Source = source,
+            Period = words,
+            Words = words,
+            Captured = captured,
+            Baseline = baseline,
+            Prior = prior,
+        };
+    }
+
+    // The bytes a pending command-processor copy writes over the range. False when the CPU has written some of them since the
+    // copy was recorded: memory then holds the newer bytes once the copy has landed, and so does a read that waits for it.
+    // Each byte on its own, since the copy may be landing now. A CPU write of exactly what was there before is not seen.
+    private bool TryTakeCaptured(in PendingCopy copy, ulong address, Span<byte> destination)
+    {
+        var offset = (int)(address - copy.Destination);
+        var copied = copy.Captured.AsSpan(offset, destination.Length);
+        var before = copy.Baseline.AsSpan(offset, destination.Length);
+        var prior = (copy.Prior ?? copy.Baseline).AsSpan(offset, destination.Length);
+        var rented = destination.Length > 1024 ? System.Buffers.ArrayPool<byte>.Shared.Rent(destination.Length) : null;
+        var held = rented is null ? stackalloc byte[destination.Length] : rented.AsSpan(0, destination.Length);
+        try
+        {
+            if (!_backing.TryReadBacking(address, held))
+            {
+                return false;
+            }
+
+            if (!held.SequenceEqual(before) && !held.SequenceEqual(copied))
+            {
+                for (var index = 0; index < held.Length; index++)
+                {
+                    if (held[index] != before[index] && held[index] != copied[index] && held[index] != prior[index])
+                    {
+                        Interlocked.Increment(ref _capturedCopiesRewritten);
+                        return false;
+                    }
+                }
+            }
+
+            copied.CopyTo(destination);
+            return true;
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+    }
+
+    // A copy whose bytes were captured has been recorded and noted as the newest write over its destination.
+    private void NoteCapturedCopy(PendingCopy copy)
+    {
+        copy.Serial = SubmissionSerial;
+        copy.Sequence = _gpuWrites.LatestSequence(copy.Destination, copy.Words * sizeof(uint));
+        AddPendingCopy(in copy);
+    }
+
+    // Whether a read of the dword is answered from the bytes of a pending command-processor copy.
+    private bool IsCapturedCopyWord(ulong address)
+    {
+        var index = _pendingCopies.Count == 0 ? -1 : FindPendingCopy(address, sizeof(uint), -1);
+        return index >= 0 && _pendingCopies[index].Captured is not null &&
+            _pendingCopies[index].Sequence == _gpuWrites.LatestSequence(address, sizeof(uint));
+    }
+
+    private bool IsCapturedCopyWordConcurrent(ulong address) =>
+        MetalV2Diagnostics.CopyReadThrough && ConcurrentCopyReads && PendingCopiesShared &&
+        TryFindVerifiedCopyConcurrent(address, address + sizeof(uint), out var copy) && copy.Captured is not null;
 
     private bool IsCopySourceFinal(ulong address, ulong size, ulong completed) =>
         !(_gpuWrites.MayCover(address, size) && _gpuWrites.PendingSerial(address, size, completed) != 0) &&
@@ -623,7 +844,18 @@ internal sealed partial class MetalRenderHost
         $" concurrent_copy_reads={Interlocked.Exchange(ref _concurrentCopyReads, 0)}" +
         $" concurrent_overlay_reads={Interlocked.Exchange(ref _concurrentOverlayReads, 0)}" +
         $" clean_overlay_reads={Interlocked.Exchange(ref _cleanOverlayReads, 0)}" +
-        TakeCopyReadAuditCounters();
+        TakeCapturedCopyCounters() + TakeCopyReadAuditCounters();
+
+    // Worker only, as the copies are.
+    private string TakeCapturedCopyCounters()
+    {
+        var text = $" captured_copies=(kept={_copiesCaptured},source_pending={_copiesNotCapturedPending}," +
+            $"other={_copiesNotCapturedOther},rewritten={Interlocked.Exchange(ref _capturedCopiesRewritten, 0)},kb={_capturedCopyBytes >> 10})";
+        _copiesCaptured = 0;
+        _copiesNotCapturedPending = 0;
+        _copiesNotCapturedOther = 0;
+        return text;
+    }
 
     /// <summary>
     /// SHARPEMU_METAL_V2_CONCURRENT_OVERLAY_READS=0 abandons a resolution off the worker that reads a word a pending

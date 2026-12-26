@@ -1923,9 +1923,15 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             vertexOptions.TessellationInfo = tessellationInfo;
             vertexOptions.TessellationHull = null;
             vertexOptions.MeshPerVertexParameterMask = perVertexParameters;
-            vertexOptions.VertexInterpolants = manualInterpolation is null ? [] : EncodedInterpolantsOf(manualInterpolation);
+            vertexOptions.VertexInterpolants = manualInterpolation is null
+                ? []
+                : EncodedInterpolantsOf(manualInterpolation, sampleShading.SampleZero);
             vertexOptions.MeshInfo = mesh;
-            vertexOptions.MeshOutputLocationMask = mesh is null ? null : pixelSource is null ? 0u : pixelStage.Program?.InputLocationMask;
+            // A guest mesh stage, or an amplified primitive shader (one output vertex per thread, so a backend can only fit
+            // its output budget by dropping params): the params the pixel program reads, null when it is unknown.
+            vertexOptions.MeshOutputLocationMask = mesh is null && primitiveShader is not { AmplifiedVerticesOut: > 0 }
+                ? null
+                : pixelSource is null ? 0u : pixelStage.Program?.InputLocationMask;
             if (!TryPrepareProgram(
                 vertexCompileSource,
                 vertexOptions,
@@ -2023,10 +2029,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     };
 
     // A plan is cached per program and inputs (ResolvePerVertexInputs), and so are its encoded interpolants.
+    // The encoding depends on the draw's sample-0 state only through whether barycentrics are read there.
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Gen5ManualInterpolationPlan, uint[]> EncodedInterpolants = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Gen5ManualInterpolationPlan, uint[]> SampleZeroInterpolants = new();
 
-    private static uint[] EncodedInterpolantsOf(Gen5ManualInterpolationPlan plan) =>
-        EncodedInterpolants.GetValue(plan, static plan => plan.Interpolants.Select(interpolant => interpolant.Encoded).ToArray());
+    private static uint[] EncodedInterpolantsOf(Gen5ManualInterpolationPlan plan, ulong sampleZeroState) =>
+        PixelSampleZero.InterpolatesBarycentrics(sampleZeroState)
+            ? SampleZeroInterpolants.GetValue(plan, static plan => plan.EncodedInterpolants(PixelSampleZero.BarycentricsFlag))
+            : EncodedInterpolants.GetValue(plan, static plan => plan.EncodedInterpolants(0));
 
     // The vertex tables of the draw, the clip-space transform when clipping is off and the
     // draw's clip-space conventions.
@@ -2060,7 +2070,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     // The interpolated attributes a pixel program reads, ascending. A program never changes, and this
     // was rebuilt with LINQ on every draw.
-    private sealed record PixelProgramAnalysis(uint[] Attributes, uint PerVertexAttributes, bool HasHalfInterpolation);
+    private sealed record PixelProgramAnalysis(uint[] Attributes, uint PerVertexAttributes, bool HasHalfInterpolation,
+        (uint Read, uint ProvokingOnly) Slots);
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Gen5ShaderProgram, PixelProgramAnalysis> InterpolatedAttributeCache = new();
 
@@ -2079,7 +2090,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             Gen5PixelInputMapping.PerVertexParameterMask(program, []),
             // Only f16 interpolations pack two parameters into one location (Gen5PixelInputMapping.PackedLocations).
             program.Instructions.Any(static instruction => instruction.Control is Gen5InterpolationControl &&
-                Gen5PixelInputMapping.IsHalfInterpolation(instruction.Opcode))));
+                Gen5PixelInputMapping.IsHalfInterpolation(instruction.Opcode)),
+            Gen5PixelInputMapping.ReadSlots(program)));
 
     // One past the highest parameter location the pixel program reads, resolved as its translator does.
     internal static uint ReadVertexOutputCount(ReadOnlySpan<uint> attributes, PixelInputInfo info)
@@ -4095,6 +4107,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             }
 
             _computePipelines[key] = created;
+            NoteAheadUsed(program.Id);
 
             ShaderCacheCounters.CountComputePipeline();
             handle = created;
@@ -4130,6 +4143,65 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         }
 
         TryCreateComputePipeline(input, program, out _);
+    }
+
+    // From a resolving thread (ParallelProgramPrefetch.ResolveCore): StartComputePipeline without its fallback, which would
+    // build and register the pipeline on this thread when the host starts nothing. The host's start only queues the build
+    // (IShaderPipelineHost.TryStartComputePipeline); the dispatch's own TryCreateComputePipeline takes it by program id.
+    public bool TryStartComputePipelineAhead(ComputeInputInfo input, ShaderProgram program)
+    {
+        if (!_host.CompilesComputePipelinesAsynchronously || !program.IsValid || input.Stage.Program is not { } stage)
+        {
+            return false;
+        }
+
+        var key = new ComputePipelineKey(program.Id);
+        if (_computePipelines.ContainsKey(key))
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            if (_computePipelines.ContainsKey(key) ||
+                !_host.TryStartComputePipeline(new ComputePipelineDescription { Input = input, Program = program, Stage = stage }))
+            {
+                return false;
+            }
+
+            _aheadStarts.TryAdd(program.Id, System.Diagnostics.Stopwatch.GetTimestamp());
+            return true;
+        }
+    }
+
+    // The programs whose compiles TryStartComputePipelineAhead started, until a dispatch stores their pipeline
+    // (TryCreateComputePipeline): one no dispatch took within AheadUnusedAfter was asked for ahead in vain, as when its
+    // dispatch's take refused the resolution and resolved another program. TakeAheadCompileCounters reports both.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, long> _aheadStarts = new();
+    private static readonly long AheadUnusedAfter = System.Diagnostics.Stopwatch.Frequency * 120;
+    private long _aheadUsed;
+
+    private void NoteAheadUsed(ulong program)
+    {
+        if (_aheadStarts.TryRemove(program, out _))
+        {
+            Interlocked.Increment(ref _aheadUsed);
+        }
+    }
+
+    public (long Used, long Unused, int Pending) TakeAheadCompileCounters()
+    {
+        var unused = 0L;
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        foreach (var (program, started) in _aheadStarts)
+        {
+            if (now - started > AheadUnusedAfter && _aheadStarts.TryRemove(program, out _))
+            {
+                unused++;
+            }
+        }
+
+        return (Interlocked.Exchange(ref _aheadUsed, 0), unused, _aheadStarts.Count);
     }
 
     public Task? GetComputePipelineCompletion(ShaderProgram program)
@@ -4176,7 +4248,15 @@ internal sealed class KeptComputeProgram
     public ComputeStageRegisters? Registers;
     public ShaderSource? Source;
     public Gen5ComputeSystemRegisters SystemRegisters;
-    public ProgramSourceEntry? Entry;
+    private ProgramSourceEntry? _entry;
+
+    // Its program as it is planned now: an entry planned again since it was kept is let go (ProgramSourceEntry.Newest).
+    public ProgramSourceEntry? Entry
+    {
+        get => ShaderProgramCache.KeepsReplannedPrograms && _entry is { } entry ? _entry = entry.Newest : _entry;
+        set => _entry = value;
+    }
+
     public ShaderPipelineCache.KernelDemand? Kernel;
     public long Rebinds;
     // The identity recheck turn came while one of the program's dispatches was deferred: its next dispatch on the command

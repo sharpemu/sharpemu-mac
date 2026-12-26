@@ -355,7 +355,12 @@ public sealed class MetalSuperResolutionDeviceTests(ITestOutputHelper output)
             RenderHeight = Render, OutputWidth = Out, OutputHeight = Out, MotionScaleX = Render, MotionScaleY = Render,
             UseExposureTexture = true, DepthReversed = reversed,
         });
-        Assert.Equal(reversed, MetalNative.SendBool(sequence.Upscaler.TemporalScaler, MetalNative.Selector("isDepthReversed")));
+        // The scaler is a private class: a getter it does not have would end the test process.
+        var scaler = sequence.Upscaler.TemporalScaler;
+        var getter = new[] { "isDepthReversed", "depthReversed" }.Select(MetalNative.Selector)
+            .FirstOrDefault(name => MetalNative.SendBool(scaler, MetalNative.Selector("respondsToSelector:"), name));
+        Assert.True(getter != 0, "This macOS's temporal scaler does not tell its depth direction.");
+        Assert.Equal(reversed, MetalNative.SendBool(scaler, getter));
     }
 
     public enum Case { NoMotionVectors, NoDepth, RenderOffset, ViewSpaceDepth, PassThrough, BasicJittered, BasicStill, SpatialChosen }

@@ -254,6 +254,10 @@ internal static unsafe class PosixFaultBridge
                     $"The POSIX fault bridge's warm-up dispatch was not recovered ({cause}); the signal handlers were not installed.",
                     failure);
             }
+            // The slot trap's single-step path (no thread is stepping yet, so both only read).
+            _ = GuestSlotTrap.SingleStepRequested;
+            _ = GuestSlotTrap.TryCompleteSingleStep();
+            SetTrapFlag((nint)testUserContext, false);
 
             // Warm the branches the fabricated fault above skips without
             // spamming diagnostics: the benign-exception path through the
@@ -314,6 +318,15 @@ internal static unsafe class PosixFaultBridge
         }
 
         _signalHandlerDepth++;
+        // The single step after a store the slot trap let through (GuestSlotTrap, SHARPEMU_TRAP_SINGLE_STEP): protect
+        // its page again and drop the trap flag. Only a thread the trap is stepping takes this.
+        if (signal == PosixSigTrap && GuestSlotTrap.TryCompleteSingleStep())
+        {
+            SetTrapFlag(ucontext, false);
+            _signalHandlerDepth--;
+            return;
+        }
+
         if (_perfSignalCounter)
         {
             var n = Interlocked.Increment(ref _perfSignalCount);
@@ -355,12 +368,22 @@ internal static unsafe class PosixFaultBridge
                 recovered = true;
                 route = TraceGpuFast;
                 reason = TraceRecovered;
+                if (GuestSlotTrap.SingleStepRequested)
+                {
+                    SetTrapFlag(ucontext, true);
+                }
+
                 return;
             }
 
             if (TryHandleFaultWithDiagnosticRoute(signal, siginfo, ucontext, out route, out reason))
             {
                 recovered = true;
+                if (GuestSlotTrap.SingleStepRequested)
+                {
+                    SetTrapFlag(ucontext, true);
+                }
+
                 return;
             }
         }
@@ -515,6 +538,19 @@ internal static unsafe class PosixFaultBridge
     /// recovery chain over it. Internal rather than private so the per-OS
     /// fault fixtures can drive it with a fabricated frame.
     /// </summary>
+    // RFLAGS.TF: the CPU (Rosetta 2 too) raises SIGTRAP after the next instruction retires.
+    private static void SetTrapFlag(nint ucontext, bool set)
+    {
+        byte* registers = PosixSignalLayout.GetRegisterBase(ucontext);
+        if (registers == null)
+        {
+            return;
+        }
+
+        var rflags = (ulong*)(registers + PosixSignalLayout.RflagsOffset);
+        *rflags = set ? *rflags | 0x100UL : *rflags & ~0x100UL;
+    }
+
     internal static bool TryHandleFault(int signal, nint siginfo, nint ucontext) =>
         TryHandleFaultWithDiagnosticRoute(signal, siginfo, ucontext, out _, out _);
 

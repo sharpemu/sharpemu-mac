@@ -215,6 +215,7 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
         }
 
         var trackedMemory = new TrackedCpuMemory(_virtualMemory);
+        SharpEmu.HLE.GuestPeek.Start(trackedMemory);
         var context = new CpuContext(trackedMemory, generation)
         {
             Rip = entryPoint,

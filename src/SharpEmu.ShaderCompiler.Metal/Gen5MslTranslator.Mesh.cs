@@ -120,10 +120,14 @@ public static partial class Gen5MslTranslator
             vertices = MeshWaveLanes;
             primitives = MeshWaveLanes;
         }
-        else if (geometryInputs || request.MeshPerVertexParameterMask != 0)
+
+        // Every mesh pipeline's declared outputs must fit what the device accepts: Metal counts exactly
+        // MaxVertices x sizeof(vertex) + MaxPrimitives x sizeof(primitive) against 32 KB (measured,
+        // a mesh-size bench). A heavy vertex (many exports) or primitive (three vertex values per handed
+        // parameter) shrinks the extents until they fit. One title: a wave64 subgroup of 128 vertices with
+        // 16 params is 34816 bytes. Fewer declared means fewer primitives per subgroup and more subgroups
+        // (PrimitivesPerSubgroup, the meshlet builder), not lost work; a program within the budget is unchanged.
         {
-            // Three vertex values per handed parameter make each primitive heavy, so the
-            // extents shrink until the declared outputs fit what the device accepts.
             var fit = MeshOutputBudgetBytes / ((vertices * MeshVertexBytesBound(request)) +
                 (primitives * MeshPrimitiveBytesBound(request)));
             if (fit < 1.0)
@@ -228,6 +232,69 @@ public static partial class Gen5MslTranslator
         return 16u + (16u * (uint)(parameters.Count + request.VertexInterpolants.Count)) + 48u;
     }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, byte> MeshBudgetReported = new();
+
+    private sealed partial class CompilationContext
+    {
+        /// <summary>One mesh vertex in bytes, as Metal lays the struct out: the position, the point size and (with
+        /// <paramref name="clipInVertex"/>) the clip distances, then the params and host interpolants at 16 each, or 8 for
+        /// an interpolant of halves.</summary>
+        private uint MeshVertexBytes(bool clipInVertex)
+        {
+            var offset = 16u;
+            if (_writesPointSize)
+            {
+                offset += 4u;
+            }
+
+            if (clipInVertex)
+            {
+                offset += 4u * HostClipDistanceCount;
+            }
+
+            offset = (offset + 15u) & ~15u;
+            offset += 16u * (uint)_vertexOutputs.Count;
+            foreach (var encoded in _request.VertexInterpolants)
+            {
+                offset += Gen5Interpolant.IsEncodedAsHalves(encoded) ? 8u : 16u;
+            }
+
+            return (offset + 15u) & ~15u;
+        }
+
+        /// <summary>
+        /// An amplified subgroup cannot shrink its extents (one output vertex per thread), so when its vertex with
+        /// the clip distances still exceeds the 32 KB budget, the distances leave the vertex
+        /// (<see cref="_meshCullsClipDistances"/>). One title: 128 x 272 bytes (position, one clip
+        /// distance padded to 16, 15 params the pixel program all reads) refused the pipeline, a fatal error.
+        /// </summary>
+        private void FitAmplifiedMeshBudget()
+        {
+            var mesh = Mesh;
+            if (!mesh.Amplified || HostClipDistanceCount == 0)
+            {
+                return;
+            }
+
+            var primitiveBytes = MeshHasPrimitiveData ? mesh.MaxPrimitives * MeshPrimitiveBytesBound(_request) : 0u;
+            var withClip = (mesh.MaxVertices * MeshVertexBytes(clipInVertex: true)) + primitiveBytes;
+            if (withClip <= MeshOutputBudgetBytes)
+            {
+                return;
+            }
+
+            _meshCullsClipDistances = true;
+            if (MeshBudgetReported.TryAdd(_request.Hash, 0))
+            {
+                Console.Error.WriteLine(
+                    $"[MSL][MESH-BUDGET] 0x{_request.Hash:X16} amplified mesh output {withClip} B > 32768 " +
+                    $"({mesh.MaxVertices} x {MeshVertexBytes(clipInVertex: true)} B): {HostClipDistanceCount} clip " +
+                    $"distance(s) culled per primitive in the epilogue instead (a primitive across a plane is drawn whole), " +
+                    $"{(mesh.MaxVertices * MeshVertexBytes(clipInVertex: false)) + primitiveBytes} B now.");
+            }
+        }
+    }
+
     // Three float4 per handed parameter, clip W for its vertices, then layer/viewport.
     private static uint MeshPrimitiveBytesBound(ShaderCompileRequest request) =>
         (48u * (uint)System.Numerics.BitOperations.PopCount(request.MeshPerVertexParameterMask)) +
@@ -274,7 +341,7 @@ public static partial class Gen5MslTranslator
         /// slots.</summary>
         private bool AliasesWaveScratchIntoLds =>
             _stage == Gen5MslStage.Compute && _usesLds && !SpillsLds &&
-            _computeLdsDwords + ComputeWaveScratchDwords > LdsDwordCount;
+            _computeLdsDwords + ComputeWaveScratchDwords + (IsBridgedComputeWaves ? BridgedWavesPerThreadgroup : 0u) > LdsDwordCount;
 
         /// <summary>The wave64 bridge's slots of a compute group: both sets for each wave.</summary>
         private uint ComputeWaveScratchDwords => IsBridgedComputeWaves
@@ -497,6 +564,7 @@ public static partial class Gen5MslTranslator
             source.AppendLine("    bool sharpemu_mesh_wait = false;");
             source.AppendLine("    uint sharpemu_mesh_round = 0u;");
             source.AppendLine($"    {MeshVertexStructName} sharpemu_out = {{}};");
+            EmitUnreadParameterLocals(source);
             if (_writesPointSize)
             {
                 // A vertex that skips its point-size export draws a 1.0 point, not a zero-size one
@@ -504,10 +572,26 @@ public static partial class Gen5MslTranslator
                 source.AppendLine("    sharpemu_out.sharpemu_point_size = 1.0f;");
             }
 
+            if (_meshCullsClipDistances)
+            {
+                // The lane's clip and cull distances, kept off the vertex (FitAmplifiedMeshBudget).
+                source.AppendLine($"    float sharpemu_mesh_clip[{HostClipDistanceCount}] = {{}};");
+            }
+
             // A primitive no lane exported stays culled; a degenerate index triple is how
             // Metal expresses that, since a mesh primitive cannot be dropped in place.
             source.AppendLine("    uint3 sharpemu_mesh_prim = uint3(0u);");
             source.AppendLine("    bool sharpemu_mesh_culled = true;");
+            if (_meshCullsNullPositions)
+            {
+                // Which vertices exported a zero position, for the epilogue's primitives to test.
+                source.AppendLine($"    threadgroup bool sharpemu_mesh_vertex_null[{mesh.MaxVertices}];");
+            }
+            if (_meshCullsClipDistances)
+            {
+                // Per vertex, the planes it lies behind (bit per distance), for the epilogue's primitives to test.
+                source.AppendLine($"    threadgroup uint sharpemu_mesh_vertex_clip_out[{mesh.MaxVertices}];");
+            }
             if (MeshWritesPrimitiveOutputs)
             {
                 // This lane's exported layer and viewport index, and every vertex's copy
@@ -915,10 +999,10 @@ public static partial class Gen5MslTranslator
             source.AppendLine("            }");
             if (MaxDispatcherSteps > 0)
             {
-                source.AppendLine($"            if (++steps >= {MaxDispatcherSteps}u)");
+                source.AppendLine($"            if ({StepCapCondition("steps", MaxDispatcherSteps)})");
                 source.AppendLine("            {");
                 source.AppendLine("                active = false;");
-                source.AppendLine($"                {StepCapReportCode}");
+                source.AppendLine($"                {StepCapReportFor("steps", MaxDispatcherSteps)}");
                 source.AppendLine("            }");
             }
 
@@ -978,6 +1062,40 @@ public static partial class Gen5MslTranslator
         private void EmitMeshEpilogue(StringBuilder source)
         {
             var mesh = Mesh;
+            if (_meshCullsNullPositions)
+            {
+                // A zero position has an undefined perspective divide: its primitives collapse, as the guest's
+                // clipping-error cull does (the vertex stage's zero-position plane, EmitInvalidPositionDistance).
+                source.AppendLine($"    if (sharpemu_tg_index < {mesh.MaxVertices}u)");
+                source.AppendLine("    {");
+                source.AppendLine(
+                    "        sharpemu_mesh_vertex_null[sharpemu_tg_index] = all(sharpemu_out.sharpemu_position == float4(0.0f));");
+                source.AppendLine("    }");
+                source.AppendLine();
+            }
+
+            if (_meshCullsClipDistances)
+            {
+                // The distances are final once the guest code has run: the fixed-function planes from the guest's
+                // position, then which planes this vertex lies behind.
+                source.AppendLine($"    if (sharpemu_tg_index < {mesh.MaxVertices}u)");
+                source.AppendLine("    {");
+                foreach (var statement in HostPlaneStatements("sharpemu_out.sharpemu_position", "sharpemu_out"))
+                {
+                    source.AppendLine($"        {statement}");
+                }
+
+                source.AppendLine("        uint sharpemu_clip_out = 0u;");
+                for (var plane = 0u; plane < HostClipDistanceCount; plane++)
+                {
+                    source.AppendLine($"        sharpemu_clip_out |= sharpemu_mesh_clip[{plane}] < 0.0f ? {1u << (int)plane}u : 0u;");
+                }
+
+                source.AppendLine("        sharpemu_mesh_vertex_clip_out[sharpemu_tg_index] = sharpemu_clip_out;");
+                source.AppendLine("    }");
+                source.AppendLine();
+            }
+
             if (MeshHasPrimitiveData)
             {
                 source.AppendLine($"    if (sharpemu_tg_index < {mesh.MaxVertices}u)");
@@ -1034,7 +1152,9 @@ public static partial class Gen5MslTranslator
             // A partial POS0 export keeps the components already written, so the position
             // reaches Metal's clip space once, when it is final; the plane distances are
             // taken from the guest's position first.
-            foreach (var statement in HostPlaneStatements("sharpemu_out.sharpemu_position", "sharpemu_out"))
+            foreach (var statement in _meshCullsClipDistances
+                ? Enumerable.Empty<string>()
+                : HostPlaneStatements("sharpemu_out.sharpemu_position", "sharpemu_out"))
             {
                 source.AppendLine($"        {statement}");
             }
@@ -1052,8 +1172,28 @@ public static partial class Gen5MslTranslator
 
             // A culled or never-exported primitive becomes degenerate: Metal has no
             // per-primitive discard, and repeating one index rasterizes nothing.
-            source.AppendLine(
-                "        const uint3 indices = sharpemu_mesh_culled ? uint3(0u) : sharpemu_mesh_prim;");
+            var culled = "sharpemu_mesh_culled";
+            var lastVertex = mesh.MaxVertices - 1;
+            if (_meshCullsNullPositions)
+            {
+                source.AppendLine(
+                    $"        const bool sharpemu_null_vertex = sharpemu_mesh_vertex_null[min(sharpemu_mesh_prim.x, {lastVertex}u)] || " +
+                    $"sharpemu_mesh_vertex_null[min(sharpemu_mesh_prim.y, {lastVertex}u)] || " +
+                    $"sharpemu_mesh_vertex_null[min(sharpemu_mesh_prim.z, {lastVertex}u)];");
+                culled += " || sharpemu_null_vertex";
+            }
+
+            if (_meshCullsClipDistances)
+            {
+                // Behind one plane at every vertex: the hardware would clip the primitive away whole.
+                source.AppendLine(
+                    $"        const bool sharpemu_clipped_away = (sharpemu_mesh_vertex_clip_out[min(sharpemu_mesh_prim.x, {lastVertex}u)] & " +
+                    $"sharpemu_mesh_vertex_clip_out[min(sharpemu_mesh_prim.y, {lastVertex}u)] & " +
+                    $"sharpemu_mesh_vertex_clip_out[min(sharpemu_mesh_prim.z, {lastVertex}u)]) != 0u;");
+                culled += " || sharpemu_clipped_away";
+            }
+
+            source.AppendLine($"        const uint3 indices = {culled} ? uint3(0u) : sharpemu_mesh_prim;");
             var perPrimitive = Math.Max(mesh.VerticesPerPrimitive, 1u);
             source.AppendLine($"        const uint base = sharpemu_tg_index * {perPrimitive}u;");
             for (var component = 0u; component < perPrimitive; component++)
@@ -1162,9 +1302,9 @@ public static partial class Gen5MslTranslator
             }
             else if (export.Target >= Gen5NggExports.FirstParameterTarget &&
                      export.Target < Gen5NggExports.FirstParameterTarget + Gen5NggExports.ParameterTargetCount &&
-                     _vertexOutputs.Contains(export.Target - Gen5NggExports.FirstParameterTarget))
+                     ParameterExportField(export.Target - Gen5NggExports.FirstParameterTarget) is { } parameter)
             {
-                field = $"sharpemu_out.param{export.Target - Gen5NggExports.FirstParameterTarget}";
+                field = parameter;
             }
             else
             {

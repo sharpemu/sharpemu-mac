@@ -231,7 +231,13 @@ internal sealed partial class MetalRenderHost
             _bindlessDescriptors += count;
         }
 
-        BindlessResidency?.PruneIfDue(BindlessResidencyTables, SubmissionSerial, CompletedSerial);
+        // Not while the heap's texture list waits to be rebuilt (BindBindlessHeap): a texture its elements name now could be
+        // missing from the list and leave the set under them.
+        if (!_heapTexturesChanged && BindlessResidency is { } residency && residency.PruneDue)
+        {
+            RefreshHeapTextureList();
+            residency.PruneIfDue(BindlessResidencyTables, SubmissionSerial, CompletedSerial);
+        }
         _bindlessResolveTicks += Stopwatch.GetTimestamp() - started;
     }
 
@@ -620,14 +626,20 @@ internal sealed partial class MetalRenderHost
         // Each member is retained here until it leaves the set, whatever the set itself keeps.
         private readonly HashSet<nint> _members = [];
         // Members no table names any more, with the serial they were last possibly read by; they leave
-        // the set once that submission has completed.
-        private readonly List<(nint Texture, ulong Serial)> _leaving = [];
+        // the set once that submission has completed. Keyed by texture: Add takes one off for every heap texture it
+        // is handed, which a list made quadratic.
+        private readonly Dictionary<nint, ulong> _leaving = new();
         private bool _dirty;
         private long _lastPrune = Stopwatch.GetTimestamp();
 
         private BindlessTextureResidency(nint set) => _set = set;
 
         public int Count => _members.Count;
+
+        public bool Holds(nint texture) => _members.Contains(texture);
+
+        /// <summary>The next <see cref="PruneIfDue"/> prunes (its interval has passed).</summary>
+        public bool PruneDue => Stopwatch.GetTimestamp() - _lastPrune >= PruneIntervalTicks;
 
         public static BindlessTextureResidency? TryCreate(nint device, nint queue)
         {
@@ -666,8 +678,22 @@ internal sealed partial class MetalRenderHost
 
         public void Add(nint texture)
         {
-            if (texture == 0 || !_members.Add(texture))
+            if (texture == 0)
             {
+                return;
+            }
+
+            if (!_members.Add(texture))
+            {
+                // Named again while it was leaving: it stays. A leaving member is still in the set, so Add alone would
+                // change nothing, and the next prune would take it out under the tables that name it now - a GPU page
+                // fault on the next read through them (one title's heap lighting at scene changes, where
+                // records leave and come back within a prune interval).
+                if (_leaving.Count != 0)
+                {
+                    _leaving.Remove(texture);
+                }
+
                 return;
             }
 
@@ -698,23 +724,7 @@ internal sealed partial class MetalRenderHost
             }
 
             _lastPrune = now;
-            for (var index = _leaving.Count - 1; index >= 0; index--)
-            {
-                var (texture, lastSerial) = _leaving[index];
-                if (lastSerial > completed)
-                {
-                    continue;
-                }
-
-                _leaving.RemoveAt(index);
-                if (_members.Remove(texture))
-                {
-                    MetalNative.SendVoid(_set, SelRemoveAllocation, texture);
-                    MetalNative.SendVoid(texture, SelReleaseObject);
-                    _dirty = true;
-                }
-            }
-
+            // What the tables name now, first: a leaving member they name again stays (Add also takes it off the list).
             var named = new HashSet<nint>();
             foreach (var table in tables)
             {
@@ -724,12 +734,37 @@ internal sealed partial class MetalRenderHost
                 }
             }
 
-            var alreadyLeaving = _leaving.Select(static leaving => leaving.Texture).ToHashSet();
+            List<nint>? gone = null;
+            foreach (var (texture, lastSerial) in _leaving)
+            {
+                if (named.Contains(texture) || lastSerial <= completed)
+                {
+                    (gone ??= []).Add(texture);
+                }
+            }
+
+            foreach (var texture in gone ?? [])
+            {
+                var lastSerial = _leaving[texture];
+                _leaving.Remove(texture);
+                if (named.Contains(texture) || lastSerial > completed)
+                {
+                    continue;
+                }
+
+                if (_members.Remove(texture))
+                {
+                    MetalNative.SendVoid(_set, SelRemoveAllocation, texture);
+                    MetalNative.SendVoid(texture, SelReleaseObject);
+                    _dirty = true;
+                }
+            }
+
             foreach (var member in _members)
             {
-                if (!named.Contains(member) && !alreadyLeaving.Contains(member))
+                if (!named.Contains(member))
                 {
-                    _leaving.Add((member, serial));
+                    _leaving.TryAdd(member, serial);
                 }
             }
 

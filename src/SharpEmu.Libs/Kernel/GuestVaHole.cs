@@ -128,14 +128,23 @@ internal static class GuestVaHole
 
     private static bool Contains(ulong address) => address >= Start && address < End;
 
+    // The top of the PS5 user range. Titles reserve fixed ranges just below it, and a kernel-chosen placement
+    // above it would not fit the 40-bit address fields of GPU descriptors.
+    public const ulong UserRangeEnd = 0xFC_0000_0000UL;
+
     // The shadow is where the window's addresses end up; searches stay out of it.
-    public static bool OverlapsShadow(ulong address, ulong length)
-    {
-        var shadowStart = unchecked(Start + Shift);
-        var shadowEnd = unchecked(End + Shift);
-        return length != 0 && shadowStart < shadowEnd && address < shadowEnd &&
-            (address > ulong.MaxValue - length || address + length > shadowStart);
-    }
+    public static bool OverlapsShadow(ulong address, ulong length) =>
+        OverlapsRange(address, length, unchecked(Start + Shift), unchecked(End + Shift));
+
+    // What kernel-chosen searches avoid while there is room elsewhere: the shadow, and below it the AMM and
+    // multimap areas, which the AMPR library reserves (fixed) at a title's first AMM call.
+    public static ulong SearchExclusionStart => Math.Min(SharpEmu.Libs.Ampr.AmprExports.AmmAreaStart, unchecked(Start + Shift));
+
+    public static bool OverlapsSearchExclusion(ulong address, ulong length) =>
+        OverlapsRange(address, length, SearchExclusionStart, unchecked(End + Shift));
+
+    private static bool OverlapsRange(ulong address, ulong length, ulong start, ulong end) =>
+        length != 0 && start < end && address < end && (address > ulong.MaxValue - length || address + length > start);
 
     // A single guest address inside the window and where the kernel really keeps it. An address of a local on a
     // stack in the window names the stack's twin (GuestAddressWindow); the kernel knows it by its guest address.
@@ -202,7 +211,8 @@ internal static class GuestVaHole
     }
 
     // Moves a kernel-chosen search start past the window when the range would touch it, and past the
-    // shadow of the window too unless the caller is out of other room (avoidShadow false).
+    // search exclusion (AMM areas and the window's shadow) too unless the caller is out of other room
+    // (avoidShadow false). A result at or above UserRangeEnd means no room below it.
     public static ulong SkipForSearch(ulong desired, ulong length, bool avoidShadow = true)
     {
         // Each step only moves forward over a finite span, so this ends.
@@ -213,7 +223,7 @@ internal static class GuestVaHole
                 ((desired < SearchEnd && (desired > ulong.MaxValue - length || desired + length > Start)) ||
                  (desired < End && !GuestAddressWindow.IsContiguous(desired, length))))
                 desired = SearchEnd;
-            else if (avoidShadow && Relocates && OverlapsShadow(desired, length))
+            else if (avoidShadow && Relocates && OverlapsSearchExclusion(desired, length))
                 desired = unchecked(End + Shift);
             else
                 return desired;

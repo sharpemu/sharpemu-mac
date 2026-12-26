@@ -21,9 +21,18 @@ internal static class MetalDeviceAddressIndex
     internal const int MinGranuleShift = 12; // 4096 pages of 16 KiB = 64 MiB
     internal const int MaxGranules = 8192;
 
+    // SHARPEMU_METAL_V2_DA_INDEX_GRANULES=<n> (up to MaxConfiguredGranules): how many granules the index may have. The
+    // shader reads the granule size from the index, so no shader changes. More granules leave fewer entries to search in
+    // each, and make every submission's copy of the table that much larger (8 bytes a granule).
+    internal const int MaxConfiguredGranules = 1 << 18;
+
+    internal static int ConfiguredGranules { get; } =
+        int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DA_INDEX_GRANULES"), out var granules)
+            ? Math.Clamp(granules, 1, MaxConfiguredGranules) : MaxGranules;
+
     /// <summary>Builds the index for entries sorted by first page, or an empty array when
     /// there are none.</summary>
-    internal static uint[] Build(IReadOnlyList<(ulong FirstPage, ulong PageCount, ulong Base)> entries)
+    internal static uint[] Build(IReadOnlyList<(ulong FirstPage, ulong PageCount, ulong Base)> entries, int maxGranules = MaxGranules)
     {
         if (entries.Count == 0)
         {
@@ -32,8 +41,9 @@ internal static class MetalDeviceAddressIndex
 
         var firstPage = entries[0].FirstPage;
         var lastPage = entries[^1].FirstPage;
-        var shift = MinGranuleShift;
-        while (((lastPage >> shift) - (firstPage >> shift) + 1) > MaxGranules)
+        // A finer index than the default one may also have smaller granules.
+        var shift = maxGranules > MaxGranules ? 0 : MinGranuleShift;
+        while (((lastPage >> shift) - (firstPage >> shift) + 1) > (ulong)maxGranules)
         {
             shift++;
         }
@@ -68,6 +78,38 @@ internal static class MetalDeviceAddressIndex
         }
 
         return words;
+    }
+
+    /// <summary>
+    /// What a lookup of each page costs through an index of at most <paramref name="maxGranules"/> granules: the entries it
+    /// has to choose from, and the entries the shader's search reads for that, each a load that waits for the one before.
+    /// </summary>
+    internal static string DescribeWalks(
+        IReadOnlyList<(ulong FirstPage, ulong PageCount, ulong Base)> entries, IReadOnlyCollection<ulong> pages, int maxGranules)
+    {
+        var index = Build(entries, maxGranules);
+        if (index.Length == 0 || pages.Count == 0)
+        {
+            return "none";
+        }
+
+        var steps = new List<int>(pages.Count);
+        var widths = new List<uint>(pages.Count);
+        foreach (var page in pages)
+        {
+            var granule = (page >> (int)index[0]) - (((ulong)index[3] << 32) | index[2]);
+            var width = granule < index[1]
+                ? index[HeaderDwords + ((int)granule * 2) + 1] - index[HeaderDwords + ((int)granule * 2)] : (uint)entries.Count;
+            widths.Add(width);
+            steps.Add(width == 0 ? 0 : BitOperations.Log2(width) + 1);
+        }
+
+        steps.Sort();
+        widths.Sort();
+        return string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"(granules={index[1]} granule_pages={1UL << (int)index[0]} index_kb={index.Length * sizeof(uint) / 1024} " +
+            $"steps_mean={steps.Average():F1} steps_p90={steps[steps.Count * 9 / 10]} steps_max={steps[^1]} " +
+            $"entries_p50={widths[widths.Count / 2]} entries_p90={widths[widths.Count * 9 / 10]} entries_max={widths[^1]})");
     }
 
     /// <summary>Reference of what the shader does: the upper bound of <paramref name="page"/>

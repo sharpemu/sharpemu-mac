@@ -1126,6 +1126,7 @@ internal sealed partial class MetalRenderHost
         }
 
         var info = bindings.Program.Resources!.Info;
+        PlanSharedStaging(bindings, info, stage.Resources);
         for (var index = 0; index < bindings.BufferCount; index++)
         {
             BindStageStorageBuffer(bindings, index, info, stage.Resources);
@@ -1210,6 +1211,13 @@ internal sealed partial class MetalRenderHost
             return MissDispatch(ReplayMiss.Serial);
         }
 
+        // A program whose inputs are dumped before each dispatch (MetalRenderHost.DispatchInputDump.cs) is always prepared:
+        // the dump waits for the GPU, which ends the submission the capture belongs to anyway.
+        if (DispatchInputDumpHash != 0 && capture.StageCount == 1 && capture.Stages[0].Bindings.Program.Hash == DispatchInputDumpHash)
+        {
+            return MissDispatch(ReplayMiss.Serial);
+        }
+
         if (!StagesStand(capture, out var miss))
         {
             return MissDispatch(miss);
@@ -1265,10 +1273,7 @@ internal sealed partial class MetalRenderHost
                 bindings.Buffers.AsSpan(0, count).CopyTo(before);
                 bindings.BufferLengths.AsSpan(0, count).CopyTo(lengths);
                 _readOnlyBufferBinds -= captured.ReadCount;
-                for (var index = 0; index < count; index++)
-                {
-                    BindStageStorageBuffer(bindings, index, info, stage.Resources);
-                }
+                BindStorageBuffers(bindings, info, stage.Resources);
 
                 var rebound = false;
                 for (var index = 0; index < count && !rebound; index++)

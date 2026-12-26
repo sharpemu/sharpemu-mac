@@ -732,15 +732,16 @@ internal sealed partial class MaterializationProgram
         }
     }
 
+    // spareSources: an empty list to hand the sources out in, or null for a new one.
     internal bool TryRun(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, int additionalTableWords, out List<DescriptorWords> sources,
-        out uint[] table, out DeviceAddressRange[] ranges, out bool[] activeSources)
+        out uint[] table, out DeviceAddressRange[] ranges, out bool[] activeSources, List<DescriptorWords>? spareSources = null)
     {
         activeSources = plan.ResourceBranches.Count != 0 ? SelectActiveSources(plan, inputs, reuse: null) : [];
         var scratch = _scratch ?? new Scratch();
         _scratch = null;
         try
         {
-            return Run(plan, inputs, additionalTableWords, scratch, activeSources, out sources, out table, out ranges);
+            return Run(plan, inputs, additionalTableWords, scratch, activeSources, spareSources, out sources, out table, out ranges);
         }
         finally
         {
@@ -1155,7 +1156,7 @@ internal sealed partial class MaterializationProgram
     }
 
     private bool Run(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, int additionalTableWords, Scratch scratch, bool[] activeSources,
-        out List<DescriptorWords> sources, out uint[] table, out DeviceAddressRange[] ranges)
+        List<DescriptorWords>? spareSources, out List<DescriptorWords> sources, out uint[] table, out DeviceAddressRange[] ranges)
     {
         sources = null!;
         table = null!;
@@ -1163,7 +1164,7 @@ internal sealed partial class MaterializationProgram
         Evaluate(inputs, scratch);
         var values = scratch.Values;
         var valid = scratch.Valid;
-        var evaluated = new List<DescriptorWords>(_sourceWords.Length);
+        var evaluated = spareSources ?? new List<DescriptorWords>(_sourceWords.Length);
         for (var source = 0; source < _sourceWords.Length; source++)
         {
             var registers = _sourceWords[source];

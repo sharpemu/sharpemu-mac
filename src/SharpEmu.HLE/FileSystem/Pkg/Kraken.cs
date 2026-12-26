@@ -26,6 +26,42 @@ internal static class Kraken
 
     private static readonly uint[] CodePrefixOrg = [0x0, 0x0, 0x2, 0x6, 0xE, 0x1E, 0x3E, 0x7E, 0xFE, 0x1FE, 0x2FE, 0x3FE];
 
+    // The fixed-size tables one Huffman stream or LZ table needs, per thread, cleared before each use so every decode
+    // starts from the zeroed arrays it used to allocate: a block decodes several streams, and these were most of its
+    // garbage. No decode nests another on the same thread.
+    private sealed class Scratch
+    {
+        public readonly uint[] Prefix = new uint[CodePrefixOrg.Length];
+        public readonly byte[] Syms = new byte[1280];
+        public readonly HuffLut Lut = new();
+        public readonly HuffLut Rev = new();
+        public readonly byte[] CodeLen = new byte[512 + 16];
+        public readonly uint[] U32s = new uint[512];
+        public readonly LzTable Table = new();
+        public byte[] Lit = [];
+        public byte[] Cmd = [];
+        public byte[] PackedOffs = [];
+        public byte[] PackedExtra = [];
+        public byte[] PackedLen = [];
+        public int[] Offs = [];
+        public int[] Lens = [];
+    }
+
+    private static T[] Room<T>(ref T[] buffer, int length)
+    {
+        if (buffer.Length < length)
+        {
+            buffer = new T[Math.Max(length, buffer.Length * 2)];
+        }
+
+        return buffer;
+    }
+
+    [ThreadStatic]
+    private static Scratch? _scratch;
+
+    private static Scratch ThreadScratch => _scratch ??= new Scratch();
+
     private static InvalidDataException Malformed() => new("Malformed Kraken data.");
 
     private static uint Shl(uint v, long n) => n is >= 0 and < 32 ? v << (int)n : 0;
@@ -96,21 +132,30 @@ internal static class Kraken
             return;
         }
 
-        var (used, decoded) = DecodeBytes(src, dstLen);
-        if (used != src.Length || decoded.Length != dstLen)
+        var header = ReadBytesHeader(src, dstLen);
+        if (header.DstSize != dstLen)
         {
             throw Malformed();
         }
 
-        decoded.CopyTo(dst.Slice(dstStart, dstLen));
+        var used = DecodeBytesInto(src, header, dst.Slice(dstStart, dstLen));
+        if (used != src.Length)
+        {
+            throw Malformed();
+        }
     }
 
+    // The streams of one LZ chunk, in the thread's scratch buffers: only the first ...Length entries are the chunk's.
     private sealed class LzTable
     {
         public byte[] Lit = [];
+        public int LitLength;
         public byte[] Cmd = [];
+        public int CmdLength;
         public int[] Offs = [];
+        public int OffsLength;
         public int[] Lens = [];
+        public int LensLength;
     }
 
     private static void DecodeChunk(ReadOnlySpan<byte> src, Span<byte> dst, int dstStart, int dstLen, bool withSeed, int literalMode)
@@ -178,13 +223,16 @@ internal static class Kraken
             }
         }
 
-        var table = new LzTable();
-        var (used, lit) = DecodeBytes(Region(src, sp, srcEnd), dstSize);
+        var scratch = ThreadScratch;
+        var table = scratch.Table;
+        var (used, length) = DecodeBytesPooled(Region(src, sp, srcEnd), dstSize, ref scratch.Lit);
         sp += used;
-        table.Lit = lit;
-        (used, var cmd) = DecodeBytes(Region(src, sp, srcEnd), dstSize);
+        table.Lit = scratch.Lit;
+        table.LitLength = length;
+        (used, length) = DecodeBytesPooled(Region(src, sp, srcEnd), dstSize, ref scratch.Cmd);
         sp += used;
-        table.Cmd = cmd;
+        table.Cmd = scratch.Cmd;
+        table.CmdLength = length;
 
         if (srcEnd - sp < 3)
         {
@@ -192,18 +240,18 @@ internal static class Kraken
         }
 
         var offsScaling = 0;
-        byte[] packedExtra = [];
-        byte[] packedOffs;
+        var extraLength = 0;
+        int offsLength;
         if ((src[sp] & 0x80) != 0)
         {
             offsScaling = src[sp] - 127;
             sp++;
-            (used, packedOffs) = DecodeBytes(Region(src, sp, srcEnd), table.Cmd.Length);
+            (used, offsLength) = DecodeBytesPooled(Region(src, sp, srcEnd), table.CmdLength, ref scratch.PackedOffs);
             sp += used;
             if (offsScaling != 1)
             {
-                (used, packedExtra) = DecodeBytes(Region(src, sp, srcEnd), packedOffs.Length);
-                if (packedExtra.Length != packedOffs.Length)
+                (used, extraLength) = DecodeBytesPooled(Region(src, sp, srcEnd), offsLength, ref scratch.PackedExtra);
+                if (extraLength != offsLength)
                 {
                     throw Malformed();
                 }
@@ -213,16 +261,20 @@ internal static class Kraken
         }
         else
         {
-            (used, packedOffs) = DecodeBytes(Region(src, sp, srcEnd), table.Cmd.Length);
+            (used, offsLength) = DecodeBytesPooled(Region(src, sp, srcEnd), table.CmdLength, ref scratch.PackedOffs);
             sp += used;
         }
 
-        (used, var packedLen) = DecodeBytes(Region(src, sp, srcEnd), dstSize >> 2);
+        (used, var lenLength) = DecodeBytesPooled(Region(src, sp, srcEnd), dstSize >> 2, ref scratch.PackedLen);
         sp += used;
 
-        table.Offs = new int[packedOffs.Length];
-        table.Lens = new int[packedLen.Length];
-        var ok = UnpackOffsets(src, sp, srcEnd, excessFlag, excessCount, packedOffs, offsScaling, packedExtra, packedLen, table.Offs, table.Lens);
+        table.Offs = Room(ref scratch.Offs, offsLength);
+        table.OffsLength = offsLength;
+        table.Lens = Room(ref scratch.Lens, lenLength);
+        table.LensLength = lenLength;
+        var ok = UnpackOffsets(src, sp, srcEnd, excessFlag, excessCount, scratch.PackedOffs.AsSpan(0, offsLength), offsScaling,
+            scratch.PackedExtra.AsSpan(0, extraLength), scratch.PackedLen.AsSpan(0, lenLength),
+            table.Offs.AsSpan(0, offsLength), table.Lens.AsSpan(0, lenLength));
         return ok ? table : throw Malformed();
     }
 
@@ -233,12 +285,12 @@ internal static class Kraken
         int bsEnd,
         bool excessFlag,
         int excessCount,
-        byte[] packedOffs,
+        ReadOnlySpan<byte> packedOffs,
         int offsScaling,
-        byte[] packedExtra,
-        byte[] packedLen,
-        int[] offsOut,
-        int[] lenOut)
+        ReadOnlySpan<byte> packedExtra,
+        ReadOnlySpan<byte> packedLen,
+        Span<int> offsOut,
+        Span<int> lenOut)
     {
         if (bsBegin < 0 || bsBegin > bsEnd)
         {
@@ -342,7 +394,8 @@ internal static class Kraken
             }
         }
 
-        var u32s = new uint[512];
+        var u32s = ThreadScratch.U32s;
+        Array.Clear(u32s);
         if (u32Len > 0)
         {
             BitReader ra;
@@ -396,38 +449,40 @@ internal static class Kraken
         return u == u32Len;
     }
 
-    private static int RecentAt(int[] values, int index) => index < values.Length ? values[index] : 0;
+    private static int RecentAt(ReadOnlySpan<int> values, int index) => index < values.Length ? values[index] : 0;
 
     private static bool ProcessType1(LzTable t, Span<byte> dst, int start, int dstEnd)
     {
+        ReadOnlySpan<byte> lit = t.Lit.AsSpan(0, t.LitLength), cmd = t.Cmd.AsSpan(0, t.CmdLength);
+        ReadOnlySpan<int> offs = t.Offs.AsSpan(0, t.OffsLength), lens = t.Lens.AsSpan(0, t.LensLength);
         int cmdI = 0, lenI = 0, litI = 0, offsI = 0;
         var dstPos = start;
         Span<int> recent = [0, 0, 0, -8, -8, -8, 0];
-        while (cmdI < t.Cmd.Length)
+        while (cmdI < cmd.Length)
         {
-            int f = t.Cmd[cmdI++];
+            int f = cmd[cmdI++];
             var litLen = f & 3;
             var offsIndex = f >> 6;
             var matchLen = (f >> 2) & 0xF;
             if (litLen == 3)
             {
-                if (lenI >= t.Lens.Length || t.Lens[lenI] < 0)
+                if (lenI >= lens.Length || lens[lenI] < 0)
                 {
                     return false;
                 }
 
-                litLen = t.Lens[lenI++];
+                litLen = lens[lenI++];
             }
 
-            recent[6] = RecentAt(t.Offs, offsI);
+            recent[6] = RecentAt(offs, offsI);
             if (litLen != 0)
             {
-                if (litI + litLen > t.Lit.Length || dstPos + litLen > dstEnd)
+                if (litI + litLen > lit.Length || dstPos + litLen > dstEnd)
                 {
                     return false;
                 }
 
-                t.Lit.AsSpan(litI, litLen).CopyTo(dst.Slice(dstPos, litLen));
+                lit.Slice(litI, litLen).CopyTo(dst.Slice(dstPos, litLen));
                 dstPos += litLen;
                 litI += litLen;
             }
@@ -452,12 +507,12 @@ internal static class Kraken
             }
             else
             {
-                if (lenI >= t.Lens.Length || t.Lens[lenI] < 0)
+                if (lenI >= lens.Length || lens[lenI] < 0)
                 {
                     return false;
                 }
 
-                actual = 14 + t.Lens[lenI++];
+                actual = 14 + lens[lenI++];
                 if (actual < 0)
                 {
                     return false;
@@ -473,18 +528,18 @@ internal static class Kraken
             dstPos += actual;
         }
 
-        if (offsI != t.Offs.Length || lenI != t.Lens.Length)
+        if (offsI != offs.Length || lenI != lens.Length)
         {
             return false;
         }
 
         var finalLen = dstEnd - dstPos;
-        if (finalLen != t.Lit.Length - litI)
+        if (finalLen != lit.Length - litI)
         {
             return false;
         }
 
-        t.Lit.AsSpan(litI).CopyTo(dst.Slice(dstPos, finalLen));
+        lit[litI..].CopyTo(dst.Slice(dstPos, finalLen));
         return true;
     }
 
@@ -500,35 +555,37 @@ internal static class Kraken
 
     private static bool ProcessType0(LzTable t, Span<byte> dst, int start, int dstEnd)
     {
+        ReadOnlySpan<byte> lit = t.Lit.AsSpan(0, t.LitLength), cmd = t.Cmd.AsSpan(0, t.CmdLength);
+        ReadOnlySpan<int> offs = t.Offs.AsSpan(0, t.OffsLength), lens = t.Lens.AsSpan(0, t.LensLength);
         int cmdI = 0, lenI = 0, litI = 0, offsI = 0;
         var dstPos = start;
         Span<int> recent = [0, 0, 0, -8, -8, -8, 0];
         var lastOffset = -8;
-        while (cmdI < t.Cmd.Length)
+        while (cmdI < cmd.Length)
         {
-            int f = t.Cmd[cmdI++];
+            int f = cmd[cmdI++];
             var litLen = f & 3;
             var offsIndex = f >> 6;
             var matchLen = (f >> 2) & 0xF;
             if (litLen == 3)
             {
-                if (lenI >= t.Lens.Length || t.Lens[lenI] < 0)
+                if (lenI >= lens.Length || lens[lenI] < 0)
                 {
                     return false;
                 }
 
-                litLen = t.Lens[lenI++];
+                litLen = lens[lenI++];
             }
 
-            recent[6] = RecentAt(t.Offs, offsI);
+            recent[6] = RecentAt(offs, offsI);
             if (litLen != 0)
             {
-                if (litI + litLen > t.Lit.Length || dstPos + litLen > dstEnd)
+                if (litI + litLen > lit.Length || dstPos + litLen > dstEnd)
                 {
                     return false;
                 }
 
-                DeltaLiterals(dst, dstPos, t.Lit.AsSpan(litI, litLen), lastOffset);
+                DeltaLiterals(dst, dstPos, lit.Slice(litI, litLen), lastOffset);
                 dstPos += litLen;
                 litI += litLen;
             }
@@ -547,12 +604,12 @@ internal static class Kraken
             }
             else
             {
-                if (lenI >= t.Lens.Length || t.Lens[lenI] < 0)
+                if (lenI >= lens.Length || lens[lenI] < 0)
                 {
                     return false;
                 }
 
-                actual = 14 + t.Lens[lenI++];
+                actual = 14 + lens[lenI++];
                 if (actual < 0)
                 {
                     return false;
@@ -576,14 +633,14 @@ internal static class Kraken
             dstPos += actual;
         }
 
-        if (offsI != t.Offs.Length || lenI != t.Lens.Length)
+        if (offsI != offs.Length || lenI != lens.Length)
         {
             return false;
         }
 
         // The remaining literals fill the block exactly; a short stream would leave stale bytes
         // from the previous block in the reused buffer.
-        var rest = t.Lit.AsSpan(litI);
+        var rest = lit[litI..];
         if (dstPos + rest.Length != dstEnd)
         {
             return false;
@@ -604,6 +661,23 @@ internal static class Kraken
 
     // Decodes one entropy-coded byte array. Returns the bytes consumed from `src` and the output.
     internal static (int Used, byte[] Data) DecodeBytes(ReadOnlySpan<byte> src, int outputCap)
+    {
+        var header = ReadBytesHeader(src, outputCap);
+        var output = new byte[header.DstSize];
+        return (DecodeBytesInto(src, header, output), output);
+    }
+
+    // DecodeBytes into the front of a reused buffer (grown as needed): the bytes consumed and the output's length.
+    private static (int Used, int Length) DecodeBytesPooled(ReadOnlySpan<byte> src, int outputCap, ref byte[] buffer)
+    {
+        var header = ReadBytesHeader(src, outputCap);
+        var output = Room(ref buffer, header.DstSize).AsSpan(0, header.DstSize);
+        return (DecodeBytesInto(src, header, output), header.DstSize);
+    }
+
+    private readonly record struct BytesHeader(int ChunkType, int HeaderSize, int SrcSize, int DstSize);
+
+    private static BytesHeader ReadBytesHeader(ReadOnlySpan<byte> src, int outputCap)
     {
         if (src.Length < 2)
         {
@@ -640,7 +714,7 @@ internal static class Kraken
                 throw Malformed();
             }
 
-            return (sp + size, src.Slice(sp, size).ToArray());
+            return new BytesHeader(0, sp, size, size);
         }
 
         int srcSize, dstSize, headerSize;
@@ -679,34 +753,51 @@ internal static class Kraken
             throw Malformed();
         }
 
-        var output = new byte[dstSize];
-        switch (chunkType)
+        return new BytesHeader(chunkType, headerSize, srcSize, dstSize);
+    }
+
+    // Decodes the array the header describes into output (exactly DstSize bytes, every one written); the bytes consumed.
+    private static int DecodeBytesInto(ReadOnlySpan<byte> src, in BytesHeader header, Span<byte> output)
+    {
+        switch (header.ChunkType)
         {
+            case 0:
+                src.Slice(header.HeaderSize, header.SrcSize).CopyTo(output);
+                break;
             case 2:
             case 4:
-                if (!DecodeHuff(src.Slice(headerSize, srcSize), output, chunkType >> 1))
+                if (!DecodeHuff(src.Slice(header.HeaderSize, header.SrcSize), output, header.ChunkType >> 1))
                 {
                     throw Malformed();
                 }
 
                 break;
             default:
-                throw new InvalidDataException($"Unsupported Kraken entropy type {chunkType}.");
+                throw new InvalidDataException($"Unsupported Kraken entropy type {header.ChunkType}.");
         }
 
-        return (headerSize + srcSize, output);
+        return header.HeaderSize + header.SrcSize;
     }
 
     private sealed class HuffLut
     {
         public readonly byte[] Bits2Len = new byte[2048 + 16];
         public readonly byte[] Bits2Sym = new byte[2048 + 16];
+
+        public void Clear()
+        {
+            Array.Clear(Bits2Len);
+            Array.Clear(Bits2Sym);
+        }
     }
 
-    private static bool DecodeHuff(ReadOnlySpan<byte> src, byte[] output, int typeDiv)
+    private static bool DecodeHuff(ReadOnlySpan<byte> src, Span<byte> output, int typeDiv)
     {
-        var prefix = (uint[])CodePrefixOrg.Clone();
-        var syms = new byte[1280];
+        var scratch = ThreadScratch;
+        var prefix = scratch.Prefix;
+        CodePrefixOrg.CopyTo(prefix, 0);
+        var syms = scratch.Syms;
+        Array.Clear(syms);
         var bits = BitReader.Forward(src, 0, src.Length);
         int numSyms;
         if (bits.ReadBitNoRefill() == 0)
@@ -731,7 +822,7 @@ internal static class Kraken
         long spLong = bits.P - adj;
         if (numSyms == 1)
         {
-            Array.Fill(output, syms[0]);
+            output.Fill(syms[0]);
             return true;
         }
 
@@ -741,13 +832,15 @@ internal static class Kraken
         }
 
         var sp = (int)spLong;
-        var lut = new HuffLut();
+        var lut = scratch.Lut;
+        lut.Clear();
         if (!HuffMakeLut(prefix, lut, syms))
         {
             return false;
         }
 
-        var rev = new HuffLut();
+        var rev = scratch.Rev;
+        rev.Clear();
         for (var i = 0; i < 2048; i++)
         {
             var r = Reverse11((uint)i);
@@ -984,7 +1077,8 @@ internal static class Kraken
         var forcedBits = (int)bits.ReadBitsNoRefill(2);
         var numSymbols = (int)bits.ReadBitsNoRefill(8) + 1;
         var fluff = bits.ReadFluff(numSymbols);
-        var codeLen = new byte[512 + 16];
+        var codeLen = ThreadScratch.CodeLen;
+        Array.Clear(codeLen);
         var adj = (24 - bits.BitPos + 7) >> 3;
         var br2 = new BitReader2 { P = bits.P - adj, PEnd = bits.Bound, BitPos = (bits.BitPos - 24) & 7 };
         if (!DecodeGolombRiceLengths(bits.B, codeLen, numSymbols + fluff, ref br2))
@@ -1334,7 +1428,7 @@ internal static class Kraken
 
     private static bool DecodeBytesCore(
         ReadOnlySpan<byte> src,
-        byte[] output,
+        Span<byte> output,
         int outOff,
         int outEnd,
         int srcOff,

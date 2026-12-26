@@ -75,6 +75,10 @@ public interface IGuestGpuBackend
 
     void HideSplashScreen();
 
+    /// <summary>Whether <see cref="HideSplashScreen"/> would hold its caller now (a shader prewarm keeps the guest at its
+    /// splash screen until it finishes).</summary>
+    bool HoldsAtSplashScreen => false;
+
     /// <summary>Presents one CPU-produced BGRA frame.</summary>
     void Submit(byte[] bgraFrame, uint width, uint height);
 

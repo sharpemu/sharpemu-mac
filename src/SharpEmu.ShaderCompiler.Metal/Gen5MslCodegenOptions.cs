@@ -244,6 +244,24 @@ public sealed record Gen5MslCodegenOptions(
     /// (Gen5LaneObservationAnalysis exactLanes). SHARPEMU_MSL_UNOBSERVED_EXACT=0 keeps the previous analysis.</summary>
     public bool ExactLaneUnobservedWrites { get; init; } = true;
 
+    /// <summary>The exact unobserved-write analysis keeps track of the lanes a restore of EXEC wakes where it lost them
+    /// before, so large shaders drop the guards smaller ones already did (Gen5LaneObservationAnalysis spilledMasks).
+    /// In every wave size: V_MOVRELS_B32 is a read of the registers M0 can reach, or of all of them, instead of a reason
+    /// to give up on the program; EXEC made of two saved masks wakes lanes of the first (the end of a waterfall loop);
+    /// and a whole-wave section passes on what a saved mask bounds, with the value a reduction takes from the lanes that
+    /// were on. In a 32-lane guest wave: a saved EXEC is followed through the VGPR lane it is parked in, a mask is one
+    /// SGPR, so a compare into VCC_LO leaves the EXEC saved in VCC_HI alone, and V_READFIRSTLANE_B32 reads a running lane
+    /// where EXEC is known not to be zero (Gen5ExecNonZeroAnalysis).
+    /// SHARPEMU_MSL_UNOBSERVED_SPILLED=0 keeps the previous analysis.</summary>
+    public bool SpilledMaskUnobservedWrites { get; init; } = true;
+
+    /// <summary><see cref="BoundedRelativeMoves"/> also bounds an index that vector code selects among constants: the
+    /// lowest set bit of a mask built with V_CNDMASK_B32 and V_OR_B32, scaled with V_LSHL_ADD_U32, which is how
+    /// compilers pick a shadow cascade (Gen5MoveRelativeOffsets selects). The move then chooses among the few registers
+    /// of those records; unbounded it is a switch over every register the program names, which keeps all of them alive up
+    /// to it. SHARPEMU_MSL_MOVREL_SELECTS=0 leaves such a move unbounded.</summary>
+    public bool SelectedRelativeMoves { get; init; } = true;
+
     /// <summary>The unobserved-write elision for every stage but multi-wave mesh shaders.
     /// The analysis follows lanes, not simdgroups: a value an inactive lane never reads
     /// back after EXEC widens is dead in that lane whether the guest wave is one Apple
@@ -331,6 +349,28 @@ public sealed record Gen5MslCodegenOptions(
     /// multi-wave compute group as simdgroup waves.</summary>
     public bool BridgeComputeWaves { get; init; } = true;
 
+    /// <summary>With <see cref="BridgeComputeWaves"/>, a multi-wave group whose LDS takes the whole threadgroup memory
+    /// is bridged anyway, its waves' slots and pair counters in the top dwords of the LDS allocation (as a one-wave
+    /// group's slots are). Kept as simdgroup waves instead, its halves cannot combine: one title's list builder
+    /// 0x9EDE70E7901E2979 (128 threads, 32 KB LDS) read its total from lane 31 instead of 63, and the passes walking
+    /// its lists ran to the step cap. SHARPEMU_MSL_ALIAS_BRIDGE_LDS=0 keeps such groups as simdgroup waves.</summary>
+    public bool AliasComputeBridgeIntoLds { get; init; } = true;
+
+    /// <summary>With <see cref="AliasComputeBridgeIntoLds"/>, the bridge of such a group lives in a slot of a device pool
+    /// (the pair_locks table) instead of the top dwords of its LDS: the guest owns all 32 KB, and a wave that stores
+    /// there while other waves still exchange overwrote their slots and pair counters. One title's 0xE23B9FE882B3462A
+    /// (1024 threads, 32 KB) stores 32 bytes per thread after a loop whose exit is a bridged ballot; its last wave's
+    /// stores landed on every wave's pair counter, and the waves still looping ran 20 s until the step cap, the GPU
+    /// watchdog killed the command buffers and macOS stopped taking the process's work. SHARPEMU_MSL_DEVICE_BRIDGE=0
+    /// aliases the LDS again.</summary>
+    public bool DeviceComputeBridge { get; init; } = true;
+
+    /// <summary>A returning DS_ADD/DS_SUB on shared LDS gives each lane what lane order on the hardware gives it (the
+    /// word plus the operands of the lanes below it on the same word), which a program may rank by: one title's radix-sort
+    /// scatter 0xE1AA279EB25996FA did, and Metal's own order within a simdgroup made the sort unstable.
+    /// SHARPEMU_MSL_LDS_ATOMIC_ORDER=0 issues the plain atomic per lane.</summary>
+    public bool LaneOrderedLdsAtomics { get; init; } = true;
+
     /// <summary>With <see cref="BridgeComputeWaves"/>, bridge every such group (GTA V's BVH-build
     /// radix sort needs its whole waves for row shifts, an EXEC of lanes 32..63 and LDS totals)
     /// rather than only a program that reads a lane 32..63 by number (Ghost of Tsushima's light
@@ -341,6 +381,23 @@ public sealed record Gen5MslCodegenOptions(
     /// its waves were run as wave32 halves (Gen5MslTranslator.WholeWaves.cs).
     /// SHARPEMU_MSL_MULTIWAVE64_BY_NEED=0 bridges every such group.</summary>
     public bool MultiWaveComputeByNeed { get; init; } = true;
+
+    /// <summary>A lane mask written to an SGPR pair by a wave64 program clears the high register of the pair where the
+    /// wave has only 32 lanes on the host, as a write to VCC or EXEC does, and EXEC_HI stays clear in a compute wave run
+    /// as 32-wide halves (Gen5MslTranslator's MaskIsOneRegister and RunsAsHalfWaves).
+    /// SHARPEMU_MSL_MASK_PAIRS=0 leaves the high register as it was.</summary>
+    public bool LaneMaskPairs { get; init; } = true;
+
+    /// <summary>With <see cref="BridgeComputeWaves"/>, bridge also a multi-wave group a dispatch by thread count can end
+    /// inside, its launched waves running whole (Gen5MslTranslator's BridgesPartialGroup).
+    /// SHARPEMU_MSL_BRIDGE_PARTIAL_GROUPS=0 keeps such groups as simdgroup waves.</summary>
+    public bool BridgePartialComputeGroups { get; init; } = true;
+
+    /// <summary>IMAGE_BVH_INTERSECT_RAY's box nodes on the float unit, each plane corrected to the hardware's rounding
+    /// toward zero, for every ray but axis-parallel ones and those that start on a coordinate plane
+    /// (sharpemu_bvh_float_ray in Templates/bvh_prelude.msl). The same result as the integer planes.
+    /// SHARPEMU_MSL_BVH_FLOAT_BOXES=0 computes every plane with integers.</summary>
+    public bool FloatBvhBoxes { get; init; } = true;
 
     /// <summary>In a bridged multi-wave compute group, meet at a threadgroup barrier for the
     /// exchanges of blocks every wave runs alike, instead of at the wave's pair barrier
@@ -354,7 +411,7 @@ public sealed record Gen5MslCodegenOptions(
 
     /// <summary>An image access over many indirect candidates of one class and form reads its
     /// texture by a runtime element of the class array instead of one case per candidate
-    /// (Gen5MslTranslator.Resources.cs, TryIndexImageCandidates). SHARPEMU_MSL_INDEXED_CANDIDATES=0
+    /// (Gen5MslTranslator.Resources.cs, TryGroupImageCandidates). SHARPEMU_MSL_INDEXED_CANDIDATES=0
     /// keeps the cases.</summary>
     public bool IndexedImageCandidates { get; init; } = true;
 
@@ -446,6 +503,8 @@ public sealed record Gen5MslCodegenOptions(
         LaneExactUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_LANES") != "0",
         NestedMaskUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_NESTED") != "0",
         ExactLaneUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_EXACT") != "0",
+        SelectedRelativeMoves = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MOVREL_SELECTS") != "0",
+        SpilledMaskUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_SPILLED") != "0",
         GeometryOutputCapacity = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GEOMETRY_CAPACITY") == "1",
         PackedFormatLoads = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PACKED_FORMAT_LOADS") != "0",
         FormatLoadComponentBounds = Environment.GetEnvironmentVariable("SHARPEMU_METAL_FORMAT_LOAD_COMPONENT_BOUNDS") != "0",
@@ -465,8 +524,14 @@ public sealed record Gen5MslCodegenOptions(
         DeviceFallbackCalls = Environment.GetEnvironmentVariable("SHARPEMU_MSL_DEVICE_FALLBACK_CALLS") != "0",
         AddressRegions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ADDRESS_REGIONS") != "0",
         BridgeComputeWaves = Environment.GetEnvironmentVariable("SHARPEMU_BRIDGE_COMPUTE_WAVES") != "0",
+        AliasComputeBridgeIntoLds = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ALIAS_BRIDGE_LDS") != "0",
+        DeviceComputeBridge = Environment.GetEnvironmentVariable("SHARPEMU_MSL_DEVICE_BRIDGE") != "0",
+        LaneOrderedLdsAtomics = Environment.GetEnvironmentVariable("SHARPEMU_MSL_LDS_ATOMIC_ORDER") != "0",
         MultiWaveCompute64 = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MULTIWAVE64") != "0",
         MultiWaveComputeByNeed = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MULTIWAVE64_BY_NEED") != "0",
+        LaneMaskPairs = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MASK_PAIRS") != "0",
+        BridgePartialComputeGroups = Environment.GetEnvironmentVariable("SHARPEMU_MSL_BRIDGE_PARTIAL_GROUPS") != "0",
+        FloatBvhBoxes = Environment.GetEnvironmentVariable("SHARPEMU_MSL_BVH_FLOAT_BOXES") != "0",
         GroupUniformBarriers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GROUP_BARRIERS") != "0",
         HalfLocalWaveLoops = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_LOOPS") != "0",
         IndexedImageCandidates = Environment.GetEnvironmentVariable("SHARPEMU_MSL_INDEXED_CANDIDATES") != "0",

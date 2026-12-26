@@ -182,6 +182,8 @@ public sealed partial class GpuCommandInterpreter
     // GL2_DISCARD (13), GL2_INV (14), GL2_WB (15), SEQ (16-17).
     private const uint AcquireGcrKnownMask = 0x3FFFFu;
     private const uint AcquireGcrCacheActionMask = 0x3u | (0xFFu << 4) | (0x7u << 13);
+    private const uint AcquireGcrGl2WriteBack = 1u << 15;
+    private const uint CoherTcWriteBack = 1u << 18;
 
     private static int _unknownAcquireGcrWarnings;
 
@@ -240,6 +242,7 @@ public sealed partial class GpuCommandInterpreter
             _acquireMemoryBarriers.Increment();
             Diagnostics.DispatchRunTally.NoteSync();
             _cpWriteCausal = true;
+            _writeBackSinceLabel |= (gcrControl & AcquireGcrGl2WriteBack) != 0 || (coherControl & CoherTcWriteBack) != 0;
         }
 
         // The barrier (when the acquire has a cache action), then the release, as one host call.

@@ -17,6 +17,8 @@ public sealed class BranchSelectionSeedTests
     [InlineData(1u)]
     public void SuccessfulCleanPredicateSeedsTheLaterCleanTable(uint condition)
     {
+        // It counts reads; the check of every materialization would add its own.
+        using var suspension = MaterializationProgramCheck.Suspend();
         var plan = Extract(Program(ScalarLoad(0, 12, 8),
             Sopc(8, "SCmpEqU32", Gen5Operand.Scalar(8), Operand(1)),
             Branch(12, "SCbranchScc1", 3),

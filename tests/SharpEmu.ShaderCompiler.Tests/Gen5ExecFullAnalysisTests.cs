@@ -283,6 +283,21 @@ public sealed class Gen5ExecFullAnalysisTests
     private uint ReadLane(uint scalar, uint vector, Gen5Operand lane) =>
         Add("VReadlaneB32", Gen5ShaderEncoding.Vop3, [Gen5Operand.Scalar(scalar)], [Gen5Operand.Vector(vector), lane], control: NoModifiers);
 
+    [Theory]
+    [InlineData(107u, true, true)]
+    [InlineData(107u, false, false)]
+    [InlineData(106u, true, false)]
+    public void AFullExecSavedInVccHi_SurvivesACompare_WhenAMaskIsOneRegister(uint saved, bool singleMasks, bool full)
+    {
+        Scalar("SAndSaveexecB32", saved, Gen5Operand.Scalar(20));
+        Add("VCmpLtF32", Gen5ShaderEncoding.Vopc, [], [Gen5Operand.Vector(0), Gen5Operand.Vector(1)]);
+        Scalar("SMovB32", 126, Gen5Operand.Scalar(saved));
+        var after = VectorAdd();
+
+        Assert.Equal(full, Gen5ExecFullAnalysis.Analyze(
+            new Gen5ShaderProgram(0x1000, _program), wave32: true, trackLaneSpills: true, trackWholeWave: true, singleMasks).Contains(after));
+    }
+
     private IReadOnlySet<uint> AnalyzeLaneSpills(bool track) =>
         Gen5ExecFullAnalysis.Analyze(new Gen5ShaderProgram(0x1000, _program), wave32: false, trackLaneSpills: track);
 

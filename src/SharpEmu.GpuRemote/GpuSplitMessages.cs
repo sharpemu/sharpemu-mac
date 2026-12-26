@@ -161,6 +161,9 @@ public enum GpuSplitQuery : uint
 
     /// <summary>B writes what its command stream, worker and compiles are doing to the log; A = 1 when it did.</summary>
     StallReport = 4,
+
+    /// <summary>A = 1 while the backend holds the guest at its splash screen (IGuestGpuBackend.HoldsAtSplashScreen).</summary>
+    SplashHold = 5,
 }
 
 /// <summary>The texts B asks A for (<see cref="GpuRemoteReverseOpcode.QueryString"/>).</summary>
@@ -304,6 +307,9 @@ public struct SubmitCommandStreamMessage
     /// <c>SHARPEMU_TRANSPORT_STATS=1</c> (zero otherwise): B's ring latency (<see cref="TransportStats"/>).
     /// </summary>
     public uint SentClockLow;
+
+    /// <summary>A's guest mapping-table version when the guest submitted (CommandSubmission.RegionVersion).</summary>
+    public long RegionVersion;
 }
 
 /// <summary>One piece of a submission's root buffer, copied at submit; the piece's bytes follow.</summary>
@@ -960,6 +966,15 @@ public struct ReleaseAgcFlipResponse
     public int FlipMode;
     public int Reserved;
     public long FlipArgument;
+}
+
+/// <summary><see cref="GpuRemoteReverseOpcode.MayGpuWriteSince"/>: a guest range and a mapping-table version.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct GpuWriteReachRequest
+{
+    public ulong Address;
+    public ulong Size;
+    public long Version;
 }
 
 [StructLayout(LayoutKind.Sequential)]

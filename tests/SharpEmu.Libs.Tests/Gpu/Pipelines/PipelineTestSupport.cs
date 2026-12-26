@@ -36,6 +36,9 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
 
     public int ImageNormalizations { get; private set; }
 
+    // Null as on a host whose shaders load no data words themselves (DeviceDataLoads).
+    public Func<ulong, bool>? DataWritePending { get; set; }
+
     public uint[] NormalizeImageDescriptor(IShaderFrontend frontend, ReadOnlySpan<uint> words,
         ShaderStage stage, ulong shaderHash, string source)
     {

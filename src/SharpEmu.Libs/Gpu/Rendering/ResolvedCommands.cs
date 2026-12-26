@@ -99,6 +99,9 @@ internal enum ResolvedDrawKind
 
 internal interface IResolvedCommandSink
 {
+    // Whether Record has recorded the command into the host's command buffer when it returns.
+    bool RecordsAtOnce => false;
+
     long NextSequence();
 
     void Record(ResolvedDraw record);

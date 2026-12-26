@@ -751,7 +751,7 @@ public sealed class MslTranslationTests
         // work, so its trip count follows the whole dispatch. Cutting it off early leaves
         // the queue it shares with later dispatches corrupt.
         var persistent = Gen5ComputeFixtures.CompileRequestOrThrow(Gen5ComputeFixtures.PersistentQueueLoop).Source;
-        Assert.Matches(@"if \(\+\+sharpemu_loop_steps_\d+ >= 6400000u\)", persistent);
+        Assert.Matches(@"if \(\+\+sharpemu_loop_steps_\d+ >= 6400000u[ )]", persistent);
 
         // Any other loop that polls keeps the plain cap: one whose wait never ends (GTA V has
         // one) would otherwise hold the queue 64 times as long on every dispatch.
@@ -769,10 +769,10 @@ public sealed class MslTranslationTests
             StoreScalarResourceBase: 8,
             StoreBackingBytes: 256);
         var pollingSource = Gen5ComputeFixtures.CompileRequestOrThrow(polling).Source;
-        Assert.Matches(@"if \(\+\+sharpemu_loop_steps_\d+ >= 100000u\)", pollingSource);
+        Assert.Matches(@"if \(\+\+sharpemu_loop_steps_\d+ >= 100000u[ )]", pollingSource);
 
         var plain = Gen5ComputeFixtures.CompileRequestOrThrow(Gen5ComputeFixtures.Loop).Source;
-        Assert.Matches(@"if \(\+\+sharpemu_loop_steps_\d+ >= 100000u\)", plain);
+        Assert.Matches(@"if \(\+\+sharpemu_loop_steps_\d+ >= 100000u[ )]", plain);
     }
 
     [Fact]

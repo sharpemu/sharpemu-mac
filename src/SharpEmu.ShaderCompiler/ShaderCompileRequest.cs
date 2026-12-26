@@ -563,7 +563,7 @@ public sealed class ShaderCompileRequest
     // carry the three vertex values of each of them; zero leaves the stage as it is.
     public uint MeshPerVertexParameterMask { get; init; }
 
-    // The host interpolants the paired pixel program reads (Gen5Interpolant.Encoded, see
+    // The host interpolants the paired pixel program reads (Gen5Interpolant.EncodedFor, see
     // PixelManualInterpolation): the vertex stage writes each one, its param's channels
     // unpacked as that kind, whenever it exports the param.
     public IReadOnlyList<uint> VertexInterpolants { get; init; } = [];

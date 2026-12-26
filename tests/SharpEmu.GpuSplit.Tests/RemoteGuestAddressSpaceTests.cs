@@ -391,6 +391,28 @@ public sealed unsafe class RemoteGuestAddressSpaceTests : IDisposable
         }
     }
 
+    // The journal the Metal device-address table resolves its changed pages by: the guest process's view log. Without it
+    // every map or unmap of the guest resolved the whole table again.
+    [MacOSFact]
+    public void TheGuestsMapsAndUnmapsAreTheSpacesMappingChanges()
+    {
+        IGuestBackedSpace space = _space;
+        var changes = new List<(ulong Address, ulong Size)>();
+        Assert.False(space.TryCollectMappingChanges(long.MinValue, changes, out var version));
+        Assert.True(space.TryCollectMappingChanges(version, changes, out _));
+        Assert.Empty(changes);
+
+        Assert.True(_guest.Views.Unmap(_guest.Address + SharedGuestMemory.Chunk, SharedGuestMemory.Chunk, out _));
+        Assert.True(space.TryCollectMappingChanges(version, changes, out var unmapped));
+        Assert.True(unmapped > version);
+        Assert.NotEmpty(changes);
+        Assert.Contains(changes, change => change.Address <= _guest.Address + SharedGuestMemory.Chunk &&
+            change.Address + change.Size >= _guest.Address + 2 * SharedGuestMemory.Chunk);
+        Assert.False(_space.TryResolveBackingAlias(_guest.Address + SharedGuestMemory.Chunk, 4, out _));
+        Assert.True(space.TryCollectMappingChanges(unmapped, changes, out _));
+        Assert.Empty(changes);
+    }
+
     [MacOSFact]
     public void AliasesAreMirrorAddressesAndHostViewsReplicaAddresses()
     {

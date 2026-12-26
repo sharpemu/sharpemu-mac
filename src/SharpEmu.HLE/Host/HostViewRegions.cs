@@ -24,28 +24,40 @@ public static class HostViewRegions
     private readonly record struct Region(ulong Start, ulong End, uint State, uint Protection,
         uint[]? PageProtections, ulong PageBase);
     private static readonly List<Region> Regions = new();
-    // The table Replace rebuilds into, kept under Gate like Regions: a fresh one per map
-    // call was a copy of every region, on the large object heap once there are thousands.
-    private static readonly List<Region> Replacement = new();
+    // The pieces Replace splices in, kept under Gate like Regions.
+    private static readonly List<Region> Pieces = new();
+
+    // Regions is sorted by Start and its regions do not overlap, so their Ends ascend too: the first region that
+    // reaches past an address is found by bisection. A title that maps a pool 64 KiB at a time (one title
+    // maps ~1.5 GB of them in its first minute) leaves tens of thousands of committed regions, which never coalesce
+    // since each keeps its own page protections; rebuilding and re-sorting the whole table on every map cost ~0.8 ms
+    // a map there, and a scan from the start on every protection change and query grew with the table.
+    private static int FirstReaching(ulong address)
+    {
+        int low = 0, high = Regions.Count;
+        while (low < high)
+        {
+            var middle = (low + high) >>> 1;
+            if (Regions[middle].End <= address) low = middle + 1;
+            else high = middle;
+        }
+
+        return low;
+    }
 
     /// <summary>Records a new view mapping over <paramref name="address"/>, replacing any it overlaps.</summary>
     public static void Replace(ulong address, ulong size, uint state, uint protection)
     {
         HostMemory.OnMappingChanged();
         var end = RoundPageEnd(address, size);
-        var replacement = Replacement;
-        replacement.Clear();
-        replacement.EnsureCapacity(Regions.Count + 2);
-        foreach (var region in Regions)
-        {
-            if (region.End <= address || region.Start >= end)
-            {
-                replacement.Add(region);
-                continue;
-            }
-            if (region.Start < address) replacement.Add(region with { End = address });
-            if (region.End > end) replacement.Add(region with { Start = end });
-        }
+        // The regions the range overlaps: [first, last).
+        var first = FirstReaching(address);
+        var last = first;
+        while (last < Regions.Count && Regions[last].Start < end) last++;
+
+        var pieces = Pieces;
+        pieces.Clear();
+        if (first < last && Regions[first].Start < address) pieces.Add(Regions[first] with { End = address });
         if (state != HostMemory.MEM_FREE_STATE)
         {
             uint[]? pages = null;
@@ -54,20 +66,43 @@ public static class HostViewRegions
                 pages = new uint[checked((int)((end - address) / (ulong)Environment.SystemPageSize))];
                 Array.Fill(pages, protection);
             }
-            replacement.Add(new Region(address, end, state, protection, pages, address));
+            pieces.Add(new Region(address, end, state, protection, pages, address));
         }
-        replacement.Sort((left, right) => left.Start.CompareTo(right.Start));
-        Regions.Clear();
-        foreach (var region in replacement)
+        if (first < last && Regions[last - 1].End > end) pieces.Add(Regions[last - 1] with { Start = end });
+
+        var inserted = pieces.Count;
+        Regions.RemoveRange(first, last - first);
+        Regions.InsertRange(first, pieces);
+        pieces.Clear();
+
+        // The table was coalesced before, so only the seams of the splice can join: from the region before it to
+        // the region after it. A region without page protections joins the one before it when it continues it with
+        // the same state and protection.
+        var seamEnd = first + inserted;
+        for (var index = Math.Max(first, 1); index <= seamEnd && index < Regions.Count; index++)
         {
-            if (region.PageProtections is null && Regions.Count > 0 && Regions[^1].End == region.Start &&
-                Regions[^1].State == region.State && Regions[^1].Protection == region.Protection)
-                Regions[^1] = Regions[^1] with { End = region.End };
-            else
-                Regions.Add(region);
+            var previous = Regions[index - 1];
+            var region = Regions[index];
+            if (region.PageProtections is null && previous.End == region.Start &&
+                previous.State == region.State && previous.Protection == region.Protection)
+            {
+                Regions[index - 1] = previous with { End = region.End };
+                Regions.RemoveAt(index);
+                index--;
+                seamEnd--;
+            }
         }
-        // The regions live on in Regions; the scratch keeps no page arrays alive.
-        replacement.Clear();
+    }
+
+    /// <summary>Tests: the regions between two addresses, as (start, end, state, protection, has page protections).</summary>
+    internal static List<(ulong Start, ulong End, uint State, uint Protection, bool Pages)> SnapshotForTests(ulong low, ulong high)
+    {
+        lock (Gate)
+        {
+            return Regions.Where(region => region.End > low && region.Start < high)
+                .Select(region => (region.Start, region.End, region.State, region.Protection, region.PageProtections is not null))
+                .ToList();
+        }
     }
 
     /// <summary>Records a protection change over an already mapped range.</summary>
@@ -80,8 +115,9 @@ public static class HostViewRegions
         HostMemory.OnMappingChanged();
         var end = RoundPageEnd(address, size);
         var pageSize = (ulong)Environment.SystemPageSize;
-        foreach (var region in Regions)
+        for (var index = FirstReaching(address); index < Regions.Count; index++)
         {
+            var region = Regions[index];
             if (region.Start >= end) break;
             if (region.End <= address || region.PageProtections is null) continue;
             var startIndex = (int)((Math.Max(address, region.Start) - region.PageBase) / pageSize);
@@ -95,8 +131,9 @@ public static class HostViewRegions
     {
         lock (Gate)
         {
-            foreach (var region in Regions)
+            for (var regionIndex = FirstReaching(address); regionIndex < Regions.Count; regionIndex++)
             {
+                var region = Regions[regionIndex];
                 if (region.Start > address) break;
                 if (address >= region.End) continue;
                 var start = address - address % (ulong)Environment.SystemPageSize;
