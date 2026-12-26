@@ -21,8 +21,6 @@ internal sealed partial class MetalRenderHost
     private static readonly bool RecordTableReachEnabled =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_RECORD_TABLE_REACH") != "0";
 
-    // Gaps between described buffers smaller than this are bridged: the reach stays a few hundred ranges.
-    private const ulong ReachMergeGapBytes = 1UL << 20;
     private const ulong MaxRecordTableBytes = 64UL << 20;
     private const int MaxCachedTables = 32;
 
@@ -44,8 +42,9 @@ internal sealed partial class MetalRenderHost
     private long _reachHits, _reachUnread, _reachBuilds, _reachRefused, _reachWrites;
     private int _reachReports;
 
-    // The buffers of the table a build reads, tens of thousands of them, used again by the next build (worker only).
-    private readonly List<(ulong Start, ulong End)> _describedScratch = [];
+    // The buffers of the table a build reads, tens of thousands of them, joined over gaps of up to a MiB: the reach stays a few
+    // hundred ranges (worker only).
+    private readonly MetalReachBuckets _described = new();
 
     // Dispatches whose device-descriptor tables all evaluated to empty V#s (BindDeviceAddressRanges): no write to note.
     private long _nullTableWriteDispatches;
@@ -141,43 +140,14 @@ internal sealed partial class MetalRenderHost
             return cached.Reach;
         }
 
-        // Every record's V#, sized as DeviceAddressRangePlanner.AddDescriptorRange sizes a table's buffers.
-        var described = _describedScratch;
-        described.Clear();
         var count = (size - fieldEnd) / source.RecordStride + 1;
+        var buffers = 0;
         for (var record = 0UL; record < count; record++)
         {
-            var at = (int)(record * source.RecordStride + (ulong)source.FirstImmediate);
-            var w0 = BinaryPrimitives.ReadUInt32LittleEndian(bytes[at..]);
-            var w1 = BinaryPrimitives.ReadUInt32LittleEndian(bytes[(at + 4)..]);
-            var w2 = BinaryPrimitives.ReadUInt32LittleEndian(bytes[(at + 8)..]);
-            var w3 = BinaryPrimitives.ReadUInt32LittleEndian(bytes[(at + 12)..]);
-            var bufferBase = (w0 | ((ulong)(w1 & 0xFFFF) << 32)) & 0x0000_FFFF_FFFF_FFFFul;
-            var bufferStride = (w1 >> 16) & 0x3FFFu;
-            var records = (ulong)w2;
-            if ((w1 & 0x8000_0000u) != 0 || (w3 & (1u << 23)) != 0)
+            if (TryDescribedBuffer(bytes, source, record, out var start, out var end))
             {
-                records = (records + 63) & ~63ul;
-            }
-
-            var bufferSize = records * Math.Max(bufferStride, 1u);
-            if (bufferBase != 0 && bufferSize != 0 && bufferSize <= 0x0000_FFFF_FFFF_FFFFul - bufferBase + 1)
-            {
-                described.Add((bufferBase, bufferBase + bufferSize));
-            }
-        }
-
-        described.Sort(static (left, right) => left.Start.CompareTo(right.Start));
-        var coarse = new List<(ulong Start, ulong End)>();
-        foreach (var range in described)
-        {
-            if (coarse.Count != 0 && range.Start <= coarse[^1].End + ReachMergeGapBytes)
-            {
-                coarse[^1] = (coarse[^1].Start, Math.Max(coarse[^1].End, range.End));
-            }
-            else
-            {
-                coarse.Add(range);
+                _described.Add(start, end);
+                buffers++;
             }
         }
 
@@ -186,7 +156,7 @@ internal sealed partial class MetalRenderHost
             _recordTableReaches.Clear();
         }
 
-        var reach = new MetalWriteReach(coarse);
+        var reach = new MetalWriteReach(_described.Take());
         // The bytes of the entry this one replaces are the same size (the key names it) and nothing else holds them: a table of
         // some MB is not allocated again each time its records change.
         var held = cached?.Bytes is { } old && old.Length == bytes.Length ? old : new byte[bytes.Length];
@@ -201,20 +171,52 @@ internal sealed partial class MetalRenderHost
         {
             _reachReports++;
             Console.Error.WriteLine(
-                $"[METAL-V2][RECORD-TABLE-REACH] table=0x{address:X}+0x{size:X} records={count} buffers={described.Count} " +
+                $"[METAL-V2][RECORD-TABLE-REACH] table=0x{address:X}+0x{size:X} records={count} buffers={buffers} " +
                 $"ranges={reach.Count} reach_mb={reach.Bytes >> 20}");
             // The shaders look these buffers up in the device-address table: what one lookup walks there now, and what it
             // would with a finer index (SHARPEMU_METAL_V2_DA_INDEX_GRANULES).
-            var pages = described.Select(static range => range.Start >> DeviceAddressPaging.PageBits).ToArray();
+            var pages = new List<ulong>(buffers);
+            for (var record = 0UL; record < count; record++)
+            {
+                if (TryDescribedBuffer(bytes, source, record, out var start, out _))
+                {
+                    pages.Add(start >> DeviceAddressPaging.PageBits);
+                }
+            }
+
             foreach (var granules in (ReadOnlySpan<int>)[MetalDeviceAddressIndex.MaxGranules, 1 << 16, 1 << 18])
             {
                 Console.Error.WriteLine(
-                    $"[METAL-V2][DA-WALK] entries={_deviceAddressTableBuilder.Count} buffers={pages.Length} max_granules={granules} " +
+                    $"[METAL-V2][DA-WALK] entries={_deviceAddressTableBuilder.Count} buffers={pages.Count} max_granules={granules} " +
                     MetalDeviceAddressIndex.DescribeWalks(_deviceAddressTableBuilder.Entries, pages, granules));
             }
         }
 
         return reach;
+    }
+
+    // The buffer one record's V# describes, sized as DeviceAddressRangePlanner.AddDescriptorRange sizes a table's buffers;
+    // false for a null or empty one.
+    private static bool TryDescribedBuffer(ReadOnlySpan<byte> table, RecordTableSource source, ulong record, out ulong start, out ulong end)
+    {
+        var words = table.Slice((int)(record * source.RecordStride + (ulong)source.FirstImmediate), 16);
+        var w1 = BinaryPrimitives.ReadUInt32LittleEndian(words[4..]);
+        start = (BinaryPrimitives.ReadUInt32LittleEndian(words) | ((ulong)(w1 & 0xFFFF) << 32)) & 0x0000_FFFF_FFFF_FFFFul;
+        var records = (ulong)BinaryPrimitives.ReadUInt32LittleEndian(words[8..]);
+        end = 0;
+        if (start == 0 || records == 0)
+        {
+            return false;
+        }
+
+        if ((w1 & 0x8000_0000u) != 0 || (BinaryPrimitives.ReadUInt32LittleEndian(words[12..]) & (1u << 23)) != 0)
+        {
+            records = (records + 63) & ~63ul;
+        }
+
+        var size = records * Math.Max((w1 >> 16) & 0x3FFFu, 1u);
+        end = start + size;
+        return size <= 0x0000_FFFF_FFFF_FFFFul - start + 1;
     }
 
     /// <summary><see cref="NoteUnboundedGuestMemoryWrite"/> for a store that can only land inside <paramref name="reach"/>.</summary>

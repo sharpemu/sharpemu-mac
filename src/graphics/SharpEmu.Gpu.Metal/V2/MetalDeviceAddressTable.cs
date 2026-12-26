@@ -605,7 +605,7 @@ internal sealed class MetalDeviceAddressTable
             Windows.Add(window);
         }
 
-        _index = MetalDeviceAddressIndex.Build(_cut.Entries, MetalDeviceAddressIndex.ConfiguredGranules);
+        _index = MetalDeviceAddressIndex.Build(CollectionsMarshal.AsSpan(_cut.Entries), MetalDeviceAddressIndex.ConfiguredGranules, _index);
     }
 
     // Builds the table whole and compares what both translate. The guest may change a mapping between the two (the GPU
@@ -1012,7 +1012,8 @@ internal sealed class MetalDeviceAddressTableMemo
 
         if (_bytes.Length < span.Length)
         {
-            _bytes = new byte[span.Length];
+            // With room to grow: a title that maps memory all along has the table a little larger every time.
+            _bytes = GC.AllocateUninitializedArray<byte>(span.Length + (span.Length / 4));
         }
 
         span.CopyTo(_bytes);
