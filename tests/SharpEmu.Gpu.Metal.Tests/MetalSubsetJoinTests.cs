@@ -93,6 +93,30 @@ public sealed class MetalSubsetJoinTests
         Assert.True(MetalRenderHost.MovesCoverageSource(parameters, 0x12));
     }
 
+    [Theory]
+    [InlineData(4, 5, 0, 0, false)]
+    [InlineData(17, 5, 0, 0, true)]
+    [InlineData(1, 16, 0, 0, true)]
+    [InlineData(1, 0, 15, 0, true)]
+    [InlineData(1, 0, 0, 18, true)]
+    public void AnEnabledBlendThatReadsTheSecondSourceIsRecognised(
+        byte colorSource, byte colorDestination, byte alphaSource, byte alphaDestination, bool expected)
+    {
+        var parameters = new PipelineStaticParameters { ColorCount = 1, Samples = 1 };
+        parameters.SetSeparateAlphaBlend(0, true);
+        parameters.SetColorSourceBlend(0, colorSource);
+        parameters.SetColorDestinationBlend(0, colorDestination);
+        parameters.SetAlphaSourceBlend(0, alphaSource);
+        parameters.SetAlphaDestinationBlend(0, alphaDestination);
+        Assert.False(MetalRenderHost.BlendsWithSecondSource(parameters));
+
+        parameters.SetBlendEnable(0, true);
+        Assert.Equal(expected, MetalRenderHost.BlendsWithSecondSource(parameters));
+
+        parameters.SetBlendBypass(0, true);
+        Assert.False(MetalRenderHost.BlendsWithSecondSource(parameters));
+    }
+
     [Fact]
     public void ARemapIsPartOfThePipelineKey()
     {

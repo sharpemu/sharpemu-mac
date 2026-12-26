@@ -94,12 +94,18 @@ public sealed unsafe class SplitCrossProcessTests(ITestOutputHelper output)
             // watchdog here; once it is over, the date of its end stands.
             Wait.Until(() => session.SharedState.ReadGpuProgress().Compiles > 0, "the probe's compile as GPU progress");
             Assert.InRange(session.SharedState.ReadGpuProgress().CompilingSince, probed, Stopwatch.GetTimestamp());
+            // Only a wait of at least 50 ms leaves the date of its end (HostCompileStall.Shared's minimumWait), and a quick
+            // probe is here before that.
+            output.WriteLine($"the probe's compile wait has lasted {ProbeWait().TotalMilliseconds:F1} ms");
+            Wait.Until(() => ProbeWait() > TimeSpan.FromMilliseconds(100), "a compile wait long enough to count");
             *guest.Pointer(ProbeStallRelease) = 1;
             Wait.Until(() => side.Notices.Contains((GpuSplitNotice.DisplayRefreshRate, "120")), "the refresh-rate notice");
             Wait.Until(() => session.SharedState.Read() is { Active: 0, LastEnd: not 0 }, "the end of the probe's compile wait");
             Wait.Until(() => session.SharedState.ReadGpuProgress() is { Compiles: 0 } done && done.LastWork > probed, "the end of it as GPU progress");
             Assert.True(session.SharedState.ReadGpuProgress().LastWork <= Stopwatch.GetTimestamp());
             Assert.True(session.Backend.ReportStall());
+
+            TimeSpan ProbeWait() => Stopwatch.GetElapsedTime(session.SharedState.Read().JoinedStart);
 
             // The guest's PSSR capture calls are answered by the GPU process, which keeps the capture.
             Assert.Equal(0, PssrCapture(session, GpuSplitPssrCapture.Request, contextId: 7, frames: 4));

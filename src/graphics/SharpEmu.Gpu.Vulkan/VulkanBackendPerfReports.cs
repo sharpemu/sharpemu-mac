@@ -24,6 +24,7 @@ internal static class VulkanBackendPerfReports
         RenderPhaseProfile.RegisterReportProvider(VulkanVideoPresenter.TakeSliceReport);
         RenderPhaseProfile.RegisterReportProvider(VulkanVideoPresenter.TakeStagePreparationReport);
         RenderPhaseProfile.RegisterReportProvider(ContentUploadArena.TakeReport);
+        RenderPhaseProfile.RegisterReportProvider(MeshIndexGroupCache.TakeReport);
         RenderPhaseProfile.RegisterReportProvider(TakeStreamReport);
         RenderPhaseProfile.RegisterReportProvider(VulkanVideoPresenter.TakeDirectReport);
     }

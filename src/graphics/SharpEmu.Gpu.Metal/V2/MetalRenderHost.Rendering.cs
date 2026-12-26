@@ -2757,7 +2757,7 @@ internal sealed partial class MetalRenderHost
             firstInstance);
     }
 
-    // One NGG subgroup per threadgroup, one instance per grid row. The counts the
+    // One NGG subgroup per threadgroup, and a grid row per instance or per few small ones. The counts the
     // geometry engine would have put in registers travel in the draw-info block the
     // mesh prologue reads.
     private void DrawMesh(
@@ -2789,6 +2789,12 @@ internal sealed partial class MetalRenderHost
             subgroups = meshlets.Count;
         }
 
+        // Small instances share a threadgroup, whose other lanes would only be idle.
+        var instancesPerSubgroup = !PacksMeshInstances || instanceCount < 2 ? 1
+            : useMeshlets ? Gen5MslMeshLaunch.InstancesPerMeshlet(mesh, meshlets.SoleCounts)
+            : Gen5MslMeshLaunch.InstancesPerSubgroup(mesh, input, count);
+        var instanceGroups = Gen5MslMeshLaunch.InstanceGroups(instanceCount, instancesPerSubgroup);
+
         var drawInfo = _guestMemory.Allocate(Gen5MslMeshInfo.DrawInfoByteSize, 256, out var span);
         span.Clear();
         var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(span);
@@ -2802,7 +2808,8 @@ internal sealed partial class MetalRenderHost
             _indexType == Mtl.IndexTypeUInt32 ? 2u : 1u,
             firstIndexOrVertex,
             baseVertex,
-            firstInstance);
+            firstInstance,
+            instancesPerSubgroup);
         if (useMeshlets)
         {
             words[16] = meshlets.Count;
@@ -2837,7 +2844,7 @@ internal sealed partial class MetalRenderHost
 
         if (PassProfileEnabled)
         {
-            PassProfileNoteGroups((ulong)subgroups * instanceCount);
+            PassProfileNoteGroups((ulong)subgroups * instanceGroups);
         }
 
         var entry = _boundGraphicsPipeline!;
@@ -2852,13 +2859,17 @@ internal sealed partial class MetalRenderHost
             MetalNative.SendDrawMesh(
                 _renderEncoder,
                 SelDrawMeshThreadgroups,
-                new MtlSize { Width = subgroups, Height = instanceCount, Depth = 1 },
+                new MtlSize { Width = subgroups, Height = instanceGroups, Depth = 1 },
                 new MtlSize { Width = 1, Height = 1, Depth = 1 },
                 new MtlSize { Width = Math.Max(mesh.ThreadsPerThreadgroup, 1), Height = 1, Depth = 1 });
         }
 
         EndFacePasses(entry, passes);
     }
+
+    // Whether the draw about to be recorded may put several instances in one mesh threadgroup. GE_CNTL can ask for a
+    // break at the end of every instance: the program then takes something of the instance for its whole wave.
+    private bool PacksMeshInstances => SharpEmu.HLE.Diagnostics.LiveSwitches.PackMeshInstances.Value != 0 && !_dynamicState.BreakMeshAtInstance;
 
     private MetalMeshletCache? _meshletCache;
 

@@ -1,9 +1,11 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using SharpEmu.HLE.Diagnostics;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using Xunit;
 using Xunit.Abstractions;
@@ -337,6 +339,70 @@ public sealed class DrawRecipeSceneTests(ITestOutputHelper output) : SceneTestBa
         world.Render();
         Assert.Equal(11, TakeCounters("warm")["plays"]);
         return world;
+    }
+
+    // A draw counts the bindings of its textures that keep statistics (T# MIP_STATS_ENABLE) and marks the title as a user of
+    // the counters, whichever way it is recorded: in full, as a replay of the draw before it, from a recipe, or as a repeat
+    // with another index range.
+    [Theory]
+    [InlineData(DrawRecipes.RecipeMode.Off)]
+    [InlineData(DrawRecipes.RecipeMode.On)]
+    public void EveryDrawCountsTheMipStatisticsOfItsTextures(DrawRecipes.RecipeMode mode)
+    {
+        const uint slot = 0x5A;
+        using var rig = CreateRig();
+        if (rig is null) return;
+        DrawRecipes.Mode = mode;
+        var world = new World(rig) { Kinds = [World.ConstantKind, World.SampleKind, World.SampleKind, World.TableKind] };
+        world.Texture[5] |= 1u << 25;
+        world.Texture[6] = slot;
+        var latch = typeof(MipStatistics).GetField("s_titleUsesCounters", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var (latched, repeat) = (latch.GetValue(null), DrawRepeat.Mode);
+        try
+        {
+            world.Render();
+            world.Render();
+            latch.SetValue(null, 0);
+            _ = TakeBindings();
+            _ = DrawRecipes.TakeReport();
+            world.Render();
+            Assert.Equal(2u * Rounds, TakeBindings());
+            Assert.True(MipStatistics.TitleUsesCounters);
+            var plays = TakeCounters($"{mode}")["plays"];
+            Assert.True(mode == DrawRecipes.RecipeMode.Off ? plays == 0 : plays >= Rounds, $"{plays} plays");
+
+            // Four draws of one register state: the last three write no register between them.
+            DrawRepeat.Mode = DrawRepeat.RepeatMode.On;
+            _ = DrawRepeat.TakeReport();
+            var indices = rig.Memory.Upload<ushort>([0, 1, 2, 3, 4, 5], 256);
+            var pm4 = new ScenePm4();
+            world.State.PixelShader(rig.Program(Sample), [.. world.Texture, .. world.Sampler, 0, 0, 0, 0]);
+            world.State.Emit(pm4);
+            pm4.NumInstances(1);
+            pm4.IndexType(0);
+            for (var draw = 0; draw < 4; draw++)
+            {
+                pm4.DrawIndexed(indices, 6, draw % 2 == 0 ? 6u : 3u);
+            }
+
+            rig.Submit(pm4);
+            Assert.Empty(rig.Fatals);
+            Assert.Equal(4u, TakeBindings());
+            Assert.Contains("repeated=3", DrawRepeat.TakeReport(), StringComparison.Ordinal);
+        }
+        finally
+        {
+            DrawRepeat.Mode = repeat;
+            latch.SetValue(null, latched);
+        }
+
+        // The report a slot's bindings make, 0x10000 samples each; taking it starts a new count.
+        static uint TakeBindings()
+        {
+            var report = new byte[MipStatistics.ReportBytes];
+            Assert.True(MipStatistics.Shared.TryWriteReport(report));
+            return (BitConverter.ToUInt32(report, (int)(MipStatistics.FirstCounterOffset + (slot * 8))) & 0xFFFFFF) >> 16;
+        }
     }
 
     // What takes recipes away or stops them, each once over a warm world: the image stays, the counters name the reason, and

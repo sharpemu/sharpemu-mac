@@ -10,18 +10,21 @@ public static partial class Gen5MslTranslator
         private const string PairLocksExpression = $"{ResourcesName}.{Gen5MslArgumentLayout.PairLocksName}";
         private const string PairStepReportExpression = $"{ResourcesName}.{Gen5MslArgumentLayout.StepReportName}";
 
-        /// <summary>A guest dword-pair atomic (an *_X2 atomic) under the pair's sequence lock
+        /// <summary>A guest dword-pair write (an *_X2 atomic, a GLC STORE_DWORDX2) under the pair's sequence lock
         /// (Templates/pair_atomic_prelude.msl), so a GLC LOAD_DWORDX2 never sees one dword
         /// from before it and one from after. The body runs each dword's 32-bit atomic; it is
         /// emitted inside the branch that took the lock, which is what keeps lanes of one
-        /// SIMD-group that contend for a slot from waiting on each other.</summary>
+        /// SIMD-group that contend for a slot from waiting on each other. A pixel helper lane
+        /// writes nothing, and Metal does not define what its exchange returns: it could try for
+        /// ever, so it counts as done from the start. A store alone does not take the helpers out
+        /// of the entry EXEC (PixelExecExcludesHelpers), and whole-quad mode brings them back.</summary>
         private void EmitPairLocked(string firstWord, Action body)
         {
             _usesPairLocks = true;
             var lockWord = Temp("device atomic_uint*", $"sharpemu_pair_lock({PairLocksExpression}, {firstWord})");
             var sequence = Temp("uint", "0u");
             var tries = Temp("uint", "0u");
-            var done = Temp("bool", "false");
+            var done = Temp("bool", _stage == Gen5MslStage.Pixel ? "simd_is_helper_thread()" : "false");
             Line($"while (!{done})");
             Line("{");
             _indent++;
@@ -78,6 +81,38 @@ public static partial class Gen5MslTranslator
                 : $"{pair} = {pairExpression};");
             StoreVector(destination, $"{pair}.x", guardWithExec);
             StoreVector(destination + 1, $"{pair}.y", guardWithExec);
+        }
+
+        /// <summary>A GLC STORE_DWORDX2 through the device page table, emitted where the caller has decided the lane stores.
+        /// The hardware writes the pair as one access, so a GLC LOAD_DWORDX2 of another workgroup sees all of it or nothing:
+        /// it is written under the pair's lock, as an X2 atomic is. A pair with one dword out of range or unmapped has
+        /// nothing to tear; its other dword is stored alone.</summary>
+        private void EmitDevicePairStore(string firstAddress, string firstInRange, string secondAddress, string secondInRange, uint source)
+        {
+            string[] addresses = [firstAddress, secondAddress];
+            string[] inRange = [firstInRange, secondInRange];
+            var valid = new string[2];
+            var words = new string[2];
+            for (var index = 0; index < 2; index++)
+            {
+                valid[index] = Temp("bool", "false");
+                var resolve = $"sharpemu_resolve_device_address({DeviceArguments}, {addresses[index]}, {valid[index]})";
+                words[index] = Temp("device uint*", inRange[index] == "true" ? resolve : $"{inRange[index]} ? {resolve} : nullptr");
+            }
+
+            string Store(int index) => $"atomic_store_explicit((device atomic_uint*){words[index]}, v[{source + index}], memory_order_relaxed);";
+            Line($"if ({valid[0]} && {valid[1]})");
+            Line("{");
+            _indent++;
+            EmitPairLocked(words[0], () =>
+            {
+                Line(Store(0));
+                Line(Store(1));
+            });
+            _indent--;
+            Line("}");
+            Line($"else if ({valid[0]}) {{ {Store(0)} }}");
+            Line($"else if ({valid[1]}) {{ {Store(1)} }}");
         }
 
         private static string PairLockArguments => $"{PairLocksExpression}, {PairStepReportExpression}";

@@ -69,7 +69,8 @@ internal readonly record struct DynamicStateKey(
     uint ColorCount,
     uint BoundSlots,
     bool FirstColorFound,
-    bool DepthFound);
+    bool DepthFound,
+    bool BreakMeshAtInstance);
 
 internal sealed class KeptPipeline
 {

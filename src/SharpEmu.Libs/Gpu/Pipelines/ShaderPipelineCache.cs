@@ -1656,16 +1656,17 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         bool depthBound) =>
         GetMeshGraphicsPrograms(banks, userConfig, targetExportMapping, pixelActive, depthBound, taskLaunch: false);
 
-    // taskLaunch: an automatic indirect draw launched by the task stage (MeshTaskLaunch).
+    // taskLaunch: an indirect draw launched by the task stage (MeshTaskLaunch).
     public GraphicsPrograms GetMeshGraphicsPrograms(
         RegisterBanks banks,
         UserConfigRegisters userConfig,
         ReadOnlySpan<ColorComponentMap> targetExportMapping,
         bool pixelActive,
         bool depthBound,
-        bool taskLaunch) =>
+        bool taskLaunch,
+        bool taskIndexed = false) =>
         GetMeshGraphicsPrograms(banks.Shader.Vertex, banks.Shader.Pixel, banks.Context.ShaderInterface, banks.Context, userConfig,
-            targetExportMapping, pixelActive, depthBound, taskLaunch);
+            targetExportMapping, pixelActive, depthBound, taskLaunch, taskIndexed);
 
     public GraphicsPrograms GetMeshGraphicsPrograms(
         VertexStageRegisters vertex,
@@ -1676,9 +1677,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ReadOnlySpan<ColorComponentMap> targetExportMapping,
         bool pixelActive,
         bool depthBound,
-        bool taskLaunch = false)
+        bool taskLaunch = false,
+        bool taskIndexed = false)
     {
-        var mesh = PrepareMeshInput(vertex, shaderInterface, context, userConfig, taskLaunch);
+        var mesh = PrepareMeshInput(vertex, shaderInterface, context, userConfig, taskLaunch, taskIndexed);
         if (MeshDrawTrace.Active)
         {
             var group = userConfig.GeometryEngineControl;
@@ -1776,7 +1778,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 (mesh is null || RenderExecutor.IsNggExportPrimitiveShader(context.ShaderStages)),
             rawScratchDwords: RawScratchDwords(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize));
         if (mesh is { Geometry.TaskLaunched: true } && !MeshTaskPayloadFits(mesh.Geometry, vertexSource))
-            mesh = mesh with { Geometry = mesh.Geometry with { TaskLaunched = false } };
+            mesh = mesh with { Geometry = mesh.Geometry with { TaskLaunched = false, TaskIndexed = false } };
         var vertexInfo = tessellated ? new VertexInputInfo { PositionExportControl = shaderInterface.VertexOutputControl }
             : mesh is null ? PrepareVertexInput(vertexSource, shaderInterface, context) : new VertexInputInfo();
         vertexInfo.StartInstanceUserData = mesh is null && !tessellated ? startInstanceUserData : -1;
@@ -1980,8 +1982,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     // draw whose payload does not fit runs without the task launch.
     private bool MeshTaskPayloadFits(GuestGeometryConfiguration geometry, ShaderSource source)
     {
-        // Reserve the task payload's three words rounded up, as in the task launch plan.
-        const uint payloadBytes = 16;
+        var payloadBytes = geometry.TaskIndexed ? 32u : 16u;
         var limit = _host.MeshLimits.MaxPayloadAndSharedMemoryBytes;
         // At most the packed layer/viewport word needs staging (AuxiliaryPositionOutputs.SharedWordsPerVertex).
         var words = geometry.PositionExportControl == 0 ? 0u : 1u;
@@ -1995,7 +1996,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     private MeshDrawConfiguration? PrepareMeshInput(VertexStageRegisters vertex,
         ShaderInterfaceRegisters shaderInterface, ContextRegisters context,
-        UserConfigRegisters userConfig, bool taskLaunch = false)
+        UserConfigRegisters userConfig, bool taskLaunch = false, bool taskIndexed = false)
     {
         var planned = MeshDrawPlanner.Create(vertex, shaderInterface, context, userConfig,
             _host.MeshLimits, _host.MeshSubgroupSize);
@@ -2015,6 +2016,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 ClipSpace = HostViewport(context).ClipSpace,
                 // The payload's fit is checked once the program is read (MeshTaskPayloadFits).
                 TaskLaunched = taskLaunch,
+                TaskIndexed = taskIndexed,
             },
         };
     }
@@ -2138,6 +2140,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     {
         var outputs = _boundOutputs;
         outputs.Clear();
+        var movedAlpha = false;
         var objectIdSlot = ObjectIdOutput.SlotFor(context);
         var objectId = ObjectIdOutput.AddsPrimitiveId(context) ? Gen5PixelObjectId.ObjectIdAndPrimitiveId : Gen5PixelObjectId.ObjectId;
         var location = 0u;
@@ -2167,6 +2170,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             // The high nibble keys the compiled program by the export that feeds the slot.
             outputModes[(int)slot] = (byte)(((uint)kind + 1) | (uint)((exportTarget + 1) << 4));
             outputMappings[(int)slot] = new ColorComponentMap(mapping.Packed);
+            movedAlpha |= NeedsDualSourceAlpha(context, slot, outputMappings[(int)slot]);
             // No EXP target reaches 8 and above, so an unfed slot is declared but never written.
             // The ObjPrimID slot has no export: the program stores its value at entry.
             var isObjectId = slot == objectIdSlot;
@@ -2198,6 +2202,22 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             });
             outputModes[0] = (byte)(((uint)outputs[0].Kind + 1) | 0x10u);
             outputModes[1] = DualSourceOutputMode;
+        }
+
+        // The component swap moved the alpha this blend reads: the program hands it over as the second source.
+        // Dual-source blending allows a single attachment.
+        if (movedAlpha && outputs.Count == 1 && _host.SupportsDualSourceBlend &&
+            outputs[0] is { Kind: Gen5PixelOutputKind.Float, ObjectId: Gen5PixelObjectId.None } single)
+        {
+            outputs[0] = single with { DualSourceAlpha = true };
+            outputModes[(int)single.GuestSlot] |= DualSourceAlphaOutputMode;
+        }
+        else if (movedAlpha && !ShaderCompilerWarnings.WasReported("blend-moved-alpha"))
+        {
+            ShaderCompilerWarnings.WarnOnce(
+                "blend-moved-alpha",
+                $"A draw blends with a source alpha that the target's component order keeps in another channel, and cannot take it " +
+                $"from a second source: outputs={outputs.Count}. It blends with the wrong alpha.");
         }
 
         // Alpha to mask takes MRT0's alpha, which the host's alpha to coverage reads from location 0: a draw without a
@@ -3908,12 +3928,15 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         {
             var slot = colors[index].Slot;
             var blend = context.BlendControls[slot];
-            parameters.SetColorSourceBlend(index, (byte)blend.ColorSourceFactor);
+            var dualSourceAlpha = colors.Length == 1 && pixelActive &&
+                (pixelInput!.TargetOutputModes[(int)slot] & DualSourceAlphaOutputMode) != 0;
+            byte Factor(byte factor) => dualSourceAlpha ? ToDualSourceFactor(factor) : factor;
+            parameters.SetColorSourceBlend(index, Factor(blend.ColorSourceFactor));
             parameters.SetColorBlendFunction(index, (byte)blend.ColorFunction);
-            parameters.SetColorDestinationBlend(index, (byte)blend.ColorDestinationFactor);
-            parameters.SetAlphaSourceBlend(index, (byte)blend.AlphaSourceFactor);
+            parameters.SetColorDestinationBlend(index, Factor(blend.ColorDestinationFactor));
+            parameters.SetAlphaSourceBlend(index, Factor(blend.AlphaSourceFactor));
             parameters.SetAlphaBlendFunction(index, (byte)blend.AlphaFunction);
-            parameters.SetAlphaDestinationBlend(index, (byte)blend.AlphaDestinationFactor);
+            parameters.SetAlphaDestinationBlend(index, Factor(blend.AlphaDestinationFactor));
             parameters.SetSeparateAlphaBlend(index, blend.SeparateAlpha);
             parameters.SetBlendEnable(index, blend.Enable && !disableBlending);
             parameters.SetBlendBypass(index, ((context.ColorTargets[slot].Info >> 16) & 0x1) != 0);

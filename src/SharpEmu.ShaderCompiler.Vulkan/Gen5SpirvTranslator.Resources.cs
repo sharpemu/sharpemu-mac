@@ -842,6 +842,43 @@ public static partial class Gen5SpirvTranslator
             return pointer;
         }
 
+        private uint _coherentPairBlockPointer;
+        private uint _physicalPairPointer;
+
+        private bool UsesTablePairs => _usesCoherentBufferPairs && _request.Bindings.UsesTableBlock;
+
+        private uint CoherentBlockPointer(uint memberType)
+        {
+            var block = _module.TypeStruct(memberType);
+            _module.AddDecoration(block, SpirvDecoration.Block);
+            _module.AddMemberDecoration(block, 0, SpirvDecoration.Offset, 0);
+            _module.AddMemberDecoration(block, 0, SpirvDecoration.Coherent);
+            return _module.TypePointer(SpirvStorageClass.PhysicalStorageBuffer, block);
+        }
+
+        private uint TablePairPointer(uint address)
+        {
+            _physicalPairPointer = _physicalPairPointer != 0 ? _physicalPairPointer : _module.TypePointer(SpirvStorageClass.PhysicalStorageBuffer, _uvec2Type);
+            if (!_usesBufferAtomics && !_usesGlcBufferLoads)
+            {
+                return _module.AddInstruction(SpirvOp.ConvertUToPtr, _physicalPairPointer, address);
+            }
+
+            _coherentPairBlockPointer = _coherentPairBlockPointer != 0 ? _coherentPairBlockPointer : CoherentBlockPointer(_uvec2Type);
+            var block = _module.AddInstruction(SpirvOp.ConvertUToPtr, _coherentPairBlockPointer, address);
+            return _module.AddInstruction(SpirvOp.AccessChain, _physicalPairPointer, block, UInt(0));
+        }
+
+        private uint IsTablePairInRange(int binding, uint dwordAddress, uint address)
+        {
+            var length = TableBufferLength(binding);
+            return LogicalAnd(
+                _module.AddInstruction(SpirvOp.IEqual, _boolType, And64(address, ULong(7)), ULong(0)),
+                LogicalAnd(
+                    _module.AddInstruction(SpirvOp.ULessThan, _boolType, dwordAddress, length),
+                    _module.AddInstruction(SpirvOp.ULessThan, _boolType, IAdd(dwordAddress, UInt(1)), length)));
+        }
+
         private uint TableBufferLength(int binding) =>
             CapturedBufferValue(_bufferLengthValues, binding) ?? Load(_uintType, TableBufferLengthPointer(binding));
 
@@ -2123,7 +2160,7 @@ public static partial class Gen5SpirvTranslator
 
             var canShare = addressSpace is FlatAddressSpace.Shared or FlatAddressSpace.SharedOrPrivate;
             var canPrivate = addressSpace is FlatAddressSpace.Private or FlatAddressSpace.SharedOrPrivate;
-            if (canShare && _lds == 0 && _ldsSpillBase == 0)
+            if (canShare && _lds == 0 && _ldsSpillBase == 0 && _meshLocalDataSlot == 0)
             {
                 error = "a shared flat aperture access has no LDS storage";
                 return false;

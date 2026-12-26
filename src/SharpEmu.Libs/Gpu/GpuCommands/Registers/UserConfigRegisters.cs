@@ -1,12 +1,19 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
+
 namespace SharpEmu.Libs.Gpu.GpuCommands.Registers;
 
+// No padding: DirectDigest hashes the struct's bytes.
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
 public struct GeometryEngineControlRegisters
 {
     public ushort PrimitiveGroupSize;
     public ushort VertexGroupSize;
+
+    // BREAK_WAVE_AT_EOI: no wave holds vertices of two instances.
+    public bool BreakWaveAtEndOfInstance;
 }
 
 public struct GeometryEngineUserVectorEnableRegisters
