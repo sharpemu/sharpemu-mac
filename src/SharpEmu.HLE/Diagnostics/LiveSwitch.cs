@@ -345,6 +345,15 @@ public static class LiveSwitches
     // (DispatchChain.StepOutputs).
     public static readonly LiveSwitch OverlapIndirectStep = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_INDIRECT_STEP"));
 
+    // The programs of such a step may read the images they write, if every one of them reads the same of them: each updates the
+    // pixels of its own work items (DispatchChain.ImageCause). Without it they are ordered for those reads.
+    public static readonly LiveSwitch OverlapStepInPlace = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_STEP_IN_PLACE"));
+
+    // An indirect dispatch whose counts are in threads is placed by the stream's mark and the checks of every other dispatch, and
+    // its counts are converted in the guard pass it may share (MetalRenderHost.EncodeDispatchGuard). Without it each has a
+    // conversion pass of its own between two barriers, so none runs beside another.
+    public static readonly LiveSwitch OverlapThreadDispatch = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_THREADS"));
+
     // An indirect dispatch the stream orders shares the guard recorded before it while nothing wrote its counts since
     // (MetalRenderHost.EncodeDispatchGuard).
     public static readonly LiveSwitch DispatchGuardsKept = Add(Flag("SHARPEMU_METAL_V2_DISPATCH_GUARDS_KEPT"));
