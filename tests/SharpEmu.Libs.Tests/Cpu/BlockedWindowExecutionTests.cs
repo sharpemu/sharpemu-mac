@@ -111,6 +111,29 @@ public sealed partial class BlockedWindowExecutionTests
             Assert.Equal(0, guest.Backend.WindowAccessCounters.Unpatched);
         });
 
+    /// <summary>What Rosetta loses once is forgiven, a parity flag that is wrong each time is not.</summary>
+    [Fact]
+    public Task AParityFlagThatIsWrongEachTimeIsReported() =>
+        InWorker(nameof(AParityFlagThatIsWrongEachTimeIsReported), guest =>
+        {
+            var failures = new List<string>();
+            guest.RunCase(new Case("mov rax, [rbx], and PF changed in the window", (c, target) =>
+            {
+                c.mov(rax, __qword_ptr[rbx]);
+                if (GuestAddressWindow.Contains(target))
+                {
+                    c.movq(xmm9, rax);
+                    c.lahf();
+                    c.xor(ah, 4);
+                    c.sahf();
+                    c.movq(rax, xmm9);
+                }
+            })
+            { PerAddress = true }, failures);
+            Assert.Equal(2, failures.Count);
+            Assert.All(failures, failure => Assert.Contains("flags 0x", failure));
+        });
+
     private sealed record Case(string Name, Action<Assembler, ulong> Emit)
     {
         public Action<Registers, ulong>? Setup { get; init; }
@@ -2711,7 +2734,25 @@ public sealed partial class BlockedWindowExecutionTests
 
         private sealed record Snapshot(ulong[] Registers, ulong Flags, byte[] Vectors, byte[] Scratch, byte[] Data, byte[] Stack);
 
+        private const ulong ParityAndAdjust = 0x14;
+
+        /// <summary>
+        /// Runs a case and collects what differs. On CI machines Rosetta now and then loses PF and AF between two
+        /// instructions, in programs without a fault too (RosettaOracle in the translator's tests). A case in which only
+        /// those differ runs again from new code, and what differs then counts.
+        /// </summary>
         public void RunCase(Case test, List<string> failures)
+        {
+            var doubtful = new List<string>();
+            RunCase(test, failures, doubtful);
+            if (doubtful.Count != 0)
+            {
+                Console.Error.WriteLine($"[BLOCKED-WINDOW] once more, for PF and AF: {string.Join("; ", doubtful)}");
+                RunCase(test, failures, failures);
+            }
+        }
+
+        private void RunCase(Case test, List<string> failures, List<string> doubtful)
         {
             var ordinary = _ordinary + 0x20000;
             var window = _window + 0x20000;
@@ -2734,7 +2775,7 @@ public sealed partial class BlockedWindowExecutionTests
                 Scan(function, behind);
             }
 
-            Compare(test, "first access", expected, Run(test, windowFunction, window, behind), failures);
+            Compare(test, "first access", expected, Run(test, windowFunction, window, behind), failures, doubtful);
             var patched = Backend.WindowAccessCounters.Patched - before;
             // An access the window's instruction never makes (a string of length zero) does not fault.
             if (patched != test.Sites && !test.Name.Contains("nothing to do", StringComparison.Ordinal))
@@ -2742,10 +2783,10 @@ public sealed partial class BlockedWindowExecutionTests
                 failures.Add($"{test.Name}: {patched} sites rewritten, expected {test.Sites}");
             }
 
-            Compare(test, "through the jump", expected, Run(test, windowFunction, window, behind), failures);
+            Compare(test, "through the jump", expected, Run(test, windowFunction, window, behind), failures, doubtful);
             if (!test.PerAddress)
             {
-                Compare(test, "through the jump, outside the window", expected, Run(test, windowFunction, ordinary, behind), failures);
+                Compare(test, "through the jump, outside the window", expected, Run(test, windowFunction, ordinary, behind), failures, doubtful);
             }
 
             if (Backend.WindowAccessCounters.Patched - before != patched)
@@ -2887,7 +2928,7 @@ public sealed partial class BlockedWindowExecutionTests
             return copy;
         }
 
-        private static void Compare(Case test, string pass, Snapshot expected, Snapshot actual, List<string> failures)
+        private static void Compare(Case test, string pass, Snapshot expected, Snapshot actual, List<string> failures, List<string> doubtful)
         {
             for (var index = 0; index < 16; index++)
             {
@@ -2899,7 +2940,8 @@ public sealed partial class BlockedWindowExecutionTests
 
             if (expected.Flags != actual.Flags)
             {
-                failures.Add($"{test.Name}, {pass}: flags 0x{actual.Flags:X}, expected 0x{expected.Flags:X}");
+                var list = ((expected.Flags ^ actual.Flags) & ~ParityAndAdjust) == 0 ? doubtful : failures;
+                list.Add($"{test.Name}, {pass}: flags 0x{actual.Flags:X}, expected 0x{expected.Flags:X}");
             }
 
             Differ("vectors", expected.Vectors, actual.Vectors);

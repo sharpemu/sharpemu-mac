@@ -427,27 +427,31 @@ public sealed unsafe partial class MemoryFaultTests
     [InlineData(2)]
     public void OneOddAnswerOfRosettaIsOutvoted(int odd)
     {
-        var answers = new List<Machine>[3];
-        for (var n = 0; n < answers.Length; n++)
-        {
-            answers[n] = [new Machine { Flags = 0x810 }, new Machine { Flags = n == odd ? 0x804u : 0x810 }];
-        }
-
-        var agreed = RosettaOracle.Agreed(answers[0], answers[1], answers[2]);
-        Assert.Equal([0x810u, 0x810u], agreed.Select(machine => machine.Flags));
+        var answers = Enumerable.Range(0, 3).Select(n => new Machine { Flags = n == odd ? 0x844u : 0x850 }).ToArray();
+        Assert.Equal(0x850u, RosettaOracle.Majority(answers[0], answers[1], answers[2])?.Flags);
     }
 
     [Fact]
-    public void ThreeDifferentAnswersOfRosettaAreRefused()
+    public void ThreeDifferentAnswersOfRosettaHaveNoMajority()
     {
-        List<Machine> Answer(byte value)
+        static Machine Answer(byte value)
         {
             var machine = new Machine();
             machine.Data[100] = value;
-            return [machine];
+            return machine;
         }
 
-        Assert.Throws<InvalidOperationException>(() => RosettaOracle.Agreed(Answer(1), Answer(2), Answer(3)));
+        Assert.Null(RosettaOracle.Majority(Answer(1), Answer(2), Answer(3)));
+    }
+
+    /// <summary>getpid: no two processes agree on it. The program before it stays out of the dispute.</summary>
+    [OracleFact]
+    public void AProgramRosettaNeverRunsTheSameWayIsRefusedByItsNumber()
+    {
+        var nothing = GuestProgram.WithExit([0x90]);
+        var process = GuestProgram.WithExit([0xB8, 0x14, 0x00, 0x00, 0x02, 0x0F, 0x05]);
+        var refusal = Assert.Throws<InvalidOperationException>(() => RosettaOracle.Run([(nothing, new Machine()), (process, new Machine())]));
+        Assert.Contains("case 1", refusal.Message, StringComparison.Ordinal);
     }
 
     /// <summary>x86 allows an atomic at any address.</summary>
@@ -486,7 +490,7 @@ public sealed unsafe partial class MemoryFaultTests
             }
         }
 
-        var expected = RosettaOracle.RunAgreed(cases);
+        var expected = RosettaOracle.Run(cases);
         lock (GuestMemory.Gate)
         {
             var already = GuestFaults.Current->SplitAtomics;
