@@ -28,8 +28,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// <para>
 /// Wired memory is memory nothing else can have, so the windows are held only while they are in use and there is room:
 /// <list type="bullet">
-/// <item>not used for <see cref="IdleMilliseconds"/>: let go, by a timer, since a title that stops submitting calls nothing
-/// here;</item>
+/// <item>not used for <see cref="IdleMilliseconds"/>, or for <see cref="IdlePerRequest"/> times what making them resident took
+/// last, up to <see cref="MostIdleMilliseconds"/>: let go, by a timer, since a title that stops submitting calls nothing here.
+/// Windows let go under memory pressure are compressed or swapped out, and 10 GB took 0.4 to 3 s to come back: a title that
+/// compiled shaders between its command buffers, a second apart, paid that at nearly every one;</item>
 /// <item>the kernel reports critical memory pressure: let go, and not held again for <see cref="PressureBackOffMilliseconds"/>;</item>
 /// <item>more than half the machine's memory: not held at all.</item>
 /// </list>
@@ -42,6 +44,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 internal sealed class MetalKeptResidency : IDisposable
 {
     internal const long IdleMilliseconds = 500;
+    internal const long MostIdleMilliseconds = 10_000;
+    internal const int IdlePerRequest = 4;
     internal const long PressureBackOffMilliseconds = 5000;
 
     internal static readonly bool EnabledByDefault =
@@ -73,13 +77,14 @@ internal sealed class MetalKeptResidency : IDisposable
     private readonly Timer _timer;
     private Kept? _kept;
     private long _lastUse;
+    private long _idleLimit = IdleMilliseconds;
     private long _notBefore = long.MinValue;
     private bool _disposed;
 
     private long _made;
     private long _attached;
     private long _requests;
-    private long _requestTicks;
+    private double _requestMilliseconds;
     private long _idleReleases;
     private long _pressureReleases;
 
@@ -91,6 +96,9 @@ internal sealed class MetalKeptResidency : IDisposable
 
     /// <summary>Milliseconds, monotonic (tests replace it).</summary>
     internal Func<long> Clock { get; set; } = static () => Environment.TickCount64;
+
+    /// <summary>What a request that began at this timestamp took, in milliseconds (tests replace it).</summary>
+    internal Func<long, double> RequestTime { get; set; } = static started => System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
 
     /// <summary>The kernel's memory-pressure level (tests replace it).</summary>
     internal Func<MetalMemoryPressure> Pressure { get; set; } = static () => MetalHostMemory.LastEventLevel;
@@ -182,8 +190,15 @@ internal sealed class MetalKeptResidency : IDisposable
 
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         MetalNative.SendVoid(kept.Set, SelRequestResidency);
-        _requestTicks += System.Diagnostics.Stopwatch.GetTimestamp() - started;
+        var took = RequestTime(started);
+        _requestMilliseconds += took;
         _requests++;
+        if (_kept is not { Held: true })
+        {
+            // All of them were made resident, not only those a replaced set did not hold.
+            _idleLimit = (long)Math.Clamp(took * IdlePerRequest, IdleMilliseconds, MostIdleMilliseconds);
+        }
+
         kept.Held = true;
     }
 
@@ -256,7 +271,7 @@ internal sealed class MetalKeptResidency : IDisposable
                 _notBefore = Clock() + PressureBackOffMilliseconds;
             }
 
-            var idle = Clock() - _lastUse >= IdleMilliseconds;
+            var idle = Clock() - _lastUse >= _idleLimit;
             if (kept.Held && (pressed || idle))
             {
                 LetGo(kept);
@@ -298,9 +313,10 @@ internal sealed class MetalKeptResidency : IDisposable
                 CultureInfo.InvariantCulture,
                 $"kept_held={(_kept is { Held: true } ? 1 : 0)} kept_windows={_kept?.Buffers.Length ?? 0} kept_mb={(_kept?.Bytes ?? 0) >> 20} " +
                 $"kept_sets_made={_made} kept_attached={_attached} kept_requests={_requests} " +
-                $"kept_request_ms={_requestTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1} " +
+                $"kept_request_ms={_requestMilliseconds:F1} kept_idle_limit_ms={_idleLimit} " +
                 $"kept_idle_releases={_idleReleases} kept_pressure_releases={_pressureReleases} kept_retired={_retired.Count}");
-            _made = _attached = _requests = _requestTicks = _idleReleases = _pressureReleases = 0;
+            _made = _attached = _requests = _idleReleases = _pressureReleases = 0;
+            _requestMilliseconds = 0;
             return text;
         }
     }
