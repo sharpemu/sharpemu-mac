@@ -287,7 +287,31 @@ internal sealed class ProgramSourceEntry
     public ProgramPermutation? LastPermutation;
 
     // The permutations compiled from a replaced plan belong to a layout no draw can use again.
-    public void ClearPermutations() => Volatile.Write(ref _permutations, []);
+    public void ClearPermutations()
+    {
+        Volatile.Write(ref _permutations, []);
+        Volatile.Write(ref _refusals, []);
+    }
+
+    // The permutations the translator refused, with why. Translating again gives the same answer and takes tens of
+    // milliseconds, at every draw or dispatch that is left out for it.
+    private (ResourceSpecialization Specialization, uint PushDataCursor, string Message)[] _refusals = [];
+
+    public string? FindRefusal(ResourceSpecialization specialization, uint pushDataCursor)
+    {
+        foreach (var refusal in Volatile.Read(ref _refusals))
+        {
+            if (refusal.PushDataCursor == pushDataCursor && refusal.Specialization.Equals(specialization))
+            {
+                return refusal.Message;
+            }
+        }
+
+        return null;
+    }
+
+    public void AddRefusal(ResourceSpecialization specialization, uint pushDataCursor, string message) =>
+        Volatile.Write(ref _refusals, [.. _refusals, (specialization, pushDataCursor, message)]);
 
     public void AddPermutation(ProgramPermutation permutation)
     {
@@ -1945,6 +1969,11 @@ internal sealed partial class ShaderProgramCache
                 return found;
             }
 
+            if (entry.FindRefusal(specialization, pushDataCursor) is { } refused)
+            {
+                throw new ShaderProgramRejectedException(refused);
+            }
+
             var programKey = key ?? KeyFor(source, options);
             if (TraceVariants && entry.PermutationArray.Length != 0)
             {
@@ -1960,7 +1989,15 @@ internal sealed partial class ShaderProgramCache
             {
                 // The draw waits while its permutation is translated, as it waits for a pipeline compile.
                 using var stall = HostCompileStall.Shared.Begin();
-                permutation = CompilePermutation(source, options.Detached(), entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot);
+                try
+                {
+                    permutation = CompilePermutation(source, options.Detached(), entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot);
+                }
+                catch (ShaderProgramRejectedException exception)
+                {
+                    entry.AddRefusal(specialization, pushDataCursor, exception.Message);
+                    throw;
+                }
             }
 
             entry.AddPermutation(permutation);
