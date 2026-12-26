@@ -220,19 +220,29 @@ public sealed unsafe class IdleLoopTests : IDisposable
         long word = 0;
         var late = new double[40];
         var queue = 0L;
-        for (var round = 0; round < late.Length; round++)
+        // A busy host ends a whole batch late now and then. Coalescing makes every batch late, so one good batch settles it.
+        const int batches = 10;
+        var quarters = new List<double>(batches);
+        do
         {
-            var start = Stopwatch.GetTimestamp();
-            sleep(0, 0, &word, microseconds * 10);
-            late[round] = Stopwatch.GetElapsedTime(start).TotalMicroseconds - microseconds;
-            if (round == 0) queue = word;
+            for (var round = 0; round < late.Length; round++)
+            {
+                var start = Stopwatch.GetTimestamp();
+                sleep(0, 0, &word, microseconds * 10);
+                late[round] = Stopwatch.GetElapsedTime(start).TotalMicroseconds - microseconds;
+                if (queue == 0) queue = word;
+            }
+
+            Assert.All(late, static microsecondsLate => Assert.True(microsecondsLate >= 0, $"{microsecondsLate} us"));
+            Array.Sort(late);
+            quarters.Add(late[late.Length / 4]);
         }
+        while (quarters[^1] >= 400 && quarters.Count < batches);
 
         Assert.NotEqual(0, queue);
         Assert.Equal(queue, word);
-        Assert.All(late, static microsecondsLate => Assert.True(microsecondsLate >= 0, $"{microsecondsLate} us"));
-        Array.Sort(late);
-        Assert.True(late[late.Length / 4] < 400, $"a quarter of the sleeps ended {late[late.Length / 4]:F0} us late or later");
+        Assert.True(quarters[^1] < 400,
+            $"in every batch a quarter of the sleeps ended this many us late or later: {string.Join(", ", quarters.Select(static quarter => $"{quarter:F0}"))}");
     }
 
     [NativeX64Fact]

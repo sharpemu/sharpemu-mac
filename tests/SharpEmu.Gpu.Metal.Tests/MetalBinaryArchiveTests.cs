@@ -798,6 +798,10 @@ public sealed class MetalBinaryArchiveTests(ITestOutputHelper output) : IDisposa
                 float4 sharpemu_frag_coord [[position]];
                 float4 attr0 [[user(locn0), flat]];
                 vertex_value<float4> attr1 [[user(locn3)]];
+                interpolant<float4, interpolation::perspective> attr2 [[user(locn4)]];
+                uint4 attr5_v0 [[user(locn5_v0)]];
+                half4 interp6_1 [[user(locn6_h1), center_no_perspective]];
+                float3 sharpemu_vertex_w [[user(sharpemu_vertex_w), flat]];
                 float3 sharpemu_bary_persp [[barycentric_coord, center_perspective]];
                 bool sharpemu_front_facing [[front_facing]];
             };
@@ -808,6 +812,10 @@ public sealed class MetalBinaryArchiveTests(ITestOutputHelper output) : IDisposa
         Assert.Contains("float4 sharpemu_frag_coord [[position]];", stub);
         Assert.Contains("float4 attr0 [[user(locn0)]];", stub);
         Assert.Contains("float4 attr1 [[user(locn3)]];", stub);
+        Assert.Contains("    float4 attr2 [[user(locn4)]];", stub);
+        Assert.Contains("    uint4 attr5_v0 [[user(locn5_v0)]];", stub);
+        Assert.Contains("    half4 interp6_1 [[user(locn6_h1)]];", stub);
+        Assert.Contains("    float3 sharpemu_vertex_w [[user(sharpemu_vertex_w)]];", stub);
         Assert.DoesNotContain("barycentric", stub);
         Assert.DoesNotContain("front_facing", stub);
         Assert.Null(MetalStaticPrecompile.StubVertexSource("kernel void gen5_cs() {}"));
@@ -881,6 +889,32 @@ public sealed class MetalBinaryArchiveTests(ITestOutputHelper output) : IDisposa
         Assert.Equal(2, reopened.Removed.UnusedFiles);
         Assert.Equal(2 * new FileInfo(used).Length, reopened.Removed.UnusedBytes);
         Assert.True(reopened.IsStored(key));
+    }
+
+    // The archiver refuses a pair whose fragment reads an input as another type than the vertex function writes, so a
+    // stub of float4 only kept such pixel programs out: they compiled again at each start. It compares them only when the
+    // fragment has an effect: this pipeline has no colour attachment, hence the store to a buffer.
+    [Theory]
+    [InlineData("half4 value [[user(locn1_h1), center_no_perspective]];", "float4(in.value)")]
+    [InlineData("uint4 value [[user(locn1), flat]];", "as_type<float4>(in.value)")]
+    [InlineData("float3 value [[user(sharpemu_vertex_w), flat]];", "in.value.xyzz")]
+    [InlineData("interpolant<float4, interpolation::perspective> value [[user(locn1)]];", "in.value.interpolate_at_center()")]
+    public void APixelLibraryIsStoredAloneWhateverTypesItsInputsHave(string input, string read)
+    {
+        if (!RequireDevice()) return;
+        var source = "#include <metal_stdlib>\nusing namespace metal;\nstruct Gen5PsIn\n{\n    float4 position [[position]];\n    " +
+            input + "\n};\nfragment float4 gen5_ps(Gen5PsIn in [[stage_in]], device float4* kept [[buffer(0)]])\n{\n    kept[0] = " +
+            read + ";\n    return kept[1];\n}\n";
+        var key = MetalBinaryArchive.LibraryKey(source, usesPerVertexInputs: false);
+        using (var writing = MetalBinaryArchive.Open(_root, Device.Value, "translator-a", Budget))
+        {
+            Assert.True(Store(writing, source, "gen5_ps", Gen5MslStage.Pixel, key) > 0);
+        }
+
+        using var reading = MetalBinaryArchive.Open(_root, Device.Value, "translator-a", Budget);
+        var library = reading.TryLoadLibrary(key);
+        Assert.NotEqual(0, library);
+        MetalNative.SendVoid(library, MetalNative.Selector("release"));
     }
 
     // A library compiled from MSL that no pipeline is made from (a prewarm's, or a module the

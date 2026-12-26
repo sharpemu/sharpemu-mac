@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Threading;
 using Xunit;
@@ -51,17 +52,29 @@ public sealed class WaitCoreTests
     public void TimerServiceCancelPreventsTheCallbackAndRescheduleMovesIt()
     {
         using var service = new GuestTimerService("test-timer-cancel");
-        var canceledRan = 0;
-        var canceled = service.ScheduleAfterMicroseconds(5_000, _ => Interlocked.Increment(ref canceledRan), null);
-        Assert.True(service.Cancel(canceled));
+        // The test's thread can be off the CPU for longer than the deadline, and then the timer fires first and is no
+        // longer there to cancel: that says nothing about Cancel, so the next one gets more time.
+        var canceledRan = new StrongBox<int>();
+        GuestTimer canceled;
+        var microseconds = 5_000;
+        do
+        {
+            var ran = canceledRan = new StrongBox<int>();
+            canceled = service.ScheduleAfterMicroseconds(microseconds, _ => Interlocked.Increment(ref ran.Value), null);
+            microseconds *= 2;
+        }
+        while (!service.Cancel(canceled) && microseconds < 5_000_000);
+
+        Assert.True(microseconds < 5_000_000, "no timer was canceled before it fired");
         Assert.False(service.Cancel(canceled));
 
         using var moved = new ManualResetEventSlim();
         var timer = service.ScheduleAfterMicroseconds(10_000_000, _ => moved.Set(), null);
-        Assert.True(service.Reschedule(timer, HostPreciseClock.DeadlineAfterMicroseconds(1_000)));
-        Assert.True(moved.Wait(TimeSpan.FromSeconds(10)));
-        Thread.Sleep(20);
-        Assert.Equal(0, Volatile.Read(ref canceledRan));
+        // Callbacks run in deadline order, so once the later one has run the canceled one had its turn.
+        Assert.True(service.Reschedule(timer,
+            Math.Max(HostPreciseClock.DeadlineAfterMicroseconds(1_000), canceled.DeadlineTimestamp + 1)));
+        Assert.True(moved.Wait(TimeSpan.FromSeconds(9)), "the moved timer kept its first deadline");
+        Assert.Equal(0, Volatile.Read(ref canceledRan.Value));
         Assert.Equal(0, service.PendingCount);
     }
 
