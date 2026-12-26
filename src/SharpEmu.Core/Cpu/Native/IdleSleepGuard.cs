@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
+using SharpEmu.HLE.Host;
 
 namespace SharpEmu.Core.Cpu.Native;
 
@@ -59,6 +60,12 @@ internal sealed class IdleSleepGuard(Func<IdleThreadMonitor.GuestThread, GuestMa
     private static void LeaveTimerTick()
     {
         var end = Stopwatch.GetTimestamp() + Random.Shared.NextInt64(Stopwatch.Frequency / 1000);
+        if (HostPreciseClock.HasPreciseSleep)
+        {
+            HostPreciseClock.SleepUntil(end);
+            return;
+        }
+
         while (Stopwatch.GetTimestamp() < end)
         {
             Thread.SpinWait(16);

@@ -36,7 +36,12 @@ public sealed partial class BlockedWindowExecutionTests
 
     private const string Completed = "[BLOCKED-WINDOW] completed";
 
-    private static async Task InWorker(string method, Action<Guest> body)
+    private static Task InWorker(string method, Action<Guest> body) => InWorker(typeof(BlockedWindowExecutionTests), method, body);
+
+    /// <summary>Runs a test of another class in a worker process of its own, with the real fault handler installed.</summary>
+    internal static Task WithFaultHandler(Type tests, string method, Action body) => InWorker(tests, method, _ => body());
+
+    private static async Task InWorker(Type tests, string method, Action<Guest> body)
     {
         if (!IsSupportedHost)
         {
@@ -56,7 +61,7 @@ public sealed partial class BlockedWindowExecutionTests
         var report = Path.GetTempFileName();
         try
         {
-            var result = await Gen5NativeReturnSmokeTests.RunIsolatedWorker(typeof(BlockedWindowExecutionTests), method, report);
+            var result = await Gen5NativeReturnSmokeTests.RunIsolatedWorker(tests, method, report);
             Assert.True(result.Completed, result.Output);
             Assert.True(result.ExitCode == 0, result.Output);
             Assert.True(File.ReadAllText(report) == Completed, result.Output);

@@ -24,7 +24,7 @@ internal static partial class GuestRedZonePatcher
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         hash.AppendData(imageData);
         // The scan reads the loaded code, not the file: the loader's own guest patchers (syscalls, byte patches,
-        // resolution, idle naps, VA holes) rewrite it first and several of them follow the environment. A plan is
+        // resolution, VA holes) rewrite it first and several of them follow the environment. A plan is
         // only reusable for the exact bytes it was derived from, so those are part of the key.
         if (!TryHashExecutableMemory(hash, memory, headers, imageBase))
             return null;

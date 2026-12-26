@@ -63,9 +63,6 @@ IMPORTS = {
     "4J2sUJmuHZQ": ("sceKernelGetProcessTime", *LIBKERNEL),
     "1j3S3n-tTW4": ("sceKernelGetTscFrequency", *LIBKERNEL),
     "FxVZqBAA7ks": ("_write", *LIBKERNEL),
-    # SharpEmu's own NID (IdleNapExports.Nid; the registry names the export IdleNap, library libKernel): the import
-    # DemonsSoulsIdleNapPatch adds, which jobpool's NAP=1 path calls the same way. No console library exports it.
-    "SharpEmuNap": ("IdleNap", *LIBKERNEL),
     "ZvwO9euwYzc": ("sceAgcDcbSetCxRegistersIndirect", *LIBSCEAGC),
     "-HOOCn0JY48": ("sceAgcDcbSetShRegistersIndirect", *LIBSCEAGC),
     "hvUfkUIQcOE": ("sceAgcDcbSetUcRegistersIndirect", *LIBSCEAGC),

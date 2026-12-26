@@ -51,8 +51,9 @@ public enum DirectExecutionCapabilities
     Win64WorkerEventHandles = 1 << 3,
 
     /// <summary>
-    /// Diagnostics can suspend another thread, snapshot its registers into a
-    /// Win64 CONTEXT record and resume it as one operation.
+    /// Another thread's registers can be read into a Win64 CONTEXT record while it
+    /// runs: by suspending it, reading them and resuming it as one operation, or
+    /// through <see cref="IDirectExecutionPlatform.TryCaptureThreadContext"/>.
     /// </summary>
     ThreadContextCapture = 1 << 4,
 

@@ -4,13 +4,14 @@
 using System.Reflection;
 using System.Threading;
 using SharpEmu.Core.Cpu.Native;
+using SharpEmu.Core.Cpu.Native.Platform;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Cpu;
 
 /// <summary>
 /// The stall watchdog reads the live registers of the thread executing guest code by suspending
-/// it. Guest code runs natively, so the managed CpuContext still holds whatever execution was
+/// it, or by having it copy them in a signal handler. Guest code runs natively, so the managed CpuContext still holds whatever execution was
 /// entered with — reporting its RIP names the entry point rather than where the guest is stuck.
 ///
 /// Suspending the thread it is diagnosing is the risk in that: a capture that fails to resume
@@ -26,14 +27,9 @@ public sealed class HostThreadContextCaptureTests
     /// A running thread must keep running afterwards. This is the property that keeps the
     /// watchdog from deadlocking the process it reports on.
     /// </summary>
-    [Fact]
+    [NativeX64Fact]
     public void LeavesTheCapturedThreadRunning()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         var progress = 0L;
         var stop = false;
         var started = new ManualResetEventSlim();
@@ -82,14 +78,9 @@ public sealed class HostThreadContextCaptureTests
     /// Capturing the calling thread would suspend the watchdog itself, which never returns. It
     /// has to decline instead.
     /// </summary>
-    [Fact]
+    [NativeX64Fact]
     public void DeclinesToCaptureTheCallingThread()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         Assert.False(TryCapture(GetCurrentThreadId(), out _, out _));
     }
 
@@ -114,6 +105,5 @@ public sealed class HostThreadContextCaptureTests
         return captured;
     }
 
-    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
-    private static extern int GetCurrentThreadId();
+    private static int GetCurrentThreadId() => unchecked((int)DirectExecutionPlatform.Current.CurrentThreadId);
 }
