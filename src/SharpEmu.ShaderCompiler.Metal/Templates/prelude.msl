@@ -162,44 +162,58 @@ static inline void sharpemu_store_bytes(device uint* b, uint bytes, uint addr, u
     }
 }
 
-static inline void sharpemu_store_masked_word(device uint* b, uint bytes, uint index, uint value, uint mask)
+// One dword of a formatted element at any byte address: aligned dwords and halves as such, other whole
+// bytes one by one, anything narrower through the one or two dwords it lies in.
+static inline void sharpemu_store_element_word(device uint* b, uint addr, uint value, uint mask)
 {
-    if (mask == 0u || index >= (bytes >> 2))
+    device uchar* p = (device uchar*)b + addr;
+    if (mask == 0xFFFFFFFFu && (addr & 3u) == 0u)
     {
-        return;
+        b[addr >> 2] = value;
     }
-    if (mask == 0xFFFFFFFFu)
+    else if (mask == 0xFFFFu && (addr & 1u) == 0u)
     {
-        b[index] = value;
-        return;
+        *(device ushort*)p = (ushort)value;
     }
-    // The other bits of the word survive stores from neighbouring invocations.
-    device atomic_uint* word = (device atomic_uint*)(b + index);
-    uint observed = atomic_load_explicit(word, memory_order_relaxed);
-    while (!atomic_compare_exchange_weak_explicit(word, &observed, (observed & ~mask) | value, memory_order_relaxed, memory_order_relaxed))
+    else if (mask == 0xFFu)
     {
+        *p = (uchar)value;
+    }
+    else
+    {
+        uint shift = (addr & 3u) * 8u;
+        sharpemu_merge_word(b + (addr >> 2), value << shift, mask << shift);
+        if (shift != 0u && (mask >> (32u - shift)) != 0u)
+        {
+            sharpemu_merge_word(b + (addr >> 2) + 1u, value >> (32u - shift), mask >> (32u - shift));
+        }
     }
 }
 
-static inline void sharpemu_store_element(device uint* b, uint bytes, uint addr, uint count, uint4 values, uint4 masks)
+// The count dwords of a formatted element. The caller has checked the element's bytes against the
+// binding's end, whose size need not be a multiple of four.
+static inline void sharpemu_store_element(device uint* b, uint addr, uint count, uint4 values, uint4 masks)
+{
+    for (uint k = 0u; k < count; k++)
+    {
+        sharpemu_store_element_word(b, addr + k * 4u, values[k], masks[k]);
+    }
+}
+
+static inline void sharpemu_store_element_coherent(device uint* b, uint addr, uint count, uint4 values, uint4 masks)
 {
     uint shift = (addr & 3u) * 8u;
-    uint index = addr >> 2;
-    uint carryValue = 0u;
-    uint carryMask = 0u;
-    for (uint k = 0u; k <= count; k++)
+    for (uint k = 0u; k < count; k++)
     {
-        uint value = carryValue;
-        uint mask = carryMask;
-        if (k < count)
+        device uint* word = b + (addr >> 2) + k;
+        if ((masks[k] << shift) != 0u)
         {
-            uint element = values[k] & masks[k];
-            value |= element << shift;
-            mask |= masks[k] << shift;
-            carryValue = shift == 0u ? 0u : element >> (32u - shift);
-            carryMask = shift == 0u ? 0u : masks[k] >> (32u - shift);
+            sharpemu_merge_word_coherent(word, values[k] << shift, masks[k] << shift);
         }
-        sharpemu_store_masked_word(b, bytes, index + k, value, mask);
+        if (shift != 0u && (masks[k] >> (32u - shift)) != 0u)
+        {
+            sharpemu_merge_word_coherent(word + 1u, values[k] >> (32u - shift), masks[k] >> (32u - shift));
+        }
     }
 }
 

@@ -3356,7 +3356,7 @@ public static partial class Gen5MslTranslator
             {
                 if (readsFormat)
                 {
-                    EmitRuntimeBufferFormatStore(bindingIndex, address, control.VectorData, descriptorWord3, components, d16);
+                    EmitRuntimeBufferFormatStore(bindingIndex, address, control.VectorData, descriptorWord3, components, d16, control.Glc);
                     return true;
                 }
 
@@ -4023,18 +4023,20 @@ public static partial class Gen5MslTranslator
             {
                 // Dword components are dword aligned and keep their register bits (a D16
                 // store's widened half).
+                _usesCoherentLoads |= control.Glc;
                 for (uint component = 0; component < componentCount; component++)
                 {
                     Gfx10UnifiedFormat.TryGetComponentLayout(dataFormat, component, out var byteOffset, out _, out _);
-                    Line(StoreDwordStatement(
-                        bindingIndex,
-                        byteAddress.At(byteOffset),
-                        FormatStoreComponent(control.VectorData, component, d16, $"{numberFormat}u")));
+                    var stored = FormatStoreComponent(control.VectorData, component, d16, $"{numberFormat}u");
+                    Line(control.Glc
+                        ? $"sharpemu_store_dword_coherent(b{bindingIndex}, {BufferBytes(bindingIndex)}, {byteAddress.At(byteOffset)}, {stored});"
+                        : StoreDwordStatement(bindingIndex, byteAddress.At(byteOffset), stored));
                 }
             }
             else
             {
                 var dwordCount = (elementBytes + 3) / 4;
+                var coherent = control.Glc ? "_coherent" : string.Empty;
                 var values = new string[4];
                 var masks = new uint[4];
                 Array.Fill(values, "0u");
@@ -4054,7 +4056,7 @@ public static partial class Gen5MslTranslator
                 if (byteAddress.Contiguous)
                 {
                     Line(
-                        $"sharpemu_store_element(b{bindingIndex}, {BufferBytes(bindingIndex)}, {byteAddress.Base}, {dwordCount}u, " +
+                        $"sharpemu_store_element{coherent}(b{bindingIndex}, {byteAddress.Base}, {dwordCount}u, " +
                         $"uint4({values[0]}, {values[1]}, {values[2]}, {values[3]}), " +
                         $"uint4(0x{masks[0]:X}u, 0x{masks[1]:X}u, 0x{masks[2]:X}u, 0x{masks[3]:X}u));");
                 }
@@ -4064,7 +4066,7 @@ public static partial class Gen5MslTranslator
                     for (uint dword = 0; dword < dwordCount; dword++)
                     {
                         Line(
-                            $"sharpemu_store_element(b{bindingIndex}, {BufferBytes(bindingIndex)}, {byteAddress.At(dword * sizeof(uint))}, 1u, " +
+                            $"sharpemu_store_element{coherent}(b{bindingIndex}, {byteAddress.At(dword * sizeof(uint))}, 1u, " +
                             $"uint4({values[dword]}, 0u, 0u, 0u), uint4(0x{masks[dword]:X}u, 0u, 0u, 0u));");
                     }
                 }
@@ -4083,9 +4085,11 @@ public static partial class Gen5MslTranslator
             uint vectorData,
             string descriptorWord3,
             uint transferred,
-            FormatD16 d16)
+            FormatD16 d16,
+            bool glc)
         {
             _usesRuntimeFormatStore = true;
+            var coherent = glc ? "_coherent" : string.Empty;
             var numberFormat = d16.Enabled
                 ? Temp("uint", $"(sharpemu_gfx10_formats[({descriptorWord3} >> 12) & 0x7Fu] >> 8) & 0xFFu")
                 : string.Empty;
@@ -4099,12 +4103,12 @@ public static partial class Gen5MslTranslator
                 "uint",
                 $"sharpemu_format_pack({descriptorWord3}, uint4({string.Join(", ", registers)}), {transferred}u, {values}, {masks}, {align})");
             var memory = BindingFormatMemory(bindingIndex);
-            var buffer = $"b{bindingIndex}, {BufferBytes(bindingIndex)}";
+            var buffer = $"b{bindingIndex}";
             if (byteAddress.Contiguous)
             {
                 Line($"if ({ExecCondition($"{bytes} != 0u && {memory.ElementInBounds(byteAddress.Base, bytes)}")})");
                 Line("{");
-                Line($"    sharpemu_store_element({buffer}, {byteAddress.Base} & ~{align}, ({bytes} + 3u) >> 2u, {values}, {masks});");
+                Line($"    sharpemu_store_element{coherent}({buffer}, {byteAddress.Base} & ~{align}, ({bytes} + 3u) >> 2u, {values}, {masks});");
                 Line("}");
                 return;
             }
@@ -4122,7 +4126,7 @@ public static partial class Gen5MslTranslator
             for (uint dword = 0; dword < transferred; dword++)
             {
                 Line(
-                    $"    sharpemu_store_element({buffer}, {byteAddress.At(dword * sizeof(uint))} & ~{align}, 1u, " +
+                    $"    sharpemu_store_element{coherent}({buffer}, {byteAddress.At(dword * sizeof(uint))} & ~{align}, 1u, " +
                     $"uint4({values}[{dword}], 0u, 0u, 0u), uint4({masks}[{dword}], 0u, 0u, 0u));");
             }
 

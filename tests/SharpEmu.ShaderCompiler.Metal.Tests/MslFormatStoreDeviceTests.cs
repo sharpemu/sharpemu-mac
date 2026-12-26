@@ -100,6 +100,42 @@ public sealed class MslFormatStoreDeviceTests(ITestOutputHelper output)
         }
     }
 
+    // Lanes store neighbouring elements at once, four to a dword or two: each element is its own lane's, up to the last byte
+    // of a binding whose size is no multiple of four, and nothing is stored past it. R8_UINT is format 5, R16_UINT 11,
+    // R8G8_UINT 18; the GLC store merges atomically and stores the same bytes.
+    [Theory]
+    [InlineData(5u, 1, 0xE0100000u)]
+    [InlineData(5u, 1, 0xE0104000u)]
+    [InlineData(11u, 2, 0xE0100000u)]
+    [InlineData(11u, 2, 0xE0104000u)]
+    [InlineData(18u, 2, 0xE0140000u)]
+    public void NeighbouringLanesStoreTheirOwnBytesUpToTheEnd(uint format, int elementBytes, uint storeWord)
+    {
+        const uint lanes = 64;
+        const int bytes = 54;
+        // v1 = lane * elementBytes; v4 = v5 = lane + 0x41; buffer_store_format_x[y] v4, v1, s[8:11], 0 offen
+        uint[] words =
+        [
+            0x34020080 | (uint)(elementBytes - 1),  // v_lshlrev_b32 v1, elementBytes - 1, v0
+            0x4A0800FF, 0x41,                       // v_add_nc_u32 v4, 0x41, v0
+            0x7E0A0304,                             // v_mov_b32 v5, v4
+            storeWord | 0x1000, 0x80020401,
+            0xBF810000,
+        ];
+        var userData = new uint[16];
+        userData[10] = bytes;
+        userData[11] = Identity | (format << 12) | (3u << 28);
+        var shader = Compile(new Gen5ComputeFixture("neighbouring-format-stores", words, 8, bytes), userData, lanes);
+        var glc = (storeWord & 0x4000) != 0;
+        Assert.Equal(glc, shader.Source.Contains(" sharpemu_store_element_coherent(b0, ", StringComparison.Ordinal));
+        Assert.Equal(!glc, shader.Source.Contains(" sharpemu_store_element(b0, ", StringComparison.Ordinal));
+        if (!RequireDevice()) return;
+
+        var stored = Execute(shader, Enumerable.Repeat((byte)0xCC, bytes).ToArray(), null, lanes);
+        var expected = Enumerable.Range(0, bytes).Select(index => format == 11 && index % 2 != 0 ? (byte)0 : (byte)(0x41 + index / elementBytes)).ToArray();
+        Assert.Equal(expected, stored);
+    }
+
     // v1 = lane * 4; v4 = the lane's value from the bound buffer at 1024; then the store under test at v1.
     private static uint[] Words(uint storeWord, uint storeResource, uint offset) =>
     [
@@ -170,21 +206,21 @@ public sealed class MslFormatStoreDeviceTests(ITestOutputHelper output)
         return bound;
     }
 
-    private static Gen5MslShader Compile(Gen5ComputeFixture fixture, uint[] userData)
+    private static Gen5MslShader Compile(Gen5ComputeFixture fixture, uint[] userData, uint lanes = Lanes)
     {
         var request = Gen5ComputeFixtures.RequestOrThrow(Gen5ComputeFixtures.DecodeOrThrow(fixture), ShaderStage.Compute,
-            localSizeX: Lanes, runtimeInputs: new ResourceRuntimeInputs { UserData = userData });
+            localSizeX: lanes, runtimeInputs: new ResourceRuntimeInputs { UserData = userData });
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         return shader!;
     }
 
-    private static byte[] Execute(Gen5MslShader shader, byte[] initial, IReadOnlyList<DeviceTable>? tables)
+    private static byte[] Execute(Gen5MslShader shader, byte[] initial, IReadOnlyList<DeviceTable>? tables, uint lanes = Lanes)
     {
         Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var compileError), compileError);
         try
         {
             Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, initial,
-                new byte[PushData.ByteSize], shader.ArgumentLayout!, Lanes, out var result, out _, out var runError,
+                new byte[PushData.ByteSize], shader.ArgumentLayout!, lanes, out var result, out _, out var runError,
                 tables: tables), runError);
             return result;
         }

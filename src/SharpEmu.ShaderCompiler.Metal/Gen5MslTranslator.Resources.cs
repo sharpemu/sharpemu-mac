@@ -1136,7 +1136,8 @@ public static partial class Gen5MslTranslator
             string unifiedFormat,
             uint vectorData,
             uint componentCount,
-            FormatD16 d16)
+            FormatD16 d16,
+            bool glc)
         {
             var entry = Temp("uint", $"sharpemu_gfx10_formats[{unifiedFormat}]");
             var dataFormat = Temp("uint", $"{entry} & 0xFFu");
@@ -1186,10 +1187,10 @@ public static partial class Gen5MslTranslator
                     "uint",
                     $"sharpemu_format_encode({FormatStoreComponent(vectorData, component, d16, numberFormat)}, {bits}, {numberFormat}, {dataFormat}) & {bitMask}");
                 var crosses = Temp("bool", $"{shift} + {bits} > 32u");
-                Line($"sharpemu_store_device_masked_word({DeviceArguments}, {aligned}, {encoded} << {shift}, {bitMask} << {shift});");
+                Line($"sharpemu_store_device_masked_word({DeviceArguments}, {aligned}, {encoded} << {shift}, {bitMask} << {shift}, {(glc ? "true" : "false")});");
                 Line(
                     $"sharpemu_store_device_masked_word({DeviceArguments}, {aligned} + 4ul, " +
-                    $"{crosses} ? ({encoded} >> (32u - {shift})) : 0u, {crosses} ? ({bitMask} >> (32u - {shift})) : 0u);");
+                    $"{crosses} ? ({encoded} >> (32u - {shift})) : 0u, {crosses} ? ({bitMask} >> (32u - {shift})) : 0u, {(glc ? "true" : "false")});");
                 _indent--;
                 Line("}");
             }
@@ -1401,7 +1402,8 @@ public static partial class Gen5MslTranslator
                     control.Typed ? $"{control.TypedFormat}u" : $"(({word3} >> 12) & 0x7Fu)",
                     control.VectorData,
                     components,
-                    d16);
+                    d16,
+                    control.Glc);
                 return true;
             }
 
@@ -1554,7 +1556,7 @@ public static partial class Gen5MslTranslator
                 Line($"if ({ExecCondition(inRange)})");
                 Line("{");
                 _indent++;
-                Line($"sharpemu_store_device_bytes({DeviceArguments}, {address}, {source}, {storeBytes}u);");
+                Line($"sharpemu_store_device_bytes({DeviceArguments}, {address}, {source}, {storeBytes}u, {(control.Glc ? "true" : "false")});");
                 _indent--;
                 Line("}");
                 return true;
@@ -1998,7 +2000,7 @@ public static partial class Gen5MslTranslator
                     var source = sourceShift == 0
                         ? $"v[{control.SourceVectorRegister}]"
                         : $"(v[{control.SourceVectorRegister}] >> {sourceShift})";
-                    Line($"sharpemu_store_device_bytes({DeviceArguments}, {address}, {source}, {byteCount}u);");
+                    Line($"sharpemu_store_device_bytes({DeviceArguments}, {address}, {source}, {byteCount}u, {(control.Glc ? "true" : "false")});");
                 }
                 else if (control.Glc && control.DwordCount == 2)
                 {
