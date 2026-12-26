@@ -177,6 +177,62 @@ public sealed unsafe class SplitTransportTests
         }
     }
 
+    // The game process ends without a word while a record waits for something only this process finishes, as the first
+    // command does for the shader precompile: the record has to hear of it, or the GPU process outlives its game.
+    [MacOSTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AParentThatEndsFreesARecordThatHoldsTheLoop(bool toldBeforeItEnds)
+    {
+        using var host = GpuRemoteChannel.Create(SharedMemoryRegion.CreateUniqueName("setest"));
+        var hello = GpuPeerInfo.DescribeThisProcess();
+        Assert.True(host.Outbound.TryWrite((uint)GpuRemoteMessage.Hello, in hello));
+        using var parent = Process.Start(new ProcessStartInfo("/bin/cat") { RedirectStandardInput = true })!;
+        using var client = GpuProcessClient.Attach(host.Name, parent.Id, TimeSpan.FromSeconds(5));
+        using var gone = new ManualResetEventSlim();
+        var service = new HoldingService(gone);
+        client.Service = service;
+        if (toldBeforeItEnds) client.ParentGone = gone.Set;
+        var exitCode = -1;
+        var loop = new Thread(() => exitCode = client.Run()) { IsBackground = true };
+        loop.Start();
+        var message = new ShaderHeaderMessage { CodeAddress = 0x1000, HeaderAddress = 0x2000 };
+        Assert.True(host.Outbound.TryWrite((uint)GpuRemoteMessage.ShaderHeader, in message));
+        Assert.True(service.Holds.Wait(5_000));
+
+        parent.StandardInput.Close();
+        if (!toldBeforeItEnds)
+        {
+            Assert.True(SpinWait.SpinUntil(() => client.ParentExited, 5_000));
+            client.ParentGone = gone.Set;
+        }
+
+        Assert.True(loop.Join(10_000), "the message loop still runs without its parent");
+        Assert.Equal(GpuProcessClient.ExitHostGone, exitCode);
+        Assert.True(client.ParentExited);
+    }
+
+    private sealed class HoldingService(ManualResetEventSlim gone) : IGpuHostService
+    {
+        public ManualResetEventSlim Holds { get; } = new();
+
+        public void HandleRecord(uint type, ReadOnlySpan<byte> payload)
+        {
+            Holds.Set();
+            gone.Wait();
+        }
+
+        public int HandleCall(uint opcode, ReadOnlySpan<byte> request, Span<byte> response, out int status)
+        {
+            status = 0;
+            return 0;
+        }
+
+        public void Stop()
+        {
+        }
+    }
+
     [MacOSFact]
     public void TheClientHandsUnknownRecordsAndCallsToItsService()
     {
