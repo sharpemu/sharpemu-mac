@@ -395,6 +395,100 @@ public sealed class AmprAmmTests
         Assert.False(amm.TryRead(range, out _));
     }
 
+    // The GPU worker stands still while pages go, not while the same commands map others: the pool here is so small that the
+    // new pages are the released ones.
+    [AmmTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ThePagesACommandRunTakesAreReleasedBeforeItMapsAny(bool releaseFirst)
+    {
+        const ulong size = 0x10_0000, unmapped = AreaStart + 0x1200_0000, replaced = unmapped + size;
+        const ulong mapped = unmapped + 4 * size, committed = unmapped + 5 * size;
+        if (Environment.SystemPageSize != 4096)
+        {
+            throw new AmmAreaUnavailableException("The GPU memory manager needs native 4 KiB page protection.");
+        }
+
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+        amm.Give(2 * size, auto: true);
+        using var memory = new GuestGpuMemory(amm.Kernel.Memory);
+        var changes = new List<string>();
+        var relay = new RecordingRelay(() => changes.Add(
+            $"{memory.Covers(unmapped, 4)} {memory.Covers(replaced, 4)} {memory.Covers(mapped, 4)} {memory.Covers(committed, 4)}"));
+        var (previous, setting) = (GuestGpuMemoryHook.Current, AmprExports.AmmReleasesFirst);
+        AmprExports.AmmReleasesFirst = releaseFirst;
+        GuestGpuMemoryHook.Attach(memory);
+        memory.AttachGpuQueue(relay, null);
+        try
+        {
+            amm.Record(c => c.Map(unmapped, size, 0, CpuGpuReadWrite));
+            amm.Record(c => c.Map(replaced, size, 0, CpuGpuReadWrite));
+            amm.Submit();
+            Assert.Empty(changes);
+
+            amm.Record(c => c.Unmap(unmapped, size));
+            amm.Record(c => c.Counter(117, 41));
+            amm.Record(c => c.Map(replaced, size, 0, CpuGpuReadWrite));
+            amm.Record(c => c.Map(mapped, size / 2, 0, CpuGpuReadWrite));
+            amm.Record(c => c.AllocatePaForPrt(committed, size / 2, 0, CpuGpuReadWrite));
+            amm.Submit();
+
+            // One change stops the worker, and at its end: nothing mapped yet, or everything.
+            Assert.Equal([releaseFirst ? "False False False False" : "False True True True"], changes);
+            Assert.False(memory.Covers(unmapped, 4));
+            Assert.True(memory.Covers(replaced, size) && memory.Covers(mapped, size / 2) && memory.Covers(committed, size / 2));
+            Assert.Equal(41UL, AmprExports.ReadCounter(117, 1));
+            amm.Write(replaced + size - 8, 7);
+            amm.Write(committed + size / 2 - 8, 8);
+
+            // The pool is empty now: the run releases a range and fails at the map that asks for more than that.
+            changes.Clear();
+            amm.Record(c => c.Unmap(mapped, size / 2));
+            amm.Record(c => c.Map(unmapped, size, 0, CpuGpuReadWrite));
+            amm.Submit(Eagain);
+            Assert.Single(changes);
+            Assert.False(memory.Covers(mapped, 4) || memory.Covers(unmapped, 4));
+
+            // A move needs its source where it is: the run stays one change.
+            changes.Clear();
+            amm.Record(c => c.Remap(unmapped, committed, size / 2, CpuGpuReadWrite));
+            amm.Record(c => c.Map(mapped, size / 2, 0, CpuGpuReadWrite));
+            amm.Submit();
+            Assert.Equal(["True True True False"], changes);
+        }
+        finally
+        {
+            memory.AttachGpuQueue(null, null);
+            GuestGpuMemoryHook.Attach(previous);
+            AmprExports.AmmReleasesFirst = setting;
+        }
+    }
+
+    // Runs relayed work at once, as the GPU worker, and calls back at the end of each piece.
+    // Calls ran for each change the GPU worker is stopped for. Posted notices do not stop it.
+    private sealed class RecordingRelay(Action ran) : IGpuQueueRelay
+    {
+        public bool IsGpuQueueThread { get; private set; }
+        public void Post(Action work) => Run(work);
+        public void RunOnGpuQueue(Action work) => _ = TryRunOnGpuQueue(work);
+
+        public bool TryRunOnGpuQueue(Action work)
+        {
+            Run(work);
+            ran();
+            return true;
+        }
+
+        private void Run(Action work)
+        {
+            var nested = IsGpuQueueThread;
+            IsGpuQueueThread = true;
+            try { work(); }
+            finally { IsGpuQueueThread = nested; }
+        }
+    }
+
     [AmmFact]
     public void AMapOverMappedPagesReplacesThemAndReturnsTheirPages()
     {

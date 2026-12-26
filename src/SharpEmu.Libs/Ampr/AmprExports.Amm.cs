@@ -477,7 +477,14 @@ public static partial class AmprExports
         if (firstMapping < 0)
             result = Apply();
         else if (TryReserveAmmArea(ctx))
-            result = RunAmmMappingTransaction(Apply, OnlyAdds, OnlyUncachedUnmaps);
+        {
+            // The pages the release below frees are the prefix's own: no other queue's commands run before it has taken them.
+            lock (_ammPrefixGate)
+            {
+                ReleaseTakenPagesFirst(ctx, captured, start, end);
+                result = RunAmmMappingTransaction(Apply, OnlyAdds, OnlyUncachedUnmaps);
+            }
+        }
         else
         {
             // Leading counter writes precede the first mapping failure.
@@ -526,22 +533,84 @@ public static partial class AmprExports
 
         bool OnlyAdds()
         {
-            // A later command over an earlier commitment can replace it or change its protection.
+            // A later command over an earlier commitment can replace it or change its protection. An unmap of a range that
+            // holds no pages, as ReleaseTakenPagesFirst leaves it, takes nothing from the GPU.
             AvlSpanSet? committed = null;
             for (var i = start; i < end; i++)
             {
                 var entry = captured.Order[i];
                 if (entry.Kind != 4) continue;
                 var command = captured.AmmCommands[entry.Index];
-                if (command.Kind is not (AmmCommandKind.Map or AmmCommandKind.AllocatePaForPrt or AmmCommandKind.MapAsPrt) ||
+                var commits = command.Kind is AmmCommandKind.Map or AmmCommandKind.AllocatePaForPrt;
+                if (!commits && command.Kind is not (AmmCommandKind.MapAsPrt or AmmCommandKind.Unmap or AmmCommandKind.UnmapToPrt) ||
                     committed?.Overlaps(command.Address, command.Size) == true ||
                     !KernelMemoryCompatExports.IsUntouchedByGpu(command.Address, command.Size))
                     return false;
-                if (i + 1 < end && command.Kind != AmmCommandKind.MapAsPrt)
+                if (i + 1 < end && commits)
                     (committed ??= new()).Add(command.Address, command.Size);
             }
             return true;
         }
+    }
+
+    // SHARPEMU_AMM_RELEASE_FIRST=0 applies a prefix that both takes pages and maps some in one change on the GPU worker.
+    internal static bool AmmReleasesFirst { get; set; } = Environment.GetEnvironmentVariable("SHARPEMU_AMM_RELEASE_FIRST") != "0";
+
+    private static readonly object _ammPrefixGate = new();
+
+    // Only a command that takes pages away needs the GPU worker to stand still; one that maps free pages does not (OnlyAdds).
+    // A prefix with both kept the worker parked while it mapped, which is most of its work: a title that streams its world
+    // sends a few dozen commands at once, and the worker stood for 30 to 80 ms. So the pages the prefix takes are released
+    // first, in a change of their own, and the commands then run over ranges the GPU knows nothing of. No command of a prefix
+    // takes pages an earlier one maps (OverlapsPrefix), and each still releases what it finds, so the outcome is the same. A
+    // prefix that moves pages or changes their protection needs them where they are and stays whole.
+    private static void ReleaseTakenPagesFirst(CpuContext ctx, CapturedCommands captured, int start, int end)
+    {
+        if (!AmmReleasesFirst) return;
+        var ranges = new List<(ulong Address, ulong Size)>();
+        var maps = false;
+        for (var i = start; i < end; i++)
+        {
+            if (captured.Order[i].Kind != 4) continue;
+            var command = captured.AmmCommands[captured.Order[i].Index];
+            switch (command.Kind)
+            {
+                case AmmCommandKind.AllocatePaForPrt:
+                    maps = true;
+                    continue;
+                case AmmCommandKind.Map:
+                    maps = true;
+                    break;
+                case AmmCommandKind.Unmap or AmmCommandKind.MapAsPrt:
+                    break;
+                case AmmCommandKind.UnmapToPrt:
+                    // Refused on a range that is not PRT, which then keeps its pages.
+                    lock (_ammGate)
+                    {
+                        if (!IsAmmPrtLocked(command.Address, command.Address + command.Size)) return;
+                    }
+                    break;
+                default:
+                    return;
+            }
+
+            if (TakenPagesOf(command).Count != 0) ranges.Add((command.Address, command.Size));
+        }
+
+        if (!maps || ranges.Count == 0) return;
+        _ = RunAmmMappingTransaction(
+            () =>
+            {
+                foreach (var (address, size) in ranges)
+                {
+                    // A failure is the command's own to report: it releases the range again.
+                    if (ReleaseAmmRangeLocked(ctx, address, size) is not 0 and var status) return status;
+                }
+
+                return 0;
+            },
+            static () => false,
+            memory => ranges.TrueForAll(range => memory.IsRangeUncached(range.Address, range.Size)));
     }
 
     // An earlier buffer's pending read of the pages a command takes lands first.

@@ -20,7 +20,8 @@ public sealed class AmmTheoryAttribute : TheoryAttribute
 {
 }
 
-public sealed class AmmAreaUnavailableException() : Exception("The AMM area could not be reserved in this test process.");
+public sealed class AmmAreaUnavailableException(string reason = "The AMM area could not be reserved in this test process.")
+    : Exception(reason);
 
 public sealed class AmmFactDiscoverer(IMessageSink diagnostics) : IXunitTestCaseDiscoverer
 {
