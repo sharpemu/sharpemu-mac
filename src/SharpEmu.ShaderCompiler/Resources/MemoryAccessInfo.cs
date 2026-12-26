@@ -62,11 +62,11 @@ public enum ImageResourceClass : byte
 }
 
 [Flags]
-public enum ImageSampleFlags : uint
+public enum ImageSampleFlags : ushort
 {
     None = 0,
-    Compare = 1u << 3,
-    Adjust = 1u << 10,
+    Compare = 1 << 3,
+    Adjust = 1 << 10,
 }
 
 // The decoded facts of one memory access, one entry per accessed dword for scalar
@@ -82,13 +82,21 @@ public sealed class MemoryAccessInfo
     public uint Resource { get; set; } = NoResource;
     public uint Sampler { get; set; } = NoResource;
     public uint Offset { get; init; }
-    public uint Dmask { get; init; }
-    public uint DataDwords { get; init; } = 1;
-    public uint DataBits { get; init; } = 32;
-    public uint ComponentIndex { get; init; }
-    public uint ComponentCount { get; init; } = 1;
-    public uint DataFormat { get; init; }
-    public uint NumberFormat { get; init; }
+    // Small numbers, held in a byte each: a title's programs have over a million accesses. One that does not fit throws.
+    public uint Dmask { get => _dmask; init => _dmask = checked((byte)value); }
+    public uint DataDwords { get => _dataDwords; init => _dataDwords = checked((byte)value); }
+    public uint DataBits { get => _dataBits; init => _dataBits = checked((byte)value); }
+    public uint ComponentIndex { get => _componentIndex; init => _componentIndex = checked((byte)value); }
+    public uint ComponentCount { get => _componentCount; init => _componentCount = checked((byte)value); }
+    public uint DataFormat { get => _dataFormat; init => _dataFormat = checked((byte)value); }
+    public uint NumberFormat { get => _numberFormat; init => _numberFormat = checked((byte)value); }
+    private readonly byte _dmask;
+    private readonly byte _dataDwords = 1;
+    private readonly byte _dataBits = 32;
+    private readonly byte _componentIndex;
+    private readonly byte _componentCount = 1;
+    private readonly byte _dataFormat;
+    private readonly byte _numberFormat;
     public ImageSampleFlags ImageSampleFlags { get; init; }
     public ImageDimension ImageDimension { get; init; }
     // DIM_CUBE: the access addresses faces, which only a cube descriptor has.
@@ -153,7 +161,9 @@ public sealed class MemoryAccessInfo
 public sealed class MemoryAccessTable
 {
     private readonly List<MemoryAccessInfo> _entries = [];
-    private readonly Dictionary<(uint Pc, uint Component), int> _indexByPc = [];
+    // Only for a table whose entries were not added in ascending order of program counter and component: a program's
+    // instructions are in that order, and its table finds an entry by binary search.
+    private Dictionary<(uint Pc, uint Component), int>? _indexByPc;
 
     public IReadOnlyList<MemoryAccessInfo> Entries => _entries;
 
@@ -164,16 +174,59 @@ public sealed class MemoryAccessTable
     public int Add(MemoryAccessInfo entry)
     {
         var index = _entries.Count;
+        if (_indexByPc is null && index != 0 && Key(entry) <= Key(_entries[index - 1]))
+        {
+            _indexByPc = new(index + 1);
+            for (var earlier = 0; earlier < index; earlier++)
+            {
+                _indexByPc[(_entries[earlier].Pc, _entries[earlier].ComponentIndex)] = earlier;
+            }
+        }
+
         _entries.Add(entry);
-        _indexByPc[(entry.Pc, entry.ComponentIndex)] = index;
+        if (_indexByPc is not null)
+        {
+            _indexByPc[(entry.Pc, entry.ComponentIndex)] = index;
+        }
+
         return index;
     }
 
-    public bool TryGetIndex(uint pc, uint component, out int index) =>
-        _indexByPc.TryGetValue((pc, component), out index);
+    private static ulong Key(MemoryAccessInfo entry) => Key(entry.Pc, entry.ComponentIndex);
+
+    private static ulong Key(uint pc, uint component) => ((ulong)pc << 32) | component;
+
+    // An entry added again under the same program counter and component replaces the earlier one here.
+    public bool TryGetIndex(uint pc, uint component, out int index)
+    {
+        if (_indexByPc is { } indexByPc)
+        {
+            return indexByPc.TryGetValue((pc, component), out index);
+        }
+
+        var key = Key(pc, component);
+        var low = 0;
+        var high = _entries.Count - 1;
+        while (low <= high)
+        {
+            var middle = (low + high) >>> 1;
+            var found = Key(_entries[middle]);
+            if (found == key)
+            {
+                index = middle;
+                return true;
+            }
+
+            if (found < key) low = middle + 1;
+            else high = middle - 1;
+        }
+
+        index = 0;
+        return false;
+    }
 
     public MemoryAccessInfo? Find(uint pc, uint component = 0) =>
-        _indexByPc.TryGetValue((pc, component), out var index) ? _entries[index] : null;
+        TryGetIndex(pc, component, out var index) ? _entries[index] : null;
 
     // One entry per memory instruction; scalar loads get one entry per loaded dword.
     public static MemoryAccessTable Build(Gen5ShaderProgram program, IReadOnlySet<uint>? fixedFunctionVertexLoads = null)
@@ -217,6 +270,7 @@ public sealed class MemoryAccessTable
             }
         }
 
+        table._entries.TrimExcess();
         return table;
     }
 
