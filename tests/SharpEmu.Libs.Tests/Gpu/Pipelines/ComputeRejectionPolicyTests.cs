@@ -78,7 +78,10 @@ public sealed class ComputeRejectionPolicyTests
             Assert.Equal(0, guest.Compiler.Compilations);
             if (!rejectPlan && value == "0")
             {
+                // The refusal stands for the session; a new one translates again.
                 guest.Compiler.Rejection = null;
+                Assert.False(Lookup().Available);
+                cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry);
                 Assert.True(Lookup().Available);
                 Assert.Single(guest.Host.Modules);
             }
@@ -118,6 +121,39 @@ public sealed class ComputeRejectionPolicyTests
         {
             Environment.SetEnvironmentVariable(BindlessNullVariable, previousBindlessNull);
         }
+    }
+
+    // Translating a large program takes tens of milliseconds, so a refused permutation is not translated again at every
+    // dispatch that is left out for it. Another place of its push data is another permutation.
+    [Fact]
+    public void ARefusedTranslationIsNotTranslatedAgain()
+    {
+        using var fatal = new FatalScope();
+        var guest = new PipelineTestGuest();
+        guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.EndProgram);
+        guest.Compiler.Rejection = "The test instruction is not supported.";
+        var source = guest.Source(CodeAddress, ShaderStage.Compute, []);
+        string Refuse(uint start)
+        {
+            var cursor = start;
+            Assert.False(guest.Programs.TryGetProgram(source, PipelineTestGuest.ComputeOptions(1), false, ref cursor,
+                out _, out _, out var rejection));
+            Assert.Equal(start, cursor);
+            return rejection;
+        }
+
+        var first = Refuse(0);
+        Assert.Contains("cannot be compiled", first);
+        Assert.Single(guest.Compiler.Requests);
+        guest.Compiler.Rejection = null;
+        Assert.Equal(first, Refuse(0));
+        Assert.Single(guest.Compiler.Requests);
+
+        var moved = 7u;
+        Assert.True(guest.Programs.TryGetProgram(source, PipelineTestGuest.ComputeOptions(1), false, ref moved,
+            out var program, out _, out _));
+        Assert.True(program.IsValid);
+        Assert.Equal(2, guest.Compiler.Requests.Count);
     }
 
     [Fact]

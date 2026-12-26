@@ -905,6 +905,38 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
         Assert.Contains("no manual interpolation plan", error, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(10u, true)]
+    // v5 and v6, two of v5..v8, hold vertex differences.
+    [InlineData(5u, false)]
+    public void ManualInterpolationBesideARelativeRead_FollowsTheTestOfItsIndex(uint first, bool translates)
+    {
+        // if (s8 < 4) v7 = v[first + s8], exported beside the interpolation.
+        uint[] words =
+        [
+            .. ManualHalfInterpolation[..^3],
+            0xBF0A8408u,                              // s_cmp_lt_u32 s8, 4
+            0xBF840002u,                              // s_cbranch_scc0 past the move
+            0xBEFC0308u,                              // s_mov_b32 m0, s8
+            Vop1(0x43, 7, V4 - 4 + first),            // v_movrels_b32 v7, v[first]
+            .. ExportAndEnd(4, 7, 4, 4),
+        ];
+        var request = Request(words, PerspCenter, PerspCenter, [0x400], 1u, supportsPerVertex: false, manualInterpolation: true);
+
+        Assert.Equal(translates, Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error));
+        if (translates)
+        {
+            Assert.DoesNotContain("barycentric_coord", shader.Source, StringComparison.Ordinal);
+            Assert.Contains("(float)sharpemu_in.interp0_1[0]", shader.Source, StringComparison.Ordinal);
+            AssertCompiles(shader);
+        }
+        else
+        {
+            Assert.Contains("VMovrelsB32", error, StringComparison.Ordinal);
+            Assert.Contains("reads a vertex value", error, StringComparison.Ordinal);
+        }
+    }
+
     // One triangle whose param0.x carries the f16 halves 10, 20 and 40 (low) over -1 (high) at
     // its vertices, and the low halves unpacked as the translated vertex stage writes them.
     private const string ManualInterpolationVertexSource = """

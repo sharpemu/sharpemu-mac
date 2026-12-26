@@ -33,8 +33,9 @@ public sealed class Gen5MoveRelativeOffsetsTests
     private uint Branch(string opcode, uint targetPc) =>
         Add(opcode, Gen5ShaderEncoding.Sopp, [], [], 0xBF820000u | (ushort)(short)((int)(targetPc - _pc - 4) / 4));
 
-    private IReadOnlyDictionary<uint, uint[]> Analyze(Func<uint, uint, bool>? writeCoversRead = null, bool selects = false) =>
-        Gen5MoveRelativeOffsets.Analyze(new Gen5ShaderProgram(0x1000, _program), writeCoversRead, selects);
+    private IReadOnlyDictionary<uint, uint[]> Analyze(
+        Func<uint, uint, bool>? writeCoversRead = null, bool selects = false, bool compares = false) =>
+        Gen5MoveRelativeOffsets.Analyze(new Gen5ShaderProgram(0x1000, _program), writeCoversRead, selects, compares);
 
     private static Gen5Operand Constant(uint encoded) => new(Gen5OperandKind.EncodedConstant, encoded);
 
@@ -67,6 +68,101 @@ public sealed class Gen5MoveRelativeOffsetsTests
         var pc = _pc;
         Add("SCbranchScc1", Gen5ShaderEncoding.Sopp, [], [], 0xBF850000u | (ushort)(short)((int)(head - pc - 4) / 4));
         return move;
+    }
+
+    // if (s8 op bound) { m0 = 3 * s8; move }, or with the branch taken into the move; s8 comes from memory.
+    private uint MoveAfterATest(string compare, bool registerFirst, uint bound, bool taken, Action? between = null)
+    {
+        Gen5Operand index = Gen5Operand.Scalar(8), constant = new(Gen5OperandKind.LiteralConstant, bound);
+        Add(compare, Gen5ShaderEncoding.Sopc, [], registerFirst ? [index, constant] : [constant, index]);
+        between?.Invoke();
+        Branch(taken ? "SCbranchScc1" : "SCbranchScc0", _pc + (taken ? 8u : 16u));
+        if (taken)
+        {
+            Add("SEndpgm", Gen5ShaderEncoding.Sopp, [], []);
+        }
+
+        Scalar("SMulI32", 9, index, Constant(Three));
+        Scalar("SMovB32", M0, Gen5Operand.Scalar(9));
+        var move = MoveRelative();
+        Add("SEndpgm", Gen5ShaderEncoding.Sopp, [], []);
+        return move;
+    }
+
+    [Theory]
+    [InlineData("SCmpLtU32", true, 3u, false, 3)]
+    [InlineData("SCmpLtU32", true, 3u, true, 3)]
+    [InlineData("SCmpLeU32", true, 3u, false, 4)]
+    [InlineData("SCmpGtU32", false, 3u, false, 3)]
+    [InlineData("SCmpGeU32", false, 3u, false, 4)]
+    // Nothing is below 0, and these leave the largest value open.
+    [InlineData("SCmpLtU32", true, 0u, false, 0)]
+    [InlineData("SCmpLtU32", true, 65u, false, 0)]
+    [InlineData("SCmpGeU32", true, 3u, false, 0)]
+    [InlineData("SCmpLtU32", false, 3u, false, 0)]
+    [InlineData("SCmpLtI32", true, 3u, false, 0)]
+    [InlineData("SCmpLgU32", true, 3u, false, 0)]
+    public void ATestOfTheIndex_BoundsItWhereItHeld(string compare, bool registerFirst, uint bound, bool taken, int values)
+    {
+        var move = MoveAfterATest(compare, registerFirst, bound, taken);
+
+        Assert.Empty(Analyze());
+        var offsets = Analyze(compares: true);
+        Assert.Equal(values != 0, offsets.ContainsKey(move));
+        Assert.Equal(Enumerable.Range(0, values).Select(static value => 3u * (uint)value), offsets.GetValueOrDefault(move, []));
+    }
+
+    [Theory]
+    [InlineData("SCmpGeU32")]
+    [InlineData("SCmpGtU32")]
+    public void ATestOfTheIndex_BoundsItWhereItFailed(string compare)
+    {
+        // if (s8 >= 3) or (s8 > 3): the move is in the else.
+        Add(compare, Gen5ShaderEncoding.Sopc, [], [Gen5Operand.Scalar(8), Constant(Three)]);
+        Branch("SCbranchScc1", _pc + 16);
+        Scalar("SMulI32", 9, Gen5Operand.Scalar(8), Constant(Three));
+        Scalar("SMovB32", M0, Gen5Operand.Scalar(9));
+        var move = MoveRelative();
+        Add("SEndpgm", Gen5ShaderEncoding.Sopp, [], []);
+
+        Assert.Equal(compare == "SCmpGeU32" ? [0u, 3, 6] : [0u, 3, 6, 9], Analyze(compares: true)[move]);
+    }
+
+    [Theory]
+    [InlineData("the index is another number by the branch")]
+    [InlineData("SCC is of another test by the branch")]
+    [InlineData("another way leads to the branch")]
+    [InlineData("another way leads to the move")]
+    [InlineData("the index is another number by the move")]
+    public void ATestThatSaysNothingOfTheIndexAtTheMove_DoesNotBoundIt(string because)
+    {
+        var rewrite = () => { Scalar("SMovB32", 8, Gen5Operand.Scalar(10)); };
+        // A conditional branch to the one the test feeds, or to what follows that one.
+        if (because.StartsWith("another way", StringComparison.Ordinal))
+        {
+            Branch("SCbranchVccz", _pc + (because.EndsWith("branch", StringComparison.Ordinal) ? 8u : 12u));
+        }
+
+        if (because == "the index is another number by the move")
+        {
+            Add("SCmpLtU32", Gen5ShaderEncoding.Sopc, [], [Gen5Operand.Scalar(8), Constant(Three)]);
+            Branch("SCbranchScc0", _pc + 16);
+            rewrite();
+            Scalar("SMovB32", M0, Gen5Operand.Scalar(8));
+            MoveRelative();
+            Add("SEndpgm", Gen5ShaderEncoding.Sopp, [], []);
+        }
+        else
+        {
+            MoveAfterATest("SCmpLtU32", registerFirst: true, 3, taken: false, because switch
+            {
+                "the index is another number by the branch" => rewrite,
+                "SCC is of another test by the branch" => () => Add("SBitcmp1B32", Gen5ShaderEncoding.Sopc, [], [Gen5Operand.Scalar(8), Constant(Two)]),
+                _ => null,
+            });
+        }
+
+        Assert.Empty(Analyze(compares: true));
     }
 
     [Fact]
