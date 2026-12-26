@@ -355,6 +355,10 @@ public static class LiveSwitches
     // (DispatchChain.StepOutputs).
     public static readonly LiveSwitch OverlapIndirectStep = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_INDIRECT_STEP"));
 
+    // Such a step's programs are not ordered for the unproven part of a pointer's reach either (OverlapPointerWindow), where it
+    // meets only what the step writes: it is the read of an unknown place they are allowed.
+    public static readonly LiveSwitch OverlapStepWindows = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_STEP_WINDOWS"));
+
     // The programs of such a step may read the images they write, if every one of them reads the same of them: each updates the
     // pixels of its own work items (DispatchChain.ImageCause). Two dispatches of one program are ordered for those reads all the
     // same. Without it every program is.
