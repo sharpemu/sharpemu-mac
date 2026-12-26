@@ -109,11 +109,12 @@ internal sealed unsafe class MetalPassRig : IDisposable
     /// With <paramref name="layer"/> the vertex program writes that render target array index.
     /// <paramref name="fetchedPosition"/> marks both programs as a full-screen pass whose positions the
     /// host reads itself from what <see cref="Draw"/> says the draw fetches.
+    /// <paramref name="secondSourceAlpha"/>, an MSL float, is the alpha of a second blend source that output 0 blends with.
     public PipelineHandle Pipeline(
         GpuFormat[] formats, string[] outputs, float left = -1f, float right = 1f, bool knownPositions = false, bool mesh = false,
-        string? discardWhen = null, uint? layer = null, Gen5MslVertexPosition? fetchedPosition = null) =>
+        string? discardWhen = null, uint? layer = null, Gen5MslVertexPosition? fetchedPosition = null, string? secondSourceAlpha = null) =>
         Host.CreateGraphicsPipeline(PipelineDescription(formats, outputs, left, right, knownPositions, mesh, discardWhen, layer,
-            fetchedPosition: fetchedPosition));
+            fetchedPosition: fetchedPosition, secondSourceAlpha: secondSourceAlpha));
 
     /// <summary>The description <see cref="Pipeline"/> creates, with its programs' modules made;
     /// <paramref name="meshProgram"/> is a mesh function gen5_ms to draw with instead of the quad's. With
@@ -122,7 +123,7 @@ internal sealed unsafe class MetalPassRig : IDisposable
         GpuFormat[] formats, string[] outputs, float left = -1f, float right = 1f, bool knownPositions = false, bool mesh = false,
         string? discardWhen = null, uint? layer = null, (string Source, Gen5MslMeshInfo Info)? meshProgram = null,
         Gen5MslVertexPosition? fetchedPosition = null, PixelInputInfo? pixelInfo = null, bool readsPrimitiveId = false,
-        GraphicsPipelineDescription? vertexOf = null)
+        GraphicsPipelineDescription? vertexOf = null, string? secondSourceAlpha = null)
     {
         var overwrites = knownPositions || fetchedPosition is not null;
         mesh |= meshProgram is not null;
@@ -193,6 +194,12 @@ internal sealed unsafe class MetalPassRig : IDisposable
             assigns.Append(CultureInfo.InvariantCulture, $"    o.c{index} = {type}({outputs[index]});\n");
         }
 
+        if (secondSourceAlpha is not null)
+        {
+            fields.Append("    float4 second [[color(0), index(1)]];\n");
+            assigns.Append(CultureInfo.InvariantCulture, $"    o.second = float4({secondSourceAlpha});\n");
+        }
+
         var pixelSource = $$"""
             #include <metal_stdlib>
             using namespace metal;
@@ -254,6 +261,14 @@ internal sealed unsafe class MetalPassRig : IDisposable
             rendering.ColorFormats[index] = formats[index];
         }
 
+        if (secondSourceAlpha is not null)
+        {
+            // CB_BLEND SRC1_ALPHA and ONE_MINUS_SRC1_ALPHA.
+            parameters.SetBlendEnable(0, true);
+            parameters.SetColorSourceBlend(0, 17);
+            parameters.SetColorDestinationBlend(0, 18);
+        }
+
         var description = new GraphicsPipelineDescription
         {
             Rendering = rendering,
@@ -274,14 +289,22 @@ internal sealed unsafe class MetalPassRig : IDisposable
     /// <summary>One draw of a pipeline into these targets, as an executor records it; <paramref name="bind"/>
     /// binds what else the draw needs (vertex buffers, the stages a variant lookup reads) after the reset;
     /// <paramref name="indexed"/> draws six indices of the index buffer it binds, <paramref name="draw"/> whatever it records.
-    /// <paramref name="upcoming"/> is what the pass is told of the draw, its six vertices from zero when not given.</summary>
+    /// <paramref name="upcoming"/> is what the pass is told of the draw, its six vertices from zero when not given.
+    /// <paramref name="breakMeshAtInstance"/> is GE_CNTL's break at every instance.</summary>
     public void Draw(
         PipelineHandle pipeline, ReadOnlySpan<Target> targets, MetalRenderHost.MetalStageBindings? stage = null,
         Action<MetalRenderHost>? bind = null, uint layers = 1, bool indexed = false, Action<IRenderHost>? draw = null,
-        UpcomingDraw? upcoming = null)
+        UpcomingDraw? upcoming = null, bool breakMeshAtInstance = false)
     {
         var host = Host;
         host.ResetBindings();
+        var width = targets[0].Width;
+        var height = targets[0].Height;
+        // Before the launch of an indirect draw is prepared (bind), as the recorder sets it.
+        host.SetDynamicState(new DynamicDrawState(
+            0, 0, width, height, 0, 1, new ScissorRectangle(0, 0, (int)width, (int)height), 1,
+            0, 0, 0, 0, false, false, GpuCompareOp.Always, false, 0, 0, 0, false, 0, 1, false, default, default,
+            (uint)targets.Length, 0xFF, BreakMeshAtInstance: breakMeshAtInstance));
         bind?.Invoke(host);
         if (stage is { Program.UsesDeviceAddresses: true })
         {
@@ -313,12 +336,6 @@ internal sealed unsafe class MetalPassRig : IDisposable
         }
 
         host.NoteJoinStages(stage is null ? ReadOnlySpan<IPreparedBindings>.Empty : new IPreparedBindings[] { stage });
-        var width = targets[0].Width;
-        var height = targets[0].Height;
-        host.SetDynamicState(new DynamicDrawState(
-            0, 0, width, height, 0, 1, new ScissorRectangle(0, 0, (int)width, (int)height), 1,
-            0, 0, 0, 0, false, false, GpuCompareOp.Always, false, 0, 0, 0, false, 0, 1, false, default, default,
-            (uint)targets.Length, 0xFF));
         host.NoteUpcomingDraw(in pipeline, upcoming ?? new UpcomingDraw(6, 0));
         host.BeginRendering(in state);
         host.BindPipeline(GpuBindPoint.Graphics, pipeline);

@@ -390,6 +390,56 @@ public sealed partial class MetalIndirectMeshletTests
         Assert.True(columns is [Shared, 0, 0, 0, 0, 0, not 0, 0], string.Join(",", columns));
     }
 
+    public enum HostWrite
+    {
+        Copy,
+        Fill,
+        Store,
+        Atomic,
+    }
+
+    // A small copy, fill or store of a queue that writes as it is parsed is the CPU's, and no recorded write names it: a
+    // draw behind it reads what it left, though a draw in front of it in the submission took the range's meshlets.
+    [Theory]
+    [InlineData(HostWrite.Copy)]
+    [InlineData(HostWrite.Fill)]
+    [InlineData(HostWrite.Store)]
+    [InlineData(HostWrite.Atomic)]
+    public void IndicesTheHostWroteBetweenTwoDrawsOfASubmissionAreDrawn(HostWrite write)
+    {
+        if (!RequireDevice()) return;
+        using var scene = new Scene(Device.Value);
+        var host = scene.Host;
+        scene.Clear();
+        scene.DrawDirect(first: 0, columns: 1);
+        const ulong bytes = IndicesPerColumn * sizeof(uint);
+        var serial = host.SubmissionSerial;
+        switch (write)
+        {
+            case HostWrite.Copy:
+                host.CopyGuestMemory(scene.IndexAddress(0), scene.IndexAddress(5), bytes);
+                break;
+            case HostWrite.Fill:
+                host.FillGuestMemory(scene.IndexAddress(0), bytes, 0);
+                break;
+            case HostWrite.Atomic:
+                // An atomic or semaphore packet settles its bytes and then changes them itself.
+                ((SharpEmu.Libs.Gpu.GpuCommands.ICommandStreamHost)host).SettleGuestBytes(scene.IndexAddress(0), bytes);
+                scene.WriteIndices(0, 5, 1);
+                break;
+            default:
+                Assert.True(host.TryWriteGuest(scene.IndexAddress(0), MemoryMarshal.AsBytes(Scene.ColumnIndices(5, 1).AsSpan())));
+                break;
+        }
+
+        scene.Clear();
+        scene.DrawDirect(first: 0, columns: 1);
+        Assert.Equal(serial, host.SubmissionSerial);
+        var columns = scene.ReadColumns();
+        byte[] expected = [0, 0, 0, 0, 0, write == HostWrite.Fill ? (byte)0 : Shared, 0, 0];
+        Assert.True(expected.SequenceEqual(columns), string.Join(",", columns));
+    }
+
     [Fact]
     public void TheSwitchOffRunsWholeTriangles()
     {

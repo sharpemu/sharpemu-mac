@@ -172,6 +172,17 @@ LOCK_HELD=0
 LOCK_QUEUE="$SHARPEMU_GAME_LOCK.queue"
 mkdir -p "$LOCK_QUEUE"
 LOCK_TICKET="$LOCK_QUEUE/$(date +%s)-$$"
+# A run stopped while it waits, for its turn or for the machine to calm down, gives its place or the lock back:
+# a lock left behind keeps every build waiting (they only look whether it exists) until the next game run.
+release_lock() {
+  rm -f "$LOCK_TICKET"
+  # Ours, and maybe not signed yet.
+  if (( LOCK_HELD )) && [[ "$(cat "$SHARPEMU_GAME_LOCK/pid" 2>/dev/null || echo $$)" == "$$" ]]; then rm -rf "$SHARPEMU_GAME_LOCK"; fi
+  LOCK_HELD=0
+}
+trap release_lock EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 touch "$LOCK_TICKET"
 lock_turn() {
   local ticket pid
@@ -185,7 +196,7 @@ lock_turn() {
 }
 while :; do
   if lock_turn && mkdir "$SHARPEMU_GAME_LOCK" 2>/dev/null; then
-    echo $$ > "$SHARPEMU_GAME_LOCK/pid"; LOCK_HELD=1; rm -f "$LOCK_TICKET"; break
+    LOCK_HELD=1; echo $$ > "$SHARPEMU_GAME_LOCK/pid"; rm -f "$LOCK_TICKET"; break
   fi
   owner="$(cat "$SHARPEMU_GAME_LOCK/pid" 2>/dev/null || true)"
   if [[ -n "$owner" ]] && ! ps -p "$owner" >/dev/null 2>&1; then rm -rf "$SHARPEMU_GAME_LOCK"; continue; fi
@@ -228,8 +239,7 @@ cleanup() {
   GPID=""
   local sampler
   for sampler in "${SAMPLER_PIDS[@]+"${SAMPLER_PIDS[@]}"}"; do kill -TERM "$sampler" 2>/dev/null || true; done
-  if (( LOCK_HELD )) && [[ "$(cat "$SHARPEMU_GAME_LOCK/pid" 2>/dev/null)" == "$$" ]]; then rm -rf "$SHARPEMU_GAME_LOCK"; fi
-  LOCK_HELD=0
+  release_lock
 }
 trap cleanup EXIT INT TERM
 

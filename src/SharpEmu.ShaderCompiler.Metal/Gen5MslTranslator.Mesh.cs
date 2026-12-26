@@ -474,7 +474,9 @@ public static partial class Gen5MslTranslator
             source.AppendLine("    uint meshlet_count;");
             source.AppendLine("    uint meshlet_vertex_base;");
             source.AppendLine("    uint meshlet_prim_base;");
-            source.AppendLine("    uint meshlet_reserved;");
+
+            // Instances that share a subgroup (Gen5MslMeshLaunch.InstancesPerSubgroup); 0 when every instance has its own.
+            source.AppendLine("    uint instances_per_subgroup;");
             source.AppendLine("};");
             source.AppendLine();
             source.AppendLine(
@@ -549,7 +551,6 @@ public static partial class Gen5MslTranslator
             var mesh = Mesh;
             source.AppendLine($"    const uint sharpemu_mesh_wave = sharpemu_tg_index / {mesh.GuestWaveLanes}u;");
             source.AppendLine("    const uint sharpemu_mesh_subgroup = sharpemu_group_id.x;");
-            source.AppendLine("    const uint sharpemu_mesh_instance = sharpemu_group_id.y;");
             source.AppendLine("    threadgroup atomic_uint sharpemu_mesh_live[2];");
             source.AppendLine("    threadgroup atomic_uint sharpemu_mesh_parked[2];");
             source.AppendLine("    threadgroup uint sharpemu_mesh_alloc[2];");
@@ -633,6 +634,15 @@ public static partial class Gen5MslTranslator
                     $"    const uint4 sharpemu_ml = sharpemu_meshlets_on ? ((device const uint4*){MeshletBufferName})[sharpemu_mesh_subgroup] : uint4(0u);");
             }
 
+            if (mesh.Amplified)
+            {
+                source.AppendLine("    const uint sharpemu_mesh_instance = sharpemu_group_id.y;");
+            }
+            else
+            {
+                EmitPackedInstances(source);
+            }
+
             source.AppendLine("    if (sharpemu_tg_index == 0u)");
             source.AppendLine("    {");
             for (var set = 0; set < 2; set++)
@@ -699,6 +709,18 @@ public static partial class Gen5MslTranslator
                 source.AppendLine("        }");
             }
 
+            if (!mesh.Amplified)
+            {
+                // The last subgroup holds the instances the draw has left.
+                source.AppendLine("        if (sharpemu_mesh_packed)");
+                source.AppendLine("        {");
+                source.AppendLine(
+                    $"            const uint sharpemu_pack_count = min({MeshDrawInfoName}.instance_count - sharpemu_mesh_first_instance, {MeshDrawInfoName}.instances_per_subgroup);");
+                source.AppendLine("            sharpemu_mesh_alloc[0] = sharpemu_pack_count * sharpemu_pack_verts;");
+                source.AppendLine("            sharpemu_mesh_alloc[1] = sharpemu_pack_count * sharpemu_pack_prims;");
+                source.AppendLine("        }");
+            }
+
             if (IsBridgedMeshWave64)
             {
                 for (var wave = 0u; wave < mesh.WavesPerThreadgroup; wave++)
@@ -750,6 +772,41 @@ public static partial class Gen5MslTranslator
             }
         }
 
+        // Small instances share a subgroup (Gen5MslMeshLaunch.InstancesPerSubgroup): it holds the whole draw once per
+        // instance, one after the other, so a lane's vertex and primitive are found in its instance's copy. Without
+        // packing one copy is without end, and every lane is in the first.
+        private void EmitPackedInstances(StringBuilder source)
+        {
+            var mesh = Mesh;
+            var count = $"{MeshDrawInfoName}.input_vertex_count";
+            source.AppendLine($"    const bool sharpemu_mesh_packed = {MeshDrawInfoName}.instances_per_subgroup != 0u;");
+            source.AppendLine(
+                $"    const uint sharpemu_mesh_first_instance = sharpemu_group_id.y * (sharpemu_mesh_packed ? {MeshDrawInfoName}.instances_per_subgroup : 1u);");
+            string primitives;
+            string vertices;
+            if (mesh.HasGeometryHalf)
+            {
+                var list = $"sharpemu_gs_input == {(uint)Gen5MslMeshInputTopology.TriangleList}u";
+                var strip = $"sharpemu_gs_input == {(uint)Gen5MslMeshInputTopology.TriangleStrip}u";
+                primitives = $"({list} ? {count} / 3u : {strip} ? {count} - 2u : {count})";
+                vertices = $"({list} ? sharpemu_pack_prims * 3u : {strip} ? sharpemu_pack_prims + 2u : sharpemu_pack_prims)";
+            }
+            else
+            {
+                var perPrimitive = Math.Max(mesh.VerticesPerPrimitive, 1u);
+                primitives = $"(sharpemu_meshlets_on ? sharpemu_ml.w >> 16u : {count} / {perPrimitive}u)";
+                vertices = $"(sharpemu_meshlets_on ? sharpemu_ml.w & 0xFFFFu : sharpemu_pack_prims * {perPrimitive}u)";
+            }
+
+            source.AppendLine($"    const uint sharpemu_pack_prims = sharpemu_mesh_packed ? {primitives} : 0xFFFFFFFFu;");
+            source.AppendLine($"    const uint sharpemu_pack_verts = sharpemu_mesh_packed ? {vertices} : 0xFFFFFFFFu;");
+            source.AppendLine("    const uint sharpemu_mesh_vertex_copy = sharpemu_tg_index / sharpemu_pack_verts;");
+            source.AppendLine("    const uint sharpemu_mesh_local_vertex = sharpemu_tg_index - sharpemu_mesh_vertex_copy * sharpemu_pack_verts;");
+            source.AppendLine("    const uint sharpemu_mesh_prim_copy = sharpemu_tg_index / sharpemu_pack_prims;");
+            source.AppendLine("    const uint sharpemu_mesh_local_prim = sharpemu_tg_index - sharpemu_mesh_prim_copy * sharpemu_pack_prims;");
+            source.AppendLine("    const uint sharpemu_mesh_instance = sharpemu_mesh_first_instance + sharpemu_mesh_vertex_copy;");
+        }
+
         // A system scalar is one the user data does not cover: below the user-data base, or
         // excluded from it - a fused program's user data starts at s0 so the geometry
         // user-data pointer can occupy s[0:1], and s2..s7 stay the launch state.
@@ -787,9 +844,9 @@ public static partial class Gen5MslTranslator
             if (mesh.HasGeometryHalf)
             {
                 source.AppendLine(
-                    "    const uint sharpemu_mesh_vertex_slot = sharpemu_gs_vertex_start + sharpemu_tg_index;");
+                    "    const uint sharpemu_mesh_vertex_slot = sharpemu_gs_vertex_start + sharpemu_mesh_local_vertex;");
                 source.AppendLine(
-                    "    const uint sharpemu_mesh_prim_slot = sharpemu_gs_prim_start + sharpemu_tg_index;");
+                    "    const uint sharpemu_mesh_prim_slot = sharpemu_gs_prim_start + sharpemu_mesh_local_prim;");
             }
             else if (mesh.Amplified)
             {
@@ -805,10 +862,10 @@ public static partial class Gen5MslTranslator
                 // never splits a primitive; the host sizes both from the same numbers.
                 source.AppendLine(
                     "    const uint sharpemu_mesh_vertex_slot = sharpemu_mesh_subgroup * " +
-                    $"{MeshDrawInfoName}.vertices_per_subgroup + sharpemu_tg_index;");
+                    $"{MeshDrawInfoName}.vertices_per_subgroup + sharpemu_mesh_local_vertex;");
                 source.AppendLine(
-                    "    const uint sharpemu_mesh_prim_slot = sharpemu_meshlets_on ? sharpemu_ml.z + sharpemu_tg_index : " +
-                    $"sharpemu_mesh_subgroup * {MeshDrawInfoName}.primitives_per_subgroup + sharpemu_tg_index;");
+                    "    const uint sharpemu_mesh_prim_slot = sharpemu_meshlets_on ? sharpemu_ml.z + sharpemu_mesh_local_prim : " +
+                    $"sharpemu_mesh_subgroup * {MeshDrawInfoName}.primitives_per_subgroup + sharpemu_mesh_local_prim;");
             }
             // With the base vertex in user data (BaseVertexUserData) the guest index counts
             // from it and the user data holds it, as on the vertex path.
@@ -823,9 +880,9 @@ public static partial class Gen5MslTranslator
                 source.AppendLine(
                     "    const uint sharpemu_mesh_vertex_index = sharpemu_meshlets_on");
                 source.AppendLine(
-                    "        ? (sharpemu_tg_index < (sharpemu_ml.w & 0xFFFFu)");
+                    "        ? (sharpemu_mesh_local_vertex < (sharpemu_ml.w & 0xFFFFu)");
                 source.AppendLine(
-                    $"            ? (uint)((int){MeshletBufferName}[{MeshDrawInfoName}.meshlet_vertex_base + sharpemu_ml.x + sharpemu_tg_index]{baseVertexTerm})");
+                    $"            ? (uint)((int){MeshletBufferName}[{MeshDrawInfoName}.meshlet_vertex_base + sharpemu_ml.x + sharpemu_mesh_local_vertex]{baseVertexTerm})");
                 source.AppendLine("            : 0u)");
                 source.AppendLine($"        : {plainVertexIndex};");
             }
@@ -884,18 +941,21 @@ public static partial class Gen5MslTranslator
                 // A GS half's offsets name the ES vertices of the lane's input primitive, in
                 // the draw's topology, each as the subgroup-local vertex index times the ESGS
                 // ring item size (RingOffset), the units the guest divides by. An odd strip
-                // triangle swaps its first two vertices to keep winding.
+                // triangle swaps its first two vertices to keep winding. The copies of a strip that instances share a
+                // subgroup as each have two vertices more than triangles.
                 var list = (uint)Gen5MslMeshInputTopology.TriangleList;
                 var point = (uint)Gen5MslMeshInputTopology.PointList;
                 var strip = (uint)Gen5MslMeshInputTopology.TriangleStrip;
                 source.AppendLine(
-                    $"    uint sharpemu_gs_v0 = sharpemu_gs_input == {list}u ? sharpemu_tg_index * 3u : sharpemu_tg_index;");
+                    $"    uint sharpemu_gs_v0 = sharpemu_gs_input == {list}u ? sharpemu_tg_index * 3u");
+                source.AppendLine(
+                    $"        : sharpemu_gs_input == {strip}u ? sharpemu_mesh_prim_copy * sharpemu_pack_verts + sharpemu_mesh_local_prim : sharpemu_tg_index;");
                 source.AppendLine(
                     $"    uint sharpemu_gs_v1 = sharpemu_gs_input == {point}u ? 0u : sharpemu_gs_v0 + 1u;");
                 source.AppendLine(
                     $"    const uint sharpemu_gs_v2 = sharpemu_gs_input == {point}u ? 0u : sharpemu_gs_v0 + 2u;");
                 source.AppendLine(
-                    $"    if (sharpemu_gs_input == {strip}u && ((sharpemu_gs_prim_start + sharpemu_tg_index) & 1u) != 0u)");
+                    $"    if (sharpemu_gs_input == {strip}u && (sharpemu_mesh_prim_slot & 1u) != 0u)");
                 source.AppendLine("    {");
                 source.AppendLine("        const uint sharpemu_gs_swap = sharpemu_gs_v0;");
                 source.AppendLine("        sharpemu_gs_v0 = sharpemu_gs_v1;");
@@ -923,11 +983,13 @@ public static partial class Gen5MslTranslator
                     $"    const uint sharpemu_mesh_prim_base = sharpemu_tg_index * {perPrimitive}u;");
 
                 // A meshlet's triangle is three 8-bit local vertex indices; the same 16-bit
-                // field encoding applies, so the guest decodes them identically.
+                // field encoding applies, so the guest decodes them identically. Each index counts on from the vertices
+                // of the instances before the lane's in the subgroup.
                 source.AppendLine(
-                    "    const uint sharpemu_mesh_prim_packed = sharpemu_meshlets_on && sharpemu_tg_index < (sharpemu_ml.w >> 16u)");
+                    "    const uint sharpemu_mesh_prim_packed = sharpemu_meshlets_on && sharpemu_mesh_local_prim < (sharpemu_ml.w >> 16u)");
                 source.AppendLine(
-                    $"        ? {MeshletBufferName}[{MeshDrawInfoName}.meshlet_prim_base + sharpemu_ml.y + sharpemu_tg_index] : 0u;");
+                    $"        ? {MeshletBufferName}[{MeshDrawInfoName}.meshlet_prim_base + sharpemu_ml.y + sharpemu_mesh_local_prim] +");
+                source.AppendLine("            sharpemu_mesh_prim_copy * sharpemu_pack_verts * 0x010101u : 0u;");
                 if (_request.PrimitiveShader is { Passthrough: true })
                 {
                     // Passthrough mode: v0 is the primitive export itself, one 10-bit field

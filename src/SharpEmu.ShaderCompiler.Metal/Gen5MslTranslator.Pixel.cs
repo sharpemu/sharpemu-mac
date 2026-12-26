@@ -1118,6 +1118,15 @@ public static partial class Gen5MslTranslator
                     };
             }
 
+            if (binding.Value.DualSourceAlpha)
+            {
+                // The export's own alpha, before the component swap moves it. An export without alpha reads it back from
+                // the color output, so this comes before that output is written.
+                const string second = $"sharpemu_out.{DualSourceAlphaField}";
+                var alpha = binding.Value.ClampToUnit ? $"saturate({values[3]})" : values[3];
+                Line($"{second} = {ExecSelect($"float4({alpha})", second)};");
+            }
+
             if (binding.Value.ComponentMapping != Gen5ColorComponentMapping.Identity)
             {
                 var mappedValues = new string[4];
@@ -1564,6 +1573,9 @@ public static partial class Gen5MslTranslator
             Input(14, PixelSystemInput(14));
             Input(15, PixelSystemInput(15));
         }
+
+        // The second blend source that carries the color output's alpha (Gen5PixelOutputBinding.DualSourceAlpha).
+        private const string DualSourceAlphaField = "sharpemu_source_alpha";
 
         // The ObjPrimID write that adds the primitive index (Gen5MslPrimitiveId).
         private bool WritesPrimitiveId => _stage == Gen5MslStage.Pixel &&

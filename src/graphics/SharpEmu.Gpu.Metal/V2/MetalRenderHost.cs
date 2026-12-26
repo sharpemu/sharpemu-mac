@@ -2246,6 +2246,7 @@ internal sealed partial class MetalRenderHost :
 
     private void WriteGuestPattern(ulong address, ulong size, uint value)
     {
+        _meshletCache?.OnHostWrite(address, size);
         SharpEmu.HLE.GpuWriteRing.Record(address, size, SubmissionSerial, "host-fill", "fill pattern");
         if (_guard is null)
         {
@@ -2435,6 +2436,7 @@ internal sealed partial class MetalRenderHost :
 
     private void CopyGuestBytesOnHost(ulong destination, ulong source, ulong size)
     {
+        _meshletCache?.OnHostWrite(destination, size);
         SupersedeKernelCopyChecks(destination, size);
         _cpOverlay.Forget(destination, size);
         _labelOverlay.Forget(destination, size);
