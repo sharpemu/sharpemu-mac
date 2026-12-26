@@ -5,7 +5,11 @@ using Iced.Intel;
 
 namespace SharpEmu.Core.Cpu.Native;
 
-internal sealed record IdleLoop(int Instructions, ulong[] WaitCalls, ulong[] WorkCalls);
+internal sealed record IdleLoop(int Instructions, ulong[] WaitCalls, ulong[] WorkCalls)
+{
+    /// <summary>Every call a round of the wait makes, also those it makes under a lock.</summary>
+    internal ulong[] RoundCalls { get; init; } = [];
+}
 
 internal static class IdleLoopProver
 {
@@ -175,7 +179,10 @@ internal static class IdleLoopProver
         }
 
         reason = "";
-        return new IdleLoop(instructions, waitCalls.ToArray(), FindWorkCalls(machine, path));
+        return new IdleLoop(instructions, waitCalls.ToArray(), FindWorkCalls(machine, path))
+        {
+            RoundCalls = path.Where(address => IsWaitCall(machine, address)).ToArray(),
+        };
     }
 
     private static bool CanRunBesideWaiter(GuestCodeInterpreter machine, int instructions, ulong outerStack, int steps)

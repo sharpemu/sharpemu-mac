@@ -26,7 +26,6 @@ internal sealed class IdleThreadMonitor(
     internal const string LogEnvironmentVariable = "SHARPEMU_LOG_IDLE_THREADS";
 
     private const int PeriodsPerSleepReport = 100;
-    private const int LongestBackoffPeriods = 100;
 
     private sealed class Suspect
     {
@@ -44,6 +43,9 @@ internal sealed class IdleThreadMonitor(
 
     /// <summary>The share of a core from which a thread is looked at.</summary>
     internal double SuspiciousShare { get; init; } = 0.4;
+
+    /// <summary>The most periods between two looks at a thread that stays busy.</summary>
+    internal int LongestBackoffPeriods { get; init; } = 100;
 
     internal void Start() =>
         new Thread(Run) { IsBackground = true, Name = "SharpEmu idle loop monitor" }.Start();
@@ -134,6 +136,14 @@ internal sealed class IdleThreadMonitor(
 
         if (IdleWaitHooks.IsInstalled(loop))
         {
+            if (!IdleWaitHooks.Covers(loop))
+            {
+                IdleWaitHooks.Extend(loop);
+                Console.Error.WriteLine(
+                    $"[LOADER][INFO] Idle guest loop at 0x{loop.WaitCalls[0]:X} also waits in a longer round: " +
+                    $"thread='{thread.Name}' round={loop.Instructions} instructions.");
+            }
+
             return true;
         }
 

@@ -296,18 +296,27 @@ public sealed unsafe class IdleLoopTests : IDisposable
     // does every piece of work it is given.
     [NativeX64Fact]
     public Task TheMonitorPutsAPollingThreadToSleepAndItStillTakesWork() => BlockedWindowExecutionTests.WithFaultHandler(
-        typeof(IdleLoopTests), nameof(TheMonitorPutsAPollingThreadToSleepAndItStillTakesWork), PutAPollingThreadToSleep);
+        typeof(IdleLoopTests), nameof(TheMonitorPutsAPollingThreadToSleepAndItStillTakesWork), () => PutAPollingThreadToSleep(false));
 
-    private void PutAPollingThreadToSleep()
+    // After a while the wait makes one more call in every round, which looked like work when the loop was found.
+    [NativeX64Fact]
+    public Task AThreadWhoseWaitChangesItsRoundSleepsAgain() => BlockedWindowExecutionTests.WithFaultHandler(
+        typeof(IdleLoopTests), nameof(AThreadWhoseWaitChangesItsRoundSleepsAgain), () => PutAPollingThreadToSleep(true));
+
+    private void PutAPollingThreadToSleep(bool changesItsRound)
     {
         Assert.True(IdleWaitHooks.IsSupported);
         const int stopOffset = 32;
+        const int lateOffset = 40;
         const int slowestAnswerMilliseconds = 2000;
         var code = Assemble(a =>
         {
             var again = a.CreateLabel();
             var idle = a.CreateLabel();
+            var next = a.CreateLabel();
             var poll = a.CreateLabel();
+            var check = a.CreateLabel();
+            var count = a.CreateLabel();
             var wait = a.CreateLabel();
             a.push(rbx);
             a.mov(rbx, (ulong)_data);
@@ -319,10 +328,21 @@ public sealed unsafe class IdleLoopTests : IDisposable
             a.je(idle);
             a.@lock.dec(__qword_ptr[rbx + WorkOffset]);
             a.@lock.inc(__qword_ptr[rbx + DoneOffset]);
+            a.jmp(next);
             a.Label(ref idle);
+            a.cmp(__dword_ptr[rbx + lateOffset], 0);
+            a.je(next);
+            a.call(check);
+            a.Label(ref next);
             a.cmp(__dword_ptr[rbx + stopOffset], 0);
             a.je(again);
             a.pop(rbx);
+            a.ret();
+            a.Label(ref check);
+            a.mov(ecx, 4000);
+            a.Label(ref count);
+            a.dec(ecx);
+            a.jne(count);
             a.ret();
             a.Label(ref poll);
             a.xor(eax, eax);
@@ -351,6 +371,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
         {
             // Next to other suites the thread gets much less than a core.
             SuspiciousShare = 0.01,
+            LongestBackoffPeriods = 5,
         };
         using var handle = DirectExecutionBackend.OpenThreadForContext((uint)threadId);
         try
@@ -359,8 +380,19 @@ public sealed unsafe class IdleLoopTests : IDisposable
             monitor.Start();
             var sleeps = IdleWaitHooks.CountSleeps();
             Assert.True(SpinWait.SpinUntil(() => IdleWaitHooks.CountSleeps() - sleeps > 100, 20_000), "the thread never slept");
-            Assert.Equal(1, changes);
+            // The wait call and the one that may be work.
+            Assert.Equal(2, changes);
             Assert.InRange(MeasureShare(handle), 0, 0.5);
+
+            if (changesItsRound)
+            {
+                Volatile.Write(ref *(int*)(_data + lateOffset), 1);
+                Thread.Sleep(20);
+                sleeps = IdleWaitHooks.CountSleeps();
+                Assert.True(SpinWait.SpinUntil(() => IdleWaitHooks.CountSleeps() - sleeps > 100, 20_000), "the thread never slept in its longer round");
+                Assert.Equal(2, changes);
+                Assert.InRange(MeasureShare(handle), 0, 0.5);
+            }
 
             for (var piece = 1; piece <= 50; piece++)
             {
