@@ -24,6 +24,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
              Link="Diagnostics\Shared\MacOSHostMemoryProbe.cs" />
     <Compile Include="..\SharpEmu.Cpu.DirectExecution.MacOS.X64\Diagnostics\MacOSHostSymbolizer.cs"
              Link="Diagnostics\Shared\MacOSHostSymbolizer.cs" />
+    <Compile Include="..\SharpEmu.Cpu.DirectExecution.MacOS.X64\Threading\MacOSThreadPorts.cs"
+             Link="Threading\Shared\MacOSThreadPorts.cs" />
   </ItemGroup>
 
   <Import Project="..\..\..\SharpEmu.Cpu.Translation\Native\native.targets" />

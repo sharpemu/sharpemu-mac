@@ -34,6 +34,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
     private readonly byte* _code;
     private readonly byte* _data;
     private readonly byte* _stack;
+    private readonly EmittedCodeCaller _caller = new();
     private ulong _codeEnd;
 
     public IdleLoopTests()
@@ -45,9 +46,13 @@ public sealed unsafe class IdleLoopTests : IDisposable
         _stack = _data + DataBytes;
     }
 
-    public void Dispose() => HostMemory.Free(_code, 0, HostMemory.MEM_RELEASE);
+    public void Dispose()
+    {
+        _caller.Dispose();
+        HostMemory.Free(_code, 0, HostMemory.MEM_RELEASE);
+    }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void FindsTheCallOfAPollingLoopAndTheCallThatRunsWork()
     {
         var loop = Prove(static (a, poll, work) =>
@@ -66,7 +71,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
         Assert.Equal([labels.Start + 9], loop.WorkCalls);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void WaitsOnlyWhereTheLoopHoldsNoLock()
     {
         var loop = Prove(static (a, poll, work) =>
@@ -89,7 +94,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
         Assert.Equal(labels.Second, loop.WaitCalls[0]);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void RefusesALoopThatCallsOnlyWhileItHoldsALock()
     {
         Assert.Null(Prove(static (a, poll, _) =>
@@ -108,7 +113,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
         Assert.Contains("holds a lock", reason);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void RefusesALoopThatMakesProgress()
     {
         Assert.Null(Prove(static (a, poll, _) =>
@@ -122,7 +127,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
         Assert.Equal("no repetition", reason);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void RefusesALoopThatWaitsOnlyForTime()
     {
         Assert.Null(Prove(static (a, poll, _) =>
@@ -137,7 +142,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
         Assert.Contains("only for time", reason);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void RefusesALoopThatLeavesGuestCode()
     {
         Assert.Null(Prove(static (a, poll, _) =>
@@ -150,7 +155,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
         Assert.Contains("left guest code", reason);
     }
 
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData(0, true)]
     [InlineData(1, false)]
     [InlineData(100_000, false)]
@@ -183,7 +188,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
             CreateMachine(loop.WaitCalls[0]), loop.Instructions, (ulong)_stack, (ulong)_stack + StackBytes));
     }
 
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData(false)]
     [InlineData(true)]
     public void WaitingKeepsEveryRegister(bool worked)
@@ -191,15 +196,14 @@ public sealed unsafe class IdleLoopTests : IDisposable
         Assert.True(IdleWaitHooks.IsSupported);
         var calls = AssembleRegisterCheck(worked);
         var result = (ulong)_data + OutputOffset + ResultOffset;
-        var run = (delegate* unmanaged<void>)_code;
-        run();
+        _caller.Call((nint)_code);
         var expected = new Span<byte>((void*)result, ResultBytes).ToArray();
         Assert.True(IdleWaitHooks.TryInstall(new IdleLoop(1_000_000, [calls[^1]], calls[..^1]), new IdleWaitHooks.Policy(0, 0, 1, 100, 100)));
         var before = IdleWaitHooks.CountSleeps();
         for (var round = 0; round < 20; round++)
         {
             new Span<byte>((void*)result, ResultBytes).Clear();
-            run();
+            _caller.Call((nint)_code);
             Assert.Equal(expected, new Span<byte>((void*)result, ResultBytes).ToArray());
         }
 
@@ -209,39 +213,52 @@ public sealed unsafe class IdleLoopTests : IDisposable
     }
 
     // macOS ends an ordinary 2.5 ms sleep 1.3 ms late, and a parked worker's next job waits for that.
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void AShortSleepIsNotCoalesced()
     {
-        var routine = DirectExecutionPlatform.Current.GetRuntimeRoutine(HostRuntimeFunction.SleepHundredNanoseconds);
+        var routine = IdleWaitHooks.AddressOf(HostRuntimeFunction.SleepHundredNanoseconds);
         if (routine == 0) return;
         const int microseconds = 2500;
-        // The routine takes RCX and RDX, the fourth and the third argument here.
-        var sleep = (delegate* unmanaged<nint, nint, long*, ulong, void>)routine;
         long word = 0;
+        var wordAddress = (ulong)&word;
+        Assemble(a =>
+        {
+            a.mov(rcx, microseconds * 10ul);
+            a.mov(rdx, wordAddress);
+            a.mov(rax, routine);
+            a.sub(rsp, 40);
+            a.call(rax);
+            a.add(rsp, 40);
+            a.ret();
+            return [];
+        });
+        _caller.Call((nint)_code);
+        word = 0;
         var late = new double[40];
         var queue = 0L;
         for (var round = 0; round < late.Length; round++)
         {
             var start = Stopwatch.GetTimestamp();
-            sleep(0, 0, &word, microseconds * 10);
+            _caller.Call((nint)_code);
             late[round] = Stopwatch.GetElapsedTime(start).TotalMicroseconds - microseconds;
             if (round == 0) queue = word;
         }
 
-        Assert.NotEqual(0, queue);
+        // Translated code sleeps on a timer that the host keeps itself.
+        Assert.Equal(GuestExecution.IsTranslated, queue == 0);
         Assert.Equal(queue, word);
         Assert.All(late, static microsecondsLate => Assert.True(microsecondsLate >= 0, $"{microsecondsLate} us"));
         Array.Sort(late);
         Assert.True(late[late.Length / 4] < 400, $"a quarter of the sleeps ended {late[late.Length / 4]:F0} us late or later");
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void ASleepingThreadShowsItsRegistersAndCanBeKeptAwake()
     {
         Assert.True(IdleWaitHooks.IsSupported);
         var call = AssembleRegisterCheck(false)[0];
         var code = (nint)_code;
-        ((delegate* unmanaged<void>)code)();
+        _caller.Call(code);
         var savedFlags = *(uint*)(_data + OutputOffset + ResultOffset + FlagsOffset);
         Assert.True(IdleWaitHooks.TryInstall(new IdleLoop(1_000_000, [call], []), new IdleWaitHooks.Policy(0, 0, 1, 5000, 5000)));
         var stopping = false;
@@ -251,7 +268,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
             while (!Volatile.Read(ref stopping))
             {
                 GcSafePoint.Poll();
-                ((delegate* unmanaged<void>)code)();
+                _caller.Call(code);
                 Interlocked.Increment(ref rounds);
             }
         });
@@ -294,12 +311,12 @@ public sealed unsafe class IdleLoopTests : IDisposable
 
     // The whole way: a thread that polls for work takes up a core, is found, proven to wait and put to sleep, and still
     // does every piece of work it is given.
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public Task TheMonitorPutsAPollingThreadToSleepAndItStillTakesWork() => BlockedWindowExecutionTests.WithFaultHandler(
         typeof(IdleLoopTests), nameof(TheMonitorPutsAPollingThreadToSleepAndItStillTakesWork), () => PutAPollingThreadToSleep(false));
 
     // After a while the wait makes one more call in every round, which looked like work when the loop was found.
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public Task AThreadWhoseWaitChangesItsRoundSleepsAgain() => BlockedWindowExecutionTests.WithFaultHandler(
         typeof(IdleLoopTests), nameof(AThreadWhoseWaitChangesItsRoundSleepsAgain), () => PutAPollingThreadToSleep(true));
 
@@ -356,7 +373,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
         var worker = new Thread(() =>
         {
             Volatile.Write(ref threadId, unchecked((int)DirectExecutionPlatform.Current.CurrentThreadId));
-            ((delegate* unmanaged<void>)entry)();
+            _caller.Call(entry);
         });
         worker.Start();
         Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref threadId) != 0, 5000));
@@ -424,7 +441,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
 
     // The code of one wait call changes under threads that run it all the time. The displacements of its two targets differ
     // in every byte, and each address that a mix of the two would call answers with a wrong number.
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public Task ACallChangesItsTargetUnderRunningThreads() => BlockedWindowExecutionTests.WithFaultHandler(
         typeof(IdleLoopTests), nameof(ACallChangesItsTargetUnderRunningThreads), ChangeACallUnderRunningThreads);
 
@@ -493,7 +510,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
         *(uint*)(call + 1) = near;
         *(byte*)call = 0xE8;
         var entry = (nint)region;
-        var threads = Enumerable.Range(0, 3).Select(_ => new Thread(() => ((delegate* unmanaged<void>)entry)())).ToArray();
+        var threads = Enumerable.Range(0, 3).Select(_ => new Thread(() => _caller.Call(entry))).ToArray();
         foreach (var thread in threads) thread.Start();
         try
         {
@@ -523,7 +540,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
         }
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void ALandingLeavesTheStackAndTheFlagsAsACallDoes()
     {
         const ulong returnAddress = 0x1234_5678_9ABC_DEF0;
@@ -547,7 +564,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
         a.Assemble(new StreamCodeWriter(stream), (ulong)_code);
         stream.ToArray().CopyTo(new Span<byte>(_code, CodeBytes));
         *(long*)_data = -1;
-        Assert.Equal(returnAddress, ((delegate* unmanaged<ulong>)_code)());
+        Assert.Equal(returnAddress, _caller.Call((nint)_code));
         Assert.Equal(0, *(long*)_data);
     }
 

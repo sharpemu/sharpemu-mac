@@ -6,6 +6,7 @@ using SharpEmu.Core.Loader;
 using SharpEmu.Cpu.Translation;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GuestMemory;
+using SharpEmu.HLE.Host;
 
 namespace SharpEmu.Core.Cpu.Native;
 
@@ -16,20 +17,27 @@ namespace SharpEmu.Core.Cpu.Native;
 /// <remarks>
 /// On x64 an import stub jumps to emitted host code. Here it jumps to an address in a range that is reserved and never
 /// readable. Reaching one ends the run, and the address says which import the guest called. Two more addresses there
-/// take the places of the return stub and the context transfer stub.
+/// take the places of the return stub and the context transfer stub, and some those of the host routines that emitted
+/// x86-64 code calls. The addresses are the same in every session, because such code outlives one.
 /// </remarks>
 internal sealed unsafe class GuestTranslation : IDisposable
 {
     private const int SlotBytes = 16;
     private const int SlotCount = 1 << 20;
-    private const int FirstImportSlot = 2;
+    private const int FirstRoutineSlot = 2;
+    private const int FirstImportSlot = 16;
     private const uint ExecutableProtections = HostMemory.PAGE_EXECUTE | HostMemory.PAGE_EXECUTE_READ |
         HostMemory.PAGE_EXECUTE_READWRITE;
 
     private static readonly TimeSpan CostInterval = TimeSpan.FromSeconds(2);
     private const int LoggedPlaces = 12;
 
-    private readonly ulong _slots;
+    private static readonly ulong _slots = ReserveSlots();
+
+    /// <summary>What emitted x86-64 code can call here, by the number of its address.</summary>
+    private static readonly HostRuntimeFunction[] _routines =
+        [HostRuntimeFunction.SwitchToThread, HostRuntimeFunction.GetCurrentThreadId, HostRuntimeFunction.SleepHundredNanoseconds];
+
     private readonly Timer? _costLog;
     private readonly GuestProfile? _profile;
     private TranslationCost _loggedCost;
@@ -40,12 +48,6 @@ internal sealed unsafe class GuestTranslation : IDisposable
 
     public GuestTranslation()
     {
-        _slots = (ulong)HostMemory.Alloc(null, SlotCount * SlotBytes, HostMemory.MEM_RESERVE, HostMemory.PAGE_NOACCESS);
-        if (_slots == 0)
-        {
-            throw new OutOfMemoryException("Failed to reserve the addresses of the guest's imports.");
-        }
-
         // The setting belongs to a thread, so this one finds out for the others without changing itself.
         var hardware = false;
         var probe = new Thread(() => hardware = HardwareOrdering.TryEnable());
@@ -86,6 +88,19 @@ internal sealed unsafe class GuestTranslation : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(importIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(importIndex, SlotCount - FirstImportSlot);
         return _slots + ((ulong)(importIndex + FirstImportSlot) * SlotBytes);
+    }
+
+    /// <summary>Where emitted x86-64 code calls a host routine, or 0 if translated code has none of the kind.</summary>
+    public static ulong RoutineAddress(HostRuntimeFunction routine) =>
+        Array.IndexOf(_routines, routine) is >= 0 and var index ? _slots + ((ulong)(index + FirstRoutineSlot) * SlotBytes) : 0;
+
+    /// <summary>The routine an address in the reserved range stands for.</summary>
+    public static bool TryGetRoutine(ulong address, out HostRuntimeFunction routine)
+    {
+        var index = ((address - _slots) / SlotBytes) - FirstRoutineSlot;
+        var found = index < (ulong)_routines.Length && address % SlotBytes == 0;
+        routine = found ? _routines[index] : default;
+        return found;
     }
 
     /// <summary>The import an address in the reserved range stands for.</summary>
@@ -137,7 +152,12 @@ internal sealed unsafe class GuestTranslation : IDisposable
         }
 
         Code.Dispose();
-        HostMemory.Free((void*)_slots, 0, HostMemory.MEM_RELEASE);
+    }
+
+    private static ulong ReserveSlots()
+    {
+        var slots = (ulong)HostMemory.Alloc(null, SlotCount * SlotBytes, HostMemory.MEM_RESERVE, HostMemory.PAGE_NOACCESS);
+        return slots != 0 ? slots : throw new OutOfMemoryException("Failed to reserve the addresses of the guest's imports.");
     }
 
     private void LogCost()

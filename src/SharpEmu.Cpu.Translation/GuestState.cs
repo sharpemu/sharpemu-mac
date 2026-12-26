@@ -122,7 +122,12 @@ public unsafe struct GuestState
     internal const int MovedOffset = 944;
     internal const int SpinOffset = 976;
 
+    /// <summary>The bit of <see cref="ExitRequested"/> for the caller of <see cref="GuestRunner.Run"/>, which clears it.</summary>
+    public const uint Leave = 1;
+
+    // The bits that the runner deals with itself.
     internal const uint LeaveRegion = 2;
+    internal const uint Capture = 4;
 
     /// <summary>FPCR.AH and FPCR.NEP: NaNs, min, max and scalar results as on x86.</summary>
     internal const uint AlternateFloat = 0b110;
@@ -138,8 +143,10 @@ public unsafe struct GuestState
     [FieldOffset(ExitOffset)] internal GuestExit Exit;
 
     /// <summary>
-    /// Another thread sets this to 1 to bring the guest thread out of translated code. <see cref="LeaveRegion"/> is the
-    /// runner's own request to go on in a new translation, which the caller does not hear of.
+    /// Another thread sets <see cref="Leave"/> to bring the guest thread out of translated code. The caller does not hear of
+    /// the other bits:
+    /// <see cref="LeaveRegion"/> is the runner's own request to go on in a new translation, and <see cref="Capture"/> that
+    /// of <see cref="GuestRunner.TryCapture"/>.
     /// </summary>
     [FieldOffset(ExitRequestedOffset)] public uint ExitRequested;
     [FieldOffset(DispatchTableOffset)] internal ulong DispatchTable;

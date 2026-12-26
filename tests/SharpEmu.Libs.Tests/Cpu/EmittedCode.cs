@@ -39,3 +39,15 @@ internal static unsafe class EmittedCode
         }
     }
 }
+
+/// <summary>Calls x86-64 code that takes nothing, on any thread and without a guest around it.</summary>
+internal sealed unsafe class EmittedCodeCaller : IDisposable
+{
+    private readonly DirectExecutionBackend? _translator = GuestExecution.IsTranslated ? new(new ModuleManager()) : null;
+
+    public ulong Call(nint code) => _translator is null
+        ? ((delegate* unmanaged<ulong>)code)()
+        : EmittedCode.Call(_translator, code, new CpuContext(new FakeCpuMemory(0x1_0000_0000, 0x1000), Generation.Gen5), 0);
+
+    public void Dispose() => _translator?.Dispose();
+}

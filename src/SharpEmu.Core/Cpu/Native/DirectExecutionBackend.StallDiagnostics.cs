@@ -63,7 +63,7 @@ public sealed unsafe partial class DirectExecutionBackend
 
     internal static HostThreadHandle? OpenThreadForContext(uint threadId)
     {
-        if (!SupportsThreadContextCapture || RuntimeInformation.ProcessArchitecture != Architecture.X64 || threadId == 0)
+        if (!SupportsThreadContextCapture || !RunsEmittedGuestCode || threadId == 0)
             return null;
 
         var threadHandle = ExecutionPlatform.OpenThreadForContext(threadId);
@@ -102,7 +102,7 @@ public sealed unsafe partial class DirectExecutionBackend
     private static bool TryCaptureThreadContext(SafeHandle? threadHandle, out HostThreadContextSnapshot snapshot)
     {
         snapshot = default;
-        if (threadHandle is null || !SupportsThreadContextCapture || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (threadHandle is null || !SupportsThreadContextCapture || !RunsEmittedGuestCode)
             return false;
 
         var handleReferenced = false;
@@ -135,6 +135,7 @@ public sealed unsafe partial class DirectExecutionBackend
     // Into a cleared CONTEXT record whose ContextFlags say what is wanted.
     private static bool TryReadThreadContext(nint threadHandle, void* contextRecord)
     {
+        if (TranslatesGuestCode) return TryCaptureTranslatedThread(threadHandle, contextRecord);
         if (ExecutionPlatform.TryCaptureThreadContext(threadHandle, contextRecord)) return true;
 
         // One native transition keeps managed work outside the suspended interval.
