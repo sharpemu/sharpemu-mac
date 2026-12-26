@@ -122,6 +122,43 @@ public sealed class SuperResolutionSceneTests(ITestOutputHelper output) : SceneT
         Assert.True(worst < 0.03, $"the output is not the upscaled colour (worst error {worst:F4})");
     }
 
+    // The MFSR2 form of a request has neither the flag nor a projection to say which way its depth runs. The game's own
+    // draws say it, those that fill a depth buffer of that size: not its shadow maps, and not what only tests.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ARequestWithoutADepthDirectionTakesTheOneTheGameDrawsWith(bool nearerIsGreater)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.SuperResolutionBackendChoice = SuperResolutionBackend.MetalFxTemporal;
+        var scene = new DepthRig(rig, Render, Render, zFormat: 3);
+        var shadow = new DepthRig(rig, Out, Out, zFormat: 3);
+        var (scenes, others) = nearerIsGreater ? (CompareFunc.GreaterEqual, CompareFunc.Less) : (CompareFunc.LessEqual, CompareFunc.Greater);
+        void Draw()
+        {
+            var pm4 = new ScenePm4();
+            for (var again = 0; again < 3; again++)
+            {
+                rig.DrawMesh(pm4, shadow.State().DepthControl(true, true, others), shadow.Full(0.5f, 1, 1, 1));
+                rig.DrawMesh(pm4, scene.State().DepthControl(true, false, others), scene.Full(0.5f, 1, 1, 1));
+            }
+
+            rig.DrawMesh(pm4, scene.State().DepthControl(true, true, scenes), scene.Full(0.5f, 1, 1, 1));
+            rig.Submit(pm4);
+        }
+
+        bool Reversed() => rig.Host.SuperResolution!.LastTemporal!.Value.DepthReversed;
+        Draw();
+        SubmitPssr(rig, 3);
+        Assert.False(Reversed()); // the size to look for is not known before the first request
+        Draw();
+        SubmitPssr(rig, 3);
+        Assert.Equal(nearerIsGreater, Reversed());
+        SubmitPssr(rig, 3);
+        Assert.Equal(nearerIsGreater, Reversed()); // nothing drawn since: what was known stays
+    }
+
     // The two ways a capture reaches the Metal dump (MetalSuperResolutionCapture) in the process that runs the
     // dispatches: F10 in the game window (RequestCaptureFromWindow: any context, four dispatches) and the guest's
     // scePsmlMfsrRequestCapture, which the split's guest process relays (RequestCaptureForContext). Each captured

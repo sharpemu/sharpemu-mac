@@ -91,6 +91,9 @@ internal sealed class MetalSuperResolutionFrame
     public bool DisplayMotion { get; init; }
     public float PreExposure { get; init; } = 1;
     public bool DepthReversed { get; init; }
+
+    /// <summary>Whether the request says which way its depth runs, by its flag or its projection.</summary>
+    public bool DepthDirectionKnown { get; init; }
     public bool Reset { get; init; }
     public bool UseExposureTexture { get; init; }
     public bool PassThrough { get; init; }
@@ -124,6 +127,9 @@ internal sealed class MetalSuperResolutionFrame
         var motionSizeX = displayMotion ? outputWidth : renderWidth;
         var motionSizeY = displayMotion ? outputHeight : renderHeight;
         var exposureMode = MetalSuperResolutionTuning.Exposure;
+        var depthReversed = (dispatch.Flags & SuperResolutionFlags.ReverseDepth) != 0
+            ? true
+            : MetalSuperResolutionTuning.InferReverseDepth(MetalSuperResolutionTuning.Projection(dispatch));
         return new MetalSuperResolutionFrame
         {
             ContextId = dispatch.ContextId,
@@ -149,8 +155,8 @@ internal sealed class MetalSuperResolutionFrame
             MotionScaleY = MotionScale(dispatch.MotionVectorScaleY, motionSizeY) * MetalSuperResolutionTuning.MotionSignY,
             DisplayMotion = displayMotion,
             PreExposure = dispatch.PreExposure > 0 ? FiniteOr(dispatch.PreExposure, 1) : 1,
-            DepthReversed = (dispatch.Flags & SuperResolutionFlags.ReverseDepth) != 0 ||
-                MetalSuperResolutionTuning.InferReverseDepth(MetalSuperResolutionTuning.Projection(dispatch)) == true,
+            DepthReversed = depthReversed == true,
+            DepthDirectionKnown = depthReversed is not null,
             Reset = dispatch.Reset,
             UseExposureTexture = exposureWidth == 1 && exposureHeight == 1 && exposureMode != "auto" &&
                 (exposureMode == "texture" || (dispatch.Flags & SuperResolutionFlags.AutoExposure) == 0),

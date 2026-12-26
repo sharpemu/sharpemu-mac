@@ -80,7 +80,7 @@ internal readonly record struct MetalInterpolationInputs(
 
 /// <summary>One flip as the interpolator takes it.</summary>
 internal readonly record struct MetalInterpolationFrame(
-    MetalInterpolationInputs Inputs, MetalInterpolationCamera Camera,
+    MetalInterpolationInputs Inputs, MetalInterpolationCamera? Camera,
     nint Frame, uint Width, uint Height, ulong Format,
     // The frame before the game drew its HUD over it, or zero: MetalFX then keeps the HUD out of the interpolation.
     nint Scene, float DeltaSeconds);
@@ -270,10 +270,14 @@ internal sealed class MetalFrameInterpolator : IDisposable
         MetalFxNative.SendVoidFloat(interpolator, MetalFxNative.SelSetJitterX, jitter.X);
         MetalFxNative.SendVoidFloat(interpolator, MetalFxNative.SelSetJitterY, jitter.Y);
         MetalFxNative.SendVoidFloat(interpolator, Sel.SetDeltaTime, frame.DeltaSeconds);
-        MetalFxNative.SendVoidFloat(interpolator, Sel.SetNearPlane, frame.Camera.NearPlane);
-        MetalFxNative.SendVoidFloat(interpolator, Sel.SetFarPlane, frame.Camera.FarPlane);
-        MetalFxNative.SendVoidFloat(interpolator, Sel.SetFieldOfView, frame.Camera.FieldOfView);
-        MetalFxNative.SendVoidFloat(interpolator, Sel.SetAspectRatio, frame.Camera.AspectRatio);
+        if (frame.Camera is { } camera)
+        {
+            MetalFxNative.SendVoidFloat(interpolator, Sel.SetNearPlane, camera.NearPlane);
+            MetalFxNative.SendVoidFloat(interpolator, Sel.SetFarPlane, camera.FarPlane);
+            MetalFxNative.SendVoidFloat(interpolator, Sel.SetFieldOfView, camera.FieldOfView);
+            MetalFxNative.SendVoidFloat(interpolator, Sel.SetAspectRatio, camera.AspectRatio);
+        }
+
         MetalNative.SendVoidBool(interpolator, MetalFxNative.SelSetDepthReversed, inputs.DepthReversed);
         MetalNative.SendVoidBool(interpolator, Sel.SetShouldResetHistory, reset);
         state.Interpolator.Encode(commandBuffer, [current, previous, state.Depth, state.Motion, state.Hud, state.Output]);

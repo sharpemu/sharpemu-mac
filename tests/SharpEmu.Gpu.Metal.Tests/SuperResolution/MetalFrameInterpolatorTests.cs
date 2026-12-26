@@ -45,6 +45,7 @@ public sealed class MetalFrameInterpolatorTests(ITestOutputHelper output)
         public nint Depth { get; } = rig.Texture(SuperResolutionRig.R32Float, Input, Input);
         public nint Motion { get; } = rig.Texture(SuperResolutionRig.Rg16Float, Input, Input);
         public nint Generated { get; } = rig.Texture(SuperResolutionRig.Rgba16Float, Out, Out);
+        public MetalInterpolationCamera? View { get; init; } = Camera;
 
         /// <summary>Motion vectors (input pixels to the previous position) and depth, per input pixel.</summary>
         public void Geometry(Func<int, int, (float X, float Y)> motion, Func<int, int, float> depth)
@@ -78,7 +79,7 @@ public sealed class MetalFrameInterpolatorTests(ITestOutputHelper output)
                 new MetalInterpolationFrame(
                     new MetalInterpolationInputs(Depth, Motion, Input, Input, render, render, Out, Out, Vector2.Zero,
                         motionScale ?? Vector2.One, DepthReversed: true, reset),
-                    Camera, Frame, Out, Out, SuperResolutionRig.Rgba16Float, hud ? Scene : 0, 1 / 30f),
+                    View, Frame, Out, Out, SuperResolutionRig.Rgba16Float, hud ? Scene : 0, 1 / 30f),
                 Generated, out refusal);
             commandBuffer.Commit();
             commandBuffer.WaitUntilCompleted();
@@ -147,9 +148,13 @@ public sealed class MetalFrameInterpolatorTests(ITestOutputHelper output)
     }
 
     // A bright square moves over a still background; the HUD, a grey bar, stays where it is.
-    private float[] MoveSquare(SuperResolutionRig rig, bool hud, out double background)
+    private float[] MoveSquare(SuperResolutionRig rig, bool hud, out double background) =>
+        MoveSquare(rig, hud, out background, Camera);
+
+    // With a pan the background moves too, that many output pixels per frame to the left.
+    private float[] MoveSquare(SuperResolutionRig rig, bool hud, out double background, MetalInterpolationCamera? camera, int pan = 0)
     {
-        using var sequence = new Sequence(rig);
+        using var sequence = new Sequence(rig) { View = camera };
         const int side = 40, move = 16, frames = 4;
         static float Background(int x, int y) => 0.25f + 0.1f * MathF.Sin(x * 0.12f) * MathF.Cos(y * 0.1f);
         static bool Hud(int x, int y) => y is >= 116 and < 132 && x is >= 40 and < 216;
@@ -157,11 +162,12 @@ public sealed class MetalFrameInterpolatorTests(ITestOutputHelper output)
         {
             var left = 60 + frame * move;
             bool Square(int x, int y) => x >= left && x < left + side && y is >= 104 and < 144;
-            float Drawn(int x, int y) => Square(x, y) ? 0.9f : Background(x, y);
+            var shown = frame * pan;
+            float Drawn(int x, int y) => Square(x, y) ? 0.9f : Background(x + shown, y);
             rig.UploadGray(sequence.Scene, Out, Out, Drawn);
             rig.UploadGray(sequence.Frame, Out, Out, (x, y) => hud && Hud(x, y) ? 0.6f : Drawn(x, y));
             sequence.Geometry(
-                (x, y) => Square(x * 2, y * 2) ? (-move / 2f, 0) : (0, 0),
+                (x, y) => Square(x * 2, y * 2) ? (-move / 2f, 0) : (pan / 2f, 0),
                 (x, y) => Square(x * 2, y * 2) ? 0.5f : 0.05f);
             Assert.Equal(frame > 0, sequence.Run(out _, hud: hud));
         }
@@ -241,6 +247,37 @@ public sealed class MetalFrameInterpolatorTests(ITestOutputHelper output)
         Assert.False(sequence.Interpolator.HoldsResources);
         Assert.False(sequence.Run(out _));
         Assert.Equal(2, sequence.Interpolator.Builds);
+    }
+
+    // A request in the MFSR2 form has no camera: MetalFX then keeps its own values.
+    [Fact]
+    public void TheFrameIsAsGoodWithoutACamera()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new SuperResolutionRig(Device.Value);
+        foreach (var (scene, pan, hud) in new[] { ("still background", 0, false), ("moving background", 6, false), ("HUD", 6, true) })
+        {
+            var reference = MoveSquare(rig, hud, out _, Camera, pan);
+            foreach (var (name, camera) in new (string, MetalInterpolationCamera?)[]
+            {
+                ("the same again", Camera),
+                ("none", null),
+                ("a telephoto lens far away", new MetalInterpolationCamera(10, 20, 5, 1)),
+                ("a wide lens with a far horizon", new MetalInterpolationCamera(0.001f, 1e6f, 150, 3)),
+            })
+            {
+                var picture = MoveSquare(rig, hud, out _, camera, pan);
+                double worst = 0, sum = 0;
+                for (var at = 0; at < picture.Length; at += 4)
+                {
+                    var difference = Math.Abs(picture[at] - reference[at]);
+                    worst = Math.Max(worst, difference);
+                    sum += difference;
+                }
+
+                output.WriteLine($"{scene}, {name}: worst difference {worst:F5}, mean {sum / (picture.Length / 4):F6}");
+            }
+        }
     }
 
     // ---- no device ----
