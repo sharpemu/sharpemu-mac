@@ -282,6 +282,10 @@ public static class LiveSwitches
     public static readonly LiveSwitch GpuDryMinCommands = Add(Bar("SHARPEMU_METAL_V2_GPU_DRY_MIN_COMMANDS", unset: 64));
     public static readonly LiveSwitch GpuDryMinMicroseconds = Add(Bar("SHARPEMU_METAL_V2_GPU_DRY_MIN_US", unset: 500));
 
+    // How many threads help the worker compare a large texture heap with what it last saw of it (MetalRenderHost.HeapCompare.cs);
+    // 0: none.
+    public static readonly LiveSwitch HeapCompareThreads = Add(Count("SHARPEMU_METAL_V2_HEAP_COMPARE_THREADS", unset: 2, most: 4));
+
     // A GPU-written image publishes only what the loss of part of it needs (MetalImageCache.ReplacedRuns.cs).
     public static readonly LiveSwitch ReplacedRuns = Add(Flag("SHARPEMU_METAL_V2_REPLACED_RUNS"));
 
@@ -490,6 +494,18 @@ public static class LiveSwitches
     private static LiveSwitch Bar(string name, int unset) => new(name, LiveOwner.Worker, "1..100000",
         ParseBarEnvironment(Environment.GetEnvironmentVariable(name), unset),
         ParseBar, static value => value.ToString(CultureInfo.InvariantCulture));
+
+    private static LiveSwitch Count(string name, int unset, int most) => new(name, LiveOwner.Worker, $"0..{most}",
+        ParseCountEnvironment(name, Environment.GetEnvironmentVariable(name), unset, most),
+        text => ParseCount(text, most), static value => value.ToString(CultureInfo.InvariantCulture));
+
+    /// <summary>The start value of a count from 0 to <paramref name="most"/>: refused when it is none.</summary>
+    internal static int ParseCountEnvironment(string name, string? value, int unset, int most) =>
+        string.IsNullOrWhiteSpace(value) ? unset
+        : ParseCount(value, most) ?? throw new InvalidOperationException($"{name}={value} is not a number from 0 to {most}.");
+
+    private static int? ParseCount(string text, int most) =>
+        int.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value <= most ? value : null;
 
     /// <summary>The start value of a switch that is on unless turned off, or off unless turned on: refused when neither.</summary>
     internal static int ParseFlagEnvironment(string name, string? value, int unset = 1) =>

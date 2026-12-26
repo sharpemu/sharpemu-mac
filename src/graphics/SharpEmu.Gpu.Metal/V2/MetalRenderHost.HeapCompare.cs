@@ -161,33 +161,69 @@ internal sealed partial class MetalRenderHost
     // The bytes compared at a time: what a view's memory is contiguous over, as a rule, and what is copied when they differ.
     private const int HeapCompareBlockBytes = 64 << 10;
 
+    // A block looked at: memory holds the scan's copy, holds something else (the scratch has it), or is not one run of the backing.
+    private enum HeapBlock : byte { Same, Differs, Apart }
+
+    // The view being compared, for the threads that share it (CompareHeapBlock).
+    private ulong _heapBlocksAddress;
+    private HeapRecordScan? _heapBlocksScan;
+    private (int From, int To) _heapBlocksRange;
+    private HeapBlock[] _heapBlocks = [];
+    private Action<int>? _compareHeapBlock;
+    private readonly MetalCompareCrew _heapCompareCrew = new("SharpEmu heap compare");
+
     // Compares bytes [from, to) of a view, whole records, with the scan's copy where they lie in memory. Only a block that
-    // differs is copied, and its records are looked for in the copy: the guest may be writing them.
+    // differs is copied, and its records are looked for in the copy: the guest may be writing them. A title's texture heap is a
+    // few megabytes, compared a dozen times a frame, so a large one is shared with a few threads that do nothing else: what
+    // they read was written before this call, and nothing changes the scan's copy until all of them are done.
     private bool TryCompareHeapBytes(HeapRecordScan scan, BindlessHeapViewTable.Region region, int from, int to)
     {
-        var address = region.View.DescriptorAddress(region.Heap, 0);
-        var recordBytes = (int)region.Heap.DescriptorBytes;
-        for (var at = from; at < to; at += HeapCompareBlockBytes)
+        var count = (to - from + HeapCompareBlockBytes - 1) / HeapCompareBlockBytes;
+        if (_heapBlocks.Length < count)
         {
-            var length = Math.Min(HeapCompareBlockBytes, to - at);
-            var held = scan.Words.AsSpan(at, length);
-            var read = scan.Scratch.AsSpan(at, length);
-            if (HoldsMemory(address + (ulong)at, held, read, out var same))
+            _heapBlocks = new HeapBlock[count];
+        }
+
+        _heapBlocksAddress = region.View.DescriptorAddress(region.Heap, 0);
+        _heapBlocksScan = scan;
+        _heapBlocksRange = (from, to);
+        // Fewer blocks than these are done before a thread has woken.
+        var helpers = count >= HeapCompareSharedBlocks ? SharpEmu.HLE.Diagnostics.LiveSwitches.HeapCompareThreads.Value : 0;
+        _heapCompareCrew.Run(count, helpers, _compareHeapBlock ??= CompareHeapBlock);
+        _heapBlocksScan = null;
+
+        var recordBytes = (int)region.Heap.DescriptorBytes;
+        for (var block = 0; block < count; block++)
+        {
+            if (_heapBlocks[block] == HeapBlock.Same)
             {
-                if (same)
-                {
-                    continue;
-                }
+                continue;
             }
-            else if (!_backing.TryReadBacking(address + (ulong)at, read))
+
+            var at = from + (block * HeapCompareBlockBytes);
+            var length = Math.Min(HeapCompareBlockBytes, to - at);
+            var read = scan.Scratch.AsSpan(at, length);
+            if (_heapBlocks[block] == HeapBlock.Apart && !_backing.TryReadBacking(_heapBlocksAddress + (ulong)at, read))
             {
                 return false;
             }
 
-            CollectChangedRecords(held, read, recordBytes, at / recordBytes, _heapChangedRecords);
+            CollectChangedRecords(scan.Words.AsSpan(at, length), read, recordBytes, at / recordBytes, _heapChangedRecords);
         }
 
         return true;
+    }
+
+    private const int HeapCompareSharedBlocks = 8;
+
+    private void CompareHeapBlock(int block)
+    {
+        var scan = _heapBlocksScan!;
+        var at = _heapBlocksRange.From + (block * HeapCompareBlockBytes);
+        var length = Math.Min(HeapCompareBlockBytes, _heapBlocksRange.To - at);
+        _heapBlocks[block] = !HoldsMemory(_heapBlocksAddress + (ulong)at, scan.Words.AsSpan(at, length), scan.Scratch.AsSpan(at, length), out var same)
+            ? HeapBlock.Apart
+            : same ? HeapBlock.Same : HeapBlock.Differs;
     }
 
     // Whether memory holds these bytes, compared in place, with a copy of memory's when it does not; false when the range is

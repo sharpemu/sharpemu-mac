@@ -4183,6 +4183,7 @@ internal sealed partial class MetalRenderHost :
         DisposeOcclusionAudit();
         DisposeWriteFences();
         DisposeConstantReads();
+        _heapCompareCrew.Dispose();
         DisposeHostMovie();
         DisposeBindlessHeap();
         DisposeBindlessImages();

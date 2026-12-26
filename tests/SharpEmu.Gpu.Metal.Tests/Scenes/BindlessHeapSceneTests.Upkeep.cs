@@ -82,6 +82,43 @@ public sealed partial class BindlessHeapSceneTests
         Assert.Empty(rig.Fatals);
     }
 
+    // A heap of a title's size is compared in blocks, by the worker alone or with others: a record written in any of them is read
+    // by the next dispatch, and none is found changed that was not written.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public void ARecordWrittenAnywhereInALargeHeapIsReadByTheNextDispatch(int helpers)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var set = SharpEmu.HLE.Diagnostics.LiveSwitches.HeapCompareThreads.Value;
+        SharpEmu.HLE.Diagnostics.LiveSwitches.HeapCompareThreads.SetNow(helpers);
+        try
+        {
+            const int records = 24 * 1024;
+            var heap = HeldLowRecords(rig, oneCompare: true, records);
+            var compares = rig.Host.HeapCompares;
+            AssertPass(rig, heap, LowKeys, key => Expected(key), "unchanged");
+            Assert.True(rig.Host.HeapCompares > compares);
+            Assert.Equal(0, rig.Host.HeapComparesChanged);
+            var changed = 0;
+            foreach (var record in new[] { 2, 2047, 2048, 12_345, records - 1 })
+            {
+                WriteRecord(rig, heap, record, (record + 1) % 4);
+                var keys = Enumerable.Range(0, Lanes).Select(lane => lane % 2 == 0 ? record : 1).ToArray();
+                AssertPass(rig, heap, keys, key => Expected(key == record ? (record + 1) % 4 : 1), $"record {record}");
+                Assert.Equal(++changed, rig.Host.HeapComparesChanged);
+            }
+
+            Assert.Equal(0, rig.Host.HeapCompareMissed);
+            Assert.Empty(rig.Fatals);
+        }
+        finally
+        {
+            SharpEmu.HLE.Diagnostics.LiveSwitches.HeapCompareThreads.SetNow(set);
+        }
+    }
+
     // The guest writes a record, a shader's mark makes its entry from the new words, and the guest writes the old words
     // back before the next compare: the scan's copy never changed, and the entry's words are not the record's any more.
     // The entry is compared on its own. When it is forgotten instead, the verify mode finds it.
