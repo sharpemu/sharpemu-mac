@@ -3,6 +3,7 @@
 
 using System.Runtime.InteropServices;
 using SharpEmu.Gpu.Metal.V2;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Rendering;
 using Xunit;
 
@@ -121,6 +122,46 @@ public sealed partial class CompletionLandedWriteSceneTests
         finally
         {
             MetalRenderHost.PostedWordCopyHostStore = saved;
+        }
+    }
+
+    // The thread counts of an indirect dispatch are read on the GPU where it sits in the stream, by the guard it shares or by
+    // a conversion of its own: a store the host still owes them has to land first, as for counts in groups.
+    [Theory]
+    [InlineData(0x21u, true)]
+    [InlineData(0x21u, false)]
+    [InlineData(0x1u, true)]
+    public void AnIndirectDispatchReadsTheCountsTheHostStillOwes(uint initiator, bool guarded)
+    {
+        var saved = LiveSwitches.OverlapThreadDispatch.Value;
+        try
+        {
+            LiveSwitches.OverlapThreadDispatch.SetNow(guarded ? 1 : 0);
+            using var rig = CreateRig(gpuLabels: false);
+            if (rig is null) return;
+            const uint threads = 64;
+            var counts = rig.Memory.Allocate(16);
+            var output = rig.Memory.Allocate(threads * 8, 256);
+            rig.Memory.Write<uint>(counts, [0, 1, 1]);
+            rig.Memory.Write<uint>(output, Enumerable.Repeat(0xFFFFFFFFu, (int)threads * 2).ToArray());
+            rig.Drain();
+            using (var hold = new LandingHold(rig.Host))
+            {
+                OpenBuffer(rig);
+                rig.Host.RecordCommandProcessorWrite(counts, BitConverter.GetBytes(initiator == 1 ? 1u : threads), "WRITE_DATA");
+                var pm4 = rig.ComputeSetup(new ScenePm4(), ComputeScenePrograms.MultiDimX,
+                    [.. Descriptors.Buffer(output, 8, threads, 20), threads, 1u, threads, 1u, 1u], threads);
+                pm4.DispatchIndirect(counts, initiator);
+                rig.Submit(pm4);
+                Assert.Equal(0, hold.TimedOut);
+            }
+
+            Assert.Empty(rig.Fatals);
+            Assert.Equal((int)threads, Words32(rig.Memory.ReadRaw(output, (int)threads * 8)).Where((word, index) => index % 2 == 0 && word != 0xFFFFFFFF).Count());
+        }
+        finally
+        {
+            LiveSwitches.OverlapThreadDispatch.SetNow(saved);
         }
     }
 

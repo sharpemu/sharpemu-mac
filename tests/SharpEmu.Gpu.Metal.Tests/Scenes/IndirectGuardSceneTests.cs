@@ -472,6 +472,47 @@ public sealed class IndirectGuardSceneTests(ITestOutputHelper output) : SceneTes
         }
     }
 
+    /// <summary>The counts of all three axes, the last group of each in part: every thread runs once, and none past them.</summary>
+    [Theory]
+    [InlineData(true, 10u, 13u, 3u)]
+    [InlineData(false, 10u, 13u, 3u)]
+    [InlineData(true, 4u, 8u, 5u)]
+    [InlineData(true, 7u, 0u, 3u)]
+    public void CountsInThreadsHoldOnEveryAxis(bool guarded, uint x, uint y, uint z)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        const uint localX = 4, localY = 8, localZ = 2, width = 12, height = 16, depth = 6, total = width * height * depth;
+        var saved = LiveSwitches.OverlapThreadDispatch.Value;
+        try
+        {
+            LiveSwitches.OverlapThreadDispatch.SetNow(guarded ? 1 : 0);
+            var record = Record(rig);
+            var output = rig.Memory.Allocate(total * 8, 256);
+            rig.Memory.Write<uint>(output, Enumerable.Repeat(Untouched, (int)total * 2).ToArray());
+            var pm4 = new ScenePm4();
+            IndirectArgumentSceneTests.WriteRecordOnTheGpu(rig, pm4, record, x, y, z);
+            pm4.Event(ScenePm4.EventCsPartialFlush);
+            // Thread (x, y, z) writes its place into the word of that place.
+            rig.ComputeSetup(pm4, ComputeScenePrograms.MultiDimXYZ,
+                [.. Descriptors.Buffer(output, 8, total, 20), width, height, localX, localY, localZ],
+                localX, localY, localZ, groupIdY: true, groupIdZ: true, threadIdComponents: 2)
+                .DispatchIndirect(record, ThreadDimensions);
+            rig.Submit(pm4);
+            Assert.Empty(rig.Fatals);
+            var words = rig.Read<uint>(output, (int)total * 2);
+            for (var index = 0u; index < total; index++)
+            {
+                var (atX, atY, atZ) = (index % width, index / width % height, index / (width * height));
+                Assert.Equal(atX < x && atY < y && atZ < z ? atX | (atY << 10) | (atZ << 20) : Untouched, words[index * 2]);
+            }
+        }
+        finally
+        {
+            LiveSwitches.OverlapThreadDispatch.SetNow(saved);
+        }
+    }
+
     /// <summary>Thread counts written again behind the guard that read them are converted again.</summary>
     [Theory]
     [InlineData(false)]
