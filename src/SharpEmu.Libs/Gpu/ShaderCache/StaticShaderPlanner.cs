@@ -22,9 +22,10 @@ public enum StaticShaderKind : byte
 /// One unit of the static precompile: a compute program, or a pixel program (with the
 /// geometry program it was paired with, or none) under one draw state of its signature.
 /// <see cref="Id"/> is stable across starts, so a finished unit is not done again.
+/// <see cref="CodeHash"/> and <see cref="CodeSize"/> are the (pixel or compute) program's, as its draw or dispatch looks it up.
 /// </summary>
 public readonly record struct StaticShaderJob(
-    ulong Id, StaticShaderKind Kind, ulong Program, ulong Partner, int State, int Uses, bool Created);
+    ulong Id, StaticShaderKind Kind, ulong Program, ulong Partner, int State, int Uses, bool Created, ulong CodeHash = 0, uint CodeSize = 0);
 
 /// <summary>What a unit translates: a compute record and its code, or a pixel record and, when
 /// its vertex half derived, a vertex record.</summary>
@@ -58,13 +59,16 @@ public sealed class StaticShaderPlanner : IDisposable
     private readonly HashSet<(ulong Vertex, ulong Pixel)> _seedPairs = [];
     private readonly Dictionary<ulong, List<ulong>> _seedVerticesOf = new();
     private readonly ConcurrentDictionary<ulong, ulong> _signatures = new();
-    private readonly ShaderCorpusHostFlags _host;
+    // What the live host answers a dispatch's plan and request. A recorded graphics program's answers are not it: a graphics
+    // record does not keep whether the host has the bindless heap (GraphicsPrewarmList.Record), and a compute program with an
+    // image table planned without it is another program.
+    private readonly ShaderCorpusHostFlags _computeHost;
     private readonly object _seedGate = new();
 
     private StaticShaderPlanner(ShaderInventoryFile inventory, ShaderCorpusHostFlags host)
     {
         _inventory = inventory;
-        _host = host;
+        _computeHost = host;
     }
 
     public int Programs => _inventory.ProgramCount;
@@ -102,8 +106,10 @@ public sealed class StaticShaderPlanner : IDisposable
     /// </summary>
     /// With <paramref name="imageLimits"/>, every state predicts under that stable image budget (the current host's)
     /// instead of the one its recording session answered.
+    /// <paramref name="computeHost"/> is what the live host answers a compute program's plan; without it the first recorded
+    /// state's host stands in.
     public static StaticShaderPlanner? Open(string directory, IEnumerable<ShaderCorpusRecord> recorded, string? seedPath,
-        StableImageDescriptorLimits? imageLimits = null)
+        StableImageDescriptorLimits? imageLimits = null, ShaderCorpusHostFlags? computeHost = null)
     {
         if (ShaderInventoryFile.Open(directory) is not { } inventory)
         {
@@ -118,7 +124,7 @@ public sealed class StaticShaderPlanner : IDisposable
                 .ToList();
         }
 
-        var host = records.FirstOrDefault()?.Host ??
+        var host = computeHost ?? records.FirstOrDefault()?.Host ??
             (imageLimits is { } budget ? new ShaderCorpusHostFlags { ComputeImageLimits = budget, GraphicsImageLimits = budget }
                 : new ShaderCorpusHostFlags());
         var planner = new StaticShaderPlanner(inventory, host);
@@ -172,6 +178,11 @@ public sealed class StaticShaderPlanner : IDisposable
         return jobs.Select(static entry => entry.Job).ToList();
     }
 
+    /// <summary>The unit of every compute program in the inventory.</summary>
+    public List<StaticShaderJob> Computes() =>
+        _inventory.Programs().Where(static program => program.Type == AgcShaderType.Compute)
+            .Select(program => JobsOf(program, program.Source == InventorySource.Created).First()).ToList();
+
     /// <summary>The records a unit translates; false with the reason when its programs do not derive.</summary>
     public bool TryBuild(in StaticShaderJob job, out StaticShaderBuild build, out string reason)
     {
@@ -184,7 +195,7 @@ public sealed class StaticShaderPlanner : IDisposable
 
         if (job.Kind == StaticShaderKind.Compute)
         {
-            if (!StaticStageInputs.TryCompute(header, code, computeWave64Supported: false, _host, out var compute, out reason))
+            if (!StaticStageInputs.TryCompute(header, code, computeWave64Supported: false, _computeHost, out var compute, out reason))
             {
                 return false;
             }
@@ -272,7 +283,7 @@ public sealed class StaticShaderPlanner : IDisposable
         if (program.Type == AgcShaderType.Compute)
         {
             yield return new StaticShaderJob(JobId(StaticShaderKind.Compute, program.Identity, 0, 0), StaticShaderKind.Compute,
-                program.Identity, 0, 0, 0, created);
+                program.Identity, 0, 0, 0, created, program.Hash, program.CodeSize);
             yield break;
         }
 
@@ -293,7 +304,7 @@ public sealed class StaticShaderPlanner : IDisposable
             foreach (var vertex in vertices.Take(VerticesPerPixel))
             {
                 yield return new StaticShaderJob(JobId(StaticShaderKind.Graphics, program.Identity, vertex, palette[index].Key),
-                    StaticShaderKind.Graphics, program.Identity, vertex, index, palette[index].Uses, created);
+                    StaticShaderKind.Graphics, program.Identity, vertex, index, palette[index].Uses, created, program.Hash, program.CodeSize);
             }
         }
     }

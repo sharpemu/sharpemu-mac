@@ -2054,7 +2054,7 @@ internal sealed partial class MetalRenderHost
 
         if (variant is null)
         {
-            NoteSlowCompile("compute pipeline", hash, started);
+            NoteSlowCompile("compute pipeline", hash, started, compute: true);
         }
 
         Interlocked.Add(ref _pipelineTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
@@ -2146,7 +2146,7 @@ internal sealed partial class MetalRenderHost
             state = RecoverComputePipelineState(module.Function, module.ArchiveKey, description.Stage.Hash, ref error);
         }
 
-        NoteSlowCompile("compute pipeline", description.Stage.Hash, started);
+        NoteSlowCompile("compute pipeline", description.Stage.Hash, started, compute: true);
         Interlocked.Add(ref _pipelineTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
         if (state == 0)
         {

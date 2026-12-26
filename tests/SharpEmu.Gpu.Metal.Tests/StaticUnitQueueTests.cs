@@ -55,6 +55,54 @@ public sealed class StaticUnitQueueTests
         Assert.Equal((Taken.Unit, 10UL), Take());
     }
 
+    // A game creates more programs for an area than fit into its loading; what a program costs at its first use grows with
+    // its size.
+    [Fact]
+    public void TheLargestCreatedProgramGoesFirstAndEqualOnesInOrder()
+    {
+        foreach (var (id, size) in new (ulong, uint)[] { (1, 100), (2, 5000), (3, 100), (4, 90_000) })
+        {
+            _units.AddCreated(Job(id) with { CodeSize = size });
+        }
+
+        Assert.Equal(4UL, Take().Id);
+        _units.AddCreated(Job(5) with { CodeSize = 6000 });
+        Assert.Equal([5UL, 2UL, 1UL, 3UL], Enumerable.Range(0, 4).Select(_ => Take().Id));
+        Assert.Equal(0, _units.CreatedLeft);
+    }
+
+    // It creates them again whenever it loads the area again.
+    [Fact]
+    public void AProgramCreatedAgainIsOneUnit()
+    {
+        _units.AddCreated(Job(1));
+        _units.AddCreated(Job(1));
+        Assert.Equal((Taken.Unit, 1UL), Take());
+        _units.AddCreated(Job(1));
+        Assert.Equal(Taken.Nothing, Take().Taken);
+        Assert.Equal((1, 0), (_units.CreatedCount, _units.CreatedLeft));
+    }
+
+    // Unset, only what the game creates: its files hold far more programs than a session dispatches.
+    [Theory]
+    [InlineData(null, "Created")]
+    [InlineData("", "Created")]
+    [InlineData("0", "None")]
+    [InlineData("off", "None")]
+    [InlineData("1", "All")]
+    [InlineData(" ALL ", "All")]
+    public void TheSwitchSaysWhichComputesAreTaken(string? value, string expected) =>
+        Assert.Equal(expected, MetalStaticPrecompile.ComputesOf(value).ToString());
+
+    // By default the ones whose compile would stop a frame for seconds; the others are not worth a guess.
+    [Theory]
+    [InlineData("Created", 64 * 1024, true)]
+    [InlineData("Created", 64 * 1024 - 4, false)]
+    [InlineData("All", 4, true)]
+    [InlineData("None", 1 << 20, false)]
+    public void OnlyLargeCreatedComputesAreTakenByDefault(string computes, int codeSize, bool taken) =>
+        Assert.Equal(taken, MetalStaticPrecompile.TakesCreated(Enum.Parse<MetalStaticPrecompile.ComputePrograms>(computes), (uint)codeSize));
+
     [Fact]
     public void AnUnmadePlanIsNotAFinishedOne()
     {

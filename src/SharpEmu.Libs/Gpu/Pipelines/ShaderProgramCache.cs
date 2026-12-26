@@ -2783,7 +2783,7 @@ internal sealed partial class ShaderProgramCache
     // instead of table candidates. Only a program that gains a heap record changes; the permutations compiled from the old
     // plan belong to a layout no draw can use again. Returns whether the plan was replaced, by this thread or another.
     private bool PreferHeapRecords(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry,
-        string reason = "its image table selects more images than a draw can bind")
+        string? reason = "its image table selects more images than a draw can bind")
     {
         if (!_host.SupportsBindlessHeap)
         {
@@ -2821,9 +2821,14 @@ internal sealed partial class ShaderProgramCache
                 return false;
             }
 
-            Console.Error.WriteLine(
-                $"[GPU][INFO] Shader reads its image descriptors from the bindless heap at run time: stage={source.Label} hash=0x{source.Hash:X16} " +
-                $"shader=0x{source.Address:X16} ({reason}).");
+            // No reason: a prediction, not a draw's or dispatch's program (TryPredictSpecialization).
+            if (reason is not null)
+            {
+                Console.Error.WriteLine(
+                    $"[GPU][INFO] Shader reads its image descriptors from the bindless heap at run time: stage={source.Label} hash=0x{source.Hash:X16} " +
+                    $"shader=0x{source.Address:X16} ({reason}).");
+            }
+
             entry.Plan = plan;
             entry.ClearPermutations();
             return true;
@@ -3979,16 +3984,25 @@ internal sealed partial class ShaderProgramCache
     /// The specialization the record's plan has before any draw binds its resources: what a
     /// precompile of a program the game has not used yet compiles against.
     /// </summary>
-    internal static bool TryPredictSpecialization(ShaderCorpusRecord record, out ResourceSpecialization? specialization, out string error)
+    internal static bool TryPredictSpecialization(ShaderCorpusRecord record, out ResourceSpecialization? specialization, out string error) =>
+        TryPredictSpecialization(record, out specialization, out _, out error);
+
+    /// <summary>As above, with the options the plan was made under, which a compute record keeps beside its specialization
+    /// (ComputePrewarmRecord): a prewarm that plans the program without them translates another one.</summary>
+    internal static bool TryPredictSpecialization(ShaderCorpusRecord record, out ResourceSpecialization? specialization,
+        out (bool DeviceRecordCounts, bool PreferHeapRecords) planned, out string error)
     {
         specialization = null;
-        if (!TryPlan(record, out var plan, out error))
+        planned = default;
+        // A graphics record has no place for the heap plan, so its program is predicted under the plan it is translated with.
+        if (!TryPlan(record, out var plan, out error, asDispatched: record.Stage == ShaderStage.Compute))
         {
             return false;
         }
 
         // The plan's image binding policy (StableImageBindings): ApplyTo refuses a specialization of the other one.
-        specialization = ResourceSpecialization.Default(plan!.Info, plan.StableImageBindings);
+        specialization = ResourceSpecialization.Predict(plan!);
+        planned = (plan!.DeviceRecordCounts is not null, plan.PreferredHeapRecords);
         return true;
     }
 
@@ -4017,7 +4031,8 @@ internal sealed partial class ShaderProgramCache
         return info is not null;
     }
 
-    private static bool TryPlan(ShaderCorpusRecord record, out ShaderResourcePlan? plan, out string error)
+    // asDispatched: the plan the program's first dispatch ends with, where the program alone decides that it is planned again.
+    private static bool TryPlan(ShaderCorpusRecord record, out ShaderResourcePlan? plan, out string error, bool asDispatched = false)
     {
         plan = null;
         error = string.Empty;
@@ -4032,7 +4047,18 @@ internal sealed partial class ShaderProgramCache
             }
 
             var cache = new ShaderProgramCache(record.Code.CreateContext(), null!, new CorpusReplayHost(record.Host));
-            plan = cache.CreateEntry(record.CreateSource(), options).Plan;
+            var source = record.CreateSource();
+            var entry = cache.CreateEntry(source, options);
+            // Every use of a program binds its own images and what its tables select besides, so one that has enough of its own
+            // reaches HeapRecordTableImages at its first. A table that selects few would keep the program below it; which it
+            // selects is not known here, and a table is there because it selects many.
+            if (asDispatched && cache.HeapRecordTableImages > 0 && !entry.Plan.PreferredHeapRecords &&
+                (entry.Plan.IndirectImages.Count != 0 || entry.Plan.Info.Images.Count >= cache.HeapRecordTableImages))
+            {
+                _ = cache.PreferHeapRecords(source, options, entry, reason: null);
+            }
+
+            plan = entry.Plan;
             return true;
         }
         catch (Exception exception) when (exception is ShaderProgramRejectedException or GpuFatal.AbandonedWorkException or

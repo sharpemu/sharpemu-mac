@@ -29,6 +29,12 @@ internal sealed class PrecompileHeadroom(long frequency)
     internal const double ShortFrom = 0.95;
     internal const double RoomBelow = 0.85;
 
+    /// <summary>
+    /// Below this the game is waiting for something other than rendering, as in a loading screen: the least a title in play
+    /// measured is 0.3 (above).
+    /// </summary>
+    internal const double IdleBelow = 0.25;
+
     /// <summary>One measurement covers at least this long, so a single slow frame decides nothing.</summary>
     internal const double WindowSeconds = 1;
 
@@ -40,6 +46,7 @@ internal sealed class PrecompileHeadroom(long frequency)
     private double _startGpuMs;
     private long _last;
     private bool _short;
+    private bool _idle;
 
     public static PrecompileHeadroom Shared { get; } = new(Stopwatch.Frequency);
 
@@ -57,6 +64,7 @@ internal sealed class PrecompileHeadroom(long frequency)
         {
             Restart(now, freeTicks, gpuMs);
             Volatile.Write(ref _short, false);
+            Volatile.Write(ref _idle, false);
             return;
         }
 
@@ -69,11 +77,18 @@ internal sealed class PrecompileHeadroom(long frequency)
         var gpu = (gpuMs - _startGpuMs) / 1000 * frequency / elapsed;
         Load = worker + gpu;
         Volatile.Write(ref _short, Load >= (_short ? RoomBelow : ShortFrom));
+        Volatile.Write(ref _idle, Load < IdleBelow);
         Restart(now, freeTicks, gpuMs);
     }
 
     /// <summary>Whether the frames of now leave no room for background compiling.</summary>
     public bool IsShort(long now) => Volatile.Read(ref _short) && now - Volatile.Read(ref _last) <= StaleSeconds * frequency;
+
+    /// <summary>
+    /// Whether the game renders next to nothing now: no frame for <see cref="StaleSeconds"/>, or frames of a loading screen.
+    /// A game that stands still because it waits for a compile looks the same; that is what MetalCompileScheduler gives way to.
+    /// </summary>
+    public bool IsIdle(long now) => now - Volatile.Read(ref _last) > StaleSeconds * frequency || Volatile.Read(ref _idle);
 
     private void Restart(long now, long freeTicks, double gpuMs)
     {

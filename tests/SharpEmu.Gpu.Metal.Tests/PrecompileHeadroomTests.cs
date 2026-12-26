@@ -41,6 +41,22 @@ public sealed class PrecompileHeadroomTests
     public void AFrameTheWorkerAndTheGpuFillLeavesNoRoom(double frameMs, double workerMs, double gpuMs, bool isShort) =>
         Assert.Equal(isShort, Play(3, frameMs, workerMs, gpuMs));
 
+    // A loading screen is where more threads compile; the lightest title in play is none.
+    [Theory]
+    [InlineData(16.7, 1, 2, true)]
+    [InlineData(16.7, 2, 3, false)]
+    [InlineData(84, 57, 50, false)]
+    public void AGameThatRendersNextToNothingIsIdle(double frameMs, double workerMs, double gpuMs, bool idle)
+    {
+        Play(3, frameMs, workerMs, gpuMs);
+        Assert.Equal(idle, _headroom.IsIdle(_now));
+        // No frames at all, and the first ones after that until they were measured.
+        Assert.True(_headroom.IsIdle(_now + 3 * Second));
+        _now += 3 * Second;
+        Play(0.05, frameMs, workerMs, gpuMs);
+        Assert.False(_headroom.IsIdle(_now));
+    }
+
     [Fact]
     public void OneSlowFrameDecidesNothing()
     {

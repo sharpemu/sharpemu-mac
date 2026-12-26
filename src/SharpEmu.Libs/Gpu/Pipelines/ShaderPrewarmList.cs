@@ -442,6 +442,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
     // The programs a record says plan their image tables as heap records, by hash, code size and continuation offset.
     private readonly ConcurrentDictionary<(ulong Hash, uint CodeSize, ulong ContinuationAddressOffset), byte> _heapRecordPrograms = new();
     private readonly HashSet<ulong> _computes = [];
+    private readonly ConcurrentDictionary<(ulong Hash, uint CodeSize), byte> _computePrograms = new();
     private readonly Dictionary<ulong, float> _computeFirstUses = new();
     private readonly Dictionary<ulong, float> _computeCosts = new();
     private readonly Dictionary<(ulong Hash, uint CodeSize, ulong Address, ulong ContinuationAddressOffset), ShaderCodeCapture> _loadedCodes = new();
@@ -899,6 +900,9 @@ public sealed partial class ShaderPrewarmList : IDisposable
     public bool PrefersHeapRecords(ulong hash, uint codeSize, ulong continuationAddressOffset) =>
         _heapRecordPrograms.ContainsKey((hash, codeSize, continuationAddressOffset));
 
+    /// <summary>Whether a session dispatched the compute program: the prewarm compiles it as that dispatch asked for it.</summary>
+    public bool HasCompute(ulong hash, uint codeSize) => _computePrograms.ContainsKey((hash, codeSize));
+
     private void NoteHeapRecords(bool preferHeapRecords, ulong hash, uint codeSize, ulong continuationAddressOffset)
     {
         if (preferHeapRecords)
@@ -910,6 +914,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
     public void RecordCompute(ShaderCodeCapture code, ComputePrewarmRecord record)
     {
         NoteHeapRecords(record.PreferHeapRecords, record.Hash, record.CodeSize, record.ContinuationAddressOffset);
+        _computePrograms.TryAdd((record.Hash, record.CodeSize), 0);
         var payload = SerializeCompute(record);
         var identity = Identity(record);
         var seconds = SessionSeconds();
@@ -1231,6 +1236,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
                     // as one.
                     var record = DeserializeCompute(payload);
                     NoteHeapRecords(record.PreferHeapRecords, record.Hash, record.CodeSize, record.ContinuationAddressOffset);
+                    _computePrograms.TryAdd((record.Hash, record.CodeSize), 0);
                     if (_computes.Add(Identity(record)))
                     {
                         _loadedComputes.Add(record);

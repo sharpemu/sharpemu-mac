@@ -51,8 +51,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// used when it is loaded, a segment when it is opened or written): what another
 /// translator build wrote and this one never asks for, and static precompile guesses no
 /// draw took (a guess is written as last used <see cref="GuessGrace"/> before that age).
-/// The rest is bounded to <see cref="DiskBudgetBytes"/>: files never used since they were
-/// written go first, then the least recently used.
+/// The rest is bounded to <see cref="DiskBudgetBytes"/>: files this translator build neither
+/// wrote nor used since its first start with the archive go first (<see cref="BuildSince"/>),
+/// and among either kind files never used since they were written, then the least recently
+/// used.
 /// SHARPEMU_METAL_V2_BINARY_ARCHIVE=0 turns it off.
 ///
 /// The archiver packs a whole archive or none: one pipeline it refuses fails the
@@ -239,6 +241,9 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     // logged as "could not be archived"); read by the periodic [METAL-V2][PERF] line.
     private static int _addsRefused;
     private int _librariesStored;
+    // The libraries StoreLibrary wrote this session and no one has loaded yet.
+    private readonly ConcurrentDictionary<UInt128, byte> _guesses = new();
+    private int _guessesUsed;
     private long _libraryBytesStored;
     private long _loadedSegmentBytes;
 
@@ -266,6 +271,9 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         // class of the compiles that wait; the writes after it at Utility (RunWriter).
         _writer = MetalCompileThread.Create("SharpEmu Metal v2 binary archive", SharpEmu.HLE.Host.HostThreadQos.UserInitiated, RunWriter);
     }
+
+    /// <summary>The title's archive, or null while there is none.</summary>
+    public static MetalBinaryArchive? Current => Volatile.Read(ref _current);
 
     /// <summary>The process's archive, once the presenter started it, for this device.</summary>
     public static MetalBinaryArchive? For(nint device) =>
@@ -341,8 +349,56 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     /// <summary>The library files <see cref="StoreLibrary"/> wrote and their bytes on disk.</summary>
     public (int Libraries, long Bytes) Stored => (Volatile.Read(ref _librariesStored), Interlocked.Read(ref _libraryBytesStored));
 
+    /// <summary>The library files <see cref="StoreLibrary"/> wrote this session that the game has asked for since.</summary>
+    public int StoredUsed => Volatile.Read(ref _guessesUsed);
+
     /// <summary>The budget the archive keeps its files under, in bytes.</summary>
     public long Budget => _budget;
+
+    /// <summary>
+    /// When this translator build first opened the title's archive. It touches what it loads, so a file neither written nor
+    /// touched since then holds nothing it asked for: another build's MSL, or a program no session of this one has used.
+    /// </summary>
+    internal DateTime BuildSince { get; private set; }
+
+    /// <summary>Whether a file was written or used since <paramref name="buildSince"/>.</summary>
+    internal static bool OfBuild(FileInfo file, DateTime buildSince) =>
+        file.LastWriteTimeUtc >= buildSince || file.CreationTimeUtc >= buildSince;
+
+    /// <summary>
+    /// What takes disk space and has to stay when the archive makes room: the files this build wrote or used, but for guesses
+    /// (<see cref="StoreLibrary(UInt128, PipelineKind, nint)"/>) nothing has loaded.
+    /// </summary>
+    public long KeptDiskBytes()
+    {
+        try
+        {
+            return KeptBytes(new DirectoryInfo(_directory).EnumerateFiles("*" + Extension, SearchOption.AllDirectories), BuildSince);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"[METAL-V2][ARCHIVE][WARN] The archive's files could not be counted: {exception.Message}");
+            return 0;
+        }
+    }
+
+    internal static long KeptBytes(IEnumerable<FileInfo> files, DateTime buildSince)
+    {
+        var total = 0L;
+        foreach (var file in files)
+        {
+            try
+            {
+                total += OfBuild(file, buildSince) && !IsUnusedGuess(file) ? file.Length : 0;
+            }
+            catch (FileNotFoundException)
+            {
+                // A trim, or another process of the title, removed it since it was listed.
+            }
+        }
+
+        return total;
+    }
 
     /// <summary>What the archive's files take on disk now, in bytes.</summary>
     public long DiskBytes()
@@ -479,6 +535,11 @@ internal sealed partial class MetalBinaryArchive : IDisposable
 
             Touch(path);
             Interlocked.Increment(ref _libraryHits);
+            if (_guesses.TryRemove(key, out _))
+            {
+                Interlocked.Increment(ref _guessesUsed);
+            }
+
             return library;
         }
         finally
@@ -697,6 +758,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
 
             // A guess no draw has loaded yet: least recently used first (GuessGrace).
             BackdateGuess(LibraryPath(key));
+            _guesses.TryAdd(key, 0);
             _known.TryAdd(key, 0);
             Interlocked.Increment(ref _librariesWritten);
             Interlocked.Increment(ref _librariesStored);
@@ -903,10 +965,49 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     /// <summary>What this archive removed at open (unused) and in its trims (over the budget), for tests.</summary>
     internal (int UnusedFiles, long UnusedBytes, int BudgetFiles, long BudgetBytes) Removed { get; private set; }
 
+    // The creation time of an empty file beside the archive's directories, named after the translator build and touched at
+    // every start; one no start touched for _maxUnused is removed, as the archive's own files are.
+    private DateTime FirstStart()
+    {
+        const string Suffix = ".build";
+        var now = DateTime.UtcNow;
+        try
+        {
+            System.IO.Directory.CreateDirectory(_root);
+            var marker = new FileInfo(Path.Combine(_root, _translatorStamp + Suffix));
+            if (!marker.Exists)
+            {
+                using (marker.Create())
+                {
+                }
+
+                marker.Refresh();
+            }
+
+            Touch(marker.FullName);
+            foreach (var other in new DirectoryInfo(_root).EnumerateFiles("*" + Suffix))
+            {
+                if (other.LastWriteTimeUtc < now - _maxUnused)
+                {
+                    TryDelete(other.FullName);
+                }
+            }
+
+            return marker.CreationTimeUtc;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // Without the marker every file counts as this build's, which is the order without one.
+            Console.Error.WriteLine($"[METAL-V2][ARCHIVE][WARN] The build's first start is unknown: {exception.Message}");
+            return DateTime.MinValue;
+        }
+    }
+
     // Removes what other devices, OSes and formats wrote, what an interrupted write left and
     // what no start used for _maxUnused, then lists the libraries on disk.
     private void Prepare()
     {
+        BuildSince = FirstStart();
         TakeLease();
         var liveBefore = DateTime.UtcNow - LiveWriteGrace;
         foreach (var other in System.IO.Directory.EnumerateDirectories(_root))
@@ -1735,7 +1836,14 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     // every used one: a library's file is touched when it is loaded, a segment when it is
     // opened or written. Most of an archive that outgrew the budget was such files (the
     // static precompile's guesses), written recently, which least recently used alone kept
-    // ahead of files the title loads.
+    // ahead of files the title loads. Before all of those go the files this build has no use
+    // for: a guess of this session is written as long unused (GuessGrace) and would otherwise
+    // make room for what an older build left.
+    internal static IOrderedEnumerable<FileInfo> EvictionOrder(IEnumerable<FileInfo> files, DateTime buildSince) => files
+        .OrderBy(file => OfBuild(file, buildSince))
+        .ThenBy(static file => UsedSinceWritten(file))
+        .ThenBy(static file => file.LastWriteTimeUtc);
+
     private void Trim()
     {
         var files = new DirectoryInfo(_directory).GetFiles("*" + Extension, SearchOption.AllDirectories);
@@ -1753,11 +1861,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         var startTotal = total;
         var removed = 0;
         var current = Path.GetFullPath(SegmentPath(_segmentSequence));
-        var order = files
-            .OrderBy(static file => UsedSinceWritten(file))
-            .ThenBy(static file => file.LastWriteTimeUtc)
-            .ToArray();
-        foreach (var file in order)
+        foreach (var file in EvictionOrder(files, BuildSince).ToArray())
         {
             if (total <= _budget - _budget / 10)
             {
@@ -1782,7 +1886,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         Removed = Removed with { BudgetFiles = Removed.BudgetFiles + removed, BudgetBytes = Removed.BudgetBytes + startTotal - total };
         Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"[METAL-V2][ARCHIVE] removed {removed} files ({(startTotal - total) / 1048576.0:F1} MB) over the " +
-            $"{_budget / 1048576.0:F0} MB budget, unused since written first, then least recently used"));
+            $"{_budget / 1048576.0:F0} MB budget, other builds' first, then unused since written, then least recently used"));
     }
 
     private nint NewArchive(string? path)
@@ -2030,6 +2134,22 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     // Autoreleased.
     private static nint FileUrl(string path) =>
         MetalNative.Send(MetalNative.Class("NSURL"), MetalNative.Selector("fileURLWithPath:"), MetalNative.NsString(path));
+
+    // A guess is written as last used before it was made (BackdateGuess), until something loads it.
+    internal static bool IsUnusedGuess(FileInfo file) => file.CreationTimeUtc - file.LastWriteTimeUtc > TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// A guess that would be made again now, because the game has created its program again: it gets the time a new one has
+    /// (<see cref="GuessGrace"/>). A file something loaded keeps its time.
+    /// </summary>
+    public void RenewGuess(UInt128 key)
+    {
+        var file = new FileInfo(LibraryPath(key));
+        if (file.Exists && IsUnusedGuess(file))
+        {
+            BackdateGuess(file.FullName);
+        }
+    }
 
     private void BackdateGuess(string path)
     {

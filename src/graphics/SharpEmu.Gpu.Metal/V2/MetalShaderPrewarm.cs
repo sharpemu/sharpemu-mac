@@ -1239,6 +1239,20 @@ internal static class MetalShaderPrewarm
             bindlessHeap: MetalRenderHost.BindlessHeapEnabled,
             prepared: prepared);
 
+    /// <summary>What the live host answers a compute program's plan and request, as <see cref="TryCompileCompute"/> passes it:
+    /// a program predicted under other answers (StaticShaderPlanner) is not the one a dispatch asks for.</summary>
+    internal static ShaderCorpusHostFlags ComputeHost(SharpEmu.ShaderCompiler.Resources.StableImageDescriptorLimits stableImageLimits) => new()
+    {
+        SharedInt64Atomics = MetalRenderHost.PrewarmSharedInt64Atomics,
+        ExecGuardElision = MetalRenderHost.PrewarmExecGuardElision,
+        SignedZeroInfNanPreserve = MetalRenderHost.PrewarmSignedZeroInfNanPreserve,
+        RuntimeImageSwizzles = MetalRenderHost.PrewarmRuntimeImageSwizzles,
+        NonUniformSampledImageIndexing = MetalRenderHost.PrewarmNonUniformSampledImageIndexing,
+        ComputeImageLimits = stableImageLimits,
+        GraphicsImageLimits = stableImageLimits,
+        BindlessHeap = MetalRenderHost.BindlessHeapEnabled,
+    };
+
     // False when a stop turned the record away before its compile: it is not done, and the next start takes it.
     private static bool PrewarmComputePipeline(
         ComputePrewarmRecord record,

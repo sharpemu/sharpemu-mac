@@ -104,7 +104,7 @@ internal static class StaticStageInputs
             Options = new StageCompileOptions { ComputeInfo = info, ComputeSystemRegisters = systemRegisters },
             Host = host,
         };
-        if (!ShaderProgramCache.TryPredictSpecialization(plan, out var specialization, out reason) || specialization is null)
+        if (!ShaderProgramCache.TryPredictSpecialization(plan, out var specialization, out var planned, out reason) || specialization is null)
         {
             return false;
         }
@@ -120,6 +120,8 @@ internal static class StaticStageInputs
             Info = info,
             SystemRegisters = systemRegisters,
             Specialization = specialization,
+            DeviceRecordCounts = planned.DeviceRecordCounts,
+            PreferHeapRecords = planned.PreferHeapRecords,
         };
         reason = string.Empty;
         return true;

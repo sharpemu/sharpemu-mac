@@ -77,6 +77,20 @@ public sealed class DescriptorBindingAliasTests
         Compile(plan, resources);
     }
 
+    // Before any dispatch, an image only DIM_CUBE instructions read is a cube.
+    [Theory]
+    [InlineData(3u, 3u, true)]
+    [InlineData(3u, 5u, false)]
+    [InlineData(5u, 5u, false)]
+    public void TheDefaultSpecializationTakesCubesFromTheInstructions(uint first, uint second, bool cube)
+    {
+        var plan = Extract(Program(ScalarLoad(0, 0, 16, 8, 0), ScalarLoad(8, 0, 24, 4, 32),
+            Image(16, "ImageSampleLz", 16, 24, dimension: first), Image(24, "ImageSampleLz", 16, 24, dimension: second),
+            EndProgram(32)), userDataCount: 2);
+        var image = Assert.Single(ResourceSpecialization.Default(plan.Info).Images);
+        Assert.Equal((ImageDimension.Dim2DArray, cube), (image.Dimension, image.Cube));
+    }
+
     [Theory]
     [InlineData(16)]
     [InlineData(96)]

@@ -48,12 +48,14 @@ internal sealed partial class MetalRenderHost
         yield return $"queues:{_commandStream?.DescribeHeads() ?? " none, the command stream has not been created"}";
     }
 
-    private static void NoteSlowCompile(string what, ulong hash, long startedTicks)
+    // compute: a compute program's, for which the line always says what the static precompile did with it.
+    private static void NoteSlowCompile(string what, ulong hash, long startedTicks, bool compute = false)
     {
         var elapsed = Stopwatch.GetElapsedTime(startedTicks);
         if (elapsed >= SlowCompile)
         {
-            Console.Error.WriteLine(FormatSlowCompile(what, hash, elapsed));
+            var state = MetalStaticPrecompile.StateOf(hash) ?? (compute ? "not_created" : null);
+            Console.Error.WriteLine(FormatSlowCompile(what, hash, elapsed) + (state is null ? "" : $" precompile={state}"));
         }
     }
 

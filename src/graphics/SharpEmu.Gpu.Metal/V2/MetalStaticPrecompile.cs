@@ -21,8 +21,6 @@ using SharpEmu.ShaderCompiler.Resources;
 
 namespace SharpEmu.Gpu.Metal.V2;
 
-
-
 /// <summary>
 /// The static shader precompile: programs the game has not drawn or dispatched yet - those
 /// it creates this session (sceAgcCreateShader, ShaderInventory) and those the scanner finds
@@ -36,16 +34,20 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// first frame's programs, on <see cref="DefaultJobs"/> below-normal threads that give way
 /// to the game's own compiles (MetalCompileScheduler), reads only the files that name
 /// shaders and the executables, and stops after <see cref="DefaultBudget"/> new libraries a
-/// start or when the archive is <see cref="ArchiveShare"/> full, so what the game compiled
-/// itself is not evicted for guesses. The precompile modes (--precompile-only, hold
-/// complete) scan every file and compile everything left, holding the guest, with the
-/// prewarm's thread count. A finished unit is listed in static-precompile-&lt;stamp&gt;.done
-/// and not translated again under the same translators.
+/// start or when what the archive must keep fills <see cref="ArchiveShare"/> of it, so what
+/// the game compiled itself is not evicted for guesses. While the game renders next to
+/// nothing (a loading screen, PrecompileHeadroom.IsIdle) the prewarm's thread count works on
+/// the programs it creates, the largest first: a game creates an area's programs while it
+/// loads it, and a large compute program compiled at its first dispatch stops a frame for
+/// tens of seconds. The precompile modes (--precompile-only, hold complete) scan every file
+/// and compile everything left, holding the guest, with the prewarm's thread count. A
+/// finished graphics unit is listed in static-precompile-&lt;stamp&gt;.done and not translated
+/// again under the same translators.
 ///
 /// SHARPEMU_SHADER_CACHE=off turns it off (and the capture of created programs);
 /// SHARPEMU_SHADER_PRECOMPILE_JOBS, SHARPEMU_SHADER_PRECOMPILE_BUDGET and
-/// SHARPEMU_SHADER_SCAN=shaders|all|off tune it, and SHARPEMU_SHADER_PRECOMPILE_COMPUTE=1
-/// adds compute programs (off: see <see cref="IncludeComputes"/>); SHARPEMU_SHADER_LEARN=on writes the
+/// SHARPEMU_SHADER_SCAN=shaders|all|off tune it, and SHARPEMU_SHADER_PRECOMPILE_COMPUTE says
+/// which compute programs it takes (<see cref="ComputePrograms"/>); SHARPEMU_SHADER_LEARN=on writes the
 /// title's seed (user/shader_seeds/&lt;TITLE&gt;.seed) when the session ends.
 /// </summary>
 internal static class MetalStaticPrecompile
@@ -57,14 +59,43 @@ internal static class MetalStaticPrecompile
     internal const string ScanVariable = "SHARPEMU_SHADER_SCAN";
     internal const string ComputeVariable = "SHARPEMU_SHADER_PRECOMPILE_COMPUTE";
 
+    /// <summary>Which compute programs the precompile takes.</summary>
+    internal enum ComputePrograms
+    {
+        None,
+
+        /// <summary>The large ones the game creates this session (<see cref="LargeCompute"/>).</summary>
+        Created,
+
+        /// <summary>Those of the title's files, too: more than a session dispatches, by far.</summary>
+        All,
+    }
+
     /// <summary>
-    /// Compute programs only with SHARPEMU_SHADER_PRECOMPILE_COMPUTE=1: a compute's
-    /// specialization before its first dispatch is not yet what the dispatch asks for (on
-    /// Demon's Souls 2 of 9 sampled recorded computes derived to the same MSL; the others
-    /// lacked a buffer's bounds check), and the compute prewarm list covers the ones the
-    /// title dispatched.
+    /// SHARPEMU_SHADER_PRECOMPILE_COMPUTE: the created ones unless 0 (none) or 1 (all). A compute a session dispatched is
+    /// left to the compute prewarm list, which has its real specialization; the others get the one their first dispatch is
+    /// expected to ask for (ShaderProgramCache.TryPredictSpecialization).
     /// </summary>
-    internal static readonly bool IncludeComputes = Environment.GetEnvironmentVariable(ComputeVariable) == "1";
+    internal static readonly ComputePrograms Computes = ComputesOf(Environment.GetEnvironmentVariable(ComputeVariable));
+
+    internal static ComputePrograms ComputesOf(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        "0" or "off" or "false" or "no" => ComputePrograms.None,
+        "1" or "all" or "on" or "true" or "yes" => ComputePrograms.All,
+        _ => ComputePrograms.Created,
+    };
+
+    /// <summary>
+    /// The code size from which a created compute is taken. Of one title's recorded computes 82 % of those as large were
+    /// predicted with the MSL their dispatch asked for and 52 % of the smaller ones (2026-12-26), which compile fast enough at
+    /// their dispatch; 120 of the 129 that took seconds there were as large.
+    /// </summary>
+    internal const uint LargeCompute = 64 * 1024;
+
+    /// <summary>Whether a compute the game creates is compiled ahead of its first dispatch.</summary>
+    internal static bool TakesCreated(ComputePrograms computes, uint codeSize) =>
+        computes == ComputePrograms.All || (computes == ComputePrograms.Created && codeSize >= LargeCompute);
+
     internal const int DefaultJobs = 2;
 
     /// <summary>
@@ -75,8 +106,15 @@ internal static class MetalStaticPrecompile
     /// </summary>
     internal const int DefaultBudget = 3000;
 
-    /// <summary>The share of the archive's budget past which the precompile stores nothing more.</summary>
-    internal const double ArchiveShare = 0.6;
+    /// <summary>
+    /// The share of the archive's budget that what it must keep (MetalBinaryArchive.KeptDiskBytes) and this session's guesses
+    /// may fill. A trim leaves nine tenths and takes what this build has no use for and unused guesses first; the tenth
+    /// between is for what the game compiles itself meanwhile.
+    /// </summary>
+    internal const double ArchiveShare = 0.8;
+
+    // How old the measurement of KeptDiskBytes may be: it lists every file, and the game adds and uses some all the time.
+    private const double KeptSeconds = 60;
 
     private const int MaxLoggedFailures = 8;
     internal const int MaxOtherDoneFiles = 3;
@@ -93,6 +131,8 @@ internal static class MetalStaticPrecompile
     private static readonly object _gate = new();
     private static readonly StaticUnitQueue _units = new();
     private static readonly ConcurrentDictionary<ulong, byte> _done = new();
+    // What became of the compute programs of this session, by code hash (StateOf).
+    private static readonly ConcurrentDictionary<ulong, string> _computeStates = new();
     private static readonly ConcurrentDictionary<UInt128, byte> _inFlight = new();
     private static readonly ConcurrentDictionary<string, nint> _stubs = new(StringComparer.Ordinal);
     private static readonly ManualResetEventSlim _finished = new(false);
@@ -105,11 +145,13 @@ internal static class MetalStaticPrecompile
     private static readonly CancellationTokenSource _scanCancel = new();
     private static string _titleId = string.Empty;
     private static string _seedPath = string.Empty;
-    private static long _startBytes;
+    private static long _keptBytes;
+    private static long _keptTicks;
     private static int _budget;
     private static int _stored;
     private static long _storedBytes;
     private static int _present;
+    private static int _computesStored;
     private static int _translated;
     private static int _underivable;
     private static int _failed;
@@ -118,6 +160,8 @@ internal static class MetalStaticPrecompile
     // Worker time the plan spent waiting for room, over all workers.
     private static long _yieldedMs;
     private static int _yieldReported;
+    // Time the workers that only run in loading screens spent on units, over all of them.
+    private static long _extraMs;
     // The workers run beside the game: the render host notes its frames in PrecompileHeadroom.
     private static volatile bool _measuresHeadroom;
     private static long _startedTicks;
@@ -223,8 +267,18 @@ internal static class MetalStaticPrecompile
         return string.Create(CultureInfo.InvariantCulture,
             $"static_jobs={jobs} static_done={done} static_stored={stored} static_mb={bytes / 1048576.0:F1} " +
             $"static_present={present} static_underivable={underivable} static_failed={failed} " +
-            $"static_yielded_s={Interlocked.Read(ref _yieldedMs) / 1000}");
+            $"static_yielded_s={Interlocked.Read(ref _yieldedMs) / 1000} static_created={_units.CreatedCount} " +
+            $"static_created_left={_units.CreatedLeft} static_computes={Volatile.Read(ref _computesStored)} " +
+            $"static_used={MetalBinaryArchive.Current?.StoredUsed ?? 0} static_extra_s={Interlocked.Read(ref _extraMs) / 1000} " +
+            $"load={PrecompileHeadroom.Shared.Load:F2}");
     }
+
+    /// <summary>
+    /// What the precompile did with a compute program the game now compiles itself, for the slow compile's log line: whether
+    /// it was too late or compiled another MSL than the dispatch asks for (stored). Null for a program it never heard of as
+    /// a compute.
+    /// </summary>
+    public static string? StateOf(ulong codeHash) => !_started ? "off" : _computeStates.GetValueOrDefault(codeHash);
 
     /// <summary>Whether <see cref="PrecompileHeadroom"/> wants the render host's frames.</summary>
     public static bool MeasuresHeadroom => _measuresHeadroom;
@@ -289,7 +343,7 @@ internal static class MetalStaticPrecompile
         // Predicted under this host's stable image budget, whatever budget the recorded sessions answered, so a predicted
         // specialization is the one Translate's plan (and the session) takes.
         var imageLimits = MetalStableImageLimits.Of(device);
-        var planner = StaticShaderPlanner.Open(titleDirectory, records, _seedPath, imageLimits);
+        var planner = StaticShaderPlanner.Open(titleDirectory, records, _seedPath, imageLimits, MetalShaderPrewarm.ComputeHost(imageLimits));
         if (planner is null)
         {
             StaticShaderPlanner.DisableCapture();
@@ -301,20 +355,43 @@ internal static class MetalStaticPrecompile
         OpenDone(metalDirectory, stamp);
         planner.AttachCapture(static job =>
         {
-            if (!_done.ContainsKey(job.Id) && (IncludeComputes || job.Kind != StaticShaderKind.Compute))
+            if (_done.ContainsKey(job.Id))
             {
-                _units.AddCreated(job);
+                return;
             }
+
+            if (job.Kind == StaticShaderKind.Compute)
+            {
+                if (!TakesCreated(Computes, job.CodeSize))
+                {
+                    _computeStates.TryAdd(job.CodeHash, "left_out");
+                    return;
+                }
+
+                if (IsRecorded(job))
+                {
+                    _computeStates[job.CodeHash] = "recorded";
+                    return;
+                }
+
+                _computeStates.TryAdd(job.CodeHash, "queued");
+            }
+
+            _units.AddCreated(job);
         });
 
-        _startBytes = archive.DiskBytes();
+        MeasureKept(archive);
         _budget = hold ? int.MaxValue : ReadInt(BudgetVariable, DefaultBudget, 0, int.MaxValue);
-        var jobs = hold ? MetalShaderPrewarm.WorkerCount : ReadInt(JobsVariable, DefaultJobs, 1, 16);
+        var always = hold ? MetalShaderPrewarm.WorkerCount : ReadInt(JobsVariable, DefaultJobs, 1, 16);
+        // A number of threads that was asked for is the number.
+        var jobs = hold || Environment.GetEnvironmentVariable(JobsVariable) is { Length: > 0 }
+            ? always : Math.Max(always, MetalShaderPrewarm.WorkerCount);
         // The workers take the created programs while the scan runs; the plan follows it.
         var remaining = jobs;
         var threads = new MetalCompileThread[jobs];
         for (var index = 0; index < jobs; index++)
         {
+            var onlyIdle = index >= always;
             threads[index] = MetalCompileThread.Create(
                 $"SharpEmu static shader precompile {index}",
                 hold ? HostThreadQos.UserInitiated : HostThreadQos.Utility,
@@ -322,7 +399,7 @@ internal static class MetalStaticPrecompile
                 {
                     try
                     {
-                        Work(planner, archive, device, compiler, hold);
+                        Work(planner, archive, device, compiler, hold, onlyIdle);
                     }
                     finally
                     {
@@ -357,17 +434,16 @@ internal static class MetalStaticPrecompile
         }
 
         var plan = planner.Plan(id => _done.ContainsKey(id));
-        if (!IncludeComputes)
-        {
-            plan.RemoveAll(static job => job.Kind == StaticShaderKind.Compute);
-        }
+        plan.RemoveAll(static job => job.Kind == StaticShaderKind.Compute && (Computes != ComputePrograms.All || IsRecorded(job)));
 
         _units.SetPlan(plan);
         Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"[LOADER][INFO] Shader precompile (static): programs={planner.Programs} pairs={planner.Pairs} " +
             $"signatures={planner.Signatures} states={planner.States} jobs={plan.Count} done_before={_done.Count} " +
             $"created_jobs={_units.CreatedCount} budget={(hold ? "all" : _budget.ToString(CultureInfo.InvariantCulture))} " +
-            $"threads={jobs} archive_mb={_startBytes / 1048576.0:F0} " +
+            $"threads={always}+{jobs - always} computes={Computes.ToString().ToLowerInvariant()} " +
+            $"archive_mb={archive.DiskBytes() / 1048576.0:F0} archive_kept_mb={Interlocked.Read(ref _keptBytes) / 1048576.0:F0} " +
+            $"archive_budget_mb={archive.Budget / 1048576.0:F0} " +
             $"interpolant_variant={(planner.SecondInterpolantVariant ? 2 : 1)} votes={planner.FirstVariantVotes}/{planner.SecondVariantVotes}"));
     }
 
@@ -437,7 +513,31 @@ internal static class MetalStaticPrecompile
         return true;
     }
 
-    private static void Work(StaticShaderPlanner planner, MetalBinaryArchive archive, nint device, IGuestGpuBackend compiler, bool hold)
+    // A compute some session dispatched: the prewarm compiles it with what that dispatch asked for.
+    private static bool IsRecorded(in StaticShaderJob job) => MetalShaderPrewarm.List?.HasCompute(job.CodeHash, job.CodeSize) == true;
+
+    private static void MeasureKept(MetalBinaryArchive archive)
+    {
+        Volatile.Write(ref _keptTicks, Stopwatch.GetTimestamp());
+        Interlocked.Exchange(ref _keptBytes, archive.KeptDiskBytes());
+    }
+
+    // Whether another guess has room, in the session's number of them and in the archive.
+    private static bool HasRoom(MetalBinaryArchive archive)
+    {
+        var measured = Volatile.Read(ref _keptTicks);
+        if (Stopwatch.GetElapsedTime(measured) >= TimeSpan.FromSeconds(KeptSeconds) &&
+            Interlocked.CompareExchange(ref _keptTicks, Stopwatch.GetTimestamp(), measured) == measured)
+        {
+            MeasureKept(archive);
+        }
+
+        return Volatile.Read(ref _stored) < _budget &&
+            Interlocked.Read(ref _keptBytes) + Interlocked.Read(ref _storedBytes) < archive.Budget * ArchiveShare;
+    }
+
+    // onlyIdle: works while the game renders next to nothing, and only on what the game created.
+    private static void Work(StaticShaderPlanner planner, MetalBinaryArchive archive, nint device, IGuestGpuBackend compiler, bool hold, bool onlyIdle)
     {
         // The first frame's programs go first: the guest waits for those.
         while (!hold && !_stopping && MetalShaderPrewarm.Gate.IsHolding)
@@ -446,7 +546,8 @@ internal static class MetalStaticPrecompile
         }
 
         var lastReport = Stopwatch.GetTimestamp();
-        Func<bool> planWaits = hold ? static () => MetalShaderPrewarm.Gate.InBackground && MustYield() : MustYield;
+        Func<bool> planWaits = onlyIdle ? static () => true :
+            hold ? static () => MetalShaderPrewarm.Gate.InBackground && MustYield() : MustYield;
         var lowered = !hold;
         while (!_stopping)
         {
@@ -465,10 +566,15 @@ internal static class MetalStaticPrecompile
                 }
             }
 
-            if (!hold && (Volatile.Read(ref _stored) >= _budget ||
-                          _startBytes + Interlocked.Read(ref _storedBytes) >= archive.Budget * ArchiveShare))
+            if (!hold && !HasRoom(archive))
             {
                 break;
+            }
+
+            if (onlyIdle && !PrecompileHeadroom.Shared.IsIdle(Stopwatch.GetTimestamp()))
+            {
+                Thread.Sleep(250);
+                continue;
             }
 
             var taken = _units.Take(planWaits, out var job);
@@ -477,7 +583,7 @@ internal static class MetalStaticPrecompile
                 break;
             }
 
-            if (taken == StaticUnitQueue.Taken.PlanWaits)
+            if (taken == StaticUnitQueue.Taken.PlanWaits && !onlyIdle)
             {
                 Thread.Sleep(YieldPollMs);
                 Interlocked.Add(ref _yieldedMs, YieldPollMs);
@@ -496,6 +602,20 @@ internal static class MetalStaticPrecompile
                 continue;
             }
 
+            var compute = job.Kind == StaticShaderKind.Compute;
+            if (compute && IsRecorded(job))
+            {
+                // Dispatched since it was queued.
+                _computeStates[job.CodeHash] = "dispatched_before";
+                continue;
+            }
+
+            if (compute)
+            {
+                _computeStates[job.CodeHash] = "compiling";
+            }
+
+            var started = Stopwatch.GetTimestamp();
             try
             {
                 if (!Process(planner, archive, device, compiler, job))
@@ -507,6 +627,10 @@ internal static class MetalStaticPrecompile
             {
                 // A unit that throws is a guess that stores nothing; the session goes on.
                 NoteFailure($"{job.Kind} 0x{job.Program:X16}: {exception.GetType().Name}: {exception.Message}");
+                if (compute)
+                {
+                    _computeStates[job.CodeHash] = "failed";
+                }
             }
             catch (Exception)
             {
@@ -514,7 +638,13 @@ internal static class MetalStaticPrecompile
                 break;
             }
 
-            MarkDone(job.Id);
+            if (onlyIdle)
+            {
+                Interlocked.Add(ref _extraMs, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            }
+
+            // A compute's file may be gone by the next session, which creates the program again: it then looks again.
+            MarkDone(job.Id, remember: hold || !compute);
             Interlocked.Increment(ref _jobsDone);
             if (_phase)
             {
@@ -532,18 +662,33 @@ internal static class MetalStaticPrecompile
     // False when the session's end interrupted the unit: it is not done, and the next session takes it again.
     private static bool Process(StaticShaderPlanner planner, MetalBinaryArchive archive, nint device, IGuestGpuBackend compiler, in StaticShaderJob job)
     {
+        var compute = job.Kind == StaticShaderKind.Compute;
         if (!planner.TryBuild(job, out var build, out _))
         {
             Interlocked.Increment(ref _underivable);
+            NoteCompute(compute, job, "underivable");
             return true;
         }
 
-        foreach (var shader in Translate(build, compiler, MetalStableImageLimits.Of(device)))
+        var shaders = Translate(build, compiler, MetalStableImageLimits.Of(device));
+        if (shaders.Count == 0)
+        {
+            NoteCompute(compute, job, "untranslatable");
+        }
+
+        foreach (var shader in shaders)
         {
             Interlocked.Increment(ref _translated);
             var key = MetalBinaryArchive.LibraryKey(shader.Source, shader.UsesPerVertexInputs);
-            if (archive.HasLibrary(key) || !_inFlight.TryAdd(key, 0))
+            var present = archive.HasLibrary(key);
+            if (present || !_inFlight.TryAdd(key, 0))
             {
+                if (present)
+                {
+                    archive.RenewGuess(key);
+                    NoteCompute(compute, job, "present");
+                }
+
                 Interlocked.Increment(ref _present);
                 continue;
             }
@@ -562,10 +707,20 @@ internal static class MetalStaticPrecompile
                 {
                     Interlocked.Increment(ref _stored);
                     Interlocked.Add(ref _storedBytes, bytes);
+                    if (compute)
+                    {
+                        Interlocked.Increment(ref _computesStored);
+                    }
+
+                    NoteCompute(compute, job, "stored");
                 }
-                else if (error is not null)
+                else
                 {
-                    NoteFailure(error);
+                    NoteCompute(compute, job, "refused");
+                    if (error is not null)
+                    {
+                        NoteFailure(error);
+                    }
                 }
             }
             finally
@@ -575,6 +730,14 @@ internal static class MetalStaticPrecompile
         }
 
         return true;
+    }
+
+    private static void NoteCompute(bool compute, in StaticShaderJob job, string state)
+    {
+        if (compute)
+        {
+            _computeStates[job.CodeHash] = state;
+        }
     }
 
     /// <summary>The MSL a build translates to, through the request builders of recorded programs.</summary>
@@ -927,9 +1090,9 @@ internal static class MetalStaticPrecompile
         }
     }
 
-    private static void MarkDone(ulong id)
+    private static void MarkDone(ulong id, bool remember)
     {
-        if (!_done.TryAdd(id, 0))
+        if (!_done.TryAdd(id, 0) || !remember)
         {
             return;
         }
