@@ -302,6 +302,10 @@ public static class LiveSwitches
     // 0: none.
     public static readonly LiveSwitch HeapCompareThreads = Add(Count("SHARPEMU_METAL_V2_HEAP_COMPARE_THREADS", unset: 2, most: 4));
 
+    // A texture heap is not compared again for an order point of the stream that was queued before its last compare began
+    // (MetalRenderHost.HeapOrderPoints.cs).
+    public static readonly LiveSwitch HeapOrderPointsCovered = Add(Flag("SHARPEMU_METAL_V2_HEAP_ORDER_POINTS_COVERED"));
+
     // A GPU-written image publishes only what the loss of part of it needs (MetalImageCache.ReplacedRuns.cs).
     public static readonly LiveSwitch ReplacedRuns = Add(Flag("SHARPEMU_METAL_V2_REPLACED_RUNS"));
 

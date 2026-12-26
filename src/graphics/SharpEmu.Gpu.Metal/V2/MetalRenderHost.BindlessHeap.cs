@@ -70,7 +70,7 @@ internal sealed partial class MetalRenderHost
 
     internal void NoteHeapMemoryChanged()
     {
-        _heapMemoryEpoch++;
+        _heapOtherEpoch = ++_heapMemoryEpoch;
         _heapPointerEpoch++;
     }
 
@@ -140,7 +140,7 @@ internal sealed partial class MetalRenderHost
         // The pointers are as they were: only the descriptors behind them are compared again.
         if (!_heapPointeeSpans.IsEmpty && _heapPointeeSpans.Overlaps(address, size))
         {
-            _heapMemoryEpoch++;
+            _heapOtherEpoch = ++_heapMemoryEpoch;
         }
     }
 
@@ -566,6 +566,11 @@ internal sealed partial class MetalRenderHost
                 entries.SpanBase = region.Heap.Base;
                 entries.SpanRecords = region.View.Records;
                 _heapSpansDirty = true;
+            }
+
+            if (scanned && !moved)
+            {
+                TakeCoveredOrderPoints(region, entries);
             }
 
             var stale = HeapEpochEnabled && entries.ValidatedEpoch != _heapMemoryEpoch;

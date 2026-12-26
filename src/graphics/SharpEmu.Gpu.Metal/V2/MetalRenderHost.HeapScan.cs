@@ -45,6 +45,10 @@ internal sealed partial class MetalRenderHost
         // The page watch of the records, once they have stayed where they are for a while (MetalRenderHost.HeapWatch.cs).
         public MetalHeapRecordWatch.View? Watch;
         public int SettledCompares;
+        // The order points of the stream's queue the last compare of the whole view stands for, and the write log it began
+        // with (MetalRenderHost.HeapOrderPoints.cs).
+        public long ComparedPosition;
+        public ulong ComparedWrites;
         public readonly List<HeapWatchSuspect> Suspects = [];
     }
 

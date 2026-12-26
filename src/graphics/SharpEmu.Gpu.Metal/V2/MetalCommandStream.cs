@@ -112,7 +112,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // overdue coalesced commit goes out before its work.
     private void BeginSliceOnWorker(int queueId, ulong submissionId)
     {
-        NoteHeapMemoryChanged();
+        NoteHeapOrderPoint();
         NoteLabelStagedReadsSubmission();
         NativeOcclusionBeginQueue(queueId);
         NoteStreamSubmission(queueId, submissionId);
@@ -234,13 +234,15 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         ReleaseShaderWrites();
     }
 
+    private Action? _noteHeapOrderPoint;
+
     // A label wait or rewind the guest CPU orders its stores against: heap records it wrote before are compared again at
     // the next draw that names their view.
     void ICommandStreamHost.NoteGuestOrderPoint()
     {
         if (OnCommandThread)
         {
-            PostOrderingToWorker(NoteHeapMemoryChanged);
+            PostOrderingToWorker(_noteHeapOrderPoint ??= NoteHeapOrderPoint);
             return;
         }
 

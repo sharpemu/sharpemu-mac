@@ -154,6 +154,125 @@ public sealed partial class BindlessHeapSceneTests
         }
     }
 
+    // Submissions that are all queued before the worker comes to the first: the compare the first one makes began after the
+    // guest's stores before every one of them, so the others make none, and each reads the records as the guest left them.
+    // A record written after that is ordered by a submission queued later, which compares again.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SubmissionsQueuedBeforeAHeapWasComparedShareThatCompare(bool covered)
+    {
+        const int submissions = 6;
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.HeapOrderPointsCoveredForTest = covered;
+        var heap = HeldLowRecords(rig, oneCompare: true);
+        Assert.True(rig.Host.UsesCommandThread);
+        var views = Enumerable.Range(0, submissions).Select(_ => SharedTable(rig, heap)).ToArray();
+        var (compares, taken) = (rig.Host.HeapCompares, rig.Host.HeapComparesCovered);
+        WriteRecord(rig, heap, 1, 3);
+        foreach (var view in views)
+        {
+            rig.Enqueue(ReadLow(rig, view));
+        }
+
+        AwaitQueued(rig);
+        rig.Drain();
+        // The changed record has the first submission compare twice: once more after its texture was resolved.
+        Assert.Equal(covered ? 2 : submissions + 1, rig.Host.HeapCompares + rig.Host.HeapComparesChanged - compares);
+        Assert.Equal(covered ? submissions - 1 : 0, rig.Host.HeapComparesCovered - taken);
+        foreach (var view in views)
+        {
+            AssertLow(rig, view, key => Expected(key == 1 ? 3 : key));
+        }
+
+        WriteRecord(rig, heap, 2, 0);
+        AssertPass(rig, heap, LowKeys, key => Expected(key switch { 1 => 3, 2 => 0, _ => key }), "written after the compare");
+        Assert.Equal(0, rig.Host.HeapCompareMissed);
+        Assert.Empty(rig.Fatals);
+    }
+
+    // Between two queued submissions the stream writes a record, or a dispatch stores over records: the compare made before
+    // that does not stand for the later submission.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AWriteOverTheRecordsBetweenQueuedSubmissionsHasThemComparedAgain(bool fromShader)
+    {
+        const int records = 4096, stored = 64;
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.HeapOrderPointsCoveredForTest = true;
+        var heap = HeldLowRecords(rig, oneCompare: true, records);
+        Assert.True(rig.Host.UsesCommandThread);
+        var (before, after) = (SharedTable(rig, heap), SharedTable(rig, heap));
+        var (refused, taken) = (rig.Host.HeapComparesUncoveredByWrite, rig.Host.HeapComparesCovered);
+        rig.Enqueue(ReadLow(rig, before));
+        if (fromShader)
+        {
+            // Its results land on records nobody reads.
+            rig.Enqueue(ReadLow(rig, SharedTable(rig, heap, heap.Table + stored * RecordBytes)));
+        }
+        else
+        {
+            var address = heap.Table + 2 * RecordBytes;
+            var stream = new ScenePm4();
+            stream.Packet(ScenePm4.OpWriteData, [1u << 8, (uint)address, (uint)(address >> 32),
+                .. Descriptors.Texture(heap.Textures[0], Rgba8, 1, 1, type: Type2DArray, depthOrLastLayer: 1)]);
+            rig.Enqueue(stream.ToArray());
+        }
+
+        rig.Enqueue(ReadLow(rig, after));
+        AwaitQueued(rig);
+        rig.Drain();
+        AssertLow(rig, before, key => Expected(key));
+        AssertLow(rig, after, key => Expected(key == 2 && !fromShader ? 0 : key));
+        Assert.Equal(fromShader, rig.Host.HeapComparesUncoveredByWrite > refused);
+        // The submission that stores is itself read under the first one's compare; the one behind the write is not.
+        Assert.Equal(fromShader ? 1 : 0, rig.Host.HeapComparesCovered - taken);
+        Assert.Equal(0, rig.Host.HeapCompareMissed);
+        Assert.Empty(rig.Fatals);
+    }
+
+    // Another access to the same table, with results of its own.
+    private static Heap SharedTable(SceneRig rig, Heap heap, ulong output = 0)
+    {
+        var view = new Heap
+        {
+            Block = rig.Memory.Allocate(0x100),
+            Table = heap.Table,
+            Output = output != 0 ? output : rig.Memory.Allocate(KeyOffset + Lanes * 4),
+            Textures = heap.Textures,
+        };
+        var block = new byte[0x100];
+        Assert.True(rig.Memory.TryRead(heap.Block, block));
+        rig.Memory.Write<byte>(view.Block, block);
+        rig.Memory.Write<uint>(view.Block + 0x20, [Descriptors.Lo(view.Output), Descriptors.Hi(view.Output) & 0xFFFF]);
+        rig.Memory.Write<uint>(view.Output + KeyOffset, LowKeys.Select(key => (uint)key << 4).ToArray());
+        return view;
+    }
+
+    private static uint[] ReadLow(SceneRig rig, Heap view) =>
+        rig.Dispatch(new ScenePm4(), Program, [Descriptors.Lo(view.Block), Descriptors.Hi(view.Block)], 1, threadsX: Lanes).ToArray();
+
+    private static void AssertLow(SceneRig rig, Heap view, Func<int, float[]> expected)
+    {
+        var result = rig.Read<float>(view.Output, Lanes * 4);
+        for (var lane = 0; lane < Lanes; lane++)
+        {
+            AssertTexel(result.AsSpan(lane * 4, 4).ToArray(), expected(LowKeys[lane]), $"lane {lane} key {LowKeys[lane]}");
+        }
+    }
+
+    // Until the command thread has interpreted, and so queued, everything handed to it; the worker runs nothing meanwhile.
+    private static void AwaitQueued(SceneRig rig)
+    {
+        var reached = 0;
+        Assert.True(rig.Host.CommandStream.TryEnqueueControlBarrier(() => Volatile.Write(ref reached, 1), () => Volatile.Write(ref reached, -1)));
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref reached) != 0, TimeSpan.FromSeconds(20)), "the stream was not interpreted");
+        Assert.Equal(1, Volatile.Read(ref reached));
+    }
+
     // The guest writes a record, a shader's mark makes its entry from the new words, and the guest writes the old words
     // back before the next compare: the scan's copy never changed, and the entry's words are not the record's any more.
     // The entry is compared on its own. When it is forgotten instead, the verify mode finds it.
