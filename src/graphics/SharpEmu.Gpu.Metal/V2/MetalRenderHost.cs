@@ -1541,8 +1541,11 @@ internal sealed partial class MetalRenderHost :
             var key = match.Origin == MetalGpuWriteOrigin.Unbounded
                 ? $"Unbounded(0x{_unboundedProducer:X16})"
                 : match.Origin.ToString();
-            key += $"<-0x{SharpEmu.ShaderCompiler.Resources.MaterializingShader.Hash:X16}@q{_streamQueue}";
-            _waitOrigins[key] = _waitOrigins.GetValueOrDefault(key) + 1;
+            key += $"<-{SharpEmu.HLE.GuestMemory.GuestReadContext.ShaderStage}:0x{SharpEmu.ShaderCompiler.Resources.MaterializingShader.Hash:X16}" +
+                $"@{StreamRingName}{(_dispatchResolver != 0 ? "/dispatch" : string.Empty)}/{_constantRefusal}";
+            var origin = _waitOrigins.GetValueOrDefault(key);
+            _waitOrigins[key] = (origin.Count + 1, origin.Ticks + finished - started, origin.Changed);
+            _waitOrigin = key;
             if (WaitStacks)
             {
                 NoteWaitStack(finished - started);
@@ -1851,7 +1854,9 @@ internal sealed partial class MetalRenderHost :
     // The next slot to write, always within the ring.
     private int _recentWriterNext;
 
-    private readonly Dictionary<string, int> _waitOrigins = new(StringComparer.Ordinal);
+    // By the write that was waited for, who read, and why the read was not made ahead of it (ConstantRefusal).
+    private readonly Dictionary<string, (int Count, long Ticks, int Changed)> _waitOrigins = new(StringComparer.Ordinal);
+    private string? _waitOrigin;
 
     // SHARPEMU_LOG_WAIT_STACKS=1 (with WAIT_ORIGINS, diagnostic): every read-range wait also counted by the managed
     // callers that made the read (the first frames past the read plumbing), with the time it waited; printed with
@@ -2855,6 +2860,10 @@ internal sealed partial class MetalRenderHost :
         if (changed)
         {
             _waitBytesChanged++;
+            if (_waitOrigin is { } waited && _waitOrigins.TryGetValue(waited, out var origin))
+            {
+                _waitOrigins[waited] = origin with { Changed = origin.Changed + 1 };
+            }
         }
         else
         {
@@ -3689,8 +3698,11 @@ internal sealed partial class MetalRenderHost :
         if (WaitOrigins && _waitOrigins.Count != 0)
         {
             Console.Error.WriteLine("[METAL-V2][WAIT-ORIGINS] " + string.Join(' ',
-                _waitOrigins.OrderByDescending(static pair => pair.Value).Take(12).Select(static pair => $"{pair.Key}={pair.Value}")));
+                _waitOrigins.OrderByDescending(static pair => pair.Value.Ticks).Take(12).Select(static pair => string.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $"{pair.Key}={pair.Value.Count}/{pair.Value.Ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1}ms/{pair.Value.Changed}"))));
             _waitOrigins.Clear();
+            _waitOrigin = null;
             PrintWaitStacks();
         }
         var reasons = new System.Text.StringBuilder();

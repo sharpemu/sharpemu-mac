@@ -619,6 +619,8 @@ internal sealed partial class MetalRenderHost
     // The last wait of a reader that is no program's resolution, for the report: on the way of a dispatch that was read ahead
     // for, it waits for what that did not.
     private (ulong Address, ulong Size, ulong Reader, string? Stage, bool LineFill, bool InDispatch, int Queue) _constantNotMeant;
+    // The last read about to wait, for SHARPEMU_METAL_V2_WAIT_ORIGINS.
+    private string _constantRefusal = "off";
     private readonly long[] _constantRefusals = new long[(int)ConstantRefusal.Count];
     private readonly Dictionary<int, (long Reads, long Changed)> _constantsBySize = [];
     private readonly Dictionary<(ulong Writer, ulong Reader), (long Reads, long Changed)> _constantsByPair = [];
@@ -683,6 +685,7 @@ internal sealed partial class MetalRenderHost
 
         if (_cpOverlay.Count != 0 && OverlayCoverageHinted(address, size) != MetalOverlayCoverage.None)
         {
+            _gpuWrites.ListRefusedBy = "Owed";
             return ConstantRefusal.OtherWrite;
         }
 
@@ -701,6 +704,7 @@ internal sealed partial class MetalRenderHost
         // The writers are listed for this read now.
         _constantRegion = default;
         // With =1 the waits that are left: those behind a writer not trusted yet are what it comes to be trusted by.
+        _constantRefusal = "off";
         if (LiveSwitches.ConstantReads.Value == 0)
         {
             return false;
@@ -708,6 +712,7 @@ internal sealed partial class MetalRenderHost
 
         var refusal = ClassifyConstantRead(address, size);
         _constantRefusals[(int)refusal]++;
+        _constantRefusal = refusal == ConstantRefusal.OtherWrite ? $"behind:{_gpuWrites.ListRefusedBy}" : refusal.ToString();
         if (refusal is ConstantRefusal.Reader or ConstantRefusal.NoCommands)
         {
             _constantNotMeant = (address, size, SharpEmu.ShaderCompiler.Resources.MaterializingShader.Hash, GuestReadContext.ShaderStage, GuestReadContext.LineFill,

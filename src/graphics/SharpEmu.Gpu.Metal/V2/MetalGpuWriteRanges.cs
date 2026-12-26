@@ -213,6 +213,9 @@ internal sealed class MetalGpuWriteRanges
     /// <summary>The order of the newest write <see cref="TryListWholeBindings"/> listed last.</summary>
     public ulong ListedSequence { get; private set; }
 
+    /// <summary>What made <see cref="TryListWholeBindings"/> say no last (diagnostic).</summary>
+    public string ListRefusedBy { get; set; } = "Nothing";
+
     /// <summary>The order of the newest write recorded.</summary>
     public ulong LastSequence => _sequence;
 
@@ -234,12 +237,14 @@ internal sealed class MetalGpuWriteRanges
         ListedSerial = 0;
         if (size == 0 || address > ulong.MaxValue - size)
         {
+            ListRefusedBy = "Range";
             return false;
         }
 
         var end = address + size;
         if ((_unboundedSerial > completed || ReachPending(_reaches, address, end, completed) != 0) && !UnboundedCannotReach(address, size, completed))
         {
+            ListRefusedBy = "Unbounded";
             return false;
         }
 
@@ -249,6 +254,7 @@ internal sealed class MetalGpuWriteRanges
             ref var label = ref _labels[index];
             if (label.Serial > completed && label.End > address && label.Start < end)
             {
+                ListRefusedBy = "Label";
                 return false;
             }
         }
@@ -263,6 +269,7 @@ internal sealed class MetalGpuWriteRanges
 
             if (!record.WholeBinding || record.Writer == 0)
             {
+                ListRefusedBy = record.Exact ? "Exact" : record.Origin == MetalGpuWriteOrigin.StorageBuffer ? "Small" : "Other";
                 return false;
             }
 
@@ -271,6 +278,7 @@ internal sealed class MetalGpuWriteRanges
             writes.Add((record.Writer, record.End - record.Start, record.Serial));
         }
 
+        ListRefusedBy = "Nothing";
         return writes.Count != 0;
     }
 
