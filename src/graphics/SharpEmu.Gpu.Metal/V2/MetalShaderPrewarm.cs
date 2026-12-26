@@ -602,7 +602,7 @@ internal static class MetalShaderPrewarm
 
         Console.Error.WriteLine(
             $"[LOADER][INFO] Shader prewarm started: compute={pending.Count} graphics={graphics.Count} held={held} " +
-            $"resumed={resumed} workers={workerCount}");
+            $"resumed={resumed} replanned={list.LoadedComputes().Count(item => IsReplanned(list, item.Record))} workers={workerCount}");
         if (held > 0)
         {
             Gate.SetRunning(true);
@@ -901,9 +901,16 @@ internal static class MetalShaderPrewarm
         var completed = list.ReadProgress(stamp);
         resumed = completed.Count;
         return list.LoadedComputes()
-            .Where(item => !completed.Contains(ShaderPrewarmList.Identity(item.Record)))
+            .Where(item => !completed.Contains(ShaderPrewarmList.Identity(item.Record)) && !IsReplanned(list, item.Record))
             .ToList();
     }
+
+    // A record of the plan its program had until a dispatch showed that its image tables must be read as heap records
+    // (ShaderProgramCache.PreferHeapRecords): every later session plans the program so from the start, and nothing asks
+    // for the module this record describes again. One title's list held 205 of them, a third of all it had to compile.
+    internal static bool IsReplanned(ShaderPrewarmList list, ComputePrewarmRecord record) =>
+        !record.PreferHeapRecords && MetalRenderHost.BindlessHeapEnabled &&
+        list.PrefersHeapRecords(record.Hash, record.CodeSize, record.ContinuationAddressOffset);
 
     /// <summary>
     /// Every recorded compute and graphics program holds the guest unless
