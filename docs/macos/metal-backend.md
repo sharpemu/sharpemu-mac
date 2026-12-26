@@ -229,6 +229,10 @@ exposure mode or reactive mask change, and start without history; they are relea
 dispatch. MetalFX takes the guest jitter as it is and the guest motion-vector scale as it is (both pinned by
 `MetalSuperResolutionDeviceTests`).
 
+MetalFX has to know whether a larger depth is nearer. The projection in the request says so when there is one. The MFSR2
+form of a request carries none (its matrix and planes are zero); then the direction is the one most of the game's draws
+tested depth with, on a depth buffer of the size of the request's (`DepthTestsRunReversed`).
+
 In PS5 mode with `SHARPEMU_PSSR_QUALITY` the request still names the game's full output, while `SuperResolutionPlan` (from
 the display's size) says how far to scale. When the plan covers the request (`SuperResolutionPlan.Covers`), MetalFX stops
 at the planned output (`MetalSuperResolutionFrame.ScaledWidth/ScaledHeight`) and the second compute pass expands that to
@@ -243,7 +247,8 @@ With `SHARPEMU_FRAME_INTERPOLATION=1` a flip that follows a temporal upscale bri
 between the previous flip and this one, made by `MTLFXFrameInterpolator` (`MetalFrameInterpolator.cs`). It is encoded at
 the flip (`MetalRenderHost.FrameInterpolation.cs`), after the flip's copy and in the same command buffer, from the two
 finished pictures, the depth and motion vectors the temporal scaler was given, and the camera of the PSSR request (field of
-view and aspect from the projection, near and far plane). Motion vectors are in input pixels from the current position to
+view and aspect from the projection, near and far plane). A request in the MFSR2 form has no camera; MetalFX then keeps its
+own values, which the log says once. Motion vectors are in input pixels from the current position to
 the previous one, as for the scaler (pinned by `MetalFrameInterpolatorTests`). MetalFX keeps a history, so the first frame
 after a cut or a gap is encoded too, but not shown.
 

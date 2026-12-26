@@ -20,12 +20,13 @@ public sealed partial class AsyncFlipSceneTests
     [InlineData(true, false)]
     [InlineData(false, false)]
     [InlineData(true, true)]
-    public void AnUpscaledFrameIsPublishedWithTheOneBeforeIt(bool asyncFlip, bool intoDisplayBuffer)
+    [InlineData(true, true, false)] // the MFSR2 form of a request has no camera
+    public void AnUpscaledFrameIsPublishedWithTheOneBeforeIt(bool asyncFlip, bool intoDisplayBuffer, bool withCamera = true)
     {
         using var session = OpenInterpolating(asyncFlip, refreshRate: 60);
         if (session is null) return;
         const int frames = 5;
-        var pssr = PssrPacket(session, intoDisplayBuffer ? session.Display : 0, withCamera: true);
+        var pssr = PssrPacket(session, intoDisplayBuffer ? session.Display : 0, withCamera);
         for (var frame = 0; frame < frames; frame++)
         {
             SubmitFrame(session, pssr, frame, hud: intoDisplayBuffer);
@@ -70,19 +71,15 @@ public sealed partial class AsyncFlipSceneTests
         for (var frame = 0; frame < 3; frame++) SubmitFrame(session, null, frame);
         Assert.Equal(3, host.InterpolationRefusals(MetalInterpolationRefusal.NoUpscale));
 
-        var noCamera = PssrPacket(session, displayBuffer: 0, withCamera: false);
-        SubmitFrame(session, noCamera, 3);
-        Assert.Equal(1, host.InterpolationRefusals(MetalInterpolationRefusal.NoCamera));
-
         var pssr = PssrPacket(session, displayBuffer: 0, withCamera: true);
         session.Rig.Submit(pssr);
-        SubmitFrame(session, pssr, 4);
+        SubmitFrame(session, pssr, 3);
         Assert.Equal(1, host.InterpolationRefusals(MetalInterpolationRefusal.SeveralUpscales));
 
         host.InterpolationRefreshRate = () => 30;
         // A few of these come with every start and every change of rate: the log gets its line when it stays that way.
-        const int last = 5 + MetalRenderHost.LastingFlips;
-        for (var frame = 5; frame < last - 1; frame++) SubmitFrame(session, pssr, frame);
+        const int last = 4 + MetalRenderHost.LastingFlips;
+        for (var frame = 4; frame < last - 1; frame++) SubmitFrame(session, pssr, frame);
         Assert.False(host.FrameRateRefusalLogged);
         SubmitFrame(session, pssr, last - 1);
         Assert.True(host.FrameRateRefusalLogged);

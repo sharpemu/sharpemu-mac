@@ -15,7 +15,6 @@ internal enum MetalInterpolationRefusal
     SeveralUpscales,   // more than one since the last flip: which one the frame shows is not known
     OtherPicture,      // the upscale went into another display buffer than the flipped one
     NoMotionOrDepth,   // the request did not take the temporal path, the only one with motion vectors and depth
-    NoCamera,          // the request carries no usable perspective projection
     Aspect,            // the flipped image has another shape than the upscaled one
     FrameNotCopied,    // the flip shows the display image itself, which the guest may draw into again
     Format,            // the flipped image's format cannot be written by a shader

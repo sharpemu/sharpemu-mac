@@ -359,9 +359,9 @@ public sealed class MetalFrameInterpolatorTests(ITestOutputHelper output)
     {
         var inputs = new MetalInterpolationInputs(1, 2, 128, 72, 128, 72, 256, 144, default, Vector2.One, true, false);
         MetalInterpolationRefusal Ask(bool supported = true, int upscales = 1, bool otherPicture = false, MetalInterpolationInputs? given = null, bool withInputs = true,
-            MetalInterpolationCamera? camera = null, bool withCamera = true, uint width = 256, uint height = 144, bool copied = true,
+            uint width = 256, uint height = 144, bool copied = true,
             bool writable = true, bool worthwhile = true) => MetalRenderHost.InterpolationRefusal(
-            supported, upscales, otherPicture, withInputs ? given ?? inputs : null, withCamera ? camera ?? Camera : null, width, height, copied, writable, worthwhile);
+            supported, upscales, otherPicture, withInputs ? given ?? inputs : null, width, height, copied, writable, worthwhile);
 
         Assert.Equal(MetalInterpolationRefusal.None, Ask());
         Assert.Equal(MetalInterpolationRefusal.None, Ask(width: 3840, height: 2160));
@@ -370,7 +370,6 @@ public sealed class MetalFrameInterpolatorTests(ITestOutputHelper output)
         Assert.Equal(MetalInterpolationRefusal.SeveralUpscales, Ask(upscales: 2));
         Assert.Equal(MetalInterpolationRefusal.OtherPicture, Ask(otherPicture: true));
         Assert.Equal(MetalInterpolationRefusal.NoMotionOrDepth, Ask(withInputs: false));
-        Assert.Equal(MetalInterpolationRefusal.NoCamera, Ask(withCamera: false));
         Assert.Equal(MetalInterpolationRefusal.Aspect, Ask(width: 256, height: 192));
         Assert.Equal(MetalInterpolationRefusal.FrameNotCopied, Ask(copied: false));
         Assert.Equal(MetalInterpolationRefusal.Format, Ask(writable: false));

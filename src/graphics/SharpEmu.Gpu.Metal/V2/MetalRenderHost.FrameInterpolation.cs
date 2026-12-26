@@ -31,7 +31,6 @@ internal sealed partial class MetalRenderHost
     private int _upscalesSinceFlip;
     private MetalInterpolationInputs? _interpolationInputs;
     private MetalInterpolationCamera? _interpolationCamera;
-    private string _interpolationCameraDetail = "";
 
     // A copy of the upscaled image before the game draws its HUD over it, when that image is itself a display buffer.
     private MetalCachedImage? _interpolationSceneOf;
@@ -66,13 +65,15 @@ internal sealed partial class MetalRenderHost
         _interpolationInputs = _superResolution?.LastTemporal;
         _interpolationCamera = MetalInterpolationCamera.From(dispatch);
         _interpolationSceneOf = null;
-        if (_interpolationCamera is null && InterpolationRefusals(MetalInterpolationRefusal.NoCamera) == 0)
+        if (_interpolationCamera is null)
         {
-            _interpolationCameraDetail = FormattableString.Invariant(
-                $" projection={MetalSuperResolutionTuning.Projection(dispatch)} near={dispatch.NearZ} far={dispatch.FarZ}");
+            // The MFSR2 form of a request never has one.
+            MetalV2Diagnostics.InfoOnce("interpolation-no-camera",
+                $"A PSSR request has no camera for the frame interpolation, which keeps MetalFX's own values: " +
+                $"projection={MetalSuperResolutionTuning.Projection(dispatch)} near={dispatch.NearZ} far={dispatch.FarZ}.");
         }
 
-        if (_interpolationInputs is null || _interpolationCamera is null || image.FlipView is not { } view)
+        if (_interpolationInputs is null || image.FlipView is not { } view)
         {
             return;
         }
@@ -128,7 +129,7 @@ internal sealed partial class MetalRenderHost
         var format = (ulong)MetalV2Native.SendValue(frame, SelSrPixelFormat);
         var refusal = InterpolationRefusal(
             _interpolationSupported ??= SuperResolutionSettings.MetalFxAllowed && MetalFrameInterpolator.Supported(_device),
-            upscales, otherPicture, inputs, camera, width, height, copied, MetalV2Formats.IsShaderWritable(format), worthwhile);
+            upscales, otherPicture, inputs, width, height, copied, MetalV2Formats.IsShaderWritable(format), worthwhile);
         _frameRateRefusalsInARow = refusal == MetalInterpolationRefusal.FrameRate ? _frameRateRefusalsInARow + 1 : 0;
         nint generated = 0;
         if (refusal == MetalInterpolationRefusal.None &&
@@ -140,8 +141,7 @@ internal sealed partial class MetalRenderHost
         if (refusal != MetalInterpolationRefusal.None)
         {
             _interpolator?.Skip();
-            return RefuseInterpolation(refusal, $"{width}x{height} format={format} upscales={upscales}" +
-                (refusal == MetalInterpolationRefusal.NoCamera ? _interpolationCameraDetail : ""));
+            return RefuseInterpolation(refusal, $"{width}x{height} format={format} upscales={upscales}");
         }
 
         EndEncoders(PassEndCause.Present);
@@ -149,7 +149,7 @@ internal sealed partial class MetalRenderHost
         var commandBuffer = EnsureCommandBuffer();
         var made = interpolator.Encode(
             commandBuffer,
-            new MetalInterpolationFrame(inputs!.Value, camera!.Value, frame, width, height, format, scene, (float)seconds),
+            new MetalInterpolationFrame(inputs!.Value, camera, frame, width, height, format, scene, (float)seconds),
             generated, out refusal, _superResolutionEncoderStarted, _superResolutionEncoderEnding);
         if (EncoderOrdering == EncoderOrderingMode.Event)
         {
@@ -169,7 +169,7 @@ internal sealed partial class MetalRenderHost
 
     /// <summary>Why a flip cannot have a generated frame, before anything is encoded.</summary>
     internal static MetalInterpolationRefusal InterpolationRefusal(
-        bool supported, int upscales, bool otherPicture, MetalInterpolationInputs? inputs, MetalInterpolationCamera? camera,
+        bool supported, int upscales, bool otherPicture, MetalInterpolationInputs? inputs,
         uint width, uint height, bool copied, bool writable, bool worthwhile)
     {
         if (!supported)
@@ -191,11 +191,6 @@ internal sealed partial class MetalRenderHost
         if (inputs is not { } upscaled)
         {
             return MetalInterpolationRefusal.NoMotionOrDepth;
-        }
-
-        if (camera is null)
-        {
-            return MetalInterpolationRefusal.NoCamera;
         }
 
         // The motion vectors cover the whole upscaled image, so the flip has to show the whole of it.
@@ -238,7 +233,6 @@ internal sealed partial class MetalRenderHost
         MetalInterpolationRefusal.SeveralUpscales => "the game upscaled more than one image for it",
         MetalInterpolationRefusal.OtherPicture => "the game upscaled into another display buffer than the one it flipped",
         MetalInterpolationRefusal.NoMotionOrDepth => "the upscale did not take the temporal path, which has the motion vectors and depth",
-        MetalInterpolationRefusal.NoCamera => "the PSSR request has no perspective projection or near plane",
         MetalInterpolationRefusal.Aspect => "the flipped image does not have the shape of the upscaled one",
         MetalInterpolationRefusal.FrameNotCopied => "its frame was not copied (SHARPEMU_METAL_V2_PRESENT_SNAPSHOT)",
         MetalInterpolationRefusal.Format => "a shader cannot write its format",
