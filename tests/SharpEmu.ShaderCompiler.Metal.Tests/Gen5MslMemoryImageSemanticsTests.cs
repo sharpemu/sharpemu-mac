@@ -280,6 +280,8 @@ public sealed class Gen5MslMemoryImageSemanticsTests(ITestOutputHelper output)
             BinaryPrimitives.WriteUInt32LittleEndian(initial.AsSpan(word * 4), (uint)word * 0x01010101u ^ 0x5A000000u);
         }
 
+        // A source with function constants has to be specialized before it can build a pipeline, if with none.
+        (uint, uint)[]? noValues = constants ? [] : null;
         var results = new HashSet<string>();
         for (var pattern = 0; pattern < 16; pattern++)
         {
@@ -302,9 +304,9 @@ public sealed class Gen5MslMemoryImageSemanticsTests(ITestOutputHelper output)
 
             Assert.True(MetalNative.TryCompileLibrary(specialized.Source, out var library, out var error), error);
             Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, specialized.EntryPoint, initial, push,
-                specialized.ArgumentLayout!, 32, out var expected, out error), error);
+                specialized.ArgumentLayout!, 32, out var expected, out _, out error, constants: noValues), error);
             Assert.True(MetalNative.TryExecuteWithArgumentBuffer(runtimeLibrary, atRunTime.EntryPoint, initial, push,
-                atRunTime.ArgumentLayout!, 32, out var actual, out error), error);
+                atRunTime.ArgumentLayout!, 32, out var actual, out _, out error, constants: noValues), error);
             Assert.Equal(expected, actual);
             results.Add(Convert.ToHexString(actual));
         }
