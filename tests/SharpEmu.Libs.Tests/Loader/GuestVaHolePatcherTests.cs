@@ -59,4 +59,29 @@ public sealed class GuestVaHolePatcherTests
             [new(1, 0x10_0000_0000), new(33, 0x10_0000_0000), new(90, 0x11_0000_0000), new(115, 0x15_0000_0000)],
             GuestVaHolePatcher.FindArenaBaseSites(code));
     }
+
+    // The allocator of a newer RAGE build: the reservation's address comes from a global. The flags are what tells it from another
+    // use of a global: without NO_OVERWRITE | FIXED at 64 KiB pages it is some other call.
+    [Theory]
+    [InlineData(0x90, true)]
+    [InlineData(0x10, false)]
+    public void TheGlobalARageArenaIsHandedOutFromIsFound(byte flags, bool found)
+    {
+        byte[] code =
+        [
+            0x90, 0x90,
+            0x48, 0x8D, 0x7D, 0xD8,                   // lea rdi, [rbp-0x28]
+            0xB9, 0x00, 0x00, 0x01, 0x00,             // mov ecx, 0x10000
+            0xBA, flags, 0x00, 0x40, 0x00,            // mov edx, 0x4000xx
+            0x48, 0x89, 0xDE,                         // mov rsi, rbx
+            0x49, 0x8B, 0x07,                         // mov rax, [r15]
+            0x48, 0x89, 0x45, 0xE0,                   // mov [rbp-0x20], rax
+            0x48, 0x8B, 0x05, 0x00, 0x10, 0x00, 0x00, // mov rax, [rip+0x1000]
+            0x48, 0x89, 0x07,                         // mov [rdi], rax
+            0xE8, 0x00, 0x00, 0x00, 0x00,             // call
+        ];
+
+        Assert.Equal(found ? [2L + 31 + 0x1000] : [], GuestVaHolePatcher.FindArenaCursors(code));
+        Assert.Empty(GuestVaHolePatcher.FindArenaCursors(code.AsSpan(0, code.Length - 5)));
+    }
 }

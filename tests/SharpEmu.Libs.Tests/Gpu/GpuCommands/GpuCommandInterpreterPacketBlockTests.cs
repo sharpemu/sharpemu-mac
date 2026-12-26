@@ -327,6 +327,77 @@ public sealed class GpuCommandInterpreterPacketBlockTests
         Assert.EndsWith(" live_walk=stops@0x00004(header=0x00000001 after 1 packets)", report);
     }
 
+    // A hole of zeros: how long it is, and that packets go on behind it.
+    [Fact]
+    public void TheCommandMemoryReport_SaysHowLongAHoleIsAndWhatFollowsIt()
+    {
+        var runner = Create();
+
+        var report = CommandMemoryBeforeSecondPacket(runner, () =>
+        {
+            runner.Host.WriteDword(PayloadOf(2), 0);
+            runner.Host.WriteDword(PayloadOf(3), 0);
+        });
+
+        Assert.Contains(" live_walk=stops@0x00002(header=0x00000000 after 0 packets) zeros=2dw then@0x00004=0x", report);
+        Assert.EndsWith("(to_end(1 packets))", report);
+    }
+
+    // The check at submit follows a jump into the buffer it leads to, and names the hole there.
+    [Fact]
+    public void TheStreamCheck_FollowsJumpsAndNamesTheHole()
+    {
+        var runner = Create();
+        const int target = 32;
+        runner.Load(Instances(1),
+            [PacketHeader.Make(4, PacketOpcode.IndirectBuffer), (uint)PayloadOf(target), (uint)(PayloadOf(target) >> 32), 0x0010_0000u | 6u]);
+        foreach (var (word, index) in Instances(1).Concat(Instances(2)).Concat(Instances(3)).Select((word, index) => (word, index)))
+        {
+            runner.Host.WriteDword(PayloadOf(target + index), word);
+        }
+
+        Assert.Equal("whole(buffers=2 dwords=12)", CommandStreamCheck.Describe(runner.Host, Command, 6, submitting: true));
+
+        runner.Host.WriteDword(PayloadOf(target + 2), 0);
+        runner.Host.WriteDword(PayloadOf(target + 3), 0);
+
+        Assert.StartsWith($"hole@0x{PayloadOf(target + 2):X16}(buffer=0x{PayloadOf(target):X16}+6dw offset=0x00002 header=0x00000000 " +
+            "after 1 packets zeros=2dw then@0x00004=0x", CommandStreamCheck.Describe(runner.Host, Command, 6, submitting: false));
+    }
+
+    // The host's own read commits what the worker is recording and waits for it. Made while the guest submitted, it left the
+    // worker a command buffer with an encoder open, which Metal ends the process for.
+    [Fact]
+    public void TheDiagnosticsAtSubmit_LeaveTheHostAlone()
+    {
+        var host = new RecordingCommandStreamHost();
+        var queue = new CommandStreamQueue(host) { ChecksAtSubmit = true, HashesAtSubmit = true };
+        var words = Instances(4);
+        host.WriteWords(Command, words);
+
+        queue.EnqueueGraphics(Command, (uint)words.Length, 1, null);
+
+        Assert.Empty(host.GuestReads);
+        Assert.Equal($"whole(buffers=1 dwords={words.Length})", CommandStreamCheck.Describe(host, Command, (uint)words.Length, submitting: false));
+        Assert.NotEmpty(host.GuestReads);
+    }
+
+    [Fact]
+    public void TheCommandMemoryReport_SaysWhenTheZerosGoToTheEnd()
+    {
+        var runner = Create();
+
+        var report = CommandMemoryBeforeSecondPacket(runner, () =>
+        {
+            for (var index = 2; index < 6; index++)
+            {
+                runner.Host.WriteDword(PayloadOf(index), 0);
+            }
+        });
+
+        Assert.EndsWith(" live_walk=stops@0x00002(header=0x00000000 after 0 packets) zeros=4dw(to_end)", report);
+    }
+
     [Fact]
     public void TheCommandMemoryReport_SaysTheWordsCameFromTheHostWithoutABlock()
     {

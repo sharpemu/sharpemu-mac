@@ -88,9 +88,9 @@ public sealed class Gen5MslArgumentLayout
     /// <summary>The bytes of one bindless table entry: gpuResourceID, variant, reserved.</summary>
     public const int BindlessEntryBytes = 16;
 
-    /// <summary>The 32-bit sequence words in the pair-lock table; the shader picks one by
-    /// bits 3..13 of a pair's address (sharpemu_pair_lock_slots).</summary>
-    public const int PairLockSlots = 2048;
+    /// <summary>The 32-bit sequence words at the start of the pair-lock table; the shader picks one by
+    /// a hash of the pair's address (sharpemu_pair_lock_slots, sharpemu_pair_lock_slot).</summary>
+    public const int PairLockSlots = 65536;
 
     /// <summary>The words after the lock slots holding the state of the 64 GWS resources,
     /// four each (sharpemu_gws_resource).</summary>

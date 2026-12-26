@@ -315,6 +315,131 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
         }
     }
 
+    // The shader's slot count and hash are written out in the template, the table's size in the layout the host allocates by.
+    [Fact]
+    public void TheShaderPicksASlotOfTheTableTheHostMakes()
+    {
+        var source = CompileBound(StorePair);
+        var slots = System.Text.RegularExpressions.Regex.Match(source, @"constant uint sharpemu_pair_lock_slots = (\d+)u;");
+        Assert.Equal(Gen5MslArgumentLayout.PairLockSlots, int.Parse(slots.Groups[1].Value));
+        var shift = System.Text.RegularExpressions.Regex.Match(source, @"return \(key \* 0x9E3779B1u\) >> (\d+)u;");
+        Assert.Equal(Gen5MslArgumentLayout.PairLockSlots, 1 << (32 - int.Parse(shift.Groups[1].Value)));
+    }
+
+    // Lanes that wait for a lock and the one that holds it share the GPU, and Metal promises the holder no progress. With as many
+    // groups on a core as fit, holders of locks scattered over a buffer stood still until the lanes that wanted them ran out of
+    // tries, most of a second later; a few groups a core never did (Gen5MslTranslator.GroupWaits.cs).
+    [Fact]
+    public void ManyLanesStoringScatteredPairsDoNotRunOutOfTries()
+    {
+        const uint groups = 1024;
+        const uint lanes = groups * 32;
+        const uint stores = 16;
+        const int bufferBytes = (int)(lanes + 1) * 64;
+        var shader = CompileBoundShader(new Gen5ComputeFixture("scattered-pairs",
+        [
+            0x8F108510,                         // s_lshl_b32 s16, s16, 5
+            0x4A080010,                         // v_add_nc_u32 v4, s16, v0                    (this lane's number)
+            0xBE840380,                         // s_mov_b32 s4, 0
+            0xBE850380,                         // s_mov_b32 s5, 0
+            0xBE8603FF, 0x9E3779B1,             // s_mov_b32 s6, 0x9e3779b1
+            0x4A040805,                         // loop: v_add_nc_u32 v2, s5, v4
+            0xD5690002, 0x00000D02,             // v_mul_lo_u32 v2, v2, s6
+            0x360404FF, lanes - 1,              // v_and_b32 v2, lanes - 1, v2                 (another pair for every lane)
+            0x34040486,                         // v_lshlrev_b32 v2, 6, v2
+            0x7E0C0204,                         // v_mov_b32 v6, s4
+            0x7E0E0204,                         // v_mov_b32 v7, s4
+            BufferStoreDwordx2Glc, 0x80020602,  // the pair v[6:7] to v2 + 64
+            0x80048104,                         // s_add_u32 s4, s4, 1
+            0x8005FF05, 7919,                   // s_add_u32 s5, s5, 7919
+            0xBF0A0004 | (0x80 + stores) << 8,  // s_cmp_lt_u32 s4, stores
+            0xBF85FFF1,                         // s_cbranch_scc1 loop
+            0xBF810000,                         // s_endpgm
+        ], 8, bufferBytes), bufferBytes, groupIdRegister: 16);
+        if (!DeviceRequired)
+        {
+            output.WriteLine("Multi-workgroup execution requires the exclusive Metal device gate.");
+            return;
+        }
+
+        var initial = new byte[bufferBytes];
+        initial.AsSpan().Fill(0xFF);
+        for (var dispatch = 0; dispatch < 8; dispatch++)
+        {
+            var result = Execute(shader, initial, groups, out var stepCapHits);
+            Assert.Equal((dispatch, 0u), (dispatch, stepCapHits));
+            for (var pair = 0; pair < lanes; pair++)
+            {
+                // Every trip of the loop wrote each pair once, whole.
+                var low = BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(64 + pair * 64));
+                var high = BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(68 + pair * 64));
+                Assert.True(low < stores && low == high, $"dispatch {dispatch}, pair {pair}: 0x{low:X} 0x{high:X}");
+            }
+        }
+    }
+
+    // A command buffer the system kills leaves the locks its lanes held taken. The first program to meet one frees it, says so
+    // in its step report and still does its whole access.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ALockWhoseHolderIsGoneIsFreed(bool store)
+    {
+        var shader = CompileBoundShader(store ? StorePair : BoundLoad(0x0D, glc: true, dataRegister: 4, storeCount: 2), 64);
+        if (!DeviceRequired)
+        {
+            output.WriteLine("Lock readback requires the exclusive Metal device gate.");
+            return;
+        }
+
+        var initial = SentinelBuffer(64);
+        BinaryPrimitives.WriteUInt64LittleEndian(initial.AsSpan(32), store ? 0 : 2ul << 32 | 1ul);
+        // Which slot the pair takes depends on where Metal puts the buffer, so every one is held.
+        var locks = new uint[Gen5MslArgumentLayout.PairLockSlots];
+        locks.AsSpan().Fill(1);
+        var result = Execute(shader, initial, 1, out var stepCapHits, locks);
+        output.WriteLine($"{stepCapHits} lanes ran out of tries");
+        Assert.InRange(stepCapHits, 1u, 32u);
+        Assert.Equal(2ul << 32 | 1ul, BinaryPrimitives.ReadUInt64LittleEndian(result.AsSpan(store ? 32 : 48)));
+        Assert.Equal(0u, Assert.Single(locks, static word => word != 1) & 1);
+    }
+
+    // A holder another lane took for gone releases only what is still its own.
+    [Fact]
+    public void AHolderThatIsLateLeavesALockThatIsNoLongerItsOwn()
+    {
+        var shader = CompileBoundShader(StorePair, 64);
+        if (!DeviceRequired)
+        {
+            output.WriteLine("Lock readback requires the exclusive Metal device gate.");
+            return;
+        }
+
+        const string entry = "sharpemu_test_late_unlock";
+        var source = shader.Source + $$"""
+
+            kernel void {{entry}}(constant {{Gen5MslArgumentLayout.StructName}}& resources [[buffer({{Gen5MslArgumentLayout.ResourcesBufferIndex}})]],
+                uint lane [[thread_index_in_threadgroup]])
+            {
+                if (lane < 4u) sharpemu_pair_unlock(resources.{{Gen5MslArgumentLayout.PairLocksName}} + lane, lane == 3u ? 1u : 0u);
+            }
+            """;
+        // Every lane took its lock at 0: still its own, freed by another lane, taken again by a third. The last never got it.
+        var locks = new uint[] { 1, 2, 3, 7 };
+        _ = Execute(shader with { Source = source, EntryPoint = entry }, new byte[64], 1, out var stepCapHits, locks);
+        Assert.Equal(0u, stepCapHits);
+        Assert.Equal<uint[]>([2, 2, 3, 7], locks);
+    }
+
+    private static readonly Gen5ComputeFixture StorePair = new("store-pair",
+    [
+        0x7E0202FF, 32,                      // v_mov_b32 v1, 32
+        0x7E080281,                          // v_mov_b32 v4, 1
+        0x7E0A0282,                          // v_mov_b32 v5, 2
+        0xE0745000, 0x80020401,              // buffer_store_dwordx2 v[4:5], v1, s[8:11], 0 offen glc
+        0xBF810000,                          // s_endpgm
+    ], 8, 64);
+
     // Both v[6:7], v2, s[8:11], 0 offen offset:64.
     private const uint BufferAtomicSwapX2 = 0xE1401040;
     private const uint BufferStoreDwordx2Glc = 0xE0745040;
@@ -385,9 +510,9 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
 
     private static string CompileBound(Gen5ComputeFixture fixture) => CompileBoundShader(fixture, 64).Source;
 
-    private static Gen5MslShader CompileBoundShader(Gen5ComputeFixture fixture, uint bytes, uint localSizeX = 32)
+    private static Gen5MslShader CompileBoundShader(Gen5ComputeFixture fixture, uint bytes, uint localSizeX = 32, uint? groupIdRegister = null)
     {
-        return CompileShader(fixture, BoundInputs(bytes), localSizeX);
+        return CompileShader(fixture, BoundInputs(bytes), localSizeX, groupIdRegister: groupIdRegister);
     }
 
     private static ResourceRuntimeInputs BoundInputs(uint bytes)
@@ -403,10 +528,10 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
         CompileShader(fixture, runtimeInputs, 1).Source;
 
     private static Gen5MslShader CompileShader(Gen5ComputeFixture fixture, ResourceRuntimeInputs? runtimeInputs, uint localSizeX,
-        ShaderStage stage = ShaderStage.Compute)
+        ShaderStage stage = ShaderStage.Compute, uint? groupIdRegister = null)
     {
         var request = Gen5ComputeFixtures.RequestOrThrow(Gen5ComputeFixtures.DecodeOrThrow(fixture), stage,
-            localSizeX: localSizeX, runtimeInputs: runtimeInputs);
+            localSizeX: localSizeX, runtimeInputs: runtimeInputs, groupIdRegister: groupIdRegister);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         if (DeviceRequired)
         {
@@ -429,7 +554,7 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
         return buffer;
     }
 
-    private static byte[] Execute(Gen5MslShader shader, byte[] initial, uint groups, out uint stepCapHits)
+    private static byte[] Execute(Gen5MslShader shader, byte[] initial, uint groups, out uint stepCapHits, uint[]? pairLockWords = null)
     {
         Assert.True(MetalNative.IsAvailable);
         Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var compileError), compileError);
@@ -437,7 +562,7 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
         {
             Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, initial,
                 new byte[PushData.ByteSize], shader.ArgumentLayout!, 32, out var result, out stepCapHits, out var runError,
-                threadgroupCount: groups), runError);
+                threadgroupCount: groups, pairLockWords: pairLockWords), runError);
             return result;
         }
         finally

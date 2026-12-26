@@ -730,7 +730,14 @@ public interface IRenderHost
     // shader's group size, as RenderExecutor.GroupsFromThreads; a zero axis dispatches
     // nothing), placed on the physical axes (axisOrder[logical] = physical), and writes them
     // as the bound program's thread limits. False when the backend cannot.
-    bool TryDispatchThreadsIndirect(ulong argumentsAddress, uint localX, uint localY, uint localZ, ReadOnlySpan<int> axisOrder) => false;
+    // guarded: the host said so (GuardsThreadArguments), and the recorder placed the dispatch like any other
+    // (NextDispatchMayOverlap, NoteGuardedArguments); without it the host orders the dispatch after everything before it.
+    bool TryDispatchThreadsIndirect(ulong argumentsAddress, uint localX, uint localY, uint localZ, ReadOnlySpan<int> axisOrder,
+        bool guarded = false) => false;
+
+    // Whether the host converts these thread counts in a guard pass that other dispatches share, in front of the dispatches it
+    // is for. The dispatch then reads nothing of the guest's record itself.
+    bool GuardsThreadArguments(ulong argumentsAddress) => false;
 
     // Registers three uint32 argument words before binding; call Rebind after resource preparation. A backend that
     // returns null takes the dispatch through GuardIndirectDispatch or the direct dispatch fallback. Only the GPU

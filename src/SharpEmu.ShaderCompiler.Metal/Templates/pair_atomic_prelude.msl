@@ -8,9 +8,10 @@
 // The lock is one 32-bit sequence word per slot of a table the host binds for every
 // program (pair_locks): even while no writer is inside, odd while one is.
 //   writer: CAS the word from even s to s + 1, fence, run each dword's 32-bit atomic,
-//           fence, store s + 2.
+//           fence, CAS s + 1 to s + 2.
 //   reader: load s1, fence, load both dwords, fence, load s2; keep the pair only if
-//           s1 is even and s1 == s2, otherwise read again.
+//           s1 is even and s1 == s2, otherwise read again. An atomic whose operand leaves
+//           the pair as it is (an OR with 0, a guest's 64-bit atomic read) is a reader too.
 // The fences are seq_cst device-scope fences, at least the acquire/release fences the
 // fence-based seqlock needs (Boehm, "Can seqlocks get along with programming language
 // memory models?", MSPC 2012), so a reader that keeps a pair saw no writer's stores in
@@ -19,22 +20,69 @@
 // through the CAS. Every dword access is itself a device atomic, so a 32-bit atomic that
 // does not take the lock still reaches memory whole.
 //
-// A slot is chosen by bits 3..13 of the pair's GPU address. Guest memory windows are
-// 16 KB aligned aliases of one host mapping, so the same guest qword seen through two
-// overlapping windows still picks the same slot; distinct pairs that share a slot only
-// serialize. A lane takes and releases the lock inside one branch of one loop trip
-// (sharpemu_pair_try_lock), never across a reconvergence point, so lanes of one
-// SIMD-group that contend for a slot cannot deadlock each other.
+// A slot is chosen by a hash of the pair's GPU address. Work that runs at the same time
+// reaches a guest qword at one GPU address: guest memory windows do not overlap, and what
+// reaches the bytes at another address (a replaced window, a guest view) runs after what
+// used the old one has completed (MetalRenderHost.AliasOrder.cs). Distinct pairs that share
+// a slot only serialize - but Metal promises a lock's holder no progress while others spin
+// on it, so few of them may. The records of an array lie at one stride: picked by address
+// bits 3..13, as slots once were, a tree's 64-byte nodes met in 256 slots, and a bottom-up
+// pass over 16,000 leaves spun for seconds where 8,000 took half a millisecond. A lane takes
+// and releases the lock inside one branch of one loop trip (sharpemu_pair_try_lock), never
+// across a reconvergence point, so lanes of one SIMD-group that contend for a slot cannot
+// deadlock each other.
 //
-// A lock still odd after 2^20 tries can only be one a killed command buffer left behind;
-// the access then goes ahead unlocked and counts as a step cap for the program, so it
-// shows as [METAL-V2][STEP-CAP] rather than hanging the queue.
-constant uint sharpemu_pair_lock_slots = 2048u;
+// The table outlives the command buffer, so one the system kills leaves the locks its lanes
+// held odd for all later work. A lane that saw one odd value for the last half of 2^20 tries
+// takes the holder for gone and frees the lock for it (sharpemu_pair_break_lock); a holder
+// that was only late then finds the lock is no longer its own and leaves it alone. A lane that
+// saw the lock change hands and still did not get it goes ahead unlocked. Both count as a step
+// cap for the program, so they show as [METAL-V2][STEP-CAP] rather than hanging the queue.
+constant uint sharpemu_pair_lock_slots = 65536u;
 constant uint sharpemu_pair_lock_tries = 1u << 20;
+
+// The slot of a key: the top 16 bits of the key times 2^32 over the golden ratio, which
+// spreads keys at any one stride over all of the table.
+static inline uint sharpemu_pair_lock_slot(uint key)
+{
+    return (key * 0x9E3779B1u) >> 16u;
+}
 
 static inline device atomic_uint* sharpemu_pair_lock(device atomic_uint* locks, device uint* pair)
 {
-    return locks + ((uint)(reinterpret_cast<ulong>(pair) >> 3) & (sharpemu_pair_lock_slots - 1u));
+    return locks + sharpemu_pair_lock_slot((uint)(reinterpret_cast<ulong>(pair) >> 3));
+}
+
+// The holder's s + 1 to s + 2, unless the lock is no longer at s + 1.
+static inline void sharpemu_pair_release(device atomic_uint* lock, uint held)
+{
+    uint observed = held;
+    while (!atomic_compare_exchange_weak_explicit(lock, &observed, held + 1u, memory_order_relaxed, memory_order_relaxed) &&
+        observed == held)
+    {
+    }
+}
+
+// After a failed try or read that observed this value. True once the tries are used up; seen
+// keeps the value half way there, and a lock still at that odd value is freed.
+static inline bool sharpemu_pair_break_lock(device atomic_uint* lock, uint observed, thread uint& seen, uint tries, thread bool& freed, device atomic_uint* report)
+{
+    freed = false;
+    if (tries == sharpemu_pair_lock_tries / 2u)
+    {
+        seen = observed;
+    }
+    if (tries < sharpemu_pair_lock_tries)
+    {
+        return false;
+    }
+    sharpemu_note_step_cap(report);
+    if ((observed & 1u) != 0u && observed == seen)
+    {
+        sharpemu_pair_release(lock, observed);
+        freed = true;
+    }
+    return true;
 }
 
 // One try at the lock. True when the caller now runs its critical section: it owns the
@@ -49,13 +97,18 @@ static inline bool sharpemu_pair_try_lock(device atomic_uint* lock, thread uint&
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
         return true;
     }
-    if (++tries >= sharpemu_pair_lock_tries)
+    bool freed;
+    if (!sharpemu_pair_break_lock(lock, observed, seq, ++tries, freed, report))
     {
-        sharpemu_note_step_cap(report);
-        seq = 1u;
-        return true;
+        return false;
     }
-    return false;
+    if (freed)
+    {
+        tries = 0u;
+        return false;
+    }
+    seq = 1u;
+    return true;
 }
 
 static inline void sharpemu_pair_unlock(device atomic_uint* lock, uint seq)
@@ -63,7 +116,7 @@ static inline void sharpemu_pair_unlock(device atomic_uint* lock, uint seq)
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     if ((seq & 1u) == 0u)
     {
-        atomic_store_explicit(lock, seq + 2u, memory_order_relaxed);
+        sharpemu_pair_release(lock, seq + 1u);
     }
 }
 
@@ -81,14 +134,15 @@ static inline void sharpemu_pair_unlock(device atomic_uint* lock, uint seq)
 // Every access to the qword inside the critical section is a 32-bit atomic load or store,
 // and every LDS atomic of a program that locks runs inside the lock of the qword it
 // touches, so the fences order each holder's accesses after the previous holder's (the
-// CAS reads the previous unlock store) and no locked read-modify-write interleaves with
+// CAS reads the previous unlock's value) and no locked read-modify-write interleaves with
 // another LDS atomic on the same qword. A lock is held across no reconvergence point, and
 // one lane never holds two, so contending lanes of one SIMD-group cannot deadlock. The
 // 2^20-try give-up of sharpemu_pair_try_lock applies (a step cap, never a hang).
 static inline device atomic_uint* sharpemu_lds_pair_lock(device atomic_uint* locks, uint3 group, uint qword)
 {
-    uint key = qword + (group.x + group.y * 7919u + group.z * 104729u) * 613u;
-    return locks + (key & (sharpemu_pair_lock_slots - 1u));
+    // Group memory is 64 KB at most, 8192 qwords.
+    uint key = qword + (group.x + group.y * 7919u + group.z * 104729u) * 8192u;
+    return locks + sharpemu_pair_lock_slot(key);
 }
 
 static inline bool sharpemu_lds_try_lock(device atomic_uint* lock, thread uint& seq, thread uint& tries, device atomic_uint* report)
@@ -112,7 +166,9 @@ static inline void sharpemu_lds_unlock(device atomic_uint* lock, uint seq)
 // still the one the first dword's address picks.
 static inline uint2 sharpemu_pair_load(device atomic_uint* lock, device uint* first, device uint* second, device atomic_uint* report)
 {
-    for (uint tries = 0u; ; tries++)
+    uint seen = 0u;
+    bool freed;
+    for (uint tries = 1u; ; tries++)
     {
         uint before = atomic_load_explicit(lock, memory_order_relaxed);
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
@@ -125,9 +181,8 @@ static inline uint2 sharpemu_pair_load(device atomic_uint* lock, device uint* fi
         {
             return value;
         }
-        if (tries >= sharpemu_pair_lock_tries)
+        if (sharpemu_pair_break_lock(lock, before, seen, tries, freed, report))
         {
-            sharpemu_note_step_cap(report);
             return value;
         }
     }
@@ -157,7 +212,9 @@ static inline uint4 sharpemu_load_record_coherent(device uint* b, uint bytes, ui
     uint low = first >> 2;
     uint words = bytes >> 2;
     device atomic_uint* lock = sharpemu_pair_lock(locks, b + low);
-    for (uint tries = 0u; ; tries++)
+    uint seen = 0u;
+    bool freed;
+    for (uint tries = 1u; ; tries++)
     {
         uint before = atomic_load_explicit(lock, memory_order_relaxed);
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
@@ -172,9 +229,8 @@ static inline uint4 sharpemu_load_record_coherent(device uint* b, uint bytes, ui
         {
             return value;
         }
-        if (tries >= sharpemu_pair_lock_tries)
+        if (sharpemu_pair_break_lock(lock, before, seen, tries, freed, report))
         {
-            sharpemu_note_step_cap(report);
             return value;
         }
     }

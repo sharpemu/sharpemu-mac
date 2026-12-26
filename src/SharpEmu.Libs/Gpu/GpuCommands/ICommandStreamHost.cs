@@ -390,6 +390,16 @@ public interface ICommandStreamHost
     {
     }
 
+    // The slice that just ended was the submission's last: the stream reads nothing of it any more.
+    void EndSubmission(int queueId, ulong submissionId)
+    {
+    }
+
+    // The running submission calls or chains to this buffer. Before the first of its packets is read.
+    void NoteCalledCommands(ulong address, uint dwordCount)
+    {
+    }
+
     // A frame boundary: submits what the frame recorded. The submitter resumes once it returns, so a
     // host that runs the stream ahead of its recording returns only after the frame is recorded.
     void FlushFrame() => Flush();

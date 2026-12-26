@@ -34,7 +34,17 @@ internal sealed class MetalGpuWorkerRelay : IGpuQueueRelay
 
     public bool HasPendingCommands => Volatile.Read(ref _pendingCount) != 0;
 
-    public void BindCurrentThread() => _boundWorker = this;
+    // The thread that records, once there is one.
+    private Thread? _worker;
+
+    public void BindCurrentThread()
+    {
+        _boundWorker = this;
+        Volatile.Write(ref _worker, Thread.CurrentThread);
+    }
+
+    /// <summary>Whether the caller is not the worker while there is one, so what it does to the recorded work races with it.</summary>
+    internal bool IsBesideTheWorker => !IsGpuQueueThread && Volatile.Read(ref _worker) is { IsAlive: true };
 
     public bool TryRunAfterPendingWork(Action work) => TryRunOnGpuQueue(work);
 

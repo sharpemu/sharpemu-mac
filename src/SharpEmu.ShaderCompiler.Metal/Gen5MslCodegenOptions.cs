@@ -409,6 +409,11 @@ public sealed record Gen5MslCodegenOptions(
     /// (Gen5MslTranslator.GroupWaves.cs). SHARPEMU_MSL_HALF_LOOPS=0 exchanges per trip.</summary>
     public bool HalfLocalWaveLoops { get; init; } = true;
 
+    /// <summary>Limit how many threadgroups of a compute program share a GPU core when they wait for each other: one of a
+    /// program that polls what another group writes, four of one that takes pair locks (Gen5MslTranslator.GroupWaits.cs).
+    /// SHARPEMU_MSL_GROUP_WAITS=0 lets the GPU pack them.</summary>
+    public bool LimitWaitingGroups { get; init; } = true;
+
     /// <summary>An image access over many indirect candidates of one class and form reads its
     /// texture by a runtime element of the class array instead of one case per candidate
     /// (Gen5MslTranslator.Resources.cs, TryGroupImageCandidates). SHARPEMU_MSL_INDEXED_CANDIDATES=0
@@ -534,6 +539,7 @@ public sealed record Gen5MslCodegenOptions(
         FloatBvhBoxes = Environment.GetEnvironmentVariable("SHARPEMU_MSL_BVH_FLOAT_BOXES") != "0",
         GroupUniformBarriers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GROUP_BARRIERS") != "0",
         HalfLocalWaveLoops = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_LOOPS") != "0",
+        LimitWaitingGroups = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GROUP_WAITS") != "0",
         IndexedImageCandidates = Environment.GetEnvironmentVariable("SHARPEMU_MSL_INDEXED_CANDIDATES") != "0",
         SharedCallBodies = Environment.GetEnvironmentVariable("SHARPEMU_METAL_SHARED_CALL_BODIES") != "0",
         HeapHelperThreshold = int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_MSL_HEAP_HELPERS"), out var heapHelpers)

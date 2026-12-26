@@ -43,7 +43,9 @@ class GameLockTests(unittest.TestCase):
         self.directory.cleanup()
 
     def start(self):
-        run = subprocess.Popen(["bash", "-c", f"set -u\n{WAIT}"], env=self.environment, stderr=subprocess.DEVNULL)
+        # A shell's background job ignores SIGINT, and bash cannot trap a signal it was started with ignored.
+        run = subprocess.Popen(["bash", "-c", f"set -u\n{WAIT}"], env=self.environment, stderr=subprocess.DEVNULL,
+                               preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         self.runs.append(run)
         return run
 

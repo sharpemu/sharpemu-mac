@@ -571,6 +571,27 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests(ITestOutputHelper ou
         Assert.Equal(3UL, rig.Backing.Read64(WindowedLabel));
     }
 
+    [Fact]
+    public void AFlushBesideTheWorker_IsReported()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = rig.Host;
+        // Before there is a worker, whoever holds the host records.
+        host.FillBufferInOrder(GuestBase + 0x10000, 0x2000, 0x77);
+        host.FlushCommandBuffer();
+        host.Relay.BindCurrentThread();
+        host.FillBufferInOrder(GuestBase + 0x10000, 0x2000, 0x78);
+        host.FlushCommandBuffer();
+        Assert.Equal(0, host.FlushesBesideTheWorker);
+
+        // Harmless here, where the worker waits for the other thread.
+        host.FillBufferInOrder(GuestBase + 0x10000, 0x2000, 0x79);
+        Assert.True(OffTheWorker(host, () => host.FlushCommandBuffer() != 0).Result);
+        Assert.Equal(1, host.FlushesBesideTheWorker);
+        WaitForCompletions(host);
+    }
+
     // A guest store waiting for a recorded writeback waits for its submission off the worker:
     // the worker itself refuses (it would wait for itself), a submission still being recorded
     // is committed through the relay, and a wait nobody commits for gives up at its timeout.

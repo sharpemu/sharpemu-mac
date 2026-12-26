@@ -265,8 +265,20 @@ public sealed partial class NativeOcclusionSceneTests(ITestOutputHelper output) 
     [InlineData(false)]
     public void APassAcrossAQueueSwitchKeepsEachQueuesCount(bool keepPass)
     {
+        // On a busy host the held commit can fall due by its age between two of the buffers, which ends the pass as well: the
+        // counts have to be right then too, and one of a few runs goes without it.
+        for (var run = 1; CountsAcrossAQueueSwitch(keepPass) is { } kept; run++)
+        {
+            if (keepPass ? kept >= 2 : kept == 0) return;
+            Assert.True(keepPass && run < 5, $"{kept} switches kept the pass");
+        }
+    }
+
+    // The queue switches that kept the pass open, or null without a device.
+    private long? CountsAcrossAQueueSwitch(bool keepPass)
+    {
         using var rig = CreateRig();
-        if (rig is null) return;
+        if (rig is null) return null;
         rig.Host.NativeOcclusionEnabled = true;
         rig.Host.OcclusionQueueKeepsPass = keepPass;
         var graphicsQuery = Query(rig);
@@ -292,8 +304,7 @@ public sealed partial class NativeOcclusionSceneTests(ITestOutputHelper output) 
         Assert.Equal(0UL, Delta(rig, computeQuery));
         Assert.True(rig.Host.TryReadOcclusionCounter(0, out var graphicsCount));
         Assert.Equal(2UL * Size * Size, graphicsCount);
-        if (keepPass) Assert.True(rig.Host.OcclusionQueueSwitchesKept - keptBefore >= 2);
-        else Assert.Equal(keptBefore, rig.Host.OcclusionQueueSwitchesKept);
+        return rig.Host.OcclusionQueueSwitchesKept - keptBefore;
     }
 
     [Fact]

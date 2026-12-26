@@ -118,6 +118,91 @@ public sealed class Gen5ReadOrderAnalysisTests
             .. Sums(36)]));
     }
 
+    // A loop that reads one GLC place until it changes, and stores nothing itself, ends only by another group's store: with
+    // the value compared as it is, after a few steps of arithmetic, and with a trip limit beside it.
+    [Fact]
+    public void APollOfOnePlaceWaitsForAnotherGroup()
+    {
+        Assert.True(Gen5ReadOrderAnalysis.WaitsForAnotherGroup([
+            Poll(0, "BufferLoadDword"),
+            Wait(8),
+            Vopc(12, "VCmpEqU32", Operand(0), 8),
+            Branch(16, "SCbranchVccnz", -5),
+            .. Sums(20)]));
+        Assert.True(Gen5ReadOrderAnalysis.WaitsForAnotherGroup([
+            Poll(0, "BufferLoadDword"),
+            Wait(8),
+            Vop2(12, "VLshrrevB32", 9, Operand(30), Gen5Operand.Vector(8)),
+            ReadFirstLane(16, 30, 9),
+            Sopc(20, "SCmpEqU32", Gen5Operand.Scalar(30), Operand(0)),
+            Branch(24, "SCbranchScc1", -7),
+            .. Sums(28)]));
+        Assert.True(Gen5ReadOrderAnalysis.WaitsForAnotherGroup([
+            MoveScalar(0, 40, 100),
+            Poll(4, "BufferLoadDword"),
+            Wait(12),
+            Vopc(16, "VCmpNeU32", Operand(0), 8),
+            Branch(20, "SCbranchVccnz", 3),
+            Sop2(24, "SSubI32", 40, Gen5Operand.Scalar(40), Operand(1)),
+            Sopc(28, "SCmpLgU32", Gen5Operand.Scalar(40), Operand(0)),
+            Branch(32, "SCbranchScc1", -8),
+            .. Sums(36)]));
+    }
+
+    // The address is computed again on every trip from a register the loop leaves alone: still the same place.
+    [Fact]
+    public void AnAddressComputedAgainFromTheSameValueIsOnePlace()
+    {
+        Assert.True(Gen5ReadOrderAnalysis.WaitsForAnotherGroup(PollAt(Gen5Operand.Vector(1))));
+        // From itself, it moves on: a walk over a list or an array, which ends by what the list holds.
+        Assert.False(Gen5ReadOrderAnalysis.WaitsForAnotherGroup(PollAt(Gen5Operand.Vector(0))));
+
+        static Gen5ShaderInstruction[] PollAt(Gen5Operand from) =>
+        [
+            Vop2(0, "VAddNcU32", 0, Operand(16), from),
+            Poll(4, "BufferLoadDword"),
+            Wait(12),
+            Vopc(16, "VCmpEqU32", Operand(0), 8),
+            Branch(20, "SCbranchVccnz", -6),
+            .. Sums(24),
+        ];
+    }
+
+    // Loops that are no wait: a read that is not coherent, a trip count that alone ends the loop, a loop that stores (it may
+    // be what changes the place), a compare-and-swap that retries its own update, and no loop at all.
+    [Fact]
+    public void LoopsThatEndByTheirOwnWorkDoNotWait()
+    {
+        Assert.False(Gen5ReadOrderAnalysis.WaitsForAnotherGroup([
+            BufferAccess(0, "BufferLoadDword", Resource, offset: 16, offsetEnabled: true, vectorData: 8),
+            Wait(8),
+            Vopc(12, "VCmpEqU32", Operand(0), 8),
+            Branch(16, "SCbranchVccnz", -5),
+            .. Sums(20)]));
+        Assert.False(Gen5ReadOrderAnalysis.WaitsForAnotherGroup([
+            MoveScalar(0, 40, 100),
+            Poll(4, "BufferLoadDword"),
+            Wait(12),
+            Sop2(16, "SSubI32", 40, Gen5Operand.Scalar(40), Operand(1)),
+            Sopc(20, "SCmpLgU32", Gen5Operand.Scalar(40), Operand(0)),
+            Branch(24, "SCbranchScc1", -6),
+            .. Sums(28)]));
+        Assert.False(Gen5ReadOrderAnalysis.WaitsForAnotherGroup([
+            Poll(0, "BufferLoadDword"),
+            Wait(8),
+            BufferAccess(12, "BufferStoreDword", Resource, offset: 16, offsetEnabled: true, vectorData: 9),
+            Vopc(20, "VCmpEqU32", Operand(0), 8),
+            Branch(24, "SCbranchVccnz", -7),
+            .. Sums(28)]));
+        Assert.False(Gen5ReadOrderAnalysis.WaitsForAnotherGroup([
+            Poll(0, "BufferAtomicCmpswap"),
+            Wait(8),
+            Vopc(12, "VCmpNeU32", Gen5Operand.Vector(9), 8),
+            Branch(16, "SCbranchVccnz", -5),
+            .. Sums(20)]));
+        Assert.False(Gen5ReadOrderAnalysis.WaitsForAnotherGroup(Sums(0)));
+    }
+
     // S_WAITCNT LGKMCNT(0) alone (VMCNT and EXPCNT at their maximum).
     private const uint LdsWait = 0xBF8CC07F;
 

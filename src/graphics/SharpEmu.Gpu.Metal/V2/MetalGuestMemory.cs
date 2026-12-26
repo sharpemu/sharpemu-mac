@@ -73,6 +73,9 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     // SHARPEMU_METAL_V2_GRANULE_MB (a power of two, 1..1024) overrides it.
     internal const ulong DefaultGranuleBytes = 32UL * 1024 * 1024;
 
+    // A no-copy buffer starts and ends on a host page.
+    private const ulong WindowPageBytes = 0x4000;
+
     // The largest a window grows to hold a range. A binding past it (Demon's Souls binds
     // whole heaps of 1.5-4 GB as raw storage) binds this much of its prefix in place, which
     // is what the 1 GiB windows gave it. SHARPEMU_METAL_V2_WINDOW_MB (512..4096), which used
@@ -297,7 +300,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
 
         // Granules start at multiples of the granule from the alias base; a granule of at
         // least a 16 KB host page keeps every window page-aligned with its host pointer.
-        if (!System.Numerics.BitOperations.IsPow2(granuleBytes) || granuleBytes < PairLockPageBytes)
+        if (!System.Numerics.BitOperations.IsPow2(granuleBytes) || granuleBytes < WindowPageBytes)
         {
             throw GpuFatal.Fatal($"The guest window granule must be a power of two of at least 16 KB: 0x{granuleBytes:X}.");
         }
@@ -324,7 +327,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
 
         // Whole granules, and never less than one.
         _maxWindowBytes = Math.Max(granuleBytes, cap & ~(granuleBytes - 1));
-        _partition = new MetalWindowPartition(aliasSize, granuleBytes, _maxWindowBytes, PairLockPageBytes);
+        _partition = new MetalWindowPartition(aliasSize, granuleBytes, _maxWindowBytes, WindowPageBytes);
         _touchedWindows = new MetalWindowSet(_partition.IdLimit + 64);
         _pinnedWindows = new MetalWindowSet(_partition.IdLimit + 64);
 
@@ -1139,19 +1142,6 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
 
         SetLabel(buffer, $"guest.window[0x{window.Start:X}+0x{window.Size:X}]");
         window.GpuAddress = MetalNative.SendGpuAddress(buffer, SelGpuAddress);
-        // A guest qword's pair lock is picked by bits 3..13 of its GPU address
-        // (pair_atomic_prelude.msl). Windows do not overlap, but a qword lives in different
-        // windows over time as cuts move, so each must keep the host mapping's offset within
-        // a 16 KB page for the lock to stay the same.
-        if (((window.GpuAddress - pointer) & (PairLockPageBytes - 1)) != 0)
-        {
-            MetalV2Diagnostics.WarnOnce(
-                "pair-lock-window-alignment",
-                "A guest memory window's GPU address is not 16 KB congruent with its host pointer, so a qword " +
-                "takes a different pair lock once a cut moves it into another window: " +
-                $"window={window.Id} pointer=0x{pointer:X16} gpu=0x{window.GpuAddress:X16}.");
-        }
-
         _windowBuffers[buffer] = 0;
         window.Buffer = buffer;
         _windowsCreated++;
@@ -2049,7 +2039,6 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         MetalNative.SendVoid(buffer, MetalNative.Selector("release"));
     }
 
-    private const ulong PairLockPageBytes = 0x4000;
     private nint _pairLockTable;
     private ulong _pairLockTableGpuAddress;
     private readonly object _pairLockTableLock = new();
@@ -2057,7 +2046,8 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     /// <summary>The GPU address of the pair-lock table every program shares (the
     /// <c>pair_locks</c> argument field, Templates/pair_atomic_prelude.msl): one zeroed
     /// sequence word per slot, resident like the windows. Created on first use and never
-    /// reset; a lock is even again whenever no access holds it.</summary>
+    /// reset: a lock is even again whenever no access holds it, and the first program to meet one
+    /// a killed command buffer left held frees it.</summary>
     public ulong PairLockTableGpuAddress
     {
         get
@@ -2271,6 +2261,14 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     public void NameForCommandBuffer(ReadOnlySpan<nint> buffers) =>
         (_submissionResidency ?? throw GpuFatal.Fatal("Windows were named per command buffer with no per-command-buffer residency."))
             .Add(buffers);
+
+    /// <summary>
+    /// Names the windows a device-address program reaches for every encoder of the command buffer being recorded, in the set
+    /// that stays resident between command buffers (MetalKeptResidency).
+    /// </summary>
+    public void NameDeviceAddressWindowsForCommandBuffer(ReadOnlySpan<nint> buffers) =>
+        (_submissionResidency ?? throw GpuFatal.Fatal("Windows were named per command buffer with no per-command-buffer residency."))
+        .AddDeviceAddressWindows(buffers);
 
     /// <summary>
     /// Commits the recorded command buffer's residency set and attaches it to

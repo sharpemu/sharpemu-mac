@@ -155,6 +155,70 @@ public sealed partial class CompletionLandedWriteSceneTests
         Assert.Empty(rig.Fatals);
     }
 
+    // A queue that counts its flushes in one label stores to it many times in one submission, and waits for the last
+    // count. All of them land, in order: with only the first one written the label stayed at it, and the queue and every
+    // queue behind it waited forever.
+    [Fact]
+    public void EveryStoreOfAFailedSubmissionToOneLabelIsReplayedInOrder()
+    {
+        using var rig = CreateRig(gpuLabels: true);
+        if (rig is null) return;
+        var host = rig.Host;
+        var label = rig.Memory.Upload<uint>([0x367, 0xCAFE]);
+        var replayedBefore = host.ReplayedLabels;
+        ReplayAStoreOfAFailedSubmission(host, label, BitConverter.GetBytes(0x368u), () =>
+        {
+            for (var count = 0x369u; count <= 0x36F; count++)
+            {
+                host.RecordCommandProcessorWrite(label, BitConverter.GetBytes(count), "WRITE_DATA");
+            }
+        });
+
+        Assert.Equal(8L, host.ReplayedLabels - replayedBefore);
+        Assert.Equal(0x36Fu, BitConverter.ToUInt32(rig.Memory.ReadRaw(label, 4)));
+        Assert.Equal(0xCAFEu, BitConverter.ToUInt32(rig.Memory.ReadRaw(label + 4, 4)));
+        Assert.Empty(rig.Fatals);
+    }
+
+    // The words of a failed submission's stores that a later submission stored to are the later one's; the rest are still
+    // the failed one's to land. The stores overlap without sharing an address or a size.
+    [Fact]
+    public void AReplayLeavesOnlyTheWordsALaterSubmissionStored()
+    {
+        using var rig = CreateRig(gpuLabels: true);
+        if (rig is null) return;
+        var host = rig.Host;
+        var label = rig.Memory.Upload<uint>([1, 2, 3, 4]);
+        var queue = host.Completions;
+        var failed = 0UL;
+        host.SubmissionFailureInjection = serial =>
+        {
+            if (failed != 0) return 0;
+            failed = serial;
+            return MetalCompletionQueue.OutOfMemoryErrorCode;
+        };
+        try
+        {
+            host.RecordCommandProcessorWrite(label, MemoryMarshal.AsBytes<uint>([0x11, 0x12, 0x13, 0x14]).ToArray(), "WRITE_DATA");
+            host.FlushCommandBuffer();
+            Assert.NotEqual(0UL, failed);
+            host.RecordCommandProcessorWrite(label + 4, BitConverter.GetBytes(0x22u), "WRITE_DATA");
+            host.FlushCommandBuffer();
+        }
+        finally
+        {
+            host.SubmissionFailureInjection = null;
+        }
+
+        Task.Run(() => queue.RecordFinished(failed, MetalCompletionQueue.OutOfMemoryErrorCode, "injected: out of memory")).Wait();
+        Assert.True(Task.Run(() => queue.WaitFor(failed)).Wait(10_000), "the failed submission's completion work did not run");
+        Assert.True(Task.Run(() => queue.WaitFor(failed + 1)).Wait(10_000), "the later submission did not finish");
+        for (var poll = 0; poll < 3; poll++) host.PollGpuCompletions();
+
+        Assert.Equal([0x11u, 0x22u, 0x13u, 0x14u], MemoryMarshal.Cast<byte, uint>(rig.Memory.ReadRaw(label, 16)).ToArray());
+        Assert.Empty(rig.Fatals);
+    }
+
     // Records a GPU-timed WRITE_DATA in a submission the injection fails as out of memory, runs <paramref name="atRecord"/>
     // right after the record, and lets the failed submission's completion work replay the store. Returns its serial.
     private static ulong ReplayAStoreOfAFailedSubmission(MetalRenderHost host, ulong address, byte[] bytes, Action atRecord)
