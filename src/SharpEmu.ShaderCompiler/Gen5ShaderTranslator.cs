@@ -3764,7 +3764,8 @@ public static partial class Gen5ShaderTranslator
             sources = [source, destination];
             destinations = [destination, source];
         }
-        return new Gen5ShaderInstruction(pc, encoding, opcode, words, sources, destinations, control);
+        return new Gen5ShaderInstruction(pc, encoding, opcode, Gen5InstructionParts.Share(words), Gen5InstructionParts.Share(sources),
+            Gen5InstructionParts.Share(destinations), Gen5InstructionParts.Share(control));
     }
 
     private static Gen5DppControl CreateDppControl(uint word) =>
