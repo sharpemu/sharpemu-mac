@@ -28,7 +28,9 @@ internal enum Gen5MslPreludes
     NormalizedConversions = 1 << 11,
     // Saturating buffer offsets (index_offset_prelude.msl); BufferOffset always carries it.
     IndexOffset = 1 << 12,
-    All = (1 << 13) - 1,
+    // The children a DS_BVH_STACK_PUSH8_POP1_RTN_B32 pushes (bvh_stack_prelude.msl).
+    BvhStack = 1 << 13,
+    All = (1 << 14) - 1,
 }
 
 // Compiles shader requests into Metal source with argument-buffer bindings.
@@ -1878,6 +1880,11 @@ public static partial class Gen5MslTranslator
                 preludes |= Gen5MslPreludes.Bvh;
             }
 
+            if (_request.Program.Instructions.Any(static instruction => instruction.Opcode == "DsBvhStackPush8Pop1RtnB32"))
+            {
+                preludes |= Gen5MslPreludes.BvhStack;
+            }
+
             if (_usesMipStatistics)
             {
                 preludes |= Gen5MslPreludes.MipStatistics;
@@ -1987,6 +1994,11 @@ public static partial class Gen5MslTranslator
                 }
 
                 source.Append(MslTemplates.Render("bvh_prelude"));
+            }
+
+            if ((preludes & Gen5MslPreludes.BvhStack) != 0)
+            {
+                source.Append(MslTemplates.Render("bvh_stack_prelude"));
             }
 
             if ((preludes & Gen5MslPreludes.MipStatistics) != 0)

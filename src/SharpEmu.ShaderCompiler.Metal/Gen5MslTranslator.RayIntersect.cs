@@ -142,34 +142,27 @@ public static partial class Gen5MslTranslator
             _indent++;
             var stack = Temp("uint", RawSource(instruction, 0));
             var previous = Temp("uint", RawSource(instruction, 1));
-            var nodes = $"t{_nextTemp++}";
-            Line($"uint {nodes}[8] = {{ {string.Join(", ", Enumerable.Range(2, 8).Select(index => RawSource(instruction, index)))} }};");
-            var walkback = Temp("bool", $"({previous} >> 3) != 0x1FFFFFFFu");
-            var scanning = Temp("bool", $"!{walkback} || {string.Join(" || ", Enumerable.Range(0, 8).Select(index => $"{nodes}[{index}] == {previous}"))}");
-            var skipLow = Temp("bool", "false");
-            var skipHigh = Temp("bool", "false");
-            Line("for (int sharpemu_child = 7; sharpemu_child >= 0; sharpemu_child--)");
+            var nodes = Enumerable.Range(2, 8).Select(index => Temp("uint", RawSource(instruction, index))).ToArray();
+            var pushes = Temp("uint", $"sharpemu_bvh_pushes(uint4({string.Join(", ", nodes[..4])}), uint4({string.Join(", ", nodes[4..])}), {previous})");
+            // The children go into the ring from the last one to the first.
+            var cursor = Temp("uint", $"extract_bits({stack}, 10u, 5u)");
+            var first = Temp("uint", $"extract_bits({stack}, 15u, 14u)");
+            Line($"if ({pushes} != 0u)");
             Line("{");
             _indent++;
-            var node = Temp("uint", $"{nodes}[sharpemu_child]");
-            var high = Temp("bool", "sharpemu_child >= 4");
-            var sentinel = Temp("bool", $"({node} >> 3) == 0x1FFFFFFFu");
-            var marker = Temp("bool", $"{sentinel} && !({high} ? {skipHigh} : {skipLow})");
-            Line($"{skipLow} = {skipLow} || ({marker} && ({node} & 2u) == 0u);");
-            Line($"{skipHigh} = {skipHigh} || ({high} && {marker} && ({node} & 4u) == 0u);");
-            Line($"{scanning} = {scanning} && !({walkback} && {node} == {previous});");
-            var push = Temp("bool", $"{scanning} && !({sentinel} || ({high} ? {skipHigh} : {skipLow}))");
-            var count = Temp("uint", $"extract_bits({stack}, 0u, 5u)");
-            var parent = Temp("uint", $"extract_bits({stack}, 5u, 5u)");
-            var cursor = Temp("uint", $"extract_bits({stack}, 10u, 5u)");
-            var index = Temp("uint", $"extract_bits({stack}, 15u, 14u) + ({cursor} << 5u)");
-            Line($"if ({push} && {index} < {ldsDwords}u) {{ sharpemu_lds[{index}] = {node}; }}");
-            var next = Temp("uint", $"{stack} | ({count} == {cap} ? 0x40000000u : 0u)");
-            Line($"{next} = {parent} == {cap} ? ({next} & ~0x20000000u) : {next};");
-            Line($"{next} = insert_bits({next}, min({count} + 1u, {cap}), 0u, 5u);");
-            Line($"{next} = insert_bits({next}, min({parent} + 1u, {cap}), 5u, 5u);");
-            Line($"{next} = insert_bits({next}, {cursor} + 1u == {cap} ? 0u : {cursor} + 1u, 10u, 5u);");
-            Line($"{stack} = {push} ? {next} : {stack};");
+            for (var child = 7; child >= 0; child--)
+            {
+                Line($"if (({pushes} & {1u << child}u) != 0u)");
+                Line("{");
+                _indent++;
+                var index = Temp("uint", $"{first} + ({cursor} << 5u)");
+                Line($"if ({index} < {ldsDwords}u) {{ sharpemu_lds[{index}] = {nodes[child]}; }}");
+                Line($"{cursor} = {cursor} + 1u == {cap} ? 0u : (({cursor} + 1u) & 31u);");
+                _indent--;
+                Line("}");
+            }
+
+            Line($"{stack} = sharpemu_bvh_pushed({stack}, popcount({pushes}), {cursor}, {cap});");
             _indent--;
             Line("}");
 

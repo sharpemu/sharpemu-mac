@@ -818,10 +818,10 @@ static inline void sharpemu_bvh8_sort(thread uint* results, thread uint* keys, b
 // An instance node (upstream EmitBvh8Instance): row-major 3x4 transform in dwords 0-11, the
 // instance's BLAS pointer in dword 12, its node offset and flags in 13, its root in 14 and its
 // mask and user data in 15.
-static inline void sharpemu_bvh8_instance(thread const uint* block, uint flags, uint mask, float3 origin, float3 dir, thread uint* results, thread float3& out_origin, thread float3& out_dir)
+static inline void sharpemu_bvh8_instance(thread const uint4* row, uint flags, uint mask, float3 origin, float3 dir, thread uint* results, thread float3& out_origin, thread float3& out_dir)
 {
 #pragma METAL fp contract(off)
-    uint high = block[13];
+    uint high = row[3].y;
     uint local = high >> 22;
     uint combined = ((flags | local) & 0x3F0u) | (local & 4u) | ((local ^ flags) & 8u);
     for (uint bit = 0u; bit < 2u; bit++)
@@ -829,68 +829,305 @@ static inline void sharpemu_bvh8_instance(thread const uint* block, uint flags, 
         bool enabled = sharpemu_bvh8_bit(flags, bit) || (sharpemu_bvh8_bit(local, bit) && !sharpemu_bvh8_bit(flags, 1u - bit));
         combined |= enabled ? 1u << bit : 0u;
     }
-    uint user = block[15];
-    results[2] = block[12];
+    uint user = row[3].w;
+    results[2] = row[3].x;
     results[3] = (high & 0x3FFFFFu) | (combined << 22);
     results[6] = user & 0xFFFFFFu;
-    results[7] = (mask & (user >> 24)) != 0u ? block[14] : 0xFFFFFFFFu;
+    results[7] = (mask & (user >> 24)) != 0u ? row[3].z : 0xFFFFFFFFu;
     for (uint axis = 0u; axis < 3u; axis++)
     {
-        uint row = axis * 4u;
-        float x = as_type<float>(block[row]);
-        float y = as_type<float>(block[row + 1u]);
-        float z = as_type<float>(block[row + 2u]);
-        float translated = x * origin.x + y * origin.y;
-        translated = translated + z * origin.z;
-        out_origin[axis] = translated + as_type<float>(block[row + 3u]);
-        float rotated = x * dir.x + y * dir.y;
-        out_dir[axis] = rotated + z * dir.z;
+        float4 transform = as_type<float4>(row[axis]);
+        float translated = transform.x * origin.x + transform.y * origin.y;
+        translated = translated + transform.z * origin.z;
+        out_origin[axis] = translated + transform.w;
+        float rotated = transform.x * dir.x + transform.y * dir.y;
+        out_dir[axis] = rotated + transform.z * dir.z;
     }
 }
 
 // The triangle pair (upstream EmitBvh8Triangles): each triangle through the BVH4 triangle test,
 // then oriented and culled by the ray flags and, with pointer flags, its byte of dword 15.
-static inline void sharpemu_bvh8_triangles(thread const uint* block, uint kind, uint flags, uint d3, float3 origin, float3 dir, float3 inverse, thread uint* results)
+// One triangle of the pair, oriented and culled: distance numerator and denominator, then the barycentrics' numerators or
+// the triangle's id and whether it was hit.
+static inline uint4 sharpemu_bvh8_triangle(thread const uint4* row, uint slot, uint local, uint flags, bool barycentrics, bool pointer_flags, float3 origin, float3 dir, float3 inverse)
+{
+    bool procedural = sharpemu_bvh8_bit(local, 6u);
+    uint4 hit = procedural ? uint4(0u, 0x3F800000u, 0x3F800000u, 0x3F800000u)
+        : sharpemu_bvh_triangle(row, slot, barycentrics, origin, dir, inverse);
+    bool miss = hit.x == 0x7F800000u;
+    bool flip = !(miss || procedural) && (sharpemu_bvh8_bit(flags, 3u) != sharpemu_bvh8_bit(local, 5u));
+    uint flip_sign = flip ? 0x80000000u : 0u;
+    uint weight_sign = (flip && barycentrics) ? 0x80000000u : 0u;
+    hit ^= uint4(flip_sign, flip_sign, weight_sign, weight_sign);
+    bool front = !sharpemu_bvh_nan_bits(hit.y) && hit.y < 0x80000000u && hit.y != 0u;
+    bool opaque = (sharpemu_bvh8_bit(local, 7u) || sharpemu_bvh8_bit(flags, 0u)) && !sharpemu_bvh8_bit(flags, 1u);
+    miss = miss || (opaque && sharpemu_bvh8_bit(flags, 6u)) || (!opaque && sharpemu_bvh8_bit(flags, 7u)) ||
+        (!(sharpemu_bvh8_bit(local, 4u) || procedural) && (front ? sharpemu_bvh8_bit(flags, 5u) : sharpemu_bvh8_bit(flags, 4u))) ||
+        (procedural ? sharpemu_bvh8_bit(flags, 9u) : sharpemu_bvh8_bit(flags, 8u));
+    if (pointer_flags)
+    {
+        hit.z = (hit.z & 0x7FFFFFFFu) | ((!opaque || procedural) ? 0x80000000u : 0u);
+        hit.w = (hit.w & 0x7FFFFFFFu) | (!opaque ? 0x80000000u : 0u);
+    }
+    return miss ? uint4(0x7F800000u, 0x3F800000u, barycentrics ? 0u : 0xFFFFFFFFu, 0u) : hit;
+}
+
+static inline void sharpemu_bvh8_triangles(thread const uint4* row, uint kind, uint flags, uint d3, float3 origin, float3 dir, float3 inverse, thread uint* results)
 {
     bool barycentrics = sharpemu_bvh8_bit(d3, 24u);
     bool pointer_flags = barycentrics && sharpemu_bvh8_bit(d3, 23u);
+    uint4 first = sharpemu_bvh8_triangle(row, 0u, pointer_flags ? row[3].w : 0u, flags, barycentrics, pointer_flags, origin, dir, inverse);
+    results[0] = first.x;
+    results[1] = first.y;
+    results[2] = first.z;
+    results[3] = first.w;
     results[6] = barycentrics ? 0u : 0xFFFFFFFFu;
-    const uint4 rows[4] = {
-        uint4(block[0], block[1], block[2], block[3]), uint4(block[4], block[5], block[6], block[7]),
-        uint4(block[8], block[9], block[10], block[11]), uint4(block[12], block[13], block[14], block[15]) };
-    for (uint slot = 0u; slot < 2u; slot++)
+    results[8] = row[3].z;
+    if (kind == 1u)
     {
-        if (slot == 1u && kind != 1u)
-        {
-            break;
-        }
-        uint local = pointer_flags ? block[15] >> (slot * 8u) : 0u;
-        bool procedural = sharpemu_bvh8_bit(local, 6u);
-        uint4 hit = procedural ? uint4(0u, 0x3F800000u, 0x3F800000u, 0x3F800000u)
-            : sharpemu_bvh_triangle(rows, slot, barycentrics, origin, dir, inverse);
-        bool miss = hit.x == 0x7F800000u;
-        bool flip = !(miss || procedural) && (sharpemu_bvh8_bit(flags, 3u) != sharpemu_bvh8_bit(local, 5u));
-        uint flip_sign = flip ? 0x80000000u : 0u;
-        uint weight_sign = (flip && barycentrics) ? 0x80000000u : 0u;
-        hit ^= uint4(flip_sign, flip_sign, weight_sign, weight_sign);
-        bool front = !sharpemu_bvh_nan_bits(hit.y) && hit.y < 0x80000000u && hit.y != 0u;
-        bool opaque = (sharpemu_bvh8_bit(local, 7u) || sharpemu_bvh8_bit(flags, 0u)) && !sharpemu_bvh8_bit(flags, 1u);
-        miss = miss || (opaque && sharpemu_bvh8_bit(flags, 6u)) || (!opaque && sharpemu_bvh8_bit(flags, 7u)) ||
-            (!(sharpemu_bvh8_bit(local, 4u) || procedural) && (front ? sharpemu_bvh8_bit(flags, 5u) : sharpemu_bvh8_bit(flags, 4u))) ||
-            (procedural ? sharpemu_bvh8_bit(flags, 9u) : sharpemu_bvh8_bit(flags, 8u));
-        if (pointer_flags)
-        {
-            hit.z = (hit.z & 0x7FFFFFFFu) | ((!opaque || procedural) ? 0x80000000u : 0u);
-            hit.w = (hit.w & 0x7FFFFFFFu) | (!opaque ? 0x80000000u : 0u);
-        }
-        uint4 missed = uint4(0x7F800000u, 0x3F800000u, barycentrics ? 0u : 0xFFFFFFFFu, 0u);
-        uint4 value = miss ? missed : hit;
-        for (uint component = 0u; component < 4u; component++)
-        {
-            results[slot * 4u + component] = value[component];
-        }
-        results[8u + slot] = block[14];
+        uint4 second = sharpemu_bvh8_triangle(row, 1u, pointer_flags ? row[3].w >> 8u : 0u, flags, barycentrics, pointer_flags, origin, dir, inverse);
+        results[4] = second.x;
+        results[5] = second.y;
+        results[6] = second.z;
+        results[7] = second.w;
+        results[9] = row[3].z;
     }
+}
+
+// The eight children of a box node: a pointer or 0xFFFFFFFF each, in the order the descriptor asks for.
+struct Gen5Bvh8Children
+{
+    uint4 low;
+    uint4 high;
+};
+
+// Box nodes (kinds 2 to 5) decided on the bits, for a ray, an extent or an exponent the float path below does not take.
+// Out of line and by value, as sharpemu_bvh_node_apart.
+__attribute__((noinline)) static Gen5Bvh8Children sharpemu_bvh8_boxes_exact(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, uint4 descriptor, ulong base, ulong offset, ulong capacity, uint kind, uint flags, uint extent, float3 origin, float3 inverse)
+{
+    Gen5RangeCache cache = { 0ul, 0ul, nullptr };
+    bool full = kind == 2u || kind == 5u;
+    ulong stride = full ? 128ul : 64ul;
+    uint results[8] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+    uint keys[8] = { 0x7F800000u, 0x7F800000u, 0x7F800000u, 0x7F800000u, 0x7F800000u, 0x7F800000u, 0x7F800000u, 0x7F800000u };
+    uint block[32];
+    for (uint first = 0u; first < (kind < 4u ? 8u : 4u); first += 4u)
+    {
+        if (sharpemu_bvh8_block(ranges, range_count, faults, fault_words, cache, base, offset + (first == 0u ? 0ul : stride), stride, capacity, full, block))
+        {
+            sharpemu_bvh8_box_block(block, first, full, flags, descriptor, extent, origin, inverse, results, keys);
+        }
+    }
+    if (sharpemu_bvh8_bit(descriptor.y, 31u))
+    {
+        sharpemu_bvh8_sort(results, keys, sharpemu_bvh8_bit(descriptor.y, 20u), sharpemu_bvh8_bit(descriptor.w, 21u));
+    }
+    Gen5Bvh8Children children;
+    children.low = uint4(results[0], results[1], results[2], results[3]);
+    children.high = uint4(results[4], results[5], results[6], results[7]);
+    return children;
+}
+
+// ---- The same boxes four children at a time ----
+// Everything below reads a node's rows and the children by numbers known when the shader is compiled, so they stay in
+// registers: the exact path's arrays live in memory, and a traversal spends most of its time here.
+
+// The 64 bytes at base + start. They sit inside one page (every part of the address is a multiple of 64); a unit past the
+// descriptor's capacity or on an unmapped page is missing.
+static inline bool sharpemu_bvh8_unit(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache, ulong base, ulong start, thread uint4* row)
+{
+    bool mapped = false;
+    device const uint4* span = (device const uint4*)sharpemu_resolve_device_address(ranges, range_count, faults, fault_words, cache, base + start, mapped);
+    row[0] = mapped ? span[0] : uint4(0u);
+    row[1] = mapped ? span[1] : uint4(0u);
+    row[2] = mapped ? span[2] : uint4(0u);
+    row[3] = mapped ? span[3] : uint4(0u);
+    return mapped;
+}
+
+// Bits from position on, at least width of them, of the row's 512; the bits above are not cleared.
+static inline uint sharpemu_bvh8_field(thread const uint4* row, uint position, uint width)
+{
+    uint word = position >> 5u;
+    uint shift = position & 31u;
+    uint value = row[word >> 2u][word & 3u] >> shift;
+    if (shift + width > 32u)
+    {
+        value |= row[(word + 1u) >> 2u][(word + 1u) & 3u] << (32u - shift);
+    }
+    return value;
+}
+
+// The bound numbered component (min.xyz, max.xyz) of the four children of a compressed block.
+static inline uint4 sharpemu_bvh8_packed(thread const uint4* row, uint component)
+{
+    uint position = 80u + 18u * component;
+    return uint4(sharpemu_bvh8_field(row, position, 18u), sharpemu_bvh8_field(row, position + 108u, 18u),
+        sharpemu_bvh8_field(row, position + 216u, 18u), sharpemu_bvh8_field(row, position + 324u, 18u));
+}
+
+// sharpemu_bvh8_bound for four bounds of one axis, whose exponent is in [18, 253]: magnitude * 2^(exponent - 143), and away
+// from zero the last float before the next magnitude. No product is subnormal, infinite or rounded.
+static inline float4 sharpemu_bvh8_bounds(uint4 packed, uint exponent, bool minimum)
+{
+    uint4 negative = extract_bits(packed, 17u, 1u);
+    uint4 away = minimum ? negative : (negative ^ 1u);
+    float4 next = float4((packed & 0x1FFFFu) + away) * as_type<float>((exponent - 16u) << 23u);
+    return as_type<float4>((as_type<uint4>(next) - away) | (negative << 31u));
+}
+
+static inline uint4 sharpemu_bvh8_ordered(uint4 bits)
+{
+    uint4 value = select(bits, uint4(0u), (bits << 1u) == 0u);
+    return value ^ (as_type<uint4>(as_type<int4>(value) >> 31) | 0x80000000u);
+}
+
+struct Gen5Bvh8Boxes
+{
+    uint4 pointers;
+    float4 keys;
+};
+
+// Four children of one block, row[0..3] and for a float32 node row[4..7]: what sharpemu_bvh8_box_block decides for a ray
+// sharpemu_bvh_float_ray takes, whose planes are neither NaN (but of a NaN bound, which is no box) nor subnormal.
+static inline Gen5Bvh8Boxes sharpemu_bvh8_boxes(thread const uint4* row, bool mapped, bool compressed, bool full, uint flags, uint4 descriptor, float extent, float3 origin, float3 inverse)
+{
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
+    float4 low_x, low_y, low_z, high_x, high_y, high_z;
+    uint4 pointers = row[0];
+    bool4 kept = bool4(mapped);
+    if (compressed)
+    {
+        uint head = row[0].x;
+        uint kinds = row[0].y;
+        uint4 kind = uint4(head >> 29u, kinds & 7u, extract_bits(kinds, 3u, 3u), extract_bits(kinds, 6u, 3u));
+        // Units a child takes by its kind, a nibble each: 4 for kind 2, 2 for kinds 3, 5 and 6, else 1.
+        uint3 units = (uint3(0x12212411u) >> (kind.xyz << 2u)) & 7u;
+        uint first = head & 0x1FFFFFFFu;
+        uint4 index = uint4(first, first + units.x, first + units.x + units.y, first + units.x + units.y + units.z);
+        pointers = (index << 3u) | kind;
+        // A child's flags: opaque, not opaque, and two the ray may cull (bits 8 and 9 of its flags).
+        uint4 local = uint4(extract_bits(kinds, 9u, 4u), extract_bits(kinds, 13u, 4u), extract_bits(kinds, 17u, 4u), extract_bits(kinds, 21u, 3u));
+        uint culled = ((flags & 0x42u) == 0x40u ? 1u : 0u) | ((flags & 0x81u) == 0x80u ? 2u : 0u) | (extract_bits(flags, 8u, 2u) << 2u);
+        kept = kept && (local & culled) == 0u && (local & 3u) != 3u;
+        uint exponent_x = kinds >> 24u;
+        uint exponent_y = row[0].z & 255u;
+        uint exponent_z = extract_bits(row[0].z, 8u, 8u);
+        low_x = sharpemu_bvh8_bounds(sharpemu_bvh8_packed(row, 0u), exponent_x, true);
+        low_y = sharpemu_bvh8_bounds(sharpemu_bvh8_packed(row, 1u), exponent_y, true);
+        low_z = sharpemu_bvh8_bounds(sharpemu_bvh8_packed(row, 2u), exponent_z, true);
+        high_x = sharpemu_bvh8_bounds(sharpemu_bvh8_packed(row, 3u), exponent_x, false);
+        high_y = sharpemu_bvh8_bounds(sharpemu_bvh8_packed(row, 4u), exponent_y, false);
+        high_z = sharpemu_bvh8_bounds(sharpemu_bvh8_packed(row, 5u), exponent_z, false);
+        kept = kept && low_x <= high_x && low_y <= high_y && low_z <= high_z;
+    }
+    else if (full)
+    {
+        low_x = as_type<float4>(uint4(row[1].x, row[2].z, row[4].x, row[5].z));
+        low_y = as_type<float4>(uint4(row[1].y, row[2].w, row[4].y, row[5].w));
+        low_z = as_type<float4>(uint4(row[1].z, row[3].x, row[4].z, row[6].x));
+        high_x = as_type<float4>(uint4(row[1].w, row[3].y, row[4].w, row[6].y));
+        high_y = as_type<float4>(uint4(row[2].x, row[3].z, row[5].x, row[6].z));
+        high_z = as_type<float4>(uint4(row[2].y, row[3].w, row[5].y, row[6].w));
+        // Compared on the bits: a subnormal bound still has its order there.
+        kept = kept && low_x == low_x && low_y == low_y && low_z == low_z && high_x == high_x && high_y == high_y && high_z == high_z &&
+            sharpemu_bvh8_ordered(as_type<uint4>(low_x)) <= sharpemu_bvh8_ordered(as_type<uint4>(high_x)) &&
+            sharpemu_bvh8_ordered(as_type<uint4>(low_y)) <= sharpemu_bvh8_ordered(as_type<uint4>(high_y)) &&
+            sharpemu_bvh8_ordered(as_type<uint4>(low_z)) <= sharpemu_bvh8_ordered(as_type<uint4>(high_z));
+    }
+    else
+    {
+        // Six halves a child, three dwords: the hardware widens them exactly but for a NaN's payload, which nothing reads.
+        uint4 first = uint4(row[1].x, row[1].w, row[2].z, row[3].y);
+        uint4 second = uint4(row[1].y, row[2].x, row[2].w, row[3].z);
+        uint4 third = uint4(row[1].z, row[2].y, row[3].x, row[3].w);
+        low_x = float4(as_type<half4>(ushort4(first & 0xFFFFu)));
+        low_y = float4(as_type<half4>(ushort4(first >> 16u)));
+        low_z = float4(as_type<half4>(ushort4(second & 0xFFFFu)));
+        high_x = float4(as_type<half4>(ushort4(second >> 16u)));
+        high_y = float4(as_type<half4>(ushort4(third & 0xFFFFu)));
+        high_z = float4(as_type<half4>(ushort4(third >> 16u)));
+        kept = kept && low_x <= high_x && low_y <= high_y && low_z <= high_z;
+    }
+
+    float4 near_x = (low_x - origin.x) * inverse.x;
+    float4 near_y = (low_y - origin.y) * inverse.y;
+    float4 near_z = (low_z - origin.z) * inverse.z;
+    float4 far_x = (high_x - origin.x) * inverse.x;
+    float4 far_y = (high_y - origin.y) * inverse.y;
+    float4 far_z = (high_z - origin.z) * inverse.z;
+    // Of a box, low <= high, the planes order as the direction's sign says.
+    float4 enter = fmax(fmax(fmin(near_x, far_x), fmin(near_y, far_y)), fmin(near_z, far_z));
+    float4 leave = fmin(fmin(fmax(near_x, far_x), fmax(near_y, far_y)), fmax(near_z, far_z));
+    // The exit in ULPs further, infinity at most. It counts only where the exit is not negative, a zero's sign aside.
+    float4 grown = as_type<float4>(min((as_type<uint4>(leave) & 0x7FFFFFFFu) + extract_bits(descriptor.y, 23u, 8u), uint4(0x7F800000u)));
+    bool4 hit = kept && leave >= 0.0f && enter < extent && enter <= grown;
+    uint heuristic = extract_bits(descriptor.y, 21u, 2u);
+    float4 key = heuristic == 1u ? enter - leave : (heuristic == 2u ? enter + leave : fmax(enter, float4(0.0f)));
+    Gen5Bvh8Boxes boxes;
+    boxes.pointers = select(uint4(0xFFFFFFFFu), pointers, hit);
+    boxes.keys = select(float4(INFINITY), key, hit);
+    return boxes;
+}
+
+static inline void sharpemu_bvh8_order(thread uint& left, thread float& left_key, thread uint& right, thread float& right_key, bool triangles_first)
+{
+#pragma METAL fp math_mode(safe)
+    bool a = (left & 7u) < 2u;
+    bool b = (right & 7u) < 2u;
+    bool exchange = (triangles_first && a != b) ? b : right_key < left_key;
+    uint pointer = left;
+    float key = left_key;
+    left = exchange ? right : pointer;
+    left_key = exchange ? right_key : key;
+    right = exchange ? pointer : right;
+    right_key = exchange ? key : right_key;
+}
+
+// sharpemu_bvh8_sort. A node of one block has no children in the upper four, and no exchange reaches them.
+static inline Gen5Bvh8Children sharpemu_bvh8_ordered_children(Gen5Bvh8Boxes lower, Gen5Bvh8Boxes upper, bool two_blocks, bool across, bool triangles_first)
+{
+    uint p0 = lower.pointers.x, p1 = lower.pointers.y, p2 = lower.pointers.z, p3 = lower.pointers.w;
+    float k0 = lower.keys.x, k1 = lower.keys.y, k2 = lower.keys.z, k3 = lower.keys.w;
+    uint p4 = upper.pointers.x, p5 = upper.pointers.y, p6 = upper.pointers.z, p7 = upper.pointers.w;
+    float k4 = upper.keys.x, k5 = upper.keys.y, k6 = upper.keys.z, k7 = upper.keys.w;
+    sharpemu_bvh8_order(p0, k0, p1, k1, triangles_first);
+    sharpemu_bvh8_order(p2, k2, p3, k3, triangles_first);
+    sharpemu_bvh8_order(p0, k0, p2, k2, triangles_first);
+    sharpemu_bvh8_order(p1, k1, p3, k3, triangles_first);
+    sharpemu_bvh8_order(p1, k1, p2, k2, triangles_first);
+    if (two_blocks)
+    {
+        sharpemu_bvh8_order(p4, k4, p5, k5, triangles_first);
+        sharpemu_bvh8_order(p6, k6, p7, k7, triangles_first);
+        sharpemu_bvh8_order(p4, k4, p6, k6, triangles_first);
+        sharpemu_bvh8_order(p5, k5, p7, k7, triangles_first);
+        sharpemu_bvh8_order(p5, k5, p6, k6, triangles_first);
+        if (across)
+        {
+            sharpemu_bvh8_order(p0, k0, p4, k4, triangles_first);
+            sharpemu_bvh8_order(p1, k1, p5, k5, triangles_first);
+            sharpemu_bvh8_order(p1, k1, p4, k4, triangles_first);
+            sharpemu_bvh8_order(p2, k2, p6, k6, triangles_first);
+            sharpemu_bvh8_order(p3, k3, p7, k7, triangles_first);
+            sharpemu_bvh8_order(p3, k3, p6, k6, triangles_first);
+            sharpemu_bvh8_order(p2, k2, p4, k4, triangles_first);
+            sharpemu_bvh8_order(p3, k3, p5, k5, triangles_first);
+            sharpemu_bvh8_order(p3, k3, p4, k4, triangles_first);
+        }
+    }
+    Gen5Bvh8Children children;
+    children.low = uint4(p0, p1, p2, p3);
+    children.high = uint4(p4, p5, p6, p7);
+    return children;
+}
+
+// Whether the three exponents of a compressed block are ones sharpemu_bvh8_bounds takes.
+static inline bool sharpemu_bvh8_exponents(uint4 row)
+{
+    uint3 exponents = uint3(row.y >> 24u, row.z & 255u, extract_bits(row.z, 8u, 8u));
+    return all((exponents - 18u) < 236u);
 }
 
 // results holds the destination registers going in (an instance keeps dwords 0, 1, 4, 5, 8 and 9)
@@ -908,68 +1145,118 @@ static inline void sharpemu_bvh8_intersect_ray(device const Gen5AddressRange* ra
     flags |= (flags & 0x30u) == 0x30u ? 0x100u : 0u;
     bool invalid = (descriptor.w >> 28) != 8u || (lane_low & 7u) != 0u || kind == 7u ||
         (instance && !sharpemu_bvh8_bit(descriptor.w, 22u)) || sharpemu_bvh_nan_bits(extent) ||
-        (sharpemu_bvh8_bit(flags, 0u) && sharpemu_bvh8_bit(flags, 6u)) || (sharpemu_bvh8_bit(flags, 1u) && sharpemu_bvh8_bit(flags, 7u)) ||
-        (sharpemu_bvh8_bit(flags, 6u) && sharpemu_bvh8_bit(flags, 7u));
-    uint3 origin_bits = as_type<uint3>(origin);
-    uint3 dir_bits = as_type<uint3>(dir);
-    for (uint axis = 0u; axis < 3u; axis++)
-    {
-        invalid = invalid || (origin_bits[axis] & 0x7F800000u) == 0x7F800000u || sharpemu_bvh_nan_bits(dir_bits[axis]);
-    }
+        (flags & 0x41u) == 0x41u || (flags & 0x82u) == 0x82u || (flags & 0xC0u) == 0xC0u ||
+        any((as_type<uint3>(origin) & 0x7F800000u) == 0x7F800000u) || any((as_type<uint3>(dir) & 0x7FFFFFFFu) > 0x7F800000u);
 
     // Relative byte offsets keep a large lane base from wrapping back inside the descriptor.
     ulong base = (((ulong)(descriptor.y & 255u) << 32) | (ulong)descriptor.x) << 8;
     ulong lane_offset = (((ulong)(lane_high & 0x3FFFFFu) << 32) | (ulong)lane_low) << 3;
     ulong offset = lane_offset + ((ulong)(node >> 3) << 6);
     ulong capacity = ((((ulong)(descriptor.w & 1023u) << 32) | (ulong)descriptor.z) + 1ul) << 6;
+    // Bytes of a block that lie inside both the descriptor's capacity and the 48-bit address space.
+    ulong limit = min(capacity, (1ul << 48) - base);
     ulong stride = full ? 128ul : 64ul;
 
-    uint registers[10];
-    uint keys[8];
-    for (uint index = 0u; index < 10u; index++)
-    {
-        registers[index] = results[index];
-        uint miss = (index == 0u || index == 4u) ? 0x7F800000u
-            : (index == 1u || index == 5u) ? 0x3F800000u
-            : (index == 3u || index == 7u) ? 0u
-            : 0xFFFFFFFFu;
-        results[index] = triangle ? miss : 0xFFFFFFFFu;
-    }
-    for (uint index = 0u; index < 8u; index++)
-    {
-        keys[index] = 0x7F800000u;
-    }
+    uint preserved[6] = { results[0], results[1], results[4], results[5], results[8], results[9] };
+    results[0] = triangle ? 0x7F800000u : 0xFFFFFFFFu;
+    results[1] = triangle ? 0x3F800000u : 0xFFFFFFFFu;
+    results[2] = 0xFFFFFFFFu;
+    results[3] = triangle ? 0u : 0xFFFFFFFFu;
+    results[4] = results[0];
+    results[5] = results[1];
+    results[6] = 0xFFFFFFFFu;
+    results[7] = results[3];
+    results[8] = 0xFFFFFFFFu;
+    results[9] = 0xFFFFFFFFu;
     rewrote_ray = false;
-    float3 inverse = float3(sharpemu_bvh_reciprocal(dir.x), sharpemu_bvh_reciprocal(dir.y), sharpemu_bvh_reciprocal(dir.z));
-    uint block[32];
-    if (!invalid && sharpemu_bvh8_block(ranges, range_count, faults, fault_words, cache, base, offset, stride, capacity, full, block))
+    if (invalid)
     {
-        if (instance)
+        return;
+    }
+
+    float3 inverse = precise::divide(float3(1.0f), dir);
+    if (triangle || instance)
+    {
+        uint4 row[4];
+        if (offset + 64ul > limit || !sharpemu_bvh8_unit(ranges, range_count, faults, fault_words, cache, base, offset, row))
         {
-            const uint preserved[6] = { 0u, 1u, 4u, 5u, 8u, 9u };
-            for (uint index = 0u; index < 6u; index++)
-            {
-                results[preserved[index]] = registers[preserved[index]];
-            }
-            sharpemu_bvh8_instance(block, flags, mask, origin, dir, results, out_origin, out_dir);
-            rewrote_ray = true;
+            return;
         }
-        else if (triangle)
+        if (triangle)
         {
-            sharpemu_bvh8_triangles(block, kind, flags, descriptor.w, origin, dir, inverse, results);
+            sharpemu_bvh8_triangles(row, kind, flags, descriptor.w, origin, dir, inverse, results);
+            return;
+        }
+        results[0] = preserved[0];
+        results[1] = preserved[1];
+        results[4] = preserved[2];
+        results[5] = preserved[3];
+        results[8] = preserved[4];
+        results[9] = preserved[5];
+        sharpemu_bvh8_instance(row, flags, mask, origin, dir, results, out_origin, out_dir);
+        rewrote_ray = true;
+        return;
+    }
+
+    bool compressed = !full && sharpemu_bvh8_bit(descriptor.w, 20u);
+    // An extent of zero or a normal positive one; below it a comparison of floats is one of their bits.
+    bool exact = !sharpemu_bvh_float_ray(as_type<uint3>(origin), as_type<uint3>(inverse)) || (extent - 1u) < 0x007FFFFFu || extent > 0x7F800000u;
+    Gen5Bvh8Boxes boxes[2];
+    boxes[0].pointers = uint4(0xFFFFFFFFu);
+    boxes[0].keys = float4(INFINITY);
+    boxes[1] = boxes[0];
+    if (!exact)
+    {
+        uint4 row[8];
+        bool mapped = offset + stride <= limit && sharpemu_bvh8_unit(ranges, range_count, faults, fault_words, cache, base, offset, row);
+        if (full)
+        {
+            mapped = mapped && sharpemu_bvh8_unit(ranges, range_count, faults, fault_words, cache, base, offset + 64ul, row + 4);
+        }
+        exact = compressed && mapped && !sharpemu_bvh8_exponents(row[0]);
+        boxes[0] = sharpemu_bvh8_boxes(row, mapped, compressed, full, flags, descriptor, as_type<float>(extent), origin, inverse);
+    }
+    if (!exact && two_blocks)
+    {
+        ulong second = offset + stride;
+        uint4 row[8];
+        bool mapped = second + stride <= limit && sharpemu_bvh8_unit(ranges, range_count, faults, fault_words, cache, base, second, row);
+        if (full)
+        {
+            mapped = mapped && sharpemu_bvh8_unit(ranges, range_count, faults, fault_words, cache, base, second + 64ul, row + 4);
+        }
+        exact = compressed && mapped && !sharpemu_bvh8_exponents(row[0]);
+        boxes[1] = sharpemu_bvh8_boxes(row, mapped, compressed, full, flags, descriptor, as_type<float>(extent), origin, inverse);
+    }
+
+    Gen5Bvh8Children children;
+    if (exact)
+    {
+        children = sharpemu_bvh8_boxes_exact(ranges, range_count, faults, fault_words, descriptor, base, offset, capacity, kind, flags, extent, origin, inverse);
+    }
+    else if (sharpemu_bvh8_bit(descriptor.y, 31u))
+    {
+        bool across = sharpemu_bvh8_bit(descriptor.w, 21u);
+        if (sharpemu_bvh8_bit(descriptor.y, 20u))
+        {
+            children = sharpemu_bvh8_ordered_children(boxes[0], boxes[1], two_blocks, across, true);
         }
         else
         {
-            sharpemu_bvh8_box_block(block, 0u, full, flags, descriptor, extent, origin, inverse, results, keys);
+            children = sharpemu_bvh8_ordered_children(boxes[0], boxes[1], two_blocks, across, false);
         }
     }
-    if (!invalid && two_blocks &&
-        sharpemu_bvh8_block(ranges, range_count, faults, fault_words, cache, base, offset + stride, stride, capacity, full, block))
+    else
     {
-        sharpemu_bvh8_box_block(block, 4u, full, flags, descriptor, extent, origin, inverse, results, keys);
+        children.low = boxes[0].pointers;
+        children.high = boxes[1].pointers;
     }
-    if (sharpemu_bvh8_bit(descriptor.y, 31u) && !instance && !triangle)
-    {
-        sharpemu_bvh8_sort(results, keys, sharpemu_bvh8_bit(descriptor.y, 20u), sharpemu_bvh8_bit(descriptor.w, 21u));
-    }
+    results[0] = children.low.x;
+    results[1] = children.low.y;
+    results[2] = children.low.z;
+    results[3] = children.low.w;
+    results[4] = children.high.x;
+    results[5] = children.high.y;
+    results[6] = children.high.z;
+    results[7] = children.high.w;
 }

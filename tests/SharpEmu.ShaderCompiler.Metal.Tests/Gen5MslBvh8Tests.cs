@@ -282,6 +282,63 @@ public sealed class Gen5MslBvh8Tests(ITestOutputHelper output)
             Assert.Equal(Expected(guest, descriptor, lanes[lane])[..10], actual[lane][..10]);
     }
 
+    // Box nodes are decided with floats where that gives the same bits, else on the bits. Both have to agree where one hands over
+    // to the other: exponents at the ends of the float path's range, zero, subnormal, huge, infinite and NaN bounds, rays and extents.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    [InlineData(7)]
+    [InlineData(8)]
+    public void EdgeValuesOfBoxesAreDecidedAsOnTheBits(int seed)
+    {
+        uint[] edges = [0u, 0x8000_0000, 1u, 0x8000_0001, 0x007F_FFFF, 0x0080_0000, 0x8080_0000, 0x3380_0000, 0x3F80_0000, 0x7F7F_FFFF, 0xFF7F_FFFF];
+        uint[] bounds = [.. edges, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000];
+        int[] exponents = [0, 1, 17, 18, 19, 126, 252, 253, 254, 255];
+        var random = new Random(seed * 6151);
+        float Edge(float usual, uint[] values) => random.Next(5) == 0 ? BitConverter.UInt32BitsToSingle(values[random.Next(values.Length)]) : usual;
+        var compressed = seed % 2 == 0;
+        uint[] descriptor = [(uint)(GuestBase >> 8), (uint)(GuestBase >> 40) | ((uint)random.Next(4) << 23) | ((uint)random.Next(4) << 21) |
+            ((uint)random.Next(2) << 20) | (1u << 31), (uint)(GuestBytes / 64 - 1), (8u << 28) | (1u << 21) | (compressed ? 1u << 20 : 0u)];
+        var guest = new byte[GuestBytes];
+        var lanes = new Bvh8Lane[Lanes];
+        for (var lane = 0; lane < Lanes; lane++)
+        {
+            var kind = (uint)(2 + lane % 4);
+            var node = guest.AsSpan(lane * NodeBytes, NodeBytes);
+            FillNode(random, guest, lane * NodeBytes, kind);
+            if (kind is 2 or 5)
+            {
+                for (var dword = 0; dword < 64; dword++)
+                {
+                    if (dword % 32 is >= 4 and < 28 && random.Next(12) == 0)
+                        BinaryPrimitives.WriteUInt32LittleEndian(node[(dword * 4)..], bounds[random.Next(bounds.Length)]);
+                }
+            }
+            else if (compressed)
+            {
+                // Bytes 7, 8 and 9 of a block are its exponents.
+                for (var block = 0; block < 2; block++)
+                    for (var axis = 0; axis < 3; axis++)
+                        if (random.Next(3) == 0) node[block * 64 + 7 + axis] = (byte)exponents[random.Next(exponents.Length)];
+            }
+
+            float[] origin = [Edge(Coordinate(random, 1f), edges), Edge(Coordinate(random, 1f), edges), Edge(-5f + Coordinate(random, 1f), edges)];
+            float[] direction = [Edge(Coordinate(random, 0.5f), bounds[..^1]), Edge(Coordinate(random, 0.5f), bounds[..^1]), Edge(1f + Coordinate(random, 0.25f), bounds[..^1])];
+            lanes[lane] = new Bvh8Lane((uint)(lane * NodeBytes >> 3), 0, Edge(100f, bounds[..^1]), 0, origin, direction, kind, new uint[10]);
+        }
+
+        var actual = RunBvh8(guest, descriptor, lanes, out _);
+        var exact = RunBvh8(guest, descriptor, lanes, out _, integerBoxes: true);
+        if (actual is null || exact is null) return;
+        output.WriteLine($"seed {seed}: {exact.Count(static lane => lane[..8].Any(static word => word != Invalid))} of {Lanes} lanes hit a child");
+        for (var lane = 0; lane < Lanes; lane++)
+            Assert.Equal(exact[lane], actual[lane]);
+    }
+
     [Theory]
     [InlineData(1, 8u)]
     [InlineData(2, 13u)]
@@ -511,10 +568,11 @@ public sealed class Gen5MslBvh8Tests(ITestOutputHelper output)
         return Gen5ComputeFixtures.CompileRequestOrThrow(fixture);
     }
 
-    private uint[][]? RunBvh8(byte[] guest, uint[] descriptor, IReadOnlyList<Bvh8Lane> lanes, out uint[] faults)
+    private uint[][]? RunBvh8(byte[] guest, uint[] descriptor, IReadOnlyList<Bvh8Lane> lanes, out uint[] faults, bool integerBoxes = false)
     {
         faults = [];
         var shader = CompileBvh8(descriptor);
+        if (integerBoxes) shader = shader with { Source = "#define SHARPEMU_BVH_INTEGER_BOXES\n" + shader.Source };
         var input = new byte[Lanes * LaneBytes];
         for (var lane = 0; lane < lanes.Count; lane++)
         {
