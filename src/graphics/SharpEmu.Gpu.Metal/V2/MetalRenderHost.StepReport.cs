@@ -42,8 +42,62 @@ internal sealed partial class MetalRenderHost
     private static readonly bool ProbeLogAlways =
         Environment.GetEnvironmentVariable("SHARPEMU_MSL_PC_PROBE_LOG_ALWAYS") == "1";
     private const long ProbeLogMaxBytes = 256L << 20;
+
+    // SHARPEMU_MSL_PC_PROBE_LOG_DUMP=<minimum>,<register>,<shift>,<KiB before>,<KiB after>: a logged record whose first register
+    // is at least <minimum> (a loop's trip count, say) also writes the guest memory around the address its registers <register>
+    // and <register>+1 (0-based) hold, shifted left by <shift>, to <log>.<flush>.<address>.bin. One file for each address of a
+    // flush, at most ProbeLogMaxDumps files of at most 4 MiB in a run.
+    private const int ProbeLogMaxDumps = 12;
+    private static readonly int[]? ProbeLogDump = ParseProbeLogDump(
+        Environment.GetEnvironmentVariable("SHARPEMU_MSL_PC_PROBE_LOG_DUMP"));
+    private readonly HashSet<(long Flush, ulong Address)> _probeLogDumps = [];
+    private long _probeLogWrites;
     private long _probeLogBytes;
     private int _probeLogFlushes;
+
+    private static int[]? ParseProbeLogDump(string? text) =>
+        string.IsNullOrWhiteSpace(text)
+            ? null
+            : text.Split(',') is { Length: 5 } parts
+                ? Array.ConvertAll(parts, static part => int.Parse(part, CultureInfo.InvariantCulture))
+                : throw new FormatException($"SHARPEMU_MSL_PC_PROBE_LOG_DUMP needs five numbers: {text}");
+
+    // The records are Registers words each: the probe index, then the registers.
+    private void DumpAroundProbeRecords(ReadOnlySpan<uint> records, int stride)
+    {
+        if (ProbeLogDump is not [var minimum, var register, var shift, var before, var after] || register + 2 >= stride)
+        {
+            return;
+        }
+
+        for (var start = 0; start + stride <= records.Length && _probeLogDumps.Count < ProbeLogMaxDumps; start += stride)
+        {
+            if (records[start + 1] < (uint)minimum)
+            {
+                continue;
+            }
+
+            var address = ((((ulong)records[start + 2 + register] << 32) | records[start + 1 + register]) << shift) & 0xFFFF_FFFF_FFFFUL;
+            if (!_probeLogDumps.Add((_probeLogWrites, address)))
+            {
+                continue;
+            }
+
+            var from = address - Math.Min(address, (ulong)before << 10);
+            var bytes = new byte[Math.Min(((ulong)(before + after)) << 10, 4UL << 20)];
+            var read = 0;
+            // In 16 KiB pieces: an unmapped piece stays zero instead of failing the whole range.
+            for (var offset = 0; offset < bytes.Length; offset += 0x4000)
+            {
+                var piece = bytes.AsSpan(offset, Math.Min(0x4000, bytes.Length - offset));
+                read += _memory.TryRead(from + (ulong)offset, piece) ? piece.Length : 0;
+            }
+
+            var path = $"{ProbeLogPath}.{_probeLogWrites}.{address:X}.bin";
+            File.WriteAllBytes(path, bytes);
+            Console.Error.WriteLine($"[METAL-V2][PC-PROBE] memory from 0x{from:X} ({read} of {bytes.Length} bytes mapped) is in {path}.");
+        }
+    }
 
     // One region per probed program; its records are Gen5MslTranslator.PcProbeLogRecordWords long
     // (the probe index, then the registers), so a program probed at several PCs keeps them apart.
@@ -205,6 +259,8 @@ internal sealed partial class MetalRenderHost
             Span<uint> header = [count, (uint)ProbeLogs[index].Registers | ((uint)index << 16)];
             file.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(header));
             file.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.Slice(1, (int)count * ProbeLogs[index].Registers)));
+            DumpAroundProbeRecords(words.Slice(1, (int)count * ProbeLogs[index].Registers), ProbeLogs[index].Registers);
+            _probeLogWrites++;
             _probeLogBytes += sizeof(uint) * (header.Length + ((long)count * ProbeLogs[index].Registers));
         }
     }
