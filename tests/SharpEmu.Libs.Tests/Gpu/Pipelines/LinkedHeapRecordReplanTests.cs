@@ -97,6 +97,12 @@ public sealed class LinkedHeapRecordReplanTests : IDisposable
         Assert.Equal(entry.Plan.CallRecords.Count, replanned.CallRecords.Count);
         Assert.Equal(entry.Plan.CallRecordCallees.Count, replanned.CallRecordCallees.Count);
         Assert.Equal(callMarks, replanned.Info.UsesCallMarks);
+
+        // No plan the session keeps holds the tables only its planner needs: the caller's, the linked program's, the replan's.
+        foreach (var plan in guest.Programs.Entries.Select(static kept => kept.Plan).Append(replanned))
+        {
+            Assert.Throws<InvalidOperationException>(() => plan.Graph.Values);
+        }
     }
 
     // The launch after a replan: the prewarm list prefers heap records for the program, so its link plans with them at once

@@ -7,8 +7,6 @@ namespace SharpEmu.ShaderCompiler.Resources;
 
 public sealed partial class ScalarValueGraph
 {
-    private readonly Dictionary<ScalarValue, uint> _bitScanInstructions = [];
-
     // Whether targetBlock cannot be reached with selector equal to -1 (0xFFFFFFFF), either because the bit-scan input
     // is guarded against zero before the scan or because every path from the scan to targetBlock branches away on -1.
     internal bool ExcludesNoBitScanResult(ScalarValue selector, int targetBlock)
@@ -18,7 +16,7 @@ public sealed partial class ScalarValueGraph
             return true;
         }
 
-        if (targetBlock < 0 || !_bitScanInstructions.TryGetValue(selector, out var instructionAddress))
+        if (targetBlock < 0 || !Planning.BitScanInstructions.TryGetValue(selector, out var instructionAddress))
         {
             return false;
         }
@@ -78,7 +76,7 @@ public sealed partial class ScalarValueGraph
         // Rewrite in ShaderResourcePlan.Extract clones loop phis and interns a sibling scan node at the same PC, while
         // BranchConditions keeps the original node built during graph construction.
         var replacements = new Dictionary<ScalarValue, ScalarValue>();
-        foreach (var (scanNode, scanPc) in _bitScanInstructions)
+        foreach (var (scanNode, scanPc) in Planning.BitScanInstructions)
         {
             if (scanPc == instructionAddress)
             {
@@ -137,7 +135,7 @@ public sealed partial class ScalarValueGraph
 
     internal bool HasNonZeroBitScanInput(ScalarValue selector)
     {
-        if (!_bitScanInstructions.TryGetValue(selector, out var instructionAddress) ||
+        if (!Planning.BitScanInstructions.TryGetValue(selector, out var instructionAddress) ||
             !ControlFlow.BlockByStartPc.TryGetValue(instructionAddress, out var blockIndex) || blockIndex == 0)
             return false;
 
