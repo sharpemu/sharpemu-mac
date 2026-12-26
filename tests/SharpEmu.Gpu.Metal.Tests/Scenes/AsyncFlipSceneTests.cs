@@ -750,6 +750,9 @@ public sealed partial class AsyncFlipSceneTests(ITestOutputHelper output) : Scen
 
         public int CompletedCount => Volatile.Read(ref _completed);
 
+        // Buffer 1, for the tests that register one.
+        public ulong SecondDisplay { get; set; }
+
         public List<(ulong Id, int Thread)> Allocations { get { lock (_gate) return [.. _allocations]; } }
 
         public List<(ulong Id, long Argument, int Thread)> Reservations { get { lock (_gate) return [.. _reservations]; } }
@@ -919,8 +922,8 @@ public sealed partial class AsyncFlipSceneTests(ITestOutputHelper output) : Scen
 
         public bool TryGetDisplayBufferInfo(int handle, int bufferIndex, out VideoOutExports.DisplayBufferInfo info)
         {
-            info = new VideoOutExports.DisplayBufferInfo(display, DisplayFormat, 0, Side, Side, Side);
-            return handle == Handle && bufferIndex == 0;
+            info = new VideoOutExports.DisplayBufferInfo(bufferIndex == 1 ? SecondDisplay : display, DisplayFormat, 0, Side, Side, Side);
+            return handle == Handle && (bufferIndex == 0 || (bufferIndex == 1 && SecondDisplay != 0));
         }
 
         public int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, bool gpuQueued, out ulong requestId) =>

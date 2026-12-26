@@ -264,6 +264,12 @@ public sealed class MetalFrameInterpolatorTests(ITestOutputHelper output)
         Assert.Null(MetalInterpolationCamera.From(projection, 0, 0));
         Assert.Null(MetalInterpolationCamera.From(projection, float.NaN, 100));
 
+        // No camera: a W that does not grow with the distance. The transposed matrix is one.
+        Assert.Null(MetalInterpolationCamera.From(Matrix4x4.Identity, 0.1f, 100));
+        Assert.Null(MetalInterpolationCamera.From(Matrix4x4.CreateOrthographic(16, 9, 0.1f, 100), 0.1f, 100));
+        Assert.Equal(60, MetalInterpolationCamera.From(Matrix4x4.Transpose(projection), 0.1f, 100)!.Value.FieldOfView, 0.01);
+        Assert.NotNull(MetalInterpolationCamera.From(Matrix4x4.CreatePerspectiveFieldOfView(1, 16 / 9f, 0.1f, 100), 0.1f, 100));
+
         static (float, float) Planes(MetalInterpolationCamera? camera) => (camera!.Value.NearPlane, camera.Value.FarPlane);
     }
 
@@ -315,16 +321,17 @@ public sealed class MetalFrameInterpolatorTests(ITestOutputHelper output)
     public void EveryMissingInputIsNamed()
     {
         var inputs = new MetalInterpolationInputs(1, 2, 128, 72, 128, 72, 256, 144, default, Vector2.One, true, false);
-        MetalInterpolationRefusal Ask(bool supported = true, int upscales = 1, MetalInterpolationInputs? given = null, bool withInputs = true,
+        MetalInterpolationRefusal Ask(bool supported = true, int upscales = 1, bool otherPicture = false, MetalInterpolationInputs? given = null, bool withInputs = true,
             MetalInterpolationCamera? camera = null, bool withCamera = true, uint width = 256, uint height = 144, bool copied = true,
             bool writable = true, bool worthwhile = true) => MetalRenderHost.InterpolationRefusal(
-            supported, upscales, withInputs ? given ?? inputs : null, withCamera ? camera ?? Camera : null, width, height, copied, writable, worthwhile);
+            supported, upscales, otherPicture, withInputs ? given ?? inputs : null, withCamera ? camera ?? Camera : null, width, height, copied, writable, worthwhile);
 
         Assert.Equal(MetalInterpolationRefusal.None, Ask());
         Assert.Equal(MetalInterpolationRefusal.None, Ask(width: 3840, height: 2160));
         Assert.Equal(MetalInterpolationRefusal.Unsupported, Ask(supported: false));
         Assert.Equal(MetalInterpolationRefusal.NoUpscale, Ask(upscales: 0));
         Assert.Equal(MetalInterpolationRefusal.SeveralUpscales, Ask(upscales: 2));
+        Assert.Equal(MetalInterpolationRefusal.OtherPicture, Ask(otherPicture: true));
         Assert.Equal(MetalInterpolationRefusal.NoMotionOrDepth, Ask(withInputs: false));
         Assert.Equal(MetalInterpolationRefusal.NoCamera, Ask(withCamera: false));
         Assert.Equal(MetalInterpolationRefusal.Aspect, Ask(width: 256, height: 192));

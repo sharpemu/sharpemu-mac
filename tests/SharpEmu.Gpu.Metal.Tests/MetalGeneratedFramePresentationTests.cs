@@ -160,4 +160,36 @@ public sealed class MetalGeneratedFramePresentationTests : IDisposable
             Assert.Equal(size, (uint)Native.Send(generated, Native.Selector("width")));
         }
     }
+
+    // With every other texture still read by the GPU, the flip's is the only one left to take back.
+    [Fact]
+    public void WithNoOtherTextureFreeThereIsNoGeneratedFrame()
+    {
+        if (!HasDevice) return;
+        var identity = new MtlTextureSwizzleChannels { Red = 2, Green = 3, Blue = 4, Alpha = 5 };
+        var queue = MetalQueue.Create(Device.Value);
+        var reading = queue.NewCommandBuffer();
+        try
+        {
+            const uint size = 200;
+            for (var held = 0; held < MetalFlipCopyPool.InterpolatingCapacity - 1; held++)
+            {
+                Assert.True(MetalFlipCopyPool.TryAcquireGenerated(Device.Value, MtlFormat.Bgra8Unorm, size, size, 0, out var texture));
+                MetalFlipCopyPool.NoteSampled(texture, reading);
+            }
+
+            Assert.True(MetalFlipCopyPool.TryAcquire(Device.Value, MtlFormat.Bgra8Unorm, size, size, identity, out _, out var flip, out _));
+            Assert.False(MetalFlipCopyPool.TryAcquireGenerated(Device.Value, MtlFormat.Bgra8Unorm, size, size, flip, out _));
+            Assert.Equal(size, (uint)Native.Send(flip, Native.Selector("width")));
+
+            reading.Commit();
+            reading.WaitUntilCompleted();
+            Assert.True(MetalFlipCopyPool.TryAcquireGenerated(Device.Value, MtlFormat.Bgra8Unorm, size, size, flip, out var generated));
+            Assert.NotEqual(flip, generated);
+        }
+        finally
+        {
+            queue.Release();
+        }
+    }
 }

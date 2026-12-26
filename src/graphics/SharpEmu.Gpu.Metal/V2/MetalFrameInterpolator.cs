@@ -13,6 +13,7 @@ internal enum MetalInterpolationRefusal
     Unsupported,       // MetalFX is off or has no frame interpolator on this device
     NoUpscale,         // no PSSR request since the last flip (menus, movies, games without PSSR)
     SeveralUpscales,   // more than one since the last flip: which one the frame shows is not known
+    OtherPicture,      // the upscale went into another display buffer than the flipped one
     NoMotionOrDepth,   // the request did not take the temporal path, the only one with motion vectors and depth
     NoCamera,          // the request carries no usable perspective projection
     Aspect,            // the flipped image has another shape than the upscaled one
@@ -31,7 +32,8 @@ internal readonly record struct MetalInterpolationCamera(float NearPlane, float 
 
     /// <summary>
     /// From the packet's projection and planes: a perspective matrix holds the cotangent of the half angles in its first
-    /// two diagonal elements, whichever way it is stored. Null when the packet has no such matrix or no near plane.
+    /// two diagonal elements, whichever way it is stored. Null when the packet has no such matrix (one whose W is the view
+    /// depth; an identity or orthographic one has a constant W) or no near plane.
     /// </summary>
     public static MetalInterpolationCamera? From(SuperResolutionDispatch dispatch) =>
         From(MetalSuperResolutionTuning.Projection(dispatch), dispatch.NearZ, dispatch.FarZ);
@@ -41,6 +43,12 @@ internal readonly record struct MetalInterpolationCamera(float NearPlane, float 
         var horizontal = MathF.Abs(projection.M11);
         var vertical = MathF.Abs(projection.M22);
         if (!(horizontal > 0) || !(vertical > 0) || !float.IsFinite(horizontal) || !float.IsFinite(vertical))
+        {
+            return null;
+        }
+
+        var depthInW = MathF.Abs(MathF.Abs(projection.M34) - 1) < 1e-3f || MathF.Abs(MathF.Abs(projection.M43) - 1) < 1e-3f;
+        if (!depthInW || !(MathF.Abs(projection.M44) < 1e-3f))
         {
             return null;
         }
@@ -134,7 +142,8 @@ internal sealed class MetalInterpolationCadence
 /// </remarks>
 internal sealed class MetalFrameInterpolator : IDisposable
 {
-    // The interpolator's conventions relative to the scaler's, pinned by the device tests (MetalFrameInterpolatorTests).
+    // The interpolator's conventions relative to the scaler's. The device tests (MetalFrameInterpolatorTests) pin the
+    // motion's; the jitter's is Apple's header, which describes the property in the same words for both.
     internal const float JitterSign = 1f;
     internal const float MotionSign = 1f;
 

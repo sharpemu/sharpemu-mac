@@ -4455,6 +4455,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         FlushCommandBuffer(PassEndCause.Present);
         Interlocked.Increment(ref BlankFlipsPresented);
         _flipTarget.PublishGuestFrame(_blankFlipTexture, width, height, requestId: 0, serial, isHdr: false);
+        // The picture before the black one is not what the next flip follows.
+        _interpolator?.Skip();
     }
 
     private unsafe nint CreateBlackTexture(uint width, uint height)

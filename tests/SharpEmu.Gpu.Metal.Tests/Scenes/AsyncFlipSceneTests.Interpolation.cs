@@ -25,10 +25,10 @@ public sealed partial class AsyncFlipSceneTests
         using var session = OpenInterpolating(asyncFlip, refreshRate: 60);
         if (session is null) return;
         const int frames = 5;
-        var pssr = PssrPacket(session, intoDisplayBuffer, withCamera: true);
+        var pssr = PssrPacket(session, intoDisplayBuffer ? session.Display : 0, withCamera: true);
         for (var frame = 0; frame < frames; frame++)
         {
-            SubmitFrame(session, pssr, frame, hudOnly: intoDisplayBuffer);
+            SubmitFrame(session, pssr, frame, hud: intoDisplayBuffer);
         }
 
         var published = session.Target.Frames;
@@ -48,6 +48,13 @@ public sealed partial class AsyncFlipSceneTests
                 var value = generated[frame]![at];
                 Assert.True(value >= Math.Min(before, after) - 6 && value <= Math.Max(before, after) + 6,
                     $"flip {frame} byte {at}: {value}, between {before} and {after}");
+
+                // The HUD, whose colour changes with every flip, is the newer flip's and not a mix of the two.
+                var (x, y) = (at / 4 % (int)Side, at / 4 / (int)Side);
+                if (intoDisplayBuffer && x < Hud - 2 && y < Hud - 2)
+                {
+                    Assert.True(Math.Abs(value - after) <= 6, $"flip {frame} HUD byte {at}: {value}, not {after} (before {before})");
+                }
             }
         }
 
@@ -60,24 +67,29 @@ public sealed partial class AsyncFlipSceneTests
         using var session = OpenInterpolating(asyncFlip: true, refreshRate: 60);
         if (session is null) return;
         var host = session.Rig.Host;
-        for (var frame = 0; frame < 3; frame++) SubmitFrame(session, null, frame, hudOnly: false);
+        for (var frame = 0; frame < 3; frame++) SubmitFrame(session, null, frame);
         Assert.Equal(3, host.InterpolationRefusals(MetalInterpolationRefusal.NoUpscale));
 
-        var noCamera = PssrPacket(session, intoDisplayBuffer: false, withCamera: false);
-        SubmitFrame(session, noCamera, 3, hudOnly: false);
+        var noCamera = PssrPacket(session, displayBuffer: 0, withCamera: false);
+        SubmitFrame(session, noCamera, 3);
         Assert.Equal(1, host.InterpolationRefusals(MetalInterpolationRefusal.NoCamera));
 
-        var pssr = PssrPacket(session, intoDisplayBuffer: false, withCamera: true);
+        var pssr = PssrPacket(session, displayBuffer: 0, withCamera: true);
         session.Rig.Submit(pssr);
-        SubmitFrame(session, pssr, 4, hudOnly: false);
+        SubmitFrame(session, pssr, 4);
         Assert.Equal(1, host.InterpolationRefusals(MetalInterpolationRefusal.SeveralUpscales));
 
         host.InterpolationRefreshRate = () => 30;
-        for (var frame = 5; frame < 8; frame++) SubmitFrame(session, pssr, frame, hudOnly: false);
-        Assert.Equal(3, host.InterpolationRefusals(MetalInterpolationRefusal.FrameRate));
+        // A few of these come with every start and every change of rate: the log gets its line when it stays that way.
+        const int last = 5 + MetalRenderHost.LastingFlips;
+        for (var frame = 5; frame < last - 1; frame++) SubmitFrame(session, pssr, frame);
+        Assert.False(host.FrameRateRefusalLogged);
+        SubmitFrame(session, pssr, last - 1);
+        Assert.True(host.FrameRateRefusalLogged);
+        Assert.Equal(MetalRenderHost.LastingFlips, host.InterpolationRefusals(MetalInterpolationRefusal.FrameRate));
 
         Assert.Equal(0, host.InterpolatedFrames);
-        Assert.Equal(8, session.Target.Generated.Count);
+        Assert.Equal(last, session.Target.Generated.Count);
         Assert.All(session.Target.Generated, Assert.Null);
     }
 
@@ -88,19 +100,60 @@ public sealed partial class AsyncFlipSceneTests
     {
         using var session = OpenInterpolating(asyncFlip: true, refreshRate: 60);
         if (session is null) return;
-        var pssr = PssrPacket(session, intoDisplayBuffer: false, withCamera: true);
-        for (var frame = 0; frame < 3; frame++) SubmitFrame(session, pssr, frame, hudOnly: false);
+        var pssr = PssrPacket(session, displayBuffer: 0, withCamera: true);
+        for (var frame = 0; frame < 3; frame++) SubmitFrame(session, pssr, frame);
         Assert.Equal(1, session.Rig.Host.InterpolatedFrames);
         session.Rig.Submit(pssr);
         var pm4 = new ScenePm4();
         for (var flip = 0; flip <= MetalSuperResolution.IdleFramesBeforeRelease; flip++) Flip(pm4, -1, 100 + flip);
         session.Rig.Submit(pm4);
         Assert.False(session.Rig.Host.SuperResolution!.HoldsResources);
-        SubmitFrame(session, null, 3, hudOnly: false);
+        SubmitFrame(session, null, 3);
         Assert.Null(session.Target.Generated[^1]);
         Assert.Equal(1, session.Rig.Host.InterpolationRefusals(MetalInterpolationRefusal.NoUpscale));
-        for (var frame = 4; frame < 6; frame++) SubmitFrame(session, pssr, frame, hudOnly: false);
+        for (var frame = 4; frame < 6; frame++) SubmitFrame(session, pssr, frame);
         Assert.Equal(2, session.Rig.Host.InterpolatedFrames);
+    }
+
+    // Its depth and motion belong to the picture in the other buffer.
+    [Fact]
+    public void AnUpscaleIntoAnotherDisplayBufferIsNotUsedForThisFlip()
+    {
+        using var session = OpenInterpolating(asyncFlip: true, refreshRate: 60);
+        if (session is null) return;
+        session.VideoOut.SecondDisplay = session.Rig.Memory.Allocate(DisplayBytes, 0x10000);
+        uint[][] pssr =
+        [
+            PssrPacket(session, session.Display, withCamera: true),
+            PssrPacket(session, session.VideoOut.SecondDisplay, withCamera: true),
+        ];
+        for (var frame = 0; frame < 4; frame++) SubmitFrame(session, pssr[frame % 2], frame, hud: true, buffer: frame % 2);
+        Assert.Equal([false, false, true, true], session.Target.Generated.Select(bytes => bytes is not null));
+
+        SubmitFrame(session, pssr[1], 4, hud: true, buffer: 0);
+        Assert.Null(session.Target.Generated[^1]);
+        Assert.Equal(1, session.Rig.Host.InterpolationRefusals(MetalInterpolationRefusal.OtherPicture));
+
+        // The next picture has nothing before it to start from, the one after it does.
+        for (var frame = 5; frame < 7; frame++) SubmitFrame(session, pssr[frame % 2], frame, hud: true, buffer: frame % 2);
+        Assert.Equal([false, true], session.Target.Generated.Skip(5).Select(bytes => bytes is not null));
+    }
+
+    [Fact]
+    public void TheFrameAfterABlankFlipIsNotMadeFromTheOneBeforeIt()
+    {
+        using var session = OpenInterpolating(asyncFlip: true, refreshRate: 60);
+        if (session is null) return;
+        session.VideoOut.PresentationPending = true;
+        var pssr = PssrPacket(session, displayBuffer: 0, withCamera: true);
+        for (var frame = 0; frame < 3; frame++) SubmitFrame(session, pssr, frame);
+        var blank = new ScenePm4();
+        RecordedFlip(blank, session.VideoOut.ReserveRecorded(Handle, -2, mode: 1, argument: 100), label: 0);
+        session.Rig.Submit(blank);
+        Assert.Equal(1, session.Rig.Host.BlankFlipsPresented);
+        for (var frame = 3; frame < 5; frame++) SubmitFrame(session, pssr, frame);
+        Assert.Equal([false, false, true, false, false, true], session.Target.Generated.Select(bytes => bytes is not null));
+        Assert.Equal(2, session.Rig.Host.InterpolationRefusals(MetalInterpolationRefusal.FirstFrame));
     }
 
     [Fact]
@@ -109,8 +162,8 @@ public sealed partial class AsyncFlipSceneTests
         using var session = OpenInterpolating(asyncFlip: true, refreshRate: 60);
         if (session is null) return;
         session.Rig.Host.FrameInterpolation = false;
-        var pssr = PssrPacket(session, intoDisplayBuffer: false, withCamera: true);
-        for (var frame = 0; frame < 4; frame++) SubmitFrame(session, pssr, frame, hudOnly: false);
+        var pssr = PssrPacket(session, displayBuffer: 0, withCamera: true);
+        for (var frame = 0; frame < 4; frame++) SubmitFrame(session, pssr, frame);
         Assert.All(session.Target.Generated, Assert.Null);
         Assert.All(Enum.GetValues<MetalInterpolationRefusal>(), refusal => Assert.Equal(0, session.Rig.Host.InterpolationRefusals(refusal)));
     }
@@ -129,24 +182,26 @@ public sealed partial class AsyncFlipSceneTests
         return session;
     }
 
-    // The upscale, then a quad (over the whole buffer, or only a part of it as a HUD would be), then the flip.
-    private static void SubmitFrame(Session session, uint[]? pssr, int frame, bool hudOnly)
+    // The side of the HUD in the top left corner.
+    private const uint Hud = 48;
+
+    // The upscale, then a quad in the frame's own colour (over the whole buffer, or a corner of it as a HUD), then the flip.
+    private static void SubmitFrame(Session session, uint[]? pssr, int frame, bool hud = false, int buffer = 0)
     {
         if (pssr is not null) session.Rig.Submit(pssr);
-        var state = new SceneState(Side, Side).ColorTarget(0, session.Display, Side, Side, format: 10, tileMode: 27);
+        var side = hud ? Hud : Side;
+        var state = new SceneState(side, side).ColorTarget(
+            0, buffer == 0 ? session.Display : session.VideoOut.SecondDisplay, Side, Side, format: 10, tileMode: 27);
         var pm4 = new ScenePm4();
         var (r, g, b) = Shade(frame);
-        if (!hudOnly || frame == 0)
-        {
-            session.Rig.DrawMesh(pm4, state, SceneDraws.Quad(0.5f, r / 255f, g / 255f, b / 255f));
-        }
-
-        Flip(pm4, 0, frame + 1);
+        session.Rig.DrawMesh(pm4, state, SceneDraws.Quad(0.5f, r / 255f, g / 255f, b / 255f));
+        Flip(pm4, buffer, frame + 1);
         session.Rig.Submit(pm4);
     }
 
-    // A grey 64x64 image with depth and no motion, upscaled to the display's size.
-    private static uint[] PssrPacket(Session session, bool intoDisplayBuffer, bool withCamera)
+    // A grey 64x64 image with depth and no motion, upscaled to the display's size: into that display buffer, or with zero
+    // into an image of its own.
+    private static uint[] PssrPacket(Session session, ulong displayBuffer, bool withCamera)
     {
         const uint float32 = 22, float16x2 = 29, unorm8x4 = 56;
         var rig = session.Rig;
@@ -156,8 +211,8 @@ public sealed partial class AsyncFlipSceneTests
         for (var at = 0; at < depth.Length; at += 4) BinaryPrimitives.WriteSingleLittleEndian(depth.AsSpan(at), 0.5f);
         var textures = new uint[SuperResolutionPacket.TextureCount * SuperResolutionPacket.TextureDwords];
         void Slot(SuperResolutionInput input, uint[] words) => words.CopyTo(textures, (int)input * SuperResolutionPacket.TextureDwords);
-        Slot(SuperResolutionInput.OutputColor, intoDisplayBuffer
-            ? Descriptors.Texture(session.Display, unorm8x4, Side, Side, tileMode: 27)
+        Slot(SuperResolutionInput.OutputColor, displayBuffer != 0
+            ? Descriptors.Texture(displayBuffer, unorm8x4, Side, Side, tileMode: 27)
             : Descriptors.Texture(rig.LinearImage(Side, Side, 4, new byte[DisplayBytes]), unorm8x4, Side, Side));
         Slot(SuperResolutionInput.Color, Descriptors.Texture(rig.LinearImage(PssrRender, PssrRender, 4, color), unorm8x4, PssrRender, PssrRender));
         Slot(SuperResolutionInput.MotionVectors, Descriptors.Texture(
