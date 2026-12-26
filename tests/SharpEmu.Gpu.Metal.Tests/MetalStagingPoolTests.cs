@@ -140,15 +140,15 @@ public sealed unsafe class MetalStagingPoolTests(ITestOutputHelper output)
         pool.Trim(1);
         Assert.Equal(2 * MiB, pool.VolatileBytes);
         // It is volatile: asking again (keep current) reports it so. A host short of memory
-        // may have emptied it already, which is what a volatile slab allows.
+        // may have emptied it already, or may until it is lent again, which is what a volatile slab allows.
         var idle = MetalStagingPool.SetPurgeableState(first.Buffer, 1);
         Assert.Contains(idle, new[] { MetalStagingPool.PurgeableVolatile, MetalStagingPool.PurgeableEmpty });
-        var purgedByTheHost = idle == MetalStagingPool.PurgeableEmpty ? 1L : 0L;
 
         // An unpurged volatile slab comes back as itself, one the host emptied is replaced.
         var again = pool.Acquire(2, 1, 2 * MiB);
+        var purgedByTheHost = pool.SlabsPurged;
+        Assert.InRange(purgedByTheHost, idle == MetalStagingPool.PurgeableEmpty ? 1 : 0, 1);
         if (purgedByTheHost == 0) Assert.Equal(first.Buffer, again.Buffer);
-        Assert.Equal(purgedByTheHost, pool.SlabsPurged);
         Assert.Equal(MetalStagingPool.PurgeableNonVolatile, MetalStagingPool.SetPurgeableState(again.Buffer, 1));
 
         // Volatile again, then emptied the way the OS empties it under pressure.
