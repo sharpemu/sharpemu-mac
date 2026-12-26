@@ -237,6 +237,40 @@ public sealed partial class Ps5PkgTests
         });
     }
 
+    // Everything asked for is decoded once, by other threads, and the reads that follow find it.
+    [Fact]
+    public void ReadsOfARangeAskedForAheadDecodeNothing()
+    {
+        WithSource((source, expected) =>
+        {
+            var files = ListFiles(source, source.LookUp(string.Empty), string.Empty).Where(expected.ContainsKey).ToArray();
+            foreach (var file in files)
+            {
+                source.Prefetch(source.LookUp(file), 0, (ulong)expected[file].Length);
+            }
+
+            // Out of range, empty and no file at all: nothing to do.
+            source.Prefetch(source.LookUp(files[0]), ulong.MaxValue, 1);
+            source.Prefetch(source.LookUp(files[0]), 0, 0);
+            source.Prefetch(source.LookUp(string.Empty), 0, 1);
+
+            long decoded = -1;
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                var last = decoded;
+                decoded = source.DecodedBytes;
+                Thread.Sleep(50);
+                return decoded > 0 && decoded == last;
+            }, TimeSpan.FromSeconds(10)));
+            foreach (var file in files)
+            {
+                Assert.Equal(expected[file], ReadAll(source, source.LookUp(file), 0x3000));
+            }
+
+            Assert.Equal(decoded, source.DecodedBytes);
+        }, readAhead: 0);
+    }
+
     [Theory]
     [InlineData(256L << 20, 8)]
     [InlineData(0x10000, 4)]

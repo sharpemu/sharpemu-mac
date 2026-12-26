@@ -22,6 +22,10 @@ public sealed class Ps5PackageSource : IApp0Source
     private const int DefaultReadAhead = 8;
     private const string StatsVariable = "SHARPEMU_PKG_STATS";
 
+    // Blocks asked for ahead of their reads (Prefetch) decode here, in the order they were asked for: few enough threads to
+    // leave the game its cores, and none that a long shader translation can hold.
+    private static readonly HostWorkScheduler Prefetchers = new("SharpEmu package", Math.Clamp(Environment.ProcessorCount / 2, 2, 8));
+
     private readonly Ps5Package _package;
     private readonly Ps5InnerImage _image;
     private readonly List<Node> _nodes = [];
@@ -37,6 +41,7 @@ public sealed class Ps5PackageSource : IApp0Source
     // End offset of the last read of each file, to tell a sequential reader from a random one.
     private readonly ConcurrentDictionary<int, ulong> _cursors = new();
     private int _readAheadInFlight;
+    private int _prefetchInFlight;
     private volatile bool _disposed;
 
     private long _decodedBytes;
@@ -117,6 +122,9 @@ public sealed class Ps5PackageSource : IApp0Source
     }
 
     public string Path { get; }
+
+    // For tests: how much has been decoded so far.
+    internal long DecodedBytes => Interlocked.Read(ref _decodedBytes);
 
     // True for a readable .pkg file with the PS5 ("\x7FFIH") magic.
     public static bool IsPackagePath(string? path)
@@ -323,6 +331,45 @@ public sealed class Ps5PackageSource : IApp0Source
         return count;
     }
 
+    // Starts decoding every block of the range nobody has asked for yet. The caller bounds how much it asks for ahead of its
+    // reads: the blocks wait in the cache, and one that is evicted before its read is decoded twice.
+    public void Prefetch(int file, ulong offset, ulong length)
+    {
+        if (_disposed || length == 0 || !IsFile(file))
+        {
+            return;
+        }
+
+        var node = _nodes[file];
+        if (node.Data is not null || offset >= (ulong)node.Size)
+        {
+            return;
+        }
+
+        var position = node.Logical + (long)offset;
+        var end = position + (long)Math.Min(length, (ulong)node.Size - offset);
+        for (var index = _image.FindBlock(position); index < _image.BlockCount; index++)
+        {
+            var block = _image.GetBlock(index);
+            if (block.Logical >= end)
+            {
+                break;
+            }
+
+            if (block.Compressed == 0)
+            {
+                continue;
+            }
+
+            var entry = Acquire(index, out var owner, out _, countStats: false);
+            if (owner)
+            {
+                Interlocked.Increment(ref _prefetchInFlight);
+                DecodeAhead(entry, Prefetchers, static source => Interlocked.Decrement(ref source._prefetchInFlight));
+            }
+        }
+    }
+
     // Starts decoding the blocks after `index` (up to _readAhead of them, none past the logical
     // `limit`) that nobody has asked for yet. Returns the highest block index handled so far.
     private int ReadAhead(int index, int scheduled, long limit)
@@ -365,7 +412,13 @@ public sealed class Ps5PackageSource : IApp0Source
         }
 
         Interlocked.Increment(ref _readAheadStarted);
-        _ = HostWorkScheduler.Shared.Run(
+        DecodeAhead(entry, HostWorkScheduler.Shared, static source => Interlocked.Decrement(ref source._readAheadInFlight));
+        return true;
+    }
+
+    private void DecodeAhead(CacheEntry entry, HostWorkScheduler scheduler, Action<Ps5PackageSource> done)
+    {
+        _ = scheduler.Run(
             () =>
             {
                 try
@@ -393,10 +446,9 @@ public sealed class Ps5PackageSource : IApp0Source
                 }
                 finally
                 {
-                    Interlocked.Decrement(ref _readAheadInFlight);
+                    done(this);
                 }
             });
-        return true;
     }
 
     // The decoded bytes of a block, from the cache, from a decode another thread is running, or
@@ -506,7 +558,7 @@ public sealed class Ps5PackageSource : IApp0Source
         _disposed = true;
         // Read-ahead workers use the package file; wait for them (bounded) before closing it.
         var deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 5;
-        while (Volatile.Read(ref _readAheadInFlight) > 0 && Stopwatch.GetTimestamp() < deadline)
+        while (Volatile.Read(ref _readAheadInFlight) + Volatile.Read(ref _prefetchInFlight) > 0 && Stopwatch.GetTimestamp() < deadline)
         {
             Thread.Sleep(1);
         }
