@@ -125,6 +125,7 @@ internal sealed partial class MetalRenderHost
         _commandBlocks.NoteWrite(address, end, 0);
         var stored = _memory.TryWrite(address, bytes);
         _commandBlocks.NoteWrite(address, end, 0);
+        NoteHeapHostStore(address, end);
         return stored;
     }
 

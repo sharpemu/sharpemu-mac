@@ -1515,6 +1515,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             {
                 throw Fatal($"An end-of-pipe atomic add cannot update guest memory: address=0x{address:X16}.");
             }
+
+            NoteHeapHostStore(address, address + sizeof(uint));
         }, () => _commandStream?.NotifyGuestMemoryWritten(address, sizeof(uint))),
             probeRange: (address, sizeof(uint))));
     }

@@ -166,6 +166,7 @@ public sealed partial class BindlessHeapSceneTests
         using var rig = CreateRig();
         if (rig is null) return;
         rig.Host.HeapOrderPointsCoveredForTest = covered;
+        rig.Host.HeapCoveredMinBytes = 1;
         var heap = HeldLowRecords(rig, oneCompare: true);
         Assert.True(rig.Host.UsesCommandThread);
         var views = Enumerable.Range(0, submissions).Select(_ => SharedTable(rig, heap)).ToArray();
@@ -188,51 +189,99 @@ public sealed partial class BindlessHeapSceneTests
 
         WriteRecord(rig, heap, 2, 0);
         AssertPass(rig, heap, LowKeys, key => Expected(key switch { 1 => 3, 2 => 0, _ => key }), "written after the compare");
+        // The first use in a frame compares, whatever was compared in the last one.
+        taken = rig.Host.HeapComparesCovered;
+        rig.Enqueue(ReadLow(rig, views[0]));
+        rig.Enqueue(ReadLow(rig, views[1]));
+        AwaitQueued(rig);
+        rig.Host.NoteFlipForCompilingDraws();
+        rig.Drain();
+        Assert.Equal(covered ? 1 : 0, rig.Host.HeapComparesCovered - taken);
         Assert.Equal(0, rig.Host.HeapCompareMissed);
         Assert.Empty(rig.Fatals);
     }
 
-    // Between two queued submissions the stream writes a record, or a dispatch stores over records: the compare made before
-    // that does not stand for the later submission.
+    public enum Between
+    {
+        StreamWrite,
+        HostCopy,
+        ShaderStore,
+        ImageStore,
+    }
+
+    // Between two queued submissions the stream writes a record, the host copies one itself, or a dispatch stores over records,
+    // into a buffer or an image: the compare made before that does not stand for the later submission.
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void AWriteOverTheRecordsBetweenQueuedSubmissionsHasThemComparedAgain(bool fromShader)
+    [InlineData(Between.StreamWrite)]
+    [InlineData(Between.HostCopy)]
+    [InlineData(Between.ShaderStore)]
+    [InlineData(Between.ImageStore)]
+    public void AWriteOverTheRecordsBetweenQueuedSubmissionsHasThemComparedAgain(Between write)
     {
         const int records = 4096, stored = 64;
         using var rig = CreateRig();
         if (rig is null) return;
-        rig.Host.HeapOrderPointsCoveredForTest = true;
-        var heap = HeldLowRecords(rig, oneCompare: true, records);
-        Assert.True(rig.Host.UsesCommandThread);
-        var (before, after) = (SharedTable(rig, heap), SharedTable(rig, heap));
-        var (refused, taken) = (rig.Host.HeapComparesUncoveredByWrite, rig.Host.HeapComparesCovered);
-        rig.Enqueue(ReadLow(rig, before));
-        if (fromShader)
+        var linearViews = MetalLinearWindowView.Enabled;
+        // The image store goes to a texture of the cache's own, which guest memory learns of later.
+        MetalLinearWindowView.Enabled = false;
+        try
         {
-            // Its results land on records nobody reads.
-            rig.Enqueue(ReadLow(rig, SharedTable(rig, heap, heap.Table + stored * RecordBytes)));
-        }
-        else
-        {
+            rig.Host.HeapOrderPointsCoveredForTest = true;
+            var heap = HeldLowRecords(rig, oneCompare: true, records);
+            Assert.True(rig.Host.UsesCommandThread);
+            var (before, after) = (SharedTable(rig, heap), SharedTable(rig, heap));
             var address = heap.Table + 2 * RecordBytes;
-            var stream = new ScenePm4();
-            stream.Packet(ScenePm4.OpWriteData, [1u << 8, (uint)address, (uint)(address >> 32),
-                .. Descriptors.Texture(heap.Textures[0], Rgba8, 1, 1, type: Type2DArray, depthOrLastLayer: 1)]);
-            rig.Enqueue(stream.ToArray());
+            var words = Record(heap, texture: 0);
+            var source = rig.Memory.Upload<uint>(words, 16);
+            var (refused, taken, changed) = (rig.Host.HeapComparesUncoveredByWrite, rig.Host.HeapComparesCovered, rig.Host.HeapRecordsChanged);
+            // A copy as parsed, which the host makes itself when nothing recorded writes the bytes.
+            rig.Host.CommandProcessorWritesAtParse = write == Between.HostCopy;
+            rig.Enqueue(ReadLow(rig, before));
+            rig.Enqueue(write switch
+            {
+                Between.StreamWrite => new ScenePm4()
+                    .Packet(ScenePm4.OpWriteData, [1u << 8, (uint)address, (uint)(address >> 32), .. words]).ToArray(),
+                // DMA_DATA, memory to memory.
+                Between.HostCopy => new ScenePm4()
+                    .Packet(0x50, 0u, (uint)source, (uint)(source >> 32), (uint)address, (uint)(address >> 32), RecordBytes).ToArray(),
+                // The results of both stores land on records nobody reads.
+                Between.ShaderStore => ReadLow(rig, SharedTable(rig, heap, heap.Table + stored * RecordBytes)),
+                _ => rig.Dispatch(new ScenePm4(), StoreTexels,
+                    [.. Descriptors.Texture(heap.Table + stored * RecordBytes, Rgba8, 8, 8), 0], 1, threadsX: 8, threadsY: 8, threadIdComponents: 1).ToArray(),
+            });
+            rig.Enqueue(ReadLow(rig, after));
+            AwaitQueued(rig);
+            rig.Drain();
+            // The written record was seen changed by the compare behind the write. Which of its two textures these dispatches
+            // sample depends on how far the GPU is: its element waits for the command buffers that read it (PublishHeapImage).
+            var written = write is Between.StreamWrite or Between.HostCopy;
+            Assert.Equal(written ? 1 : 0, rig.Host.HeapRecordsChanged - changed);
+            AssertLow(rig, before, key => Expected(key), except: written ? 2 : -1);
+            AssertLow(rig, after, key => Expected(key), except: written ? 2 : -1);
+            Assert.Equal(write != Between.StreamWrite, rig.Host.HeapComparesUncoveredByWrite > refused);
+            // The submission whose shader stores through the heap is itself read under the first one's compare; the one behind
+            // the write never is.
+            Assert.Equal(write == Between.ShaderStore ? 1 : 0, rig.Host.HeapComparesCovered - taken);
+            AssertPass(rig, heap, LowKeys, key => Expected(key == 2 && written ? 0 : key), "once the GPU is done");
+            Assert.Equal(0, rig.Host.HeapCompareMissed);
+            Assert.Empty(rig.Fatals);
         }
-
-        rig.Enqueue(ReadLow(rig, after));
-        AwaitQueued(rig);
-        rig.Drain();
-        AssertLow(rig, before, key => Expected(key));
-        AssertLow(rig, after, key => Expected(key == 2 && !fromShader ? 0 : key));
-        Assert.Equal(fromShader, rig.Host.HeapComparesUncoveredByWrite > refused);
-        // The submission that stores is itself read under the first one's compare; the one behind the write is not.
-        Assert.Equal(fromShader ? 1 : 0, rig.Host.HeapComparesCovered - taken);
-        Assert.Equal(0, rig.Host.HeapCompareMissed);
-        Assert.Empty(rig.Fatals);
+        finally
+        {
+            MetalLinearWindowView.Enabled = linearViews;
+        }
     }
+
+    // One group of 8x8 threads: image[x, y] = s8.
+    private static readonly uint[] StoreTexels =
+    [
+        0x7E080208,                // v_mov_b32_e32 v4, s8
+        0x7E0A0208,                // v_mov_b32_e32 v5, s8
+        0x7E0C0208,                // v_mov_b32_e32 v6, s8
+        0x7E0E0208,                // v_mov_b32_e32 v7, s8
+        0xF0201F08, 0x00000400,    // image_store v[4:7], v[0:1], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+        0xBF810000,                // s_endpgm
+    ];
 
     // Another access to the same table, with results of its own.
     private static Heap SharedTable(SceneRig rig, Heap heap, ulong output = 0)
@@ -255,12 +304,15 @@ public sealed partial class BindlessHeapSceneTests
     private static uint[] ReadLow(SceneRig rig, Heap view) =>
         rig.Dispatch(new ScenePm4(), Program, [Descriptors.Lo(view.Block), Descriptors.Hi(view.Block)], 1, threadsX: Lanes).ToArray();
 
-    private static void AssertLow(SceneRig rig, Heap view, Func<int, float[]> expected)
+    private static void AssertLow(SceneRig rig, Heap view, Func<int, float[]> expected, int except = -1)
     {
         var result = rig.Read<float>(view.Output, Lanes * 4);
         for (var lane = 0; lane < Lanes; lane++)
         {
-            AssertTexel(result.AsSpan(lane * 4, 4).ToArray(), expected(LowKeys[lane]), $"lane {lane} key {LowKeys[lane]}");
+            if (LowKeys[lane] != except)
+            {
+                AssertTexel(result.AsSpan(lane * 4, 4).ToArray(), expected(LowKeys[lane]), $"lane {lane} key {LowKeys[lane]}");
+            }
         }
     }
 

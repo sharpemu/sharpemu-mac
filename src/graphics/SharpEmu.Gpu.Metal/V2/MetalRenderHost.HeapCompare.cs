@@ -69,10 +69,10 @@ internal sealed partial class MetalRenderHost
 
         var rescan = scan.LastAttempt is { } previous && previous.Frame == frame;
         var found = false;
-        scan.ComparedPosition = 0;
+        scan.Compared = default;
         for (var round = 0; round < HeapCompareRounds; round++)
         {
-            var (position, writes) = (HeapQueuedPosition, _gpuWrites.WriteLogVersion);
+            var begun = BeginHeapCompare(scan, region);
             if (!TryFindChangedRecords(scan, region, frame, first: round == 0 && !rescan))
             {
                 HeapComparesApart++;
@@ -81,7 +81,7 @@ internal sealed partial class MetalRenderHost
 
             if (_heapChangedRecords.Count == 0)
             {
-                NoteHeapCompared(scan, position, writes);
+                scan.Compared = begun;
                 break;
             }
 

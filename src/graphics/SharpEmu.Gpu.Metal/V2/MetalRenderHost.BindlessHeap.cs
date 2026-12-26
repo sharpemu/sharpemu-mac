@@ -570,7 +570,7 @@ internal sealed partial class MetalRenderHost
 
             if (scanned && !moved)
             {
-                TakeCoveredOrderPoints(region, entries);
+                TakeCoveredOrderPoints(region, entries, frame);
             }
 
             var stale = HeapEpochEnabled && entries.ValidatedEpoch != _heapMemoryEpoch;
