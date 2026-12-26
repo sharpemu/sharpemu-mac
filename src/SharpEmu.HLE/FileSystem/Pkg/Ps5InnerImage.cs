@@ -347,7 +347,7 @@ internal sealed class Ps5InnerImage
         // Decodes one block into `destination` (exactly the block's uncompressed size); a sparse
         // block reads as zeros. It leaves the CopyTo state alone, so a caller with its own block
         // cache can decode on any thread with that thread's reader.
-        internal void DecodeBlock(int index, byte[] destination)
+        internal void DecodeBlock(int index, Span<byte> destination)
         {
             var block = _owner._blocks[index];
             if (destination.Length != block.Uncompressed)
@@ -357,7 +357,7 @@ internal sealed class Ps5InnerImage
 
             if (block.Compressed == 0)
             {
-                Array.Clear(destination);
+                destination.Clear();
                 return;
             }
 
