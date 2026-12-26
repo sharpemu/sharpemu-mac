@@ -635,6 +635,8 @@ internal sealed partial class MetalRenderHost
             {
                 switch (Volatile.Read(ref candidate.Status))
                 {
+                    case BufferWordVariantReady when SharpEmu.HLE.Diagnostics.LiveSwitches.BufferWordVariants.Value == 0:
+                        break;
                     case BufferWordVariantReady:
                         tally.Variant++;
                         return candidate.State;
