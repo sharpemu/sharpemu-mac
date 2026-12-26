@@ -290,7 +290,9 @@ public sealed partial class ShaderResourcePlan
             ImageNormalizationVersion = imageNormalizationVersion,
         };
         plan.DeviceRecordCounts = (deviceRecordCounts ?? DeviceRecordCountPlan.Enabled) ? DeviceRecordCountPlan.Create(graph, stage) : null;
-        var reads = ResourceTableReadPlanner.Plan(graph, stage, hash, scalarDataOnDevice ?? ScalarDataReadPolicy.Enabled, plan.DeviceRecordCounts);
+        plan.DeviceBindings = DeviceBindingPlan.Create(graph, stage, hash, plan.DeviceRecordCounts);
+        var reads = ResourceTableReadPlanner.Plan(graph, stage, hash, scalarDataOnDevice ?? ScalarDataReadPolicy.Enabled, plan.DeviceRecordCounts,
+            plan.DeviceBindings);
         var memo = new Dictionary<ScalarValue, ScalarValue>();
         ScalarValue Rewrite(ScalarValue value) => graph.Substitute(value, reads.Replacements, memo);
         ScalarValue RewriteRead(ScalarValue read)
@@ -460,6 +462,7 @@ public sealed partial class ShaderResourcePlan
 
         plan.WrittenRangeSlotByHandle = writtenSlots;
         plan.DeviceDataSlots = plan.FindDeviceDataSlots();
+        plan.DeviceBindingCandidates = DeviceBindingPlan.FindCandidates(plan);
         plan.StableImageBindings = stableImageLimits.Fits(plan);
         plan.ImageLimits = stableImageLimits;
         plan.FixedDenseStorageTables = stableImageLimits.FitsDenseStorageTables(plan);
@@ -565,6 +568,10 @@ public sealed partial class ShaderResourcePlan
     /// </summary>
     public const int RuntimeStoreFormatInstructions = 4096;
     public DeviceRecordCountPlan? DeviceRecordCounts { get; private set; }
+
+    // The buffers the shader reads through V#s whose words another GPU program writes, and those it could.
+    public DeviceBindingPlan? DeviceBindings { get; private set; }
+    public DeviceBindingPlan.Candidates? DeviceBindingCandidates { get; private set; }
 
     // Planned after tracking; optional, and never a reason for the plan to fail.
     public IReadOnlyList<DeviceAddressRangePlan> DeviceAddressRanges { get; private set; } = [];

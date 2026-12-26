@@ -15,6 +15,7 @@ public sealed class ResourceTableReadPlanner
     private readonly ulong _hash;
     private readonly bool _scalarDataOnDevice;
     private readonly DeviceRecordCountPlan? _deviceRecordCounts;
+    private readonly DeviceBindingPlan? _deviceBindings;
     private readonly List<ResourceTableRead> _reads = [];
     private readonly List<ScalarValue> _dynamicReads = [];
     private readonly HashSet<ScalarValue> _dynamicReadSet = [];
@@ -26,12 +27,13 @@ public sealed class ResourceTableReadPlanner
     private readonly Dictionary<ScalarValue, ScalarValue> _replacements = [];
 
     private ResourceTableReadPlanner(ScalarValueGraph graph, ShaderStage stage, ulong hash, bool scalarDataOnDevice,
-        DeviceRecordCountPlan? deviceRecordCounts)
+        DeviceRecordCountPlan? deviceRecordCounts, DeviceBindingPlan? deviceBindings)
     {
         _graph = graph;
         _stage = stage;
         _hash = hash;
         _deviceRecordCounts = deviceRecordCounts;
+        _deviceBindings = deviceBindings;
         _scalarDataOnDevice = scalarDataOnDevice && stage == ShaderStage.Compute && graph.CallArgumentRegisters == 0 &&
             !Gen5ShaderCallLinker.IsLinked(graph.Program) &&
             !graph.Program.Instructions.Any(instruction => instruction.Opcode is "SSetpcB64" or "SSwappcB64" or "SRfeB64");
@@ -45,8 +47,8 @@ public sealed class ResourceTableReadPlanner
         int DataSlotStart);
 
     public static Result Plan(ScalarValueGraph graph, ShaderStage stage, ulong hash, bool scalarDataOnDevice = false,
-        DeviceRecordCountPlan? deviceRecordCounts = null) =>
-        new ResourceTableReadPlanner(graph, stage, hash, scalarDataOnDevice, deviceRecordCounts).Run();
+        DeviceRecordCountPlan? deviceRecordCounts = null, DeviceBindingPlan? deviceBindings = null) =>
+        new ResourceTableReadPlanner(graph, stage, hash, scalarDataOnDevice, deviceRecordCounts, deviceBindings).Run();
 
     private Result Run()
     {
@@ -65,9 +67,11 @@ public sealed class ResourceTableReadPlanner
             }
         }
 
-        foreach (var access in _graph.Accesses)
+        for (var index = 0; index < _graph.Accesses.Length; index++)
         {
-            if (access?.Handle is { } handle)
+            var access = _graph.Accesses[index];
+            // The shader takes a learned V# from its registers: the host needs none of its words.
+            if (access?.Handle is { } handle && _deviceBindings?.Contains(index) != true)
             {
                 for (var component = 0; component < handle.Operands.Length; component++)
                 {
@@ -203,7 +207,8 @@ public sealed class ResourceTableReadPlanner
         }
 
         _visiting.RemoveAt(_visiting.Count - 1);
-        if (!IsRawRead(value))
+        // A word of a learned V# stays a load of the shader, also where a V# the shader assembles from lanes depends on it.
+        if (!IsRawRead(value) || _deviceBindings?.Loads(value.MemoryIndex) == true)
         {
             return;
         }

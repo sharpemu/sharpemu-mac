@@ -1354,10 +1354,11 @@ public static partial class ResourceMaterializer
         plan.IndirectImages.Count == 0 && plan.BufferCandidateTables.Count == 0 && plan.HeapRecordSources.Count == 0 &&
         !ExtendsPlannedRanges(plan) && plan.MaterializationProgram is not null;
 
-    // DeviceAddressRangePlanner.Evaluate adds the ranges of the shader function buffers and of the device record counts
+    // DeviceAddressRangePlanner.Evaluate adds the ranges of the shader function buffers, of the device record counts and of
+    // the V#s left to the shader
     // after the planned ones; a materialization program evaluates the planned ranges only.
     private static bool ExtendsPlannedRanges(ShaderResourcePlan plan) =>
-        plan.Graph.Program.FunctionBufferAccesses.Count != 0 || plan.DeviceRecordCounts is not null;
+        plan.Graph.Program.FunctionBufferAccesses.Count != 0 || plan.DeviceRecordCounts is not null || plan.DeviceBindings is not null;
 
     // Materializes every draw from the plan's program: no cached snapshot to prove. The
     // specialization is a function of descriptor words only, so equal words reuse it.

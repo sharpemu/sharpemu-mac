@@ -1324,6 +1324,13 @@ public sealed partial class ResourceTracker
             return;
         }
 
+        if (_plan.DeviceBindings?.Contains(index) == true)
+        {
+            memory.DeviceDescriptor = true;
+            NoteDeviceAddresses(memory);
+            return;
+        }
+
         if (access is null)
         {
             if (HasIndirectPcTransferBefore(memory.Pc))

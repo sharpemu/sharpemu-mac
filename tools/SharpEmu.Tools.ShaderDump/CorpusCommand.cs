@@ -110,6 +110,23 @@ internal static partial class CorpusCommand
                     pairedOptions.PrimitiveShader is { AmplifiedVerticesOut: > 0 } ? pixelShader.InputLocationMask : null;
             }
 
+            // SHARPEMU_CORPUS_LEARN_BINDINGS=1: only the programs whose buffer words a run could learn (DeviceBindingPlan),
+            // translated with those words left to the shader.
+            if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_LEARN_BINDINGS") == "1")
+            {
+                if (!ShaderCorpus.TryLearnBindings(record, out record, out var words, out error))
+                {
+                    return false;
+                }
+
+                if (words is null)
+                {
+                    return true;
+                }
+
+                Console.WriteLine($"{Path.GetFileNameWithoutExtension(file)} words {words}");
+            }
+
             if (!ShaderCorpus.TryBuildRequest(record, out var request, out error))
             {
                 return false;

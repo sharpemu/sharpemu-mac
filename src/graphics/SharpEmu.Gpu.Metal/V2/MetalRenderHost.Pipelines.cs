@@ -2819,11 +2819,18 @@ internal sealed partial class MetalRenderHost
     public Func<ulong, bool>? DataWritePending =>
         MetalV2Diagnostics.DataLoadsOnDevice ? _dataWritePending ??= IsDataWordPending : null;
 
+    private Func<ulong, bool>? _bindingWritePending;
+
+    public Func<ulong, bool>? BindingWritePending =>
+        MetalV2Diagnostics.DataLoadsOnDevice ? _bindingWritePending ??= address => IsWordPending(address, unbounded: true) : null;
+
+    private bool IsDataWordPending(ulong address) => IsWordPending(address, unbounded: false);
+
     // The program resolve thread asks as well as the worker: there the snapshot query reads the
     // records without retiring any (PendingSerial retires, which a second thread doing corrupted
     // the bucket dictionary - an IndexOutOfRangeException in Note on the worker, in split runs),
-    // and a read the worker raced teaches nothing, as an unbounded store does.
-    private bool IsDataWordPending(ulong address)
+    // and a read the worker raced teaches nothing, as an unbounded store does (unless the caller asks for those too).
+    private bool IsWordPending(ulong address, bool unbounded)
     {
         if (!_gpuWrites.MayCover(address, sizeof(uint)))
         {
@@ -2836,11 +2843,11 @@ internal sealed partial class MetalRenderHost
         if (_relay.IsGpuQueueThread)
         {
             var serial = _gpuWrites.PendingSerial(address, sizeof(uint), CompletedSerial);
-            return serial != 0 && _gpuWrites.LastMatch.Origin != MetalGpuWriteOrigin.Unbounded &&
+            return serial != 0 && (unbounded || _gpuWrites.LastMatch.Origin != MetalGpuWriteOrigin.Unbounded) &&
                 !IsAwaitedWrite(address, serial, worker: true) && !IsCapturedCopyWord(address);
         }
 
-        return _gpuWrites.TryPendingSerialSnapshot(address, sizeof(uint), SignaledSerial(), out var pending, includeUnbounded: false) &&
+        return _gpuWrites.TryPendingSerialSnapshot(address, sizeof(uint), SignaledSerial(), out var pending, includeUnbounded: unbounded) &&
             pending != 0 && !IsAwaitedWrite(address, pending, worker: false) && !IsCapturedCopyWordConcurrent(address);
     }
 

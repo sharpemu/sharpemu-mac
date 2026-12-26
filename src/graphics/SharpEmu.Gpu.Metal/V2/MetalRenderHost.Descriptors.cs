@@ -1694,6 +1694,12 @@ internal sealed partial class MetalRenderHost
                 // Nothing evaluated this handle, so the store's destination is unknown, and
                 // so is what it reads: every copy still owed lands first.
                 OrderDeviceRange(stage, 0, ulong.MaxValue);
+                if (range.Base != 0 && DeviceRangeIsMapped(range.Base))
+                {
+                    // Where a V# with a record count the GPU writes begins is known (DeviceBindingPlan).
+                    NameDeviceAddressRangeReach(range.Base, range.Size);
+                }
+
                 if (range.Written && handleCount >= 0 && range.Handle >= (uint)handleCount)
                 {
                     unplannedTable = true;

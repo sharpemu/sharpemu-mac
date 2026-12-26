@@ -118,6 +118,13 @@ public static class DeviceAddressRangePlanner
                 continue;
             }
 
+            // Its V#'s words are left to the shader, so no table may read them here: a store to a place nobody evaluated.
+            if (plan.DeviceBindings?.Contains(index) == true)
+            {
+                unplanned = true;
+                continue;
+            }
+
             string? reason = null;
             if (plan.Accesses[index]?.Handle is not { Kind: ScalarValueKind.BufferHandle, Operands.Length: 4 } handle ||
                 !TryPlanDescriptorTable(plan, handle, out var table, out reason))
@@ -1336,7 +1343,8 @@ public static class DeviceAddressRangePlanner
         var ranges = CompiledDeviceAddressRanges.Configured == CompiledDeviceAddressRanges.Mode.Off
             ? EvaluateInterpreted(plan, inputs)
             : CompiledDeviceAddressRanges.Serve(plan, inputs);
-        return plan.DeviceRecordCounts?.Append(plan, inputs, ranges) ?? ranges;
+        ranges = plan.DeviceRecordCounts?.Append(plan, inputs, ranges) ?? ranges;
+        return plan.DeviceBindings?.Append(plan, inputs, ranges) ?? ranges;
     }
 
     // One evaluator for every range and then the function V#s; the reference of CompiledDeviceAddressRanges.

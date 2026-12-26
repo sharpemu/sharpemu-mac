@@ -3751,6 +3751,7 @@ internal sealed partial class MetalRenderHost :
             .Append(TakeWordLineCounters())
             .Append(TakeLevelReadCounters())
             .Append(SharpEmu.ShaderCompiler.Resources.DeviceRecordCountPlan.TakeCounters())
+            .Append(SharpEmu.ShaderCompiler.Resources.DeviceBindingPlan.TakeCounters())
             .Append(TakeResidentCompareCounters())
             .Append(" poll_flushes=").Append(TakePollFlushes())
             .Append(" transient_commits=").Append(TakeTransientCommits())

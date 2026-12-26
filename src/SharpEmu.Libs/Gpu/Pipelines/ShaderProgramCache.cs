@@ -726,6 +726,7 @@ internal sealed partial class ShaderProgramCache
         _compareGuestWords = host.ComparesGuestWords ? CompareGuestWords : null;
         _readsSuperseded = host.ComparesGuestWords ? host.ConcurrentReadsSuperseded : null;
         _dataWritePending = host.DataWritePending;
+        _bindingWritePending = host.BindingWritePending;
         _functions = new ShaderFunctionCache(_readResidentGuestBytes);
     }
 
@@ -780,6 +781,7 @@ internal sealed partial class ShaderProgramCache
         !TracesLookups && _host.TryCompareGuestWords(addresses, lengths, recorded);
 
     private readonly Func<ulong, bool>? _dataWritePending;
+    private readonly Func<ulong, bool>? _bindingWritePending;
     private ResourceRuntimeInputs? _inputs;
     // The shader the reused inputs' image-candidate trace attributes candidates to.
     private ulong _materializingHash;
@@ -1125,6 +1127,7 @@ internal sealed partial class ShaderProgramCache
             _host.BeginGuestWordReads();
             try
             {
+                if (_bindingWritePending is not null) DeviceBindingPlan.LearnPending(plan, inputs, _bindingWritePending);
                 materialized = ResourceMaterializer.MaterializeFast(plan, inputs, ref snapshot, ref specialization, out _);
                 outcome = ResourceMaterializer.LastFastOutcome;
             }
@@ -1532,6 +1535,7 @@ internal sealed partial class ShaderProgramCache
                 _host.BeginGuestWordReads();
                 try
                 {
+                    if (_bindingWritePending is not null) DeviceBindingPlan.LearnPending(materializedPlan, inputs, _bindingWritePending);
                     if (captureIndirectImageFailure is null && ResourceMaterializer.CanMaterializeFast(materializedPlan))
                     {
                         materialized = ResourceMaterializer.MaterializeFast(materializedPlan, inputs, ref snapshot, ref specialization, out materializationFailure);
@@ -3985,6 +3989,24 @@ internal sealed partial class ShaderProgramCache
 
         // The plan's image binding policy (StableImageBindings): ApplyTo refuses a specialization of the other one.
         specialization = ResourceSpecialization.Default(plan!.Info, plan.StableImageBindings);
+        return true;
+    }
+
+    /// <summary>
+    /// The record as a run would plan it after a wait for one of its buffer words (DeviceBindingPlan), with what was learned in
+    /// <paramref name="words"/>; null words when the program has none to learn.
+    /// </summary>
+    internal static bool TryLearnBindings(ShaderCorpusRecord record, out ShaderCorpusRecord learned, out string? words, out string error)
+    {
+        learned = record;
+        words = null;
+        if (!TryPlan(record, out var plan, out error)) return false;
+        if (plan!.DeviceBindingCandidates is not { } candidates) return true;
+        DeviceDataLoads.Learn(plan.Hash, [.. candidates.Words.SelectMany(static word => word.MemoryIndices)]);
+        if (!TryPlan(record, out var replanned, out error)) return false;
+        learned = record with { Specialization = ResourceSpecialization.Default(replanned!.Info, replanned.StableImageBindings) };
+        words = $"{string.Join(" ", candidates.Words.Select(static word => $"+0x{word.Offset:X}"))}: {replanned.DeviceBindings?.Count ?? 0} accesses left to the shader, " +
+            $"{plan.TableReads.Count} -> {replanned.TableReads.Count} words with the host, {replanned.DeviceBindingCandidates?.Words.Count ?? 0} still to learn";
         return true;
     }
 
