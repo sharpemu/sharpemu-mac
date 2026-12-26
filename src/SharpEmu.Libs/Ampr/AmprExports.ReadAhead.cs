@@ -186,7 +186,9 @@ public static partial class AmprExports
     // SHARPEMU_APR_STATS=1: every five seconds with work, for each priority: the buffers submitted, done and still waiting,
     // how long they waited for their turn, how long the worker ran (5,000 ms of 5,000: the reads are what the game waits
     // for) and how much of that it was parked on a wait, and its reads with their bytes, their time, and the part of it the
-    // file took (the rest is the write to guest memory).
+    // file took (the rest is the write to guest memory). Then the buffers that ended at a failed command, the reads held for
+    // an earlier mapping change of their pages, and the mapping changes held for an earlier read of the pages they take
+    // (SubmissionOrder), with the time they were held.
     private static class AprStatistics
     {
         public static readonly bool Enabled = Environment.GetEnvironmentVariable("SHARPEMU_APR_STATS") == "1";
@@ -201,6 +203,7 @@ public static partial class AmprExports
         private static readonly long[] Outstanding = new long[AprPriorityCount];
         private static long _windowStart = Stopwatch.GetTimestamp();
         [ThreadStatic] private static int _priority;
+        private static long _failed, _readsHeld, _readHeldTicks, _changesHeld, _changeHeldTicks;
 
         public static void Submitted(int priority, int pending)
         {
@@ -246,6 +249,22 @@ public static partial class AmprExports
             if (report is not null) Console.Error.WriteLine(report);
         }
 
+        public static void Failed()
+        {
+            if (!Enabled) return;
+            lock (Gate) _failed++;
+        }
+
+        public static void Held(bool change, long ticks)
+        {
+            if (!Enabled) return;
+            lock (Gate)
+            {
+                (change ? ref _changesHeld : ref _readsHeld)++;
+                (change ? ref _changeHeldTicks : ref _readHeldTicks) += ticks;
+            }
+        }
+
         public static void Parked(long ticks)
         {
             lock (Gate) ByPriority[_priority].ParkedTicks += ticks;
@@ -286,6 +305,10 @@ public static partial class AmprExports
                 c = default;
             }
 
+            text.Append(CultureInfo.InvariantCulture,
+                $" failed={_failed} reads_held={_readsHeld} read_held_ms={Ms(_readHeldTicks):F0}" +
+                $" changes_held={_changesHeld} change_held_ms={Ms(_changeHeldTicks):F0}");
+            _failed = _readsHeld = _readHeldTicks = _changesHeld = _changeHeldTicks = 0;
             _windowStart = now;
             return text.ToString();
         }

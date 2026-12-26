@@ -119,6 +119,36 @@ public sealed class AprSessionLifetimeTests
         }
     }
 
+    // The reads a stopped session never ran must not hold a later mapping change of their pages, nor its queues stay known.
+    [Fact]
+    public void StopTakesTheReadsItNeverRanOutOfTheMappingOrder()
+    {
+        var before = AmprExports.SubmissionOrderCountsForTests;
+        var memory = new ObservedMemory();
+        var ctx = new CpuContext(memory, Generation.Gen5);
+        using (var session = AmprExports.BeginRuntimeSession(memory))
+        {
+            var manager = new ModuleManager();
+            manager.RegisterExports(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5));
+            var waiting = BuildBuffer(ctx, 0x400);
+            ctx[CpuRegister.Rdi] = waiting;
+            ctx[CpuRegister.Rsi] = Gate;
+            ctx[CpuRegister.Rdx] = 7;
+            ctx[CpuRegister.Rcx] = 0;
+            ctx[CpuRegister.R8] = 0;
+            Assert.Equal(OrbisGen2Result.ORBIS_GEN2_OK, manager.Dispatch("V7GQTEeUfhw", ctx));
+            Assert.Equal(0, Submit(ctx, waiting));
+            Assert.True(memory.Entered.Wait(TimeSpan.FromSeconds(5)));
+            var read = BuildReadBuffer(ctx, "never-opened.bin", 0x100);
+            Assert.Equal(0, Submit(ctx, read));
+            Assert.Equal((before.Pending + 1, before.Queues + 1), AmprExports.SubmissionOrderCountsForTests);
+
+            Assert.True(Task.Run(session.Dispose).Wait(TimeSpan.FromSeconds(5)));
+        }
+
+        Assert.Equal(before, AmprExports.SubmissionOrderCountsForTests);
+    }
+
     [Fact]
     public void CacheEvictionDoesNotCloseAFileWithAnActiveReadLease()
     {

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.DsTrace;
 using System.Buffers.Binary;
 using System.Diagnostics;
@@ -50,6 +51,8 @@ public static partial class AmprExports
         public readonly Queue<AprSubmission> Pending = new();
         public readonly AprReadAhead ReadAhead = new();
         public SharpEmu.HLE.Host.HostHelperThread? Thread;
+        // Its place among the queues of the submission order, from its first ordered submission on. Guarded by _aprGate.
+        public QueueOrder? Order;
     }
 
     private static readonly object _aprGate = new();
@@ -79,8 +82,11 @@ public static partial class AmprExports
                         {
                             pending.ExecutionResult = AprStoppedResult;
                             pending.Done = true;
+                            // It never runs: a mapping change that waits for its reads goes on.
+                            SubmissionOrder.Complete(pending.Captured.Ordered);
                         }
                     }
+                    SubmissionOrder.LookAgain();
                     Monitor.PulseAll(_aprGate);
                     while (ActiveProducers != 0) Monitor.Wait(_aprGate);
                 }
@@ -90,6 +96,7 @@ public static partial class AmprExports
                 }
                 lock (_aprGate)
                 {
+                    foreach (var worker in Workers) SubmissionOrder.Unregister(worker.Order);
                     foreach (var id in _aprSubmissions.Where(pair => ReferenceEquals(pair.Value.Session, this))
                                  .Select(pair => pair.Key).ToArray())
                         _aprSubmissions.Remove(id);
@@ -228,7 +235,16 @@ public static partial class AmprExports
                     _aprSubmissions[submissionId] = submission;
                 }
 
-                worker = session.Workers[(int)Math.Min(priority, AprPriorityCount - 1)];
+                var level = (int)Math.Min(priority, AprPriorityCount - 1);
+                worker = session.Workers[level];
+                // In the same order as the mapping engine's buffers (SubmissionOrder): a read waits its turn here for seconds
+                // behind a slow disk, and a change that takes its pages meanwhile must not pass it.
+                if (LiveSwitches.AprMappingOrder.Value != 0)
+                {
+                    worker.Order ??= SubmissionOrder.Register($"SharpEmu apr p{level}");
+                    captured!.Ordered = SubmissionOrder.Admit(ctx.Memory, captured, worker.Order, resultAddress);
+                }
+
                 worker.Pending.Enqueue(submission);
                 submission.LastRead = worker.ReadAhead.Queue(submission.Captured);
                 AprStatistics.Submitted((int)Math.Min(priority, AprPriorityCount - 1), worker.Pending.Count);
@@ -295,6 +311,12 @@ public static partial class AmprExports
         if (!submission.Session.Stopping && submission.ResultAddress != 0)
         {
             _ = TryWriteAprResult(submission.Memory, submission.ResultAddress, executionResult, errorOffset);
+        }
+
+        SubmissionOrder.Complete(submission.Captured.Ordered);
+        if (!submission.Session.Stopping)
+        {
+            ReportAprFailure(submission.Captured, executionResult, errorOffset);
         }
 
         lock (_aprGate)

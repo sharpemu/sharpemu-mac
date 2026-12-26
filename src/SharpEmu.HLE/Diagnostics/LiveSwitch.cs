@@ -444,6 +444,11 @@ public static class LiveSwitches
         ParseFlagEnvironment("SHARPEMU_PKG_HALF_BLOCKS", Environment.GetEnvironmentVariable("SHARPEMU_PKG_HALF_BLOCKS")),
         ParseFlag, static value => value != 0 ? "1" : "0"));
 
+    // The kernel APR queues take their place in the order of the mapping engine's buffers (AmprExports.SubmissionOrder).
+    public static readonly LiveSwitch AprMappingOrder = Add(new LiveSwitch("SHARPEMU_APR_MAPPING_ORDER", LiveOwner.Immediate, "0|1",
+        ParseFlagEnvironment("SHARPEMU_APR_MAPPING_ORDER", Environment.GetEnvironmentVariable("SHARPEMU_APR_MAPPING_ORDER")),
+        ParseFlag, static value => value != 0 ? "1" : "0"));
+
     /// <summary>The delay probe's sites (<see cref="DiagDelay"/>), named delay.&lt;site&gt;; values in microseconds.</summary>
     public static readonly LiveSwitch[] Delays = CreateDelays();
 

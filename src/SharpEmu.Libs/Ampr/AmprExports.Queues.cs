@@ -55,7 +55,7 @@ public static partial class AmprExports
             completionResult);
         if (submission.CompletedInline && engine == AmprEngine.Apr)
         {
-            ReportAprFailure(commandBuffer, submission.ExecutionResult, submission.ErrorOffset);
+            ReportAprFailure(captured, submission.ExecutionResult, submission.ErrorOffset);
         }
 
         if (_traceAmpr)
@@ -68,20 +68,40 @@ public static partial class AmprExports
 
     // A failed read stops its buffer before the address writes that report completion, so the title waits for the
     // request forever; say so once in a while.
-    private static void ReportAprFailure(ulong commandBuffer, int executionResult, uint errorOffset)
+    private static void ReportAprFailure(CapturedCommands commands, int executionResult, uint errorOffset)
     {
         if (executionResult == (int)OrbisGen2Result.ORBIS_GEN2_OK)
         {
             return;
         }
 
+        AprStatistics.Failed();
         var count = Interlocked.Increment(ref _aprFailureReports);
         if (count <= 32 || (count & 0x3FF) == 0)
         {
             Console.Error.WriteLine(
-                $"[LOADER][ERROR] ampr.apr command failed: buffer=0x{commandBuffer:X16} offset=0x{errorOffset:X} " +
-                $"result=0x{executionResult:X8} count={count}");
+                $"[LOADER][ERROR] ampr.apr command failed: buffer=0x{commands.CommandBuffer:X16} offset=0x{errorOffset:X} " +
+                $"result=0x{executionResult:X8} count={count}{FailedCommand(commands, errorOffset)}");
         }
+    }
+
+    /// <summary>The APR buffers that ended at a failed command so far.</summary>
+    internal static int AprFailures => Volatile.Read(ref _aprFailureReports);
+
+    // Which command failed, and how many after it never ran: what the title waits for.
+    private static string FailedCommand(CapturedCommands commands, uint errorOffset)
+    {
+        for (var i = 0; i < commands.Order.Length; i++)
+        {
+            var (offset, kind, index) = commands.Order[i];
+            if (unchecked((uint)offset) != errorOffset) continue;
+            var left = $" kind={kind} dropped_after={commands.Order.Length - 1 - i}";
+            if (kind != 0) return left;
+            var read = commands.ReadCommands[index];
+            return $"{left} read file=0x{read.FileId:X8} at=0x{read.FileOffset:X} to=0x{read.Destination:X}+0x{read.Size:X}";
+        }
+
+        return "";
     }
 
     // With SHARPEMU_LOG_AMPR=1, once a second: the buffers submitted and how many ran on the submitting thread, the
@@ -355,7 +375,7 @@ public static partial class AmprExports
 
                 if (engine == AmprEngine.Apr)
                 {
-                    ReportAprFailure(run.Commands.CommandBuffer, executionResult, errorOffset);
+                    ReportAprFailure(run.Commands, executionResult, errorOffset);
                 }
 
                 // The completion's result is a pending write of the buffer until it is written.
@@ -440,6 +460,32 @@ public static partial class AmprExports
                 var queue = new QueueOrder(name);
                 _queues.Add(queue);
                 return queue;
+            }
+        }
+
+        /// <summary>The queue ended with its session: nothing of it is waited for any more.</summary>
+        public static void Unregister(QueueOrder? queue)
+        {
+            if (queue is null) return;
+            lock (_gate)
+            {
+                _queues.Remove(queue);
+                Monitor.PulseAll(_gate);
+            }
+        }
+
+        /// <summary>Held commands look again now, not only at the end of their floor period.</summary>
+        public static void LookAgain()
+        {
+            lock (_gate) Monitor.PulseAll(_gate);
+        }
+
+        /// <summary>Tests: the unfinished buffers in the order, and the queues it knows.</summary>
+        public static (int Pending, int Queues) Counts
+        {
+            get
+            {
+                lock (_gate) return (_pending.Count, _queues.Count);
             }
         }
 
@@ -533,6 +579,8 @@ public static partial class AmprExports
                     var presumedSince = 0L;
                     while (hold != Hold.None)
                     {
+                        // The session of this queue ends: its thread is joined before the guest's memory goes away.
+                        if (AprExecutionStopping) return;
                         var now = Stopwatch.GetTimestamp();
                         presumedSince = hold == Hold.Visible ? 0 : presumedSince == 0 ? now : presumedSince;
                         var left = hold == Hold.Visible ? FloorTicks : FloorTicks - (now - presumedSince);
@@ -784,6 +832,8 @@ public static partial class AmprExports
 
         public static ulong End(ulong address, ulong size) => size > ulong.MaxValue - address ? ulong.MaxValue : address + size;
     }
+
+    internal static (int Pending, int Queues) SubmissionOrderCountsForTests => SubmissionOrder.Counts;
 
     // The record of the result a submission writes when its buffer ends: after every command.
     private const int ResultRecord = int.MaxValue;

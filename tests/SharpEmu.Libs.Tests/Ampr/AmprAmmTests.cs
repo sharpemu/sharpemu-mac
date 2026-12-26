@@ -1580,6 +1580,105 @@ public sealed class AmprAmmTests
         Assert.True(SpinWait.SpinUntil(() => !amm.TryRead(prt, out _), ReadBuffers.Timeout), "the unmap never ran");
     }
 
+    // The kernel entries have queues of their own (AmprExports.Submission): the reads a title submits there take the same
+    // place in the order.
+    [AmmTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnUnmapWaitsForAReadQueuedByTheKernelEntryBeforeIt(bool submitsWithId)
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        using var reads = new ReadBuffers(amm, asyncReads: true);
+        amm.Give(0x40_0000, auto: true);
+        var prt = AreaStart + 0x700_0000;
+        amm.Record(c => c.MapAsPrt(prt, 0x10 * Page));
+        amm.Record(c => c.AllocatePaForPrt(prt, 0x10 * Page, 0, CpuReadWrite));
+        amm.Submit();
+        var file = reads.File("first.bin", [1, 2, 3, 4, 5, 6, 7, 8]);
+        var result = reads.Status + 0x40;
+        amm.Write(result, ulong.MaxValue);
+        reads.SubmitWithResult(0, 1, reads.Status + 0x80, reads.Wait(reads.Label, 1));
+        if (submitsWithId)
+        {
+            reads.SubmitWithResult(1, 1, result, reads.Read(file, prt, 8), reads.Write(reads.Status, 2));
+        }
+        else
+        {
+            reads.SubmitToKernel(1, 1, reads.Read(file, prt, 8), reads.Write(reads.Status, 2));
+        }
+
+        amm.Record(c => c.UnmapToPrt(prt, 0x10 * Page));
+        var unmap = reads.Track(amm.SubmitRaw(amm.Context));
+
+        Assert.True(amm.TryRead(prt, out _), "the unmap ran before the read submitted ahead of it");
+        amm.Write(reads.Label, 1);
+        Assert.True(SpinWait.SpinUntil(() => amm.Read(reads.Status) == 2, ReadBuffers.Timeout), "the read failed");
+        Assert.True(unmap.Wait(ReadBuffers.Timeout), "the unmap never ran");
+        Assert.Equal(0, unmap.ExecutionResult);
+        Assert.False(amm.TryRead(prt, out _));
+        if (submitsWithId) Assert.Equal(0UL, amm.Read(result));
+    }
+
+    [AmmFact]
+    public void AReadQueuedByTheKernelEntryWaitsForAMappingChangeSubmittedBeforeIt()
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        using var reads = new ReadBuffers(amm, asyncReads: true);
+        amm.Give(0x40_0000, auto: true);
+        var prt = AreaStart + 0x740_0000;
+        amm.Record(c => c.MapAsPrt(prt, 0x10 * Page));
+        amm.Record(c => c.AllocatePaForPrt(prt, 0x10 * Page, 0, CpuReadWrite));
+        amm.Submit();
+        var first = reads.File("first.bin", [1, 2, 3, 4, 5, 6, 7, 8]);
+        var second = reads.File("second.bin", [9, 9, 9, 9, 9, 9, 9, 9]);
+        reads.SubmitToKernel(0, 1, reads.Wait(reads.Label, 1));
+        reads.SubmitToKernel(1, 1, reads.Read(first, prt, 8), reads.Write(reads.Status, 2));
+        amm.Record(c => c.UnmapToPrt(prt, 0x10 * Page));
+        amm.Record(c => c.AllocatePaForPrt(prt, 0x10 * Page, 0, CpuReadWrite));
+        reads.Track(amm.SubmitRaw(amm.Context));
+
+        reads.SubmitToKernel(2, 2, reads.Read(second, prt, 8), reads.Write(reads.Status + 8, 2));
+
+        Assert.False(SpinWait.SpinUntil(() => amm.Read(reads.Status + 8) == 2, 150),
+            "a read ran before the mapping change submitted ahead of it");
+        amm.Write(reads.Label, 1);
+        Assert.True(SpinWait.SpinUntil(() => amm.Read(reads.Status) == 2 && amm.Read(reads.Status + 8) == 2, ReadBuffers.Timeout));
+        Assert.Equal(0x0909090909090909UL, amm.Read(prt));
+    }
+
+    // A title waits for the writes after a failed read for ever, so the failure must be seen: which read, and how many
+    // commands were dropped with it.
+    [AmmFact]
+    public void AFailedReadOfTheKernelEntryIsReported()
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        using var reads = new ReadBuffers(amm, asyncReads: true);
+        amm.Give(0x40_0000, auto: true);
+        var prt = AreaStart + 0x780_0000;
+        amm.Record(c => c.MapAsPrt(prt, 0x10 * Page));
+        amm.Submit();
+        var file = reads.File("nowhere.bin", [1, 2, 3, 4, 5, 6, 7, 8]);
+        var result = reads.Status + 0x40;
+        amm.Write(result, 0);
+        var failures = AmprExports.AprFailures;
+        reads.SubmitWithResult(0, 1, result, reads.Read(file, prt, 8), reads.Write(reads.Status, 2));
+
+        Assert.True(SpinWait.SpinUntil(() => AmprExports.AprFailures > failures, ReadBuffers.Timeout), "nobody was told of the failed read");
+        Assert.NotEqual(0UL, amm.Read(result));
+        Assert.Equal(0UL, amm.Read(reads.Status));
+        if (failures < 32)
+        {
+            Assert.True(SpinWait.SpinUntil(() => amm.Errors.Contains($"to=0x{prt:X}+0x8", StringComparison.Ordinal), ReadBuffers.Timeout));
+            Assert.Contains("kind=0 dropped_after=1 read ", amm.Errors);
+        }
+    }
+
     // A mapping change that waits for an earlier read holds later reads of its pages too, whichever queue they use.
     [AmmFact]
     public void AReadWaitsForAMappingChangeSubmittedBeforeIt()
@@ -2556,6 +2655,16 @@ public sealed class AmprAmmTests
             Assert.Equal(0, KernelAprCompatExports.KernelAprSubmitCommandBufferAndGetResult(context));
             Assert.True(context.TryReadUInt32(id, out var submission));
             lock (_submissions) _resultSubmissions.Add(submission);
+        }
+
+        // Through the kernel entry that returns no id: nothing can wait for the buffer.
+        public void SubmitToKernel(uint slot, uint priority, params Action<CpuContext, ulong>[] commands)
+        {
+            var context = ContextFor(slot);
+            var buffer = Build(context, slot, commands);
+            context[CpuRegister.Rdi] = buffer;
+            context[CpuRegister.Rsi] = priority;
+            Assert.Equal(0, KernelAprCompatExports.KernelAprSubmitCommandBuffer(context));
         }
 
         private CpuContext ContextFor(uint slot)

@@ -1507,11 +1507,13 @@ public static partial class AmprExports
             return false;
         }
 
-        var started = _traceAmpr ? Stopwatch.GetTimestamp() : 0;
+        var started = Stopwatch.GetTimestamp();
         SubmissionOrder.WaitUntilClear(captured.Ordered, record, address, size, unmap);
+        var held = Stopwatch.GetTimestamp() - started;
+        AprStatistics.Held(unmap, held);
         if (_traceAmpr)
         {
-            AmprActivity.Held(Stopwatch.GetTimestamp() - started);
+            AmprActivity.Held(held);
         }
 
         return true;
