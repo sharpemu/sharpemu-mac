@@ -71,7 +71,7 @@ internal sealed partial class MetalRenderHost
     }
 
     // The PERF line's count of those waits since the last line.
-    private long TakeIndirectSettleWaits() => Interlocked.Exchange(ref _indirectSettleWaits, 0);
+    internal long TakeIndirectSettleWaits() => Interlocked.Exchange(ref _indirectSettleWaits, 0);
 
     // A record GPU work may still write is read when its packet executes: keeping its operand would mean waiting for that
     // work here. The same owners a command-thread read of command memory goes to the worker for (ReadOnCommandThread),

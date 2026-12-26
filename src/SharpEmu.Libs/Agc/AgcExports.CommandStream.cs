@@ -1004,9 +1004,10 @@ public static partial class AgcExports
             pending.IndirectOffsets = offsets;
             pending.Candidate = candidate;
             // An indirect draw's packet fetched its record for itself (IndirectArgumentWindow.Executing): the draw's own
-            // writes over it keep the operand that packet fetched, as an indirect dispatch's do.
-            pending.Arguments = CaptureArgumentWindow(0, mayKeep: offsets is null);
+            // writes over it keep the operand that packet fetched, as an indirect dispatch's do. One that stores nothing has
+            // no such writes: a later packet over the same record need not wait until it is recorded (Fetch, MaySettle).
             pending.Storeless = producing && _storeless.Knows(banks);
+            pending.Arguments = CaptureArgumentWindow(0, mayKeep: offsets is null && !pending.Storeless);
             if (producing)
             {
                 Sink!.EnqueueDeferred(pending, isDraw: true);
