@@ -1364,6 +1364,7 @@ internal sealed partial class MetalRenderHost
 
         DumpDispatchInputs(stage, snapshot);
         BeginWriteWatch(stage, info, snapshot);
+        ProbeDispatch(stage, snapshot);
         TraceBufferUsers(stage, info, snapshot);
         BindStorageBuffers(stage, info, snapshot);
 
