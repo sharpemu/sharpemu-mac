@@ -198,9 +198,11 @@ public static class Gen5ManualInterpolation
             var unread = 0u;
             if (attributes != 0)
             {
-                var relativeOffsets = new Lazy<IReadOnlyDictionary<uint, uint[]>>(() => RelativeOffsets(program, wave32));
+                var relativeOffsets = new Lazy<IReadOnlyDictionary<uint, uint[]>>(() => RelativeOffsets(program, wave32, compares: false));
+                var testedOffsets = new Lazy<IReadOnlyDictionary<uint, uint[]>>(() => RelativeOffsets(program, wave32, compares: true));
                 Analysis Create(uint[] locations, ScalarCondition[] conditions, bool firstPhases) =>
-                    new(program, locations, attributes, customInterpolationMask, inputAddress, wave32, conditions, relativeOffsets, firstPhases);
+                    new(program, locations, attributes, customInterpolationMask, inputAddress, wave32, conditions, relativeOffsets, testedOffsets,
+                        firstPhases);
                 ScalarCondition[] followed;
                 try
                 {
@@ -257,12 +259,13 @@ public static class Gen5ManualInterpolation
         }
     }
 
-    // The values M0 can hold at each V_MOVREL*, for those it can be said of (Gen5MoveRelativeOffsets).
-    private static IReadOnlyDictionary<uint, uint[]> RelativeOffsets(Gen5ShaderProgram program, bool wave32)
+    // The values M0 can hold at each V_MOVREL*, for those it can be said of (Gen5MoveRelativeOffsets), with compares also from
+    // a test of the index.
+    private static IReadOnlyDictionary<uint, uint[]> RelativeOffsets(Gen5ShaderProgram program, bool wave32, bool compares)
     {
         var full = Gen5ExecFullAnalysis.Analyze(program, wave32, trackLaneSpills: true, trackWholeWave: true, singleMasks: wave32);
         var subsets = new Gen5ExecSubsetAnalysis(program, wave32, singleMasks: wave32);
-        return Gen5MoveRelativeOffsets.Analyze(program, (write, read) => full.Contains(write) || subsets.Covers(write, read), selects: true);
+        return Gen5MoveRelativeOffsets.Analyze(program, (write, read) => full.Contains(write) || subsets.Covers(write, read), selects: true, compares);
     }
 
     // The runs of the analysis one program may take (each a few tens of ms on the largest), where one that follows a
@@ -1043,11 +1046,13 @@ public static class Gen5ManualInterpolation
         private readonly Dictionary<uint, int> _tests = [], _ends = [];
         private readonly IReadOnlySet<uint> _execFullPcs;
         private readonly Lazy<IReadOnlyDictionary<uint, uint[]>> _relativeOffsets;
+        private readonly Lazy<IReadOnlyDictionary<uint, uint[]>> _testedOffsets;
         private readonly Dictionary<(uint Pc, uint Register), int> _barycentrics = [];
         private List<(Gen5InterpolationRewrite Rewrite, int Barycentric)>? _found;
 
         public Analysis(Gen5ShaderProgram program, uint[] locations, uint attributes, uint custom, uint inputAddress, bool wave32,
-            ScalarCondition[] conditions, Lazy<IReadOnlyDictionary<uint, uint[]>> relativeOffsets, bool firstPhases)
+            ScalarCondition[] conditions, Lazy<IReadOnlyDictionary<uint, uint[]>> relativeOffsets,
+            Lazy<IReadOnlyDictionary<uint, uint[]>> testedOffsets, bool firstPhases)
         {
             foreach (var instruction in conditions.Length == 0 ? [] : program.Instructions)
             {
@@ -1064,6 +1069,7 @@ public static class Gen5ManualInterpolation
             }
 
             _relativeOffsets = relativeOffsets;
+            _testedOffsets = testedOffsets;
             _firstPhases = firstPhases;
             _program = program;
             _locations = locations;
@@ -2470,6 +2476,13 @@ public static class Gen5ManualInterpolation
             // V_MOVRELSD_2_B32 takes the offsets of the source and the destination from M0's low and high halves.
             var halves = opcode == "VMovrelsd2B32";
             var bounded = _relativeOffsets.Value.TryGetValue(instruction.Pc, out var values);
+            // A test of the index is looked for only where a read of any register finds a vertex value.
+            bool HoldsVertexValue(uint register) => ReadVector(state, register) is { Dependent: true, IsOfBarycentricsOnly: false };
+            if (!bounded && Enumerable.Range(0, VectorCount).Any(register => HoldsVertexValue((uint)register)))
+            {
+                bounded = _testedOffsets.Value.TryGetValue(instruction.Pc, out values);
+            }
+
             uint[] Reached(uint first, int shift) => !bounded
                 ? [.. Enumerable.Range(0, VectorCount).Select(static register => (uint)register)]
                 : [.. values!.Select(value => (first + (halves ? (value >> shift) & 0x3FFu : value)) & (Gen5MoveRelativeOffsets.VectorRegisterCount - 1))

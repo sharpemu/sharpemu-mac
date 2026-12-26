@@ -37,7 +37,8 @@ public static class Gen5MoveRelativeOffsets
         Dictionary<uint, int> Targets,
         Dictionary<uint, List<int>> Branches,
         Func<uint, uint, bool>? WriteCoversRead,
-        bool Selects)
+        bool Selects,
+        bool Compares)
     {
         public int MaxDepth => Selects ? MaxSelectDepth : Gen5MoveRelativeOffsets.MaxDepth;
 
@@ -60,10 +61,13 @@ public static class Gen5MoveRelativeOffsets
     // selects also follows an index that vector code picks among constants. Compilers choose one of a few
     // records (a shadow cascade, say) by setting one bit per candidate that passes its test with V_CNDMASK and V_OR,
     // taking the lowest with V_FFBL and scaling it with V_LSHL_ADD: whatever the tests say, that is one of a few values.
+    // compares also takes the bound of an index the program tested on the way: past S_CMP_LT_U32 s, 4 and a branch on SCC,
+    // s is one of 0 to 3 where the comparison held, whatever it was loaded from.
     public static IReadOnlyDictionary<uint, uint[]> Analyze(
         Gen5ShaderProgram program,
         Func<uint, uint, bool>? writeCoversRead = null,
-        bool selects = false)
+        bool selects = false,
+        bool compares = false)
     {
         var result = new Dictionary<uint, uint[]>();
         var instructions = program.Instructions;
@@ -105,7 +109,7 @@ public static class Gen5MoveRelativeOffsets
             }
         }
 
-        var flow = new Flow(instructions, targets, branches, writeCoversRead, selects);
+        var flow = new Flow(instructions, targets, branches, writeCoversRead, selects, compares);
 
         for (var index = 0; index < instructions.Count; index++)
         {
@@ -165,12 +169,22 @@ public static class Gen5MoveRelativeOffsets
                 }
 
                 at = branch;
+                if (TryBoundByCompare(flow, at, taken: true, register, values))
+                {
+                    return true;
+                }
+
                 continue;
             }
 
             var instruction = instructions[at];
             if (!Writes(instruction, register, out var exact))
             {
+                if (TryBoundByCompare(flow, at, taken: false, register, values))
+                {
+                    return true;
+                }
+
                 continue;
             }
 
@@ -178,6 +192,53 @@ public static class Gen5MoveRelativeOffsets
         }
 
         return false;
+    }
+
+    // The values below the bound an unsigned comparison with a constant gives the register, past the branch on SCC at index.
+    // The comparison is in the same straight line, and nothing between them writes SCC or the register.
+    private static bool TryBoundByCompare(Flow flow, int index, bool taken, uint register, HashSet<uint> values)
+    {
+        var instructions = flow.Instructions;
+        if (!flow.Compares || instructions[index].Opcode is not ("SCbranchScc0" or "SCbranchScc1"))
+        {
+            return false;
+        }
+
+        var at = index;
+        do
+        {
+            if (flow.Targets.ContainsKey(instructions[at].Pc) || at-- == 0 ||
+                Gen5IrBranchResolver.Instance.TryGetBranchTarget(instructions[at], out _) || Writes(instructions[at], register, out _))
+            {
+                return false;
+            }
+        }
+        while (!Gen5ReadOrderAnalysis.WritesScc(instructions[at]));
+
+        if (instructions[at].Sources is not [var left, var right])
+        {
+            return false;
+        }
+
+        var tested = Gen5Operand.Scalar(register);
+        var first = left == tested;
+        if (!first && right != tested || !TryConstant(first ? right : left, out var constant))
+        {
+            return false;
+        }
+
+        var bound = (instructions[at].Opcode, first, holds: instructions[index].Opcode == "SCbranchScc1" == taken) switch
+        {
+            ("SCmpLtU32", true, true) or ("SCmpGeU32", true, false) or ("SCmpGtU32", false, true) or ("SCmpLeU32", false, false) => constant,
+            ("SCmpLeU32", true, true) or ("SCmpGtU32", true, false) or ("SCmpGeU32", false, true) or ("SCmpLtU32", false, false) => constant + 1ul,
+            _ => 0ul,
+        };
+        for (var value = 0u; value < bound && bound <= MaxValues; value++)
+        {
+            values.Add(value);
+        }
+
+        return bound is > 0 and <= MaxValues;
     }
 
     // exact: the instruction's only effect on the register is its listed destination.
