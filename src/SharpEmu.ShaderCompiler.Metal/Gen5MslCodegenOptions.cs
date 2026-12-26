@@ -308,6 +308,13 @@ public sealed record Gen5MslCodegenOptions(
     /// (PortableBufferWord.ConstantsEnabled); null follows that process-wide switch. Set by tests.</summary>
     public bool? BufferWordConstants { get; init; }
 
+    /// <summary>A program with more guest instructions than this reads its buffer words at run time only and declares
+    /// no function constants (<see cref="BufferWordConstants"/>), so it has one pipeline and no variants.
+    /// Undefined constants cost large compute programs a seventh of their compile, and each variant the whole compile again,
+    /// for up to 9 % fewer instructions once built.
+    /// SHARPEMU_MSL_BUFFER_WORD_CONSTANT_LIMIT=N sets it; 0 is no limit.</summary>
+    public int BufferWordConstantInstructionLimit { get; init; } = Gen5MslTranslator.BufferWordConstantInstructionLimit;
+
     /// <summary>A program with more BUFFER_LOAD_FORMAT_* than this keeps the run-time decode alone at
     /// every site whose word 3 is a function constant (<see cref="BufferWordConstants"/>): each such site
     /// otherwise carries the constant form as well, and a library with hundreds builds slower.</summary>
@@ -512,6 +519,9 @@ public sealed record Gen5MslCodegenOptions(
         ExecLaneSpills = Environment.GetEnvironmentVariable("SHARPEMU_MSL_EXEC_LANE_SPILLS") != "0",
         ExecWholeWave = Environment.GetEnvironmentVariable("SHARPEMU_MSL_EXEC_WWM") != "0",
         BranchlessValues = Environment.GetEnvironmentVariable("SHARPEMU_MSL_BRANCHLESS_VALUES") != "0",
+        BufferWordConstantInstructionLimit = int.TryParse(
+            Environment.GetEnvironmentVariable("SHARPEMU_MSL_BUFFER_WORD_CONSTANT_LIMIT"), out var constantLimit)
+                ? Math.Max(constantLimit, 0) : Gen5MslTranslator.BufferWordConstantInstructionLimit,
         CheapFloatWrappers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_CHEAP_FLOAT_WRAPPERS") != "0",
         HalfLocalExecBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCHES") != "0",
         LaneExactUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_LANES") != "0",

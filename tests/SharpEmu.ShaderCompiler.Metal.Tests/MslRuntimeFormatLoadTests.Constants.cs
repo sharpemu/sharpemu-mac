@@ -137,6 +137,38 @@ public sealed partial class MslRuntimeFormatLoadTests
         Assert.DoesNotContain("sharpemu_format_fetch_constant", shader.Source);
     }
 
+    // A program past the instruction limit has one pipeline: no constants, so nothing to specialize and no variants.
+    [Fact]
+    public void AProgramPastTheInstructionLimitDeclaresNoConstants()
+    {
+        var fixture = IndexedFixture(4);
+        var count = Gen5ComputeFixtures.DecodeOrThrow(fixture).Instructions.Count;
+        var (at, _) = Compile(fixture, ConstantOptions(true) with { BufferWordConstantInstructionLimit = count });
+        var (past, _) = Compile(fixture, ConstantOptions(true) with { BufferWordConstantInstructionLimit = count - 1 });
+        var (unlimited, _) = Compile(fixture, ConstantOptions(true) with { BufferWordConstantInstructionLimit = 0 });
+        var (off, _) = Compile(fixture, ConstantOptions(false));
+        Assert.NotEmpty(at.BufferWordConstants);
+        Assert.Equal(at.Source, unlimited.Source);
+        Assert.Empty(past.BufferWordConstants);
+        Assert.DoesNotContain("function_constant(", past.Source);
+        Assert.Equal(off.Source, past.Source);
+    }
+
+    [Fact]
+    public void TheInstructionLimitAppliesByDefault()
+    {
+        // Four instructions a fetch.
+        var (large, _) = Compile(ManyFetchFixture(Gen5MslTranslator.BufferWordConstantInstructionLimit / 4 + 1), ConstantOptions(true));
+        Assert.Empty(large.BufferWordConstants);
+        var (small, _) = Compile(ManyFetchFixture(Gen5MslTranslator.BufferWordConstantInstructionLimit / 4 - 2), ConstantOptions(true));
+        Assert.NotEmpty(small.BufferWordConstants);
+        if (Environment.GetEnvironmentVariable("SHARPEMU_MSL_BUFFER_WORD_CONSTANT_LIMIT") is null)
+        {
+            Assert.Equal(Gen5MslTranslator.BufferWordConstantInstructionLimit,
+                Gen5MslCodegenOptions.FromEnvironment.BufferWordConstantInstructionLimit);
+        }
+    }
+
     // count BUFFER_LOAD_FORMAT_XY from s[8:11] at offsets 0, 4, ..., each summed into v1.
     private static Gen5ComputeFixture ManyFetchFixture(int count)
     {
