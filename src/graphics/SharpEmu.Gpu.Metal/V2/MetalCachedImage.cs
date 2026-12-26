@@ -746,6 +746,8 @@ internal sealed partial class MetalCachedImage : IDisposable
     private int _publishedCount;
     private readonly (ulong Start, ulong End)[] _noise = new (ulong, ulong)[MaxRuns];
     private int _noiseCount;
+    private readonly (ulong Start, ulong End)[] _reloaded = new (ulong, ulong)[MaxRuns];
+    private int _reloadedCount;
 
     /// <summary>
     /// The guest bytes of this image, as offsets into it, that guest memory holds a newer
@@ -1380,6 +1382,7 @@ internal sealed partial class MetalCachedImage : IDisposable
         }
 
         _publishedCount = 0;
+        _reloadedCount = 0;
         HoldsClear = false;
         GpuWriteSequence = Interlocked.Increment(ref _gpuWriteCounter);
         _priorWholeWriteSequence = _wholeWriteSequence;
@@ -1471,6 +1474,55 @@ internal sealed partial class MetalCachedImage : IDisposable
         return runs.Length - 1;
     }
 
+    /// <summary>
+    /// <c>[start, end)</c> of this GPU-written image was loaded from guest memory: the texture gave those bytes up to a
+    /// newer write and holds what guest memory had there, which is not its own to publish. The next GPU write of the
+    /// image makes all of it its own again. A set too full forgets its shortest run, which costs settling it again.
+    /// </summary>
+    public void NoteReloadedRun(ulong start, ulong end)
+    {
+        end = Math.Min(end, Description.Data.Size);
+        if (!_gpuModified || end <= start || Contains(_reloaded.AsSpan(0, _reloadedCount), start, end))
+        {
+            return;
+        }
+
+        Span<(ulong Start, ulong End)> runs = stackalloc (ulong, ulong)[MaxRuns + 1];
+        var count = UnionRun(_reloaded.AsSpan(0, _reloadedCount), start, end, runs);
+        if (count > MaxRuns)
+        {
+            count = DropShortest(runs[..count]);
+        }
+
+        runs[..count].CopyTo(_reloaded);
+        _reloadedCount = count;
+    }
+
+    /// <summary>
+    /// True when no byte of <c>[start, end)</c> is this image's to give to another: each is stale, or was reloaded from
+    /// guest memory (<see cref="NoteReloadedRun"/>) after the image gave it up.
+    /// </summary>
+    public bool OwesNothingOver(ulong start, ulong end)
+    {
+        if (_reloadedCount == 0 || end <= start)
+        {
+            return false;
+        }
+
+        Span<(ulong Start, ulong End)> left = stackalloc (ulong, ulong)[(2 * MaxRuns) + 1];
+        Span<(ulong Start, ulong End)> scratch = stackalloc (ulong, ulong)[(2 * MaxRuns) + 1];
+        left[0] = (start, end);
+        var count = 1;
+        for (var index = 0; index < _reloadedCount + _staleCount && count != 0; index++)
+        {
+            var run = index < _reloadedCount ? _reloaded[index] : _stale[index - _reloadedCount];
+            count = SubtractRun(left[..count], run.Start, run.End, scratch);
+            scratch[..count].CopyTo(left);
+        }
+
+        return count == 0;
+    }
+
     /// <summary>True when guest memory already holds this run of the image.</summary>
     public bool IsPublished(ulong start, ulong end) => Contains(PublishedRuns, start, end);
 
@@ -1505,6 +1557,7 @@ internal sealed partial class MetalCachedImage : IDisposable
         _gpuModified = false;
         ReleasePendingWriteback();
         _publishedCount = 0;
+        _reloadedCount = 0;
         if (wasModified)
         {
             BumpBindingVersion();

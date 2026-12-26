@@ -930,6 +930,17 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     continue;
                 }
 
+                if (!takesGpuOwnership && ReloadedRunsEnabled && other.OwesNothingOver(otherStart, otherEnd))
+                {
+                    // As above, and the other has reloaded the run from guest memory since. That did not make it the
+                    // run's owner again: the image that took it still holds the newest bytes, and gives them on its own
+                    // turn. Settling the run once more would mark this image or the other stale again, whose next bind
+                    // does the same to the next one, with nothing written in between (MetalImageCache.ReloadedRuns.cs).
+                    _reloadedRunsKept++;
+                    ClassifyAlias("reloaded-run", image, other, sharedSize);
+                    continue;
+                }
+
                 if (NewerWriterWins && image.IsGpuModified && image.GpuWriteSequence > other.GpuWriteSequence)
                 {
                     // This image wrote the shared bytes after the other did - typically a DCC
@@ -1256,6 +1267,21 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         image.SyncedVersion = SyncVersion(image, others);
         image.SyncedContent = image.ContentVersion;
         image.SyncedKind = kind;
+    }
+
+    // The reload that ends a read's sync. It is that sync's outcome, not a change since: with nothing else moved, the next
+    // sync would publish what is published and have the same bytes loaded again. A record that did not hold before the
+    // reload does not hold after it.
+    private void RefreshAfterSync(MetalCachedImage image)
+    {
+        var binding = image.BindingVersion;
+        var content = image.ContentVersion;
+        RefreshFromGuest(image, reads: true);
+        image.SyncedVersion += image.BindingVersion - binding;
+        if (image.SyncedContent == content)
+        {
+            image.SyncedContent = image.ContentVersion;
+        }
     }
 
     private static bool SameImages(MetalCachedImage[] others, List<MetalCachedImage> current)
@@ -2104,7 +2130,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             WatchImage(imageIdentifier);
             SynchronizeAliases(imageIdentifier, takesGpuOwnership: false, role: "texture");
             OrderWindowViewAfterHeldWrites(image);
-            RefreshFromGuest(image, reads: true);
+            RefreshAfterSync(image);
             NoteRefusedSampled(image, request.View.BaseLayer, request.View.LayerCount);
             image.Uses.Texture = true;
             image.NoteUse(_owner.CurrentSerial);
@@ -2764,7 +2790,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         {
             WatchImage(imageIdentifier);
             SynchronizeAliases(imageIdentifier, takesGpuOwnership: false);
-            RefreshFromGuest(image, reads: true);
+            RefreshAfterSync(image);
             if (readRole is not null)
             {
                 NoteRefusedRead(image, RefusedRead.Transfer, readRole);
@@ -4128,6 +4154,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         if (image.FirstLevel == 0)
         {
             image.RefreshComplete(start, end);
+            image.NoteReloadedRun(start, end);
         }
 
         NoteRefusedReloadedRun(image, start, end);

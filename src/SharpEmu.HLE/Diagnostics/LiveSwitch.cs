@@ -304,6 +304,13 @@ public static class LiveSwitches
     // texture (MetalImageCache.ImageFills).
     public static readonly LiveSwitch ImageFills = Add(Flag("SHARPEMU_METAL_V2_IMAGE_FILLS"));
 
+    // A run a GPU-written image gave up and reloaded is not its own to settle again (MetalImageCache.ReloadedRuns).
+    public static readonly LiveSwitch AliasReloadedRuns = Add(Flag("SHARPEMU_METAL_V2_ALIAS_RELOADED_RUNS"));
+
+    // Built buffer-word variants are drawn and dispatched with, or left aside for the generic pipeline: the same result
+    // either way, so what the variants save can be measured within one run (MetalRenderHost.BufferWordVariants).
+    public static readonly LiveSwitch BufferWordVariants = Add(Flag("SHARPEMU_METAL_V2_BUFFER_WORD_VARIANTS"));
+
     // Scheduling of the threads a frame waits on (HostFrameThreads; FrameThreadPolicy order).
     public static readonly LiveSwitch FrameThreadPolicy = Add(new LiveSwitch("SHARPEMU_FRAME_THREAD_POLICY", LiveOwner.Immediate,
         "realtime|timeshare",
