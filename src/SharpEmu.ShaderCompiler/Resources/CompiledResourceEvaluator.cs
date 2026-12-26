@@ -371,6 +371,7 @@ internal sealed class CompiledResourceEvaluator
         il.Emit(OpCodes.Ret);
         var function = method.CreateDelegate<EvaluateFunction>();
         RuntimeHelpers.PrepareDelegate(function);
+        GeneratedMethodMemory.Release(method);
         return function;
     }
 

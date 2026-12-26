@@ -28,4 +28,50 @@ public sealed class PlanningTableReleaseTests
         Assert.Throws<InvalidOperationException>(() => plan.Graph.Values);
         Assert.Equal(0, prepared.RetainedBytes);
     }
+
+    private static Gen5ShaderProgram Decode(uint[] code, out ShaderCodeCapture capture)
+    {
+        const ulong address = 0x1_0000;
+        capture = new ShaderCodeCapture
+        {
+            Hash = Hash, CodeSize = (uint)code.Length * sizeof(uint), Address = address, Generation = SharpEmu.HLE.Generation.Gen5,
+            Ranges = [new CodeRange(address, [.. code.SelectMany(BitConverter.GetBytes)])],
+        };
+        Assert.True(Gen5ShaderTranslator.TryDecodeProgram(capture.CreateContext(), address, out var program, out var error), error);
+        ShaderProgramCache.ReleaseUnusedInstructions(program, capture);
+        return program;
+    }
+
+    [Fact]
+    public void ACapturedProgramDecodesTheSameInstructionsAgain()
+    {
+        // s_mov_b32 s4, 1; v_mov_b32 v0, s4; buffer_store_dword v0, ..., s[0:3]; s_endpgm
+        var program = Decode([0xBE840381, 0x7E000204, 0xE0700000, 0x80000000, 0xBF810000], out var capture);
+        var store = program.InstructionStore;
+        var first = program.Instructions;
+        var words = first.Select(static instruction => (instruction.Pc, instruction.Opcode, string.Join(' ', instruction.Words),
+            string.Join(' ', instruction.Sources), string.Join(' ', instruction.Destinations), instruction.Control)).ToArray();
+        Assert.Equal(4, words.Length);
+
+        Assert.True(Gen5ShaderTranslator.TryDecodeProgram(capture.CreateContext(), capture.Address, out var again, out _));
+        Assert.Equal(words, again.Instructions.Select(static instruction => (instruction.Pc, instruction.Opcode, string.Join(' ', instruction.Words),
+            string.Join(' ', instruction.Sources), string.Join(' ', instruction.Destinations), instruction.Control)));
+
+        store.ReleaseIfUnused();
+        store.ReleaseIfUnused();
+        Assert.False(store.IsHeld);
+        Assert.Equal(4, program.Instructions.Count);
+        Assert.True(store.IsHeld);
+        GC.KeepAlive(first);
+    }
+
+    // What its calls lead to is remembered by the list itself (ShaderCallLibrary, ShaderCallLibraryMemo).
+    [Fact]
+    public void AProgramWithShaderCallsKeepsItsInstructions()
+    {
+        // s_swappc_b64 s[14:15], s[14:15]; s_endpgm
+        var program = Decode([0xBE8E210E, 0xBF810000], out _);
+        var store = program.InstructionStore;
+        Assert.False(store.CanRelease);
+    }
 }

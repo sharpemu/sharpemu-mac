@@ -59,6 +59,29 @@ public sealed class ScalarValueGraphReleaseTests
         GC.KeepAlive(graph);
     }
 
+    [Fact]
+    public void TheAccessesAndPerInstructionTablesGoWithThePlanningTables()
+    {
+        var graph = Plan().Graph;
+        var tables = Tables(graph);
+
+        graph.ReleasePlanningTables();
+        GC.Collect();
+
+        Assert.All(tables, static table => Assert.False(table.IsAlive));
+        Assert.Throws<InvalidOperationException>(() => graph.Accesses);
+        Assert.Throws<InvalidOperationException>(() => graph.BranchConditions);
+        Assert.Throws<InvalidOperationException>(() => graph.CallRecordArguments);
+        Assert.Throws<InvalidOperationException>(() => graph.ConditionalMaskResults);
+        Assert.Throws<InvalidOperationException>(() => graph.UnsignedMedianSources);
+        GC.KeepAlive(graph);
+    }
+
+    // Not the access table: the plan keeps the one its own accesses use.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference[] Tables(ScalarValueGraph graph) =>
+        [new(graph.BranchConditions), new(graph.CallRecordArguments), new(graph.ConditionalMaskResults), new(graph.UnsignedMedianSources)];
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static WeakReference AddUnusedValue(ScalarValueGraph graph) => new(graph.Constant(0x1234_5678u));
 }

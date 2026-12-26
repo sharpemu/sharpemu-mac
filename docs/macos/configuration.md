@@ -460,6 +460,7 @@ earlier behaviour, for comparisons.
 | `SHARPEMU_APR_READ_AHEAD` | on | The package blocks of the reads a title has queued are decoded ahead on other threads, so its streaming thread finds them done. Every byte, counter and result is still written in submission order. `0` decodes each block when its read runs. |
 | `SHARPEMU_AMM_RELEASE_FIRST` | on | A run of memory commands that both takes pages away and maps others releases the pages first, in a short change of its own, and maps the rest while the GPU worker carries on. `0` stops the worker for the whole run (30 to 80 ms in a title that streams its world). |
 | `SHARPEMU_AMM_RELEASE_BESIDE_WORKER` | on | With the GPU process on, its worker stands still only while it forgets the pages such a run takes; the guest process then unmaps them while the worker carries on. `0` keeps it standing until they are unmapped (about 1 ms a range). |
+| `SHARPEMU_RELEASE_DECODED_SHADERS` | on | The decoded instructions of a shader nobody has read for 15 to 30 seconds are dropped and decoded again, from the captured code, when somebody asks. A large game had 700 MB of them after 25 minutes. `0` keeps them all. |
 | `SHARPEMU_VA_HOLE_BASE=<hex>` | unset | Moves the guest's mappings out of the address range macOS reserves to this base. |
 
 ## Live switches, in-run A/B and the delay probe

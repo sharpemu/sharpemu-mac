@@ -101,5 +101,5 @@ public sealed class PreparedComputePrograms(long retainedByteLimit)
     }
 
     private static long EstimateBytes(Gen5ShaderProgram program, ShaderResourcePlan plan) =>
-        RetainedBytesPerNode * (program.Instructions.Count + (long)plan.Graph.ValueCount);
+        RetainedBytesPerNode * (program.InstructionCount + (long)plan.Graph.ValueCount);
 }

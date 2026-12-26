@@ -867,10 +867,27 @@ internal sealed partial class ShaderProgramCache
 
         if (recording is not null)
         {
-            _codeCaptures[key] = CaptureCode(source, recording);
+            var capture = CaptureCode(source, recording);
+            _codeCaptures[key] = capture;
+            if (source.Registered.Frontend is null)
+            {
+                ReleaseUnusedInstructions(program, capture);
+            }
         }
 
         return program;
+    }
+
+    // A program whose code is captured drops its instructions while nobody reads them (Gen5InstructionStore). One with shader
+    // calls keeps them: its link plans are kept by the instruction list (ShaderCallLibrary.SitePlans, ShaderCallLibraryMemo).
+    internal static void ReleaseUnusedInstructions(Gen5ShaderProgram program, ShaderCodeCapture code)
+    {
+        if (!program.Instructions.Any(static instruction => instruction.Opcode == "SSwappcB64"))
+        {
+            program.DecodeAgainWith(() => Gen5ShaderTranslator.TryDecodeProgram(code.CreateContext(), code.Address, out var again, out var error)
+                ? again.Instructions
+                : throw new InvalidOperationException($"The captured shader program cannot be decoded again: hash=0x{code.Hash:X16} error={error}."));
+        }
     }
 
     private ShaderCodeCapture CaptureCode(ShaderSource source, RecordingCpuMemory recording)
@@ -4220,6 +4237,11 @@ internal sealed partial class ShaderProgramCache
                     throw new InvalidOperationException("The linked prewarm binding policy differs from the host.");
                 program = linked.Link(program);
             }
+            else if (frontend is null)
+            {
+                ReleaseUnusedInstructions(program, code);
+            }
+
             if (program.Instructions.Any(instruction => instruction.Opcode == "SSwappcB64"))
                 throw new InvalidOperationException("The prewarm program has unresolved shader calls.");
             var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, record.Hash, record.UserDataBase, record.UserDataCount,
@@ -4296,7 +4318,13 @@ internal sealed partial class ShaderProgramCache
         frontend = null;
         if (code.FrontendDomain == 0)
         {
-            return Gen5ShaderTranslator.TryDecodeProgram(code.CreateContext(), code.Address, out program, out error);
+            if (!Gen5ShaderTranslator.TryDecodeProgram(code.CreateContext(), code.Address, out program, out error))
+            {
+                return false;
+            }
+
+            ReleaseUnusedInstructions(program, code);
+            return true;
         }
 
         frontend = frontendOf?.Invoke(code.FrontendDomain);

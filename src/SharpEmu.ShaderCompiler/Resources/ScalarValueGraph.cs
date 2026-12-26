@@ -27,6 +27,12 @@ public sealed partial class ScalarValueGraph
         public readonly List<ScalarValue> Values = [];
         public readonly Dictionary<ScalarValue, (uint Pc, string Opcode)> UndefinedOrigins = [];
         public readonly Dictionary<ScalarValue, uint> BitScanInstructions = [];
+        // As the program computes them; the plan keeps bindings of its own, rewritten to the flattened reads.
+        public MemoryAccessBinding?[] Accesses = [];
+        public readonly Dictionary<uint, ScalarValue> BranchConditions = [];
+        public readonly Dictionary<uint, (ScalarValue Low, ScalarValue High)> CallRecordArguments = [];
+        public readonly Dictionary<uint, ScalarValue> ConditionalMaskResults = [];
+        public readonly Dictionary<uint, ScalarValue[]> UnsignedMedianSources = [];
     }
 
     private PlanningTables? _planning = new();
@@ -78,8 +84,11 @@ public sealed partial class ScalarValueGraph
     // A wave32 lane mask fills one SGPR; wave64 fills an aligned pair.
     public uint WaveSize { get; }
 
-    // Index-aligned with Memory.Entries; null when the access has no descriptor value.
-    public MemoryAccessBinding?[] Accesses { get; private set; } = [];
+    /// <summary>
+    /// Index-aligned with Memory.Entries; null when the access has no descriptor value. Held while the planning tables are:
+    /// afterwards the plan's own bindings (<see cref="ShaderResourcePlan.Accesses"/>) are the ones to read.
+    /// </summary>
+    public MemoryAccessBinding?[] Accesses { get => Planning.Accesses; private set => Planning.Accesses = value; }
 
     /// <summary>Every value of the graph, while its planning tables are held.</summary>
     public IReadOnlyList<ScalarValue> Values => Planning.Values;
@@ -99,9 +108,11 @@ public sealed partial class ScalarValueGraph
         value.Operands.Length >= 2 && value.Operands[0].Operands.Length >= 2 && value.Operands[0].Operands[0].Kind == ScalarValueKind.UserData;
 
     /// <summary>
-    /// Frees the intern table, the list of all values and the origins of undefined values and bit scans, once the plan
+    /// Frees the intern table, the list of all values, the origins of undefined values and bit scans, the bindings the
+    /// graph found and the values kept by instruction (branch conditions, masks, medians, call arguments), once the plan
     /// made from the graph is finished. A title keeps the plan of every program it has used, and the values a plan goes on
-    /// with are reachable from the plan itself. No value can be added to the graph afterwards: that throws.
+    /// with are reachable from the plan itself: 25 minutes into a large game the rest held 508 of the heap's 3,464 MB and
+    /// 11 of its 47 million objects. No value can be added to the graph afterwards, and none of these read: that throws.
     /// </summary>
     public void ReleasePlanningTables()
     {
@@ -111,13 +122,13 @@ public sealed partial class ScalarValueGraph
         _planning = null;
     }
 
-    internal Dictionary<uint, ScalarValue> BranchConditions { get; } = [];
+    internal Dictionary<uint, ScalarValue> BranchConditions => Planning.BranchConditions;
 
     // The argument pair each call entry with a run-time argument keeps (ShaderCallEntryControl.RuntimeArgument), by the
     // entry's pc.
-    internal Dictionary<uint, (ScalarValue Low, ScalarValue High)> CallRecordArguments { get; } = [];
-    internal Dictionary<uint, ScalarValue> ConditionalMaskResults { get; } = [];
-    internal Dictionary<uint, ScalarValue[]> UnsignedMedianSources { get; } = [];
+    internal Dictionary<uint, (ScalarValue Low, ScalarValue High)> CallRecordArguments => Planning.CallRecordArguments;
+    internal Dictionary<uint, ScalarValue> ConditionalMaskResults => Planning.ConditionalMaskResults;
+    internal Dictionary<uint, ScalarValue[]> UnsignedMedianSources => Planning.UnsignedMedianSources;
 
     public bool Equivalent(ScalarValue left, ScalarValue right) => ScalarValueEquivalence.Equivalent(Memory, left, right);
 
