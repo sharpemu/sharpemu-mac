@@ -37,6 +37,12 @@ internal sealed partial class MetalRenderHost
         int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_MSL_PC_PROBE_LOG_FLUSHES"), out var flushes) && flushes > 0
             ? flushes
             : 8;
+    // SHARPEMU_MSL_PC_PROBE_LOG_ALWAYS=1: every flush with records is logged, without a dump flip. Either way the file stops
+    // growing at ProbeLogMaxBytes: a probed loop can fill every flush.
+    private static readonly bool ProbeLogAlways =
+        Environment.GetEnvironmentVariable("SHARPEMU_MSL_PC_PROBE_LOG_ALWAYS") == "1";
+    private const long ProbeLogMaxBytes = 256L << 20;
+    private long _probeLogBytes;
     private int _probeLogFlushes;
 
     // One region per probed program; its records are Gen5MslTranslator.PcProbeLogRecordWords long
@@ -178,7 +184,8 @@ internal sealed partial class MetalRenderHost
             _probeLogFlushes = ProbeLogFlushes;
         }
 
-        var write = _probeLogFlushes > 0 && ProbeLogPath is not null;
+        var write = (ProbeLogAlways || _probeLogFlushes > 0) && ProbeLogPath is not null &&
+            _probeLogBytes < ProbeLogMaxBytes;
         if (_probeLogFlushes > 0)
         {
             _probeLogFlushes--;
@@ -198,6 +205,7 @@ internal sealed partial class MetalRenderHost
             Span<uint> header = [count, (uint)ProbeLogs[index].Registers | ((uint)index << 16)];
             file.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(header));
             file.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.Slice(1, (int)count * ProbeLogs[index].Registers)));
+            _probeLogBytes += sizeof(uint) * (header.Length + ((long)count * ProbeLogs[index].Registers));
         }
     }
 
