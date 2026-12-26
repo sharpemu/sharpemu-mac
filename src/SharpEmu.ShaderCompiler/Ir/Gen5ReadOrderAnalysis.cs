@@ -412,7 +412,7 @@ public static class Gen5ReadOrderAnalysis
 
     // The scalar ALU ops that set SCC: every compare, most SOP2 ops, and of SOP1 and SOPK only the ones listed. A move, a
     // select, a bit-field mask or a multiply keeps it.
-    private static bool WritesScc(Gen5ShaderInstruction instruction)
+    internal static bool WritesScc(Gen5ShaderInstruction instruction)
     {
         var opcode = instruction.Opcode;
         return instruction.Encoding switch
@@ -424,7 +424,7 @@ public static class Gen5ReadOrderAnalysis
             Gen5ShaderEncoding.Sop1 => opcode.StartsWith("SNot", StringComparison.Ordinal) ||
                 opcode.StartsWith("SWqm", StringComparison.Ordinal) || opcode.StartsWith("SBcnt", StringComparison.Ordinal) ||
                 opcode.StartsWith("SQuadmask", StringComparison.Ordinal) || opcode == "SAbsI32" ||
-                opcode.Contains("Saveexec", StringComparison.Ordinal),
+                opcode.Contains("Saveexec", StringComparison.Ordinal) || opcode.Contains("Wrexec", StringComparison.Ordinal),
             Gen5ShaderEncoding.Sopk => opcode.StartsWith("SCmpk", StringComparison.Ordinal) || opcode == "SAddkI32",
             _ => false,
         };

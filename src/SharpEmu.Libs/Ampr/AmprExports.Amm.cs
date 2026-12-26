@@ -15,11 +15,13 @@ public static partial class AmprExports
 {
     // The AMM area lies inside the guest user range that the GPU trackers cover. A title sizes its own
     // allocator from the range it is given.
-    private const ulong AmmAreaStart = 0x80_0000_0000UL;
+    internal const ulong AmmAreaStart = 0x80_0000_0000UL;
     private const ulong AmmAreaEnd = 0xC0_0000_0000UL;
     // The multimap range follows the AMM range, 256 GiB then 32 GiB as on AnyPS5. The top of the user range
     // stays free for the title, which reserves fixed ranges there (0xF000000000 and up).
-    private const ulong AmmMultimapAreaEnd = 0xC8_0000_0000UL;
+    // The macOS relocation of the blocked window (GuestVaHole) starts at the same address as the AMM area: addresses in
+    // it are AMM's only in a title that uses AMM (AmmAreaInUse), and one whose moved arenas are there already gets no area.
+    internal const ulong AmmMultimapAreaEnd = 0xC8_0000_0000UL;
     private const ulong AmmPageSize = 0x4000;
     private const ulong AmmGiveGranularity = 0x20_0000;
     private const ulong AmmRecordSize = 0x20;
@@ -676,6 +678,9 @@ public static partial class AmprExports
         };
     }
 
+    // SHARPEMU_LOG_AMM=1 logs every AMM command as it runs (diagnostic).
+    private static readonly bool TraceAmm = Environment.GetEnvironmentVariable("SHARPEMU_LOG_AMM") == "1";
+
     private static int ExecuteAmmMapLocked(CpuContext ctx, AmmCommand command)
     {
         // A map over mapped pages replaces them, so it first returns the range to the area.
@@ -1245,6 +1250,11 @@ public static partial class AmprExports
     internal static bool ContainsAmmRange(ulong address, ulong size) =>
         Volatile.Read(ref _ammAreaReserved) && size != 0 && address >= AmmAreaStart && address < AmmAreaEnd &&
         size <= AmmAreaEnd - address;
+
+    /// <summary>Whether the title uses AMM at all, in the process that runs its kernel or in the GPU process of the split.</summary>
+    internal static bool AmmAreaInUse =>
+        Volatile.Read(ref _ammAreaReserved) ||
+        SharpEmu.HLE.GpuMemory.PartiallyResidentRanges.Mirrors(SharpEmu.HLE.GpuMemory.PartiallyResidentRanges.AmmArea);
 
     private static bool TryReserveAmmArea(CpuContext ctx) =>
         Volatile.Read(ref _ammAreaReserved) ||

@@ -80,6 +80,33 @@ public sealed class PsmlCaptureTests : IDisposable
         }
     }
 
+    [Fact]
+    public void AFileThatAppearsCapturesTheNextFourDispatchesOnce()
+    {
+        var trigger = Path.Combine(Path.GetTempPath(), $"sharpemu-pssr-{Guid.NewGuid():N}");
+        Environment.SetEnvironmentVariable(CaptureVariable, trigger);
+        var (handle, id) = CreateContext();
+        try
+        {
+            Assert.Null(PsmlExports.BeginCaptureFrame(id));
+            File.WriteAllText(trigger, "");
+            for (var frame = 0; frame < 4; frame++)
+            {
+                var captured = PsmlExports.BeginCaptureFrame(id);
+                Assert.NotNull(captured);
+                captured.Value.Complete();
+            }
+
+            Assert.False(File.Exists(trigger));
+            Assert.Null(PsmlExports.BeginCaptureFrame(id));
+        }
+        finally
+        {
+            File.Delete(trigger);
+            Release(handle);
+        }
+    }
+
     [Theory]
     [InlineData(false, "1")]
     [InlineData(true, null)]

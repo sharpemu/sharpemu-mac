@@ -16,6 +16,7 @@ using SharpEmu.Libs.Gpu.Pipelines;
 //   dir=<copy of pipeline_cache/<title>/metal-v2>  (required; the list loader prunes files)
 //   mode=translate|compute|libraries               (default compute)
 //   mode=gpu  synthetic GPU-time benchmark of every translated shader (see GpuBench.cs)
+//   mode=scene  small dispatches of programs that load their V#s at run time (see GpuBench.Scene.cs)
 //   mode=gpureport csv=<gpu-*.csv,...> out=<dir>   ranking and variant A/B tables (GpuBenchReport.cs)
 //   mode=analysis hash=<comma-separated hex hashes> reports graphics IR opportunities only
 //   workers=4 tworkers=4 priority=normal|below limit=0 order=list|bigfirst
@@ -79,6 +80,73 @@ internal static class Program
             return GpuBenchReport.Run(Arg);
         }
 
+        if (Arg("mode", "") == "variants")
+        {
+            // mode=variants dir=<pipeline cache>: per program with several compute records, which specialization field
+            // separates each record from the program's first, and how many distinct specializations remain when the
+            // image groups, the sampler groups or both are ignored.
+            var variantList = ShaderPrewarmList.Open(Arg("dir", "")) ?? throw new InvalidOperationException("no list");
+            var byProgram = variantList.LoadedComputes().GroupBy(item => item.Record.Hash).ToList();
+            var firstDifference = new Dictionary<string, int>();
+            int records = 0, all = 0, noImageGroups = 0, noGroups = 0, noGroupsNoImages = 0;
+            static SharpEmu.ShaderCompiler.Resources.ResourceSpecialization Strip(SharpEmu.ShaderCompiler.Resources.ResourceSpecialization s, bool images, bool samplers, bool imageViews) => new()
+            {
+                BaseBufferCount = s.BaseBufferCount, StableImageBindings = s.StableImageBindings, Buffers = s.Buffers,
+                Images = imageViews ? [] : s.Images, BufferCandidateTables = s.BufferCandidateTables,
+                ImageDescriptorGroups = images ? [] : s.ImageDescriptorGroups,
+                SamplerDescriptorGroups = samplers ? [] : s.SamplerDescriptorGroups, Samplers = s.Samplers,
+            };
+            foreach (var group in byProgram)
+            {
+                var specs = group.Select(item => item.Record.Specialization).ToList();
+                records += specs.Count;
+                all += specs.Distinct().Count();
+                noImageGroups += specs.Select(s => Strip(s, true, false, false)).Distinct().Count();
+                noGroups += specs.Select(s => Strip(s, true, true, false)).Distinct().Count();
+                noGroupsNoImages += specs.Select(s => Strip(s, true, true, true)).Distinct().Count();
+                foreach (var spec in specs.Skip(1))
+                {
+                    var difference = spec.DifferenceFrom(specs[0]) ?? "equal";
+                    var field = difference.Split(' ', '[')[0];
+                    firstDifference[field] = firstDifference.GetValueOrDefault(field) + 1;
+                }
+            }
+
+            // Which ImageSpecialization fields separate records of one program (counted per differing image pair).
+            var fieldCounts = new Dictionary<string, int>();
+            int imageCountDiffers = 0;
+            foreach (var group in byProgram)
+            {
+                var specs = group.Select(item => item.Record.Specialization).ToList();
+                foreach (var spec in specs.Skip(1))
+                {
+                    if (spec.Images.Count != specs[0].Images.Count) { imageCountDiffers++; continue; }
+                    for (var i = 0; i < spec.Images.Count; i++)
+                    {
+                        var a = specs[0].Images[i]; var b = spec.Images[i];
+                        if (a.Equals(b)) continue;
+                        void Note(string name, bool differs) { if (differs) fieldCounts[name] = fieldCounts.GetValueOrDefault(name) + 1; }
+                        Note("numeric", a.NumericClass != b.NumericClass); Note("dimension", a.Dimension != b.Dimension);
+                        Note("mips", a.MipCount != b.MipCount); Note("conversion_format", a.ConversionFormat != b.ConversionFormat);
+                        Note("swizzle", a.ShaderSwizzle != b.ShaderSwizzle); Note("indirect_root", a.IndirectRoot != b.IndirectRoot);
+                        Note("indirect_mapping_offset", a.IndirectMappingOffset != b.IndirectMappingOffset);
+                        Note("indirect_iterations", a.IndirectSearchIterations != b.IndirectSearchIterations);
+                        Note("cube", a.Cube != b.Cube); Note("compare", a.EmulatedCompareFunction != b.EmulatedCompareFunction);
+                        Note("compare_on_off", (a.EmulatedCompareFunction < 0) != (b.EmulatedCompareFunction < 0));
+                        Note("compare_func_only", a.EmulatedCompareFunction >= 0 && b.EmulatedCompareFunction >= 0 && a.EmulatedCompareFunction != b.EmulatedCompareFunction);
+                        Note("only_compare", a with { EmulatedCompareFunction = b.EmulatedCompareFunction } == b);
+                        Note("packed_format", a.PackedFormat != b.PackedFormat); Note("bindless_table", a.BindlessTable != b.BindlessTable);
+                    }
+                }
+            }
+            Console.WriteLine($"image_count_differs={imageCountDiffers} " + string.Join(' ', fieldCounts.OrderByDescending(p => p.Value).Select(p => $"{p.Key}={p.Value}")));
+            Console.WriteLine($"programs={byProgram.Count} records={records} distinct={all} without_image_groups={noImageGroups} " +
+                $"without_any_groups={noGroups} without_groups_and_image_views={noGroupsNoImages}");
+            foreach (var (field, count) in firstDifference.OrderByDescending(pair => pair.Value))
+                Console.WriteLine($"  first difference {field}: {count}");
+            return 0;
+        }
+
         var dir = Arg("dir", "");
         if (dir.Length == 0)
         {
@@ -92,6 +160,31 @@ internal static class Program
         if (mode == "gpu")
         {
             return GpuBench.Run(dir, Arg);
+        }
+
+        if (mode == "scene")
+        {
+            return GpuBench.RunScene(dir, Arg);
+        }
+
+        if (mode == "disasm")
+        {
+            // mode=disasm hash=<hex>: the guest instructions of that compute program's first record.
+            var list = ShaderPrewarmList.Open(dir) ?? throw new InvalidOperationException("no list");
+            var wanted = ulong.Parse(Arg("hash", "").Replace("0x", "", StringComparison.OrdinalIgnoreCase), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            var item = list.LoadedComputes().First(item => item.Record.Hash == wanted);
+            if (!SharpEmu.ShaderCompiler.Gen5ShaderTranslator.TryDecodeProgram(item.Code.CreateContext(), item.Code.Address, out var program, out var decodeError))
+            {
+                Console.Error.WriteLine($"decode failed: {decodeError}");
+                return 1;
+            }
+
+            foreach (var instruction in program!.Instructions)
+            {
+                Console.WriteLine($"0x{instruction.Pc:X4} {instruction.Opcode} {string.Join(", ", instruction.Destinations)} <- {string.Join(", ", instruction.Sources)} {instruction.Control}");
+            }
+
+            return 0;
         }
 
         var listener = Arg("alloctypes", "") == "1" ? new AllocTypeListener() : null;
@@ -117,6 +210,14 @@ internal static class Program
 
                 Console.Error.WriteLine($"seeded device data loads: shaders={learned.Count}");
             }
+            // hash=<hex>: only the records of that program.
+            if (Arg("hash", "") is { Length: > 0 } onlyHash)
+            {
+                var wanted = ulong.Parse(onlyHash.Replace("0x", "", StringComparison.OrdinalIgnoreCase), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+                items = items.Where(item => item.Record.Hash == wanted).ToList();
+                Console.Error.WriteLine($"hash filter: {items.Count} records");
+            }
+
             var count = limit > 0 ? Math.Min(limit, items.Count) : items.Count;
             for (var index = 0; index < count; index++)
             {
@@ -137,7 +238,11 @@ internal static class Program
                     var t0 = Stopwatch.GetTimestamp();
                     if (ShaderPrewarmCompiler.TryCompilePrewarm(item.Record, item.Code, compiler,
                             MetalRenderHost.PrewarmSharedInt64Atomics, MetalRenderHost.PrewarmExecGuardElision,
-                            MetalRenderHost.PrewarmSignedZeroInfNanPreserve, out var compiled, out _, out var error) &&
+                            MetalRenderHost.PrewarmSignedZeroInfNanPreserve, out var compiled, out _, out var error,
+                            stableImageLimits: MetalStableImageLimits.Of(device),
+                            runtimeImageSwizzles: MetalRenderHost.PrewarmRuntimeImageSwizzles,
+                            nonUniformSampledImageIndexing: MetalRenderHost.PrewarmNonUniformSampledImageIndexing,
+                            bindlessHeap: MetalRenderHost.BindlessHeapEnabled) &&
                         compiled is MetalCompiledGuestShader metal)
                     {
                         row.Source = metal.Shader.Source;

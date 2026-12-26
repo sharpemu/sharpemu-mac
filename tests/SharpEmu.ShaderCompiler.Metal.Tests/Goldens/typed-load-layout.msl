@@ -884,6 +884,15 @@ static inline void sharpemu_note_step_cap(device atomic_uint* report)
     }
 }
 
+// Whether an invocation of this program has run out of steps since the host last read the word (once per flush). A
+// looping invocation asks every 1024 steps: once one invocation of a runaway dispatch is capped, the rest end within
+// 1024 steps instead of each running the whole cap, so the dispatch stays inside the GPU watchdog (a timed-out command
+// buffer makes the OS ignore the process's later submissions).
+static inline bool sharpemu_step_capped(device atomic_uint* report)
+{
+    return report != nullptr && atomic_load_explicit(report, memory_order_relaxed) != 0u;
+}
+
 [[max_total_threads_per_threadgroup(32)]] kernel void gen5_cs(
     constant Gen5StageResources& sharpemu_resources [[buffer(0)]],
     constant uint* sharpemu_push_data [[buffer(1)]],

@@ -231,12 +231,8 @@ public sealed class SpanSet
     {
         var starts = new ulong[_spans.Count];
         var ends = new ulong[_spans.Count];
-        for (var index = 0; index < starts.Length; index++)
-        {
-            starts[index] = _spans.GetKeyAtIndex(index);
-            ends[index] = _spans.GetValueAtIndex(index);
-        }
-
+        _spans.Keys.CopyTo(starts, 0);
+        _spans.Values.CopyTo(ends, 0);
         return new SpanSnapshot(starts, ends);
     }
 

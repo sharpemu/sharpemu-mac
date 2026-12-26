@@ -56,7 +56,12 @@ public static class Gen5ExecFullAnalysis
     // compiler enters one with S_OR_SAVEEXEC exec, -1 or S_ORN2_SAVEEXEC exec, exec (both set
     // every lane, whatever EXEC was) to run a reduction over the whole wave, and leaves it by
     // moving the saved mask back into EXEC.
-    public static IReadOnlySet<uint> Analyze(Gen5ShaderProgram program, bool wave32, bool trackLaneSpills, bool trackWholeWave)
+    public static IReadOnlySet<uint> Analyze(Gen5ShaderProgram program, bool wave32, bool trackLaneSpills, bool trackWholeWave) =>
+        Analyze(program, wave32, trackLaneSpills, trackWholeWave, singleMasks: false);
+
+    // The same, and with singleMasks (a 32-lane wave whose backend writes a mask as the one SGPR it is) a compare or
+    // carry leaves the next SGPR alone: compilers save EXEC in VCC_HI and compare into VCC_LO inside the block.
+    public static IReadOnlySet<uint> Analyze(Gen5ShaderProgram program, bool wave32, bool trackLaneSpills, bool trackWholeWave, bool singleMasks)
     {
         var instructions = program.Instructions;
         var result = new HashSet<uint>();
@@ -86,7 +91,7 @@ public static class Gen5ExecFullAnalysis
         {
             queued[index] = false;
             var instruction = instructions[index];
-            var output = Transfer(instruction, states[index], wave32, trackLaneSpills, trackWholeWave);
+            var output = Transfer(instruction, states[index], wave32, trackLaneSpills, trackWholeWave, singleMasks);
             void Flow(int successor)
             {
                 var merged = State.Meet(states[successor], output);
@@ -138,7 +143,7 @@ public static class Gen5ExecFullAnalysis
         return result;
     }
 
-    private static State Transfer(Gen5ShaderInstruction instruction, State input, bool wave32, bool trackLaneSpills, bool trackWholeWave)
+    private static State Transfer(Gen5ShaderInstruction instruction, State input, bool wave32, bool trackLaneSpills, bool trackWholeWave, bool singleMasks)
     {
         if (!input.Reached)
         {
@@ -157,7 +162,7 @@ public static class Gen5ExecFullAnalysis
             return new State(true, false, 0);
         }
 
-        var written = WrittenScalars(instruction, wide, out var scalarDestination);
+        var written = WrittenScalars(instruction, wide, out var scalarDestination, singleMasks);
         var writesExec = (written & (Bit(ExecLow) | Bit(ExecHigh))) != 0;
         var nextCopies = copies & ~written;
         var nextExecFull = execFull;
@@ -228,9 +233,10 @@ public static class Gen5ExecFullAnalysis
          opcode.EndsWith("I64", StringComparison.Ordinal));
 
     // The SGPRs 0..127 an instruction writes, EXEC included, listed or implicit. Relative moves (S_MOVREL*) write
-    // registers chosen at run time, which this does not cover.
-    internal static UInt128 WrittenScalars(Gen5ShaderInstruction instruction, bool wide, out uint? scalarDestination)
+    // registers chosen at run time, which this does not cover. singleMasks: see Analyze.
+    internal static UInt128 WrittenScalars(Gen5ShaderInstruction instruction, bool wide, out uint? scalarDestination, bool singleMasks = false)
     {
+        UInt128 Mask(uint register) => singleMasks ? Bit(register) : Bit(register) | Bit(register + 1);
         var opcode = instruction.Opcode;
         UInt128 written = 0;
         foreach (var destination in instruction.Destinations)
@@ -256,7 +262,7 @@ public static class Gen5ExecFullAnalysis
         };
         if (scalarDestination is { } sdst)
         {
-            written |= Bit(sdst) | Bit(sdst + 1);
+            written |= Mask(sdst);
         }
 
         if (opcode.StartsWith("VCmpx", StringComparison.Ordinal))
@@ -266,13 +272,13 @@ public static class Gen5ExecFullAnalysis
         else if (opcode.StartsWith("VCmp", StringComparison.Ordinal) && scalarDestination is null)
         {
             // VOPC compares write VCC.
-            written |= Bit(106) | Bit(107);
+            written |= Mask(106);
         }
 
         if (opcode.StartsWith('V') && opcode.Contains("Co", StringComparison.Ordinal) && scalarDestination is null)
         {
             // VOP2 carry forms write VCC without listing it.
-            written |= Bit(106) | Bit(107);
+            written |= Mask(106);
         }
 
         if (opcode.Contains("Saveexec", StringComparison.Ordinal) || opcode.Contains("Wrexec", StringComparison.Ordinal))

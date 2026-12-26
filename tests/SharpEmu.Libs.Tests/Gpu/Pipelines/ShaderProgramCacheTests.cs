@@ -146,6 +146,36 @@ public sealed class ShaderProgramCacheTests : IDisposable
         Assert.NotEmpty(request.Memory.Entries);
     }
 
+    // An amplified primitive shader outputs only what its pixel program reads, so it is a program of its own for each set.
+    // The mask reached neither the translation nor the key: nothing was dropped, and a draw whose vertex was over Metal's
+    // mesh budget (128 vertices of 272 bytes) ended the run.
+    [Fact]
+    public void AnAmplifiedPrimitiveShaderIsCompiledForTheParamsItsPixelProgramReads()
+    {
+        _guest.RegisterProgram(CodeA, HeaderA, [0xBF8A0000, 0xBF810000]);
+        var source = _guest.Source(CodeA, ShaderStage.Vertex, new uint[8]);
+        ShaderProgram Compile(uint? pixelReads)
+        {
+            var cursor = 0u;
+            return _guest.Programs.GetOrCompile(source, new StageCompileOptions
+            {
+                VertexInfo = new VertexInputInfo(),
+                RequiredVertexOutputCount = 10,
+                PrimitiveShader = new Gen5NggStageInfo(1, 1, 128, 2, 128, 1024, 1, 0) { IsWave64 = true, AmplifiedVerticesOut = 128 },
+                MeshOutputLocationMask = pixelReads,
+            }, ref cursor, out _);
+        }
+
+        var nine = Compile(0x37Fu);
+        var six = Compile(0x30Fu);
+        var none = Compile(0u);
+        Compile(null);
+        Assert.Equal(nine, Compile(0x37Fu));
+
+        Assert.Equal([0x37Fu, 0x30Fu, 0u, null], _guest.Compiler.Requests.Select(static request => request.MeshOutputLocationMask));
+        Assert.Equal(3, new[] { nine, six, none }.Distinct().Count());
+    }
+
     // Without the draw's primitive-shader state the same program is an ordinary vertex
     // shader, and the substitution still applies.
     [Fact]

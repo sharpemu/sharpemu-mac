@@ -33,8 +33,37 @@ public sealed class Gen5ExecSubsetAnalysisTests
     private uint BranchBack(uint targetPc) =>
         Add("SCbranchScc1", Gen5ShaderEncoding.Sopp, [], [], 0xBF850000u | (ushort)(short)((int)(targetPc - _pc - 4) / 4));
 
-    private bool Covers(uint earlier, uint later, bool wave32 = false) =>
-        new Gen5ExecSubsetAnalysis(new Gen5ShaderProgram(0x1000, _program), wave32).Covers(earlier, later);
+    private bool Covers(uint earlier, uint later, bool wave32 = false, bool singleMasks = false) =>
+        new Gen5ExecSubsetAnalysis(new Gen5ShaderProgram(0x1000, _program), wave32, singleMasks).Covers(earlier, later);
+
+    [Theory]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, false)]  // the backend writes the pair
+    [InlineData(false, true, false)]  // a 64-lane mask is a pair
+    public void AMaskSavedInVccHi_SurvivesACompare_WhenAMaskIsOneRegister(bool wave32, bool singleMasks, bool covered)
+    {
+        Kill();
+        var write = VectorAdd();
+        Scalar("SAndSaveexecB32", 107, Gen5Operand.Scalar(106));
+        Add("VCmpLtF32", Gen5ShaderEncoding.Vopc, [], [Gen5Operand.Vector(0), Gen5Operand.Vector(1)]);
+        Scalar("SMovB32", Exec, Gen5Operand.Scalar(107));
+        var after = VectorAdd();
+
+        Assert.Equal(covered, Covers(write, after, wave32, singleMasks));
+    }
+
+    [Fact]
+    public void AMaskSavedInVccLo_DoesNotSurviveACompare()
+    {
+        Kill();
+        var write = VectorAdd();
+        Scalar("SAndSaveexecB32", 106, Gen5Operand.Scalar(20));
+        Add("VCmpLtF32", Gen5ShaderEncoding.Vopc, [], [Gen5Operand.Vector(0), Gen5Operand.Vector(1)]);
+        Scalar("SMovB32", Exec, Gen5Operand.Scalar(106));
+        var after = VectorAdd();
+
+        Assert.False(Covers(write, after, wave32: true, singleMasks: true));
+    }
 
     [Fact]
     public void AWaterfallLoopUnderAPartialExec_OnlyNarrowsIt()

@@ -215,6 +215,15 @@ internal sealed class MetalImagePageOwners
             ? bucket[page & (BucketEntries - 1)]
             : null;
 
+    private long _additions;
+
+    /// <summary>
+    /// Moves with every image added, once its pages are counted. A range <see cref="MayHaveOwners"/> found free after this
+    /// was read stays free until it moves: an image that leaves only frees pages. (The cache's image-set version moves before
+    /// a new image is counted, so it cannot vouch for that.)
+    /// </summary>
+    public long Additions => Volatile.Read(ref _additions);
+
     /// <summary>
     /// Registers an image over <c>[address, address + size)</c>: counts first, then the
     /// owner lists. Caller holds the image cache lock.
@@ -228,9 +237,11 @@ internal sealed class MetalImagePageOwners
         }
 
         AdjustLiveOwners(address, size, 1);
+        Interlocked.Increment(ref _additions);
         if (IsFine(size))
         {
             AddFine(address, size, imageIdentifier, 1);
+            BumpStampVersions(address, size);
             return;
         }
 
@@ -239,6 +250,8 @@ internal sealed class MetalImagePageOwners
             GetOrCreate(page).Add(imageIdentifier);
             BumpVersion(page);
         }
+
+        BumpStampVersions(address, size);
     }
 
     /// <summary>
@@ -265,7 +278,103 @@ internal sealed class MetalImagePageOwners
             }
         }
 
+        BumpStampVersions(address, size);
         AdjustLiveOwners(address, size, -1);
+    }
+
+    // Texture memo stamps (MetalImageCache.TextureMemoStamp) ask whether an image came or went over their bytes. The owner
+    // versions above count per 1 MiB page, so a stamp over part of a page went stale whenever any image anywhere in that
+    // page did: one title's heap textures sit beside streamed and transient images, and ~210 of them a
+    // submission were looked up again in full (a fifth of its GPU worker). These count finer: per 1 MiB page an image
+    // covers whole (_wholeVersions), and per 64 KiB fine page inside a page an image covers only in part (_fineVersions),
+    // so StampVersionSum moves only for an image within 64 KiB of the stamp's bytes. They only grow, as the others do.
+    // SHARPEMU_METAL_V2_FINE_STAMP_VERSIONS=0 has stamps read the 1 MiB versions again.
+    public static readonly bool FineStampVersions =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_FINE_STAMP_VERSIONS") != "0";
+
+    /// <summary>The bytes a stamp's versions answer for beside its own: they can move only for an image that overlaps the
+    /// stamp's range rounded outward to this many (<see cref="StampVersionSum"/>).</summary>
+    public static ulong StampPageBytes => 1UL << (FineStampVersions ? FinePageBits : PageBits);
+
+    private readonly long[]?[] _wholeVersions = new long[]?[1 << FirstLevelBits];
+    private readonly long[]?[] _fineVersions = new long[]?[1 << (AddressSpaceBits - FinePageBits - FineSecondLevelBits)];
+
+    private void BumpStampVersions(ulong address, ulong size)
+    {
+        if (!FineStampVersions || !TryGetPageRange(address, size, out var first, out var lastExclusive))
+        {
+            return;
+        }
+
+        var end = address + size;
+        for (var page = first; page < lastExclusive; page++)
+        {
+            var pageStart = page << PageBits;
+            if (address <= pageStart && end >= pageStart + (1UL << PageBits))
+            {
+                Bump(_wholeVersions, page, SecondLevelBits, BucketEntries);
+                continue;
+            }
+
+            var firstFine = Math.Max(address, pageStart) >> FinePageBits;
+            var lastFine = (Math.Min(end, pageStart + (1UL << PageBits)) - 1) >> FinePageBits;
+            for (var finePage = firstFine; finePage <= lastFine; finePage++)
+            {
+                Bump(_fineVersions, finePage, FineSecondLevelBits, FineBucketEntries);
+            }
+        }
+    }
+
+    private static void Bump(long[]?[] levels, ulong index, int secondLevelBits, int bucketEntries)
+    {
+        ref var bucket = ref levels[index >> secondLevelBits];
+        bucket ??= new long[bucketEntries];
+        Volatile.Write(ref bucket[index & (ulong)(bucketEntries - 1)], bucket[index & (ulong)(bucketEntries - 1)] + 1);
+    }
+
+    private static long Read(long[]?[] levels, ulong index, int secondLevelBits, int bucketEntries) =>
+        Volatile.Read(ref levels[index >> secondLevelBits]) is { } bucket
+            ? Volatile.Read(ref bucket[index & (ulong)(bucketEntries - 1)])
+            : 0;
+
+    /// <summary>
+    /// <see cref="VersionSum"/> for a texture memo stamp: equal sums mean no image was added or removed within 64 KiB of
+    /// the range's bytes. A 1 MiB page the range covers whole reads its owner version (any image there overlaps the range);
+    /// a page it covers in part reads the versions of images covering that page whole and of the 64 KiB pages it covers.
+    /// </summary>
+    public long StampVersionSum(ulong address, ulong size)
+    {
+        if (!FineStampVersions)
+        {
+            return VersionSum(address, size);
+        }
+
+        if (!TryGetPageRange(address, size, out var first, out var lastExclusive))
+        {
+            return 0;
+        }
+
+        var end = address + size;
+        long sum = 0;
+        for (var page = first; page < lastExclusive; page++)
+        {
+            var pageStart = page << PageBits;
+            if (address <= pageStart && end >= pageStart + (1UL << PageBits))
+            {
+                sum += Read(_versions, page, SecondLevelBits, BucketEntries);
+                continue;
+            }
+
+            sum += Read(_wholeVersions, page, SecondLevelBits, BucketEntries);
+            var firstFine = Math.Max(address, pageStart) >> FinePageBits;
+            var lastFine = (Math.Min(end, pageStart + (1UL << PageBits)) - 1) >> FinePageBits;
+            for (var finePage = firstFine; finePage <= lastFine; finePage++)
+            {
+                sum += Read(_fineVersions, finePage, FineSecondLevelBits, FineBucketEntries);
+            }
+        }
+
+        return sum;
     }
 
     private void BumpVersion(ulong page)

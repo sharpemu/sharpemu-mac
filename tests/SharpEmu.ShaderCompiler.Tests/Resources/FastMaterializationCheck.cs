@@ -16,9 +16,17 @@ internal static class FastMaterializationCheck
     [ModuleInitializer]
     internal static void Install() => ResourceMaterializer.MaterializedCheck = Compare;
 
+    internal static long CheckedUnkept;
+
     private static void Compare(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, ResourceSnapshot expected, ResourceSpecialization expectedSpecialization)
     {
-        if (_running || MaterializationProgramCheck.Suspended || !ResourceMaterializer.CanMaterializeFast(plan))
+        if (_running || MaterializationProgramCheck.Suspended)
+        {
+            return;
+        }
+
+        CompareUnkept(plan, inputs, expected, expectedSpecialization);
+        if (!ResourceMaterializer.CanMaterializeFast(plan))
         {
             return;
         }
@@ -37,6 +45,56 @@ internal static class FastMaterializationCheck
 
                 Interlocked.Increment(ref Checked);
                 CompareOne(plan, expected, expectedSpecialization, fast, specialization);
+            }
+        }
+        finally
+        {
+            _running = false;
+        }
+    }
+
+    // The full path with its specialization remembered (ResourceMaterializer.Unkept.cs): built, built and kept, then taken.
+    private static void CompareUnkept(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, ResourceSnapshot expected,
+        ResourceSpecialization expectedSpecialization)
+    {
+        // Plans with candidate tables or record count proofs never take a remembered specialization, and the tests of those
+        // count what a materialization reads. A lookup on another thread may have refilled the program cache's inputs object
+        // since the snapshot was made (ShaderProgramCache): then there is nothing to compare with.
+        if (plan.IndirectImages.Count != 0 || plan.BufferCandidateTables.Count != 0 || plan.DeviceRecordCounts is not null ||
+            !inputs.UserData.SequenceEqual(expected.UserData))
+        {
+            return;
+        }
+
+        _running = true;
+        try
+        {
+            for (var pass = 0; pass < 3; pass++)
+            {
+                var snapshot = new ResourceSnapshot();
+                var specialization = new ResourceSpecialization();
+                if (!ResourceMaterializer.MaterializeRemembering(plan, inputs, ref snapshot, ref specialization, out _))
+                {
+                    throw new InvalidOperationException($"The remembering path refused a plan the full path materialised: hash=0x{plan.Hash:X16}.");
+                }
+
+                Interlocked.Increment(ref CheckedUnkept);
+                if (!expectedSpecialization.Equals(specialization))
+                {
+                    throw new InvalidOperationException($"A remembered specialization differs in pass {pass}: hash=0x{plan.Hash:X16} " +
+                        $"{expectedSpecialization.DifferenceFrom(specialization)}.");
+                }
+
+                Same("buffers", plan, expected.Buffers, snapshot.Buffers);
+                Same("images", plan, expected.Images, snapshot.Images);
+                Same("samplers", plan, expected.Samplers, snapshot.Samplers);
+                Same("table", plan, [expected.FlattenedResourceTable], [snapshot.FlattenedResourceTable]);
+                Same("user data", plan, [expected.UserData], [snapshot.UserData]);
+                if (!expected.Heaps.AsSpan().SequenceEqual(snapshot.Heaps) || !expected.DeviceAddressRanges.AsSpan().SequenceEqual(snapshot.DeviceAddressRanges) ||
+                    expected.BindlessImages.Length != snapshot.BindlessImages.Length || snapshot.MipStatistics is not null || snapshot.Origin is not null)
+                {
+                    throw new InvalidOperationException($"The heaps, ranges or tables of a remembered snapshot differ in pass {pass}: hash=0x{plan.Hash:X16}.");
+                }
             }
         }
         finally

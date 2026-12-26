@@ -44,6 +44,24 @@ internal sealed partial class MetalImageCache
     /// <summary>Whether an attachment acquire left an upload for the next pass to decide.</summary>
     public bool HasDeferredRefreshes => Volatile.Read(ref _deferredRefreshCount) != 0;
 
+    /// <summary>
+    /// Whether one of the waiting attachments is among these images: a holder of many bindings whose stamps name them (the
+    /// texture itself and every image over its bytes) has to resolve the wait first; for any other it changes nothing. The
+    /// worker's own list: only it defers and drains.
+    /// </summary>
+    internal bool DefersRefreshOfAny<TValue>(Dictionary<MetalCachedImage, TValue> images)
+    {
+        for (var index = 0; index < _deferredRefreshes.Count; index++)
+        {
+            if (images.ContainsKey(_deferredRefreshes[index].Image))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>Uploads dropped because the pass overwrote the whole image, and their guest bytes.</summary>
     public (long Refreshes, long Bytes) TakeSkippedRefreshes() =>
         (Interlocked.Exchange(ref _refreshesSkipped, 0), Interlocked.Exchange(ref _refreshSkippedBytes, 0));

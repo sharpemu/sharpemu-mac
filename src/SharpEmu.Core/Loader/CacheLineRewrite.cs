@@ -10,6 +10,9 @@ namespace SharpEmu.Core.Loader;
 // Cache-line instructions the PS5's Zen 2 has and some hosts do not, which fault with #UD there.
 // CLZERO (AMD only) clears the 64-byte line holding rAX; the trampoline stores the zeros instead.
 // CLWB only writes a line back and leaves memory as it is, so it becomes a NOP.
+// MONITORX arms a watch on a cache line and MWAITX sleeps until it is written or a timeout passes (AMD only; one title's
+// job system waits with them). A wake with nothing written is allowed, and the guest re-checks its condition after every
+// MWAITX, so MONITORX becomes a NOP and MWAITX a PAUSE: the loop spins politely instead of trapping (SIGILL) per wait.
 internal static class CacheLineRewrite
 {
     private const int CacheLineBytes = 64;
@@ -19,8 +22,9 @@ internal static class CacheLineRewrite
 
     private static readonly bool RewriteClzero = !Disabled && HostLacksClzero();
     private static readonly bool RewriteClwb = !Disabled && HostLacksClwb();
+    private static readonly bool RewriteMonitorx = !Disabled && HostLacksMonitorx();
 
-    internal static bool IsRequired { get; } = RewriteClzero || RewriteClwb;
+    internal static bool IsRequired { get; } = RewriteClzero || RewriteClwb || RewriteMonitorx;
 
     // Bytes the expansion of one instruction needs at most in the trampoline.
     internal const int MaximumExpansionBytes = 96;
@@ -59,9 +63,27 @@ internal static class CacheLineRewrite
         return (ebx & (1 << 24)) == 0;
     }
 
+    private static bool HostLacksMonitorx()
+    {
+        if (!X86Base.IsSupported)
+        {
+            return false;
+        }
+
+        var (maxExtended, _, _, _) = X86Base.CpuId(unchecked((int)0x8000_0000), 0);
+        if ((uint)maxExtended < 0x8000_0001)
+        {
+            return true;
+        }
+
+        var (_, _, ecx, _) = X86Base.CpuId(unchecked((int)0x8000_0001), 0);
+        return (ecx & (1 << 29)) == 0;
+    }
+
     internal static bool CanRewrite(in Instruction instruction) =>
         (RewriteClzero && instruction.Code is Code.Clzeroq or Code.Clzerod) ||
-        (RewriteClwb && instruction.Code == Code.Clwb_m8);
+        (RewriteClwb && instruction.Code == Code.Clwb_m8) ||
+        (RewriteMonitorx && instruction.Code is Code.Monitorxw or Code.Monitorxd or Code.Monitorxq or Code.Mwaitx);
 
     internal static IList<Instruction> Expand(IList<Instruction> instructions)
     {
@@ -93,9 +115,15 @@ internal static class CacheLineRewrite
 
     internal static void EmitExpansion(Assembler a, in Instruction instruction)
     {
-        if (instruction.Code == Code.Clwb_m8)
+        if (instruction.Code is Code.Clwb_m8 or Code.Monitorxw or Code.Monitorxd or Code.Monitorxq)
         {
             a.nop();
+            return;
+        }
+
+        if (instruction.Code == Code.Mwaitx)
+        {
+            a.pause();
             return;
         }
 

@@ -70,6 +70,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     public void BeginSubmission(int queueId, ulong submissionId, object? geometrySnapshots)
     {
+        NoteCommandMemory(queueId, submissionId);
         if (OnCommandThread)
         {
             // The translation state belongs to the interpreting thread; the command buffer to the worker.
@@ -114,6 +115,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         NoteLabelStagedReadsSubmission();
         NativeOcclusionBeginQueue(queueId);
         NoteStreamSubmission(queueId, submissionId);
+        EnterCommandMemory(queueId, submissionId);
         CommitCoalescedIfOverdue();
         _ = EnsureCommandBuffer();
     }
@@ -829,10 +831,12 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     /// <summary>Whether the worker commits the open buffer for a GPU that has run dry.</summary>
     internal bool CommitWhenGpuDry { get; set; } = SharpEmu.HLE.Diagnostics.LiveSwitches.CommitWhenGpuDry.Value != 0;
 
-    internal long GpuDryMinCommands { get; set; } = MetalV2Diagnostics.GpuDryMinCommands;
+    internal long GpuDryMinCommands { get; set; } = SharpEmu.HLE.Diagnostics.LiveSwitches.GpuDryMinCommands.Value;
 
     internal long GpuDryMinTicks { get; set; } =
-        MetalV2Diagnostics.GpuDryMinMicroseconds * System.Diagnostics.Stopwatch.Frequency / 1_000_000L;
+        GpuDryTicks(SharpEmu.HLE.Diagnostics.LiveSwitches.GpuDryMinMicroseconds.Value);
+
+    private static long GpuDryTicks(int microseconds) => microseconds * System.Diagnostics.Stopwatch.Frequency / 1_000_000L;
 
     internal long GpuDrySplitTicksPerMb { get; set; } =
         MetalV2Diagnostics.GpuDrySplitMicrosecondsPerMb * System.Diagnostics.Stopwatch.Frequency / 1_000_000L;
@@ -1831,7 +1835,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             using (SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(
                 SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.CommandCpBookkeeping))
             {
+                _ringValue = sourceIsFinal ? RingValueOf(in copy) : null;
                 NoteHeldCopyWrite(copy.GuestAddress, (ulong)copy.Bytes, origin);
+                _ringValue = null;
             }
 
             _pendingLabelWrites++;
@@ -2274,10 +2280,11 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             }
 
             var headSerial = _inFlightSerials[_inFlightHead];
+            var idleTimes = _inFlightIdleTimes[_inFlightHead];
             _inFlightBuffers[_inFlightHead] = 0;
             _inFlightHead = (_inFlightHead + 1) % MaxInFlightSubmissions;
             _inFlightCount--;
-            SampleSubmission(head, headSerial);
+            SampleSubmission(head, headSerial, in idleTimes);
             MetalNative.SendVoid(head, SelRelease);
         }
     }
@@ -2632,6 +2639,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
 
         _cpOverlay.Add(address, source, serial);
+        NoteWriteProvenance(address, (ulong)source.Length, 0, 4);
         return true;
     }
 
@@ -2759,6 +2767,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             }
 
             _cpOverlay.AddQwords(address, count, strideBytes, value, serial);
+            NoteWriteProvenance(address, (ulong)count * strideBytes, 0, 4);
         }
 
         if (CommandProcessorWriteBatching.Verify)
@@ -3382,7 +3391,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
     }
 
-    // SHARPEMU_METAL_V2_LABEL_BARRIER_DEVICE_WAIT (on; =0 off): a CPU-visible barrier signals its shared event and then
+    // SHARPEMU_METAL_V2_LABEL_BARRIER_DEVICE_WAIT (on before macOS 27.3, off from there; =1 on, =0 off): a CPU-visible barrier signals its shared event and then
     // waits on a device-only event signalled right after it, instead of waiting on the shared event itself. The shared
     // signal is what publishes the earlier stores; the wait only has to start the next pass after that signal has run.
     // Apple documents that Metal updates an event "after the GPU finishes the buffer's prior commands"
@@ -3397,9 +3406,20 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // the same GPU time as a delay still lets tries through. Do not reorder (device pair first: 500 of 500 stale) and
     // do not drop the wait (shared signal alone: stale in most tries). The pair costs 60-100 us less GPU time than a
     // wait on the shared event, which goes through the event's CPU side. Demon's Souls pays ~43 of them a frame.
-    // =0 waits on the shared event as before.
-    internal static readonly bool DefaultCpuBarrierWaitsOnDevice =
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_LABEL_BARRIER_DEVICE_WAIT") != "0";
+    // Off by default from macOS 27.3 (26C62, M5 Pro) on: there the CPU saw the label before an earlier store in 290-300 of 300
+    // tries of this form, and in none of 300 of the wait on the shared event (the same test). A guest that polls such a label
+    // then reads results the GPU has not published: one title built broken BVHs from unsorted keys and followed
+    // pointers that were still vertex data.
+    internal static readonly bool DefaultCpuBarrierWaitsOnDevice = CpuBarrierWaitsOnDeviceBy(
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_LABEL_BARRIER_DEVICE_WAIT"),
+        OperatingSystem.IsMacOSVersionAtLeast(27, 3));
+
+    internal static bool CpuBarrierWaitsOnDeviceBy(string? value, bool deviceWaitLosesOrder) => value switch
+    {
+        "1" => true,
+        "0" => false,
+        _ => !deviceWaitLosesOrder,
+    };
 
     internal bool CpuBarrierWaitsOnDevice { get; set; } = DefaultCpuBarrierWaitsOnDevice;
 

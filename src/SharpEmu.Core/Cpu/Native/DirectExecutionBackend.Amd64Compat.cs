@@ -29,6 +29,7 @@ public sealed partial class DirectExecutionBackend
     private static int _streamingStoreAnnounced;
     private static int _clzeroStubAnnounced;
     private readonly ConcurrentDictionary<ulong, byte> _replacedStreamingStores = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, byte> _monitorxSites = new();
 
     private unsafe bool TryRecoverAmdCompatInstruction(void* contextRecord, ulong rip)
     {
@@ -69,6 +70,12 @@ public sealed partial class DirectExecutionBackend
         if (opcode[2] == 0xFB)
         {
             Thread.Yield();
+        }
+        else if (_monitorxSites.TryAdd(rip, 0))
+        {
+            // Each wait loop names the cache line it watches once: that is what a stalled loop is waiting for.
+            Console.Error.WriteLine(
+                $"[LOADER][INFO] MONITORX wait site: rip=0x{rip:X16} address=0x{ReadCtxU64(contextRecord, 120):X16}");
         }
 
         WriteCtxU64(contextRecord, CTX_RIP, rip + 3);

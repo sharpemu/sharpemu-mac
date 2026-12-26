@@ -148,6 +148,27 @@ public sealed class MetalGpuDryCommitTests(ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    public void TheBarsFollowTheirLiveSwitches()
+    {
+        if (!RequireDevice()) return;
+        var (commands, microseconds) = (LiveSwitches.GpuDryMinCommands, LiveSwitches.GpuDryMinMicroseconds);
+        var (savedCommands, savedMicroseconds) = (commands.Value, microseconds.Value);
+        try
+        {
+            using var rig = new MetalPassRig(Device.Value, 1024 * 1024);
+            commands.SetNow(8);
+            microseconds.SetNow(100);
+            Assert.Equal(8, rig.Host.GpuDryMinCommands);
+            Assert.Equal(System.Diagnostics.Stopwatch.Frequency / 10_000, rig.Host.GpuDryMinTicks);
+        }
+        finally
+        {
+            commands.SetNow(savedCommands);
+            microseconds.SetNow(savedMicroseconds);
+        }
+    }
+
     private sealed record Outcome(
         byte[] Pixels, long Passes, string EndFlushBy, long Commits, long RefusedCommands, long RefusedSplit);
 

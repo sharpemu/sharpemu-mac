@@ -146,6 +146,18 @@ public sealed class CommandSubmission
 
     public CommandSubmissionKind Kind { get; }
 
+    // The guest mapping table's version when the guest submitted this (KernelMemoryCompatExports.RegionVersion; the
+    // submission is built on the submitting thread). A shader store in it can only land where the protections allowed
+    // at some moment from then on, even when the worker records it much later.
+    public long RegionVersion { get; } = AmbientRegionVersion ?? SharpEmu.Libs.Kernel.KernelMemoryCompatExports.RegionVersion;
+
+    /// <summary>
+    /// The guest's mapping-table version for submissions built on this thread for another process (the split's GPU
+    /// process builds them from messages; the guest process stamped each with its version when it submitted).
+    /// </summary>
+    [ThreadStatic]
+    public static long? AmbientRegionVersion;
+
     internal bool DeferredFrameBoundary { get; set; }
 
     public int QueueId { get; }

@@ -8526,6 +8526,14 @@ public sealed unsafe partial class DirectExecutionBackend :
 			"1",
 			StringComparison.Ordinal);
 		var nextSnapshotTimestamp = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
+		// SHARPEMU_LOG_GUEST_THREAD_SNAPSHOTS=changes prints a thread only when what it is doing changed.
+		var snapshotsOnChange = string.Equals(
+			Environment.GetEnvironmentVariable("SHARPEMU_LOG_GUEST_THREAD_SNAPSHOTS"),
+			"changes",
+			StringComparison.Ordinal);
+		logSnapshots |= snapshotsOnChange;
+		var lastSnapshots = new Dictionary<ulong, string>();
+		var snapshotsStarted = Environment.TickCount64;
 		_readyDispatchStop = false;
 		lock (_guestThreadGate)
 		{
@@ -8562,15 +8570,25 @@ public sealed unsafe partial class DirectExecutionBackend :
 					{
 						foreach (var thread in _guestThreads.Values)
 						{
-							Console.Error.WriteLine(
-								$"[LOADER][TRACE] guest_thread.snapshot " +
-								$"handle=0x{thread.ThreadHandle:X16} name='{thread.Name}' " +
+							// What the thread is doing, without its import count: a thread is printed again only when
+							// that changes, so a run of hundreds of threads logs their transitions, not a census a second.
+							var doing =
 								$"state={thread.State} executor={thread.ExecutorActive} " +
-								$"imports={Interlocked.Read(ref thread.ImportCount)} " +
 								$"nid={Volatile.Read(ref thread.LastImportNid) ?? "none"} " +
 								$"ret=0x{Volatile.Read(ref thread.LastReturnRip):X16} " +
 								$"block={thread.BlockReason ?? "none"} " +
-								$"wake={thread.BlockWakeKey ?? "none"} " +
+								$"wake={thread.BlockWakeKey ?? "none"}";
+							if (snapshotsOnChange &&
+								lastSnapshots.TryGetValue(thread.ThreadHandle, out var previous) && previous == doing)
+							{
+								continue;
+							}
+
+							lastSnapshots[thread.ThreadHandle] = doing;
+							Console.Error.WriteLine(
+								$"[LOADER][TRACE] guest_thread.snapshot t={Environment.TickCount64 - snapshotsStarted}ms " +
+								$"handle=0x{thread.ThreadHandle:X16} name='{thread.Name}' {doing} " +
+								$"imports={Interlocked.Read(ref thread.ImportCount)} " +
 								$"host_managed={thread.HostThread?.ManagedThreadId ?? 0} " +
 								$"host_tid={Volatile.Read(ref thread.HostThreadId)}");
 						}

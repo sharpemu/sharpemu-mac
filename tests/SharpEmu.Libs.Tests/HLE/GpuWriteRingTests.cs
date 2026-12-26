@@ -214,4 +214,45 @@ public sealed class GpuWriteRingTests
             File.Delete(path);
         }
     }
+
+    // A store of a few bytes keeps its value and its thread, whatever the ring's smallest GPU write is.
+    [Fact]
+    public void AHostStoreIsKeptWithItsValue()
+    {
+        const ulong Word = Base + 0x4_0000;
+        GpuWriteRing.RecordHostStore(Word + 4, BitConverter.GetBytes(12u));
+        GpuWriteRing.RecordHostStore(Word + 0x100, BitConverter.GetBytes(0xDEAD_BEEFu));
+
+        var line = Assert.Single(GpuWriteRing.Describe(Word, Word + 8));
+        Assert.Contains("size=0x4", line);
+        Assert.Contains($"kind={GpuWriteRing.HostStoreKind}", line);
+        Assert.Contains("value=0xC", line);
+    }
+
+    // The report lists small writes apart from the ones that cover everything near the fault, and says which had landed.
+    [Fact]
+    public void WritesAreSelectedBySizeAndSayWhetherTheyHaveLanded()
+    {
+        const ulong Object = Base + 0x8_0000;
+        const ulong Landed = 0x7_0001;
+        const ulong Pending = 0x7_0002;
+        var was = GpuWriteRing.Enabled;
+        GpuWriteRing.Enabled = true;
+        try
+        {
+            GpuWriteRing.Record(Object, 0x20, Landed, "gpu:storage", "dispatch", "small");
+            GpuWriteRing.Record(Object - 0x1000, 0x10_0000, Pending, "gpu:storage", "dispatch", "large");
+            GpuWriteRing.NoteCompleted(Landed);
+
+            Assert.Contains("large", Assert.Single(GpuWriteRing.Describe(Object, Object + 8, byBacking: false, 8, 0x10000, ulong.MaxValue)));
+            var small = Assert.Single(GpuWriteRing.Describe(Object, Object + 8, byBacking: false, 8, 0, 0x10000));
+            Assert.Contains("small", small);
+            Assert.Contains(" landed=+", small);
+            Assert.EndsWith(" pending", GpuWriteRing.Describe(Object, Object + 8)[0]);
+        }
+        finally
+        {
+            GpuWriteRing.Enabled = was;
+        }
+    }
 }

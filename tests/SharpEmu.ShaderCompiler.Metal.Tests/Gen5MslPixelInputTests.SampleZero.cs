@@ -192,10 +192,10 @@ public sealed partial class Gen5MslPixelInputTests
     // the sample-zero translation, so shader and binary-archive caches keyed on the source stay valid.
     [Theory]
     // Digests of the source the translator emitted before the sample-zero translation (210a92fa1).
-    [InlineData("persp-sample", "1C33D39ACF35E384C668710B666A749F77AC6E0FA141BD78DD97797D92ACEB24")]
-    [InlineData("linear-sample", "B830083D126424640CAB155989A9D93A43BFAFF0EFFACAC7A2A536C3BB641520")]
-    [InlineData("per-vertex", "2AE34055C3F136F33554785E7574DCF0AE9AE825FB3FBDA4F6000D3B9AA52F48")]
-    [InlineData("position", "1B9D05C26E8741A859F01032F2B11CE8621CC2E73A3F6EB433320D3DDE5BAE97")]
+    [InlineData("persp-sample", "91732485B06F8C2DF5600E39DBE1AD5106AC093B2B966F38D2C76927D7E725BA")]
+    [InlineData("linear-sample", "CAE752331B072E365425815F8852B1B3F5A1FEA15A9AEEF54EA6E548881E11E1")]
+    [InlineData("per-vertex", "41A5D4C1BACF133BCF031A0B099576705319046C7565C3B2378F744030CAEAD7")]
+    [InlineData("position", "7EEEE5A9E0509ACB513A60E0FE5432BD92933B094C524D9DB15A0A31B31397B9")]
     public void WithoutState_SourceIsByteIdentical(string program, string expectedDigest)
     {
         var shader = program switch

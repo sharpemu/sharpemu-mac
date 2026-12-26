@@ -306,4 +306,207 @@ public sealed class DeviceRecordCountTests
             Dispatch with { GroupsX = 1 }, new HashSet<uint> { 24 }, out var spans));
         Assert.Equal(20ul, spans[24].Size);
     }
+
+    // ---- integer division through the float reciprocal ----
+
+    private const uint DivisionStore = 0x1000;
+    private static readonly DispatchBufferFootprint.Dispatch DivisionDispatch = new(1, 1, 1, 8, 1, 1, 64, 1, new(8, null, null, null));
+
+    // Stores one dword at element (workgroup / s4) * s5 + workgroup % s4 + thread, as a merge sort's pass finds its block,
+    // with the division compilers expand for this hardware: the reciprocal estimate scaled just under 2^32, one integer
+    // refinement, two unsigned corrections. A quotient one too high makes the remainder wrap. The buffer is s0 (and s1), its
+    // record count the dword at s2 (and s3).
+    private static Gen5ShaderProgram DivisionProgram()
+    {
+        var program = new List<Gen5ShaderInstruction>();
+        void Add(Func<uint, Gen5ShaderInstruction> make) =>
+            program.Add(make(program.Count == 0 ? 0 : program[^1].Pc + (uint)program[^1].Words.Count * 4));
+        var s = new Func<uint, Gen5Operand>(Gen5Operand.Scalar);
+        var v = new Func<uint, Gen5Operand>(Gen5Operand.Vector);
+        Add(pc => MoveScalarRegister(pc, 12, 2));
+        Add(pc => Sop2(pc, "SOrB32", 13, s(3), Operand(4u << 16)));
+        Add(pc => MoveScalar(pc, 14, 1));
+        Add(pc => MoveScalar(pc, 15, 0x16204));
+        Add(pc => MoveScalar(pc, 3, 0x16204));
+        Add(pc => ScalarBufferLoad(pc, 12, 2));
+        Add(pc => Vop1(pc, "VCvtF32U32", 1, s(4)));
+        Add(pc => Vop1(pc, "VRcpIflagF32", 1, v(1)));
+        Add(pc => Vop2(pc, "VMulF32", 1, v(1), Operand(0x4F7FFFFE)));
+        Add(pc => Vop1(pc, "VCvtU32F32", 1, v(1)));
+        Add(pc => ReadFirstLane(pc, 7, 1));
+        Add(pc => Sop2(pc, "SSubI32", 6, Operand(0), s(4)));
+        Add(pc => Sop2(pc, "SMulI32", 6, s(6), s(7)));
+        Add(pc => Sop2(pc, "SMulHiU32", 6, s(6), s(7)));
+        Add(pc => Sop2(pc, "SAddI32", 6, s(7), s(6)));
+        Add(pc => Sop2(pc, "SMulHiU32", 7, s(6), s(8)));
+        Add(pc => Sop2(pc, "SMulI32", 6, s(7), s(4)));
+        Add(pc => Sop2(pc, "SSubI32", 6, s(8), s(6)));
+        Add(pc => Sop2(pc, "SSubI32", 10, s(6), s(4)));
+        Add(pc => Sopc(pc, "SCmpGeU32", s(6), s(4)));
+        Add(pc => Sop2(pc, "SCselectB32", 9, Operand(1), Operand(0)));
+        Add(pc => Sop2(pc, "SCselectB32", 6, s(10), s(6)));
+        Add(pc => Sop2(pc, "SSubI32", 11, s(6), s(4)));
+        Add(pc => Sopc(pc, "SCmpGeU32", s(6), s(4)));
+        Add(pc => Sop2(pc, "SCselectB32", 10, Operand(1), Operand(0)));
+        Add(pc => Sop2(pc, "SCselectB32", 6, s(11), s(6)));
+        Add(pc => Sop2(pc, "SAddI32", 7, s(7), s(9)));
+        Add(pc => Sop2(pc, "SAddI32", 7, s(7), s(10)));
+        Add(pc => Sop2(pc, "SMulI32", 7, s(7), s(5)));
+        Add(pc => Vop2(pc, "VAddI32", 1, s(6), v(0)));
+        Add(pc => Vop2(pc, "VAddI32", 1, s(7), v(1)));
+        Add(pc => BufferAccess(pc, "BufferStoreDword", 0, indexEnabled: true, vectorAddress: 1));
+        Add(EndProgram);
+        return Program([.. program]);
+    }
+
+    private static uint DivisionStorePc(Gen5ShaderProgram program) =>
+        program.Instructions.Single(instruction => instruction.Opcode == "BufferStoreDword").Pc;
+
+    private static uint[] DivisionInputs(uint divisor, uint scale) => [(uint)DivisionStore, 4u << 16, 0x2000, 0, divisor, scale];
+
+    private static bool Bounded(uint divisor, uint scale, uint groups, bool refined, out ulong size)
+    {
+        var program = DivisionProgram();
+        var pc = DivisionStorePc(program);
+        var proved = DispatchBufferFootprint.TryEvaluate(program, DivisionInputs(divisor, scale), 0, DivisionDispatch with { GroupsX = groups },
+            new HashSet<uint> { pc }, out var spans, refined);
+        size = proved ? spans[pc].Size : 0;
+        return proved;
+    }
+
+    // The bytes the program stores to when the device's reciprocal is `steps` representable values from the correctly
+    // rounded one, as the program above computes them, wrapping included.
+    private static ulong Touched(uint divisor, uint scale, uint groups, int steps)
+    {
+        var reciprocal = BitConverter.UInt32BitsToSingle(
+            (uint)(BitConverter.SingleToUInt32Bits((float)(1d / (float)divisor)) + steps));
+        var estimate = (uint)(BitConverter.UInt32BitsToSingle(0x4F7FFFFE) * reciprocal);
+        var refined = unchecked(estimate + (uint)((ulong)unchecked((0u - divisor) * estimate) * estimate >> 32));
+        ulong end = 0;
+        for (var group = 0u; group < groups; group++)
+        {
+            var quotient = (uint)((ulong)refined * group >> 32);
+            var rest = unchecked(group - quotient * divisor);
+            for (var correction = 0; correction < 2; correction++)
+            {
+                if (rest < divisor) continue;
+                quotient++;
+                rest -= divisor;
+            }
+
+            for (var thread = 0u; thread < 8; thread++)
+                end = Math.Max(end, ((ulong)unchecked(quotient * scale + rest + thread) + 1) * 4);
+        }
+
+        return end;
+    }
+
+    // One title's merge sort divides the workgroup by its stride; the passes of strides 4, 8 and 16 were refused,
+    // so the worker read the element count the GPU was still writing (one wait a frame).
+    [Fact]
+    public void ADivisionByAPowerOfTwoIsBoundedExactly()
+    {
+        var refusedBefore = 0;
+        for (var shift = 0; shift <= 20; shift++)
+        {
+            foreach (var groups in new uint[] { 1, 16, 32, 100 })
+            {
+                Assert.True(Bounded(1u << shift, 64, groups, refined: true, out var size), $"divisor=2^{shift} groups={groups}");
+                Assert.Equal(Touched(1u << shift, 64, groups, steps: 0), size);
+                refusedBefore += Bounded(1u << shift, 64, groups, refined: false, out _) ? 0 : 1;
+            }
+        }
+
+        Assert.True(refusedBefore > 0, "the wide reciprocal refuses none of them: the refined one changes nothing");
+    }
+
+    // Any other divisor: the emitted reciprocal can be one value to either side of the correctly rounded one, and what is
+    // bounded has to hold for all three. A divisor for which one of them leads astray is refused.
+    [Fact]
+    public void WhatIsBoundedCoversEveryReciprocalTheTranslatorsCanProduce()
+    {
+        var bounded = 0;
+        for (var divisor = 1u; divisor <= 257; divisor++)
+        {
+            if (!Bounded(divisor, 64, 32, refined: true, out var size)) continue;
+            bounded++;
+            var steps = uint.IsPow2(divisor) ? 0 : 1;
+            for (var step = -steps; step <= steps; step++)
+                Assert.True(Touched(divisor, 64, 32, step) <= size, $"divisor={divisor} step={step} size={size}");
+        }
+
+        Assert.True(bounded > 9, $"only {bounded} divisors are bounded");
+    }
+
+    // The reciprocal with nothing after it to correct it: a byte offset near 2^24, where neighbouring floats are one apart,
+    // scaled from the reciprocal of 2^n - 1, whose neighbours are twice as far apart as the product's. A device one value
+    // above the correctly rounded reciprocal stores two bytes further, past what the product's own rounding covers.
+    [Theory]
+    [InlineData(255u)]
+    [InlineData(1023u)]
+    [InlineData(65535u)]
+    public void AnOffsetScaledFromAnInexactReciprocalIsBoundedForItsNeighboursToo(uint divisor)
+    {
+        var scale = (float)(divisor * 15_900_000d);
+        var program = Program(Vop1(0, "VCvtF32U32", 1, Operand(divisor)), Vop1(4, "VRcpIflagF32", 1, Gen5Operand.Vector(1)),
+            Vop2(8, "VMulF32", 1, Gen5Operand.Vector(1), Operand(BitConverter.SingleToUInt32Bits(scale))),
+            Vop1(12, "VCvtU32F32", 1, Gen5Operand.Vector(1)),
+            BufferAccess(16, "BufferStoreDword", 0, offsetEnabled: true, vectorAddress: 1), EndProgram(24));
+        Assert.True(DispatchBufferFootprint.TryEvaluate(program, [0x1000, 4u << 16, 100, 0x16204], 0,
+            Dispatch with { GroupsX = 1 }, new HashSet<uint> { 16 }, out var spans, refinedReciprocal: true));
+        ulong End(int steps) => (uint)(scale * BitConverter.UInt32BitsToSingle(
+            (uint)(BitConverter.SingleToUInt32Bits((float)(1d / divisor)) + steps))) + 4ul;
+        Assert.True(End(1) >= End(0) + 2, "the neighbour stores no further: this divisor tests nothing");
+        for (var step = -1; step <= 1; step++)
+            Assert.True(End(step) <= spans[16].Size, $"step={step} stores to {End(step)}, bounded at {spans[16].Size}");
+    }
+
+    // Through the plan and its cache: bounded without reading the count, read again as soon as the switch is off, and
+    // bounded again when it is back on, with nothing kept from one setting to the other.
+    [Fact]
+    public void TheSwitchChoosesBetweenTheBoundAndTheCountAtEveryUse()
+    {
+        var plan = ShaderResourcePlan.Extract(DivisionProgram(), ShaderStage.Compute, Hash, 0, 6, deviceRecordCounts: true);
+        var counts = plan.DeviceRecordCounts!;
+        counts.QueueProof = action => { action(); return true; };
+        var reads = 0;
+        bool Read(ulong address, out uint value) { Assert.Equal(0x2000ul, address); reads++; value = 7; return true; }
+        static bool Resident(ulong address, Span<byte> destination, bool clean) => false;
+        var cache = new ResourceMaterializationCache();
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        var inputs = new ResourceRuntimeInputs
+        {
+            UserData = DivisionInputs(4, 64), ShaderBase = 0x8000, ReadMemory = Read, ReadCleanMemory = Read, IsRangeMapped = (_, _) => true,
+            ComputeState = new(64, 8, 1, 1, false, 0, 1) { Dispatch = DivisionDispatch with { GroupsX = 32 }, DeviceCountProof = true },
+        };
+        Assert.False(Bounded(4, 64, 32, refined: false, out _));
+        ulong Size()
+        {
+            Assert.True(cache.Materialize(plan, inputs, Resident, ref snapshot, ref specialization, out _));
+            return Assert.Single(snapshot.DeviceAddressRanges).Size;
+        }
+
+        try
+        {
+            var whole = Touched(4, 64, 32, steps: 0);
+            DeviceRecordCountPlan.t_refinedOverride = true;
+            _ = Size();
+            reads = 0;
+            Assert.Equal(whole, Size());
+            Assert.Equal(whole, Size());
+            Assert.Equal(0, reads);
+            DeviceRecordCountPlan.t_refinedOverride = false;
+            Assert.Equal(7ul * 4, Size());
+            Assert.True(reads > 0);
+            DeviceRecordCountPlan.t_refinedOverride = true;
+            reads = 0;
+            Assert.Equal(whole, Size());
+            Assert.Equal(0, reads);
+        }
+        finally
+        {
+            DeviceRecordCountPlan.t_refinedOverride = null;
+        }
+    }
 }

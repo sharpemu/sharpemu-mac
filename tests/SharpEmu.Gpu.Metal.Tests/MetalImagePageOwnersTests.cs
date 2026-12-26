@@ -135,4 +135,39 @@ public sealed class MetalImagePageOwnersTests
             Assert.False(owners.HasFineOwners(page));
         }
     }
+
+    // A texture memo stamp's sum (StampVersionSum) moves for an image within 64 KiB of the stamp's bytes, whole page or
+    // fine, and not for one elsewhere in the same 1 MiB page; a page the range covers whole moves for any image in it.
+    [Fact]
+    public void StampVersionsMoveOnlyForImagesNearTheStampedBytes()
+    {
+        if (!MetalImagePageOwners.FineStampVersions)
+        {
+            return;
+        }
+
+        var owners = new MetalImagePageOwners();
+        var stamped = Base + 2 * FinePage;
+        var before = owners.StampVersionSum(stamped, FinePage);
+
+        owners.Add(Base + 10 * FinePage, FinePage, new ResourceSlotIdentifier(10, 1));
+        Assert.Equal(before, owners.StampVersionSum(stamped, FinePage));
+        Assert.NotEqual(0L, owners.VersionSum(Base, 1));
+
+        owners.Add(Base + 2 * FinePage + 0x1000, 0x1000, new ResourceSlotIdentifier(11, 1));
+        var near = owners.StampVersionSum(stamped, FinePage);
+        Assert.NotEqual(before, near);
+
+        owners.Add(Base, OwnerPage, new ResourceSlotIdentifier(12, 1));
+        var whole = owners.StampVersionSum(stamped, FinePage);
+        Assert.NotEqual(near, whole);
+
+        owners.Remove(Base + 10 * FinePage, FinePage, new ResourceSlotIdentifier(10, 1));
+        Assert.Equal(whole, owners.StampVersionSum(stamped, FinePage));
+
+        // A range over two whole pages reads their owner versions: an image anywhere in them moves it.
+        var wide = owners.StampVersionSum(Base, 2 * OwnerPage);
+        owners.Add(Base + OwnerPage + 7 * FinePage, FinePage, new ResourceSlotIdentifier(13, 1));
+        Assert.NotEqual(wide, owners.StampVersionSum(Base, 2 * OwnerPage));
+    }
 }

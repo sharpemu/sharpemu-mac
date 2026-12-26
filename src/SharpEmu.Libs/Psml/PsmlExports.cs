@@ -328,7 +328,11 @@ public static partial class PsmlExports
 
     // Public for the host window (F10) and the split's GPU process.
     public static bool CaptureEnabled => VideoOut.Upscaling.SuperResolutionSettings.Enabled &&
-        Environment.GetEnvironmentVariable("SHARPEMU_PSSR_CAPTURE") == "1";
+        (Environment.GetEnvironmentVariable("SHARPEMU_PSSR_CAPTURE") == "1" || CaptureTrigger is not null);
+
+    // SHARPEMU_PSSR_CAPTURE=/path: a script's F10. Creating the file captures; the capture it starts removes it.
+    private static string? CaptureTrigger =>
+        Environment.GetEnvironmentVariable("SHARPEMU_PSSR_CAPTURE") is { } path && Path.IsPathRooted(path) ? path : null;
 
     /// <summary>The split's GPU process: a guest request <see cref="CaptureRelay"/> sent from the guest process.</summary>
     public static int RequestCaptureForContext(uint contextId, int frames)
@@ -390,7 +394,13 @@ public static partial class PsmlExports
     {
         if (Volatile.Read(ref _capture) is null)
         {
-            return null;
+            if (CaptureTrigger is not { } trigger || !File.Exists(trigger))
+            {
+                return null;
+            }
+
+            File.Delete(trigger);
+            RequestCaptureFromWindow();
         }
 
         lock (Gate)

@@ -18,6 +18,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 ///                event, or on a device-only event signalled after it (SHARPEMU_METAL_V2_LABEL_BARRIER_DEVICE_WAIT).
 /// label_mix      the landed copies: command-processor writes, causal ones, CPU-visible and device-only end-of-pipe
 ///                labels, and the rest (GDS stores, occlusion dumps).
+/// label_wb_carried labels ordered for the CPU because of a write-back asked for in an earlier packet
+///                (GpuCommandInterpreter.LabelWriteBackCarry).
 /// label_force_by the first held copy a forcing range overlapped, and label_force_range that range's size.
 /// label_in_encoder_refused why a landing with a compute encoder open did not fold into it (cpu_order: a label in it
 ///                follows a store the CPU cannot see yet, CpuOrderedLabels).
@@ -198,6 +200,8 @@ internal sealed partial class MetalRenderHost
         var text = new System.Text.StringBuilder(256);
         text.Append(" cp_write_order_suspects=")
             .Append(SharpEmu.Libs.Gpu.GpuCommands.GpuCommandInterpreter.TakeCpWriteOrderSuspects());
+        text.Append(" label_wb_carried=")
+            .Append(SharpEmu.Libs.Gpu.GpuCommands.GpuCommandInterpreter.TakeLabelsCarryingWriteBack());
         text.Append(" label_cp_in_encoder=").Append(Interlocked.Exchange(ref _labelCpInEncoder, 0));
         Append(text, "label_land", LabelLandNames, _labelLand);
         Append(text, "label_batch", LabelBatchNames, _labelBatch);

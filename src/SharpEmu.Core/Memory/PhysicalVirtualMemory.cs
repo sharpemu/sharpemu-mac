@@ -1633,6 +1633,18 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
         return !_disposed && _backedSpace is { } backed && backed.TryResolveAlias(GuestAddressWindow.ToGuest(address), size, out alias);
     }
 
+    public bool TryCollectMappingChanges(long since, List<(ulong Address, ulong Size)> changes, out long now)
+    {
+        if (!_disposed && _backedSpace is { } backed)
+        {
+            return backed.TryCollectMappingChanges(since, changes, out now);
+        }
+
+        changes.Clear();
+        now = long.MinValue;
+        return false;
+    }
+
     public bool TryResolveBackingAliasSpan(ulong address, ulong size, out ulong alias)
     {
         alias = 0;
@@ -2917,6 +2929,11 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
     public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source)
     {
         virtualAddress = GuestAddressWindow.ToGuest(virtualAddress);
+        if (GpuWriteRing.KeepsHostStores)
+        {
+            GpuWriteRing.RecordHostStore(virtualAddress, source);
+        }
+
         OrdinaryWriteFailure failure = default;
         GuestSpaceOwner? diagnosticSpace = null;
         try

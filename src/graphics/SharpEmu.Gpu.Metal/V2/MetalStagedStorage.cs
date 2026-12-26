@@ -21,7 +21,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// what the guest sees - one buffer - and keeps a pass of draws over the same table from
 /// gathering it once per draw. A copy is dropped as soon as anything else writes its
 /// bytes. A binding of a different range over a copy's bytes first has the copy's stores
-/// written back, so it reads or writes after them in stream order.
+/// written back, so it reads or writes after them in stream order. Different ranges over
+/// the same bytes inside one dispatch share a copy of what they span
+/// (MetalRenderHost.SharedStaging.cs): two copies would not see each other's stores, and
+/// their writebacks would merge byte by byte.
 ///
 /// Only the bytes the shader changed are written back. Each copy keeps a second, pristine
 /// copy of what it was staged from, and the writeback kernel stores a byte into guest
@@ -365,6 +368,12 @@ internal sealed unsafe class MetalStagedStorage(MetalGuestMemory memory, MetalSt
                 {
                     cache?.Touch(copy, submissionSerial);
                     cache?.MarkSelfWriteback(copy);
+                }
+                else
+                {
+                    // A copy staged for an earlier submission lies in a ring that is free once that one completes.
+                    memory.NoteRingBound(copy.Staging.Buffer);
+                    memory.NoteRingBound(copy.Pristine.Buffer);
                 }
 
                 if (encoder == 0)

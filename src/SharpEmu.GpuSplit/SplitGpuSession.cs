@@ -819,6 +819,13 @@ public sealed class SplitGpuSession : IDisposable
                     });
                 }
 
+                case GpuRemoteReverseOpcode.MayGpuWriteSince:
+                {
+                    var call = GpuSplitWire.Read<GpuWriteReachRequest>(request);
+                    return Value(response,
+                        (long)SharpEmu.Libs.Kernel.KernelMemoryCompatExports.GpuWriteReachSince(call.Address, call.Size, call.Version));
+                }
+
                 case GpuRemoteReverseOpcode.AllocateFlipId:
                 {
                     var call = GpuSplitWire.Read<FlipSlotRequest>(request);

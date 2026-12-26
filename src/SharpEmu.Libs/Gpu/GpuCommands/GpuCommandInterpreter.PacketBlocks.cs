@@ -161,6 +161,43 @@ public sealed partial class GpuCommandInterpreter
         return ServeFromBlock(depth, block, packetAddress, 0, Math.Min((uint)count, maxDwords));
     }
 
+    // The dwords from packetAddress on, minDwords to maxDwords of them, that the block of this depth (or the submit-time
+    // copy of the root) already holds, or none. Unlike BlockWords it never fills or refills the block, so a look at the
+    // packets after the current one leaves the current packet's body as it was read. One title: a look for an
+    // indexed draw run after the guest had appended to the ring page (the block no longer current) refilled the block
+    // from the draw's address, and the draw ran with the arguments of the dwords its old block index further on
+    // ("The indirect draw initiator is not supported", the run's fatal after 2-30 minutes).
+    private ReadOnlySpan<uint> HeldBlockWords(int depth, ulong packetAddress, uint remaining, uint minDwords, uint maxDwords)
+    {
+        if (!UsePacketBlocks || (packetAddress & (sizeof(uint) - 1)) != 0 || minDwords > remaining)
+        {
+            return default;
+        }
+
+        if (ServeRootFromCopy && TrySubmittedWords(packetAddress, remaining, minDwords, maxDwords, out var submitted))
+        {
+            return submitted;
+        }
+
+        if (depth >= _packetBlocks.Count)
+        {
+            return default;
+        }
+
+        var block = _packetBlocks[depth];
+        if (block.Count == 0 || block.Refused || block.Slice != _packetBlockSlice || block.Writes != _packetBlockWrites ||
+            packetAddress < block.Address || packetAddress >= block.End || !_host.IsCommandBlockCurrent(in block.Token))
+        {
+            return default;
+        }
+
+        var index = (int)((packetAddress - block.Address) / sizeof(uint));
+        var available = (uint)(block.Count - index);
+        return available < minDwords
+            ? default
+            : ServeFromBlock(depth, block, packetAddress, index, Math.Min(available, Math.Min(maxDwords, remaining)));
+    }
+
     // The dwords from packetAddress on as the submit-time copy of the root holds them, minDwords to maxDwords of them,
     // never past the cursor. False when there is no copy or the packet is not whole inside it.
     private bool TrySubmittedWords(ulong packetAddress, uint remaining, uint minDwords, uint maxDwords, out ReadOnlySpan<uint> words)

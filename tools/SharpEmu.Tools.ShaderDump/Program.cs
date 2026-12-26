@@ -19,6 +19,51 @@ if (args.Length >= 1 && string.Equals(args[0], "corpus", StringComparison.Ordina
     return;
 }
 
+if (args.Length >= 1 && string.Equals(args[0], "prewarm-variants", StringComparison.Ordinal))
+{
+    Environment.ExitCode = PrewarmVariantsCommand.Run(args[1..]);
+    return;
+}
+
+// --corpus-disasm <file.corpus>: the guest instructions and user data of one record a game run wrote under
+// SHARPEMU_SHADER_CORPUS_DIR, decoded where the bytes were captured.
+if (args.Length == 2 && string.Equals(args[0], "--corpus-disasm", StringComparison.Ordinal))
+{
+    var record = SharpEmu.Libs.Gpu.Pipelines.ShaderCorpus.Load(args[1]);
+    var corpusMemory = new FakeMemory();
+    foreach (var range in record.Code.Ranges)
+    {
+        var rangeWords = new uint[range.Bytes.Length / sizeof(uint)];
+        for (var index = 0; index < rangeWords.Length; index++)
+        {
+            rangeWords[index] = BinaryPrimitives.ReadUInt32LittleEndian(range.Bytes.AsSpan(index * sizeof(uint), sizeof(uint)));
+        }
+
+        corpusMemory.AddRegion(range.Address, rangeWords);
+    }
+
+    Console.WriteLine(
+        $"hash=0x{record.Hash:X16} stage={record.Stage} code=0x{record.Code.Address:X} size=0x{record.Code.CodeSize:X} " +
+        $"user_data_base={record.UserDataBase} user_data=[{string.Join(',', record.UserData.Select(word => $"{word:X8}"))}]");
+    var corpusCtx = new CpuContext(corpusMemory, Generation.Gen5);
+    if (!Gen5ShaderTranslator.TryDecodeProgram(corpusCtx, record.Code.Address, out var corpusProgram, out var corpusError))
+    {
+        Console.Error.WriteLine($"Decode failed: {corpusError}");
+        Environment.ExitCode = 1;
+        return;
+    }
+
+    foreach (var instruction in corpusProgram!.Instructions)
+    {
+        Console.WriteLine(
+            $"pc=0x{instruction.Pc:X} {instruction.Opcode} " +
+            $"dst={string.Join('/', instruction.Destinations)} src={string.Join('/', instruction.Sources)} " +
+            $"words={string.Join(',', instruction.Words.Select(word => $"{word:X8}"))}");
+    }
+
+    return;
+}
+
 if (args.Length >= 1 && string.Equals(args[0], "--inspect", StringComparison.Ordinal))
 {
     if (args.Length is < 2 or > 3)

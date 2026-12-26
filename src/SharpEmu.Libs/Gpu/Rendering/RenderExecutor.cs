@@ -823,6 +823,7 @@ public sealed partial class RenderExecutor
     public void DrawAuto(ulong submitId, RegisterBanks banks, in DrawAutoArguments arguments)
     {
         _drawMustExecute = arguments.MustExecute;
+        NoteUnreadEmptyDraw();
         using var meshTrace = MeshDrawTrace.Begin(submitId, banks.Shader.Vertex.ExportAddress, banks.Context.ShaderStages);
         try
         {
@@ -922,7 +923,9 @@ public sealed partial class RenderExecutor
             FirstInstance = words[3],
             IndirectArgumentsAddress = 0,
         };
-        if (resolved.VertexCount == 0 || resolved.InstanceCount == 0)
+        var empty = resolved.VertexCount == 0 || resolved.InstanceCount == 0;
+        NoteExpectedEmptyDraw(empty);
+        if (empty)
         {
             var skipped = _pool.RentDraw();
             skipped.ResetBindings = true;
@@ -1049,6 +1052,11 @@ public sealed partial class RenderExecutor
             return;
         }
 
+        if (arguments.IndirectArgumentsAddress != 0 && TrySkipEmptyAutoDraw(banks, in arguments, record))
+        {
+            return;
+        }
+
         ResolveShaderPrograms(banks, ref state, indirect: arguments.IndirectArgumentsAddress != 0);
         if (arguments.IndirectArgumentsAddress != 0 &&
             (_host.TakesTargetlessIndirectDrawArguments
@@ -1056,8 +1064,7 @@ public sealed partial class RenderExecutor
                 : state.ColorCount == 0 && !state.Depth.HasTarget))
         {
             // A retained draw is replayed later; it needs its counts.
-            Record(record);
-            DrawAutoWithCpuArguments(submitId, banks, in arguments);
+            DrawAutoAgainWithCpuArguments(submitId, banks, in arguments, record);
             return;
         }
 
@@ -1070,8 +1077,7 @@ public sealed partial class RenderExecutor
         {
             // A mesh pipeline or a rectangle list drawn as patches may be sized from the
             // counts, so they are read here, before any pass is open.
-            Record(record);
-            DrawAutoWithCpuArguments(submitId, banks, in arguments);
+            DrawAutoAgainWithCpuArguments(submitId, banks, in arguments, record);
             return;
         }
 
@@ -1080,8 +1086,7 @@ public sealed partial class RenderExecutor
         {
             // A clear program stands in for the draw only when the draw has something to draw, and a metadata clear
             // quad is recognized from its count and positions.
-            Record(record);
-            DrawAutoWithCpuArguments(submitId, banks, in arguments);
+            DrawAutoAgainWithCpuArguments(submitId, banks, in arguments, record);
             return;
         }
 
@@ -1089,8 +1094,7 @@ public sealed partial class RenderExecutor
         {
             // As in DrawIndexedCore: left on the GPU on a remembered answer that no longer holds; read on the CPU instead.
             LearnPixelVertexOrder(banks, in state);
-            Record(record);
-            DrawAutoWithCpuArguments(submitId, banks, in arguments, forVertexOrder: true);
+            DrawAutoAgainWithCpuArguments(submitId, banks, in arguments, record, forVertexOrder: true);
             return;
         }
 
@@ -1169,6 +1173,22 @@ public sealed partial class RenderExecutor
         FillDraw(record, banks, in draw, ref state, topology, in emission, default, primitiveRestart: false, setBindDebug: false, setAutoDebug: true);
         TraceDrawTargets(banks, "recorded");
         Record(record);
+    }
+
+    // The draw turned out to need its counts here after its programs were resolved: its record is recorded as it stands, for
+    // what acquiring its targets does, and the draw starts again from the counts with the programs it has
+    // (RenderExecutor.ProgramCarry).
+    private void DrawAutoAgainWithCpuArguments(ulong submitId, RegisterBanks banks, in DrawAutoArguments arguments, ResolvedDraw record,
+        bool forVertexOrder = false)
+    {
+        LearnCpuCounts(banks);
+        // Read before Record: recording returns the record, and its state with it, to the pool.
+        var resolvedPrograms = record.State.Programs;
+        Record(record);
+        using (CarryProgramsIntoCpuArgumentsAutoDraw(banks, resolvedPrograms))
+        {
+            DrawAutoWithCpuArguments(submitId, banks, in arguments, forVertexOrder);
+        }
     }
 
     private void FillDraw(ResolvedDraw record, RegisterBanks banks, in DrawCall draw, ref DrawState state, GpuPrimitiveTopology topology,

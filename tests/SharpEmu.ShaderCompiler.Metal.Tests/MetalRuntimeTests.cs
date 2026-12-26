@@ -105,6 +105,41 @@ public sealed class MetalRuntimeTests(ITestOutputHelper output)
         Assert.Equal(0x00060804u, ReadDword(result, 0));
     }
 
+    // Rung i adds i + 1 to s1 and goes on to rung i + 1, or past it when i is a multiple of 3. The rungs only meet at the
+    // end, so each is a tail its two neighbours above share, and a copy of it holds the copies of all below.
+    private static Gen5ComputeFixture Ladder(int rungs)
+    {
+        var words = new List<uint> { 0xBE800380, 0xBE810380 };   // s_mov_b32 s0, 0; s_mov_b32 s1, 0
+        for (var rung = 0; rung < rungs; rung++)
+        {
+            words.Add(0x80010001u | ((0x81u + (uint)rung) << 8));                // s_add_u32 s1, s1, rung + 1
+            if (rung == rungs - 1) break;
+            words.Add(0xBF060000u | (rung % 3 == 0 ? 0x8000u : 0x8100u));        // s_cmp_eq_u32 s0, 0 or 1
+            words.Add(0xBF850000u | (rung == rungs - 2 ? 1u : 3u));              // s_cbranch_scc1 past the next rung
+        }
+
+        words.AddRange([0x7E020201, 0xE0700000, 0x80020100, 0xBF810000]);        // v1 = s1, stored to s[8:11]
+        return new Gen5ComputeFixture($"ladder-{rungs}", [.. words], StoreScalarResourceBase: 8, StoreBackingBytes: 16);
+    }
+
+    [Theory]
+    [InlineData(5)]
+    [InlineData(60)]
+    public async Task ALadderOfSharedTailsIsCopiedOnlySoFarAndRunsCorrectly(int rungs)
+    {
+        var fixture = Ladder(rungs);
+        // Without a limit on what the copies add up to, the 60 rungs would be written some 10^12 times.
+        var shader = await Task.Run(() => Gen5ComputeFixtures.CompileRequestOrThrow(fixture)).WaitAsync(TimeSpan.FromMinutes(1));
+        Assert.True(shader.Source.Length < 4 * 1024 * 1024, $"{shader.Source.Length} characters");
+        if (rungs == 5) Assert.DoesNotContain("switch (pc)", shader.Source, StringComparison.Ordinal);
+
+        if (SkipWithoutMetalDevice("the execution test")) return;
+
+        var expected = 0u;
+        for (var rung = 0; rung < rungs; rung += rung % 3 == 0 ? 2 : 1) expected += (uint)rung + 1;
+        Assert.Equal(expected, ReadDword(ExecuteRequestOrThrow(fixture, new byte[16]), 0));
+    }
+
     // A loop with two exits used to send the whole shader to the dispatcher. Each exit now
     // records its number and breaks, and the code after the loop runs that exit's region.
     [Theory]
@@ -133,6 +168,27 @@ public sealed class MetalRuntimeTests(ITestOutputHelper output)
     public void EarlyOutsIntoASharedExitTailAreStructuredAndRunEachPath(uint selector, uint expected)
     {
         var fixture = Gen5ComputeFixtures.EarlyOutTail(selector);
+        var shader = Gen5ComputeFixtures.CompileRequestOrThrow(fixture);
+        Assert.DoesNotContain("switch (pc)", shader.Source, StringComparison.Ordinal);
+
+        if (SkipWithoutMetalDevice("the execution test")) return;
+
+        var result = ExecuteRequestOrThrow(fixture, new byte[16]);
+        Assert.Equal(expected, ReadDword(result, 0));
+    }
+
+    // A conditional tail both arms of a branch reach (one jumps into it, one falls in) is copied into the second arm as a
+    // region of its own instead of sending the shader to the dispatcher.
+    [Theory]
+    [InlineData(1u, 64u)]
+    [InlineData(2u, 97u)]
+    [InlineData(3u, 81u)]
+    [InlineData(4u, 64u)]
+    [InlineData(5u, 82u)]
+    [InlineData(6u, 98u)]
+    public void AConditionalTailSharedByBothArmsIsStructuredAndRunsEachPath(uint selector, uint expected)
+    {
+        var fixture = Gen5ComputeFixtures.SharedConditionalTail(selector);
         var shader = Gen5ComputeFixtures.CompileRequestOrThrow(fixture);
         Assert.DoesNotContain("switch (pc)", shader.Source, StringComparison.Ordinal);
 
@@ -338,6 +394,58 @@ public sealed class MetalRuntimeTests(ITestOutputHelper output)
                     }
                 }
             }
+        }
+    }
+
+    [Fact]
+    public void Wave64UpperLaneReadSeesItsOwnWaveWhenTheLdsTakesAllThreadgroupMemory()
+    {
+        if (SkipWithoutMetalDevice("the execution test")) return;
+
+        // Two wave64 waves with 32 KB of LDS: the bridge's slots and pair counters live in a slot of the device pool,
+        // so V_READLANE 63 reads each wave's last lane rather than its simdgroup's lane 31.
+        var result = ExecuteRequestOrThrow(Gen5ComputeFixtures.Wave64UpperLaneReadWithFullLds, new byte[512],
+            waveLaneCount: 64, localSizeX: 128, threadsPerThreadgroup: 128, localDataShareDwords: 8192);
+        for (var thread = 0; thread < 128; thread++)
+        {
+            Assert.Equal(thread < 64 ? 3u * 63u + 7u : 3u * 127u + 7u, ReadDword(result, thread * 4));
+        }
+    }
+
+    // The bridge of two waves whose LDS takes all threadgroup memory is in device memory: a wave that stores over the
+    // top of the LDS after its loop leaves the other wave's exchanges alone. Aliased into the LDS, wave 0's stores
+    // overwrote wave 1's slots and pair counter, and wave 1 looped on stale ballots until the step cap.
+    [Fact]
+    public void Wave64LoopExchangesSurviveAnotherWavesStoresOverTheTopOfTheLds()
+    {
+        var shader = Gen5ComputeFixtures.CompileRequestOrThrow(Gen5ComputeFixtures.Wave64LoopBesideTopOfLdsStores,
+            waveLaneCount: 64, localSizeX: 128, localDataShareDwords: 8192);
+        Assert.Contains("device atomic_uint* sharpemu_wave_pair", shader.Source, StringComparison.Ordinal);
+        Assert.DoesNotContain("(threadgroup atomic_uint*)&sharpemu_lds[", shader.Source, StringComparison.Ordinal);
+        Assert.Contains(Gen5MslArgumentLayout.PairLocksName, shader.Source, StringComparison.Ordinal);
+
+        if (SkipWithoutMetalDevice("the execution test")) return;
+
+        var result = ExecuteRequestOrThrow(Gen5ComputeFixtures.Wave64LoopBesideTopOfLdsStores, new byte[512],
+            waveLaneCount: 64, localSizeX: 128, threadsPerThreadgroup: 128, localDataShareDwords: 8192);
+        for (var lane = 0; lane < 128; lane++)
+        {
+            Assert.Equal((uint)lane, ReadDword(result, lane * 4));
+        }
+    }
+
+    [Fact]
+    public void Wave64ExecLoopEndsWhenEveryRealLaneRetiresAfterAFullExecWrite()
+    {
+        if (SkipWithoutMetalDevice("the execution test")) return;
+
+        // Two wave64 waves whose 32 KB of LDS leaves the bridge no room: each runs as 32-lane simdgroups,
+        // whose EXEC_HI names no lane. S_MOV_B64 EXEC, -1 still sets it, and the loop has to end on EXEC_LO.
+        var result = ExecuteRequestOrThrow(Gen5ComputeFixtures.Wave64ExecLoopAfterFullExecWrite, new byte[512],
+            waveLaneCount: 64, localSizeX: 128, threadsPerThreadgroup: 128, localDataShareDwords: 8192);
+        for (var lane = 0; lane < 128; lane++)
+        {
+            Assert.Equal((uint)lane, ReadDword(result, lane * 4));
         }
     }
 

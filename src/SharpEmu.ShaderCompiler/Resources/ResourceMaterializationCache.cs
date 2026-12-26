@@ -2250,7 +2250,7 @@ public sealed partial class ResourceMaterializationCache
         ref ResourceSpecialization specialization, out ResourceMaterializationFailure failure)
     {
         Unrecorded++;
-        return ResourceMaterializer.Materialize(plan, inputs, ref snapshot, ref specialization, out failure);
+        return ResourceMaterializer.MaterializeUnkept(plan, inputs, ref snapshot, ref specialization, out failure);
     }
 
     // A miss that learns predicts with a table evaluation of its own while its recorder is still

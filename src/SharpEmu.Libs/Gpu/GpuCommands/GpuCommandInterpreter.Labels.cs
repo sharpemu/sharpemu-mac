@@ -162,6 +162,41 @@ public sealed partial class GpuCommandInterpreter
         CompleteEndOfPipe(data, writeBack: cacheAction != 0, destination, value, interruptSelector, interruptContextId);
     }
 
+    // SHARPEMU_LABEL_WRITEBACK_CARRY (on; =0 off): a label with no cache action of its own that follows a GL2 write-back this
+    // queue asked for in another packet (an ACQUIRE_MEM, a RELEASE_MEM that writes nothing, a CACHE_FLUSH_AND_INV event) is
+    // a write-back label. The guest wrote the caches back so that the CPU may have the memory once it sees the label, and
+    // a host orders a plain label only for the GPU: on macOS 27.3 the CPU then saw it before the stores ahead of it in 60 of
+    // 60 tries (MetalEndOfPipeOrderTests.MeasureLabelRaceWhenRequested, DeviceEvent), and a store that lands after the guest
+    // has given the memory to something else overwrites that.
+    internal static bool LabelWriteBackCarry { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_LABEL_WRITEBACK_CARRY") != "0";
+
+    // A GL2 write-back this queue asked for since its last write-back label.
+    private bool _writeBackSinceLabel;
+
+    private static long _labelsCarryingWriteBack;
+
+    /// <summary>Labels since the last take that became write-back labels by a write-back asked for ahead of them.</summary>
+    public static long TakeLabelsCarryingWriteBack() => Interlocked.Exchange(ref _labelsCarryingWriteBack, 0);
+
+    // Whether a label is a write-back one: by its own cache action, or by one asked for since the last such label.
+    private bool TakeLabelWriteBack(bool own)
+    {
+        var carried = !own && _writeBackSinceLabel && LabelWriteBackCarry;
+        if (carried)
+        {
+            Interlocked.Increment(ref _labelsCarryingWriteBack);
+        }
+
+        // The host publishes every store ahead of a write-back label, so what was asked for before it is done.
+        if (own || carried)
+        {
+            _writeBackSinceLabel = false;
+        }
+
+        return own || carried;
+    }
+
     // Records one end-of-pipe completion: the data it stores and the interrupt it raises.
     // Interrupt select 0 is none, and 3 sends the data with a write confirm, which every
     // label here already has (it lands in order behind the work): neither raises one.
@@ -195,6 +230,15 @@ public sealed partial class GpuCommandInterpreter
         if (data != EndOfPipeData.None && destination == 0)
         {
             throw _host.Fatal($"The end-of-pipe destination is zero: data={data} interrupt={interruptSelector}.");
+        }
+
+        if (data is EndOfPipeData.Value32 or EndOfPipeData.Value64 or EndOfPipeData.Clock)
+        {
+            writeBack = TakeLabelWriteBack(writeBack);
+        }
+        else if (data == EndOfPipeData.None)
+        {
+            _writeBackSinceLabel |= writeBack;
         }
 
         var eventId = InterruptEventId;
@@ -481,6 +525,7 @@ public sealed partial class GpuCommandInterpreter
 
         if (data == EndOfPipeData.None || (releaseDestination == 0 && destination == 0))
         {
+            _writeBackSinceLabel |= (gcrControl & GcrGl2Writeback) != 0;
             if (eopEventType != 0x28 || gcrControl != 0)
             {
                 Diagnostics.DispatchRunTally.NoteSync();
@@ -566,6 +611,7 @@ public sealed partial class GpuCommandInterpreter
                 // The global barrier orders every earlier write before later work, the indirect operands included.
                 IndirectArguments?.Clear();
                 Diagnostics.DispatchRunTally.NoteSync();
+                _writeBackSinceLabel |= eventType == CacheFlushAndInvalidateEvent;
                 EmitOrderingBarrier(release: eventType == CacheFlushAndInvalidateEvent);
 
                 break;

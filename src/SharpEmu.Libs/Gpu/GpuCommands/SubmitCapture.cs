@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.ShaderCompiler;
 
 namespace SharpEmu.Libs.Gpu.GpuCommands;
@@ -19,6 +21,29 @@ public static class SubmitCapture
     /// sends no copy, multi-buffer submits copy nothing, and packet blocks read live memory.
     /// </summary>
     public static readonly bool Enabled = PerfSwitches.Enabled("SHARPEMU_GPU_SUBMIT_CAPTURE");
+
+    /// <summary>
+    /// Whether compute submissions are copied too: only under SHARPEMU_METAL_V2_CONSTANT_READS=1. Their packets lie in memory
+    /// that arenas around it are bound over as writable, so the walk waited for the GPU to read them, and a host that reads
+    /// the constants behind them without a wait would still wait here. The copy is what the guest submitted: no read of
+    /// memory a pending store might change, and so nothing to trust or to check.
+    /// </summary>
+    public static bool CopiesCompute => Enabled && LiveSwitches.ConstantReads.Value == 1;
+
+    /// <summary>The copy of a compute submission's packets for a backend in this process; null (counted) when unreadable.</summary>
+    internal static object? CopyCompute(ICpuMemory memory, ulong address, uint dwordCount, ulong submissionId)
+    {
+        var length = checked((int)dwordCount * sizeof(uint));
+        var bytes = System.Buffers.ArrayPool<byte>.Shared.Rent(length);
+        if (memory.TryRead(address, bytes.AsSpan(0, length)))
+        {
+            return PacketsCopy(bytes, length);
+        }
+
+        System.Buffers.ArrayPool<byte>.Shared.Return(bytes);
+        NoteRefusal($"submission {submissionId}: 0x{length:X} bytes at 0x{address:X16} could not be read to copy them");
+        return null;
+    }
 
     private const int MaxReports = 16;
     private static long _refusals;

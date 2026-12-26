@@ -80,6 +80,31 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void ParamExportWritesInterpolantsThatTravelAsHalves()
+    {
+        var request = Gen5ComputeFixtures.RequestOrThrow(
+            CoveringTriangle([(32u, 0xFu, [Vector(24), Vector(23), Vector(24), Vector(23)])], zeroThirdVertex: false),
+            ShaderStage.Vertex,
+            requiredVertexOutputCount: 1,
+            vertexInterpolants:
+            [
+                new Gen5Interpolant(0, Gen5InterpolantKind.HalfHigh, 1).EncodedFor(0),
+                new Gen5Interpolant(0, Gen5InterpolantKind.Byte1, 1).EncodedFor(0),
+                new Gen5Interpolant(0, Gen5InterpolantKind.Float, 1).EncodedFor(0),
+            ]);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+
+        Assert.Contains("half4 interp0_2 [[user(locn0_h2)]];", shader.Source);
+        Assert.Contains("half4 interp0_4 [[user(locn0_h4)]];", shader.Source);
+        Assert.Contains("sharpemu_out.interp0_2 = half4(as_type<half2>(as_type<uint>(sharpemu_out.param0[0]))[1], ", shader.Source);
+        Assert.Contains("sharpemu_out.interp0_4 = half4((half)((as_type<uint>(sharpemu_out.param0[0]) >> 8u) & 0xFFu), ", shader.Source);
+        // The f32 one comes first, so the struct has no padding.
+        Assert.True(shader.Source.IndexOf("float4 interp0_0 [[user(locn0_i0)]];", StringComparison.Ordinal) is > 0 and var full &&
+            full < shader.Source.IndexOf("half4 interp0_2", StringComparison.Ordinal));
+        AssertCompiles(shader);
+    }
+
+    [Fact]
     public void ClipAndCullDistancesShareTheClipDistanceArray()
     {
         // POS1 x is clip plane 0 and y is cull plane 0; the zero-position plane sits between.
@@ -136,7 +161,9 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
         Assert.Contains("uint sharpemu_viewport [[viewport_array_index]];", shader.Source);
         Assert.Contains("mesh<Gen5MeshVertex, Gen5MeshPrimitive,", shader.Source);
         Assert.Contains("sharpemu_mesh.set_primitive(sharpemu_tg_index, primitive);", shader.Source);
-        Assert.Contains("float sharpemu_clip_distance [[clip_distance]] [1];", shader.Source);
+        // The zero-position cull is per primitive in a mesh, not a clip plane: no per-vertex budget for it.
+        Assert.DoesNotContain("[[clip_distance]]", shader.Source);
+        Assert.Contains("threadgroup bool sharpemu_mesh_vertex_null[", shader.Source);
         AssertCompiles(shader);
     }
 
@@ -312,7 +339,7 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
         Assert.Equal(PinnedVertexDigest, digest);
     }
 
-    private const string PinnedVertexDigest = "975BF335FFC3766D3C7D8B768493BCE28C000F35B1BA293102542C4A2F961232";
+    private const string PinnedVertexDigest = "A754D95B533B5EFA99016AC74AE7EA9DE14CA0EF5BFC3FFCE8139671D43CDE72";
 
     // ---- device ----
 

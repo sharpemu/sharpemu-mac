@@ -25,6 +25,9 @@ internal interface IMetalImageCacheOwner
     // The newest submission the GPU has finished.
     ulong CompletedSerial { get; }
 
+    // The guest is about to unmap the range: what the host still owes its bytes lands first (MetalRenderHost.GuestUnmap.cs).
+    void BeforeGuestUnmap(ulong address, ulong size) { }
+
     // Ends any open encoder and hands over the command buffer being recorded.
     IMetalSubmissionContext BeginTransfer(MetalTransferCause cause);
 
@@ -123,6 +126,13 @@ internal interface IMetalImageCacheOwner
     void GatherStagedRange(ulong address, in MetalGuestRange staging)
     {
     }
+
+    // Whether an upload asks if the GPU still writes a range before the CPU stages it, not only afterwards
+    // (MetalRenderHost.PendingBeforeStaging).
+    bool AsksBeforeStaging => true;
+
+    // A range's last pending GPU write completed while the CPU was staging it; whether to gather it on the GPU.
+    bool StageOvertaken(ulong address, ulong size) => true;
 
     // HasPendingGpuWrite for each of pending.Length adjacent slices of sliceSize bytes from
     // address, marking the ones that are pending; true when any is.
@@ -237,6 +247,10 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     /// <summary>The staged guest ranges whose page watches and invalidations share this cache's hooks.</summary>
     public MetalStagedRangeCache? StagedRanges { get; set; }
+
+    /// <summary>The bindless heap's record pages, told of every write the staged ranges are told of
+    /// (MetalHeapRecordWatch).</summary>
+    public MetalHeapRecordWatch? HeapRecords { get; set; }
     private readonly SortedDictionary<ulong, SurfaceMetadata> _surfaceMetadata = new();
     private readonly Dictionary<(GpuFormat Format, bool Volume, bool Storage), ResourceSlotIdentifier> _nullImages = new();
 
@@ -551,7 +565,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     public long ImageSetVersion => Volatile.Read(ref _imageSetVersion);
 
     // The guest range of the image each of the last ImageSetChangeCount versions added or dropped, so a
-    // memo of lookups (a bindless table's) redoes only the ones a change could answer differently.
+    // memo of lookups (a bindless table's) redoes only the ones a change could answer differently. A version that moved
+    // for something else (NoteImageSetMoved) is kept negated: no image came or went with it.
     private const int ImageSetChangeCount = 512;
     private readonly (long Version, ulong Start, ulong End)[] _imageSetChanges = new (long, ulong, ulong)[ImageSetChangeCount];
     private readonly Lock _imageSetChangeGate = new();
@@ -565,6 +580,17 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             _imageSetChanges[version % ImageSetChangeCount] = ImageDescription.IsEmptyRange(range)
                 ? (version, 0, ulong.MaxValue)
                 : (version, range.Address, range.Address + range.Size);
+        }
+    }
+
+    // The version moves although every image stays: whoever keeps an answer by the version alone, or asks which ranges
+    // changed, has to ask again, and only a reader of the images themselves (imagesOnly below) may pass over it.
+    private void NoteImageSetMoved()
+    {
+        lock (_imageSetChangeGate)
+        {
+            var version = Interlocked.Increment(ref _imageSetVersion);
+            _imageSetChanges[version % ImageSetChangeCount] = (-version, 0, 0);
         }
     }
 
@@ -640,9 +666,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     /// <summary>
     /// The guest ranges of the images added or dropped after version <paramref name="since"/> up to
-    /// <paramref name="until"/>, sorted by start and merged; false when they are no longer all known.
+    /// <paramref name="until"/>, sorted by start and merged; false when they are no longer all known. A version that
+    /// moved with no image coming or going (<see cref="NoteImageSetMoved"/>) is not known either, unless the caller asks
+    /// about the images alone (<paramref name="imagesOnly"/>).
     /// </summary>
-    public bool CollectImageSetChanges(long since, long until, List<(ulong Start, ulong End)> ranges)
+    public bool CollectImageSetChanges(long since, long until, List<(ulong Start, ulong End)> ranges, bool imagesOnly = false)
     {
         ranges.Clear();
         if (since < 0 || until < since || until - since > ImageSetChangeCount)
@@ -655,6 +683,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             for (var version = since + 1; version <= until; version++)
             {
                 var change = _imageSetChanges[version % ImageSetChangeCount];
+                if (imagesOnly && change.Version == -version)
+                {
+                    continue;
+                }
+
                 if (change.Version != version)
                 {
                     return false;
@@ -1799,14 +1832,30 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         return view;
     }
 
+    /// <summary>Why the last stamp was not taken, or the last reacquire refused (diagnostic counts; under the lock).</summary>
+    internal enum MemoRefusal : byte
+    {
+        None, Deferred, EmptyRange, DccRequest, NoTexture, DccImage, PageVersions, Aliases, Stencil, BindingVersion,
+        AliasVersion, DepthClears, Reshaped, Count,
+    }
+
+    internal MemoRefusal LastStampRefusal;
+    internal MemoRefusal LastReacquireRefusal;
+
     /// <summary>When a memoised sampled binding still holds; see <see cref="TryStampTextureLocked"/>.</summary>
     internal readonly record struct TextureMemoStamp(
         MetalCachedImage Image, long ImageVersion, ulong RangeStart, ulong RangeSize, long PageVersions, long StencilOwners,
         MetalCachedImage[]? Others = null, long OthersVersion = 0, long DepthClears = -1);
 
     // The images over the same bytes a memoised binding can stand beside: past this many the
-    // binding takes the full acquire every time.
-    private const int MaxMemoAliases = 8;
+    // binding takes the full acquire every time. One title's bindless heap textures sit over more than eight
+    // others (its pooled targets), and at eight nearly every one of their stale heap entries (~42k of ~43k a window) was
+    // refused a stamp and looked up in full each submission; checking a few dozen versions costs far less than that.
+    // SHARPEMU_METAL_V2_MEMO_MAX_ALIASES=<n> sets it (8 as before).
+    private static readonly int MaxMemoAliases =
+        int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_MEMO_MAX_ALIASES"), out var maxAliases) && maxAliases >= 0
+            ? maxAliases
+            : 64;
 
     // SHARPEMU_METAL_V2_ALIAS_MEMO=0 memoises only an image alone over its bytes, as before.
     private static readonly bool AliasMemoEnabled =
@@ -1828,7 +1877,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     /// <summary>The owner-list change counts over a request's bytes, read before its lookup.</summary>
     public long RequestPageVersions(in ImageRequest request) =>
-        _pageOwners.VersionSum(request.Description.Data.Address, request.Description.Data.Size);
+        _pageOwners.StampVersionSum(request.Description.Data.Address, request.Description.Data.Size);
 
     /// <summary>
     /// The stamp of a sampled binding just acquired, or null when it may not be memoised. No depth
@@ -1846,12 +1895,15 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     private TextureMemoStamp? TryStampTextureLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, long requestPagesBefore)
     {
         ref readonly var data = ref request.Description.Data;
-        if (_deferredRefreshes.Count != 0 || ImageDescription.IsEmptyRange(data) ||
-            request.Description.Metadata.Kind == MetadataKind.Dcc ||
-            _slots.TryGet(imageIdentifier) is not { } image || image.Texture == 0 ||
-            image.Description.Metadata.Kind == MetadataKind.Dcc ||
-            ImageDescription.IsEmptyRange(image.Description.Data) ||
-            _pageOwners.VersionSum(data.Address, data.Size) != requestPagesBefore)
+        LastStampRefusal = _deferredRefreshes.Count != 0 ? MemoRefusal.Deferred
+            : ImageDescription.IsEmptyRange(data) ? MemoRefusal.EmptyRange
+            : request.Description.Metadata.Kind == MetadataKind.Dcc ? MemoRefusal.DccRequest
+            : _slots.TryGet(imageIdentifier) is not { } found || found.Texture == 0 ? MemoRefusal.NoTexture
+            : found.Description.Metadata.Kind == MetadataKind.Dcc ? MemoRefusal.DccImage
+            : ImageDescription.IsEmptyRange(found.Description.Data) ? MemoRefusal.EmptyRange
+            : _pageOwners.StampVersionSum(data.Address, data.Size) != requestPagesBefore ? MemoRefusal.PageVersions
+            : MemoRefusal.None;
+        if (LastStampRefusal != MemoRefusal.None || _slots.TryGet(imageIdentifier) is not { } image)
         {
             return null;
         }
@@ -1869,24 +1921,22 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             if (!AliasMemoEnabled || _slots.TryGet(other) is not { } otherImage ||
                 (others ??= new List<MetalCachedImage>(2)).Count == MaxMemoAliases)
             {
+                LastStampRefusal = MemoRefusal.Aliases;
                 return null;
             }
 
             others.Add(otherImage);
         }
 
-        foreach (var ownerIdentifier in _stencilOwners)
+        if (StencilPlaneOver(start, end - start))
         {
-            if (_slots.TryGet(ownerIdentifier) is { } depth && depth.Description.HasStencil &&
-                GuestRangeOverlap.Bytes(depth.Description.Stencil.Address, depth.Description.Stencil.Size, start, end - start))
-            {
-                return null;
-            }
+            LastStampRefusal = MemoRefusal.Stencil;
+            return null;
         }
 
         var aliases = others?.ToArray();
         return new TextureMemoStamp(image, image.BindingVersion, start, end - start,
-            _pageOwners.VersionSum(start, end - start), _stencilOwnersVersion,
+            _pageOwners.StampVersionSum(start, end - start), _stencilOwnersVersion,
             aliases, aliases is null ? 0 : AliasVersion(image, aliases), SampledDepthClearStamp(image));
     }
 
@@ -1901,7 +1951,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         stamp.StencilOwners == Volatile.Read(ref _stencilOwnersVersion) &&
         (stamp.Others is null || AliasVersion(stamp.Image, stamp.Others) == stamp.OthersVersion) &&
         SampledDepthClearStampHolds(stamp.DepthClears) &&
-        (imageSetUnchanged || _pageOwners.VersionSum(stamp.RangeStart, stamp.RangeSize) == stamp.PageVersions);
+        (imageSetUnchanged || _pageOwners.StampVersionSum(stamp.RangeStart, stamp.RangeSize) == stamp.PageVersions);
 
     /// <summary>
     /// Whether a stamp still holds, read without the lock: a hint for skipping the lookup, which
@@ -1912,7 +1962,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         Volatile.Read(ref stamp.Image.BindingVersion) == stamp.ImageVersion &&
         (stamp.Others is null || AliasVersion(stamp.Image, stamp.Others) == stamp.OthersVersion) &&
         SampledDepthClearStampHolds(stamp.DepthClears) &&
-        _pageOwners.VersionSum(stamp.RangeStart, stamp.RangeSize) == stamp.PageVersions;
+        _pageOwners.StampVersionSum(stamp.RangeStart, stamp.RangeSize) == stamp.PageVersions;
 
     /// <summary>
     /// A window view reads (or a storage binding of one writes) guest memory in place, so guest memory is never newer
@@ -1924,7 +1974,57 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// land after the bind: the caller does the full acquire, which lands it. With nothing held: a count read.
     /// </summary>
     private bool WindowViewOwesHeldWrites(MetalCachedImage image) =>
-        image.IsWindowLinearView && _owner.HeldWritesTouch(image.Description.Data.Address, image.Description.Data.Size);
+        image.IsWindowLinearView && ((_guestMemory.OrdersReplacedWindows && image.WindowReplaced) ||
+            _owner.HeldWritesTouch(image.Description.Data.Address, image.Description.Data.Size));
+
+    // The images that were made as window views; those that are none any more leave at the next RenewWindowViews.
+    private readonly List<MetalCachedImage> _windowViews = new();
+    private long _windowViewsRenewed;
+
+    /// <summary>Window views that got their texture again because their window was replaced.</summary>
+    internal long WindowViewsRenewed => Volatile.Read(ref _windowViewsRenewed);
+
+    /// <summary>
+    /// Windows were replaced: every view in one of them gets a texture over the new window, and what holds the old texture's
+    /// handle (memos, bindless tables, the heap) looks again.
+    /// </summary>
+    internal void RenewWindowViews()
+    {
+        using var held = _lock.Hold();
+        for (var index = _windowViews.Count - 1; index >= 0; index--)
+        {
+            var image = _windowViews[index];
+            if (image.Registered && image.IsWindowLinearView)
+            {
+                RenewWindowView(image);
+            }
+
+            if (!image.Registered || !image.IsWindowLinearView)
+            {
+                _windowViews[index] = _windowViews[^1];
+                _windowViews.RemoveAt(_windowViews.Count - 1);
+            }
+        }
+    }
+
+    // Caller holds the lock. An owned texture, filled as any other image's, where its bytes have no one window any more.
+    private void RenewWindowView(MetalCachedImage image)
+    {
+        if (!image.WindowReplaced || !_guestMemory.OrdersReplacedWindows)
+        {
+            return;
+        }
+
+        var shape = _transfer.ShapeFor(image.Description);
+        if (!TryMakeLinearView(in image.Description, ref shape, out var texture, out var window))
+        {
+            PromoteLinearView(image);
+            return;
+        }
+
+        RetireImage(image.RenewWindowView(texture, in shape, window));
+        _windowViewsRenewed++;
+    }
 
     private void OrderWindowViewAfterHeldWrites(MetalCachedImage image)
     {
@@ -1981,6 +2081,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         }
         else
         {
+            RenewWindowView(image);
             if (image.IsWindowLinearView &&
                 (request.Role != ImageRole.Texture || !image.CanWindowViewServe(request.View)))
             {
@@ -2080,16 +2181,66 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// </summary>
     internal SharpEmu.HLE.GpuMemory.RegionLock.Held HoldForReacquire() => _lock.Hold();
 
+    // Whether the stencil plane of a depth image lies over these bytes. Caller holds the lock.
+    private bool StencilPlaneOver(ulong start, ulong size)
+    {
+        foreach (var ownerIdentifier in _stencilOwners)
+        {
+            if (_slots.TryGet(ownerIdentifier) is { } depth && depth.Description.HasStencil &&
+                GuestRangeOverlap.Bytes(depth.Description.Stencil.Address, depth.Description.Stencil.Size, start, size))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The stamp for the stencil planes as they are now, when none of them lies over its bytes: one that came or went
+    /// elsewhere is no reason to look the binding up again. The caller holds the lock.
+    /// </summary>
+    internal bool TryRestampStencilHeld(in TextureMemoStamp stamp, out TextureMemoStamp restamped)
+    {
+        restamped = stamp with { StencilOwners = _stencilOwnersVersion };
+        return !StencilPlaneOver(stamp.RangeStart, stamp.RangeSize);
+    }
+
+    /// <summary>Moves with the stencil planes a stamp must not overlap (<see cref="TextureMemoStamp"/>).</summary>
+    internal long StencilOwnersVersion => Volatile.Read(ref _stencilOwnersVersion);
+
+    /// <summary>
+    /// Whether a change of the stamp's images is all that can end it while the image set and the stencil owners stay: not
+    /// when a pending depth clear can (<see cref="SampledDepthClearStampHolds"/>), or a write held over a window view.
+    /// </summary>
+    internal static bool EndsOnlyWithItsImages(in TextureMemoStamp stamp) =>
+        stamp.DepthClears < 0 && !stamp.Image.IsWindowLinearView;
+
+    /// <summary>The uses <see cref="TryReacquireTextureViewHeld"/> notes, for an image whose bindings all still hold. The
+    /// caller holds the lock.</summary>
+    internal void NoteTextureUseHeld(MetalCachedImage image)
+    {
+        TouchImage(image);
+        image.NoteUse(_owner.CurrentSerial);
+    }
+
     /// <summary><see cref="TryReacquireTextureView"/> for a caller that already holds the lock (<see cref="HoldForReacquire"/>).</summary>
-    internal bool TryReacquireTextureViewHeld(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, in TextureMemoStamp stamp)
+    /// <param name="deferredApart">The caller has seen that no waiting attachment is one of the stamp's images
+    /// (<see cref="DefersRefreshOfAny"/>).</param>
+    internal bool TryReacquireTextureViewHeld(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, in TextureMemoStamp stamp,
+        bool deferredApart = false)
     {
         var image = stamp.Image;
-        if (_deferredRefreshes.Count != 0 || !ReferenceEquals(_slots.TryGet(imageIdentifier), image) ||
-            image.BindingVersion != stamp.ImageVersion || _stencilOwnersVersion != stamp.StencilOwners ||
-            (stamp.Others is not null && AliasVersion(image, stamp.Others) != stamp.OthersVersion) ||
-            !SampledDepthClearStampHolds(stamp.DepthClears) ||
-            _pageOwners.VersionSum(stamp.RangeStart, stamp.RangeSize) != stamp.PageVersions ||
-            WindowViewOwesHeldWrites(image))
+        LastReacquireRefusal = _deferredRefreshes.Count != 0 && !deferredApart ? MemoRefusal.Deferred
+            : !ReferenceEquals(_slots.TryGet(imageIdentifier), image) ? MemoRefusal.NoTexture
+            : image.BindingVersion != stamp.ImageVersion ? MemoRefusal.BindingVersion
+            : _stencilOwnersVersion != stamp.StencilOwners ? MemoRefusal.Stencil
+            : stamp.Others is not null && AliasVersion(image, stamp.Others) != stamp.OthersVersion ? MemoRefusal.AliasVersion
+            : !SampledDepthClearStampHolds(stamp.DepthClears) ? MemoRefusal.DepthClears
+            : _pageOwners.StampVersionSum(stamp.RangeStart, stamp.RangeSize) != stamp.PageVersions ? MemoRefusal.PageVersions
+            : WindowViewOwesHeldWrites(image) ? MemoRefusal.Deferred
+            : MemoRefusal.None;
+        if (LastReacquireRefusal != MemoRefusal.None)
         {
             return false;
         }
@@ -2098,6 +2249,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         FitResidentLevelsLocked(image, in request.View);
         if (image.BindingVersion != stamp.ImageVersion)
         {
+            LastReacquireRefusal = MemoRefusal.Reshaped;
             return false;
         }
 
@@ -2280,7 +2432,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             RegisterDccMetadata(request.Description);
             if (changed)
             {
-                image.BindingVersion++;
+                image.BumpBindingVersion();
                 Epochs.NoteShapeChanged();
             }
         }
@@ -2454,7 +2606,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             RegisterHtileMetadata(request.Description);
             if (!MetalImageEpochs.SameMetadata(in before, in image.Description.Metadata))
             {
-                image.BindingVersion++;
+                image.BumpBindingVersion();
                 Epochs.NoteShapeChanged();
             }
         }
@@ -2470,7 +2622,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
             if (stencilMoved)
             {
-                image.BindingVersion++;
+                image.BumpBindingVersion();
                 // Another plane's memory is this image's now: the foreign-plane memos (NoForeignStencilVersion) of
                 // images over either plane are stale.
                 _stencilOwnersVersion++;
@@ -2799,6 +2951,10 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// </summary>
     public bool MayOwn(ulong address, ulong size) =>
         IsValidRange(address, size) && (_pageOwners.MayHaveOwners(address, size) || MayHaveStencilPlane(address, size));
+
+    /// <summary>The page index's <see cref="MetalImagePageOwners.Additions"/>: no image has come over a range
+    /// <see cref="MayOwn"/> refused since, while it stands. A stencil plane may have: it is not in the page index.</summary>
+    public long OwnerAdditions => _pageOwners.Additions;
 
     // A depth image that owes guest memory the stencil a pass wrote owns its plane's bytes too (the page index holds the
     // depth plane only): a host store or fill there must not land before that stencil is published.
@@ -3330,7 +3486,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         var admitted = Admit(in description);
         var shape = firstLevel != 0 ? _transfer.ShapeFor(in admitted, firstLevel) : CreationShape(in admitted, role);
         nint viewTexture = 0;
-        var windowView = sampledOnly && firstLevel == 0 && TryCreateLinearView(in admitted, ref shape, out viewTexture);
+        MetalWindowPartition.Window? viewWindow = null;
+        var windowView = sampledOnly && firstLevel == 0 && TryCreateLinearView(in admitted, ref shape, out viewTexture, out viewWindow);
         if (!windowView && sampledOnly && lossyAllowed)
         {
             shape = LossyShapeFor(in admitted, shape);
@@ -3351,7 +3508,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         AdmitRunSets(image);
         if (windowView)
         {
-            image.MarkWindowLinearView();
+            image.MarkWindowLinearView(viewWindow);
+            _windowViews.Add(image);
             Interlocked.Increment(ref _linearViews);
         }
 
@@ -3410,9 +3568,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     // A sampled-only linear image whose bytes sit in one guest window becomes a texture over
     // those bytes. Caller holds the lock. False leaves the image to the owned-texture path.
-    private bool TryCreateLinearView(in ImageDescription description, ref MetalTextureShape shape, out nint texture)
+    private bool TryCreateLinearView(
+        in ImageDescription description, ref MetalTextureShape shape, out nint texture, out MetalWindowPartition.Window? window)
     {
         texture = 0;
+        window = null;
         if (!MetalLinearWindowView.Enabled || _watchingStopped || description.Data.Size == 0 ||
             description.TileMode != GuestTileMode.Linear || description.Type != GuestImageType.Color2D)
         {
@@ -3427,8 +3587,17 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return false;
         }
 
+        return TryMakeLinearView(in description, ref shape, out texture, out window);
+    }
+
+    // The texture of TryCreateLinearView over the window the image's bytes lie in now.
+    private bool TryMakeLinearView(
+        in ImageDescription description, ref MetalTextureShape shape, out nint texture, out MetalWindowPartition.Window? window)
+    {
+        texture = 0;
+        window = null;
         if (description.IsBlock || !MetalLinearWindowView.SupportsLinearFormat(shape.PixelFormat) ||
-            !_guestMemory.TryResolveInPlace(description.Data.Address, description.Data.Size, out var range) ||
+            !_guestMemory.TryResolveInPlace(description.Data.Address, description.Data.Size, out var range, out _, out window) ||
             !MetalLinearWindowView.Qualifies(
                 in description, in shape, range.Offset, LinearAlignment(shape.PixelFormat), out var bytesPerRow))
         {
@@ -4086,11 +4255,24 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     // A staged copy reads guest memory with the resident-backing policy (ImageRead, MetalImageCache.ResidentLevels.cs).
     private MetalGuestRange ResolveUploadSource(ulong address, ulong size, bool whole = false)
     {
+        // Asked before the CPU copies the range too: work that completes while it copies is not pending afterwards.
+        // A range a window covers, nearly every one, is not copied.
+        var pending = false;
+        if (UploadGatherEnabled && _owner.AsksBeforeStaging)
+        {
+            if (_guestMemory.TryResolveInPlace(address, size, out var window))
+            {
+                return window;
+            }
+
+            pending = _owner.HasPendingGpuWrite(address, size);
+        }
+
         var source = _guestMemory.Resolve(address, size, whole, ImageRead);
         if (UploadGatherEnabled && source.IsValid && !_guestMemory.IsInPlace(source))
         {
             var staged = Math.Min(size, source.Size);
-            if (_owner.HasPendingGpuWrite(address, staged))
+            if (_owner.HasPendingGpuWrite(address, staged) || (pending && _owner.StageOvertaken(address, staged)))
             {
                 _owner.GatherStagedRange(address, source with { Size = staged });
                 _uploadGathers++;

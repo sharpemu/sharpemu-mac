@@ -113,8 +113,22 @@ internal sealed partial class RenderRecorder
         }
     }
 
+    // The stream ordered a dispatch after the ones before it (no mark), and none has been recorded since: a dispatch that
+    // runs nothing (no groups, no program) or that the host consumes leaves its order to the next one recorded, whatever
+    // the mark of that one says.
+    private bool _dispatchOrderOwed;
+
+    // The mark the dispatch is recorded with.
+    private bool TakeOverlapMark(ResolvedDispatch record)
+    {
+        var mayOverlap = record.MayOverlap && !_dispatchOrderOwed;
+        _dispatchOrderOwed = false;
+        return mayOverlap;
+    }
+
     private void RecordDispatch(ResolvedDispatch record)
     {
+        _dispatchOrderOwed |= !record.MayOverlap;
         if (!record.HostPrepared)
         {
             if (!_host.IsRecording)
@@ -182,7 +196,8 @@ internal sealed partial class RenderRecorder
         {
             // A dispatch that writes its fetched indirect arguments back is never consumed: the host stand-ins write
             // nothing there. A large linear copy is offered only to a host that takes those (TakesLargeWordCopies).
-            var offered = !record.WritesFetchedArguments && (!record.DeviceCopy || _host.TakesLargeWordCopies);
+            // Nor is one resolved with constants the host has yet to check: only a dispatch can be checked.
+            var offered = !record.WritesFetchedArguments && !_host.ReadsConstantsAhead && (!record.DeviceCopy || _host.TakesLargeWordCopies);
             if (_host.OwesStoresBeforePreparation && offered)
             {
                 LandOwedStoresBeforeConsume(record);
@@ -233,7 +248,8 @@ internal sealed partial class RenderRecorder
             return;
         }
 
-        var suspendable = record.Suspensions is not null && _host.SupportsPipelineSuspend;
+        // A suspended dispatch would run again without the constants the host has to check with it.
+        var suspendable = record.Suspensions is not null && _host.SupportsPipelineSuspend && !_host.ReadsConstantsAhead;
         if (!suspendable)
         {
             // The dispatch will wait for its pipeline below; its program's compile is waited
@@ -397,7 +413,7 @@ internal sealed partial class RenderRecorder
                 ? _host.PrepareThreadDispatch(arguments ?? throw _host.Fatal("GPU thread counts have no prepared arguments."),
                     bindings, [input.ThreadsX, input.ThreadsY, input.ThreadsZ], threadAxisOrder)
                 : null;
-            var chain = _dispatchChain ??= new DispatchChain();
+            var chain = _dispatchChain ??= new DispatchChain { HeapTextures = _host.HeapTextures };
             // Only the GPU knows the group counts of any other indirect dispatch, and the record's own are zero or stale: it
             // runs from the host's guarded copy or not at all.
             var guardedDispatch = default(BufferBinding);
@@ -405,6 +421,7 @@ internal sealed partial class RenderRecorder
             {
                 Span<int> groupAxisOrder = stackalloc int[3];
                 GroupAxisOrder(input, groupAxisOrder);
+                _host.NoteGuardedArguments(chain);
                 guardedDispatch = _host.GuardIndirectDispatch(arguments, record.IndirectArgumentsAddress, groupAxisOrder, chain);
                 if (guardedDispatch.Handle == 0)
                 {
@@ -428,6 +445,7 @@ internal sealed partial class RenderRecorder
             var shader = record.ShaderAddress;
             RenderExecutor.TraceFrameDispatch(_host, record.HasStorageWrites ? "dispatched-writes" : "dispatched", shader, program.Hash,
                 record.GroupsX, record.GroupsY, record.GroupsZ, record.IndirectArgumentsAddress);
+            FrameAccessTrace.Dispatch(_host, in stage, record.MayOverlap);
             TraceRangeWriters(input.Stage, program.Hash, record.GroupsX, record.GroupsY, record.GroupsZ);
             _host.BeginCheckedDispatch();
             _host.BindPipeline(GpuBindPoint.Compute, in pipeline);
@@ -440,12 +458,14 @@ internal sealed partial class RenderRecorder
             {
                 // Its pass is ordered by the host, not by the mark: it joins the group, so a later marked dispatch
                 // is checked against it as well.
+                _dispatchOrderOwed = false;
                 chain.JoinOverlapGroup();
                 threadDispatch.Dispatch();
                 dispatched = true;
             }
             else if (record.ThreadsOnGpu)
             {
+                _dispatchOrderOwed = false;
                 chain.JoinOverlapGroup();
                 if (!TryDispatchThreadsIndirect(input, record.IndirectArgumentsAddress))
                 {
@@ -458,20 +478,21 @@ internal sealed partial class RenderRecorder
             else if (spillSlots != 0)
             {
                 // Its slots are the ones the dispatch before it used: it is ordered whatever the stream's mark says.
+                _dispatchOrderOwed = false;
                 _host.NextDispatchMayOverlap = chain.KeepsOverlap(false);
                 DispatchLocalDataShareSpill(spillGroups, spillSlots);
                 dispatched = true;
             }
             else if (guardedDispatch.Handle != 0)
             {
-                _host.NextDispatchMayOverlap = chain.KeepsOverlap(record.MayOverlap);
+                _host.NextDispatchMayOverlap = chain.KeepsOverlap(TakeOverlapMark(record));
                 _host.DispatchIndirect(guardedDispatch);
                 dispatched = true;
             }
             else
             {
                 var (groupsX, groupsY, groupsZ) = DeviceGroups(input, record);
-                _host.NextDispatchMayOverlap = chain.KeepsOverlap(record.MayOverlap);
+                _host.NextDispatchMayOverlap = chain.KeepsOverlap(TakeOverlapMark(record));
                 _host.Dispatch(groupsX, groupsY, groupsZ);
                 dispatched = true;
             }
@@ -581,7 +602,7 @@ internal sealed partial class RenderRecorder
             return DispatchMiss(11);
         }
 
-        var chain = _dispatchChain ??= new DispatchChain();
+        var chain = _dispatchChain ??= new DispatchChain { HeapTextures = _host.HeapTextures };
         if (chain.NeedsHazardBarrier(record, in stage, _host.DeferredBarrierPromotions))
         {
             _host.ShaderWriteHazardBarrier();
@@ -590,9 +611,10 @@ internal sealed partial class RenderRecorder
         var (groupsX, groupsY, groupsZ) = DeviceGroups(input, record);
         RenderExecutor.TraceFrameDispatch(_host, record.HasStorageWrites ? "dispatched-writes" : "dispatched", record.ShaderAddress, stage.Program!.Hash,
             record.GroupsX, record.GroupsY, record.GroupsZ, record.IndirectArgumentsAddress);
+        FrameAccessTrace.Dispatch(_host, in stage, record.MayOverlap);
         _host.BeginCheckedDispatch();
         _host.BindPipeline(GpuBindPoint.Compute, in pipeline);
-        _host.NextDispatchMayOverlap = chain.KeepsOverlap(record.MayOverlap);
+        _host.NextDispatchMayOverlap = chain.KeepsOverlap(TakeOverlapMark(record));
         _host.Dispatch(groupsX, groupsY, groupsZ);
         _host.EndCheckedDispatch();
         chain.Commit(_host.TryDeferShaderAccessBarrier(), _host.DeferredBarrierPromotions);

@@ -91,6 +91,7 @@ public sealed class Gen5MslLoopStepCounterTests(ITestOutputHelper output)
             var name = counter.Groups[1].Value;
             // Declared just before its loop, so every entry starts it from zero.
             Assert.Matches($@"uint {name} = 0u;\s*while \(true\)", source);
+            // The cap of this loop alone: another invocation that was capped ends no healthy loop (SHARPEMU_SHADER_STEP_CAP_SHARED).
             Assert.Contains($"if (++{name} >= 100000u)", source, StringComparison.Ordinal);
         }
     }

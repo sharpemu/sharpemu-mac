@@ -888,8 +888,11 @@ public sealed class ResourceTrackerTests
         Assert.Equal(2, applied.Info.Images[0].IndirectResources.Count);
         var mapping = dynamicSpecialization.Images[0];
         var keyCount = dynamicSnapshot.FlattenedResourceTable[mapping.IndirectMappingOffset];
-        Assert.Equal(2u, mapping.IndirectSearchIterations);
-        Assert.Equal((uint)dynamicSnapshot.FlattenedResourceTable.Length, mapping.IndirectMappingOffset + 1 + keyCount * 2);
+        // The mapping takes at least MinimumMappingCapacity entries, which set the search's steps; its first word counts
+        // the keys it holds.
+        var capacity = (uint)Math.Max(keyCount, ResourceMaterializer.MinimumMappingCapacity);
+        Assert.Equal((uint)System.Numerics.BitOperations.Log2(capacity) + 1, mapping.IndirectSearchIterations);
+        Assert.Equal((uint)dynamicSnapshot.FlattenedResourceTable.Length, mapping.IndirectMappingOffset + 1 + capacity * 2);
 
         WriteImage(memory, 0x2000, descriptor);
         WriteImage(memory, 0x2020, descriptor);

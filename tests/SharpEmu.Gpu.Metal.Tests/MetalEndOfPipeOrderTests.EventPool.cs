@@ -24,6 +24,8 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         using var rig = new Rig(Device.Value);
         var host = rig.Host;
         host.LabelEventPool = pool;
+        // With the device-event wait a buffer takes both kinds of event.
+        host.CpuBarrierWaitsOnDevice = true;
         const int Rounds = 6;
         _ = host.TakeLabelEventCounts();
         for (var round = 1; round <= Rounds; round++)
@@ -58,6 +60,7 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         using var rig = new Rig(Device.Value);
         var host = rig.Host;
         host.LabelEventPool = true;
+        host.CpuBarrierWaitsOnDevice = true;
 
         _ = host.EnsureComputeEncoder();
         var first = host.SubmissionSerial;

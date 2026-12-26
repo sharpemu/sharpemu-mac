@@ -71,6 +71,46 @@ public sealed unsafe class GuestViewTableTests
         Assert.Equal(before, after);
     }
 
+    // What the GPU process of the split resolves again after the guest mapped or unmapped memory.
+    [Fact]
+    public void TheMappingChangesSinceANumberAreTheMapsAndUnmapsTheRingHolds()
+    {
+        using var table = NewTable(logCapacity: 8);
+        var translator = new GuestMirrorTranslator(table.Region.Address, table.Region.Size, MirrorBase, MirrorBytes);
+        var changes = new List<(ulong Address, ulong Size)>();
+        table.Map(Base, 4 * Block, 0, HostPageProtection.ReadWrite);
+        Assert.False(translator.TryCollectMappingChanges(long.MinValue, changes, out var version));
+        Assert.True(translator.TryCollectMappingChanges(version, changes, out var same));
+        Assert.Empty(changes);
+        Assert.Equal(version, same);
+
+        table.Protect(Base, Block, HostPageProtection.ReadOnly);
+        table.Unmap(Base + Block, Block);
+        table.Remap(Base + 2 * Block, Block, Base + 8 * Block, Block, 5 * Block, HostPageProtection.ReadWrite);
+        Assert.True(translator.TryCollectMappingChanges(version, changes, out var now));
+        Assert.Equal([(Base + Block, Block), (Base + 2 * Block, Block), (Base + 8 * Block, Block)], changes);
+        Assert.Equal((long)table.LogSequence, now);
+
+        // A number the log never reached, and one the ring has moved past.
+        Assert.False(translator.TryCollectMappingChanges(now + 1, changes, out _));
+        for (ulong index = 0; index < 9; index++) table.Map(Base + (20 + 2 * index) * Block, Block, index * Block, HostPageProtection.ReadWrite);
+        Assert.False(translator.TryCollectMappingChanges(now, changes, out _));
+        Assert.Empty(changes);
+        Assert.True(translator.TryCollectMappingChanges(now + 1, changes, out _));
+        Assert.Equal(8, changes.Count);
+    }
+
+    [Fact]
+    public void AnIncompleteTableNamesNoMappingChanges()
+    {
+        using var table = NewTable(capacity: 2);
+        var translator = new GuestMirrorTranslator(table.Region.Address, table.Region.Size, MirrorBase, MirrorBytes);
+        var changes = new List<(ulong Address, ulong Size)>();
+        for (ulong index = 0; index < 3; index++) table.Map(Base + 2 * index * Block, Block, index * Block, HostPageProtection.ReadWrite);
+        Assert.False(translator.IsComplete);
+        Assert.False(translator.TryCollectMappingChanges(0, changes, out _));
+    }
+
     [Fact]
     public void TheLogRecordsEveryChangeInTheOrderItWasMade()
     {

@@ -65,7 +65,10 @@ public sealed class ResourceSnapshotStorageTests
         Assert.Equal((uint)range.Size, first.FlattenedResourceTable[rangeOffset + 2]);
         var mappingOffset = checked((int)specialization.Images[0].IndirectMappingOffset);
         Assert.Equal(plan.FlattenedTableReservedCount, mappingOffset);
-        Assert.Equal(new uint[] { 2, 0, 0, 1, 1 }, first.FlattenedResourceTable[mappingOffset..]);
+        // Two keys, then the unused entries of the mapping's minimum capacity.
+        Assert.Equal(new uint[] { 2, 0, 0, 1, 1 }, first.FlattenedResourceTable[mappingOffset..(mappingOffset + 5)]);
+        Assert.Equal(1 + ResourceMaterializer.MinimumMappingCapacity * 2, first.FlattenedResourceTable.Length - mappingOffset);
+        Assert.All(first.FlattenedResourceTable[(mappingOffset + 5)..], word => Assert.Equal(0u, word));
         Assert.Equal(2, first.Images.Length);
 
         var originalTable = first.FlattenedResourceTable.ToArray();

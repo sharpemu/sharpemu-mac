@@ -262,4 +262,42 @@ public sealed unsafe class ChunkedBackingTests : IDisposable
         Assert.Equal(0UL, store.Release(0, 2 * Chunk));
         Assert.True(AllEqual(store.AliasBase, 2 * Chunk, 0x11));
     }
+
+    // GuestBackingDiscardGuard: chunks pending GPU work may still read are not emptied. A release keeps them as they are
+    // (their contents are undefined after a release) and a later release empties them; a clear zeroes them in place.
+    [Fact]
+    public void ChunksTheGpuMayStillReadAreNotEmptied()
+    {
+        if (!_chunked || !GuestBackingDiscardGuard.Enabled) return;
+        using var store = new SharedBackingViews(HostViewMemory.Create(), StoreBytes);
+        var previous = GuestBackingDiscardGuard.GpuMayRead;
+        var busyStart = 2 * Chunk;
+        var alias = (ulong)store.AliasBase;
+        GuestBackingDiscardGuard.GpuMayRead = (aliasBase, offset, size) =>
+            aliasBase == alias && offset < busyStart + Chunk && busyStart < offset + size;
+        try
+        {
+            Fill(store, 0, 4 * Chunk, 0xCD);
+            _ = GuestBackingDiscardGuard.TakeKept();
+            // Chunks 0-1 are emptied in one run; chunks 2-3 are one run the GPU may read, so it is kept whole.
+            AssertReleased(2 * Chunk, store.ReleaseChunks(0, 2 * Chunk));
+            Assert.Equal(0UL, store.ReleaseChunks(2 * Chunk, 2 * Chunk).EmptiedBytes);
+            Assert.True(AllEqual(store.AliasBase, 2 * Chunk, 0));
+            Assert.True(AllEqual(store.AliasBase + 2 * Chunk, 2 * Chunk, 0xCD));
+            Assert.Equal(1, GuestBackingDiscardGuard.TakeKept().Releases);
+
+            Assert.True(store.Clear(2 * Chunk, 2 * Chunk));
+            Assert.True(AllEqual(store.AliasBase + 2 * Chunk, 2 * Chunk, 0));
+            Assert.Equal(1, GuestBackingDiscardGuard.TakeKept().Clears);
+
+            GuestBackingDiscardGuard.GpuMayRead = null;
+            Fill(store, 2 * Chunk, 2 * Chunk, 0xCD);
+            AssertReleased(2 * Chunk, store.ReleaseChunks(2 * Chunk, 2 * Chunk));
+            Assert.True(AllEqual(store.AliasBase + 2 * Chunk, 2 * Chunk, 0));
+        }
+        finally
+        {
+            GuestBackingDiscardGuard.GpuMayRead = previous;
+        }
+    }
 }

@@ -458,6 +458,8 @@ public sealed class RuntimeValueEvaluator : IEvaluatedValues
 
     internal ResourceRuntimeInputs Inputs => _inputs;
 
+    internal ShaderResourcePlan Plan => _plan;
+
     // Before a data-only slot is read: when the GPU may still be writing its dword, the
     // shader learns it as a device load. This read still waits, the next plan does not.
     private void LearnPendingDataSlot(int slot, int[] memoryIndices)

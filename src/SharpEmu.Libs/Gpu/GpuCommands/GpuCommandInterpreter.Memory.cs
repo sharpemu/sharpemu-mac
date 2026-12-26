@@ -321,8 +321,11 @@ public sealed partial class GpuCommandInterpreter
 
         PendingLabelRecorded?.Invoke(destination, (int)byteCount, value);
         _lastWriteLength = 0;
+        var writeBack = TakeLabelWriteBack(own: false);
         RecordHostEndOfPipe(new EndOfPipeWrite(
-            is64Bit ? EndOfPipeWriteKind.ClockWrite : EndOfPipeWriteKind.Write32, SubmitId, destination, value,
+            is64Bit
+                ? (writeBack ? EndOfPipeWriteKind.ClockWriteBack : EndOfPipeWriteKind.ClockWrite)
+                : (writeBack ? EndOfPipeWriteKind.WriteBack32 : EndOfPipeWriteKind.Write32), SubmitId, destination, value,
             ReferenceClock: true));
     }
 

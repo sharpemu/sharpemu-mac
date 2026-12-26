@@ -32,6 +32,12 @@ public sealed class MslPreludeCombinationTests(ITestOutputHelper output)
                 continue;
             }
 
+            // The buffer offset helpers always carry the index offset helpers.
+            if ((preludes & Gen5MslPreludes.BufferOffset) != 0 && (preludes & Gen5MslPreludes.IndexOffset) != 0)
+            {
+                continue;
+            }
+
             yield return [bits];
         }
     }

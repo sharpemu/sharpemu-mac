@@ -40,6 +40,14 @@ public sealed partial class ShaderResourcePlan
     // them has needed so far (see ResourceMaterializer.FitSharedImageTables).
     internal int SharedImageCandidates;
     internal int SharedImageKeys;
+    // The candidates each indirect image table (by its root image) binds, past what any dispatch so far named: grown to
+    // powers of two and never shrunk (ResourceMaterializer.PadIndirectTable). Allocated on first use.
+    internal int[]? IndirectTableCandidates;
+
+    // Whether materializations pad its indirect image tables to a grow-only size (ResourceMaterializer.PadIndirectTable):
+    // the host's policy, which the program cache sets on the plans it materializes (ResourceMaterializer.PadIndirectTablesDefault).
+    // Off for a plan extracted for anything else, which keeps the tables the candidates named.
+    public bool PadsIndirectTables { get; set; }
     public uint UserDataBase => Graph.UserDataBase;
     public uint UserDataCount => Graph.UserDataCount;
     public MemoryAccessTable Memory => Graph.Memory;
@@ -106,6 +114,10 @@ public sealed partial class ShaderResourcePlan
     // ResourceMaterializer.SpecializationMemoTable.
     internal object? SpecializationMemos;
     internal int NextSpecializationMemo;
+    // ResourceMaterializer.Unkept.cs: the key hashes seen once, by their low bits; a key is remembered the second time.
+    internal ulong[]? SeenSpecializationKeys;
+    // How many of the plan's next materializations record a read proof (ResourceMaterializer.WantsReadProof).
+    internal int ReadProofDemand;
 
     internal CompiledResourceEvaluator? CompiledEvaluator
     {
@@ -347,12 +359,14 @@ public sealed partial class ShaderResourcePlan
         plan.Info.UsesRuntimeImageSwizzles = runtimeImageSwizzles ?? RuntimeImageSwizzle.Enabled;
         // A compute program's formatted loads read their V#'s word 3 from shader data (BindingLayout.BufferFormatsDword), so
         // one module serves every format a dispatch binds; the specialization keeps the invalid format for these buffers.
-        // Formatted stores and the graphics stages, whose vertex and mesh loads take specialized paths, keep it baked.
+        // The graphics stages, whose vertex and mesh loads take specialized paths, keep it baked, and so do the formatted
+        // stores of all but the largest programs (RuntimeStoreFormatInstructions).
         if (stage == ShaderStage.Compute)
         {
             var formatSlot = 0;
+            var storesAtRuntime = program.Instructions.Count >= RuntimeStoreFormatInstructions;
             foreach (var buffer in plan.Info.Buffers)
-                if (buffer.Formatted && !buffer.Written) buffer.FormatSlot = formatSlot++;
+                if (buffer.Formatted && (!buffer.Written || storesAtRuntime)) buffer.FormatSlot = formatSlot++;
         }
         plan.IndirectImages = tracked.IndirectImages;
         plan.BufferCandidateTables = tracked.BufferCandidateTables;
@@ -543,6 +557,13 @@ public sealed partial class ShaderResourcePlan
     }
 
     public const int WrittenRangeDwordCount = 3;
+
+    /// <summary>
+    /// The instructions of a compute program from which its formatted stores read their buffer's format at run time too, as
+    /// the loads of every compute program do. Baked in, a store is cheaper, but each format, and each pass that leaves the
+    /// buffer unbound, is a program of its own, and one of this size keeps the driver busy for half a minute or more.
+    /// </summary>
+    public const int RuntimeStoreFormatInstructions = 4096;
     public DeviceRecordCountPlan? DeviceRecordCounts { get; private set; }
 
     // Planned after tracking; optional, and never a reason for the plan to fail.
