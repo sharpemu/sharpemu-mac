@@ -158,6 +158,63 @@ public sealed class MetalCommandBlocksTests
         Assert.False(_blocks.IsTrusted(Writer));
     }
 
+    // The guest writes its next command buffer right behind the one that was read, into the same line.
+    [Fact]
+    public void AChangeInTheLineOfAWordThatWasReadTakesNoTrust()
+    {
+        Trust(Writer);
+        var serial = Note(Writer);
+        Assert.True(_ranges.TryPendingSerialSnapshot(Table, 64, _completed, out var pending));
+        Assert.Equal(0ul, pending);
+        At(Table - 1) = 1;
+        At(Table + 64) = 1;
+        Complete(serial);
+        Assert.Equal((3L, 0L, 0L, 0L), _blocks.Checked);
+        Assert.Equal(0, _blocks.ChangedAround);
+        Assert.True(_blocks.IsTrusted(Writer));
+        // The last byte of what was read, with others changed in front of it that were not.
+        serial = Note(Writer);
+        Assert.True(_ranges.TryPendingSerialSnapshot(Table, 64, _completed, out _));
+        At(Table - 1) = 2;
+        At(Table + 63) = 2;
+        Complete(serial);
+        Assert.Equal((3L, 1L, 0L, 0L), _blocks.Checked);
+        Assert.False(_blocks.IsTrusted(Writer));
+    }
+
+    // An answer for a whole line does not say which of its words are read: the writer proves itself again, by twice the waits.
+    [Fact]
+    public void AChangeInALineAskedAboutWholeTakesTheTrustUntilItIsProvenByMoreWaits()
+    {
+        Trust(Writer);
+        for (var (needed, times) = (4, 1); times <= 3; needed *= 2, times++)
+        {
+            var serial = Note(Writer);
+            Assert.True(_ranges.TryPendingWordMask(Table & ~255ul, _completed, out var mask, out _));
+            Assert.Equal(0ul, mask);
+            At(Table + 0x40)++;
+            Complete(serial);
+            Assert.Equal(times, _blocks.ChangedAround);
+            Assert.Equal(0, _blocks.Checked.Changed);
+            for (var wait = 0; wait < needed; wait++)
+            {
+                Assert.False(_blocks.IsTrusted(Writer));
+                Wait(Writer);
+            }
+
+            Assert.True(_blocks.IsTrusted(Writer));
+        }
+
+        // A word that was read is still another matter, whatever else was asked about its line.
+        var last = Note(Writer);
+        AssertPending(0, Table, 64);
+        At(Table + 4)++;
+        Complete(last);
+        Assert.Equal(1, _blocks.Checked.Changed);
+        for (var wait = 0; wait < 64; wait++) Wait(Writer);
+        Assert.False(_blocks.IsTrusted(Writer));
+    }
+
     [Fact]
     public void ATrustedWriterThatStoresIntoTheCommandsIsWaitedForFromThenOn()
     {
