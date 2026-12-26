@@ -2474,7 +2474,6 @@ internal sealed partial class MetalRenderHost
             CommitAfterWrittenGuestViews();
             DumpBuffersAfterGpu();
             EndWriteWatch($"{groupsX}x{groupsY}x{groupsZ}");
-            EndSlowSnapshot($"{groupsX}x{groupsY}x{groupsZ}");
         }
     }
 
@@ -2638,7 +2637,6 @@ internal sealed partial class MetalRenderHost
             WorkShape.Threads(entry.ThreadsPerThreadgroup));
         CommitAfterWrittenGuestViews();
         EndWriteWatch($"indirect@0x{argumentsAddress:X}");
-        EndSlowSnapshot($"indirect@0x{argumentsAddress:X}");
     }
 
     // A rectangle list: one three-control-point patch per rectangle, through the vertex

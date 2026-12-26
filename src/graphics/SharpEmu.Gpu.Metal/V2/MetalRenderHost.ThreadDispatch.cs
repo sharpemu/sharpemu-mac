@@ -209,7 +209,6 @@ internal sealed partial class MetalRenderHost
             WorkShape.Threads(entry.ThreadsPerThreadgroup));
         CommitAfterWrittenGuestViews();
         EndWriteWatch("indirect-threads");
-        EndSlowSnapshot("indirect-threads");
     }
 
     // The counts of a dispatch in threads: the program's group size and where its thread limits go, if it reads any.
