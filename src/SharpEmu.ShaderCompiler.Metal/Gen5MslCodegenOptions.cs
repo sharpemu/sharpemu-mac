@@ -218,6 +218,14 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_CHEAP_FLOAT_WRAPPERS=0 keeps the previous forms.</summary>
     public bool CheapFloatWrappers { get; init; } = true;
 
+    /// <summary>Values that choose between two results compute both and select (sharpemu_pick, sharpemu_fmax_f32 and
+    /// sharpemu_element_in_range in Templates/prelude.msl): V_MIN/MAX/SQRT/RSQ/FRACT/CVT_F32, the first set bit of a mask
+    /// and the range check of a V# in scalar registers. With ?: and &amp;&amp; in place Metal keeps each as branches. The results
+    /// are the same; 14 large compute programs (most of 4 to 5 million characters) compile with a sixth less work, to 28 % fewer
+    /// instructions (compiler service instructions retired, pipeline statistics on an M4).
+    /// SHARPEMU_MSL_BRANCHLESS_VALUES=0 keeps the previous forms.</summary>
+    public bool BranchlessValues { get; init; } = true;
+
     /// <summary>In a one-wave wave64 compute group, an S_CBRANCH_EXECZ over a forward body that
     /// holds only lane-local work, narrows EXEC only and leaves no live scalar value behind tests
     /// each half's own lanes, so the S_AND_SAVEEXEC before it needs no exchange between the two
@@ -503,6 +511,7 @@ public sealed record Gen5MslCodegenOptions(
         ExecRuns = Environment.GetEnvironmentVariable("SHARPEMU_MSL_EXEC_RUNS") != "0",
         ExecLaneSpills = Environment.GetEnvironmentVariable("SHARPEMU_MSL_EXEC_LANE_SPILLS") != "0",
         ExecWholeWave = Environment.GetEnvironmentVariable("SHARPEMU_MSL_EXEC_WWM") != "0",
+        BranchlessValues = Environment.GetEnvironmentVariable("SHARPEMU_MSL_BRANCHLESS_VALUES") != "0",
         CheapFloatWrappers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_CHEAP_FLOAT_WRAPPERS") != "0",
         HalfLocalExecBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCHES") != "0",
         LaneExactUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_LANES") != "0",

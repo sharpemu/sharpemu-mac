@@ -499,6 +499,61 @@ struct Gen5StageResources
     device atomic_uint* step_report [[id(2)]];
 };
 
+// condition ? yes : no with both sides computed first. Written with ?: in place, a side that calls a function
+// (fmax, sqrt, ctz) or tests more conditions stays a branch in the compiled program: four in ten basic blocks of
+// a large compute program came from such expressions, on values that have no side effect.
+template <typename T>
+static inline T sharpemu_pick(bool condition, T yes, T no)
+{
+    return condition ? yes : no;
+}
+
+// V_MAX_F32 and V_MIN_F32 of two registers while f32 input denormals are flushed (TryNativeMinMaxF32 in
+// Gen5MslTranslator.Alu.cs): fmax and fmin give the number when one operand is NaN; a NaN a answers b, and operands
+// that compare equal (the same bits, or +0 and -0) need the AND or OR of the bits.
+static inline uint sharpemu_fmax_f32(uint a, uint b)
+{
+    float x = as_type<float>(a);
+    float y = as_type<float>(b);
+    uint number = as_type<uint>(fmax(x, y));
+    uint equal = a & b;
+    uint ordered = x == y ? equal : number;
+    return isnan(x) ? b : ordered;
+}
+
+static inline uint sharpemu_fmin_f32(uint a, uint b)
+{
+    float x = as_type<float>(a);
+    float y = as_type<float>(b);
+    uint number = as_type<uint>(fmin(x, y));
+    uint equal = a | b;
+    uint ordered = x == y ? equal : number;
+    return isnan(x) ? b : ordered;
+}
+
+// Whether bytes at an element's unswizzled offset are in range of a V# in scalar registers, by the OOB_SELECT of its
+// word 3 (DeviceBufferOutOfRangeCheck in Gen5MslTranslator.Resources.cs has the rules). No operand passes 32 bits: a
+// stride has 14, and soffset is taken off records only where it is not past them. A subtraction that wraps belongs to
+// a comparison the test beside it has already failed.
+static inline bool sharpemu_element_in_range(
+    uint word3, uint index, uint records, uint soffset, uint stride, bool swizzled, uint offset, uint bytes, bool formatted)
+{
+    uint mode = (word3 >> 28u) & 3u;
+    bool valid = ((word3 >> 12u) & 0x7Fu) != 0u;
+    bool reducible = soffset <= records;
+    uint reduced = reducible ? records - soffset : 0u;
+    bool in_record = (bytes <= stride) & (offset <= stride - bytes);
+    bool below_stride = offset < stride;
+    bool structured = (index < records) & (formatted ? in_record : below_stride);
+    bool raw_swizzled = (index < reduced) & in_record;
+    bool raw_linear = (bytes <= reduced) & (offset <= reduced - bytes);
+    bool raw = reducible & (swizzled ? raw_swizzled : raw_linear);
+    bool indexed = index < records;
+    bool bound = records != 0u;
+    bool in_range = mode == 0u ? structured : mode == 1u ? indexed : mode == 2u ? bound : raw;
+    return valid & in_range;
+}
+
 // A raw dword load: the address truncates to the dword it lands in, which is what the
 // hardware does for S_BUFFER_LOAD_DWORD and BUFFER_LOAD_DWORD and what the SPIR-V
 // backend emits. Out of range reads zero. The load is always issued, and a select discards
@@ -517,19 +572,21 @@ static inline uint sharpemu_load_dword(device uint* b, uint bytes, uint addr)
 
 // Up to four consecutive raw dwords of an S_BUFFER_LOAD/BUFFER_LOAD_DWORDXn, each what
 // sharpemu_load_dword reads at addr + 4 * i, wrapping with the address as it does.
+// The components are written out: Metal's compiler unrolls a loop over them at every place the function is
+// inlined, several hundred in a large program, and each time walks everything computed from the result.
 template <int N>
 static inline uint4 sharpemu_load_dwords(device uint* b, uint bytes, uint addr)
 {
-    uint4 result = uint4(0u);
     uint words = bytes >> 2;
     uint last = max(words, 1u) - 1u;
-    for (int i = 0; i < N; i++)
-    {
-        uint index = ((addr >> 2) + (uint)i) & 0x3FFFFFFFu;
-        uint value = b[index > last ? last : index];
-        result[i] = index < words ? value : 0u;
-    }
-    return result;
+    uint4 index = ((addr >> 2) + uint4(0u, 1u, 2u, 3u)) & 0x3FFFFFFFu;
+    uint4 read = min(index, uint4(last));
+    uint4 result = uint4(0u);
+    result.x = b[read.x];
+    if (N > 1) result.y = b[read.y];
+    if (N > 2) result.z = b[read.z];
+    if (N > 3) result.w = b[read.w];
+    return select(uint4(0u), result, index < words);
 }
 
 // The dword at an aligned address with only its bytes past the binding's end zero. A format
@@ -570,6 +627,8 @@ static inline uint sharpemu_load_word(device uint* b, uint bytes, uint addr)
 // are whole dwords. An aligned run that lies inside the binding is plain dword loads;
 // anything else (an odd bias, a run that crosses the end) reads each dword through
 // sharpemu_load_word, which assembles a straddled dword and reads zero past the end.
+// The components are written out: Metal's compiler unrolls a loop over them at every place the function is
+// inlined, several hundred in a large program, and each time walks everything computed from the result.
 template <int N>
 static inline uint4 sharpemu_load_words(device uint* b, uint bytes, uint addr)
 {
@@ -577,17 +636,17 @@ static inline uint4 sharpemu_load_words(device uint* b, uint bytes, uint addr)
     if ((addr & 3u) == 0u && addr <= bytes && (uint)(4 * N) <= bytes - addr)
     {
         uint index = addr >> 2;
-        for (int i = 0; i < N; i++)
-        {
-            result[i] = b[index + (uint)i];
-        }
+        result.x = b[index];
+        if (N > 1) result.y = b[index + 1u];
+        if (N > 2) result.z = b[index + 2u];
+        if (N > 3) result.w = b[index + 3u];
     }
     else
     {
-        for (int i = 0; i < N; i++)
-        {
-            result[i] = sharpemu_load_word(b, bytes, addr + (uint)(4 * i));
-        }
+        result.x = sharpemu_load_word(b, bytes, addr);
+        if (N > 1) result.y = sharpemu_load_word(b, bytes, addr + 4u);
+        if (N > 2) result.z = sharpemu_load_word(b, bytes, addr + 8u);
+        if (N > 3) result.w = sharpemu_load_word(b, bytes, addr + 12u);
     }
     return result;
 }

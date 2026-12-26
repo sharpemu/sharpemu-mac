@@ -340,7 +340,8 @@ public sealed class MslArgumentBufferDeclarationTests
         Assert.Contains("== 1u)", shader.Source);
         Assert.Contains("storage_uint_2d[0u]", shader.Source);
         Assert.Contains("storage_uint_2d[1u]", shader.Source);
-        Assert.DoesNotContain("min(", shader.Source);
+        // In the program itself: the shared helpers before it use min and fmin.
+        Assert.DoesNotContain("min(", shader.Source[shader.Source.IndexOf($" {shader.EntryPoint}(", StringComparison.Ordinal)..]);
     }
 
     [Fact]

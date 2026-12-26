@@ -204,6 +204,7 @@ undoes an optimization to isolate a miscompile:
 | `SHARPEMU_MSL_MOVREL` | on | Indexes the register file for relative moves. |
 | `SHARPEMU_MSL_MOVREL_SELECTS` | on | `0` leaves a relative move unbounded when vector code selects its index among constants. By default the lowest set bit of a mask built with `V_CNDMASK` and `V_OR`, times a constant, is followed like a masked or multiplied index (compilers pick a shadow cascade this way), so the move chooses among a few registers instead of switching over every register the program names. Part of the shader cache key through the translation switches. |
 | `SHARPEMU_MSL_DWORDACCESS` | on | Assembles raw buffer dwords from bytes. |
+| `SHARPEMU_MSL_BRANCHLESS_VALUES` | on | Chooses between two computed values (`V_MIN`/`V_MAX`, square roots, saturating conversions, the first set bit of a mask, a buffer's range check) with `?:` and `&&` in place again, which Metal compiles to branches. By default both sides are computed and one is selected: the same results, and large compute programs compile with less work and to fewer instructions. |
 | `SHARPEMU_MSL_CONSTANTTABLES` | on | Reads uniform tables through the device address space. |
 | `SHARPEMU_MSL_LDSSIZE` | on | Declares all 32 KB of threadgroup memory. |
 | `SHARPEMU_MSL_MASKBALLOT` | on | Materializes every wave ballot. |

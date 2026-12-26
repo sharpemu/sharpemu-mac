@@ -940,7 +940,9 @@ public static partial class Gen5MslTranslator
             var word1 = Temp("uint", ScalarExpression(descriptorRegister + 1));
             var stride = Temp("uint", $"(({word1} >> 16u) & 0x3FFFu)");
             var records = Temp("uint", ScalarExpression(descriptorRegister + 2));
-            var size = Temp("ulong", $"({stride} == 0u ? (ulong){records} : (ulong){stride} * (ulong){records})");
+            var size = Temp("ulong", _options.BranchlessValues
+                ? $"(ulong)max({stride}, 1u) * (ulong){records}"
+                : $"({stride} == 0u ? (ulong){records} : (ulong){stride} * (ulong){records})");
             // Held in a temp: the base must not be re-read from SGPRs a later destination store may have overwritten.
             var baseAddress = Temp("ulong", $"((ulong){ScalarExpression(descriptorRegister)} | ((ulong)({word1} & 0xFFFFu) << 32))");
             return (baseAddress, size, stride);
@@ -977,7 +979,7 @@ public static partial class Gen5MslTranslator
 
         private string DeviceBufferFits((string Base, string Size, string Stride) descriptor, string byteOffset, string bytes) =>
             _deviceBufferFits?.Invoke(byteOffset, bytes) ??
-            $"((ulong){bytes} <= {descriptor.Size} && (ulong){byteOffset} <= {descriptor.Size} - (ulong){bytes})";
+            $"((ulong){bytes} <= {descriptor.Size} {BothOf} (ulong){byteOffset} <= {descriptor.Size} - (ulong){bytes})";
 
         // The range check of a MUBUF/MTBUF access through a V# in scalar registers (RDNA2 ISA
         // 8.1.5, Table 35), per element of payload bytes at unswizzled offset o (the VGPR
@@ -1034,6 +1036,11 @@ public static partial class Gen5MslTranslator
             source.AppendLine("};");
         }
 
+        private static string UnswizzledOffset(Dictionary<string, string> unswizzledOffsets, string byteOffset) =>
+            unswizzledOffsets.TryGetValue(byteOffset, out var offset)
+                ? offset
+                : throw new InvalidOperationException($"device buffer offset {byteOffset} was not placed by its access");
+
         private Func<string, string, string> DeviceBufferOutOfRangeCheck(
             Dictionary<string, string> unswizzledOffsets,
             string descriptorWord3,
@@ -1044,6 +1051,13 @@ public static partial class Gen5MslTranslator
             string swizzled,
             bool formatted)
         {
+            if (_options.BranchlessValues)
+            {
+                return (byteOffset, bytes) =>
+                    $"sharpemu_element_in_range({descriptorWord3}, {index}, {records}, {soffset}, {stride}, {swizzled}, " +
+                    $"{UnswizzledOffset(unswizzledOffsets, byteOffset)}, {bytes}, {(formatted ? "true" : "false")})";
+            }
+
             var mode = Temp("uint", $"({descriptorWord3} >> 28u) & 3u");
             var formatValid = Temp("bool", $"(({descriptorWord3} >> 12u) & 0x7Fu) != 0u");
             var indexInRange = Temp("bool", $"{index} < {records}");
@@ -1051,11 +1065,7 @@ public static partial class Gen5MslTranslator
             var rawRecords = Temp("ulong", $"{scalarInRange} ? (ulong)({records} - {soffset}) : 0ul");
             return (byteOffset, bytes) =>
             {
-                if (!unswizzledOffsets.TryGetValue(byteOffset, out var offset))
-                {
-                    throw new InvalidOperationException($"device buffer offset {byteOffset} was not placed by its access");
-                }
-
+                var offset = UnswizzledOffset(unswizzledOffsets, byteOffset);
                 var payload = $"(ulong){bytes}";
                 var at = $"(ulong){offset}";
                 var structured = formatted
@@ -1088,14 +1098,10 @@ public static partial class Gen5MslTranslator
             var element = Temp("uint", $"{soffset} + {index} * {stride}");
             return (byteOffset, bytes) =>
             {
-                if (!unswizzledOffsets.TryGetValue(byteOffset, out var offset))
-                {
-                    throw new InvalidOperationException($"device buffer offset {byteOffset} was not placed by its access");
-                }
-
+                var offset = UnswizzledOffset(unswizzledOffsets, byteOffset);
                 var at = $"(ulong)(uint)({element} + {offset})";
-                var fits = $"((ulong){bytes} <= {size} && {at} <= {size} - (ulong){bytes})";
-                return formatValid is null ? fits : $"({formatValid} && {fits})";
+                var fits = $"((ulong){bytes} <= {size} {BothOf} {at} <= {size} - (ulong){bytes})";
+                return formatValid is null ? fits : $"({formatValid} {BothOf} {fits})";
             };
         }
 
@@ -3516,7 +3522,7 @@ public static partial class Gen5MslTranslator
             }
 
             var mask = Temp("uint", "sharpemu_ballot(exec)");
-            var first = Temp("uint", $"{mask} == 0u ? 0u : (uint)ctz({mask})");
+            var first = Temp("uint", FirstSetLane(mask));
             var value = Temp("uint", "0u");
             Line($"if ({ExecCondition($"sharpemu_lane == {first}")}) {{ {value} = {operation}; }}");
             return Temp("uint", $"simd_broadcast({value}, {first})");
@@ -3652,7 +3658,7 @@ public static partial class Gen5MslTranslator
 
             var mask = Temp("uint", "sharpemu_ballot(exec)");
             count = Temp("uint", $"popcount({mask})");
-            first = Temp("uint", $"{mask} == 0u ? 0u : (uint)ctz({mask})");
+            first = Temp("uint", FirstSetLane(mask));
             var firstValue = Temp("uint", "0u");
             Line($"if ({ExecCondition($"{inBounds} && sharpemu_lane == {first}")})");
             Line("{");

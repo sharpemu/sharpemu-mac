@@ -54,17 +54,17 @@ static inline uint4 sharpemu_load_words_coherent(device uint* b, uint bytes, uin
     if ((addr & 3u) == 0u && addr <= bytes && (uint)(4 * N) <= bytes - addr)
     {
         uint index = addr >> 2;
-        for (int i = 0; i < N; i++)
-        {
-            result[i] = sharpemu_coherent_word_at(b, index + (uint)i);
-        }
+        result.x = sharpemu_coherent_word_at(b, index);
+        if (N > 1) result.y = sharpemu_coherent_word_at(b, index + 1u);
+        if (N > 2) result.z = sharpemu_coherent_word_at(b, index + 2u);
+        if (N > 3) result.w = sharpemu_coherent_word_at(b, index + 3u);
     }
     else
     {
-        for (int i = 0; i < N; i++)
-        {
-            result[i] = sharpemu_load_word_coherent(b, bytes, addr + (uint)(4 * i));
-        }
+        result.x = sharpemu_load_word_coherent(b, bytes, addr);
+        if (N > 1) result.y = sharpemu_load_word_coherent(b, bytes, addr + 4u);
+        if (N > 2) result.z = sharpemu_load_word_coherent(b, bytes, addr + 8u);
+        if (N > 3) result.w = sharpemu_load_word_coherent(b, bytes, addr + 12u);
     }
     return result;
 }

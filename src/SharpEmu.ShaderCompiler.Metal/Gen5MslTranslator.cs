@@ -3660,16 +3660,16 @@ public static partial class Gen5MslTranslator
             {
                 var formats = componentCount switch
                 {
-                    1 => $"{dataFormat} == 4u || {dataFormat} == 11u || {dataFormat} == 13u || {dataFormat} == 14u",
-                    2 => $"{dataFormat} == 11u || {dataFormat} == 13u || {dataFormat} == 14u",
-                    _ => $"{dataFormat} == 13u || {dataFormat} == 14u",
+                    1 => $"{dataFormat} == 4u {EitherOf} {dataFormat} == 11u {EitherOf} {dataFormat} == 13u {EitherOf} {dataFormat} == 14u",
+                    2 => $"{dataFormat} == 11u {EitherOf} {dataFormat} == 13u {EitherOf} {dataFormat} == 14u",
+                    _ => $"{dataFormat} == 13u {EitherOf} {dataFormat} == 14u",
                 };
                 var selectorMask = (1u << (int)(componentCount * 3)) - 1;
                 // A float3 XYZW fetch may read one extra dword only when it is in
                 // bounds; the final short element retains the general decoder.
                 var inRange = memory.ElementInBounds(byteAddress.Base, $"{componentCount * sizeof(uint)}u");
-                Line($"if (({formats}) && ({numberFormat} == 4u || {numberFormat} == 5u || {numberFormat} == 7u) && " +
-                    $"({word3} & 0x{selectorMask:X}u) == 0x{0xFACu & selectorMask:X}u && {inRange})");
+                Line($"if (({formats}) {BothOf} ({numberFormat} == 4u {EitherOf} {numberFormat} == 5u {EitherOf} {numberFormat} == 7u) {BothOf} " +
+                    $"(({word3} & 0x{selectorMask:X}u) == 0x{0xFACu & selectorMask:X}u) {BothOf} {inRange})");
                 Line("{");
                 _indent++;
                 var words = Temp("uint4", memory.LoadWords!(componentCount, byteAddress.Base));
@@ -4302,7 +4302,7 @@ public static partial class Gen5MslTranslator
 
                     var mask = Temp("uint", "sharpemu_ballot(exec)");
                     count = Temp("uint", $"popcount({mask})");
-                    first = Temp("uint", $"{mask} == 0u ? 0u : (uint)ctz({mask})");
+                    first = Temp("uint", FirstSetLane(mask));
                     var firstValue = Temp("uint", "0u");
                     Line($"if ({ExecCondition($"{inBounds} && sharpemu_lane == {first}")})");
                     Line("{");

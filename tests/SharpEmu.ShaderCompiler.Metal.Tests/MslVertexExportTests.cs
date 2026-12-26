@@ -339,7 +339,7 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
         Assert.Equal(PinnedVertexDigest, digest);
     }
 
-    private const string PinnedVertexDigest = "A754D95B533B5EFA99016AC74AE7EA9DE14CA0EF5BFC3FFCE8139671D43CDE72";
+    private const string PinnedVertexDigest = "E9F071ACFB0CDFCE533FC7F42714B5EB352B5DE5CDC1D9EE4967CB5E6997AEEB";
 
     // ---- device ----
 
