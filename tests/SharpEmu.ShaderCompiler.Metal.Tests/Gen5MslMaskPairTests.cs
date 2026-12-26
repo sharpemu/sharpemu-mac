@@ -59,6 +59,15 @@ public sealed class Gen5MslMaskPairTests(ITestOutputHelper output)
         0xBF860001,             // s_cbranch_vccz +1
         0x7E0402C1);            // v_mov_b32 v2, -1
 
+    // The same through the other branch: VCCNZ is the opposite of VCCZ.
+    private static readonly Gen5ComputeFixture NegatedMaskNotZero = Fixture(
+        "mask-pair-not-vccnz",
+        0x7D860080,             // v_cmp_le_u32 vcc, 0, v0                    every lane
+        0xBEEA086A,             // s_not_b64 vcc, vcc
+        0x7E0402C1,             // v_mov_b32 v2, -1
+        0xBF870001,             // s_cbranch_vccnz +1
+        0x7E040280);            // v_mov_b32 v2, 0
+
     // Lanes taken off a copy of EXEC after EXEC was set to all ones: SCC says whether one is left.
     private static readonly Gen5ComputeFixture RetiredLanes = Fixture(
         "mask-pair-andn2-scc",
@@ -70,13 +79,14 @@ public sealed class Gen5MslMaskPairTests(ITestOutputHelper output)
         0xBF840001,             // s_cbranch_scc0 +1
         0x7E0402C1);            // v_mov_b32 v2, -1
 
-    public static TheoryData<string> Programs => ["pair", "carry", "not", "andn2"];
+    public static TheoryData<string> Programs => ["pair", "carry", "not", "not-vccnz", "andn2"];
 
     private static Gen5ComputeFixture Program(string name) => name switch
     {
         "pair" => BranchOnPair,
         "carry" => CarryPair,
         "not" => NegatedMask,
+        "not-vccnz" => NegatedMaskNotZero,
         _ => RetiredLanes,
     };
 

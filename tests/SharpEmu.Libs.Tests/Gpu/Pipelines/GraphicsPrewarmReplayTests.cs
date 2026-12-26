@@ -64,6 +64,21 @@ public sealed class GraphicsPrewarmReplayTests : IDisposable
         0xBF810000,                // s_endpgm
     ];
 
+    // Per lane, the T# at key * 32 of a table (V# at s[0:1] + 0x10) sampled in a waterfall, the texel stored through the
+    // V# at + 0x20: the program of MetalBindlessHeapTests, whose T# is a record of the bindless heap on a host with one.
+    private static readonly uint[] HeapSample =
+    [
+        0xF4080200, 0xFA000010, 0xF4080600, 0xFA000020, 0xF4080700, 0xFA000030, 0xBF8CC07F, 0x34020082,
+        0x4A0202FF, 0x00014000, 0x34060084, 0xE0301000, 0x80060201, 0xBF8C3F70, 0x2C160484, 0x7E0802F0,
+        0x7E0A02F0, 0x7E0C02F2, 0x7E0E0280, 0xBE86047E, 0x7E260281, 0x7EC8050B, 0xBE94047E, 0x7DA41664,
+        0x8F648564, 0x7E260280, 0xF42C0304, 0xC8000000, 0xBF8CC07F, 0xF0900F28, 0x00E31404, 0xBEFE0414,
+        0x7DAA2680, 0xBF89FFF3, 0xBEFE0406, 0xBF8C3F70, 0xE0781000, 0x80061403, 0xBF810000,
+    ];
+
+    private const ulong HeapBlockAddress = PipelineTestGuest.MemoryBase + 0x2_0000;
+    private const ulong HeapTableAddress = PipelineTestGuest.MemoryBase + 0x4_0000;
+    private const uint HeapEntries = 64;
+
     private readonly string _directory = Path.Combine(Path.GetTempPath(), "SharpEmuTests", Guid.NewGuid().ToString("N"));
     private readonly FatalScope _fatal = new();
     private readonly bool _previousMipStatistics = ResourceMaterializer.RecordMipStatistics;
@@ -90,7 +105,8 @@ public sealed class GraphicsPrewarmReplayTests : IDisposable
     }
 
     // The draw: translates with the switch as the Metal host sets it, and records the program.
-    private string RecordDraw(bool mipStatistics, uint[]? program = null, bool pixelSubgroupArithmetic = false)
+    private string RecordDraw(bool mipStatistics, uint[]? program = null, bool pixelSubgroupArithmetic = false, bool bindlessHeap = false,
+        uint[]? userData = null, Action<PipelineTestGuest>? prepare = null)
     {
         ResourceMaterializer.RecordMipStatistics = mipStatistics;
         var drawn = new List<string>();
@@ -105,8 +121,10 @@ public sealed class GraphicsPrewarmReplayTests : IDisposable
             Assert.NotNull(list);
             guest.Host.GraphicsPrewarm = list;
             guest.Host.PixelSubgroupArithmetic = pixelSubgroupArithmetic;
+            guest.Host.SupportsBindlessHeap = bindlessHeap;
             guest.RegisterProgram(CodeAddress, HeaderAddress, program ?? SampledTexture);
-            var source = guest.Source(CodeAddress, ShaderStage.Pixel, UserData());
+            prepare?.Invoke(guest);
+            var source = guest.Source(CodeAddress, ShaderStage.Pixel, userData ?? UserData());
             var options = new StageCompileOptions { PixelInfo = new PixelInputInfo() };
             var cursor = 0u;
             guest.Programs.GetOrCompile(source, options, ref cursor, out _);
@@ -116,7 +134,7 @@ public sealed class GraphicsPrewarmReplayTests : IDisposable
     }
 
     // The prewarm: replays every recorded item through the shared request builders.
-    private string Replay(bool mipStatistics)
+    private string Replay(bool mipStatistics, bool bindlessHeap = false)
     {
         ResourceMaterializer.RecordMipStatistics = mipStatistics;
         using var list = GraphicsPrewarmList.Open(_directory);
@@ -127,7 +145,8 @@ public sealed class GraphicsPrewarmReplayTests : IDisposable
             Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
             return Encoding.UTF8.GetBytes(shader.Source);
         });
-        Assert.True(ShaderPrewarmCompiler.TryCompileGraphicsPrewarm(item, compiler, out var compiled, out var replayError), replayError);
+        Assert.True(ShaderPrewarmCompiler.TryCompileGraphicsPrewarm(item, compiler, null, out var compiled, out var replayError, out _,
+            bindlessHeap), replayError);
         Assert.NotNull(compiled);
         return Encoding.UTF8.GetString(((FakeCompiledShader)compiled).Spirv);
     }
@@ -147,6 +166,57 @@ public sealed class GraphicsPrewarmReplayTests : IDisposable
     {
         var drawn = RecordDraw(mipStatistics: true);
         Assert.NotEqual(drawn, Replay(mipStatistics: false));
+    }
+
+    private string RecordHeapDraw(bool bindlessHeap)
+    {
+        var userData = new uint[16];
+        userData[0] = unchecked((uint)HeapBlockAddress);
+        userData[1] = (uint)(HeapBlockAddress >> 32);
+        return RecordDraw(mipStatistics: false, HeapSample, bindlessHeap: bindlessHeap, userData: userData, prepare: static guest =>
+        {
+            guest.WriteWords(HeapBlockAddress + 0x10, unchecked((uint)HeapTableAddress), (uint)(HeapTableAddress >> 32),
+                HeapEntries * 32, DescriptorConstants.IdentityDestinationSelect);
+            guest.WriteWords(HeapBlockAddress + 0x20, 0x30000, 0, 0x18000, 0x00038FAC);
+            for (var entry = 0u; entry < HeapEntries; entry++)
+            {
+                guest.WriteWords(HeapTableAddress + entry * 32, 0x100 + entry, 71u << 20, 0,
+                    (13u << 28) | Gen5ShaderTranslator.IdentityImageDstSelect, 1, 0, 0, 0);
+            }
+        });
+    }
+
+    // The list does not keep whether the host has the bindless heap: the start that replays it says so, as the compute
+    // prewarm does. Planned without the heap, the program is not the one the draw asks for.
+    [Fact]
+    public void ARecordedHeapProgramReplaysWithTheHeapOfTheRunningHost()
+    {
+        var drawn = RecordHeapDraw(bindlessHeap: true);
+        Assert.Equal(drawn, Replay(mipStatistics: false, bindlessHeap: true));
+        using var list = GraphicsPrewarmList.Open(_directory);
+        Assert.NotNull(list);
+        var replayed = ShaderPrewarmCompiler.TryCompileGraphicsPrewarm(Assert.Single(list.Loaded()), new FakeShaderCompiler(request =>
+        {
+            Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+            return Encoding.UTF8.GetBytes(shader.Source);
+        }), out var compiled, out _);
+        Assert.False(replayed && Encoding.UTF8.GetString(((FakeCompiledShader)compiled!).Spirv) == drawn);
+    }
+
+    // A list written before the flag existed stays whole: the record's bytes, and so its identity, do not name the flag,
+    // and a session does not record what is on the list again.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheHeapFlagDoesNotRecordAProgramAgain(bool bindlessHeap)
+    {
+        _ = RecordDraw(mipStatistics: false);
+        _ = RecordDraw(mipStatistics: false, bindlessHeap: bindlessHeap);
+        using var list = GraphicsPrewarmList.Open(_directory);
+        Assert.NotNull(list);
+        var record = GraphicsPrewarmList.Decode(Assert.Single(list.Loaded()));
+        Assert.Null(record.Host.BindlessHeap);
+        Assert.DoesNotContain($"\"{nameof(ShaderCorpusHostFlags.BindlessHeap)}\"", Encoding.UTF8.GetString(ShaderCorpus.SerializeBody(record)));
     }
 
     // The host's PixelSubgroupArithmetic answer is kept with the record, so the prewarm compiles the reduction (or

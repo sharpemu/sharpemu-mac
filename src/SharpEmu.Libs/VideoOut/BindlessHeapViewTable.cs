@@ -46,6 +46,18 @@ public sealed class BindlessHeapViewTable(uint capacity)
         // The last submission before this one that read the run: the one whose commands may still be running.
         public ulong LastUseBefore(ulong tick) => LastUsedTick == tick ? EarlierUsedTick : LastUsedTick;
         public long LastUsedFrame;
+
+        public void Use(ulong tick, long frame)
+        {
+            if (LastUsedTick != tick)
+            {
+                EarlierUsedTick = LastUsedTick;
+            }
+
+            LastUsedTick = tick;
+            LastUsedFrame = frame;
+        }
+
         // Largest valid raw V# count watched for stream writes at this region's current base.
         public uint StreamWriteRecords;
 
@@ -160,13 +172,7 @@ public sealed class BindlessHeapViewTable(uint capacity)
                 }
 
                 region.ReadByPending = region.LastUsedTick > completedTick;
-                if (region.LastUsedTick != tick)
-                {
-                    region.EarlierUsedTick = region.LastUsedTick;
-                }
-
-                region.LastUsedTick = tick;
-                region.LastUsedFrame = frame;
+                region.Use(tick, frame);
                 return region;
             }
 
@@ -208,8 +214,7 @@ public sealed class BindlessHeapViewTable(uint capacity)
                     // No room for a longer run: the view keeps the one it has.
                     _byHeap.Add(key, grownFrom);
                     grownFrom.ReadByPending = grownFrom.LastUsedTick > completedTick;
-                    grownFrom.LastUsedTick = tick;
-                    grownFrom.LastUsedFrame = frame;
+                    grownFrom.Use(tick, frame);
                     var kept = grownFrom;
                     grownFrom = null;
                     return kept;
@@ -406,8 +411,7 @@ public sealed class BindlessHeapViewTable(uint capacity)
         Unkey(region);
         region.View = region.View with { Records = Math.Min(records, region.Length) };
         region.Heap = heap;
-        region.LastUsedTick = tick;
-        region.LastUsedFrame = frame;
+        region.Use(tick, frame);
         _byHeap.Add(heap.ViewKey, region);
         return region;
     }

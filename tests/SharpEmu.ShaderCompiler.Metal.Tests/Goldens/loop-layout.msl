@@ -721,9 +721,9 @@ static inline bool sharpemu_step_capped(device atomic_uint* report)
         }
         if (scc)
         {
-            if (++sharpemu_loop_steps_1 >= 100000u || ((sharpemu_loop_steps_1 & 1023u) == 0u && sharpemu_step_capped(sharpemu_resources.step_report)))
+            if (++sharpemu_loop_steps_1 >= 100000u)
             {
-                if (sharpemu_loop_steps_1 >= 100000u) { sharpemu_note_step_cap(sharpemu_resources.step_report); }
+                sharpemu_note_step_cap(sharpemu_resources.step_report);
                 return;
             }
             continue;

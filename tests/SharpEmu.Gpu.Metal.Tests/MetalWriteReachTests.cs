@@ -56,6 +56,26 @@ public sealed class MetalWriteReachTests
         Assert.Equal(0UL, ranges.PendingSerial(0x4_0000, 4, completed: 4));
     }
 
+    // A resolution on another thread that begins before the reach is stored reads the bytes as clean: its take has to see
+    // both versions move.
+    [Fact]
+    public void TheVersionsMoveAgainOnceTheReachIsStored()
+    {
+        var ranges = new MetalGpuWriteRanges();
+        for (var serial = 5UL; serial < 7; serial++)
+        {
+            (ulong Version, ulong Log, ulong Pending)? seen = null;
+            ranges.MutationProbeForTest = () => seen = (ranges.Version, ranges.WriteLogVersion, ranges.PendingSerial(0x1_8000, 4, completed: 4));
+            ranges.NoteReachUnbounded(serial, Reach);
+            ranges.MutationProbeForTest = null;
+            Assert.NotNull(seen);
+            Assert.True(seen.Value.Pending < serial, "the probe ran after the reach was stored");
+            Assert.Equal(serial, ranges.PendingSerial(0x1_8000, 4, completed: 4));
+            Assert.True(ranges.Version > seen.Value.Version);
+            Assert.True(ranges.WriteLogVersion > seen.Value.Log);
+        }
+    }
+
     [Fact]
     public void TheSameReachKeepsOneEntryAtItsNewestSerial()
     {

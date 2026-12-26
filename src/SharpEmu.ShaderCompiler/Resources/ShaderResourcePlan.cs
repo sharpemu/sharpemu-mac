@@ -359,12 +359,14 @@ public sealed partial class ShaderResourcePlan
         plan.Info.UsesRuntimeImageSwizzles = runtimeImageSwizzles ?? RuntimeImageSwizzle.Enabled;
         // A compute program's formatted loads read their V#'s word 3 from shader data (BindingLayout.BufferFormatsDword), so
         // one module serves every format a dispatch binds; the specialization keeps the invalid format for these buffers.
-        // Formatted stores and the graphics stages, whose vertex and mesh loads take specialized paths, keep it baked.
+        // The graphics stages, whose vertex and mesh loads take specialized paths, keep it baked, and so do the formatted
+        // stores of all but the largest programs (RuntimeStoreFormatInstructions).
         if (stage == ShaderStage.Compute)
         {
             var formatSlot = 0;
+            var storesAtRuntime = program.Instructions.Count >= RuntimeStoreFormatInstructions;
             foreach (var buffer in plan.Info.Buffers)
-                if (buffer.Formatted && !buffer.Written) buffer.FormatSlot = formatSlot++;
+                if (buffer.Formatted && (!buffer.Written || storesAtRuntime)) buffer.FormatSlot = formatSlot++;
         }
         plan.IndirectImages = tracked.IndirectImages;
         plan.BufferCandidateTables = tracked.BufferCandidateTables;
@@ -555,6 +557,13 @@ public sealed partial class ShaderResourcePlan
     }
 
     public const int WrittenRangeDwordCount = 3;
+
+    /// <summary>
+    /// The instructions of a compute program from which its formatted stores read their buffer's format at run time too, as
+    /// the loads of every compute program do. Baked in, a store is cheaper, but each format, and each pass that leaves the
+    /// buffer unbound, is a program of its own, and one of this size keeps the driver busy for half a minute or more.
+    /// </summary>
+    public const int RuntimeStoreFormatInstructions = 4096;
     public DeviceRecordCountPlan? DeviceRecordCounts { get; private set; }
 
     // Planned after tracking; optional, and never a reason for the plan to fail.

@@ -1280,22 +1280,43 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
     [Fact]
     public void AnAmplifiedSubgroupOverTheMeshBudgetBuildsAndRendersWithItsClipDistanceCulled()
     {
-        if (SkipWithoutMetalDevice("the over-budget amplified mesh pipeline")) return;
-
         // 128 x (position + a clip distance padded to 16 + 15 params) = 34816 bytes: Metal refuses that pipeline
         // ("Total mesh size exceeds the maximum mesh size allowed (32768)"). With the distance moved to the
         // epilogue's cull the pipeline builds, and the triangle in front of the plane still renders.
+        RenderAmplifiedTriangle("the over-budget amplified mesh pipeline", outputs: 15,
+            default(ShaderClipSpaceTransform) with { DepthPlanes = ShaderDepthPlanes.NearAtZero }, [], "sharpemu_clipped_away");
+    }
+
+    [Fact]
+    public void AnAmplifiedSubgroupPassesItsInterpolantsAsHalvesAtHalfTheSize()
+    {
+        // 128 x (position + 11 params + 8 interpolants at 8 bytes) = 32768 bytes, all Metal allows: at 16 bytes each, or
+        // with padding between them, the pipeline is refused.
+        RenderAmplifiedTriangle("the amplified mesh of halves", outputs: 11, default,
+            [.. Enumerable.Range(1, 4).SelectMany(static location => new[]
+            {
+                new Gen5Interpolant((uint)location, Gen5InterpolantKind.HalfLow, 1).EncodedFor(0),
+                new Gen5Interpolant((uint)location, Gen5InterpolantKind.HalfHigh, 1).EncodedFor(0),
+            })],
+            "half4 interp4_2 [[user(locn4_h2)]];");
+    }
+
+    private void RenderAmplifiedTriangle(string activity, int outputs, ShaderClipSpaceTransform clipSpace, uint[] interpolants, string expected)
+    {
+        if (SkipWithoutMetalDevice(activity)) return;
+
         var request = Gen5ComputeFixtures.RequestOrThrow(
             Gen5NggFixtures.AmplifiedWave64Triangle(),
             ShaderStage.Vertex,
-            requiredVertexOutputCount: 15,
+            requiredVertexOutputCount: outputs,
             primitiveShader: Gen5NggFixtures.AmplifiedStageInfo,
             userDataBase: Gen5NggFixtures.VertexUserDataBase,
-            clipSpace: default(ShaderClipSpaceTransform) with { DepthPlanes = ShaderDepthPlanes.NearAtZero },
-            meshOutputLocationMask: 0x7FFFu);
+            clipSpace: clipSpace,
+            vertexInterpolants: interpolants,
+            meshOutputLocationMask: (1u << outputs) - 1u);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         var mesh = shader.MeshInfo!;
-        Assert.Contains("sharpemu_clipped_away", shader.Source);
+        Assert.Contains(expected, shader.Source);
         var source = shader.Source + FragmentSource;
         if (!MetalNative.TryCompileLibrary(source, out var library, out var compileError))
         {
@@ -1326,7 +1347,7 @@ public sealed class NggMeshRuntimeTests(ITestOutputHelper output)
                 TargetSize,
                 out var pixels,
                 out var renderError),
-            $"the over-budget mesh draw failed: {renderError}");
+            $"{activity} failed: {renderError}");
         Assert.Equal(1.0f, Green(pixels, TargetSize / 2, TargetSize / 2), 3);
     }
 

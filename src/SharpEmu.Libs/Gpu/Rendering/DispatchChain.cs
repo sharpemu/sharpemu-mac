@@ -16,7 +16,10 @@ public interface IGuardedArguments
     /// <summary>Whether no dispatch since the last <see cref="NoteGuardPass"/> can have written these bytes.</summary>
     bool HoldsGuardedArguments(ulong address, ulong size);
 
-    /// <summary>The host records a guard here.</summary>
+    /// <summary>
+    /// The host records a guard here, ordered after every dispatch so far. Not called for a guard that runs beside the
+    /// dispatches before it: it may copy a record before one of them has written it, so their writes stay noted.
+    /// </summary>
     void NoteGuardPass();
 }
 

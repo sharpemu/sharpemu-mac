@@ -105,6 +105,41 @@ public sealed class MetalRuntimeTests(ITestOutputHelper output)
         Assert.Equal(0x00060804u, ReadDword(result, 0));
     }
 
+    // Rung i adds i + 1 to s1 and goes on to rung i + 1, or past it when i is a multiple of 3. The rungs only meet at the
+    // end, so each is a tail its two neighbours above share, and a copy of it holds the copies of all below.
+    private static Gen5ComputeFixture Ladder(int rungs)
+    {
+        var words = new List<uint> { 0xBE800380, 0xBE810380 };   // s_mov_b32 s0, 0; s_mov_b32 s1, 0
+        for (var rung = 0; rung < rungs; rung++)
+        {
+            words.Add(0x80010001u | ((0x81u + (uint)rung) << 8));                // s_add_u32 s1, s1, rung + 1
+            if (rung == rungs - 1) break;
+            words.Add(0xBF060000u | (rung % 3 == 0 ? 0x8000u : 0x8100u));        // s_cmp_eq_u32 s0, 0 or 1
+            words.Add(0xBF850000u | (rung == rungs - 2 ? 1u : 3u));              // s_cbranch_scc1 past the next rung
+        }
+
+        words.AddRange([0x7E020201, 0xE0700000, 0x80020100, 0xBF810000]);        // v1 = s1, stored to s[8:11]
+        return new Gen5ComputeFixture($"ladder-{rungs}", [.. words], StoreScalarResourceBase: 8, StoreBackingBytes: 16);
+    }
+
+    [Theory]
+    [InlineData(5)]
+    [InlineData(60)]
+    public async Task ALadderOfSharedTailsIsCopiedOnlySoFarAndRunsCorrectly(int rungs)
+    {
+        var fixture = Ladder(rungs);
+        // Without a limit on what the copies add up to, the 60 rungs would be written some 10^12 times.
+        var shader = await Task.Run(() => Gen5ComputeFixtures.CompileRequestOrThrow(fixture)).WaitAsync(TimeSpan.FromMinutes(1));
+        Assert.True(shader.Source.Length < 4 * 1024 * 1024, $"{shader.Source.Length} characters");
+        if (rungs == 5) Assert.DoesNotContain("switch (pc)", shader.Source, StringComparison.Ordinal);
+
+        if (SkipWithoutMetalDevice("the execution test")) return;
+
+        var expected = 0u;
+        for (var rung = 0; rung < rungs; rung += rung % 3 == 0 ? 2 : 1) expected += (uint)rung + 1;
+        Assert.Equal(expected, ReadDword(ExecuteRequestOrThrow(fixture, new byte[16]), 0));
+    }
+
     // A loop with two exits used to send the whole shader to the dispatcher. Each exit now
     // records its number and breaks, and the code after the loop runs that exit's region.
     [Theory]

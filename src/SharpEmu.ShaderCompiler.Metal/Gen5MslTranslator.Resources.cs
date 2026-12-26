@@ -215,7 +215,7 @@ public static partial class Gen5MslTranslator
         // constant variant cases read their texture through.
         private (string Table, string Index)? _bindlessAccess;
         // The runtime class-array element and image resource of an indexed candidate access
-        // (TryIndexImageCandidates), which replace the constant case's.
+        // (TryEmitImageCandidateGroup), which replace the constant case's.
         private string? _indexedImageElement;
         private string? _indexedImageResource;
         // The same access's store width slot (ImageStoreWidth.Slot of the lane's candidate), for an integer storage table.
@@ -2549,20 +2549,36 @@ public static partial class Gen5MslTranslator
         // class, swizzle, emulated compare, packed format and LOD statistics) are one access
         // through a runtime element: the selector is always a candidate (SelectIndirectCandidate
         // maps a missing key to candidate 0), so each lane reads the texture its case would.
-        // Sets _indexedImageElement (and _indexedImageResource for the statistics field).
         // A runtime texture element costs more than a short case chain (shader bench, Ghost: 5
         // cases up to +36%, 9-13 cases -11 to -14%, 130 cases -20%), so short lists keep their cases.
         private const int IndexedCandidateMinimum = 8;
         private const uint NoWidthSlot = uint.MaxValue;
 
+        // A candidate's form: what the code of its access depends on besides the texture. The conversion format decides
+        // how a texel is read and written (a packed 16-bit storage image's word), so it counts, as upstream's indexed
+        // path compares it.
+        private readonly record struct ImageCandidateForm(
+            DescriptorBindingKind? Kind, uint ShaderSwizzle, uint ConversionFormat, int EmulatedCompareFunction, uint PackedFormat,
+            bool MipStatistics, bool HasWidthSlot);
+
+        // The candidates of one form, as positions in the selector's list, ascending. Indexed reads them through one runtime
+        // element; otherwise each keeps its case. WidthSlots, for an integer storage table: each member's own slot.
+        private sealed record ImageCandidateGroup(int[] Members, bool Indexed, uint[]? WidthSlots);
+
+        // The candidates of an indirect access by form, largest table groups through a runtime element each; false when no
+        // group is large enough, and every candidate keeps its case. One candidate of another form must not cost the
+        // rest their shared access: one title's shadow tables hold 256 textures of one form and one the shader has to compare
+        // itself, and 257 cases at every read made programs of 5 MB that took Metal a minute each.
         //
         // The runtime element differs between lanes, which the host allows only when it answers
         // NonUniformSampledImageIndexingEnabled (ShaderCompileRequest.SupportsNonUniformSampledImageIndexing, as
         // Gen5SpirvTranslator.ImageCandidateRun reads it), or NonUniformStorageImageIndexing for storage images: a Metal
         // argument buffer of tier 2 indexes its texture arrays with any per-lane value. Without it every candidate keeps
         // its case, and so does an atomic (its lock or element texture belongs to one image).
-        private bool TryIndexImageCandidates(Gen5ShaderInstruction instruction, string selector, IReadOnlyList<(uint Resource, uint Element)> elements)
+        private bool TryGroupImageCandidates(
+            Gen5ShaderInstruction instruction, IReadOnlyList<(uint Resource, uint Element)> elements, out List<ImageCandidateGroup> groups)
         {
+            groups = [];
             var request = _request;
             if (!_options.IndexedImageCandidates || elements.Count < IndexedCandidateMinimum ||
                 !request.Memory.TryGetIndex(MemoryPc(instruction.Pc), 0, out var memoryIndex) ||
@@ -2587,59 +2603,163 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
-            var kind = ImageDescriptorBinding.ForImage(first);
-            var widthSlots = storage ? new uint[elements.Count] : [];
+            var widthSlots = storage ? new uint[elements.Count] : null;
+            var forms = new List<ImageCandidateForm>();
+            var members = new List<List<int>>();
+            var apart = new List<int>();
             for (var index = 0; index < elements.Count; index++)
             {
                 var resource = elements[index].Resource;
                 var candidate = info.Images[(int)resource];
-                // The conversion format decides how a texel is read and written (a packed 16-bit storage image's word),
-                // so candidates that differ in it keep their cases, as upstream's indexed path compares it.
-                if (ImageDescriptorBinding.ForImage(candidate) != kind || candidate.ShaderSwizzle != first.ShaderSwizzle ||
-                    candidate.ConversionFormat != first.ConversionFormat ||
-                    candidate.EmulatedCompareFunction != first.EmulatedCompareFunction ||
-                    candidate.PackedFormat != first.PackedFormat || candidate.MipStatistics != first.MipStatistics ||
-                    candidate.BindlessSlot != DescriptorConstants.NoIndex)
+                if (candidate.BindlessSlot != DescriptorConstants.NoIndex)
                 {
-                    return false;
+                    apart.Add(index);
+                    continue;
                 }
 
-                if (storage)
+                if (widthSlots is not null)
                 {
                     // A table's candidates take no store channel map; an integer store reads each one's own width slot.
                     var slot = ImageStoreWidth.Slot(info.Images, (int)resource, info.UsesRuntimeImageSwizzles);
                     widthSlots[index] = slot < 0 ? NoWidthSlot : (uint)slot;
-                    if (StoreChannelMapSlot((int)resource) >= 0 || (slot < 0) != (widthSlots[0] == NoWidthSlot))
+                    if (candidate.Atomic || StoreChannelMapSlot((int)resource) >= 0)
                     {
-                        return false;
+                        apart.Add(index);
+                        continue;
                     }
                 }
+
+                var form = new ImageCandidateForm(
+                    ImageDescriptorBinding.ForImage(candidate), candidate.ShaderSwizzle, candidate.ConversionFormat,
+                    candidate.EmulatedCompareFunction, candidate.PackedFormat, candidate.MipStatistics,
+                    widthSlots is not null && widthSlots[index] != NoWidthSlot);
+                var known = forms.IndexOf(form);
+                if (known < 0)
+                {
+                    known = forms.Count;
+                    forms.Add(form);
+                    members.Add([]);
+                }
+
+                members[known].Add(index);
             }
 
-            _indexedStoreWidthSlot = storage && widthSlots[0] != NoWidthSlot ? CandidateMap(selector, widthSlots) : null;
-            _indexedImageElement = CandidateMap(selector, elements.Select(static element => element.Element).ToArray());
-            _indexedImageResource = first.MipStatistics
-                ? CandidateMap(selector, elements.Select(static element => element.Resource).ToArray())
-                : null;
+            if (members.TrueForAll(static group => group.Count < IndexedCandidateMinimum))
+            {
+                return false;
+            }
+
+            for (var form = 0; form < members.Count; form++)
+            {
+                var indexed = members[form].Count >= IndexedCandidateMinimum;
+                groups.Add(new ImageCandidateGroup([.. members[form]], indexed, indexed && forms[form].HasWidthSlot ? widthSlots : null));
+            }
+
+            if (apart.Count != 0)
+            {
+                groups.Add(new ImageCandidateGroup([.. apart], Indexed: false, WidthSlots: null));
+            }
+
             return true;
         }
 
-        // values[selector] as an expression: a few runs of consecutive values are selects over
-        // offsets, anything else a constant table.
-        private string CandidateMap(string selector, uint[] values)
+        // One indexed access for the candidates of a group, under the condition that the lane's candidate is one of them.
+        // A group that is the whole table needs no condition.
+        private bool TryEmitImageCandidateGroup(
+            Gen5ShaderInstruction instruction, Gen5ImageControl image, string selector,
+            IReadOnlyList<(uint Resource, uint Element)> elements, ImageCandidateGroup group, out string error)
         {
-            var runs = new List<(int Start, long Offset)>();
-            for (var index = 0; index < values.Length; index++)
+            var whole = group.Members.Length == elements.Count;
+            if (!whole)
             {
-                var offset = (long)values[index] - index;
-                if (runs.Count == 0 || runs[^1].Offset != offset)
+                Line($"if ({CandidateGroupCondition(selector, group.Members, elements.Count)})");
+                Line("{");
+                _indent++;
+            }
+
+            _indexedStoreWidthSlot = group.WidthSlots is { } widthSlots
+                ? CandidateMap(selector, group.Members, member => widthSlots[member], elements.Count)
+                : null;
+            _indexedImageElement = CandidateMap(selector, group.Members, member => elements[member].Element, elements.Count);
+            _indexedImageResource = _request.Resources.Info.Images[(int)elements[group.Members[0]].Resource].MipStatistics
+                ? CandidateMap(selector, group.Members, member => elements[member].Resource, elements.Count)
+                : null;
+            var emitted =
+                TryResolveLayoutImage(instruction, image, out var texture, out var samplerName, out var imageClass, out var dstSelect,
+                    out var mipLevel, out var compareFunction, out var packedFormat, out var samplerInfo, out error, out var resourceIndex,
+                    elements[group.Members[0]]) &&
+                EmitImageOperation(instruction, image, texture, samplerName, imageClass, dstSelect, mipLevel, compareFunction, packedFormat,
+                    samplerInfo, resourceIndex, out error);
+            _indexedImageElement = null;
+            _indexedImageResource = null;
+            _indexedStoreWidthSlot = null;
+            if (!whole)
+            {
+                _indent--;
+                Line("}");
+            }
+
+            return emitted;
+        }
+
+        // Whether a selector (always below count) names a member: range tests over a few runs, or a bit table.
+        private string CandidateGroupCondition(string selector, int[] members, int count)
+        {
+            var runs = new List<(int Start, int End)>();
+            foreach (var member in members)
+            {
+                if (runs.Count != 0 && runs[^1].End == member)
                 {
-                    runs.Add((index, offset));
+                    runs[^1] = (runs[^1].Start, member + 1);
+                }
+                else
+                {
+                    runs.Add((member, member + 1));
                 }
             }
 
             if (runs.Count > 4)
             {
+                var words = new uint[(count + 31) / 32];
+                foreach (var member in members)
+                {
+                    words[member / 32] |= 1u << (member % 32);
+                }
+
+                var table = $"t{_nextTemp++}";
+                Line($"const uint {table}[{words.Length}] = {{ {string.Join(", ", words.Select(static word => $"0x{word:X}u"))} }};");
+                return $"(({table}[{selector} >> 5u] >> ({selector} & 31u)) & 1u) != 0u";
+            }
+
+            return string.Join(" || ", runs.Select(run =>
+                run.End == run.Start + 1 ? $"{selector} == {run.Start}u"
+                : run.Start == 0 ? $"{selector} < {run.End}u"
+                : run.End == count ? $"{selector} >= {run.Start}u"
+                : $"({selector} >= {run.Start}u && {selector} < {run.End}u)"));
+        }
+
+        // valueOf(selector) as an expression, for a selector that names one of the members: a few runs of consecutive values
+        // are selects over offsets, anything else a constant table.
+        private string CandidateMap(string selector, int[] members, Func<int, uint> valueOf, int count)
+        {
+            var runs = new List<(int Start, long Offset)>();
+            foreach (var member in members)
+            {
+                var offset = (long)valueOf(member) - member;
+                if (runs.Count == 0 || runs[^1].Offset != offset)
+                {
+                    runs.Add((member, offset));
+                }
+            }
+
+            if (runs.Count > 4)
+            {
+                var values = new uint[count];
+                foreach (var member in members)
+                {
+                    values[member] = valueOf(member);
+                }
+
                 var table = $"t{_nextTemp++}";
                 Line($"const uint {table}[{values.Length}] = {{ {string.Join(", ", values.Select(static value => $"{value}u"))} }};");
                 return Temp("uint", $"{table}[{selector}]");

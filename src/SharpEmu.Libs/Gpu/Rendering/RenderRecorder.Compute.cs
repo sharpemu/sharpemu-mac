@@ -113,8 +113,22 @@ internal sealed partial class RenderRecorder
         }
     }
 
+    // The stream ordered a dispatch after the ones before it (no mark), and none has been recorded since: a dispatch that
+    // runs nothing (no groups, no program) or that the host consumes leaves its order to the next one recorded, whatever
+    // the mark of that one says.
+    private bool _dispatchOrderOwed;
+
+    // The mark the dispatch is recorded with.
+    private bool TakeOverlapMark(ResolvedDispatch record)
+    {
+        var mayOverlap = record.MayOverlap && !_dispatchOrderOwed;
+        _dispatchOrderOwed = false;
+        return mayOverlap;
+    }
+
     private void RecordDispatch(ResolvedDispatch record)
     {
+        _dispatchOrderOwed |= !record.MayOverlap;
         if (!record.HostPrepared)
         {
             if (!_host.IsRecording)
@@ -446,6 +460,7 @@ internal sealed partial class RenderRecorder
             {
                 // Its pass is ordered by the host, not by the mark: it joins the group, so a later marked dispatch
                 // is checked against it as well.
+                _dispatchOrderOwed = false;
                 chain.JoinOverlapGroup();
                 threadDispatch.Dispatch();
                 dispatched = true;
@@ -455,10 +470,11 @@ internal sealed partial class RenderRecorder
                 if (threadsGuarded)
                 {
                     _host.NoteGuardedArguments(chain);
-                    _host.NextDispatchMayOverlap = chain.KeepsOverlap(record.MayOverlap);
+                    _host.NextDispatchMayOverlap = chain.KeepsOverlap(TakeOverlapMark(record));
                 }
                 else
                 {
+                    _dispatchOrderOwed = false;
                     chain.JoinOverlapGroup();
                 }
 
@@ -473,20 +489,21 @@ internal sealed partial class RenderRecorder
             else if (spillSlots != 0)
             {
                 // Its slots are the ones the dispatch before it used: it is ordered whatever the stream's mark says.
+                _dispatchOrderOwed = false;
                 _host.NextDispatchMayOverlap = chain.KeepsOverlap(false);
                 DispatchLocalDataShareSpill(spillGroups, spillSlots);
                 dispatched = true;
             }
             else if (guardedDispatch.Handle != 0)
             {
-                _host.NextDispatchMayOverlap = chain.KeepsOverlap(record.MayOverlap);
+                _host.NextDispatchMayOverlap = chain.KeepsOverlap(TakeOverlapMark(record));
                 _host.DispatchIndirect(guardedDispatch);
                 dispatched = true;
             }
             else
             {
                 var (groupsX, groupsY, groupsZ) = DeviceGroups(input, record);
-                _host.NextDispatchMayOverlap = chain.KeepsOverlap(record.MayOverlap);
+                _host.NextDispatchMayOverlap = chain.KeepsOverlap(TakeOverlapMark(record));
                 _host.Dispatch(groupsX, groupsY, groupsZ);
                 dispatched = true;
             }
@@ -608,7 +625,7 @@ internal sealed partial class RenderRecorder
         FrameAccessTrace.Dispatch(_host, in stage, record.MayOverlap);
         _host.BeginCheckedDispatch();
         _host.BindPipeline(GpuBindPoint.Compute, in pipeline);
-        _host.NextDispatchMayOverlap = chain.KeepsOverlap(record.MayOverlap);
+        _host.NextDispatchMayOverlap = chain.KeepsOverlap(TakeOverlapMark(record));
         _host.Dispatch(groupsX, groupsY, groupsZ);
         _host.EndCheckedDispatch();
         chain.Commit(_host.TryDeferShaderAccessBarrier(), _host.DeferredBarrierPromotions);

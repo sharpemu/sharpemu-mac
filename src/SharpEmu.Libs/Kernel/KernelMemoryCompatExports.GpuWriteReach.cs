@@ -101,31 +101,45 @@ public static partial class KernelMemoryCompatExports
     /// </summary>
     public static long RegionVersion => Interlocked.Read(ref _regionVersion);
 
+    // Long enough for a map or unmap in passing, short against the GPU wait a "may have" answer costs.
+    private const int MappingTableWaitMilliseconds = 1;
+
     /// <summary>
     /// Whether a GPU store could have reached any byte of the range at any time since <paramref name="version"/> (a
     /// <see cref="RegionVersion"/>): false only when <see cref="MayGpuWrite"/> answers false now and no mapping over the
     /// range, or over the direct memory behind it, has changed since then, so the protections that keep every shader
     /// store out held all along. A GPU store recorded after <paramref name="version"/> with no known destination
     /// therefore cannot have changed these bytes; on hardware it would have faulted.
+    /// Also true while another thread holds the mapping table: the caller is the GPU worker, which a guest thread that
+    /// unmaps waits for with the table held (RemoteImageStore.SpanUnregister, MetalRenderHost.BeforeGuestUnmap).
     /// </summary>
-    public static bool MayGpuWriteSince(ulong address, ulong size, long version)
+    public static bool MayGpuWriteSince(ulong address, ulong size, long version) =>
+        GpuWriteReachSince(address, size, version) != GpuWriteReach.None;
+
+    /// <summary><see cref="MayGpuWriteSince"/>, telling a table nobody could look at from a store that may have landed.</summary>
+    public static GpuWriteReach GpuWriteReachSince(ulong address, ulong size, long version)
     {
         if (size == 0)
         {
-            return false;
+            return GpuWriteReach.None;
         }
 
-        lock (_memoryGate)
+        if (!Monitor.TryEnter(_memoryGate, MappingTableWaitMilliseconds))
+        {
+            return GpuWriteReach.Unknown;
+        }
+
+        try
         {
             if (MayGpuWriteLocked(address, size))
             {
-                return true;
+                return GpuWriteReach.MayHave;
             }
 
             var end = size > ulong.MaxValue - address ? ulong.MaxValue : address + size;
             if (RegionChangedSinceLocked(version, address, end, direct: false))
             {
-                return true;
+                return GpuWriteReach.MayHave;
             }
 
             // A direct alias elsewhere that granted GPU write and is gone now was journalled by its direct range.
@@ -147,11 +161,15 @@ public static partial class KernelMemoryCompatExports
                 var directStart = region.DirectStart + (first - region.Address);
                 if (RegionChangedSinceLocked(version, directStart, directStart + (last - first), direct: true))
                 {
-                    return true;
+                    return GpuWriteReach.MayHave;
                 }
             }
 
-            return false;
+            return GpuWriteReach.None;
+        }
+        finally
+        {
+            Monitor.Exit(_memoryGate);
         }
     }
 

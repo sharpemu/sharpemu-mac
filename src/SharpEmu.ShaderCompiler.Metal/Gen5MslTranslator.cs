@@ -235,10 +235,11 @@ public static partial class Gen5MslTranslator
             $"sharpemu_note_step_cap({ResourcesName}.{Gen5MslArgumentLayout.StepReportName});";
 
         // The dispatch-wide half of the cap (sharpemu_step_capped): a loop whose counter has passed a multiple of 1024
-        // ends as soon as any invocation of the program has been capped. SHARPEMU_SHADER_STEP_CAP_SHARED=0 caps each
-        // invocation alone, as before.
+        // ends as soon as any invocation of the program has been capped. Only with SHARPEMU_SHADER_STEP_CAP_SHARED=1: it
+        // also ends healthy long loops of a program one invocation of which was capped, and each invocation reads the word
+        // at its own time, so one half of a bridged wave can leave a loop the other half then waits in.
         private static readonly bool SharedStepCap =
-            Environment.GetEnvironmentVariable("SHARPEMU_SHADER_STEP_CAP_SHARED") != "0";
+            Environment.GetEnvironmentVariable("SHARPEMU_SHADER_STEP_CAP_SHARED") == "1";
 
         private static string StepCapCondition(string counter, int maxSteps) => SharedStepCap
             ? $"++{counter} >= {maxSteps}u || (({counter} & 1023u) == 0u && " +
@@ -447,6 +448,8 @@ public static partial class Gen5MslTranslator
         private int _formatBufferLoads;
         private bool _usesDecodedFormatLoads;
         private bool _usesFormatFetch;
+        // A formatted store that finds its format when it runs: the program carries sharpemu_format_pack.
+        private bool _usesRuntimeFormatStore;
         // A formatted access through a split (GCN) runtime V#: the program carries sharpemu_gcn_split_formats.
         private bool _usesGcnSplitFormats;
         private bool _usesBufferOffset;
@@ -725,9 +728,11 @@ public static partial class Gen5MslTranslator
                 ? $"s[{ExecLoRegister}] == 0u"
                 : $"(s[{ExecLoRegister}] | s[{ExecHiRegister}]) == 0u";
 
-        /// <summary>The VCCZ status bit: the whole pair, or VCC_LO alone in wave32 and, as for EXECZ, in a wave64 compute
+        /// <summary>Whether VCCZ looks at VCC_LO alone and not at the pair: in wave32 and, as for EXECZ, in a wave64 compute
         /// program run as 32-lane simdgroups, where an S_NOT_B64 of a mask sets the high dword.</summary>
-        private string VccZeroCondition => VccIsLowHalfOnly || (RunsAsHalfWaves && _options.LaneMaskPairs)
+        private bool VccNamesLowHalfOnly => VccIsLowHalfOnly || (RunsAsHalfWaves && _options.LaneMaskPairs);
+
+        private string VccZeroCondition => VccNamesLowHalfOnly
             ? $"s[{VccLoRegister}] == 0u"
             : $"(s[{VccLoRegister}] | s[{VccHiRegister}]) == 0u";
 
@@ -912,21 +917,12 @@ public static partial class Gen5MslTranslator
                     // [[user(locnN)]] inputs) is dropped from the vertex - Metal links a fragment to any superset of
                     // its inputs - and so is its export. One title: 128 vertices x (position + guest clip
                     // distance + 15 params) = 34816 bytes refused the pipeline (fatal) though the pixel program reads
-                    // fewer params. Kept: what the pixel program reads per vertex from the primitive and the params
-                    // its host interpolants unpack.
+                    // fewer params. Kept: what the pixel program reads per vertex from the primitive. A param it only
+                    // reads host interpolants of is exported to a local they are unpacked from (ParameterExportField).
                     if (_request.MeshOutputLocationMask is { } pixelReads &&
                         _request.PrimitiveShader is { AmplifiedVerticesOut: > 0 })
                     {
                         var keep = pixelReads | _request.MeshPerVertexParameterMask;
-                        foreach (var encoded in _request.VertexInterpolants)
-                        {
-                            var (interpolantLocation, _) = Gen5Interpolant.Decode(encoded);
-                            if (interpolantLocation < 32)
-                            {
-                                keep |= 1u << (int)interpolantLocation;
-                            }
-                        }
-
                         _vertexOutputs.RemoveWhere(location => location >= 32 || (keep & (1u << (int)location)) == 0);
                     }
 
@@ -1177,6 +1173,11 @@ public static partial class Gen5MslTranslator
             }
 
             AppendBufferWordConstants(source);
+            if (_usesRuntimeFormatStore)
+            {
+                source.Append(MslTemplates.Render("format_store_prelude"));
+            }
+
             AppendGcnSplitFormats(source);
             EmitHeapFunctions(source);
 
@@ -1686,6 +1687,7 @@ public static partial class Gen5MslTranslator
                 // Zero-initialized: param outputs the program never exports
                 // stay (0,0,0,0) to satisfy the fragment interface.
                 source.AppendLine("    Gen5VsOut sharpemu_out = {};");
+                EmitUnreadParameterLocals(source);
             }
 
             plan.RewriteInto(source, initialStateText);
@@ -2674,7 +2676,7 @@ public static partial class Gen5MslTranslator
                 // also covers programs that parked plain data in VCC; a wave32
                 // compute program's VCC is VCC_LO alone (see VccIsLowHalfOnly).
                 "SCbranchVccz" => VccZeroCondition,
-                "SCbranchVccnz" => VccIsLowHalfOnly
+                "SCbranchVccnz" => VccNamesLowHalfOnly
                     ? $"s[{VccLoRegister}] != 0u"
                     : $"(s[{VccLoRegister}] | s[{VccHiRegister}]) != 0u",
                 "SCbranchExecz" => IsSingleLaneStage ? "!exec" : $"{ExecZeroCondition}",
@@ -3198,6 +3200,7 @@ public static partial class Gen5MslTranslator
             var descriptorFormat = specialized.DescriptorFormat;
             var descriptorWord3 = FormatUInt((specialized.DescriptorFormat << 12) | (specialized.DescriptorSwizzle & 0xFFF));
             string? word3Constant = null;
+            var readsFormat = PortableBufferWord.ReadsFormatAtRuntime(specialized);
             if (_request.Bindings is { BufferWordCount: not 0 } portable && (uint)bindingIndex < portable.MemoryOffsetCount)
             {
                 // Portable buffers (PortableBufferWord): the V#'s stride, and the format word
@@ -3212,7 +3215,7 @@ public static partial class Gen5MslTranslator
                         ? BufferWordConstant(bindingIndex, 0, words, out _)
                         : ShaderDataDword(words);
                     stride = Temp("uint", $"({strideWord} & 0x{PortableBufferWord.StrideMask:X}u)");
-                    if (PortableBufferWord.ReadsFormatAtRuntime(specialized))
+                    if (readsFormat)
                     {
                         descriptorWord3 = Temp(
                             "uint",
@@ -3224,7 +3227,7 @@ public static partial class Gen5MslTranslator
                 else
                 {
                     stride = Temp("uint", $"({ShaderDataDword(words)} & 0x{PortableBufferWord.StrideMask:X}u)");
-                    if (PortableBufferWord.ReadsFormatAtRuntime(specialized))
+                    if (readsFormat)
                     {
                         descriptorWord3 = Temp("uint", ShaderDataDword(words + 1));
                     }
@@ -3233,7 +3236,7 @@ public static partial class Gen5MslTranslator
 
             else if (specialized.FormatSlot >= 0 && descriptorFormat == DescriptorConstants.InvalidFormat)
             {
-                // Without portable words a compute program's formatted loads still read word 3 at run time, from the
+                // Without portable words a compute program's formatted accesses still read word 3 at run time, from the
                 // slot the shared plan gave the buffer (BindingLayout.WriteBufferFormats).
                 if (specialized.FormatSlot >= _request.Bindings.BufferFormatCount)
                 {
@@ -3242,6 +3245,10 @@ public static partial class Gen5MslTranslator
                 }
 
                 descriptorWord3 = Temp("uint", ShaderDataDword(_request.Bindings.BufferFormatsDword + (uint)specialized.FormatSlot));
+            }
+            else
+            {
+                readsFormat = false;
             }
 
             var scalarOffset = instruction.Sources.Count > 2
@@ -3277,6 +3284,12 @@ public static partial class Gen5MslTranslator
             var components = FormatComponentCount(instruction.Opcode, control, out var d16);
             if (instruction.Opcode.StartsWith("BufferStoreFormat", StringComparison.Ordinal))
             {
+                if (readsFormat)
+                {
+                    EmitRuntimeBufferFormatStore(bindingIndex, address, control.VectorData, descriptorWord3, components, d16);
+                    return true;
+                }
+
                 if (descriptorFormat == 0)
                 {
                     return true;
@@ -3990,6 +4003,60 @@ public static partial class Gen5MslTranslator
             _indent--;
             Line("}");
             return true;
+        }
+
+        // A formatted store that converts with the descriptor word 3 bound when it runs (format_store_prelude.msl): the bytes
+        // TryEmitBufferFormatStore stores for the same word, and none for a format without components or a null descriptor.
+        private void EmitRuntimeBufferFormatStore(
+            int bindingIndex,
+            BufferAddress byteAddress,
+            uint vectorData,
+            string descriptorWord3,
+            uint transferred,
+            FormatD16 d16)
+        {
+            _usesRuntimeFormatStore = true;
+            var numberFormat = d16.Enabled
+                ? Temp("uint", $"(sharpemu_gfx10_formats[({descriptorWord3} >> 12) & 0x7Fu] >> 8) & 0xFFu")
+                : string.Empty;
+            var registers = Enumerable.Range(0, 4)
+                .Select(component => component < transferred ? FormatStoreComponent(vectorData, (uint)component, d16, numberFormat) : "0u")
+                .ToArray();
+            var values = Temp("uint4", "uint4(0u)");
+            var masks = Temp("uint4", "uint4(0u)");
+            var align = Temp("uint", "0u");
+            var bytes = Temp(
+                "uint",
+                $"sharpemu_format_pack({descriptorWord3}, uint4({string.Join(", ", registers)}), {transferred}u, {values}, {masks}, {align})");
+            var memory = BindingFormatMemory(bindingIndex);
+            var buffer = $"b{bindingIndex}, {BufferBytes(bindingIndex)}";
+            if (byteAddress.Contiguous)
+            {
+                Line($"if ({ExecCondition($"{bytes} != 0u && {memory.ElementInBounds(byteAddress.Base, bytes)}")})");
+                Line("{");
+                Line($"    sharpemu_store_element({buffer}, {byteAddress.Base} & ~{align}, ({bytes} + 3u) >> 2u, {values}, {masks});");
+                Line("}");
+                return;
+            }
+
+            // A placed element's dwords land apart: each has its own range, and merges at its own address.
+            var inBounds = new List<string> { $"{bytes} != 0u" };
+            for (uint dword = 0; dword < transferred; dword++)
+            {
+                var size = Temp("uint", $"min({bytes} - min({bytes}, {dword * sizeof(uint)}u), 4u)");
+                inBounds.Add($"({size} == 0u || {memory.ElementInBounds(byteAddress.At(dword * sizeof(uint)), size)})");
+            }
+
+            Line($"if ({ExecCondition(Temp("bool", string.Join(" && ", inBounds)))})");
+            Line("{");
+            for (uint dword = 0; dword < transferred; dword++)
+            {
+                Line(
+                    $"    sharpemu_store_element({buffer}, {byteAddress.At(dword * sizeof(uint))} & ~{align}, 1u, " +
+                    $"uint4({values}[{dword}], 0u, 0u, 0u), uint4({masks}[{dword}], 0u, 0u, 0u));");
+            }
+
+            Line("}");
         }
 
         // Where a formatted load reads its element's bytes: a host binding, or a V# held in

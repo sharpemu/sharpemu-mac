@@ -280,7 +280,8 @@ public enum GpuRemoteReverseOpcode : uint
 
     /// <summary>
     /// <see cref="GpuWriteReachRequest"/> → <see cref="ValueResponse"/> (1 = a shader store may have reached the range
-    /// since the version, 0 = A's protections kept every store out all along): KernelMemoryCompatExports.MayGpuWriteSince.
+    /// since the version, 0 = A's protections kept every store out all along, 2 = A's mapping table was busy):
+    /// KernelMemoryCompatExports.GpuWriteReachSince.
     /// </summary>
     MayGpuWriteSince = 16,
 }

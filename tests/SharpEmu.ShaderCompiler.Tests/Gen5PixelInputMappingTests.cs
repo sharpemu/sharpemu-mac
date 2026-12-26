@@ -111,7 +111,7 @@ public sealed class Gen5PixelInputMappingTests
         Assert.Equal(0u, Gen5PixelInputMapping.PerVertexParameterMask(program, controls));
         Assert.Equal(0u, Gen5PixelInputMapping.PackedLocations(program, controls));
         Assert.False(Gen5PixelInputMapping.ReadsVertexOrder(program, controls, 0));
-        Assert.Null(Gen5ManualInterpolation.Analyze(program, controls, 0, 2, out var reason));
+        Assert.Null(Gen5ManualInterpolation.Analyze(program, controls, 0, 2, wave32: false, out var reason));
         Assert.Equal("no per-vertex input", reason);
     }
 

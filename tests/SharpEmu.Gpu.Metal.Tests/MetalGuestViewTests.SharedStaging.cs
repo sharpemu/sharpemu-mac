@@ -279,6 +279,55 @@ public sealed unsafe partial class MetalGuestViewTests
         host.FlushAndWaitForGpu();
     }
 
+    // The write the unmap is owed belongs to a submission already committed: it waits for that one and leaves the work
+    // recorded since open, as a guest that unmaps right after it saw its fence expects.
+    [Fact]
+    public void AnUnmapOwedACommittedWriteLeavesTheOpenSubmissionAlone()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var backing = new ShmScatteredBacking(BackingBytes, ViewBytes);
+        backing.FillAliasPattern(0x9E3779B1u);
+        using var rig = new HostRig(Device.Value, backing);
+        var host = rig.Host;
+        host.UnmapWait = true;
+        const ulong piece = ShmScatteredBacking.Piece;
+        var address = backing.Base + (20 * piece);
+        var gate = MetalNative.Send(Device.Value, MetalNative.Selector("newSharedEvent"));
+        try
+        {
+            var context = ((IMetalImageCacheOwner)host).BeginTransfer(MetalTransferCause.GuestCopy);
+            MetalV2Native.SendEventValue(context.CommandBuffer, MetalNative.Selector("encodeWaitForEvent:value:"), gate, 1);
+            host.CopyGuestMemory(address, backing.Base + (70 * piece), 4096, allowHost: false);
+            var written = host.SubmissionSerial;
+            host.FlushCommandBuffer();
+            host.CopyGuestMemory(backing.Base + (30 * piece), backing.Base + (72 * piece), 4096, allowHost: false);
+            var open = host.SubmissionSerial;
+            Assert.NotEqual(written, open);
+            var before = host.UnmapCounts;
+            var release = new Thread(() =>
+            {
+                Thread.Sleep(50);
+                MetalNative.SendVoid(gate, MetalNative.Selector("setSignaledValue:"), 1);
+            });
+            release.Start();
+
+            ((IMetalImageCacheOwner)host).BeforeGuestUnmap(address, piece);
+            release.Join();
+            Assert.Equal((before.Seen + 1, before.Owed + 1, before.Waited + 1), host.UnmapCounts);
+            Assert.True(host.CompletedSerial >= written);
+            Assert.Equal(open, host.SubmissionSerial);
+            host.FlushAndWaitForGpu();
+        }
+        finally
+        {
+            MetalNative.SendVoid(gate, SelRelease);
+        }
+    }
+
     // name: bindings (start, size, w or r) -> the spans.
     [Theory]
     [InlineData("the same bytes 12 further on", "0:100:w c:100:w", "0-10c")]

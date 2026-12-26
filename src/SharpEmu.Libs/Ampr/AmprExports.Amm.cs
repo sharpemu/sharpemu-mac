@@ -19,7 +19,8 @@ public static partial class AmprExports
     private const ulong AmmAreaEnd = 0xC0_0000_0000UL;
     // The multimap range follows the AMM range, 256 GiB then 32 GiB as on AnyPS5. The top of the user range
     // stays free for the title, which reserves fixed ranges there (0xF000000000 and up).
-    // Also where the macOS relocation of the blocked window starts (GuestVaHole), so the two never overlap.
+    // The macOS relocation of the blocked window (GuestVaHole) starts at the same address as the AMM area: addresses in
+    // it are AMM's only in a title that uses AMM (AmmAreaInUse), and one whose moved arenas are there already gets no area.
     internal const ulong AmmMultimapAreaEnd = 0xC8_0000_0000UL;
     private const ulong AmmPageSize = 0x4000;
     private const ulong AmmGiveGranularity = 0x20_0000;
@@ -1249,6 +1250,11 @@ public static partial class AmprExports
     internal static bool ContainsAmmRange(ulong address, ulong size) =>
         Volatile.Read(ref _ammAreaReserved) && size != 0 && address >= AmmAreaStart && address < AmmAreaEnd &&
         size <= AmmAreaEnd - address;
+
+    /// <summary>Whether the title uses AMM at all, in the process that runs its kernel or in the GPU process of the split.</summary>
+    internal static bool AmmAreaInUse =>
+        Volatile.Read(ref _ammAreaReserved) ||
+        SharpEmu.HLE.GpuMemory.PartiallyResidentRanges.Mirrors(SharpEmu.HLE.GpuMemory.PartiallyResidentRanges.AmmArea);
 
     private static bool TryReserveAmmArea(CpuContext ctx) =>
         Volatile.Read(ref _ammAreaReserved) ||

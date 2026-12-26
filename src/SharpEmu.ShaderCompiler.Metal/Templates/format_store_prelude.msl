@@ -1,0 +1,29 @@
+// A BUFFER_STORE_FORMAT_* to a bound buffer whose descriptor word 3 is only known when it runs: each of the count
+// components the format has, encoded and placed in the element's dwords. The element's size in bytes, 0 for a format
+// without components. A component of 32 bits is dword aligned, so align names the address bits such a format ignores.
+// Called rather than inlined, like the general decoder of the loads: these stores are in the largest programs.
+static uint sharpemu_format_pack(uint word3, uint4 registers, uint count, thread uint4& values, thread uint4& masks, thread uint& align)
+{
+    uint entry = sharpemu_gfx10_formats[(word3 >> 12) & 0x7Fu];
+    uint dfmt = entry & 0xFFu;
+    uint nfmt = (entry >> 8) & 0xFFu;
+    uint elementBytes = 0u;
+    for (uint component = 0u; component < count; component++)
+    {
+        uint byteOff = 0u;
+        uint bitOff = 0u;
+        uint bits = 0u;
+        sharpemu_format_layout(dfmt, component, byteOff, bitOff, bits);
+        if (bits == 0u)
+        {
+            continue;
+        }
+        uint mask = bits >= 32u ? 0xFFFFFFFFu : (1u << bits) - 1u;
+        uint shift = (byteOff & 3u) * 8u + bitOff;
+        values[byteOff >> 2] |= (sharpemu_format_encode(registers[component], bits, nfmt, dfmt) & mask) << shift;
+        masks[byteOff >> 2] |= mask << shift;
+        align |= bits >= 32u ? 3u : 0u;
+        elementBytes = max(elementBytes, byteOff + ((bitOff + bits + 7u) >> 3u));
+    }
+    return elementBytes;
+}

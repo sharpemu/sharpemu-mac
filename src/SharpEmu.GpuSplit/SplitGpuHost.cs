@@ -161,6 +161,8 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     private uint _frameHeight;
     private uint _frameReceived;
     private bool _globalsInstalled;
+    // Set with the globals, read by the message loop.
+    private GpuWriteReachCache? _writeReach;
 
     public SplitGpuHost(GpuRemoteChannel channel, object outboundLock, SplitGpuHostOptions options)
     {
@@ -268,6 +270,7 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 _ = _guestMemory!.Replica.Sync(message.ViewLogSequence);
                 // The submission is built here; its mapping-table version is the guest's (A's), from when it submitted.
                 CommandSubmission.AmbientRegionVersion = message.RegionVersion;
+                Volatile.Read(ref _writeReach)?.NoteVersion(message.RegionVersion);
                 try
                 {
                     backend.SubmitCommandStream(_space!, message.Queue, message.Address, message.DwordCount, message.SubmissionId,
@@ -468,10 +471,14 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 // The guest's mapping table (and its protections) lives in the guest process: the GPU backend asks it
                 // whether a shader store could have reached bytes it is about to read (protected reads). A failed call
                 // answers "may have", which keeps the wait.
-                GpuWriteProtection.Use((address, size, version) =>
-                    !CallGuest(GpuRemoteReverseOpcode.MayGpuWriteSince,
+                var reach = new GpuWriteReachCache((address, size, version) =>
+                    CallGuest(GpuRemoteReverseOpcode.MayGpuWriteSince,
                         new GpuWriteReachRequest { Address = address, Size = size, Version = version },
-                        out ValueResponse answer) || answer.Value != 0);
+                        out ValueResponse answer) && answer.Value is (long)GpuWriteReach.None or (long)GpuWriteReach.MayHave
+                        ? (GpuWriteReach)answer.Value
+                        : GpuWriteReach.Unknown);
+                Volatile.Write(ref _writeReach, reach);
+                GpuWriteProtection.Use(reach);
                 _globalsInstalled = true;
             }
 

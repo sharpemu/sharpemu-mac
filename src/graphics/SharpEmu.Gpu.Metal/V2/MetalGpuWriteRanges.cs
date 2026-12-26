@@ -362,7 +362,7 @@ internal sealed class MetalGpuWriteRanges
     // read the range as clean, kept the new version and saw nothing move at its take.
     private ulong _version;
 
-    /// <summary>Test seam: runs inside Note, NoteUnbounded and Clear, before they change the records.</summary>
+    /// <summary>Test seam: runs inside Note, NoteUnbounded, NoteReachUnbounded and Clear, before they change the records.</summary>
     internal Action? MutationProbeForTest { get; set; }
 
     public ulong Version
@@ -962,6 +962,7 @@ internal sealed class MetalGpuWriteRanges
             Version++;
             WatchStamp++;
             LogWrite(0, ulong.MaxValue, reach);
+            MutationProbeForTest?.Invoke();
             NoteUnboundedRegionVersion(serial, regionVersion);
             if (serial > _retiredSerial)
             {
@@ -1003,6 +1004,9 @@ internal sealed class MetalGpuWriteRanges
         }
         finally
         {
+            // Last, as in Note (see Version): a resolution that began before the reach was stored sees a newer version.
+            LogWrite(0, ulong.MaxValue, reach);
+            Version++;
             EndMutation();
         }
     }

@@ -816,8 +816,7 @@ internal static class MetalShaderPrewarm
     private static void PrewarmGraphicsLibrary(in GraphicsPrewarmList.Item item, IGuestGpuBackend compiler)
     {
         if (!ShaderPrewarmCompiler.TryCompileGraphicsPrewarm(
-                item, compiler, _stableImageLimits, out var compiled, out var error, out var stale,
-                bindlessHeap: MetalRenderHost.BindlessHeapEnabled))
+                item, compiler, _stableImageLimits, out var compiled, out var error, out var stale, MetalRenderHost.BindlessHeapEnabled))
         {
             // Recorded by a session under the other image binding policy (another budget, or a plan the admission rule now
             // decides the other way); the session records this one's anew.

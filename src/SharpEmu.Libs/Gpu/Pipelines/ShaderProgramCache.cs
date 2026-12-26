@@ -50,8 +50,9 @@ public sealed class StageCompileOptions
     // (ShaderCompileRequest.PackedParameterMask); the vertex or mesh stage exports them packed.
     public uint PackedParameterMask { get; set; }
 
-    // The ShaderStage.Mesh inputs: the output locations the paired pixel program reads, and
-    // the draw configuration of the mesh workgroup.
+    // The output locations the paired pixel program reads, for ShaderStage.Mesh and for a vertex
+    // program run as an amplified primitive shader (ShaderCompileRequest.MeshOutputLocationMask),
+    // and the draw configuration of the ShaderStage.Mesh workgroup.
     public uint? MeshOutputLocationMask { get; set; }
     public MeshDrawConfiguration? MeshInfo { get; set; }
 
@@ -491,6 +492,7 @@ internal sealed partial class ShaderProgramCache
     // area piece by piece (thousands of AllocatePaForPrt / UnmapToPrt while it loads) and keeps the tables its dispatches
     // read there; a cache hit validated through the resident-bytes reader handed back a table's previous contents
     // (a garbage storage buffer base and a fatal bind), which the full walk reads correctly.
+    // Only in a title that uses AMM: in another the addresses are its own (GuestVaHole moves whole arenas there).
     // SHARPEMU_RESOURCE_CACHE_AMM=1 caches them anyway, for A/B comparisons.
     private static readonly bool CacheAmmTables = Environment.GetEnvironmentVariable("SHARPEMU_RESOURCE_CACHE_AMM") == "1";
     private static long _ammTableBypasses;
@@ -498,9 +500,9 @@ internal sealed partial class ShaderProgramCache
     /// <summary>Materializations that skipped the cache for a pointer into the AMM area since the last take (the PERF line).</summary>
     internal static long TakeAmmTableBypasses() => Interlocked.Exchange(ref _ammTableBypasses, 0);
 
-    private static bool PointsIntoAmmArea(IReadOnlyList<uint> userData)
+    internal static bool PointsIntoAmmArea(IReadOnlyList<uint> userData)
     {
-        if (CacheAmmTables)
+        if (CacheAmmTables || !SharpEmu.Libs.Ampr.AmprExports.AmmAreaInUse)
         {
             return false;
         }
@@ -2608,6 +2610,8 @@ internal sealed partial class ShaderProgramCache
     private const uint PerPixelSampleInputsIdentity = 0x5050534Du;
     private const uint SampleZeroIdentity = 0x535A4C30u;
     private const uint LastProvokingVertexIdentity = 0x50564C31u;
+    // Marks the static state of an amplified primitive shader that outputs only the params its pixel program reads.
+    private const uint MeshOutputsIdentity = 0x4D4F5554u;
 
     private static void BuildStaticState(ShaderStage stage, StageCompileOptions options) => BuildStaticState(stage, options, StaticState);
 
@@ -2629,8 +2633,14 @@ internal sealed partial class ShaderProgramCache
 
                 AddTessellationState(options.Tessellation, state);
                 // Last, and only when set: everything before it is length-prefixed, and keys without packed
-                // interpolants stay what they were. The mask comes from the paired pixel shader, so one
-                // vertex shader can be built for several.
+                // interpolants or a pruned amplified mesh stay what they were. The masks come from the paired
+                // pixel shader, so one vertex shader can be built for several.
+                if (options.MeshOutputLocationMask is { } meshOutputs)
+                {
+                    state.Add(MeshOutputsIdentity);
+                    state.Add(meshOutputs);
+                }
+
                 if (options.PackedParameterMask != 0) state.Add(options.PackedParameterMask);
                 break;
             case ShaderStage.TessellationEvaluation:
@@ -3633,6 +3643,7 @@ internal sealed partial class ShaderProgramCache
             Tessellation = options.Tessellation,
             TessellationInfo = options.TessellationInfo,
             MeshPerVertexParameterMask = options.MeshPerVertexParameterMask,
+            MeshOutputLocationMask = options.MeshOutputLocationMask,
             VertexInterpolants = options.VertexInterpolants,
             VertexInputs = vertexInputs,
             PositionExportControl = info.PositionExportControl,
@@ -4018,7 +4029,7 @@ internal sealed partial class ShaderProgramCache
         public StableImageDescriptorLimits GraphicsImageDescriptorLimits => flags.GraphicsImageLimits;
         public bool PixelSubgroupArithmetic => flags.PixelSubgroupArithmetic;
         public bool NonUniformSampledImageIndexingEnabled => flags.NonUniformSampledImageIndexing;
-        public bool SupportsBindlessHeap => flags.BindlessHeap;
+        public bool SupportsBindlessHeap => flags.BindlessHeap ?? false;
         public RenderHostLimits Limits => default;
         public GpuSampleCount NoAttachmentSampleCounts => default;
 

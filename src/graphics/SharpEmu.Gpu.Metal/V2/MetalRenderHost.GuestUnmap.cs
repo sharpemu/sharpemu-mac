@@ -60,7 +60,16 @@ internal sealed partial class MetalRenderHost
         if (waits)
         {
             Interlocked.Increment(ref _unmapWaits);
-            FlushAndWaitForGpu(MetalWaitReason.Other);
+            if (!staged && !held && pending.Serial <= _previousSerial)
+            {
+                // The guest sees its fence while the rest of the submission still runs, so a well-timed unmap can be owed a
+                // write too: that submission is all it needs, not what was recorded since.
+                WaitForCommittedSerial(pending.Serial, MetalWaitReason.Other);
+            }
+            else
+            {
+                FlushAndWaitForGpu(MetalWaitReason.Other);
+            }
         }
 
         if (owed <= UnmapReportCap)

@@ -155,6 +155,13 @@ public static partial class Gen5MslTranslator
         private bool IsManuallyInterpolated(uint attribute) =>
             _manualInterpolation is { } plan && attribute < 32 && (plan.Attributes & (1u << (int)attribute)) != 0;
 
+        // A slot whose fetched values only feed interpolations the host does: its input is not declared, so the vertex
+        // stage need not write the param.
+        private bool IsUnreadInput(uint attribute) =>
+            _manualInterpolation is { } plan && attribute < 32 && (plan.UnreadAttributes & (1u << (int)attribute)) != 0;
+
+        private bool TravelsAsHalves(Gen5Interpolant interpolant) => interpolant.TravelsAsHalves(SampleZeroState);
+
         /// <summary>True when the program reads every vertex's value of some input.</summary>
         private bool UsesPerVertexPixelInputs => _perVertexAttributes.Count != 0;
 
@@ -165,6 +172,12 @@ public static partial class Gen5MslTranslator
         private bool UsesVertexValueInputs => UsesPerVertexPixelInputs && !PerVertexInputsFromPrimitive;
 
         private uint EnabledPixelInputs => _pixelInputAddress & _pixelInputEnable;
+
+        // The barycentrics whose input VGPRs are written: every one the draw enables when the program interpolates by
+        // hand, else those it reads for something else than an interpolation.
+        private uint SeededBarycentrics => EnabledPixelInputs &
+            (Gen5ManualInterpolation.PerspectiveInputs | Gen5ManualInterpolation.LinearInputs) &
+            (UsesPerVertexPixelInputs ? uint.MaxValue : _manualInterpolation?.Barycentrics ?? 0);
 
         // SPI_PS_INPUT_CNTL for a slot: OFFSET in [4:0], FLAT_SHADE in bit 10.
         private uint PixelInputControl(uint attribute) =>
@@ -190,8 +203,11 @@ public static partial class Gen5MslTranslator
             _stage == Gen5MslStage.Pixel &&
             (_packedPixelLocations & (1u << (int)(PixelInputControl(attribute) & 0x1Fu))) != 0;
 
-        private bool IsFlatPackedAttribute(uint attribute) =>
-            IsPackedPixelAttribute(attribute) && (PixelInputControl(attribute) & 0x400u) != 0;
+        // A flat slot of f16 halves (Gen5PixelInputMapping.FlatHalfSlots): its P10 and P20 are zero.
+        private uint _flatHalfAttributes;
+
+        private bool IsFlatHalfAttribute(uint attribute) =>
+            attribute < 32 && (_flatHalfAttributes & (1u << (int)attribute)) != 0;
 
         // A packed param export: the four registers' bits, unconverted. A disabled component keeps what an earlier
         // export of the location wrote (zero before any), as the SPIR-V translator's does. A compressed export holds
@@ -236,11 +252,13 @@ public static partial class Gen5MslTranslator
         private void ClassifyPixelInputs()
         {
             _packedPixelLocations = Gen5PixelInputMapping.PackedLocations(_request.Program, _pixelInputCntl);
+            _flatHalfAttributes = Gen5PixelInputMapping.FlatHalfSlots(
+                _request.Program, _pixelInputCntl, _request.PixelCustomInterpolationMask);
             if (_request.PixelManualInterpolation)
             {
                 _manualInterpolation = Gen5ManualInterpolation.Analyze(
                     _request.Program, _pixelInputCntl, _request.PixelCustomInterpolationMask, _pixelInputAddress,
-                    out var reason);
+                    _request.PixelGuestWave32, out var reason);
                 _manualInterpolationFailure = _manualInterpolation is null ? reason : null;
                 _interpolationRewrites = _manualInterpolation?.Rewrites.ToLookup(rewrite => rewrite.Pc);
             }
@@ -259,9 +277,9 @@ public static partial class Gen5MslTranslator
                     continue;
                 }
 
-                // A FLAT_SHADE packed slot's P10 and P20 are zero, so every read is of P0: a flat uint4 input is
+                // A FLAT_SHADE slot of f16 halves has zero P10 and P20, so every read is of P0: a flat input is
                 // exact, with or without per-vertex inputs.
-                if (ReadsOnlyTheProvokingVertex(attribute) || IsManuallyInterpolated(attribute) || IsFlatPackedAttribute(attribute))
+                if (ReadsOnlyTheProvokingVertex(attribute) || IsManuallyInterpolated(attribute) || IsFlatHalfAttribute(attribute))
                 {
                     _flatParameterAttributes.Add(attribute);
                 }
@@ -330,24 +348,20 @@ public static partial class Gen5MslTranslator
                 }
             }
 
-            if (!UsesPerVertexPixelInputs)
-            {
-                return;
-            }
-
             // A V_INTERP_P1/P2 over a per-vertex slot reads the I/J barycentrics from the
-            // input VGPRs, so those are seeded from [[barycentric_coord]]. MSL 3.2 only
+            // input VGPRs, so those are seeded from [[barycentric_coord]], as are the ones a
+            // program reads for something else than an interpolation. MSL 3.2 only
             // accepts center_perspective/center_no_perspective on these built-ins, even
             // when SAMPLE or CENTROID is the only enabled guest location. Use the same
             // center approximation as mixed locations; exact multisample locations need
             // a separate implementation. Ordinary user interpolants keep their qualifiers.
-            var enabled = EnabledPixelInputs;
-            if ((enabled & 0xFu) != 0)
+            var seeded = SeededBarycentrics;
+            if ((seeded & Gen5ManualInterpolation.PerspectiveInputs) != 0)
             {
                 _perspectiveBarycentric = "center_perspective";
             }
 
-            if ((enabled & 0x70u) != 0)
+            if ((seeded & Gen5ManualInterpolation.LinearInputs) != 0)
             {
                 _linearBarycentric = "center_no_perspective";
             }
@@ -366,7 +380,7 @@ public static partial class Gen5MslTranslator
             {
                 scalars = 4 * (_manualInterpolation?.Interpolants.Count ?? 0) + (ReconstructPerspectiveBarycentrics ? 3 : 0) +
                     ((EnabledPixelInputs & (1u << 13)) != 0 ? 1 : 0) + // the layer, from ANCILLARY
-                    _pixelAttributes.Where(attribute => !_sharedPixelInputs.ContainsKey(attribute))
+                    _pixelAttributes.Where(attribute => !_sharedPixelInputs.ContainsKey(attribute) && !IsUnreadInput(attribute))
                         .Sum(attribute => PerVertexInputsFromPrimitive && _perVertexAttributes.Contains(attribute) ? 12 : 4);
             }
             else if (_stage == Gen5MslStage.Mesh)
@@ -400,6 +414,12 @@ public static partial class Gen5MslTranslator
             for (var index = 0; index < attributes.Length; index++)
             {
                 var attribute = attributes[index];
+                if (IsUnreadInput(attribute))
+                {
+                    // Its location stays taken, so the other slots keep theirs.
+                    continue;
+                }
+
                 if (_perVertexAttributes.Contains(attribute) && PerVertexInputsFromPrimitive)
                 {
                     // Named by the param the slot reads (SPI_PS_INPUT_CNTL.OFFSET), as the
@@ -446,17 +466,16 @@ public static partial class Gen5MslTranslator
             foreach (var interpolant in _manualInterpolation?.Interpolants ?? [])
             {
                 var field = InterpolantField(interpolant.Location, interpolant.Kind);
+                var halves = TravelsAsHalves(interpolant);
+                var name = InterpolantName(interpolant.Location, interpolant.Kind, halves);
                 if (SampleZeroInterpolant((int)interpolant.Barycentric) is { } sampleZero)
                 {
-                    source.AppendLine(
-                        $"    {sampleZero} {field} [[user({InterpolantName(interpolant.Location, interpolant.Kind)})]];");
+                    source.AppendLine($"    {sampleZero} {field} [[user({name})]];");
                     continue;
                 }
 
                 var mode = HostBarycentricQualifier((int)interpolant.Barycentric) is { } qualifier ? $", {qualifier}" : string.Empty;
-                source.AppendLine(
-                    $"    float4 {InterpolantField(interpolant.Location, interpolant.Kind)} " +
-                    $"[[user({InterpolantName(interpolant.Location, interpolant.Kind)}){mode}]];");
+                source.AppendLine($"    {(halves ? "half4" : "float4")} {field} [[user({name}){mode}]];");
             }
 
             if (ReconstructPerspectiveBarycentrics)
@@ -559,22 +578,24 @@ public static partial class Gen5MslTranslator
             // A slot without a parameter holds one constant at every vertex.
             var defaults = _defaultPixelAttributes.Contains(interpolation.Attribute);
             var packed = defaults || IsPackedPixelAttribute(interpolation.Attribute);
-            // A FLAT_SHADE packed slot has no vertex differences: P10 and P20 are zero, so every form gives P0
-            // (the SPIR-V translator's LoadParameter), which its flat input holds.
-            var flatPacked = defaults ? !custom : IsFlatPackedAttribute(interpolation.Attribute);
+            // A FLAT_SHADE slot of f16 halves has no vertex differences: P10 and P20 are zero, so every form gives P0
+            // (the SPIR-V translator's LoadParameter), which its flat input holds, or vertex 0 of the per-vertex input
+            // a smooth slot of the param has it share.
+            var flatHalves = defaults ? !custom : IsFlatHalfAttribute(interpolation.Attribute);
+            var flatInput = flatHalves && !_perVertexSourcedAttributes.ContainsKey(interpolation.Attribute);
             string VertexBits(string field, uint vertex, uint channel, bool packed) => defaults
                 ? $"0x{Gen5PixelInputMapping.DefaultChannel(PixelInputControl(interpolation.Attribute), channel).Bits:X8}u"
                 : packed
                     ? WithDefaultHalf(interpolation.Attribute, channel,
-                        flatPacked ? $"{field}[{channel}]" : this.VertexBits(field, vertex, channel, packed))
-                    : this.VertexBits(field, vertex, channel, packed);
+                        flatInput ? $"{field}[{channel}]" : this.VertexBits(field, vertex, channel, packed))
+                    : flatInput ? $"as_type<uint>({field}[{channel}])" : this.VertexBits(field, vertex, channel, packed);
             string VertexValue(string field, uint vertex, uint channel, bool packed) => packed
                 ? $"as_type<float>({VertexBits(field, vertex, channel, packed)})"
-                : this.VertexValue(field, vertex, channel);
+                : flatInput ? $"{field}[{channel}]" : this.VertexValue(field, vertex, channel);
 
             string Parameter(uint mode)
             {
-                if (flatPacked && mode < 2)
+                if (flatHalves && mode < 2)
                 {
                     return "0.0f";
                 }
@@ -593,7 +614,7 @@ public static partial class Gen5MslTranslator
                 $"(float)as_type<half2>({VertexBits(field, vertex, interpolation.Channel, packed)})[{half}]";
             string HalfParameter(uint mode)
             {
-                if (flatPacked && mode < 2)
+                if (flatHalves && mode < 2)
                 {
                     return "0.0f";
                 }
@@ -614,7 +635,7 @@ public static partial class Gen5MslTranslator
                         return false;
                     }
 
-                    if (packed && (mode == 2 || flatPacked))
+                    if (packed && mode == 2 || flatHalves)
                     {
                         // P0 (or a flat slot's zero difference) is the bits themselves.
                         StoreVector(destination, mode == 2 ? VertexBits(field, 0, interpolation.Channel, packed) : "0u");
@@ -656,10 +677,8 @@ public static partial class Gen5MslTranslator
                 {
                     var sum = $"fma({HalfParameter(1)}, {InterpolationSource(instruction, interpolation, 0)}, " +
                         $"{InterpolationSource(instruction, interpolation, 1)})";
-                    var narrowed = $"(uint)as_type<ushort>(half({ApplyInterpolationOutputModifiers(interpolation, sum)}))";
-                    StoreVector(destination, ((interpolation.Modifiers?.OperandSelect ?? 0) & 8) != 0
-                        ? $"((v[{destination}] & 0x0000FFFFu) | ({narrowed} << 16))"
-                        : $"((v[{destination}] & 0xFFFF0000u) | {narrowed})");
+                    StoreVector(destination,
+                        HalfResult(destination, ApplyInterpolationOutputModifiers(interpolation, sum), interpolation.HighDestination));
                     return true;
                 }
 
@@ -670,6 +689,15 @@ public static partial class Gen5MslTranslator
 
             StoreVector(destination, AsUInt(ApplyInterpolationOutputModifiers(interpolation, result)));
             return true;
+        }
+
+        // An f32 result rounded to f16 into one half of a register, which keeps the other.
+        private static string HalfResult(uint register, string value, bool high)
+        {
+            var narrowed = $"(uint)as_type<ushort>(half({value}))";
+            return high
+                ? $"((v[{register}] & 0x0000FFFFu) | ({narrowed} << 16))"
+                : $"((v[{register}] & 0xFFFF0000u) | {narrowed})";
         }
 
         private static bool IsHalfInterpolation(string opcode) =>
@@ -766,14 +794,31 @@ public static partial class Gen5MslTranslator
         };
 
         /// <summary>The [[user]] name of a host interpolant (ShaderCompileRequest.VertexInterpolants):
-        /// param <paramref name="location"/>'s channels unpacked as <paramref name="kind"/>.</summary>
-        internal static string InterpolantName(uint location, Gen5InterpolantKind kind) => $"locn{location}_i{(int)kind}";
+        /// param <paramref name="location"/>'s channels unpacked as <paramref name="kind"/>, as a half4 with
+        /// <paramref name="halves"/> (Gen5Interpolant.TravelsAsHalves) and a float4 without.</summary>
+        internal static string InterpolantName(uint location, Gen5InterpolantKind kind, bool halves = false) =>
+            $"locn{location}_{(halves ? 'h' : 'i')}{(int)kind}";
 
         internal static string InterpolantField(uint location, Gen5InterpolantKind kind) => $"interp{location}_{(int)kind}";
 
         // A param's four channels as an interpolant kind, from the float4 that carries its bits.
-        internal static string UnpackInterpolant(string param, Gen5InterpolantKind kind, bool packed = false)
+        internal static string UnpackInterpolant(string param, Gen5InterpolantKind kind, bool packed = false, bool halves = false)
         {
+            if (halves)
+            {
+                var values = Enumerable.Range(0, 4).Select(channel =>
+                {
+                    var bits = packed ? $"{param}[{channel}]" : $"as_type<uint>({param}[{channel}])";
+                    return kind switch
+                    {
+                        Gen5InterpolantKind.HalfLow => $"as_type<half2>({bits})[0]",
+                        Gen5InterpolantKind.HalfHigh => $"as_type<half2>({bits})[1]",
+                        _ => $"(half)(({bits} >> {8 * (kind - Gen5InterpolantKind.Byte0)}u) & 0xFFu)",
+                    };
+                });
+                return $"half4({string.Join(", ", values)})";
+            }
+
             if (kind == Gen5InterpolantKind.Float)
             {
                 return packed ? $"as_type<float4>({param})" : param;
@@ -807,7 +852,7 @@ public static partial class Gen5MslTranslator
 
             foreach (var rewrite in _interpolationRewrites[pc])
             {
-                var value = $"{InterpolantInput(rewrite.Location, rewrite.Kind)}[{rewrite.Channel}]";
+                var value = InterpolantInput(rewrite.Location, rewrite.Kind, rewrite.Channel);
                 if (rewrite.Scale != 1f)
                 {
                     value = $"({value} * as_type<float>(0x{BitConverter.SingleToUInt32Bits(rewrite.Scale):X8}u))";
@@ -823,7 +868,9 @@ public static partial class Gen5MslTranslator
                     value = $"clamp({value}, 0.0f, 1.0f)";
                 }
 
-                StoreVector(rewrite.Register, AsUInt(value));
+                StoreVector(rewrite.Register, rewrite.Bytes == 0xF
+                    ? AsUInt(value)
+                    : HalfResult(rewrite.Register, value, high: rewrite.Bytes == 0xC));
             }
         }
 
@@ -835,28 +882,51 @@ public static partial class Gen5MslTranslator
                 var (interpolantLocation, kind) = Gen5Interpolant.Decode(encoded);
                 if (interpolantLocation == location)
                 {
-                    Line($"sharpemu_out.{InterpolantField(location, kind)} = {UnpackInterpolant(param, kind, IsPackedParameter(location))};");
+                    Line($"sharpemu_out.{InterpolantField(location, kind)} = " +
+                        $"{UnpackInterpolant(param, kind, IsPackedParameter(location), Gen5Interpolant.IsEncodedAsHalves(encoded))};");
                 }
             }
         }
 
+        // The f32 ones first, so the struct has no padding between them.
         private void EmitInterpolantOutputMembers(StringBuilder source)
         {
-            foreach (var encoded in _request.VertexInterpolants)
+            foreach (var encoded in _request.VertexInterpolants.OrderBy(Gen5Interpolant.IsEncodedAsHalves))
             {
                 var (location, kind) = Gen5Interpolant.Decode(encoded);
-                source.AppendLine($"    float4 {InterpolantField(location, kind)} [[user({InterpolantName(location, kind)})]];");
+                var halves = Gen5Interpolant.IsEncodedAsHalves(encoded);
+                source.AppendLine($"    {(halves ? "half4" : "float4")} {InterpolantField(location, kind)} " +
+                    $"[[user({InterpolantName(location, kind, halves)})]];");
+            }
+        }
+
+        private bool HasInterpolantOf(uint location) =>
+            _request.VertexInterpolants.Any(encoded => Gen5Interpolant.Decode(encoded).Location == location);
+
+        // Where a param export goes: the output of a param the pixel program reads, a local of one it only reads
+        // interpolants of (EmitUnreadParameterLocals), nowhere (null) for any other.
+        private string? ParameterExportField(uint location) =>
+            _vertexOutputs.Contains(location) ? $"sharpemu_out.param{location}"
+            : HasInterpolantOf(location) ? $"sharpemu_param{location}"
+            : null;
+
+        private void EmitUnreadParameterLocals(StringBuilder source)
+        {
+            foreach (var location in _request.VertexInterpolants.Select(static encoded => Gen5Interpolant.Decode(encoded).Location)
+                .Distinct().Where(location => !_vertexOutputs.Contains(location)))
+            {
+                source.AppendLine($"    {ParameterType(location)} sharpemu_param{location} = {ParameterType(location)}(0);");
             }
         }
 
         /// <summary>
         /// The I/J barycentrics an interpolation slot's VGPRs carry when the program
-        /// interpolates per-vertex inputs by hand, or the I/W, J/W, 1/W of the pull
-        /// model. Null when the slot keeps its registers unwritten.
+        /// interpolates per-vertex inputs by hand or reads them for itself, or the I/W, J/W,
+        /// 1/W of the pull model. Null when the slot keeps its registers unwritten.
         /// </summary>
         private string[]? BarycentricInputRegisters(int bit)
         {
-            if (bit > 6 || !UsesPerVertexPixelInputs || (EnabledPixelInputs & (1u << bit)) == 0)
+            if (bit > 6 || (SeededBarycentrics & (1u << bit)) == 0)
             {
                 return null;
             }

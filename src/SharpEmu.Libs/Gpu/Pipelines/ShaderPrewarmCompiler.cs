@@ -45,8 +45,8 @@ public static class ShaderPrewarmCompiler
     /// session answered another budget is not translated (<paramref name="stale"/>): its specialization follows the
     /// other image binding policy, which this host's sessions no longer ask for. A record whose specialization the plan
     /// refuses for its image binding policy under the same budget is stale too (an admission rule that changed).
-    /// <paramref name="bindlessHeap"/> is what the host answers for SupportsBindlessHeap: the policy of a program with
-    /// runtime tables follows it, and planned without it such a record is refused as if the rule had changed.
+    /// <paramref name="bindlessHeap"/> is what the live host answers (IShaderPipelineHost.SupportsBindlessHeap): the list
+    /// does not keep it, and a program planned without the heap is another one than the draw asks for.
     /// </summary>
     public static bool TryCompileGraphicsPrewarm(in GraphicsPrewarmList.Item item, IGuestGpuBackend compiler,
         StableImageDescriptorLimits? imageLimits, out IGuestCompiledShader? compiled, out string error, out bool stale,
@@ -66,9 +66,10 @@ public static class ShaderPrewarmCompiler
                     return false;
                 }
 
-                record = record with { Host = record.Host with { ComputeImageLimits = limits, GraphicsImageLimits = limits, BindlessHeap = bindlessHeap } };
+                record = record with { Host = record.Host with { ComputeImageLimits = limits, GraphicsImageLimits = limits } };
             }
 
+            record = record with { Host = record.Host with { BindlessHeap = bindlessHeap } };
             if (!ShaderCorpus.TryBuildRequest(record, out var request, out error))
             {
                 // Same budget, but the plan's admission (StableImageDescriptorLimits.Fits) decides the other policy now:

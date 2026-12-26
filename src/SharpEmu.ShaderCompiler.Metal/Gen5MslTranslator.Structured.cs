@@ -322,6 +322,7 @@ public static partial class Gen5MslTranslator
             }
 
             _structureEmitted = new bool[count];
+            _tailRegionBudget = Math.Max(MinTailRegionBudget, _blockText.Take(count).Sum(static block => (long)block.Length));
             _regionDepth = 0;
             _structureFailed = false;
             _structuredUsesSteps = false;
@@ -465,7 +466,6 @@ public static partial class Gen5MslTranslator
                         _structureEmitted[tailRegion[index]] |= wasEmitted[index];
                     }
 
-                    _tailRegionCopies++;
                     return !_structureFailed && tailFell;
                 }
 
@@ -929,13 +929,17 @@ public static partial class Gen5MslTranslator
         private static readonly bool TailRegions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_TAIL_REGIONS") != "0";
         private const int MaxTailRegionBlocks = 64;
         private const int MaxTailRegionChars = 65536;
-        private int _tailRegionCopies;
+
+        // What the copies of one program may add up to: its own size again, or this much for a small one. A copy can hold
+        // blocks that are copied again inside it: a ladder of branches that only meet at the end doubles with every rung.
+        private const int MinTailRegionBudget = 4 * MaxTailRegionChars;
+        private long _tailRegionBudget;
 
         /// <summary>Whether the blocks from <paramref name="node"/> up to <paramref name="follow"/> may be emitted again
         /// where a second region reaches them (the retry only): every path from it reaches the follow or the program's
         /// end through at most <see cref="MaxTailRegionBlocks"/> blocks of <see cref="MaxTailRegionChars"/> text, none
         /// of them a loop header, a loop boundary or a mesh barrier, so the copy is acyclic and runs the same blocks.
-        /// <paramref name="region"/> lists them.</summary>
+        /// <paramref name="region"/> lists them, and their text is taken off what the program's copies may still add.</summary>
         private bool TryCollectTailRegion(int node, int follow, out List<int> region)
         {
             region = [];
@@ -988,7 +992,13 @@ public static partial class Gen5MslTranslator
                 }
             }
 
-            return region.Count != 0;
+            if (region.Count == 0 || chars > _tailRegionBudget)
+            {
+                return false;
+            }
+
+            _tailRegionBudget -= Math.Max(chars, 1);
+            return true;
         }
 
         /// <summary>The blocks of the innermost open loop's body that <paramref name="start"/>

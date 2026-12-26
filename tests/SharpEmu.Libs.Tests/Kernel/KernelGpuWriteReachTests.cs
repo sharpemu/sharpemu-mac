@@ -87,6 +87,34 @@ public sealed class KernelGpuWriteReachTests
         Assert.False(KernelMemoryCompatExports.MayGpuWriteSince(address, 0x8000, version));
     }
 
+    // An unmap holds the mapping table while it waits for the GPU worker, and the worker may ask here before it is done:
+    // it gets "may have" at once instead of waiting for the thread that waits for it.
+    [Fact]
+    public void ATableHeldByAnotherThreadAnswersMayHaveInsteadOfWaiting()
+    {
+        using var test = new BackedKernelMemory();
+        test.Allocate(0, 0x8000);
+        var address = MapDirect(test, 0, 0x8000, CpuReadWrite | GpuRead);
+        var version = KernelMemoryCompatExports.RegionVersion;
+        var gate = typeof(KernelMemoryCompatExports)
+            .GetField("_memoryGate", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+        using var answered = new ManualResetEventSlim();
+        var answer = false;
+        lock (gate)
+        {
+            var worker = new Thread(() =>
+            {
+                answer = KernelMemoryCompatExports.MayGpuWriteSince(address, 0x8000, version);
+                answered.Set();
+            }) { IsBackground = true };
+            worker.Start();
+            Assert.True(answered.Wait(TimeSpan.FromSeconds(10)));
+        }
+
+        Assert.True(answer);
+        Assert.False(KernelMemoryCompatExports.MayGpuWriteSince(address, 0x8000, version));
+    }
+
     // A store submitted while the bytes were writable may have landed, though the mapping is read-only again now.
     [Fact]
     public void AGpuWriteWindowSinceTheVersionBringsItInReach()

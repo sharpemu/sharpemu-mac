@@ -344,7 +344,7 @@ internal sealed partial class MetalRenderHost :
 
     // An argument buffer of tier 2 (every Apple GPU: MTLDevice.argumentBuffersSupport) indexes its texture arrays with a
     // value that differs between lanes, so the translator may read an indirect candidate's texture through one runtime
-    // element instead of one case per candidate (Gen5MslTranslator.Resources.cs, TryIndexImageCandidates; checked on an
+    // element instead of one case per candidate (Gen5MslTranslator.Resources.cs, TryGroupImageCandidates; checked on an
     // M4 by MetalNonUniformTextureIndexTests). The prewarm asks the same answer of the system device.
     internal static bool PrewarmNonUniformSampledImageIndexing => ArgumentBuffersTier2.Value;
 
@@ -1896,7 +1896,10 @@ internal sealed partial class MetalRenderHost :
     {
         var reads = _gpuWrites.ProtectedReads;
         _gpuWrites.ProtectedReads = 0;
-        return reads.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        // reach_asks: questions sent to the guest process and those a kept answer served, over the run (split only).
+        return SharpEmu.Libs.Kernel.GpuWriteProtection.Kept is { } kept
+            ? $"{reads} reach_asks=({kept.Counts.Asked},{kept.Counts.Kept})"
+            : reads.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 
     private static string FormatBackingKept()
