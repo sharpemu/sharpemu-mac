@@ -33,6 +33,7 @@ public sealed unsafe class MacOSTranslatedExecutionPlatform : IDirectExecutionPl
     public DirectExecutionCapabilities Capabilities =>
         DirectExecutionCapabilities.TranslatedGuestCode |
         DirectExecutionCapabilities.EmittedTlsFastPath |
+        DirectExecutionCapabilities.ThreadContextCapture |
         DirectExecutionCapabilities.GuestSignalDelivery;
 
     /// <remarks>Where the x86-64 process has them, unless the host keeps those addresses.</remarks>
@@ -61,11 +62,21 @@ public sealed unsafe class MacOSTranslatedExecutionPlatform : IDirectExecutionPl
     /// <remarks>macOS has no way to pin a thread. Success, so that callers do not take it for a failure.</remarks>
     public nuint TrySetThreadAffinity(nint threadHandle, nuint affinityMask) => 1;
 
-    public nint OpenThreadForContext(uint threadId) => 0;
+    /// <remarks>
+    /// A send right to the thread's Mach port, for its CPU time. The registers of the guest come from the thread itself, and
+    /// the engine asks it (<see cref="DirectExecutionCapabilities.TranslatedGuestCode"/>).
+    /// </remarks>
+    public nint OpenThreadForContext(uint threadId) => MacOSThreadPorts.Open(threadId);
 
-    public uint GetThreadId(nint threadHandle) => 0;
+    public bool TryReadThreadCpuTime(nint threadHandle, out long nanoseconds) =>
+        MacOSThreadPorts.TryReadCpuTime((uint)threadHandle, out nanoseconds);
 
-    public bool CloseThreadHandle(nint threadHandle) => false;
+    /// <remarks>The translator carries them out.</remarks>
+    public bool ExecutesAvx => true;
+
+    public uint GetThreadId(nint threadHandle) => MacOSThreadPorts.ReadThreadId((uint)threadHandle);
+
+    public bool CloseThreadHandle(nint threadHandle) => MacOSThreadPorts.Close((uint)threadHandle);
 
     public nint CreateNativeWorker(nuint stackReservation, nint entry, out uint threadId)
     {

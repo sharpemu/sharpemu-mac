@@ -27,4 +27,13 @@ public enum HostRuntimeFunction
     GetSystemTimePreciseAsFileTime,
     CreateWaitableTimer,
     SetWaitableTimer,
+
+    /// <summary>The number <c>CurrentThreadId</c> gives for the calling thread, in EAX.</summary>
+    GetCurrentThreadId,
+
+    /// <summary>
+    /// One short sleep: RCX is its length in units of 100 ns, RDX points to a word of the calling thread's own, zero at
+    /// first, where the host keeps what it sleeps on. Only a host that sleeps precisely without a waitable timer has it.
+    /// </summary>
+    SleepHundredNanoseconds,
 }

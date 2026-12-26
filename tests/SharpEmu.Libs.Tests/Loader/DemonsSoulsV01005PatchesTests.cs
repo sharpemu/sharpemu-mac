@@ -4,15 +4,13 @@
 using System.Buffers.Binary;
 using SharpEmu.Core.Loader;
 using SharpEmu.Core.Memory;
-using SharpEmu.Libs.Kernel;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Loader;
 
 /// <summary>
 /// The Demon's Souls v01.005.000 site tables: the display sizes (both strategies, the scene cap,
-/// the image-scale redirect) and the idle job-worker nap, picked by verifying the build's bytes
-/// beside v01.004.000. <see cref="EveryV01005SiteVerifiesOnTheRealExecutable"/> checks them
+/// the image-scale redirect), picked by verifying the build's bytes beside v01.004.000. <see cref="EveryV01005SiteVerifiesOnTheRealExecutable"/> checks them
 /// against the real executable when <c>SHARPEMU_DS_V01005_ELF</c> names it flattened
 /// (<c>tools/re/fself2elf.py</c>); without it that test does nothing.
 /// </summary>
@@ -20,7 +18,6 @@ namespace SharpEmu.Libs.Tests.Loader;
 public sealed class DemonsSoulsV01005PatchesTests
 {
     private const string TitleId = "PPSA01342";
-    private const ulong Stub = 0x6FFF_FFFF_0000UL;
     private static readonly TitleDisplayPatches.Build Build = TitleDisplayPatches.DemonsSoulsV01005;
     private static readonly TitleDisplayPatches.Build[] Builds = [TitleDisplayPatches.DemonsSoulsV01004, Build];
 
@@ -272,95 +269,6 @@ public sealed class DemonsSoulsV01005PatchesTests
     }
 
     [Fact]
-    public void TheV01005NapFitsTheReportWithR15AndTheE10Slots()
-    {
-        var build = DemonsSoulsIdleNapPatch.V01005;
-        var patches = DemonsSoulsIdleNapPatch.BuildPatches(build, 500_000, 250, Stub);
-
-        // No report tail: the branch, the block and the three calls.
-        Assert.Equal(5, patches.Count);
-        Assert.All(patches, patch => Assert.Equal(patch.Old!.Length, patch.New.Length));
-        var block = Find(patches, build.ReportBlock).New;
-        Assert.True(block.Length <= 0x78);
-        Assert.Equal(0x8211EEUL - 0x821176UL, (ulong)build.OriginalReportBlock.Length);
-
-        var t3 = build.ReportBlock;
-        Assert.Equal(t3, CallTarget(build.WaitTscCall, Find(patches, build.WaitTscCall).New));
-        Assert.Equal(t3 + 36, CallTarget(build.ChooseJobCall, Find(patches, build.ChooseJobCall).New));
-        Assert.Equal(t3 + 77, CallTarget(build.RunJobCall, Find(patches, build.RunJobCall).New));
-        Assert.Equal(0x816D10UL, CallTarget(build.WaitTscCall, Find(patches, build.WaitTscCall).Old!));
-        Assert.Equal(0x821220UL, CallTarget(build.ChooseJobCall, Find(patches, build.ChooseJobCall).Old!));
-        Assert.Equal(0x821B90UL, CallTarget(build.RunJobCall, Find(patches, build.RunJobCall).Old!));
-
-        // T3 measures from r15 (WaitForJobs' slot register), T1 loads it from [S+0xE10+8w].
-        Assert.Equal(new byte[] { 0x4C, 0x29, 0xF8 }, block[6..9]);
-        Assert.Equal(500_000, BinaryPrimitives.ReadInt32LittleEndian(block.AsSpan(11)));
-        Assert.Equal(250, BinaryPrimitives.ReadInt32LittleEndian(block.AsSpan(18)));
-        Assert.Equal(Stub, BinaryPrimitives.ReadUInt64LittleEndian(block.AsSpan(24)));
-        Assert.Equal(new byte[] { 0x53, 0x41, 0x57 }, block[36..39]);
-        Assert.Equal(Convert.FromHexString("4C8BBCC3100E0000"), block[57..65]);
-        Assert.Equal(new byte[] { 0x59, 0x41, 0x5F, 0x5B, 0xC3 }, block[72..77]);
-
-        // T2 stamps the slot at job end in the block itself.
-        Assert.Equal(Convert.FromHexString("488983100E00005BC3"), block[^9..]);
-        var branch = Find(patches, build.DeadlockBranch).New;
-        Assert.Equal(0xE9, branch[0]);
-        Assert.Equal(0x821202UL, build.DeadlockBranch + 5 + (ulong)BinaryPrimitives.ReadInt32LittleEndian(branch.AsSpan(1)));
-        Assert.Equal(0x90, branch[5]);
-
-        // A wake layout has no sites in this build.
-        var layout = new DemonsSoulsIdleNapPatch.WakeLayout(0x800000000, 0x700000000, 1, 2, 3);
-        Assert.Throws<ArgumentException>(() => DemonsSoulsIdleNapPatch.BuildPatches(build, 1, 1, 0, layout));
-    }
-
-    [Fact]
-    public void TheV01004NapIsUnchanged()
-    {
-        Assert.Equal(
-            DemonsSoulsIdleNapPatch.BuildPatches(500_000, 250, Stub).Select(patch => (patch.Offset, Convert.ToHexString(patch.New))),
-            DemonsSoulsIdleNapPatch.BuildPatches(DemonsSoulsIdleNapPatch.V01004, 500_000, 250, Stub)
-                .Select(patch => (patch.Offset, Convert.ToHexString(patch.New))));
-        Assert.Equal(0x86EB49UL, DemonsSoulsIdleNapPatch.V01004.WaitTscCall);
-    }
-
-    [Fact]
-    public void TheNapInstallsOnV01005AndNapsWhenWakeIsAsked()
-    {
-        var build = DemonsSoulsIdleNapPatch.V01005;
-        using var image = TestImage.For(0x822000);
-        var requested = new List<string>();
-        ulong AddStub(string nid)
-        {
-            requested.Add(nid);
-            return Stub;
-        }
-
-        Assert.False(DemonsSoulsIdleNapPatch.Apply(image.Memory, image.Headers, image.Base, TitleId, AddStub));
-        foreach (var patch in DemonsSoulsIdleNapPatch.BuildPatches(build, 1, 1, 0))
-        {
-            image.Write(patch.Offset, patch.Old!);
-        }
-
-        // One differing byte in the report refuses the build.
-        image.Write(build.ReportBlock + 0x40, [(byte)(build.OriginalReportBlock[0x40] ^ 0xFF)]);
-        Assert.False(DemonsSoulsIdleNapPatch.Apply(image.Memory, image.Headers, image.Base, TitleId, AddStub));
-        image.Write(build.ReportBlock + 0x40, [build.OriginalReportBlock[0x40]]);
-        Assert.Empty(requested);
-
-        var allocated = false;
-        Assert.True(DemonsSoulsIdleNapPatch.Apply(image.Memory, image.Headers, image.Base, TitleId, AddStub, _ =>
-        {
-            allocated = true;
-            return 0;
-        }));
-        Assert.False(allocated);
-        Assert.Equal([IdleNapExports.Nid], requested);
-        Assert.Equal(build.ReportBlock, CallTarget(build.WaitTscCall, image.Read(build.WaitTscCall, 5)));
-        Assert.Equal(build.ReportBlock + 36, CallTarget(build.ChooseJobCall, image.Read(build.ChooseJobCall, 5)));
-        Assert.False(DemonsSoulsIdleNapPatch.Apply(image.Memory, image.Headers, image.Base, TitleId, AddStub));
-    }
-
-    [Fact]
     public void EveryV01005SiteVerifiesOnTheRealExecutable()
     {
         var path = Environment.GetEnvironmentVariable("SHARPEMU_DS_V01005_ELF");
@@ -390,11 +298,6 @@ public sealed class DemonsSoulsV01005PatchesTests
             WithStrategy(strategy, () => Assert.True(
                 TitleDisplayPatches.Apply(memory, headers, image.Base, TitleId, width, height, Builds)));
         }
-
-        using var napImage = TestImage.FromElf(elf);
-        Assert.True(DemonsSoulsIdleNapPatch.Apply(napImage.Memory, napImage.Headers, napImage.Base, TitleId, _ => Stub));
-        var block = napImage.Read(DemonsSoulsIdleNapPatch.V01005.ReportBlock, 3);
-        Assert.Equal(new byte[] { 0xE8, 0x95, 0x5B }, block);
     }
 
     private static HashSet<ulong> ModeOffsets()

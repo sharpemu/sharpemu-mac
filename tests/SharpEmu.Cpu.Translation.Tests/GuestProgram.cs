@@ -86,6 +86,9 @@ internal sealed unsafe class SoleRunner(GuestCode code) : IDisposable
 
     public GuestExit Run() => _runner.Run();
 
+    public bool TryCapture(out GuestState copy, TimeSpan patience, out int managedThreadId) =>
+        _runner.TryCapture(out copy, patience, out managedThreadId);
+
     public bool TryWrite(ulong address, ReadOnlySpan<byte> bytes) => _runner.TryWrite(address, bytes);
 
     public bool TryRead(ulong address, Span<byte> bytes) => _runner.TryRead(address, bytes);

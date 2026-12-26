@@ -1,16 +1,27 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Diagnostics;
-using Microsoft.Win32.SafeHandles;
+using SharpEmu.Core.Cpu.Native.Platform;
+using SharpEmu.Libs.Kernel;
 
 namespace SharpEmu.Core.Cpu.Native;
 
 public sealed unsafe partial class DirectExecutionBackend
 {
+    /// <summary>SHARPEMU_IDLE_THREADS=0 lets guest threads that wait in a loop keep spinning.</summary>
+    internal const string IdleThreadsEnvironmentVariable = "SHARPEMU_IDLE_THREADS";
+
     private const uint ContextAmd64ControlIntegerFloatingPoint = 0x0010000Bu;
     private const int ContextVectorsOffset = 0x1A0;
     private const int IdleCodeRangeSeconds = 5;
+    private const byte CallOpcode = 0xE8;
+    private const int CallInstructionBytes = 5;
+
+    // Where a thread goes on that faults on a call TryRedirectCall is writing.
+    private static readonly ConcurrentDictionary<ulong, ulong> _changedCalls = new();
 
     private static readonly int[] _capturedRegisterOffsets =
         [CTX_RAX, CTX_RCX, CTX_RDX, CTX_RBX, CTX_RSP, CTX_RBP, CTX_RSI, CTX_RDI, CTX_R8, CTX_R9, CTX_R10, CTX_R11, CTX_R12, CTX_R13, CTX_R14, CTX_R15];
@@ -21,20 +32,53 @@ public sealed unsafe partial class DirectExecutionBackend
 
     private void StartIdleThreadMonitor()
     {
-        if (!IdleWaitHooks.IsSupported || _idleThreadMonitor is not null)
+        if (_idleThreadMonitor is not null)
         {
             return;
         }
 
-        if (_guestTlsBaseTlsIndex >= WindowsTebTlsSlotCount)
+        if (Environment.GetEnvironmentVariable(IdleThreadsEnvironmentVariable) == "0")
+        {
+            Console.Error.WriteLine($"[LOADER][INFO] Idle guest loops keep spinning: {IdleThreadsEnvironmentVariable}=0.");
+            return;
+        }
+
+        if (!IdleWaitHooks.IsSupported)
+        {
+            return;
+        }
+
+        if (!TryGetThreadSlotOffset(_guestTlsBaseTlsIndex, out var threadPointerSlot))
         {
             Console.Error.WriteLine("[LOADER][WARN] Idle guest loops keep spinning: no inline TLS slot for the guest thread pointer.");
             return;
         }
 
-        _idleThreadMonitor = new IdleThreadMonitor(
-            SnapshotRunningGuestThreads, SnapshotGuestCodeRanges, WindowsTebTlsSlotsOffset + sizeof(ulong) * _guestTlsBaseTlsIndex);
+        _idleThreadMonitor = new IdleThreadMonitor(SnapshotRunningGuestThreads, SnapshotGuestCodeRanges, threadPointerSlot, ChangeGuestCode);
         _idleThreadMonitor.Start();
+    }
+
+    /// <summary>
+    /// Where a slot from <see cref="IDirectExecutionPlatform.AllocateTlsSlot"/> is, from gs: in the first slots of the
+    /// Windows thread block, or in the key array gs points at. False for a slot that one load cannot reach.
+    /// </summary>
+    internal static bool TryGetThreadSlotOffset(uint slot, out uint offset)
+    {
+        offset = 0;
+        var capabilities = DirectExecutionPlatform.Current.Capabilities;
+        if (slot == uint.MaxValue)
+        {
+            return false;
+        }
+
+        if ((capabilities & DirectExecutionCapabilities.EmittedThreadBlockTlsSlots) != 0)
+        {
+            offset = WindowsTebTlsSlotsOffset + slot * sizeof(ulong);
+            return slot < WindowsTebTlsSlotCount;
+        }
+
+        offset = slot * sizeof(ulong);
+        return (capabilities & DirectExecutionCapabilities.EmittedTlsFastPath) != 0;
     }
 
     private void StopIdleThreadMonitor() => Interlocked.Exchange(ref _idleThreadMonitor, null)?.Stop();
@@ -99,22 +143,29 @@ public sealed unsafe partial class DirectExecutionBackend
         }
     }
 
-    internal static bool TryReadThreadCycles(SafeWaitHandle thread, out ulong cycles) =>
-        ExecutionPlatform.TryReadThreadCycles(thread.DangerousGetHandle(), out cycles);
-
-    internal static bool TryCaptureGuestState(SafeWaitHandle thread, GuestMachineState state)
+    internal static bool TryReadThreadCycles(HostThreadHandle thread, out ulong cycles)
     {
-        var captureCode = ThreadCaptureCode.Value;
-        if (captureCode.IsInvalid)
+        if (ExecutionPlatform.TryReadThreadCycles(thread.DangerousGetHandle(), out cycles))
+        {
+            return true;
+        }
+
+        if (!ExecutionPlatform.TryReadThreadCpuTime(thread.DangerousGetHandle(), out var nanoseconds))
         {
             return false;
         }
 
+        cycles = (ulong)((UInt128)nanoseconds * KernelRuntimeCompatExports.HostTscFrequency / 1_000_000_000);
+        return true;
+    }
+
+    internal static bool TryCaptureGuestState(HostThreadHandle thread, GuestMachineState state)
+    {
         var storage = stackalloc byte[Win64ContextSize + 15];
         var record = (void*)(((nuint)storage + 15) & ~(nuint)15);
         new Span<byte>(record, Win64ContextSize).Clear();
         WriteCtxU32(record, Win64ContextFlagsOffset, ContextAmd64ControlIntegerFloatingPoint);
-        if (((delegate* unmanaged<nint, void*, int>)captureCode.DangerousGetHandle())(thread.DangerousGetHandle(), record) == 0)
+        if (!TryReadThreadContext(thread.DangerousGetHandle(), record))
         {
             return false;
         }
@@ -132,10 +183,15 @@ public sealed unsafe partial class DirectExecutionBackend
         return true;
     }
 
-    internal static bool TryRedirectCall(ulong call, ulong target, ulong newTarget)
+    /// <summary>
+    /// Aims a call that threads may be running at another target. macOS stores the bytes of a code write one by one, so a
+    /// displacement changed in place could be run half old and half new. The bytes go in as TryWriteSite orders them, and a
+    /// thread that faults on the call in between goes on at <paramref name="landing"/>, which does what the new call does.
+    /// </summary>
+    internal static bool TryRedirectCall(ulong call, ulong target, ulong newTarget, ulong landing, Action<ulong, Action?>? changeGuestCode)
     {
-        var expected = (long)(target - (call + 5));
-        var displacement = (long)(newTarget - (call + 5));
+        var next = call + CallInstructionBytes;
+        var displacement = (long)(newTarget - next);
         if (displacement != (int)displacement)
         {
             return false;
@@ -143,17 +199,44 @@ public sealed unsafe partial class DirectExecutionBackend
 
         lock (ImportStubPatchGate)
         {
-            uint protection = 0;
-            if (!VirtualProtect((void*)(call + 1), sizeof(int), 64u, &protection))
+            Span<byte> before = stackalloc byte[CallInstructionBytes];
+            if (!TryReadGuestBytes(call, before) || before[0] != CallOpcode ||
+                BinaryPrimitives.ReadInt32LittleEndian(before[1..]) != (long)(target - next))
             {
                 return false;
             }
 
-            var redirected = *(byte*)call == 0xE8 &&
-                Interlocked.CompareExchange(ref *(int*)(call + 1), (int)displacement, (int)expected) == expected;
-            VirtualProtect((void*)(call + 1), sizeof(int), protection, &protection);
-            FlushInstructionCache(GetCurrentProcess(), (void*)call, 5);
+            var after = new byte[CallInstructionBytes];
+            after[0] = CallOpcode;
+            BinaryPrimitives.WriteInt32LittleEndian(after.AsSpan(1), (int)displacement);
+            var redirected = false;
+            if (changeGuestCode is null) Redirect();
+            else changeGuestCode(call, Redirect);
             return redirected;
+
+            void Redirect()
+            {
+                _changedCalls[call] = landing;
+                redirected = TryWriteSite(call, after);
+                if (!redirected && *(byte*)call == InvalidOpcodeByte)
+                {
+                    Console.Error.WriteLine($"[LOADER][WARN] The call at 0x{call:X} could not be written to the end; every run of it faults.");
+                    redirected = true;
+                }
+            }
         }
+    }
+
+    /// <summary>A thread that ran a call while TryRedirectCall wrote it goes on where the new call leads.</summary>
+    private static bool TryRedirectChangedCall(void* contextRecord, ulong rip)
+    {
+        // The write may have ended since the fault.
+        if (!_changedCalls.TryGetValue(rip, out var landing) || *(byte*)rip is not (InvalidOpcodeByte or CallOpcode))
+        {
+            return false;
+        }
+
+        WriteCtxU64(contextRecord, CTX_RIP, landing);
+        return true;
     }
 }

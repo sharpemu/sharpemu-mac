@@ -236,8 +236,8 @@ match between A and B windows (the same view).
 By hand, while a game runs: start it with `SHARPEMU_LIVE_CONTROL=<logs folder>/live.txt` (create the file first) and
 append `set SHARPEMU_DRAW_REPEAT=0` or `measure 20 no-repeat` lines to it.
 
-The hand-rolled time-sliced alternators (`SHARPEMU_RESOURCE_SLOT_REFRESH_AB_S`, `SHARPEMU_SPIN_NAP_AB_S`,
-`SHARPEMU_DS_IDLE_NAP_AB_S`, `SHARPEMU_DS_JOB_WAKE_AB_S`) still work on their own and are not live switches yet.
+The hand-rolled time-sliced alternators (`SHARPEMU_RESOURCE_SLOT_REFRESH_AB_S`, `SHARPEMU_SPIN_NAP_AB_S`)
+still work on their own and are not live switches yet.
 
 ### Other tools
 

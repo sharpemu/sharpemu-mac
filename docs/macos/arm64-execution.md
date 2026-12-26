@@ -71,6 +71,12 @@ translated like guest code. Their thread-local reads use `gs:[key * 8]`, the pth
 an arm64 process has the same array at `TPIDRRO_EL0`, so the translated gs base points there. Stubs that call host
 functions, such as the clock, stay x64-only and go through the import gateway instead.
 
+The sleep of a guest thread that only waits (`SHARPEMU_IDLE_THREADS`, `IdleWaitHooks`) is such a stub too. It needs three
+host functions, which are three more addresses of the reserved range: `CallRoutine` yields, sleeps or gives the thread's
+number and returns to the stub. The monitor that finds these threads reads their registers. A signal would show those of
+the translation, so `GuestRunner.TryCapture` asks the thread: it leaves translated code at its next jump back, writes its
+registers down and goes on. A thread inside an import does not answer.
+
 ### One set of translations
 
 `GuestCode` holds the translations of one guest address space. Each guest thread runs them through a `GuestRunner` of

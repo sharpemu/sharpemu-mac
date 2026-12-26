@@ -23,10 +23,6 @@ public sealed class RunningCodeWriteTests
     // The scan of a module for TLS accesses opens all of it, so that each WriteCode changes no protection.
     private const string Scan = "if (VirtualProtect((void*)cursor, (nuint)(regionEnd - cursor), PAGE_EXECUTE_READWRITE,";
 
-    // The idle wait hooks aim a call that threads are running at a stub. The displacement can cross a cache line, so it
-    // takes a locked exchange, which WriteCode does not make. They run on Windows only, where nothing closes the page.
-    private const string IdleRedirect = "if (!VirtualProtect((void*)(call + 1), sizeof(int), 64u, &protection))";
-
     [Fact]
     public void TheNativeBackendOpensNoCodePageToStoreIntoIt()
     {
@@ -42,17 +38,8 @@ public sealed class RunningCodeWriteTests
             }
         }
 
-        // The two that are allowed also show that the pattern still finds them.
-        Assert.Equal(2, openings.Count);
-        Assert.Single(openings, opening => opening.Contains(Scan, StringComparison.Ordinal));
-        Assert.Single(openings, opening => opening.Contains(IdleRedirect, StringComparison.Ordinal));
-    }
-
-    [Fact]
-    public void TheIdleWaitHooksThatOpenACodePageStayOffOnMacOS()
-    {
-        if (!OperatingSystem.IsMacOS()) return;
-        Assert.False(IdleWaitHooks.IsSupported, "TryRedirectCall must write through HostMemory.WriteCode before macOS uses it.");
+        // The one that is allowed also shows that the pattern still finds them.
+        Assert.Contains(Scan, Assert.Single(openings), StringComparison.Ordinal);
     }
 
     private static string FindRoot([System.Runtime.CompilerServices.CallerFilePath] string path = "")

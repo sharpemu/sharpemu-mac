@@ -40,7 +40,13 @@ public sealed partial class BlockedWindowExecutionTests
     // Where the runtime's memory goes is random in every process, so another worker gets the window's end soon.
     private const int WorkersForAFreeWindowEnd = 20;
 
-    private static async Task InWorker(string method, Action<Guest> body, bool usesWindowEnd = false)
+    private static Task InWorker(string method, Action<Guest> body, bool usesWindowEnd = false) =>
+        InWorker(typeof(BlockedWindowExecutionTests), method, body, usesWindowEnd);
+
+    /// <summary>Runs a test of another class in a worker process of its own, with the real fault handler installed.</summary>
+    internal static Task WithFaultHandler(Type tests, string method, Action body) => InWorker(tests, method, _ => body());
+
+    private static async Task InWorker(Type tests, string method, Action<Guest> body, bool usesWindowEnd = false)
     {
         if (!IsSupportedHost)
         {
@@ -68,7 +74,7 @@ public sealed partial class BlockedWindowExecutionTests
         {
             for (var worker = 1; ; worker++)
             {
-                var result = await Gen5NativeReturnSmokeTests.RunIsolatedWorker(typeof(BlockedWindowExecutionTests), method, report);
+                var result = await Gen5NativeReturnSmokeTests.RunIsolatedWorker(tests, method, report);
                 Assert.True(result.Completed, result.Output);
                 Assert.True(result.ExitCode == 0, result.Output);
                 var outcome = File.ReadAllText(report);

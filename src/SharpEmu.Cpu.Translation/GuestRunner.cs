@@ -7,7 +7,7 @@ using Iced.Intel;
 namespace SharpEmu.Cpu.Translation;
 
 /// <summary>Runs one guest thread's code through the translator. Not safe for use by two threads at once.</summary>
-public sealed unsafe class GuestRunner : IDisposable
+public sealed unsafe partial class GuestRunner : IDisposable
 {
     private readonly GuestCode _code;
     private readonly ReturnStack _returns;
@@ -87,6 +87,14 @@ public sealed unsafe class GuestRunner : IDisposable
     public GuestExit Run()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        _isRunning = true;
+        var exit = RunToExit();
+        _isRunning = false;
+        return exit;
+    }
+
+    private GuestExit RunToExit()
+    {
         if (_code.IsStop(_state->Rip))
         {
             return GuestExit.StopAddress;
@@ -123,7 +131,7 @@ public sealed unsafe class GuestRunner : IDisposable
             {
                 case GuestExit.NeedsTranslation:
                     continue;
-                case GuestExit.Requested when Interlocked.CompareExchange(ref _state->ExitRequested, 0, GuestState.LeaveRegion) == GuestState.LeaveRegion:
+                case GuestExit.Requested when TakeOwnRequests():
                     continue;
                 case GuestExit.Stale:
                     _state->Rip = _code.GuestAddressOf((nint)_state->Rip);
@@ -190,7 +198,7 @@ public sealed unsafe class GuestRunner : IDisposable
         {
             if (hasNewer)
             {
-                Interlocked.CompareExchange(ref _state->ExitRequested, GuestState.LeaveRegion, 0);
+                Interlocked.Or(ref _state->ExitRequested, GuestState.LeaveRegion);
             }
 
             fault->Pc = (ulong)detour;
@@ -303,14 +311,20 @@ public sealed unsafe class GuestRunner : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        // Not under a request of another thread.
+        lock (_captureGate)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
         }
 
-        _disposed = true;
         _returns.Dispose();
         _self.Free();
         NativeMemory.AlignedFree(_state);
+        NativeMemory.AlignedFree(_captured);
     }
 }

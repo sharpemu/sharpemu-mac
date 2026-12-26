@@ -8,6 +8,7 @@ using SharpEmu.Core.Loader;
 using SharpEmu.Cpu.Translation;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GuestMemory;
+using SharpEmu.HLE.Host;
 
 namespace SharpEmu.Core.Cpu.Native;
 
@@ -59,14 +60,14 @@ public sealed unsafe partial class DirectExecutionBackend
     /// <summary>The session's translated code, or null where the CPU runs guest code itself.</summary>
     internal GuestTranslation? Translation => _translation;
 
-    private static bool TranslatesGuestCode =>
+    internal static bool TranslatesGuestCode =>
         (ExecutionPlatform.Capabilities & DirectExecutionCapabilities.TranslatedGuestCode) != 0;
 
     /// <summary>
     /// Whether x86-64 code that the emulator emits and the guest calls runs in this process: import stubs that need
     /// nothing of the host but memory are translated like any other code.
     /// </summary>
-    private static bool RunsEmittedGuestCode =>
+    internal static bool RunsEmittedGuestCode =>
         RuntimeInformation.ProcessArchitecture == Architecture.X64 || TranslatesGuestCode;
 
     /// <summary>
@@ -176,10 +177,13 @@ public sealed unsafe partial class DirectExecutionBackend
     internal ulong RunTranslated(GuestTranslation translation, CpuContext context, ulong entryPoint, ulong stackPointer)
     {
         var runner = translation.Rent();
+        var thread = TranslatedThread.Current;
+        var outerRunner = thread.Runner;
         try
         {
             var state = runner.State;
             LoadContext(state, context);
+            thread.Runner = runner;
             runner.BeginThread();
             state->Gpr[GuestRsp] = stackPointer;
             state->Rip = entryPoint;
@@ -193,13 +197,16 @@ public sealed unsafe partial class DirectExecutionBackend
                     case GuestExit.StopAddress when translation.TryGetImport(state->Rip, out var importIndex):
                         CallImport(runner, importIndex);
                         break;
+                    case GuestExit.StopAddress when GuestTranslation.TryGetRoutine(state->Rip, out var routine):
+                        CallRoutine(runner, routine);
+                        break;
                     case GuestExit.System when ConsoleCpu.TryExecute(state, runner.Instruction):
                         break;
                     case GuestExit.Spinning:
                         SpinNapRuntime.NapTranslated(runner);
                         break;
                     case GuestExit.Requested:
-                        state->ExitRequested = 0;
+                        Interlocked.And(ref state->ExitRequested, ~GuestState.Leave);
                         break;
                     default:
                         RecoverTranslated(runner, exit);
@@ -209,8 +216,41 @@ public sealed unsafe partial class DirectExecutionBackend
         }
         finally
         {
+            thread.Runner = outerRunner;
             translation.Return(runner);
         }
+    }
+
+    /// <summary>A host routine that emitted x86-64 code calls, with the Win64 calling convention.</summary>
+    private void CallRoutine(GuestRunner runner, HostRuntimeFunction routine)
+    {
+        var state = runner.State;
+        ulong back;
+        if (!runner.TryRead(state->Gpr[GuestRsp], new Span<byte>(&back, sizeof(ulong))))
+        {
+            // Once this is resolved the guest is still at the routine.
+            RecoverTranslated(runner, GuestExit.MemoryFault);
+            return;
+        }
+
+        switch (routine)
+        {
+            case HostRuntimeFunction.SwitchToThread:
+                state->Gpr[0] = Thread.Yield() ? 1ul : 0;
+                break;
+            case HostRuntimeFunction.GetCurrentThreadId:
+                state->Gpr[0] = GetCurrentThreadId();
+                break;
+            case HostRuntimeFunction.SleepHundredNanoseconds:
+                const ulong unitsPerMicrosecond = 10;
+                HostPreciseClock.SleepMicroseconds((long)(state->Gpr[1] / unitsPerMicrosecond));
+                break;
+            default:
+                throw new InvalidOperationException($"Translated code cannot call {routine}.");
+        }
+
+        state->Gpr[GuestRsp] += sizeof(ulong);
+        state->Rip = back;
     }
 
     private static void LoadContext(GuestState* state, CpuContext context)
@@ -230,7 +270,6 @@ public sealed unsafe partial class DirectExecutionBackend
         state->GsBase = HostThread.SlotBase;
         state->Mxcsr = context.Mxcsr;
         state->X87 = X87State.Initial with { Control = context.FpuControlWord };
-        state->ExitRequested = 0;
     }
 
     /// <summary>
