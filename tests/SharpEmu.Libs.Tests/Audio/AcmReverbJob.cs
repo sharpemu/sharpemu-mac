@@ -74,6 +74,8 @@ internal sealed class AcmArrayMemory : ICpuMemory
 
     public int Compares { get; private set; }
 
+    public long ComparedBytes { get; private set; }
+
     public bool TryCompare(ulong virtualAddress, ReadOnlySpan<byte> expected, out bool equal)
     {
         equal = false;
@@ -83,6 +85,7 @@ internal sealed class AcmArrayMemory : ICpuMemory
         }
 
         Compares++;
+        ComparedBytes += expected.Length;
         equal = XorCompare
             ? SharpEmu.Core.Memory.GuestBytesCompare.Equal(Storage.AsSpan(offset, expected.Length), expected)
             : Storage.AsSpan(offset, expected.Length).SequenceEqual(expected);

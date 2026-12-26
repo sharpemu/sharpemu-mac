@@ -38,8 +38,14 @@ public static class AcmExports
         ZeroFft: !string.Equals(
             Environment.GetEnvironmentVariable("SHARPEMU_ACM_REVERB_ZERO_FFT"), "0", StringComparison.Ordinal));
 
-    /// <summary>The optional exact shortcuts of the optimised reverb (each has an off-switch).</summary>
-    internal readonly record struct ReverbPaths(bool SharedMix, bool ZeroFft);
+    /// <summary>
+    /// The optional exact shortcuts of the optimised reverb (each has an off-switch), and over how many jobs the check of
+    /// its cached spectra is spread (<see cref="AcmSpectrumCache.StillHolds"/>; 1 is exact).
+    /// </summary>
+    internal readonly record struct ReverbPaths(bool SharedMix, bool ZeroFft, int CheckBlocks = 1);
+
+    private static ReverbPaths CurrentReverbPaths =>
+        DefaultReverbPaths with { CheckBlocks = LiveSwitches.AcmReverbCheckBlocks.Value };
 
     private static readonly bool TraceEnabled = string.Equals(
         Environment.GetEnvironmentVariable("SHARPEMU_LOG_ACM"), "1", StringComparison.Ordinal);
@@ -57,7 +63,7 @@ public static class AcmExports
     private static readonly ConcurrentDictionary<(uint Points, uint Input, uint Output, uint Flag), byte> ReportedFftForms = new();
 
     private static readonly AcmReverbBatches ReverbBatches = new(static (ctx, request) =>
-        RunReverb(ctx, request, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null, DefaultReverbPaths));
+        RunReverb(ctx, request, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null, CurrentReverbPaths));
 
     [SysAbiExport(
         Nid = "ZIXln2K3XMk",
@@ -279,7 +285,7 @@ public static class AcmExports
         if (result == OrbisGen2Result.ORBIS_GEN2_OK && !ReverbBatches.TryStage(buffer + built, request!))
         {
             ReverbBatches.CompleteBefore(ctx, request!);
-            result = RunReverb(ctx, request!, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null, DefaultReverbPaths);
+            result = RunReverb(ctx, request!, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null, CurrentReverbPaths);
         }
 
         return result != OrbisGen2Result.ORBIS_GEN2_OK
@@ -296,7 +302,7 @@ public static class AcmExports
     /// or the reference.
     /// </summary>
     internal static int ConvReverbSharedInput(CpuContext ctx, bool fast, AcmSpectrumCache? cache) =>
-        ConvReverbSharedInput(ctx, fast, cache, DefaultReverbPaths);
+        ConvReverbSharedInput(ctx, fast, cache, CurrentReverbPaths);
 
     internal static int ConvReverbSharedInput(CpuContext ctx, bool fast, AcmSpectrumCache? cache, ReverbPaths paths)
     {
@@ -449,6 +455,8 @@ public static class AcmExports
             {
                 return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
             }
+
+            AcmSpectrumCache.Shared.Rewritten(to[block], spectrumBytes);
         }
 
         AcmReverbStats.TransformedFilter((int)blocks);
@@ -606,7 +614,8 @@ public static class AcmExports
                 scratch.HistoryEntries[channel] = entry;
                 // Only the partitions some filter mixes are read, and not the newest, which this job writes.
                 if (!cache!.RefreshRing(
-                        ctx.Memory, entry, historyLayout, (int)((newestBlock + 1) % partitions), mixedBlocks - 1, out var hit))
+                        ctx.Memory, entry, historyLayout, (int)((newestBlock + 1) % partitions), mixedBlocks - 1, out var hit,
+                        paths.CheckBlocks))
                 {
                     return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
                 }
@@ -621,6 +630,7 @@ public static class AcmExports
                 if (!ctx.Memory.TryWrite(historyBase + (ulong)newestOffset, newest))
                 {
                     // The next job's compare finds the guest bytes differ and reads them again.
+                    entry.Known[(int)newestBlock] = false;
                     return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
                 }
 
@@ -693,7 +703,7 @@ public static class AcmExports
                 .AsSpan(0, partitionsToMix * sizeof(uint));
             var job = new OutputJob(
                 impulseAddress, impulsePartitions, impulseChannels, impulseFormat, impulseEntries, tails, outputs,
-                outputChannels, partitionsToMix, gain);
+                outputChannels, partitionsToMix, gain, paths.CheckBlocks);
             if (paths.SharedMix && cache is not null && channels == 1 && outputChannels > 1 &&
                 scratch.HistoryEntries[0] is { } sharedRing)
             {
@@ -945,7 +955,8 @@ public static class AcmExports
         ulong Outputs,
         uint OutputChannels,
         int PartitionsToMix,
-        float Gain);
+        float Gain,
+        int CheckBlocks);
 
     /// <summary>What <see cref="ReadChannel"/> read for one output channel.</summary>
     private struct ChannelPlan
@@ -1041,7 +1052,7 @@ public static class AcmExports
         if (filterEntry is not null)
         {
             scratch.Held.Add(filterEntry);
-            if (!cache!.Refresh(ctx.Memory, filterEntry, partitionBytes, out var filterHit))
+            if (!cache!.Refresh(ctx.Memory, filterEntry, partitionBytes, out var filterHit, job.CheckBlocks))
             {
                 return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
             }

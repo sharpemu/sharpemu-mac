@@ -452,6 +452,12 @@ public static class LiveSwitches
         ParseFlagEnvironment("SHARPEMU_APR_MAPPING_ORDER", Environment.GetEnvironmentVariable("SHARPEMU_APR_MAPPING_ORDER")),
         ParseFlag, static value => value != 0 ? "1" : "0"));
 
+    // Over how many reverb jobs the check of a cached filter or history ring against the guest's bytes is spread
+    // (AcmSpectrumCache.StillHolds); 1 compares every byte the job uses, each time.
+    public static readonly LiveSwitch AcmReverbCheckBlocks = Add(new LiveSwitch("SHARPEMU_ACM_REVERB_CHECK_BLOCKS", LiveOwner.Immediate, "1..32",
+        ParseAcmCheckBlocksEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_ACM_REVERB_CHECK_BLOCKS")),
+        ParseAcmCheckBlocks, static value => value.ToString(CultureInfo.InvariantCulture)));
+
     /// <summary>The delay probe's sites (<see cref="DiagDelay"/>), named delay.&lt;site&gt;; values in microseconds.</summary>
     public static readonly LiveSwitch[] Delays = CreateDelays();
 
@@ -510,6 +516,13 @@ public static class LiveSwitches
 
     private static int? ParseOverlayHz(string text) =>
         int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value is >= 1 and <= 60 ? value : null;
+
+    internal static int ParseAcmCheckBlocksEnvironment(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? 1
+        : ParseAcmCheckBlocks(value.Trim()) ?? throw new InvalidOperationException($"SHARPEMU_ACM_REVERB_CHECK_BLOCKS={value} is not 1 to 32.");
+
+    private static int? ParseAcmCheckBlocks(string text) =>
+        int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value is >= 1 and <= 32 ? value : null;
 
     /// <summary>The start value of a limit in whole numbers: <paramref name="unset"/> when unset or not 1 to 100000.</summary>
     internal static int ParseBarEnvironment(string? value, int unset) => ParseBar(value?.Trim() ?? string.Empty) ?? unset;
