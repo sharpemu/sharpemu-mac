@@ -648,7 +648,7 @@ internal sealed class CompiledDeviceAddressRanges
                 Expression.Assign(_known, Expression.Field(_state, nameof(State.Known))),
                 Expression.Switch(typeof(void), _root, Fail(), null, cases),
                 Expression.Label(_return, Expression.Constant(false)));
-            return Expression.Lambda<Func<State, int, bool>>(body, _state, _root).Compile();
+            return GeneratedMethodMemory.CompileAndRelease(Expression.Lambda<Func<State, int, bool>>(body, _state, _root).Compile());
         }
 
         internal Func<State, int, bool> CompilePartitioned(List<(int Root, ScalarValue Value)> roots, out int partitions)

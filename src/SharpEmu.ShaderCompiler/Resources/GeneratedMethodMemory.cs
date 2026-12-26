@@ -38,5 +38,18 @@ internal static class GeneratedMethodMemory
         Code!.SetValue(resolver, null);
     }
 
+    /// <summary>Compiles what <c>Expression.Compile</c> made, which would otherwise wait for the first call, and releases it.</summary>
+    public static T CompileAndRelease<T>(T function)
+        where T : Delegate
+    {
+        System.Runtime.CompilerServices.RuntimeHelpers.PrepareDelegate(function);
+        if (function.Method is DynamicMethod method)
+        {
+            Release(method);
+        }
+
+        return function;
+    }
+
     private static FieldInfo? Field(Type? type, string name) => type?.GetField(name, Fields) is { FieldType.IsValueType: false } field ? field : null;
 }

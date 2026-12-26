@@ -124,10 +124,18 @@ public sealed partial class ShaderResourcePlan
         get
         {
             if (Volatile.Read(ref _compiledEvaluatorState) == 2) return _compiledEvaluator;
-            if (Interlocked.CompareExchange(ref _compiledEvaluatorState, 1, 0) == 0) CompiledResourceEvaluator.Enqueue(this);
+            // Counted without a lock: a use lost to another thread's only puts the compile off by one.
+            if (Volatile.Read(ref _compiledEvaluatorState) == 0 && ++_evaluatorUses >= CompiledResourceEvaluator.UsesBeforeCompile &&
+                Interlocked.CompareExchange(ref _compiledEvaluatorState, 1, 0) == 0)
+            {
+                CompiledResourceEvaluator.Enqueue(this);
+            }
+
             return null;
         }
     }
+
+    private int _evaluatorUses;
 
     internal CompiledResourceEvaluator? CompileEvaluatorNow()
     {

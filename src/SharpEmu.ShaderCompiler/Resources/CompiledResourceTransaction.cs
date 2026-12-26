@@ -246,8 +246,8 @@ internal sealed class CompiledResourceTransaction
             descriptors.Add(Expression.Label(done, Expression.Constant(true)));
             ResourcePlanBuildCounters.RecordTransaction();
             return new CompiledResourceTransaction(
-                Expression.Lambda<Func<ResourceRuntimeInputs, List<DescriptorWords>, uint[], bool>>(
-                    Expression.Block(locals, descriptors), input, descriptorOutput, output).Compile(),
+                GeneratedMethodMemory.CompileAndRelease(Expression.Lambda<Func<ResourceRuntimeInputs, List<DescriptorWords>, uint[], bool>>(
+                    Expression.Block(locals, descriptors), input, descriptorOutput, output).Compile()),
                 tableOnly ? [] : plan.MaterializationSources.Select(index => plan.DescriptorSources[(int)index].Dwords.Length).ToArray(),
                 plan.TableReads.Count, plan.CleanFlatSlots.Any(value => value != 0), tableOnly);
         }

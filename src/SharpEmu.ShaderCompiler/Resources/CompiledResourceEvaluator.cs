@@ -47,6 +47,13 @@ internal sealed class CompiledResourceEvaluator
     private static readonly SemaphoreSlim PendingSignal = new(0);
     private static int _compilerStarted;
 
+    /// <summary>
+    /// How often a plan is evaluated before its evaluator is compiled. Compiling one takes the JIT around 100 ms and saves some
+    /// 10 us an evaluation, and until then the plan is interpreted, so a plan of a few frames never pays it back. In a large
+    /// game new plans kept one core at it all the time (870 ms of every second), and their methods were 5 % of the heap.
+    /// </summary>
+    internal const int UsesBeforeCompile = 256;
+
     internal static void Enqueue(ShaderResourcePlan plan)
     {
         Pending.Enqueue(plan);
@@ -60,13 +67,10 @@ internal sealed class CompiledResourceEvaluator
 
     private static void CompilePending()
     {
-        // A guest waiting on its first draw is waiting on this queue, so the
-        // thread is not background work — but it has no frame deadline and must
-        // not compete with the presenter, hence UserInitiated rather than
-        // UserInteractive. (The BelowNormal Thread.Priority set at construction
-        // is a no-op on Unix hosts; this is what actually classifies the thread.)
+        // Nobody waits for it: a plan is interpreted until its evaluator is there. (The BelowNormal Thread.Priority set at
+        // construction is a no-op on Unix hosts; this is what classifies the thread.)
         SharpEmu.HLE.Host.HostThreadQualityOfService.TryApplyToCurrentThread(
-            SharpEmu.HLE.Host.HostThreadQos.UserInitiated);
+            SharpEmu.HLE.Host.HostThreadQos.Utility);
         while (true)
         {
             PendingSignal.Wait();

@@ -34,6 +34,22 @@ public sealed class GeneratedMethodMemoryTests
         Assert.Equal(7, cleanups[0]);
     }
 
+    [Fact]
+    public void AnExpressionsMethodIsReleasedAndStillRuns()
+    {
+        var value = System.Linq.Expressions.Expression.Parameter(typeof(int));
+        var function = GeneratedMethodMemory.CompileAndRelease(System.Linq.Expressions.Expression.Lambda<Func<int, string>>(
+            System.Linq.Expressions.Expression.Call(value, nameof(int.ToString), null,
+                System.Linq.Expressions.Expression.Constant(System.Globalization.CultureInfo.InvariantCulture)), value).Compile());
+
+        // The method of the delegate is the one whose generator is gone: another update of the runtime to notice here.
+        var method = Assert.IsAssignableFrom<DynamicMethod>(function.Method);
+        var generator = typeof(DynamicMethod).GetField("_ilGenerator", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.Null(generator!.GetValue(method));
+        GC.Collect();
+        Assert.Equal("42", function(42));
+    }
+
     private delegate int Sum(int count, int[] cleanups);
 
     // int Sum(count, cleanups) { try { count < 0: 1 / 0; count == 0: 0; else count + Sum(count - 1) } finally { cleanups[0]++ } }
