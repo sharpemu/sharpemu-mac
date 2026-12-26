@@ -600,6 +600,8 @@ internal sealed class DispatchChain : IGuardedArguments
     // indirect step: their step (StepOutputs) names what each reads of its own outputs, so where one of them reads an image
     // the row writes, all of them do. A renderer that lights its tiles by class runs a program per class like that, each
     // reading back what it adds to, and with one that only writes, or only reads, the step is another and the order stays.
+    // Not for two dispatches of one program: a program that runs again over the images it reads and writes is a pass that needs
+    // the one before (the levels of a mip chain, a filter that reads the texels around its own), not another class.
     private bool ImagesReadAndWritten()
     {
         if (!_recordIsStep || LiveSwitches.OverlapStepInPlace.Value == 0)
@@ -607,8 +609,8 @@ internal sealed class DispatchChain : IGuardedArguments
             return _groupImageWritten.Meets(_recordImageRead) || _groupImageRead.Meets(_recordImageWritten);
         }
 
-        return _groupImageWritten.MeetsOtherTag(_recordImageRead, _recordOutputs) ||
-            _groupImageRead.MeetsOtherTag(_recordImageWritten, _recordOutputs);
+        return _groupImageWritten.MeetsOtherTagOrOwnProgram(_recordImageRead, _recordOutputs, _recordProgram) ||
+            _groupImageRead.MeetsOtherTagOrOwnProgram(_recordImageWritten, _recordOutputs, _recordProgram);
     }
 
     // SHARPEMU_DISPATCH_OVERLAP_SAME_PROGRAM (live, on by default): whether this dispatch only repeats what the group runs. What
