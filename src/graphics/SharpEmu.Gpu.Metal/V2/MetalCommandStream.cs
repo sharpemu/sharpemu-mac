@@ -4584,6 +4584,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             presented = FlipFrameForPresenter(texture, gpuQueued, out copied);
         }
 
+        // The frame between the last flip and this one, in the same command buffer (MetalRenderHost.FrameInterpolation.cs).
+        var generated = FrameInterpolation && _flipTarget is not null && texture != 0 ? InterpolateFlip(image, presented, copied) : 0;
+
         // The serial of the command buffer holding the copy: the presenter promotes the frame
         // only once it completed, so it never samples a copy still being written.
         var serial = SubmissionSerial;
@@ -4617,7 +4620,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             Math.Max(displayBuffer.Height, 1),
             requestId,
             serial,
-            VideoOutBackendServices.IsHdrPixelFormat(displayBuffer.PixelFormat));
+            VideoOutBackendServices.IsHdrPixelFormat(displayBuffer.PixelFormat),
+            generated);
         if (MetalV2Diagnostics.FlipAhead)
         {
             // Only GPU flips are published ahead; a CPU flip counts as live, as before the snapshot.
@@ -4683,6 +4687,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
 
         view = view with { Mapping = PresentSwizzle(request.Description.Bgra16, image.Description.Bgra16) };
+        image.FlipView = view;
         return _imageCache.AcquirePresentationView(imageIdentifier, in view);
     }
 
@@ -4969,8 +4974,9 @@ internal interface IMetalFlipTarget
     bool HasFlipSlot(int reserved);
 
     // The texture is presented once the submission serial completes; the presenter
-    // retains it until the frame it belongs to has been shown.
-    void PublishGuestFrame(nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr);
+    // retains it until the frame it belongs to has been shown. <paramref name="generated"/> is the frame halfway
+    // between the previous flip's and this one, shown first, or zero (SHARPEMU_FRAME_INTERPOLATION).
+    void PublishGuestFrame(nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr, nint generated = 0);
 }
 
 /// <summary>When a clock label's value is sampled (see MetalRenderHost.ClockSampling).</summary>

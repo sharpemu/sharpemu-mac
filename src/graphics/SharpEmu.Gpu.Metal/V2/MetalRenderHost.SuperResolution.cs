@@ -229,6 +229,8 @@ internal sealed partial class MetalRenderHost
             output.Image.NoteContentChanged();
         }
 
+        NoteUpscaleForInterpolation(dispatch, output.Identifier, output.Image);
+
         if (dump is not null && capture is { } finished)
         {
             if (path != MetalSuperResolutionPath.None)
@@ -299,7 +301,10 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        service.NoteFlipWithoutDispatch();
+        if (service.NoteFlipWithoutDispatch())
+        {
+            ReleaseInterpolation();
+        }
     }
 
     // The PERF line's pssr field, only once a dispatch has been seen.
@@ -312,11 +317,12 @@ internal sealed partial class MetalRenderHost
         }
 
         _superResolutionReported = dispatches;
-        return $" pssr=[dispatches={dispatches} skipped={SuperResolutionRefusals} {_superResolution?.Report()}]";
+        return $" pssr=[dispatches={dispatches} skipped={SuperResolutionRefusals} {_superResolution?.Report()}]" + TakeInterpolationReport();
     }
 
     private void DisposeSuperResolution()
     {
+        DisposeInterpolation();
         _superResolution?.Dispose();
         _superResolution = null;
     }

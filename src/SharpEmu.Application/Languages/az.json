@@ -130,6 +130,8 @@
   "Options.Console.Model.Desc": "PS5 hər oyunu standart konsolda olduğu kimi işə salır. PS5 Pro oyunlara PS5 Pro olduğunu bildirir, dəstəkləyən oyunlar PSSR kimi Pro funksiyalarını yandırır. Növbəti oyun açılışından tətbiq olunur.",
   "Options.Console.Model.Ps5": "PS5",
   "Options.Console.Model.Ps5Pro": "PS5 Pro",
+  "Options.Pssr.Interpolation.Label": "Kadr interpolyasiyası",
+  "Options.Pssr.Interpolation.Desc": "MetalFX oyunun hər iki kadrı arasında hesablanmış kadr göstərir. Hərəkət daha axıcı görünür, lakin hər həqiqi kadr yarım kadr gec gəlir. Yalnız oyun miqyaslananda və oyundan daha sürətli yenilənən ekranda işləyir. Oyunun növbəti işə salınmasından etibarən tətbiq olunur.",
   "Options.Pssr.Quality.Label": "Keyfiyyət (PS5 rejimi)",
   "Options.Pssr.Quality.Desc": "Keyfiyyət ekran çözünürlüğünün üçdə ikisində çəkir və videokartı daha az yükləyir. DLAA tam çözünürlükdə çəkir və ən yaxşı görüntünü verir. Oyunun növbəti başladılmasında tətbiq olunur.",
   "Options.Pssr.Quality.Desc.Mac": "Keyfiyyət ekran çözünürlüğünün üçdə ikisində çəkir və videokartı daha az yükləyir. Tam çözünürlük MetalFX-dən yalnız kənarları hamarlamaq üçün istifadə edir və ən yaxşı görüntünü verir. Oyunun növbəti başladılmasında tətbiq olunur.",

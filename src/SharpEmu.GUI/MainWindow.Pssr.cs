@@ -61,6 +61,11 @@ public partial class MainWindow
             UpdatePssrQualityNotice();
             ScheduleSettingsSave();
         };
+        FrameInterpolationToggle.IsCheckedChanged += (_, _) =>
+        {
+            _settings.FrameInterpolation = FrameInterpolationToggle.IsChecked == true;
+            ScheduleSettingsSave();
+        };
         DlssInstallButton.Click += async (_, _) => await InstallUpscalerAsync(SuperResolutionBackend.Dlss);
         StreamlineDownloadButton.Click += (_, _) => OpenWebPage(DlssRuntimeFiles.StreamlineReleasesUrl);
         DlssFolderButton.Click += (_, _) => OpenFolder(DlssDirectory());
@@ -88,6 +93,7 @@ public partial class MainWindow
         DlssInstallButton.IsVisible = FsrInstallButton.IsVisible = XessInstallButton.IsVisible = UpscalerInstaller.IsSupported;
         // macOS has MetalFX, built into the OS: no DLSS/FSR/XeSS runtimes to find, download or install.
         var vendorRuntimes = !OperatingSystem.IsMacOS();
+        FrameInterpolationRow.IsVisible = OperatingSystem.IsMacOS();
         PssrDlssHeader.IsVisible = PssrDlssGroup.IsVisible = vendorRuntimes;
         PssrFsrHeader.IsVisible = PssrFsrGroup.IsVisible = vendorRuntimes;
         PssrXessHeader.IsVisible = PssrXessGroup.IsVisible = vendorRuntimes;
@@ -112,6 +118,7 @@ public partial class MainWindow
         PssrUpscalerBox.SelectedIndex = ChoiceIndex(
             PssrUpscalerChoices.Effective(_settings.PssrUpscaler, OperatingSystem.IsMacOS()),
             _pssrUpscalerChoices.Select(choice => choice.Value).ToArray());
+        FrameInterpolationToggle.IsChecked = _settings.FrameInterpolation;
         PssrQualityBox.SelectedIndex = ChoiceIndex(_settings.PssrQuality, _pssrQualityChoices.Select(choice => choice.Value).ToArray());
         UpdateDlssFilesStatus();
         UpdateFsrFilesStatus();

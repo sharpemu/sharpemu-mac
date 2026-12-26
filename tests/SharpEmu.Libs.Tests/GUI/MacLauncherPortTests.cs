@@ -70,6 +70,18 @@ public sealed class MacLauncherPortTests
     }
 
     [Theory]
+    [InlineData(true, true, "1")]
+    [InlineData(false, true, null)]
+    [InlineData(true, false, null)] // a file saved on a Mac: only the Metal backend has the frame interpolator
+    public void FrameInterpolationReachesTheChildEnvironmentOnMacOSOnly(bool saved, bool macOS, string? expected)
+    {
+        var variables = EmulatorLaunchVariables.Build(new ApplicationSettings { FrameInterpolation = saved }, macOS);
+        Assert.Equal(expected, variables[SuperResolutionSettings.FrameInterpolationVariable]);
+        Assert.False(new ApplicationSettings().FrameInterpolation);
+        Assert.True(ApplicationSettings.NormalizeFromJson("{\"FrameInterpolation\":true}").FrameInterpolation);
+    }
+
+    [Theory]
     [InlineData("Off", null, null)]
     [InlineData("Quality", "quality", SuperResolutionQuality.Quality)]
     [InlineData("dlaa", "dlaa", SuperResolutionQuality.Dlaa)]

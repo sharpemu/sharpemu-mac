@@ -353,6 +353,9 @@ internal sealed class MetalSuperResolution : IDisposable
     // The temporal scaler in use (tests read its properties back).
     internal nint TemporalScaler => _temporal?.Scaler.Handle ?? 0;
 
+    /// <summary>What the last dispatch leaves for the frame interpolator; null unless it took the temporal path.</summary>
+    internal MetalInterpolationInputs? LastTemporal { get; private set; }
+
     // Whether resources are held (released after IdleFramesBeforeRelease flips without a dispatch).
     public bool HoldsResources => _temporal is not null || _spatial is not null;
 
@@ -460,6 +463,7 @@ internal sealed class MetalSuperResolution : IDisposable
         MetalCommandBuffer commandBuffer, MetalSuperResolutionFrame frame, Action<MetalEncoder>? encoderStarted = null, Action<MetalEncoder>? encoderEnding = null)
     {
         Volatile.Write(ref _idleFrames, 0);
+        LastTemporal = null;
         var (path, reason) = Choose(frame, _backend, _temporalSupported, _spatialSupported, _scaleRange);
         if (path == MetalSuperResolutionPath.Temporal && !TryEncodeTemporal(commandBuffer, frame, encoderStarted, encoderEnding))
         {
@@ -694,6 +698,9 @@ internal sealed class MetalSuperResolution : IDisposable
         state.Fresh = false;
         state.Scaler.Encode(commandBuffer, [state.Color, state.Depth, state.Motion, state.Output, state.Exposure, state.Reactive]);
         CopyOut(commandBuffer, state.Output, frame, started, ending);
+        LastTemporal = new MetalInterpolationInputs(
+            state.Depth, state.Motion, state.Key.InputWidth, state.Key.InputHeight, frame.RenderWidth, frame.RenderHeight,
+            frame.OutputWidth, frame.OutputHeight, jitter, new Vector2(motionScaleX, motionScaleY), frame.DepthReversed, reset);
         return true;
     }
 
@@ -911,7 +918,7 @@ internal sealed class MetalSuperResolution : IDisposable
 
     private MetalSuperResolutionKernels Kernels() => _kernels ??= new MetalSuperResolutionKernels(_device);
 
-    private static MetalEncoder OpenCompute(MetalCommandBuffer commandBuffer, Action<MetalEncoder>? started)
+    internal static MetalEncoder OpenCompute(MetalCommandBuffer commandBuffer, Action<MetalEncoder>? started)
     {
         var encoder = commandBuffer.ComputeEncoder();
         if (encoder.IsNull)
@@ -923,22 +930,24 @@ internal sealed class MetalSuperResolution : IDisposable
         return encoder;
     }
 
-    private static void CloseCompute(MetalEncoder encoder, Action<MetalEncoder>? ending)
+    internal static void CloseCompute(MetalEncoder encoder, Action<MetalEncoder>? ending)
     {
         ending?.Invoke(encoder);
         encoder.EndEncoding();
     }
 
-    private static ulong Usage(nint scaler, nint selector) =>
+    internal static ulong Usage(nint scaler, nint selector) =>
         MetalV2Native.SendValue(scaler, selector) | UsageShaderRead | UsageShaderWrite;
 
-    private nint NewTexture(ulong format, uint width, uint height, ulong usage)
+    private nint NewTexture(ulong format, uint width, uint height, ulong usage) => NewTexture(_device, format, width, height, usage);
+
+    internal static nint NewTexture(nint device, ulong format, uint width, uint height, ulong usage)
     {
         var descriptor = MetalNative.SendTextureDescriptor(
             MetalNative.Class("MTLTextureDescriptor"), SelTextureDescriptor, (nuint)format, width, height, false);
         MetalV2Native.SendVoidValue(descriptor, SelSetUsage, (nuint)(usage | UsageShaderWrite));
         MetalV2Native.SendVoidValue(descriptor, SelSetStorageMode, (nuint)StorageModePrivate);
-        var texture = MetalNative.Send(_device, SelNewTexture, descriptor);
+        var texture = MetalNative.Send(device, SelNewTexture, descriptor);
         return texture != 0
             ? texture
             : throw SharpEmu.Libs.Gpu.Scheduling.GpuFatal.Fatal($"A PSSR scaler texture could not be created: format={format} {width}x{height}.");
@@ -974,6 +983,7 @@ internal sealed class MetalSuperResolution : IDisposable
     // Command buffers retain what they encoded, so the scalers and textures may go while work using them is in flight.
     public void ReleaseResources()
     {
+        LastTemporal = null;
         _temporal?.Release();
         _temporal = null;
         _spatial?.Release();

@@ -703,7 +703,11 @@ public sealed partial class AsyncFlipSceneTests(ITestOutputHelper output) : Scen
             return true;
         }
 
-        public void PublishGuestFrame(nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr)
+        // Per published frame, the one generated in front of it, if any.
+        public List<byte[]?> Generated { get; } = [];
+
+        public void PublishGuestFrame(
+            nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr, nint generated = 0)
         {
             OnPublish?.Invoke();
             if (DelayMilliseconds > 0) Thread.Sleep(DelayMilliseconds);
@@ -722,7 +726,12 @@ public sealed partial class AsyncFlipSceneTests(ITestOutputHelper output) : Scen
                 bytes = ReadTexture(device, texture, width, height);
             }
 
-            lock (_gate) _frames.Add((requestId, bytes));
+            var between = ReadBack && generated != 0 ? ReadTexture(device, generated, width, height) : null;
+            lock (_gate)
+            {
+                _frames.Add((requestId, bytes));
+                Generated.Add(between);
+            }
         }
     }
 

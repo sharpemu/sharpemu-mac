@@ -36,6 +36,12 @@ public static class SuperResolutionSettings
     // (jitter-compensated, else plain scaled) path, whatever SHARPEMU_PSSR_UPSCALER asks for.
     public const string MetalFxVariable = "SHARPEMU_METAL_V2_METALFX";
 
+    // SHARPEMU_FRAME_INTERPOLATION=1: the Metal backend shows a frame made by MetalFX between every two frames of a game
+    // that it upscales. Off by default: it adds half a frame of latency and pictures the game did not draw.
+    public const string FrameInterpolationVariable = "SHARPEMU_FRAME_INTERPOLATION";
+
+    public static bool FrameInterpolationRequested => Environment.GetEnvironmentVariable(FrameInterpolationVariable)?.Trim() == "1";
+
     public static SuperResolutionUpscaler Requested => Parse(Environment.GetEnvironmentVariable(UpscalerVariable));
 
     public static bool MetalFxAllowed => Environment.GetEnvironmentVariable(MetalFxVariable) != "0";

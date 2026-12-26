@@ -108,7 +108,7 @@ public sealed class MetalPostedFlipLeakTests(ITestOutputHelper output) : SceneTe
 
         public bool HasFlipSlot(int reserved) => true;
 
-        public void PublishGuestFrame(nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr)
+        public void PublishGuestFrame(nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr, nint generated = 0)
         {
         }
     }

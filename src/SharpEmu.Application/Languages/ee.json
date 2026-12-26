@@ -197,6 +197,8 @@
   "Options.Console.Model.Desc": "PS5 käivitab iga mängu nagu tavalisel konsoolil. PS5 Pro teatab mängudele PS5 Pro-st, nii lülitavad toetavad mängud sisse Pro-funktsioonid, näiteks PSSR-i. Kehtib järgmisest mängu käivitamisest.",
   "Options.Console.Model.Ps5": "PS5",
   "Options.Console.Model.Ps5Pro": "PS5 Pro",
+  "Options.Pssr.Interpolation.Label": "Kaadrite interpoleerimine",
+  "Options.Pssr.Interpolation.Desc": "MetalFX näitab mängu iga kahe kaadri vahel arvutatud kaadrit. Liikumine paistab sujuvam, kuid iga päris kaader ilmub pool kaadrit hiljem. Töötab ainult siis, kui mängu skaleeritakse, ja ekraanil, mis värskendab kiiremini, kui mäng töötab. Kehtib alates mängu järgmisest käivitamisest.",
   "Options.Pssr.Quality.Label": "Kvaliteet (PS5 režiim)",
   "Options.Pssr.Quality.Desc": "Kvaliteet renderdab kahel kolmandikul ekraani eraldusvõimest ja koormab graafikakaarti vähem. DLAA renderdab täiseraldusvõimega ja näeb parim välja. Rakendub mängu järgmisel käivitamisel.",
   "Options.Pssr.Quality.Desc.Mac": "Kvaliteet renderdab kahel kolmandikul ekraani eraldusvõimest ja koormab graafikakaarti vähem. Täiseraldusvõime kasutab MetalFX-i ainult servade silumiseks ja näeb parim välja. Rakendub mängu järgmisel käivitamisel.",

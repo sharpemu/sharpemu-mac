@@ -237,6 +237,26 @@ straddle two of them). A dispatch that steps down to a basic path is blitted to 
 
 The capture dump (`MetalSuperResolutionCapture.cs`) writes upstream's file layout.
 
+### Frame interpolation
+
+With `SHARPEMU_FRAME_INTERPOLATION=1` a flip that follows a temporal upscale brings a second picture: the frame halfway
+between the previous flip and this one, made by `MTLFXFrameInterpolator` (`MetalFrameInterpolator.cs`). It is encoded at
+the flip (`MetalRenderHost.FrameInterpolation.cs`), after the flip's copy and in the same command buffer, from the two
+finished pictures, the depth and motion vectors the temporal scaler was given, and the camera of the PSSR request (field of
+view and aspect from the projection, near and far plane). Motion vectors are in input pixels from the current position to
+the previous one, as for the scaler (pinned by `MetalFrameInterpolatorTests`). MetalFX keeps a history, so the first frame
+after a cut or a gap is encoded too, but not shown.
+
+When the upscaled image is itself a display buffer, what the game draws on it before the flip is its HUD: the picture is
+copied right after the upscale, and MetalFX interpolates that and puts the HUD of the newer frame on top. Otherwise the
+HUD is part of the picture and is interpolated with it.
+
+The presenter (`MetalV2Presenter.GeneratedFrames.cs`) shows the generated frame when video-out lets the flip reach the
+display, and the flip itself half of the last flip interval later. The guest is told its flip was shown at the first of the
+two, so its frame rate and buffer use do not change. A flip still waiting when the next one is due is dropped, so the
+frames on screen never go back in time. Every reason for a flip without a generated frame is an entry of
+`MetalInterpolationRefusal`, counted in the `interp=[...]` field of the PERF line.
+
 ## Synchronization
 
 Each committed command buffer gets a serial. The serial is signalled on one

@@ -68,7 +68,7 @@ internal static partial class MetalV2Presenter
     // The frame the next present shows: a guest texture plus the serial it needs.
     // Published flips waiting for their submission and their refresh, oldest first.
     private readonly record struct PendingFrame(
-        nint Texture, uint Width, uint Height, ulong RequestId, ulong Serial, bool IsHdr);
+        nint Texture, uint Width, uint Height, ulong RequestId, ulong Serial, bool IsHdr, nint Generated = 0);
 
     private const int MaxPendingFrames = 4;
     private static readonly Queue<PendingFrame> _pendingFrames = new(MaxPendingFrames);
@@ -951,6 +951,8 @@ internal static partial class MetalV2Presenter
             {
                 Interlocked.Increment(ref _adoptionsBlocked);
             }
+
+            ShowHeldFrameIfDueLocked();
         }
     }
 
@@ -968,14 +970,14 @@ internal static partial class MetalV2Presenter
     {
         lock (_frameGate)
         {
-            if (texture == _presentTexture || texture == _encodingTexture)
+            if (texture == _presentTexture || texture == _encodingTexture || texture == _heldFrame?.Texture)
             {
                 return true;
             }
 
             foreach (var frame in _pendingFrames)
             {
-                if (frame.Texture == texture)
+                if (frame.Texture == texture || frame.Generated == texture)
                 {
                     return true;
                 }
@@ -1010,6 +1012,7 @@ internal static partial class MetalV2Presenter
 
             var wakeAt = long.MaxValue;
             var waitingForGpu = false;
+            var heldUntil = long.MaxValue;
             // This thread has no pool: what the promotion and the event read autorelease is
             // freed at the end of each pass, not held for the life of the thread.
             using (MetalAutoreleasePool.Enter())
@@ -1019,6 +1022,9 @@ internal static partial class MetalV2Presenter
                     while (TryPromotePendingLocked())
                     {
                     }
+
+                    ShowHeldFrameIfDueLocked();
+                    heldUntil = _heldFrame?.DueAt ?? long.MaxValue;
 
                     if (_pendingFrames.TryPeek(out var frame))
                     {
@@ -1035,7 +1041,14 @@ internal static partial class MetalV2Presenter
                 }
             }
 
-            if (waitingForGpu)
+            if (heldUntil < wakeAt &&
+                (!waitingForGpu || heldUntil - System.Diagnostics.Stopwatch.GetTimestamp() <
+                    System.Diagnostics.Stopwatch.Frequency * GpuWaitBackstopMilliseconds / 1000))
+            {
+                // The flip behind a generated frame comes before the next one.
+                SleepUntil(heldUntil);
+            }
+            else if (waitingForGpu)
             {
                 // Every finished command buffer signals the pacer (OnGpuCompleted), so
                 // the wait ends when the GPU does. Without the completion handler the
@@ -1140,16 +1153,7 @@ internal static partial class MetalV2Presenter
         }
 
         _ = _pendingFrames.Dequeue();
-        if (_presentTexture != 0)
-        {
-            MetalNative.SendVoid(_presentTexture, MetalNative.Selector("release"));
-        }
-
-        _presentTexture = frame.Texture;
-        _presentWidth = frame.Width;
-        _presentHeight = frame.Height;
-        _presentIsHdr = frame.IsHdr;
-        Interlocked.Increment(ref _adoptedGuestFrameSequence);
+        ShowPromotedLocked(in frame);
         if (Interlocked.Increment(ref _presentedGuestFrames) == 1 && Interlocked.Exchange(ref _firstGuestFrameNoted, 1) == 0)
         {
             MetalShaderPrewarm.NoteFirstGuestFrame();
@@ -1454,7 +1458,7 @@ internal static partial class MetalV2Presenter
             $"flip_attempts={flips.Attempts} flip_no_buffer={flips.WithoutBuffer} " +
             $"flip_discarded={flips.Discarded} flip_published={flips.Published} " +
             $"flip_refreshed={flips.Refreshed} {DescribeGpuMemory()} {SharpEmu.Libs.VideoOut.GuestFramePacer.TakeReport()}" +
-            (MetalV2Diagnostics.FlipCopies ? " " + MetalFlipCopyPool.TakeReport() : ""));
+            (MetalV2Diagnostics.FlipCopies ? " " + MetalFlipCopyPool.TakeReport() : "") + TakeGeneratedFrameReport());
     }
 
     private static readonly nint SelCurrentAllocatedSize = MetalNative.Selector("currentAllocatedSize");
@@ -1501,14 +1505,20 @@ internal static partial class MetalV2Presenter
             }
         }
 
-        public void PublishGuestFrame(nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr)
+        public void PublishGuestFrame(
+            nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr, nint generated = 0)
         {
             // The presenter owns one retain per queued or presented frame.
             MetalNative.Send(texture, MetalNative.Selector("retain"));
+            if (generated != 0)
+            {
+                MetalNative.Send(generated, MetalNative.Selector("retain"));
+            }
+
             PerfOverlay.SetRenderResolution(width, height);
             lock (_frameGate)
             {
-                _pendingFrames.Enqueue(new PendingFrame(texture, width, height, requestId, serial, isHdr));
+                _pendingFrames.Enqueue(new PendingFrame(texture, width, height, requestId, serial, isHdr, generated));
                 _ = TryPromotePendingLocked();
                 _splashHidden = true;
             }

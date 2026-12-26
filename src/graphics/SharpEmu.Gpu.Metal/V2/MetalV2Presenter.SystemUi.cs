@@ -592,11 +592,11 @@ internal static partial class MetalV2Presenter
     }
 
     /// <summary>Tests: a guest frame published as the GPU worker publishes one (the presenter takes the reference).</summary>
-    internal static void PublishGuestFrameForTests(nint texture, uint width, uint height)
+    internal static void PublishGuestFrameForTests(nint texture, uint width, uint height, nint generated = 0)
     {
         lock (_frameGate)
         {
-            _pendingFrames.Enqueue(new PendingFrame(texture, width, height, 0, 0, false));
+            _pendingFrames.Enqueue(new PendingFrame(texture, width, height, 0, 0, false, generated));
             _ = TryPromotePendingLocked();
         }
     }
@@ -634,8 +634,14 @@ internal static partial class MetalV2Presenter
             while (_pendingFrames.TryDequeue(out var frame))
             {
                 MetalNative.SendVoid(frame.Texture, MetalNative.Selector("release"));
+                if (frame.Generated != 0)
+                {
+                    MetalNative.SendVoid(frame.Generated, MetalNative.Selector("release"));
+                }
             }
 
+            DropHeldFrameLocked();
+            _previousPromotion = 0;
             if (_presentTexture != 0)
             {
                 MetalNative.SendVoid(_presentTexture, MetalNative.Selector("release"));
