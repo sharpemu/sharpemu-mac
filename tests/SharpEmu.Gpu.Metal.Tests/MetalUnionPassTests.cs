@@ -147,6 +147,40 @@ public sealed class MetalUnionPassTests(ITestOutputHelper output)
         Assert.Equal(separate.B, merged.B);
     }
 
+    // Metal ends the process when a pipeline blends with a second source and has more than one colour attachment, so such a
+    // draw neither joins a pass that holds more targets nor opens one.
+    [Fact]
+    public void ADrawThatBlendsWithASecondSourceKeepsAPassOfItsOwn()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new MetalPassRig(Device.Value, 1024 * 1024);
+        var host = rig.Host;
+        host.UnionPasses = true;
+        var blended = rig.Pipeline([GpuFormat.R8G8B8A8Unorm], ["1.0f, 1.0f, 1.0f, 0.0f"], -1f, -0.5f, secondSourceAlpha: "1.0f");
+        var both = rig.Pipeline([GpuFormat.R8G8B8A8Unorm, GpuFormat.R8G8B8A8Unorm],
+            ["0.0f, 1.0f, 0.0f, 1.0f", "0.0f, 0.0f, 1.0f, 1.0f"], -0.5f, 0f);
+        var a = rig.MakeTarget(AddressA, GpuFormat.R8G8B8A8Unorm, Width, Height);
+        var b = rig.MakeTarget(AddressB, GpuFormat.R8G8B8A8Unorm, Width, Height);
+        for (var frame = 0; frame < 3; frame++)
+        {
+            var first = host.RenderPassSerial;
+            using (host.BeginPreparation())
+            {
+                rig.Draw(blended, [a]);
+                rig.Draw(both, [a, b]);
+                rig.Draw(blended, [a]);
+                host.EndRendering();
+            }
+
+            Assert.Equal(3L, host.RenderPassSerial - first);
+        }
+
+        host.FlushCommandBuffer();
+        // The second source's alpha covers the pattern; the colour output's own alpha of zero would have left it.
+        AssertQuarters(rig.Read(AddressA, Width * Height * 4), [[0xFF, 0xFF, 0xFF, 0x00], Green, Pattern, Pattern]);
+        AssertQuarters(rig.Read(AddressB, Width * Height * 4), [Pattern, Blue, Pattern, Pattern]);
+    }
+
     private static readonly byte[] Red = [0xFF, 0x00, 0x00, 0xFF];
     private static readonly byte[] Green = [0x00, 0xFF, 0x00, 0xFF];
     private static readonly byte[] Blue = [0x00, 0x00, 0xFF, 0xFF];

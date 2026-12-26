@@ -173,6 +173,11 @@ internal sealed partial class MetalRenderHost
             return RefuseSubsetJoin("coverage");
         }
 
+        if (BlendsWithSecondSource(description.StaticParameters))
+        {
+            return RefuseSubsetJoin("dual-source");
+        }
+
         if (SamplesOpenColorAttachment())
         {
             _subsetJoinsSampled++;
@@ -187,6 +192,7 @@ internal sealed partial class MetalRenderHost
             return RefuseSubsetJoin("copies");
         }
 
+        // Its second output is unused when the blend does not read it, but still belongs to attachment zero.
         if (remapsOutputs && !PixelOutputsMovable(description.PixelProgram))
         {
             return RefuseSubsetJoin("dual-source");
@@ -214,6 +220,17 @@ internal sealed partial class MetalRenderHost
     // moved to another attachment of the pass, its coverage would come from an output it does not have.
     internal static bool MovesCoverageSource(PipelineStaticParameters parameters, uint placement) =>
         parameters.AlphaToCoverageEnable && (placement & 0xF) != 1;
+
+    // Metal blends with a second source only in a pass of one colour attachment. A pipeline that breaks this does not
+    // fail to compile: the framework's own assertion ends the process.
+    internal static bool BlendsWithSecondSource(PipelineStaticParameters parameters)
+    {
+        static bool Second(byte factor) => factor is >= 15 and <= 18;
+        return parameters.ColorCount != 0 && parameters.GetBlendEnable(0) && !parameters.GetBlendBypass(0) &&
+            (Second(parameters.GetColorSourceBlend(0)) || Second(parameters.GetColorDestinationBlend(0)) ||
+             (parameters.GetSeparateAlphaBlend(0) &&
+              (Second(parameters.GetAlphaSourceBlend(0)) || Second(parameters.GetAlphaDestinationBlend(0)))));
+    }
 
     // The draw's pipeline remade for the open pass's colour formats; null while it compiles (the
     // draw then opens its own pass, as before).

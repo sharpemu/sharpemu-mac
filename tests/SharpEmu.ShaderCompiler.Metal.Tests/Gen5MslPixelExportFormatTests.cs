@@ -175,6 +175,31 @@ public sealed class Gen5MslPixelExportFormatTests(ITestOutputHelper output)
         Assert.Equal([1f, 0.75f, 8f, 5f], texel.Select(BitConverter.UInt32BitsToSingle).ToArray());
     }
 
+    [Fact]
+    public void DualSourceAlphaBlendsWithTheExportsOwnAlphaAfterTheComponentSwap()
+    {
+        // MRT0 exports (2, 3, 4, 0.25) into a target that stores its components in reverse order, so host alpha holds
+        // the export's red. The blend is src * SRC1_ALPHA + dst * 0 (MTLBlendFactorSource1Alpha).
+        uint[] words =
+        [
+            0x7E0002FF, F(2f), 0x7E0202FF, F(3f), 0x7E0402FF, F(4f), 0x7E0602FF, F(0.25f),
+            0xF800180F, 0x03020100,             // exp mrt0 v0, v1, v2, v3 done vm
+            0xBF810000,
+        ];
+        var shader = Compile(words,
+        [
+            new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float, new Gen5ColorComponentMapping(0x1B))
+            {
+                ExportFormat = Gen5ColorExportFormat.Abgr32,
+                DualSourceAlpha = true,
+            },
+        ]);
+        var texel = Render(shader, MetalNative.Rgba32FloatPixelFormat, (17, 0));
+        if (texel is null) return;
+
+        Assert.Equal([0.0625f, 1f, 0.75f, 0.5f], texel.Select(BitConverter.UInt32BitsToSingle).ToArray());
+    }
+
     private static Gen5MslShader Compile(uint[] words, Gen5PixelOutputBinding[] outputs)
     {
         var program = Gen5ComputeFixtures.DecodeOrThrow(new Gen5ComputeFixture("pixel-export-format", words, 0, 0));

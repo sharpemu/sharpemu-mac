@@ -30,7 +30,7 @@ public static class Gen5MslMeshLaunch
     public const uint ParametersByteOffset = 128;
 
     /// <summary>Dwords of the parameters (see <see cref="WriteMeshParameters"/>).</summary>
-    public const int ParameterDwords = 24;
+    public const int ParameterDwords = 26;
 
     /// <summary>Dwords of one observed index range: the index count and the first index.</summary>
     public const int ObservedDwords = 2;
@@ -68,11 +68,57 @@ public static class Gen5MslMeshLaunch
     }
 
     /// <summary>
+    /// The instances of a draw of <paramref name="count"/> vertices or indices that share one subgroup, as the geometry
+    /// engine packs small instances: 1 when an instance needs more than half of a subgroup, or a workgroup of its own.
+    /// A subgroup then holds that many copies of the whole draw, one after the other, and the grid
+    /// <see cref="InstanceGroups"/> rows. The counts keep to <see cref="SubgroupCount"/>'s budget, so what a GS half may
+    /// emit for its input primitives still fits.
+    /// </summary>
+    public static uint InstancesPerSubgroup(Gen5MslMeshInfo mesh, Gen5MslMeshInputTopology input, uint count)
+    {
+        if (mesh.Amplified)
+        {
+            return 1;
+        }
+
+        var primitives = mesh.HasGeometryHalf
+            ? Gen5MslMeshInfo.InputPrimitiveCount(input, count)
+            : count / Math.Max(mesh.VerticesPerPrimitive, 1);
+        var budget = mesh.HasGeometryHalf ? mesh.InputPrimitivesPerSubgroup(input) : mesh.PrimitivesPerSubgroup;
+        if (primitives == 0 || primitives > budget)
+        {
+            return 1;
+        }
+
+        // Every instance of a strip has two vertices more than triangles, so for strips the vertices are the tighter count.
+        return mesh.HasGeometryHalf && input == Gen5MslMeshInputTopology.TriangleStrip
+            ? (budget + 2) / (primitives + 2)
+            : budget / primitives;
+    }
+
+    /// <summary>
+    /// The same for a draw that is one cached meshlet, whose header word <paramref name="counts"/> holds its vertices in the
+    /// low half and its primitives in the high half; 1 when that word is 0, which a draw of several meshlets passes.
+    /// </summary>
+    public static uint InstancesPerMeshlet(Gen5MslMeshInfo mesh, uint counts)
+    {
+        var (vertices, primitives) = (counts & 0xFFFF, counts >> 16);
+        return vertices == 0 || primitives == 0
+            ? 1
+            : Math.Max(Math.Min(mesh.MaxVertices / vertices, mesh.MaxPrimitives / primitives), 1);
+    }
+
+    /// <summary>The grid rows of a draw that puts <paramref name="instancesPerSubgroup"/> instances in a subgroup.</summary>
+    public static uint InstanceGroups(uint instanceCount, uint instancesPerSubgroup) =>
+        (uint)(((ulong)instanceCount + instancesPerSubgroup - 1) / instancesPerSubgroup);
+
+    /// <summary>
     /// Writes the draw-info words of a draw of whole subgroups (no cached meshlets: words
     /// 16-18 stay zero). <paramref name="words"/> is <see cref="Gen5MslMeshInfo.DrawInfoDwordCount"/>
     /// dwords the caller has cleared. <paramref name="indexType"/> is 1 for 16-bit and 2 for
     /// 32-bit indices; a non-indexed draw has no first index, and <paramref name="firstIndex"/> is its first
-    /// vertex, which word 5 (the base vertex) carries.
+    /// vertex, which word 5 (the base vertex) carries. Word 19 is <paramref name="instancesPerSubgroup"/>
+    /// (<see cref="InstancesPerSubgroup"/>), 0 when every instance has subgroups of its own.
     /// </summary>
     public static void FillDrawInfo(
         Gen5MslMeshInfo mesh,
@@ -84,7 +130,8 @@ public static class Gen5MslMeshLaunch
         uint indexType,
         uint firstIndex,
         int baseVertex,
-        uint firstInstance)
+        uint firstInstance,
+        uint instancesPerSubgroup = 1)
     {
         words[0] = VerticesPerSubgroup(mesh);
         words[1] = PrimitivesPerSubgroup(mesh);
@@ -102,6 +149,7 @@ public static class Gen5MslMeshLaunch
         words[13] = (uint)input;
         words[14] = mesh.HasGeometryHalf ? mesh.InputPrimitivesPerSubgroup(input) : 0;
         words[15] = count;
+        words[19] = instancesPerSubgroup > 1 ? instancesPerSubgroup : 0;
     }
 
     // A subgroup of a GS half has the program's whole budget; one without a GS half holds
@@ -120,6 +168,7 @@ public static class Gen5MslMeshLaunch
     /// <paramref name="indexLimit"/> indices of the bound index range, and a first index past it draws nothing. More than
     /// <paramref name="maxInstances"/> instances, more than <paramref name="maxVertices"/> vertices of a draw without
     /// indices, or more than <paramref name="maxThreadgroups"/> threadgroups are not a real draw: the grid is empty.
+    /// <paramref name="packInstances"/> lets small instances share subgroups (<see cref="InstancesPerSubgroup"/>).
     /// The guest's first index is index <paramref name="indexStart"/> of the buffer the program reads.
     /// </summary>
     public static void WriteMeshParameters(
@@ -133,6 +182,7 @@ public static class Gen5MslMeshLaunch
         ulong maxThreadgroups,
         uint maxInstances,
         uint maxVertices,
+        bool packInstances = false,
         uint indexStart = 0)
     {
         parameters[..ParameterDwords].Clear();
@@ -153,23 +203,27 @@ public static class Gen5MslMeshLaunch
         parameters[14] = mesh.Amplified ? 1u : 0u;
         parameters[21] = maxInstances;
         parameters[22] = maxVertices;
-        parameters[23] = indexStart;
+        parameters[23] = packInstances ? 1u : 0u;
+        parameters[25] = indexStart;
     }
 
     /// <summary>
     /// Offers a mesh launch the cached meshlets of <paramref name="indexCount"/> indices from
     /// <paramref name="firstIndex"/> on, which the host expects the record to name. The kernel
     /// launches them when the record names exactly that range (its count clamped to the index
-    /// limit), and whole subgroups when it does not.
+    /// limit), and whole subgroups when it does not. <paramref name="instancesPerMeshlet"/> is
+    /// <see cref="InstancesPerMeshlet"/>, which only a launch that packs instances uses.
     /// </summary>
     public static void WriteMeshlets(
-        Span<uint> parameters, uint indexCount, uint firstIndex, uint meshletCount, uint vertexBase, uint primitiveBase)
+        Span<uint> parameters, uint indexCount, uint firstIndex, uint meshletCount, uint vertexBase, uint primitiveBase,
+        uint instancesPerMeshlet = 1)
     {
         parameters[15] = meshletCount;
         parameters[16] = indexCount;
         parameters[17] = firstIndex;
         parameters[18] = vertexBase;
         parameters[19] = primitiveBase;
+        parameters[24] = instancesPerMeshlet;
     }
 
     /// <summary>
@@ -198,7 +252,7 @@ public static class Gen5MslMeshLaunch
     }
 
     /// <summary>
-    /// One thread per launch slot. The arithmetic is <see cref="SubgroupCount"/> and
+    /// One thread per launch slot. The arithmetic is <see cref="SubgroupCount"/>, <see cref="InstancesPerSubgroup"/> and
     /// <see cref="FillDrawInfo"/> in 32-bit unsigned integers, so it wraps where they do.
     /// </summary>
     public static readonly string KernelSource = $$"""
@@ -230,6 +284,8 @@ public static class Gen5MslMeshLaunch
             uint observed_slot;
             uint max_instances;
             uint max_vertices;
+            uint pack_instances;
+            uint instances_per_meshlet;
             uint index_start;
         };
 
@@ -276,6 +332,7 @@ public static class Gen5MslMeshLaunch
             const uint first_instance = p.indexed != 0u ? arguments[4] : arguments[3];
 
             uint subgroups;
+            uint instances_per_subgroup = 1u;
             if (p.amplified != 0u)
             {
                 subgroups = count;
@@ -293,11 +350,21 @@ public static class Gen5MslMeshLaunch
                 }
 
                 subgroups = (input_primitives + p.input_primitives_per_subgroup - 1u) / p.input_primitives_per_subgroup;
+                if (input_primitives != 0u && input_primitives <= p.input_primitives_per_subgroup)
+                {
+                    instances_per_subgroup = p.input_topology == {{(uint)Gen5MslMeshInputTopology.TriangleStrip}}u
+                        ? (p.input_primitives_per_subgroup + 2u) / (input_primitives + 2u)
+                        : p.input_primitives_per_subgroup / input_primitives;
+                }
             }
             else
             {
                 const uint primitives = count / p.vertices_per_primitive;
                 subgroups = (primitives + p.primitives_per_subgroup - 1u) / p.primitives_per_subgroup;
+                if (primitives != 0u && primitives <= p.primitives_per_subgroup)
+                {
+                    instances_per_subgroup = p.primitives_per_subgroup / primitives;
+                }
             }
 
             // Cached meshlets stand for exactly the index range they were built from.
@@ -306,9 +373,16 @@ public static class Gen5MslMeshLaunch
             if (meshlets)
             {
                 subgroups = p.meshlet_count;
+                instances_per_subgroup = p.instances_per_meshlet;
             }
 
-            if (instances == 0u || instances > p.max_instances || ulong(subgroups) * ulong(instances) > limit)
+            if (p.pack_instances == 0u || instances < 2u)
+            {
+                instances_per_subgroup = 1u;
+            }
+
+            const uint instance_groups = instances / instances_per_subgroup + (instances % instances_per_subgroup != 0u ? 1u : 0u);
+            if (instances == 0u || instances > p.max_instances || ulong(subgroups) * ulong(instance_groups) > limit)
             {
                 subgroups = 0u;
             }
@@ -340,9 +414,9 @@ public static class Gen5MslMeshLaunch
             block[16] = meshlets ? p.meshlet_count : 0u;
             block[17] = meshlets ? p.meshlet_vertex_base : 0u;
             block[18] = meshlets ? p.meshlet_prim_base : 0u;
-            block[19] = 0u;
+            block[19] = instances_per_subgroup > 1u ? instances_per_subgroup : 0u;
             grid[0] = subgroups;
-            grid[1] = subgroups == 0u ? 0u : instances;
+            grid[1] = subgroups == 0u ? 0u : instance_groups;
             grid[2] = 1u;
         }
         """;

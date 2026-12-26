@@ -26,8 +26,10 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
     private static readonly uint[] Instances = [0, 1, 3, MaxInstances, MaxInstances + 1];
     private static readonly uint[] IndexLimits = [uint.MaxValue, 31, LaunchCase.FirstIndexOrVertex + 1, LaunchCase.FirstIndexOrVertex];
 
-    [Fact]
-    public void TheLaunchKernelWritesWhatTheCpuDrawWrites()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheLaunchKernelWritesWhatTheCpuDrawWrites(bool pack)
     {
         if (SkipWithoutMetalDevice("the indirect launch kernel")) return;
 
@@ -64,7 +66,7 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
                     launch.Indexed,
                     IndexType32,
                     launch.IndexLimit,
-                    MaxThreadgroups, MaxInstances, MaxVertices);
+                    MaxThreadgroups, MaxInstances, MaxVertices, pack);
             }
 
             Assert.True(
@@ -75,7 +77,7 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
                 var launch = cases[index];
                 var slot = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(
                     written.AsSpan(index * (int)Gen5MslMeshLaunch.SlotBytes, (int)Gen5MslMeshLaunch.SlotBytes));
-                var (expectedGrid, expectedWords) = CpuLaunch(mesh, launch);
+                var (expectedGrid, expectedWords) = CpuLaunch(mesh, launch, pack);
                 var label = $"[{name}] {launch}";
                 Assert.True(
                     expectedGrid.AsSpan().SequenceEqual(slot.Slice((int)Gen5MslMeshLaunch.GridByteOffset / 4, 3)),
@@ -97,12 +99,15 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
     // Cached meshlets are offered for one index range (WriteMeshlets). A record that names it, its count clamped as the
     // whole-subgroup launch clamps it, launches them; any other record, and a program meshlets are not built for,
     // launches the subgroups it would have.
-    [Fact]
-    public void TheLaunchKernelTakesMeshletsOnlyForTheRangeTheyWereBuiltFrom()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheLaunchKernelTakesMeshletsOnlyForTheRangeTheyWereBuiltFrom(bool pack)
     {
         if (SkipWithoutMetalDevice("the indirect launch kernel")) return;
 
         const uint first = LaunchCase.FirstIndexOrVertex;
+        const uint perMeshlet = 2;
         const Gen5MslMeshInputTopology list = Gen5MslMeshInputTopology.TriangleList;
         (LaunchCase Launch, uint Count, uint First, bool Taken)[] cases =
         [
@@ -124,8 +129,9 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
                 WriteRecord(records.AsSpan(index * RecordBytes), cases[index].Launch);
                 Gen5MslMeshLaunch.WriteMeshParameters(
                     Parameters(slots, index), mesh, list, (ulong)(index * RecordBytes), cases[index].Launch.Indexed, IndexType32,
-                    cases[index].Launch.IndexLimit, MaxThreadgroups, MaxInstances, MaxVertices);
-                Gen5MslMeshLaunch.WriteMeshlets(Parameters(slots, index), cases[index].Count, cases[index].First, 2, 8, 40);
+                    cases[index].Launch.IndexLimit, MaxThreadgroups, MaxInstances, MaxVertices, pack);
+                Gen5MslMeshLaunch.WriteMeshlets(
+                    Parameters(slots, index), cases[index].Count, cases[index].First, 2, 8, 40, perMeshlet);
             }
 
             Assert.True(
@@ -137,13 +143,15 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
                 var slot = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(
                     written.AsSpan(index * (int)Gen5MslMeshLaunch.SlotBytes, (int)Gen5MslMeshLaunch.SlotBytes));
                 var taken = cases[index].Taken && !mesh.HasGeometryHalf && !mesh.Amplified;
-                var (grid, words) = CpuLaunch(mesh, launch);
+                var (grid, words) = CpuLaunch(mesh, launch, pack);
                 if (taken)
                 {
-                    grid = launch.Instances == 0 ? [0, 0, 1] : [2, launch.Instances, 1];
+                    var packed = pack && launch.Instances > 1;
+                    grid = launch.Instances == 0 ? [0, 0, 1]
+                        : [2, packed ? Gen5MslMeshLaunch.InstanceGroups(launch.Instances, perMeshlet) : launch.Instances, 1];
                     if (words is not null)
                     {
-                        (words[16], words[17], words[18]) = (2, 8, 40);
+                        (words[16], words[17], words[18], words[19]) = (2, 8, 40, packed ? perMeshlet : 0);
                     }
                 }
 
@@ -476,16 +484,19 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
     }
 
     // What DrawMesh launches and writes for the record's counts read back on the CPU: a grid
-    // of (subgroups, instances, 1), or nothing (an empty grid) when it would draw nothing.
-    private static (uint[] Grid, uint[]? Words) CpuLaunch(Gen5MslMeshInfo mesh, LaunchCase launch)
+    // of (subgroups, rows of instances, 1), or nothing (an empty grid) when it would draw nothing.
+    private static (uint[] Grid, uint[]? Words) CpuLaunch(Gen5MslMeshInfo mesh, LaunchCase launch, bool pack)
     {
         // The record as IndirectArgumentGuard clamps it for the CPU draw.
         const uint first = LaunchCase.FirstIndexOrVertex;
         var count = !launch.Indexed ? (launch.Count > MaxVertices ? 0u : launch.Count)
             : first < launch.IndexLimit ? Math.Min(launch.Count, launch.IndexLimit - first) : 0u;
         var subgroups = Gen5MslMeshLaunch.SubgroupCount(mesh, launch.Input, count);
+        var instancesPerSubgroup = pack && launch.Instances > 1
+            ? Gen5MslMeshLaunch.InstancesPerSubgroup(mesh, launch.Input, count) : 1;
+        var rows = Gen5MslMeshLaunch.InstanceGroups(launch.Instances, instancesPerSubgroup);
         if (subgroups == 0 || launch.Instances == 0 || launch.Instances > MaxInstances ||
-            (ulong)subgroups * launch.Instances > MaxThreadgroups)
+            (ulong)subgroups * rows > MaxThreadgroups)
         {
             return ([0, 0, 1], null);
         }
@@ -501,8 +512,9 @@ public sealed class NggMeshIndirectLaunchTests(ITestOutputHelper output)
             IndexType32,
             LaunchCase.FirstIndexOrVertex,
             launch.Indexed ? LaunchCase.BaseVertex : 0,
-            LaunchCase.FirstInstance);
-        return ([subgroups, launch.Instances, 1], words);
+            LaunchCase.FirstInstance,
+            instancesPerSubgroup);
+        return ([subgroups, rows, 1], words);
     }
 
     private static IEnumerable<(string Name, Gen5MslMeshInfo Mesh)> Meshes()

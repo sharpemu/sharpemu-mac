@@ -456,6 +456,14 @@ public sealed class GraphicsPrewarmList : IDisposable
         // A draw's own value, set after the program is found; and what only compute programs have.
         (type == typeof(ShaderStageResources) && property == nameof(ShaderStageResources.ObjectId)) ||
         (type == typeof(ShaderProgramInfo) && property == nameof(ShaderProgramInfo.HtileMaskedFill)) ||
+        // What only the mesh programs of the shared engine have; a host that keeps this list runs none.
+        (type == typeof(GuestGeometryConfiguration) &&
+            property is nameof(GuestGeometryConfiguration.TaskIndexed) or nameof(GuestGeometryConfiguration.SharedVertexCapacity)
+                or nameof(GuestGeometryConfiguration.SharedPrimitiveCapacity)) ||
+        (type == typeof(MeshDrawParameters) &&
+            property is nameof(MeshDrawParameters.PackedInstanceCount) or nameof(MeshDrawParameters.LocalDataPool)) ||
+        (type == typeof(MeshTaskLaunchInfo) &&
+            property is nameof(MeshTaskLaunchInfo.PackInstances) or nameof(MeshTaskLaunchInfo.Indexed)) ||
         // Found from the program again when it is made (ShaderProgramCache); the defaults say that nothing is known.
         (type == typeof(ShaderProgramInfo) &&
             property is nameof(ShaderProgramInfo.HeapImageArrays) or nameof(ShaderProgramInfo.RecordTableSources)

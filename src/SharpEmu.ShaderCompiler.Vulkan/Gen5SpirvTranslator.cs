@@ -860,7 +860,7 @@ public static partial class Gen5SpirvTranslator
             _stage == Gen5SpirvStage.Compute && _request.Bindings.Find(DescriptorBindingKind.LocalDataShareSpill) is not null;
 
         // The storage classes an LDS barrier or atomic orders: workgroup memory, and uniform memory for an LDS in the slot buffer.
-        private uint LdsMemorySemantics => _ldsSpillBase != 0 ? 0x140u : 0x100u;
+        private uint LdsMemorySemantics => _ldsSpillBase != 0 || _meshLocalDataSlot != 0 ? 0x140u : 0x100u;
 
         private void DeclareLds()
         {
@@ -908,6 +908,13 @@ public static partial class Gen5SpirvTranslator
             }
             _ldsDwordCount = dwordCount;
             _ldsDwordMask = dwordCount - 1;
+            if (_stage == Gen5SpirvStage.Mesh && _request.Bindings.UsesMeshLocalDataPool)
+            {
+                _ldsGuestDwords = dwordCount;
+                DeclareMeshLocalDataPool();
+                return;
+            }
+
             _ldsGuestDwords = _stage switch
             {
                 Gen5SpirvStage.Mesh => dwordCount,
@@ -2393,6 +2400,12 @@ public static partial class Gen5SpirvTranslator
                     continue;
                 }
 
+                if (exitsAtLeave && target == end)
+                {
+                    error = $"a branch at 0x{terminator.Pc:X} enters the block after its construct";
+                    return false;
+                }
+
                 if (target > end || (latch >= 0 && target == end))
                 {
                     if (latch < 0 && target > end)
@@ -3735,10 +3748,11 @@ public static partial class Gen5SpirvTranslator
         // 4070: minimum 8 instead of 5; passes with the wrap, as before the bound check).
         private uint LdsPointer(uint index)
         {
-            if (_ldsRingBase != 0) return LocalDataRingPointer(index);
+            if (_ldsRingBase != 0 && _meshLocalDataSlot == 0) return LocalDataRingPointer(index);
             index = (_ldsDwordCount & _ldsDwordMask) == 0
                 ? BitwiseAnd(index, UInt(_ldsDwordMask))
                 : _module.AddInstruction(SpirvOp.UMod, _uintType, index, UInt(_ldsDwordCount));
+            if (_meshLocalDataSlot != 0) return MeshLocalDataPointer(index);
             return _ldsSpillBase != 0
                 ? BlockWordPointer(_ldsSpill, IAdd(Load(_uintType, _ldsSpillBase), index))
                 : _module.AddInstruction(SpirvOp.AccessChain, _ldsElementPointer, _lds, index);
@@ -4777,7 +4791,7 @@ public static partial class Gen5SpirvTranslator
                         return;
                     }
 
-                    if (instruction.Opcode == "BufferStoreDwordx2" && control.Glc && _globalBufferPairs != 0)
+                    if (instruction.Opcode == "BufferStoreDwordx2" && control.Glc && (_globalBufferPairs != 0 || UsesTablePairs))
                     {
                         StoreBufferPair(bindingIndex, dwordAddress, LoadV(control.VectorData), LoadV(control.VectorData + 1));
                         return;
@@ -4860,7 +4874,7 @@ public static partial class Gen5SpirvTranslator
                 }
             }
 
-            if (instruction.Opcode == "BufferLoadDwordx2" && control.Glc && _globalBufferPairs != 0)
+            if (instruction.Opcode == "BufferLoadDwordx2" && control.Glc && (_globalBufferPairs != 0 || UsesTablePairs))
             {
                 LoadBufferPair(bindingIndex, dwordAddress, control.VectorData);
                 return true;
@@ -10948,6 +10962,25 @@ public static partial class Gen5SpirvTranslator
         // A GLC DWORDX2 access: one 64-bit access when it is aligned and inside the pair view, else two dword accesses.
         private void LoadBufferPair(int binding, uint dwordAddress, uint register)
         {
+            if (_request.Bindings.UsesTableBlock)
+            {
+                var address = TableBufferByteAddress(binding, dwordAddress);
+                EmitConditional(
+                    IsTablePairInRange(binding, dwordAddress, address),
+                    () =>
+                    {
+                        var pair = _module.AddInstruction(SpirvOp.Load, _uvec2Type, TablePairPointer(address), 2u, 8u);
+                        StoreV(register, _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, pair, 0));
+                        StoreV(register + 1, _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, pair, 1));
+                    },
+                    () =>
+                    {
+                        StoreV(register, LoadBufferWord(binding, dwordAddress));
+                        StoreV(register + 1, LoadBufferWord(binding, IAdd(dwordAddress, UInt(1))));
+                    });
+                return;
+            }
+
             var pairIndex = ShiftRightLogical(dwordAddress, UInt(1));
             EmitConditional(
                 IsBufferPairInRange(binding, dwordAddress, pairIndex),
@@ -10966,6 +10999,24 @@ public static partial class Gen5SpirvTranslator
 
         private void StoreBufferPair(int binding, uint dwordAddress, uint low, uint high)
         {
+            if (_request.Bindings.UsesTableBlock)
+            {
+                var address = TableBufferByteAddress(binding, dwordAddress);
+                EmitConditional(
+                    IsTablePairInRange(binding, dwordAddress, address),
+                    () =>
+                    {
+                        _module.AddStatement(SpirvOp.Store, TablePairPointer(address),
+                            _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec2Type, low, high), 2u, 8u);
+                    },
+                    () =>
+                    {
+                        StoreBufferWord(binding, dwordAddress, low);
+                        StoreBufferWord(binding, IAdd(dwordAddress, UInt(1)), high);
+                    });
+                return;
+            }
+
             var pairIndex = ShiftRightLogical(dwordAddress, UInt(1));
             EmitConditional(
                 IsBufferPairInRange(binding, dwordAddress, pairIndex),
@@ -12101,9 +12152,12 @@ public static partial class Gen5SpirvTranslator
                     _uintType,
                     UInt(3),
                     value,
-                    _pairedLanes || _waveLowering is HalfWave64Lowering
+                    _pairedLanes || _waveLowering is HalfWave64Lowering || HalvesRunOnOwnSubgroups
                         ? BitwiseAnd(lane, UInt(PairedHalfLaneCount - 1))
                         : lane);
+
+        private bool HalvesRunOnOwnSubgroups =>
+            _waveLowering is EmulatedWave64Lowering && _stage == Gen5SpirvStage.Compute && _request.HostComputeSubgroup32;
 
         // A graphics host subgroup (a fragment one above all) can be partly empty: the lanes past the quads
         // the rasterizer packed into it were never launched. The PS5 wave behind it still has those lanes,

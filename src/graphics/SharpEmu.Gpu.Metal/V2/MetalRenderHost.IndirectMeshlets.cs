@@ -143,7 +143,8 @@ internal sealed partial class MetalRenderHost
         }
 
         Gen5MslMeshLaunch.WriteMeshlets(
-            parameters, count, firstIndex, meshlets.Count, meshlets.VertexBase, meshlets.PrimitiveBase);
+            parameters, count, firstIndex, meshlets.Count, meshlets.VertexBase, meshlets.PrimitiveBase,
+            Gen5MslMeshLaunch.InstancesPerMeshlet(mesh, meshlets.SoleCounts));
         Interlocked.Increment(ref _indirectMeshlets);
         return (meshlets, count, firstIndex);
     }

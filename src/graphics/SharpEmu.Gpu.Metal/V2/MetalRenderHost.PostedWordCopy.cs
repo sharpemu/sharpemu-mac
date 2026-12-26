@@ -243,6 +243,7 @@ internal sealed partial class MetalRenderHost
             throw Fatal($"A posted word copy could not be stored into readable guest memory: destination=0x{destination:X16} bytes={size}.");
         }
 
+        _meshletCache?.OnHostWrite(destination, size);
         SupersedeKernelCopyChecks(destination, size);
         _cpOverlay.Forget(destination, size);
         _labelOverlay.Forget(destination, size);

@@ -41,7 +41,7 @@ internal static partial class MetalNative
     /// its texels. <paramref name="meshBuffers"/> is bound to the mesh stage at the given
     /// buffer indices; each entry is raw bytes the helper uploads. With
     /// <paramref name="indirect"/> the draw launches from the grid the launch kernel writes
-    /// instead of <paramref name="threadgroups"/>.</summary>
+    /// instead of <paramref name="threadgroups"/> by <paramref name="rows"/>.</summary>
     public static bool TryRenderMesh(
         nint library,
         string meshEntryPoint,
@@ -58,7 +58,8 @@ internal static partial class MetalNative
         bool volume = false,
         MeshIndirectLaunch? indirect = null,
         IDictionary<uint, byte[]>? readbackBuffers = null,
-        IReadOnlyList<MtlViewport>? viewports = null)
+        IReadOnlyList<MtlViewport>? viewports = null,
+        uint rows = 1)
     {
         pixels = [];
         error = string.Empty;
@@ -197,7 +198,7 @@ internal static partial class MetalNative
             SendDrawMesh(
                 encoder,
                 Selector("drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:"),
-                new MtlSize { Width = threadgroups, Height = 1, Depth = 1 },
+                new MtlSize { Width = threadgroups, Height = rows, Depth = 1 },
                 one,
                 new MtlSize { Width = threadsPerThreadgroup, Height = 1, Depth = 1 });
         }

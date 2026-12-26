@@ -296,7 +296,7 @@ public sealed class RegisterWriteTableTests
         original.IndexOffset = 5;
         original.ObjectId = 6;
         original.PrimitiveResetControl = 7;
-        original.GeometryEngineControl = new() { PrimitiveGroupSize = 8, VertexGroupSize = 9 };
+        original.GeometryEngineControl = new() { PrimitiveGroupSize = 8, VertexGroupSize = 9, BreakWaveAtEndOfInstance = true };
         original.GeometryEngineUserVectorEnable = new() { VectorRegister1 = true, VectorRegister3 = true };
         WriteUserConfig(banks, GdsOaCntl, 3);
         WriteUserConfig(banks, GdsOaCounter, 19);
@@ -691,6 +691,11 @@ public sealed class RegisterWriteTableTests
         Assert.Equal(1u, banks.UserConfig.PrimitiveResetControl);
         Assert.Equal(3, banks.UserConfig.GeometryEngineControl.PrimitiveGroupSize);
         Assert.Equal(7, banks.UserConfig.GeometryEngineControl.VertexGroupSize);
+        Assert.False(banks.UserConfig.GeometryEngineControl.BreakWaveAtEndOfInstance);
+        RegisterWriteTable.WriteUserConfigEntry(banks, GeCntl, 3u | (7u << 9) | (1u << 18), 0);
+        Assert.Equal(3, banks.UserConfig.GeometryEngineControl.PrimitiveGroupSize);
+        Assert.Equal(7, banks.UserConfig.GeometryEngineControl.VertexGroupSize);
+        Assert.True(banks.UserConfig.GeometryEngineControl.BreakWaveAtEndOfInstance);
         Assert.True(banks.UserConfig.GeometryEngineUserVectorEnable.VectorRegister1);
         Assert.False(banks.UserConfig.GeometryEngineUserVectorEnable.VectorRegister2);
         Assert.True(banks.UserConfig.GeometryEngineUserVectorEnable.VectorRegister3);
