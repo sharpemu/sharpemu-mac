@@ -119,6 +119,9 @@ internal static unsafe class PosixSignalLayout
         _ = machineContextSize;
     }
 
+    /// <summary>0: the kernel enters each signal at its own handler, so no one address stands for a signal that waits to run.</summary>
+    internal static ulong FindSignalEntry() => 0;
+
     [DllImport("libc", EntryPoint = "sigaction", SetLastError = true)]
     internal static extern int Sigaction(int signum, void* act, void* oldact);
 }

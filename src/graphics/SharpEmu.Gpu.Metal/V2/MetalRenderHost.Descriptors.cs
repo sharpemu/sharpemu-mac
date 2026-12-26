@@ -1363,6 +1363,7 @@ internal sealed partial class MetalRenderHost
 
         DumpDispatchInputs(stage, snapshot);
         BeginWriteWatch(stage, info, snapshot);
+        ProbeDispatch(stage, snapshot);
         TraceBufferUsers(stage, info, snapshot);
         BindStorageBuffers(stage, info, snapshot);
 
@@ -2221,6 +2222,7 @@ internal sealed partial class MetalRenderHost
             _threadLimitsTarget = range with
             {
                 Offset = range.Offset + ((ulong)gpuLimitsPushDword * sizeof(uint)),
+                GpuAddress = range.GpuAddress + ((ulong)gpuLimitsPushDword * sizeof(uint)),
                 Size = 3 * sizeof(uint),
             };
         }
@@ -2725,6 +2727,7 @@ internal sealed partial class MetalRenderHost
         _threadLimitsTarget = range with
         {
             Offset = range.Offset + ((ulong)layout.DispatchThreadLimitsDword * sizeof(uint)),
+            GpuAddress = range.GpuAddress + ((ulong)layout.DispatchThreadLimitsDword * sizeof(uint)),
             Size = 3 * sizeof(uint),
         };
         return range.GpuAddress;
@@ -3028,7 +3031,7 @@ internal sealed partial class MetalRenderHost
                 return;
             }
 
-            _guestMemory.NameForCommandBuffer(buffers);
+            _guestMemory.NameDeviceAddressWindowsForCommandBuffer(buffers);
             _namedDeviceAddressWindows += buffers.Length;
             _namedDeviceAddressTotal += buffers.Length;
             submissionMark = new ResidentMark((long)_submissionSerial, version, 0);

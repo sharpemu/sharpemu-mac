@@ -404,6 +404,15 @@ public sealed class ZArchiveFileStream : Stream
         return read;
     }
 
+    // Says that the range will be read soon (IApp0Source.Prefetch). A file the overlay replaces is not in the archive.
+    public void Prefetch(long offset, long length)
+    {
+        if (offset >= 0 && length > 0 && _overlay?.Content is null)
+        {
+            _archive.Prefetch(_node, (ulong)offset, (ulong)length);
+        }
+    }
+
     private const int MaximumDamageReports = 8;
     private static int _damageReports;
 

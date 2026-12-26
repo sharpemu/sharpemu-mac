@@ -651,7 +651,8 @@ internal sealed partial class MetalRenderHost
             ? (commands.Address, commands.Address + ((ulong)commands.DwordCount * sizeof(uint)))
             : default;
         _constantRegion = default;
-        _gpuWrites.KeepsWholeBindingsApart = LiveSwitches.ConstantReads.Value != 0;
+        _gpuWrites.KeepsWholeBindingsApart = LiveSwitches.ConstantReads.Value != 0 || LiveSwitches.CommandsApart.Value != 0;
+        _gpuWrites.KeepsCommandsApart = LiveSwitches.CommandsApart.Value == 1;
         if (queueId != 0 && _sliceCommands.End != 0 && LiveSwitches.ConstantReads.Value == ConstantReadsAheadMode &&
             PendingSerialHinted(_sliceCommands.Start, _sliceCommands.End - _sliceCommands.Start) is var pending and not 0)
         {

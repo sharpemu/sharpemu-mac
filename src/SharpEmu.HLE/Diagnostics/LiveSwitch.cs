@@ -267,6 +267,10 @@ public static class LiveSwitches
     // read (MetalRenderHost.TakeReads.cs). What was read is noted whatever the switch says.
     public static readonly LiveSwitch TakeExactReads = Add(Verified("SHARPEMU_TAKE_EXACT_READS"));
 
+    // A program that binds a whole arena as writable is not waited for where the running submission's commands are, once it was
+    // seen to leave them alone (MetalCommandBlocks). Read by the command thread as it enters a buffer and by the worker.
+    public static readonly LiveSwitch CommandsApart = Add(Verified("SHARPEMU_METAL_V2_COMMANDS_APART"));
+
     // Reports which programs were resolved again after a refused take, and what refused it (MetalRenderHost.TakeReads.cs).
     public static readonly LiveSwitch TakeRefusals = Add(Flag("SHARPEMU_METAL_V2_TAKE_REFUSALS", unset: 0));
 
@@ -344,6 +348,20 @@ public static class LiveSwitches
     // alternatives of one step (one program per material) and run beside each other, whatever they may read
     // (DispatchChain.StepOutputs).
     public static readonly LiveSwitch OverlapIndirectStep = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_INDIRECT_STEP"));
+
+    // Such a step's programs are not ordered for the unproven part of a pointer's reach either (OverlapPointerWindow), where it
+    // meets only what the step writes: it is the read of an unknown place they are allowed.
+    public static readonly LiveSwitch OverlapStepWindows = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_STEP_WINDOWS"));
+
+    // The programs of such a step may read the images they write, if every one of them reads the same of them: each updates the
+    // pixels of its own work items (DispatchChain.ImageCause). Two dispatches of one program are ordered for those reads all the
+    // same. Without it every program is.
+    public static readonly LiveSwitch OverlapStepInPlace = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_STEP_IN_PLACE"));
+
+    // An indirect dispatch whose counts are in threads is placed by the stream's mark and the checks of every other dispatch, and
+    // its counts are converted in the guard pass it may share (MetalRenderHost.EncodeDispatchGuard). Without it each has a
+    // conversion pass of its own between two barriers, so none runs beside another.
+    public static readonly LiveSwitch OverlapThreadDispatch = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_THREADS"));
 
     // An indirect dispatch the stream orders shares the guard recorded before it while nothing wrote its counts since
     // (MetalRenderHost.EncodeDispatchGuard).

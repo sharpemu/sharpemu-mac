@@ -63,7 +63,7 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests
         Assert.True(resident < 64 * Mib, $"resident 0x{resident:X} with nothing naming the window");
     }
 
-    private (uint Value, ulong Resident) ReadThroughCommandBufferSet(bool attach)
+    private (uint Value, ulong Resident) ReadThroughCommandBufferSet(bool attach, bool kept = false)
     {
         using var backing = new MappedBacking();
         *(uint*)(backing.Base + (nint)(ReadAddress - GuestBase)) = 0x5EED1234u;
@@ -88,7 +88,16 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests
             // The backend's naming under the rule: the submission's list into the command buffer's set, nothing on the encoder.
             var resident = memory.ResidentBuffers.ToArray();
             Assert.NotEmpty(resident);
-            memory.NameForCommandBuffer(resident);
+            if (kept)
+            {
+                Assert.NotNull(memory.SubmissionResidency!.Kept);
+                memory.NameDeviceAddressWindowsForCommandBuffer(resident);
+            }
+            else
+            {
+                memory.NameForCommandBuffer(resident);
+            }
+
             Assert.True(memory.SubmissionResidency!.CurrentContains(resident[0]));
             encoder.DispatchThreads(
                 new MtlSize { Width = 1, Height = 1, Depth = 1 }, new MtlSize { Width = 1, Height = 1, Depth = 1 });
@@ -313,6 +322,11 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests
         var counters = memory.TakeResidencyCounters();
         output.WriteLine(counters);
         Assert.Contains("cb_sets_attached=1 ", counters);
+        if (sets.Kept is not null)
+        {
+            Assert.Contains("kept_attached=1 ", counters);
+        }
+
         Assert.Equal(0, sets.Current);
         rig.Read(target.Address, 16);
     }

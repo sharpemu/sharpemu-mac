@@ -161,6 +161,17 @@ internal sealed partial class MetalRenderHost
             for (var index = 0; index < statics.ColorCount; index++)
             {
                 masks.Append(index == 0 ? string.Empty : ",").Append(statics.GetColorMask(index).ToString("X", CultureInfo.InvariantCulture));
+                if (statics.GetBlendEnable(index) && !statics.GetBlendBypass(index))
+                {
+                    // Source, function and destination of the colour and, when it has its own, the alpha equation (guest codes).
+                    masks.Append(CultureInfo.InvariantCulture,
+                        $":{statics.GetColorSourceBlend(index)}/{statics.GetColorBlendFunction(index)}/{statics.GetColorDestinationBlend(index)}");
+                    if (statics.GetSeparateAlphaBlend(index))
+                    {
+                        masks.Append(CultureInfo.InvariantCulture,
+                            $"a{statics.GetAlphaSourceBlend(index)}/{statics.GetAlphaBlendFunction(index)}/{statics.GetAlphaDestinationBlend(index)}");
+                    }
+                }
             }
         }
 

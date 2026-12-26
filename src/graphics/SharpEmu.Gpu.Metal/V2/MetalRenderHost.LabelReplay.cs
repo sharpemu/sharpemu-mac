@@ -9,13 +9,18 @@ namespace SharpEmu.Gpu.Metal.V2;
 // Ghost of Tsushima's title screen and a Black Myth: Wukong fight froze that way after a
 // single GPU hang. Their bytes were staged by the host, so the host can still write them:
 // in stream order, and only where no later submission has written since, which a replay of
-// an older value would undo. SHARPEMU_METAL_V2_LABEL_REPLAY=0 drops them as before.
+// an older value would undo. A submission may store to one address many times (a queue that
+// counts its flushes in one label): each of those lands, in order, so the last one stays.
+// SHARPEMU_METAL_V2_LABEL_REPLAY=0 drops them as before.
 internal sealed partial class MetalRenderHost
 {
     private static readonly bool LabelReplayEnabled =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_LABEL_REPLAY") != "0";
 
-    private readonly record struct LabelReplay(ulong Serial, ulong GuestAddress, byte[] Bytes);
+    private const int LongestLabelReplayBytes = 256;
+
+    // Order tells the stores of one submission apart.
+    private readonly record struct LabelReplay(ulong Serial, long Order, ulong GuestAddress, byte[] Bytes);
 
     private readonly Queue<LabelReplay> _labelReplays = new();
 
@@ -29,10 +34,13 @@ internal sealed partial class MetalRenderHost
     // completion queue's track lock, the image cache's).
     private readonly object _labelReplaySettleGate = new();
 
-    // The newest submission to carry a store to each address the queue holds one for.
-    private readonly Dictionary<ulong, ulong> _labelReplayNewest = [];
+    // The newest store to each four-byte word the queue holds one for: stores are whole words, and two that overlap need
+    // not start at the same address or be of one size.
+    private readonly Dictionary<ulong, (ulong Serial, long Order)> _labelReplayNewest = [];
+    private long _labelReplayOrder;
 
     private long _replayedLabels;
+    private long _refusedReplays;
     private int _replayReports;
 
     // Called as the copies are recorded: their staging bytes are what the host wrote there.
@@ -46,7 +54,7 @@ internal sealed partial class MetalRenderHost
         foreach (ref readonly var copy in copies)
         {
             var contents = MetalNative.Send(copy.StagingBuffer, SelBufferContents);
-            if (contents == 0 || copy.Bytes <= 0 || copy.Bytes > 256)
+            if (contents == 0 || copy.Bytes <= 0 || copy.Bytes > LongestLabelReplayBytes)
             {
                 continue;
             }
@@ -54,10 +62,33 @@ internal sealed partial class MetalRenderHost
             var bytes = new ReadOnlySpan<byte>((byte*)contents + copy.StagingOffset, copy.Bytes).ToArray();
             lock (_labelReplayGate)
             {
-                _labelReplays.Enqueue(new LabelReplay(serial, copy.GuestAddress, bytes));
-                _labelReplayNewest[copy.GuestAddress] = serial;
+                var order = ++_labelReplayOrder;
+                _labelReplays.Enqueue(new LabelReplay(serial, order, copy.GuestAddress, bytes));
+                for (var word = copy.GuestAddress & ~3UL; word < copy.GuestAddress + (ulong)bytes.Length; word += 4)
+                {
+                    _labelReplayNewest[word] = (serial, order);
+                }
             }
         }
+    }
+
+    // Under _labelReplayGate, as a replay leaves the queue: whether each word it covers is still its submission's to
+    // write, first word first. Returns how many words it covers.
+    private int TakeReplayWordsLocked(in LabelReplay replay, Span<bool> writes)
+    {
+        var count = 0;
+        for (var word = replay.GuestAddress & ~3UL; word < replay.GuestAddress + (ulong)replay.Bytes.Length; word += 4)
+        {
+            // The entry stays until the newest store to the word leaves the queue, which is in recorded order.
+            var newest = _labelReplayNewest.GetValueOrDefault(word);
+            writes[count++] = newest.Serial == replay.Serial;
+            if (newest.Order == replay.Order)
+            {
+                _labelReplayNewest.Remove(word);
+            }
+        }
+
+        return count;
     }
 
     // With the completion handler: every submission up to completed whose handler has run is
@@ -96,10 +127,12 @@ internal sealed partial class MetalRenderHost
 
     private ulong SettleKnownLabelReplaysThroughLocked(ulong serial)
     {
+        Span<bool> words = stackalloc bool[LongestLabelReplayBytes / 4 + 1];
         while (true)
         {
             LabelReplay replay;
             bool write;
+            int count;
             lock (_labelReplayGate)
             {
                 if (!_labelReplays.TryPeek(out replay) || replay.Serial > serial)
@@ -114,17 +147,13 @@ internal sealed partial class MetalRenderHost
                 }
 
                 _labelReplays.Dequeue();
-                var newest = _labelReplayNewest.TryGetValue(replay.GuestAddress, out var latest) ? latest : 0;
-                write = newest == replay.Serial && outcome == MetalSubmissionOutcome.Failed;
-                if (newest <= replay.Serial)
-                {
-                    _labelReplayNewest.Remove(replay.GuestAddress);
-                }
+                count = TakeReplayWordsLocked(replay, words);
+                write = outcome == MetalSubmissionOutcome.Failed;
             }
 
             if (write)
             {
-                WriteReplay(replay);
+                WriteReplay(replay, words[..count]);
             }
         }
     }
@@ -134,24 +163,57 @@ internal sealed partial class MetalRenderHost
     // the images over them, the rest of a GPU-written texture kept). So it notes the store as a
     // completion-landed one does (NoteCompletionLandedStore); a full host write (InvalidateMemory) would refresh such an
     // image from guest memory and drop what the GPU rendered into the rest of it and never published.
-    private void WriteReplay(LabelReplay replay)
+    // words says which of its words no later submission has stored to: each run of those is one write.
+    private void WriteReplay(in LabelReplay replay, ReadOnlySpan<bool> words)
+    {
+        var start = replay.GuestAddress;
+        var end = start + (ulong)replay.Bytes.Length;
+        var firstWord = start & ~3UL;
+        for (var word = 0; word < words.Length; word++)
+        {
+            if (!words[word])
+            {
+                continue;
+            }
+
+            var run = word;
+            while (word + 1 < words.Length && words[word + 1])
+            {
+                word++;
+            }
+
+            var from = Math.Max(firstWord + (ulong)run * 4, start);
+            var to = Math.Min(firstWord + (ulong)(word + 1) * 4, end);
+            WriteReplayedBytes(replay.Serial, from, replay.Bytes.AsSpan((int)(from - start), (int)(to - from)));
+        }
+    }
+
+    private void WriteReplayedBytes(ulong serial, ulong address, ReadOnlySpan<byte> bytes)
     {
         bool written;
         using (MetalImageCache.LandToldStore())
         {
-            written = _memory.TryWrite(replay.GuestAddress, replay.Bytes);
+            written = StoreGuest(address, bytes);
         }
 
-        if (written)
+        if (!written)
         {
-            _imageCache.NoteCompletionLandedStore(replay.GuestAddress, (ulong)replay.Bytes.Length);
-            Interlocked.Increment(ref _replayedLabels);
-            if (Interlocked.Increment(ref _replayReports) <= 32)
-            {
-                Console.Error.WriteLine(
-                    $"[METAL-V2][WARN] A label the failed submission {replay.Serial} carried is written by the host: " +
-                    $"address=0x{replay.GuestAddress:X16} bytes={replay.Bytes.Length}.");
-            }
+            // A guest that waits for these bytes waits forever.
+            Interlocked.Increment(ref _refusedReplays);
+            MetalV2Diagnostics.WarnOnce(
+                "label-replay-refused",
+                $"A label the failed submission {serial} carried could not be written: address=0x{address:X16} " +
+                $"bytes={bytes.Length}. Later ones are counted on the PERF line.");
+            return;
+        }
+
+        _imageCache.NoteCompletionLandedStore(address, (ulong)bytes.Length);
+        Interlocked.Increment(ref _replayedLabels);
+        if (Interlocked.Increment(ref _replayReports) <= 32)
+        {
+            Console.Error.WriteLine(
+                $"[METAL-V2][WARN] A label the failed submission {serial} carried is written by the host: " +
+                $"address=0x{address:X16} bytes={bytes.Length}.");
         }
     }
 
@@ -168,10 +230,11 @@ internal sealed partial class MetalRenderHost
 
     private void SettleLabelReplaysLocked(ulong serial, bool failed)
     {
+        Span<bool> words = stackalloc bool[LongestLabelReplayBytes / 4 + 1];
         while (true)
         {
             LabelReplay replay;
-            bool write;
+            int count;
             lock (_labelReplayGate)
             {
                 if (!_labelReplays.TryPeek(out replay) || replay.Serial > serial)
@@ -180,17 +243,12 @@ internal sealed partial class MetalRenderHost
                 }
 
                 _labelReplays.Dequeue();
-                var newest = _labelReplayNewest.TryGetValue(replay.GuestAddress, out var latest) ? latest : 0;
-                write = failed && replay.Serial == serial && newest == serial;
-                if (newest <= replay.Serial)
-                {
-                    _labelReplayNewest.Remove(replay.GuestAddress);
-                }
+                count = TakeReplayWordsLocked(replay, words);
             }
 
-            if (write)
+            if (failed && replay.Serial == serial)
             {
-                WriteReplay(replay);
+                WriteReplay(replay, words[..count]);
             }
         }
     }

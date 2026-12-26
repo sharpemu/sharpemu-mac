@@ -98,7 +98,7 @@ internal sealed partial class MetalRenderHost
     internal long TakeThreadIndirectDispatches() => Interlocked.Exchange(ref _threadIndirectGpuDispatches, 0);
 
     public unsafe bool TryDispatchThreadsIndirect(
-        ulong argumentsAddress, uint localX, uint localY, uint localZ, ReadOnlySpan<int> axisOrder)
+        ulong argumentsAddress, uint localX, uint localY, uint localZ, ReadOnlySpan<int> axisOrder, bool guarded = false)
     {
         if (axisOrder.Length != 3)
         {
@@ -129,6 +129,13 @@ internal sealed partial class MetalRenderHost
         ReportRefusedGroups();
         var limits = _threadLimitsTarget;
         _threadLimitsTarget = default;
+
+        if (guarded)
+        {
+            DispatchGuardedThreads(encoder, entry, in range, argumentsAddress, new ThreadCounts(localX, localY, localZ, limits), axisOrder);
+            CountThreadDispatch(entry, started);
+            return true;
+        }
 
         var groups = _guestMemory.Allocate(4 * sizeof(uint), 16, out var groupSpan);
         groupSpan.Clear();
@@ -181,6 +188,12 @@ internal sealed partial class MetalRenderHost
             PassProfileNoteIndirectGroups(encoder, groups.Buffer, groups.Offset);
         }
 
+        CountThreadDispatch(entry, started);
+        return true;
+    }
+
+    private void CountThreadDispatch(MetalPipelineEntry entry, long started)
+    {
         CountDraw(started);
         Interlocked.Increment(ref _threadIndirectGpuDispatches);
         ProfileWork(
@@ -189,7 +202,29 @@ internal sealed partial class MetalRenderHost
             WorkShape.Threads(entry.ThreadsPerThreadgroup));
         CommitAfterWrittenGuestViews();
         EndWriteWatch("indirect-threads");
-        return true;
+    }
+
+    // The counts of a dispatch in threads: the program's group size and where its thread limits go, if it reads any.
+    internal readonly record struct ThreadCounts(uint LocalX, uint LocalY, uint LocalZ, MetalGuestRange Limits);
+
+    // Its counts must be dword aligned to be read by a guard, as every count the guest hands the hardware is.
+    public bool GuardsThreadArguments(ulong argumentsAddress) => ThreadIndirectOnGpu && (argumentsAddress & 3) == 0;
+
+    // The dispatch as DispatchIndirect encodes one, its groups and thread limits written by the guard: the recorder decided
+    // whether it runs beside the ones before it.
+    private void DispatchGuardedThreads(MetalEncoder encoder, MetalPipelineEntry entry, in MetalGuestRange record, ulong argumentsAddress,
+        in ThreadCounts threads, ReadOnlySpan<int> axisOrder)
+    {
+        var groups = EncodeDispatchGuard(encoder, in record, argumentsAddress, axisOrder, threads);
+        CheckGuardedDispatch(encoder, in groups);
+        EnsureComputePipelineState(encoder, entry);
+        ApplyStageBindings(graphics: false);
+        OrderGuestDispatch(encoder);
+        encoder.DispatchIndirect(groups.Buffer, (nuint)groups.Offset, entry.ThreadsPerThreadgroup);
+        if (PassProfileEnabled)
+        {
+            PassProfileNoteIndirectGroups(encoder, groups.Buffer, groups.Offset);
+        }
     }
 
     private nint ThreadDispatchPipeline()

@@ -316,8 +316,12 @@ internal sealed class DispatchChain : IGuardedArguments
         if (cause == OverlapCause.None)
         {
             // Last, so that its counts are the orderings nothing else asked for.
-            cause = _groupWritten.Meets(_recordPointerTails) ? OverlapCause.PointerWindowReadAfterWrite
-                : _groupPointerTails.Meets(_groupRecordWritten) ? OverlapCause.PointerWindowWriteAfterRead
+            // Between the programs of one indirect step such a reach says no more than a pointer without a planned range does
+            // (UnprovenReadsMeet): all that is known is where it starts. A row whose outputs lay behind its geometry in one
+            // arena was ordered program by program for it.
+            var step = _recordIsStep && LiveSwitches.OverlapStepWindows.Value != 0 ? _recordOutputs : 0;
+            cause = _groupWritten.MeetsOtherTag(_recordPointerTails, step) ? OverlapCause.PointerWindowReadAfterWrite
+                : _groupPointerTails.MeetsOtherTag(_groupRecordWritten, step) ? OverlapCause.PointerWindowWriteAfterRead
                 : OverlapCause.None;
         }
 
@@ -592,9 +596,26 @@ internal sealed class DispatchChain : IGuardedArguments
     // write meet as two buffer writes do (OverlapWritesApart).
     private OverlapCause ImageCause() =>
         !OverlapImageSpans || _recordImagesUnresolved || _groupImagesUnresolved ? OverlapCause.ImageUnresolved
-        : _groupImageWritten.Meets(_recordImageRead) || _groupImageRead.Meets(_recordImageWritten) ? OverlapCause.Image
+        : ImagesReadAndWritten() ? OverlapCause.Image
         : !OverlapWritesApart && _groupImageWritten.Meets(_recordImageWritten) ? OverlapCause.ImageWriteAfterWrite
         : OverlapCause.None;
+
+    // Whether one side reads an image the other writes. Not so, with LiveSwitches.OverlapStepInPlace, between the programs of one
+    // indirect step: their step (StepOutputs) names what each reads of its own outputs, so where one of them reads an image
+    // the row writes, all of them do. A renderer that lights its tiles by class runs a program per class like that, each
+    // reading back what it adds to, and with one that only writes, or only reads, the step is another and the order stays.
+    // Not for two dispatches of one program: a program that runs again over the images it reads and writes is a pass that needs
+    // the one before (the levels of a mip chain, a filter that reads the texels around its own), not another class.
+    private bool ImagesReadAndWritten()
+    {
+        if (!_recordIsStep || LiveSwitches.OverlapStepInPlace.Value == 0)
+        {
+            return _groupImageWritten.Meets(_recordImageRead) || _groupImageRead.Meets(_recordImageWritten);
+        }
+
+        return _groupImageWritten.MeetsOtherTagOrOwnProgram(_recordImageRead, _recordOutputs, _recordProgram) ||
+            _groupImageRead.MeetsOtherTagOrOwnProgram(_recordImageWritten, _recordOutputs, _recordProgram);
+    }
 
     // SHARPEMU_DISPATCH_OVERLAP_SAME_PROGRAM (live, on by default): whether this dispatch only repeats what the group runs. What
     // the checks of KeepsOverlap guard against is a dependency the console's timing hides, a short producer that is done
@@ -674,7 +695,7 @@ internal sealed class DispatchChain : IGuardedArguments
         _groupProgram = _groupEmpty || _groupProgram == _recordProgram ? _recordProgram : 0;
         _groupEmpty = false;
         _groupTouched.Add(_groupRecordTouched, 0);
-        _groupWritten.Add(_groupRecordWritten, _recordProgram);
+        _groupWritten.Add(_groupRecordWritten, _recordProgram, _recordOutputs);
         foreach (var span in _groupRecordRead)
         {
             _groupRead.Add(span, _recordProgram, _recordArenas.Count != 0 && _recordArenas.Contains(span) ? ArenaTag : 0);
@@ -684,11 +705,11 @@ internal sealed class DispatchChain : IGuardedArguments
         _groupAtomic.Add(_groupRecordAtomic, _recordProgram);
         _groupAddressed.Add(_recordAddressed, 0);
         _groupAddressedWritten.Add(_recordAddressedWritten, 0);
-        _groupPointerTails.Add(_recordPointerTails, _recordProgram);
+        _groupPointerTails.Add(_recordPointerTails, _recordProgram, _recordOutputs);
         _groupReadImages |= _recordReadsImages;
         _groupWroteImages |= _recordWritesImages;
         _groupIndirect |= _recordIndirect.Size != 0;
-        _groupImageRead.Add(_recordImageRead, _recordProgram);
+        _groupImageRead.Add(_recordImageRead, _recordProgram, _recordOutputs);
         _groupImageWritten.Add(_recordImageWritten, _recordProgram, _recordOutputs);
         _groupImagesUnresolved |= _recordImagesUnresolved;
         if (_groupRecordUnknown)
@@ -1223,6 +1244,18 @@ internal sealed class DispatchChain : IGuardedArguments
         }
 
         var outputs = OutputsHash();
+        foreach (var read in _recordImageRead)
+        {
+            foreach (var written in _recordImageWritten)
+            {
+                if (read.Address < written.End && written.Address < read.End)
+                {
+                    outputs += MixOutput(read, 3);
+                    break;
+                }
+            }
+        }
+
         var distance = arguments > _stepArguments ? arguments - _stepArguments : _stepArguments - arguments;
         if (outputs != _stepOutputs || distance > StepTableBytes)
         {
@@ -1244,23 +1277,23 @@ internal sealed class DispatchChain : IGuardedArguments
         var hash = 0ul;
         foreach (var span in _recordImageWritten)
         {
-            hash += Mix(span, 1);
+            hash += MixOutput(span, 1);
         }
 
         foreach (var span in _groupRecordWritten)
         {
-            hash += Mix(span, 2);
+            hash += MixOutput(span, 2);
         }
 
         return hash == 0 ? 1 : hash;
+    }
 
-        static ulong Mix(GuestSpan span, ulong kind)
-        {
-            var value = (span.Address * 0x9E37_79B9_7F4A_7C15) ^ ((span.Size + kind) * 0xC2B2_AE3D_27D4_EB4F);
-            value ^= value >> 29;
-            value *= 0xBF58_476D_1CE4_E5B9;
-            return value ^ (value >> 32);
-        }
+    private static ulong MixOutput(GuestSpan span, ulong kind)
+    {
+        var value = (span.Address * 0x9E37_79B9_7F4A_7C15) ^ ((span.Size + kind) * 0xC2B2_AE3D_27D4_EB4F);
+        value ^= value >> 29;
+        value *= 0xBF58_476D_1CE4_E5B9;
+        return value ^ (value >> 32);
     }
 
     // An access that may be anywhere, or one only an order keeps whole: this dispatch and the next one keep their barriers.

@@ -68,11 +68,22 @@ internal static class GuestVaHole
         BlocksFixed ? SharpEmu.HLE.GuestMemoryLayout.ShiftedUserAreaEnd : SharpEmu.HLE.GuestMemoryLayout.UserAreaEnd;
 
     // The one amount both workarounds move a window address by.
-    public static ulong Shift { get; } = ReadShift();
+    public static ulong Shift => Volatile.Read(ref _shift);
+
+    private static readonly string? RelocatedBaseSetting = Environment.GetEnvironmentVariable("SHARPEMU_VA_HOLE_BASE");
+    private static ulong _shift = ReadShift();
+
+    // Called by the loader, before the title runs, for a title that uses the AMM area as well: the default base is that
+    // area's first address. A base the user named stays.
+    internal static void RelocateAboveAmmArea()
+    {
+        if (string.IsNullOrWhiteSpace(RelocatedBaseSetting))
+            Volatile.Write(ref _shift, SharpEmu.Libs.Ampr.AmprExports.AmmMultimapAreaEnd - UserAreaStart);
+    }
 
     private static ulong ReadShift()
     {
-        var text = Environment.GetEnvironmentVariable("SHARPEMU_VA_HOLE_BASE");
+        var text = RelocatedBaseSetting;
         var relocatedBase = DefaultRelocatedBase;
         if (!string.IsNullOrWhiteSpace(text))
         {

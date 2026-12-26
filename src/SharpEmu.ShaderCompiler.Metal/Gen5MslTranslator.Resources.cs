@@ -3591,7 +3591,7 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
-            _usesPairLocks = true;
+            _usesPairLocks = _usesGlobalWaveSync = true;
             var m0 = Temp("uint", RawSource(instruction, instruction.Sources.Count - 1));
             var resource = Temp(
                 "device atomic_uint*",

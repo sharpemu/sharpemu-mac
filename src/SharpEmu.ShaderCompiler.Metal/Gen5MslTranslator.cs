@@ -460,6 +460,10 @@ public static partial class Gen5MslTranslator
         private bool _usesDeviceFallbackCalls;
         private bool _usesCoherentDeviceFallbackCalls;
         private bool _usesPairLocks;
+        // The program waits for locks other groups hold (LimitsPairLockGroups); _usesPairLocks also covers what else lies in
+        // that table.
+        private bool _takesPairLocks;
+        private bool _usesGlobalWaveSync;
         // An F64 atomic (FCMPSWAP_X2, FMIN/FMAX_X2, the DS F64 forms) compares on the
         // software binary64 helpers, so the program carries float64_prelude.
         private bool _usesFloat64Atomics;
@@ -630,7 +634,7 @@ public static partial class Gen5MslTranslator
 
         /// <summary>Where the two halves of a bridged wave64 meet: a threadgroup barrier when
         /// the wave is the whole threadgroup (compute), else the wave's own pair barrier. The
-        /// pair barrier fences this half's threadgroup writes, counts it in, and waits for the
+        /// pair barrier lands this half's threadgroup writes (<see cref="PairCountIn"/>), counts it in, and waits for the
         /// other half to count in for the same exchange; both halves run the same sequence of
         /// exchanges (their scalar state is the same), so each waits only for its partner.
         /// The wait gives up after <see cref="PairBarrierSpinLimit"/> polls and reports a step
@@ -642,8 +646,7 @@ public static partial class Gen5MslTranslator
         private string Wave64Barrier => UsesDeviceComputeBridge
             ? DeviceBridgeWave64Barrier
             : UsesWavePairBarrier
-            ? $"{{ simdgroup_barrier({GroupMemoryFlags}); {PairFence}sharpemu_wave_gen += 2u; " +
-              "if ((sharpemu_lane & 31u) == 0u) { atomic_fetch_add_explicit(&sharpemu_wave_pair[sharpemu_tg_index >> 6u], 1u, memory_order_relaxed); } " +
+            ? $"{{ simdgroup_barrier({GroupMemoryFlags}); {PairFence}sharpemu_wave_gen += 2u; {PairCountIn}" +
               "for (uint sharpemu_pair_spins = 0u; atomic_load_explicit(&sharpemu_wave_pair[sharpemu_tg_index >> 6u], memory_order_relaxed) < sharpemu_wave_gen;) " +
               $"{{ if (++sharpemu_pair_spins == {PairBarrierSpinLimit}u) {{ {StepCapReportCall} break; }} {PairBarrierBackoff} }} " +
               $"{PairFence}simdgroup_barrier({GroupMemoryFlags}); }}"
@@ -654,12 +657,36 @@ public static partial class Gen5MslTranslator
         /// has.</summary>
         private string DeviceBridgeWave64Barrier =>
             "{ simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); " +
-              "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_threadgroup); sharpemu_wave_gen += 2u; " +
-              "if ((sharpemu_lane & 31u) == 0u) { atomic_fetch_add_explicit(&sharpemu_wave_pair[sharpemu_tg_index >> 6u], 1u, memory_order_relaxed); } " +
+              $"atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_threadgroup); sharpemu_wave_gen += 2u; {PairCountIn}" +
               "for (uint sharpemu_pair_spins = 0u; atomic_load_explicit(&sharpemu_wave_pair[sharpemu_tg_index >> 6u], memory_order_relaxed) < sharpemu_wave_gen;) " +
               $"{{ if (++sharpemu_pair_spins == {PairBarrierSpinLimit}u) {{ {StepCapReportCall} break; }} {PairBarrierBackoff} }} " +
               "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_threadgroup); " +
               "simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); }";
+
+        /// <summary>A half counts itself in at a pair barrier once its earlier accesses to the memory the group shares
+        /// have landed. On Apple GPUs the count, an atomic, can be seen before a plain threadgroup store the half made
+        /// ahead of it, and after it a plain load can still find what the partner stores next; neither simdgroup_barrier
+        /// nor atomic_thread_fence orders the two. So every lane reads a word back first and the count is made of what it
+        /// got: the wave's own counter, whose top bit is never set, so its shift is a zero the compiler cannot know, and
+        /// a word of the LDS as well where that is in the other kind of memory.
+        /// Without it about one exchange in ten million handed a half the slot from two exchanges earlier. The halves then
+        /// took different branches, and the one left alone polled every later barrier to its limit: seconds of GPU time,
+        /// a submission the watchdog killed, and wrong BVHs, sorts and tile lists behind it.</summary>
+        private string PairCountIn
+        {
+            get
+            {
+                var space = UsesDeviceComputeBridge ? "device" : "threadgroup";
+                var landed = $"(simd_or(((volatile {space} uint*)sharpemu_wave_pair)[sharpemu_tg_index >> 6u]) >> 31u)";
+                if (_usesLds && LdsAddressSpace != space)
+                {
+                    landed = $"({landed} & simd_or(((volatile {LdsAddressSpace} uint*)sharpemu_lds)[0]))";
+                }
+
+                return $"uint sharpemu_landed = {landed}; if ((sharpemu_lane & 31u) == 0u) " +
+                    "{ atomic_fetch_add_explicit(&sharpemu_wave_pair[sharpemu_tg_index >> 6u], 1u + sharpemu_landed, memory_order_relaxed); } ";
+            }
+        }
 
         /// <summary>Whether the wave64 bridge of this compute group lives in a slot of the device bridge pool (the
         /// pair_locks table past its locks, Gen5MslArgumentLayout.ComputeBridgeBaseWord) rather than aliasing the top of
@@ -1578,6 +1605,8 @@ public static partial class Gen5MslTranslator
                     source.AppendLine("    threadgroup_barrier(mem_flags::mem_threadgroup);");
                 }
             }
+
+            DeclareCoreReservation(source);
 
             if (_stage == Gen5MslStage.Mesh)
             {
@@ -5327,7 +5356,7 @@ public static partial class Gen5MslTranslator
                 if (glc && dwordCount is 3 or 4 && byteAddress.Contiguous && LocksPersistentRecords)
                 {
                     // One snapshot of the record (Gen5MslCodegenOptions.PersistentRecordLocks).
-                    _usesPairLocks = true;
+                    NotePairLock();
                     var record = Temp("uint4", "uint4(0u)");
                     var load = $"sharpemu_load_record_coherent(b{bindingIndex}, {BufferBytes(bindingIndex)}, {DwordAddress(0)}, {dwordCount}u, {PairLockArguments})";
                     Line(!_execKnownFull ? $"if (exec) {{ {record} = {load}; }}" : $"{record} = {load};");

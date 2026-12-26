@@ -22,6 +22,13 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// comment for why a queue set holding every window stalls). Not thread-safe: the command
 /// thread opens, fills and commits command buffers.
 /// </para>
+///
+/// <para>
+/// A different set per command buffer is free as long as little is named. Past what the machine wires at once it is not:
+/// 10 GB in 300 windows, named in two sets by turns, cost every command buffer 184 ms in the kernel on an M4, and 0.01 ms in
+/// one set that stays the same. The windows of device-address programs, which are that many, go into such a set
+/// (<see cref="Kept"/>).
+/// </para>
 /// </summary>
 internal sealed class MetalSubmissionResidency : IDisposable
 {
@@ -51,10 +58,17 @@ internal sealed class MetalSubmissionResidency : IDisposable
     private long _recycled;
     private long _abandoned;
 
-    private MetalSubmissionResidency(nint device) => _device = device;
+    private MetalSubmissionResidency(nint device, bool keepsDeviceAddressWindows)
+    {
+        _device = device;
+        Kept = keepsDeviceAddressWindows ? new MetalKeptResidency(CreateSet) : null;
+    }
+
+    /// <summary>The set of the windows device-address programs name; null when they go into each command buffer's own.</summary>
+    internal MetalKeptResidency? Kept { get; }
 
     /// <summary>Null when the device has no residency sets (macOS before 15): windows are then named per encoder.</summary>
-    public static MetalSubmissionResidency? TryCreate(nint device)
+    public static MetalSubmissionResidency? TryCreate(nint device, bool? keepsDeviceAddressWindows = null)
     {
         if (!MetalResidencySets.AreSupportedBy(device))
         {
@@ -63,7 +77,7 @@ internal sealed class MetalSubmissionResidency : IDisposable
             return null;
         }
 
-        return new MetalSubmissionResidency(device);
+        return new MetalSubmissionResidency(device, keepsDeviceAddressWindows ?? MetalKeptResidency.EnabledByDefault);
     }
 
     /// <summary>The set the command buffer being recorded names its windows in; zero before <see cref="Begin"/>.</summary>
@@ -86,6 +100,7 @@ internal sealed class MetalSubmissionResidency : IDisposable
             _inFlight.Add((_current, _currentSerial));
             _current = 0;
             Interlocked.Increment(ref _abandoned);
+            Kept?.Attach(default);
         }
 
         RecycleCompleted(completedSerial);
@@ -121,6 +136,28 @@ internal sealed class MetalSubmissionResidency : IDisposable
             _free.Push(set);
             _inFlight.RemoveAt(index);
         }
+
+        Kept?.ReleaseCompleted(completedSerial);
+    }
+
+    /// <summary>
+    /// Names the windows a device-address program reaches for every encoder of the command buffer being recorded: in the set
+    /// that is kept from one command buffer to the next, or with everything else.
+    /// </summary>
+    public void AddDeviceAddressWindows(ReadOnlySpan<nint> buffers)
+    {
+        if (Kept is not { } kept)
+        {
+            Add(buffers);
+            return;
+        }
+
+        if (!buffers.IsEmpty && _current == 0)
+        {
+            throw GpuFatal.Fatal("A device-address window was named for a command buffer that has no residency set.");
+        }
+
+        kept.Name(buffers, _currentSerial);
     }
 
     /// <summary>Names buffers for every encoder of the command buffer being recorded.</summary>
@@ -177,6 +214,12 @@ internal sealed class MetalSubmissionResidency : IDisposable
             Interlocked.Increment(ref _attached);
         }
 
+        if (Kept is { } kept)
+        {
+            var (allocations, bytes) = kept.Attach(commandBuffer);
+            attached = (attached.Allocations + allocations, attached.Bytes + bytes);
+        }
+
         _inFlight.Add((_current, _currentSerial));
         _current = 0;
         return attached;
@@ -197,14 +240,15 @@ internal sealed class MetalSubmissionResidency : IDisposable
 
     /// <summary>Whether the set being recorded holds <paramref name="allocation"/> (tests).</summary>
     internal bool CurrentContains(nint allocation) =>
-        _current != 0 && MetalNative.SendBool(_current, SelContains, allocation);
+        _current != 0 && (MetalNative.SendBool(_current, SelContains, allocation) || Kept?.CurrentContains(allocation) == true);
 
     /// <summary>The 2 s counters, reset.</summary>
     public string TakeCounters() =>
         $"cb_sets={_setsCreated} cb_set_adds={Interlocked.Exchange(ref _adds, 0)} " +
         $"cb_set_add_calls={Interlocked.Exchange(ref _addCalls, 0)} cb_set_commits={Interlocked.Exchange(ref _commits, 0)} " +
         $"cb_sets_attached={Interlocked.Exchange(ref _attached, 0)} cb_sets_recycled={Interlocked.Exchange(ref _recycled, 0)} " +
-        $"cb_sets_abandoned={Interlocked.Exchange(ref _abandoned, 0)} cb_sets_in_flight={_inFlight.Count}";
+        $"cb_sets_abandoned={Interlocked.Exchange(ref _abandoned, 0)} cb_sets_in_flight={_inFlight.Count}" +
+        (Kept is { } kept ? " " + kept.TakeCounters() : string.Empty);
 
     private nint CreateSet()
     {
@@ -220,6 +264,7 @@ internal sealed class MetalSubmissionResidency : IDisposable
         }
 
         _disposed = true;
+        Kept?.Dispose();
         if (_current != 0)
         {
             MetalNative.SendVoid(_current, SelRelease);

@@ -155,7 +155,8 @@ internal sealed partial class MetalRenderHost
             $"peak_mb={Interlocked.Exchange(ref _deferredBoundPeakBytes, 0) / (1024 * 1024)}] " +
             $"oom_failures={Interlocked.Read(ref _outOfMemoryFailures)} " +
             $"oom_released_mb={Interlocked.Read(ref _outOfMemoryReleasedBytes) / (1024 * 1024)} " +
-            $"failed_htile_slices={Interlocked.Read(ref _droppedHtileSlices)}");
+            $"failed_htile_slices={Interlocked.Read(ref _droppedHtileSlices)} " +
+            $"label_replays=(written:{ReplayedLabels},refused:{Interlocked.Read(ref _refusedReplays)})");
     }
 
     /// <summary>Bytes held only until a committed submission completes: replaced windows and dropped views.</summary>
