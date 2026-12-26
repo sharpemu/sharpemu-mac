@@ -5,7 +5,10 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Numerics;
+using System.Runtime.ExceptionServices;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.Host;
+using BlockPart = SharpEmu.HLE.FileSystem.Pkg.Ps5InnerImage.BlockPart;
 
 namespace SharpEmu.HLE.FileSystem.Pkg;
 
@@ -15,8 +18,12 @@ namespace SharpEmu.HLE.FileSystem.Pkg;
 // The cache lock is never held while decoding; threads that want a block somebody is already
 // decoding wait for that decode. An evicted block's buffer is used again for the next one: a
 // streaming game decodes hundreds of blocks a second, and as garbage each of them is a large
-// object, which only a full collection of the whole process frees. A file read forward in sequence also decodes the next few blocks
-// on the thread pool, because one thread decodes about 200 MB/s and a game streams faster.
+// object, which only a full collection of the whole process frees. A file read forward in sequence
+// also decodes the next few blocks on the thread pool, because one thread decodes about 800 MB/s
+// under Rosetta and a game streams faster. A read that ends in the first half of a block loads and
+// decodes only that half: a streaming game reads tens of kilobytes at a time, and the other half
+// would come off the drive for nothing. The second half goes on from the first, in the same
+// buffer, once a read needs it.
 public sealed class Ps5PackageSource : IApp0Source
 {
     // Decoded blocks kept at once (a block is up to 256 KiB).
@@ -53,11 +60,13 @@ public sealed class Ps5PackageSource : IApp0Source
     private volatile bool _disposed;
 
     private long _decodedBytes;
+    private long _storedBytes;
     private long _decodeTicks;
     private long _hits;
     private long _misses;
     private long _readAheadStarted;
     private long _buffersMade;
+    private readonly PackageStatistics? _statistics = Environment.GetEnvironmentVariable(StatsVariable) == "1" ? new() : null;
 
     private sealed class Node
     {
@@ -81,24 +90,28 @@ public sealed class Ps5PackageSource : IApp0Source
     {
         public int Index { get; } = index;
 
-        // The decoded block at the front of a buffer of at least its size; null before the decode and once the buffer was
-        // given back.
+        // The block at the front of a buffer of at least its size, as far as Decoded says; null before the first decode and
+        // once the buffer was given back.
         public byte[]? Data { get; set; }
 
         public LinkedListNode<CacheEntry>? LruNode { get; set; }
 
-        // Readers between Acquire and Release, which may be copying out of Data, and whether the block has left the cache.
-        // Its buffer is given back when the block is out and the last reader has gone. Both under the cache lock.
-        public int Readers { get; set; }
+        // Readers and queued decodes between Acquire and Release, which use Data, and whether the block has left the cache.
+        // Its buffer is given back when the block is out and the last user has gone. Both under the cache lock.
+        public int Users { get; set; }
 
         public bool Evicted { get; set; }
 
-        // Set by the thread that decodes the block: a read-ahead worker, or a reader that got there first.
-        private int _claimed;
+        // The largest part anybody has asked for. Under the cache lock.
+        public BlockPart Asked { get; set; }
 
-        public bool TryClaim() => Interlocked.Exchange(ref _claimed, 1) == 0;
+        // The part Data holds, whether a thread is decoding more of it, and what made a decode fail, for good. Under the
+        // entry's own lock, which is pulsed at every change and never held while decoding or while taking the cache lock.
+        public BlockPart Decoded { get; set; }
 
-        public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Decoding { get; set; }
+
+        public Exception? Failure { get; set; }
     }
 
     private Ps5PackageSource(string path, Ps5Package package, long cacheBytes, int readAhead)
@@ -142,6 +155,9 @@ public sealed class Ps5PackageSource : IApp0Source
 
     // For tests: how much has been decoded so far.
     internal long DecodedBytes => Interlocked.Read(ref _decodedBytes);
+
+    // For tests: the package bytes read for it.
+    internal long StoredBytes => Interlocked.Read(ref _storedBytes);
 
     // For tests: block buffers allocated so far.
     internal long BuffersMade => Interlocked.Read(ref _buffersMade);
@@ -316,6 +332,7 @@ public sealed class Ps5PackageSource : IApp0Source
 
         var sequential = _cursors.TryGetValue(file, out var cursor) && cursor == offset;
         _cursors[file] = offset + (ulong)count;
+        _statistics?.Read(count);
 
         var position = node.Logical + (long)offset;
         var fileEnd = node.Logical + node.Size;
@@ -341,7 +358,7 @@ public sealed class Ps5PackageSource : IApp0Source
             }
             else
             {
-                CopyBlock(index, within, destination.Slice(done, length));
+                CopyBlock(index, Part(block, within + length), within, destination.Slice(done, length));
             }
 
             done += length;
@@ -381,11 +398,11 @@ public sealed class Ps5PackageSource : IApp0Source
                 continue;
             }
 
-            var entry = Acquire(index, out var owner, read: false);
-            if (owner)
+            var part = Part(block, end - block.Logical);
+            if (AskAhead(index, part) is { } entry)
             {
                 Interlocked.Increment(ref _prefetchInFlight);
-                DecodeAhead(entry, Prefetchers, static source => Interlocked.Decrement(ref source._prefetchInFlight));
+                DecodeAhead(entry, part, Prefetchers, static source => Interlocked.Decrement(ref source._prefetchInFlight));
             }
         }
     }
@@ -404,7 +421,7 @@ public sealed class Ps5PackageSource : IApp0Source
                 break;
             }
 
-            if (block.Compressed != 0 && !StartReadAhead(next))
+            if (block.Compressed != 0 && !StartReadAhead(next, Part(block, limit - block.Logical)))
             {
                 // Over the in-flight cap: try again from here on the next block.
                 return next - 1;
@@ -416,7 +433,11 @@ public sealed class Ps5PackageSource : IApp0Source
         return Math.Max(scheduled, index);
     }
 
-    private bool StartReadAhead(int index)
+    // The part of the block a read up to `end`, counted from the block's start, needs.
+    private static BlockPart Part(in Ps5InnerImage.UBlock block, long end) =>
+        LiveSwitches.PackageHalfBlocks.Value != 0 ? Ps5InnerImage.PartFor(block, end) : BlockPart.Whole;
+
+    private bool StartReadAhead(int index, BlockPart part)
     {
         if (Interlocked.Increment(ref _readAheadInFlight) > _readAhead)
         {
@@ -424,74 +445,58 @@ public sealed class Ps5PackageSource : IApp0Source
             return false;
         }
 
-        var entry = Acquire(index, out var owner, read: false);
-        if (!owner)
+        if (AskAhead(index, part) is not { } entry)
         {
             Interlocked.Decrement(ref _readAheadInFlight);
             return true;
         }
 
         Interlocked.Increment(ref _readAheadStarted);
-        DecodeAhead(entry, HostWorkScheduler.Shared, static source => Interlocked.Decrement(ref source._readAheadInFlight));
+        DecodeAhead(entry, part, HostWorkScheduler.Shared, static source => Interlocked.Decrement(ref source._readAheadInFlight));
         return true;
     }
 
-    private void DecodeAhead(CacheEntry entry, HostWorkScheduler scheduler, Action<Ps5PackageSource> done)
+    // Runs one decode of an entry AskAhead gave out, and releases it.
+    private void DecodeAhead(CacheEntry entry, BlockPart part, HostWorkScheduler scheduler, Action<Ps5PackageSource> done)
     {
         _ = scheduler.Run(
             () =>
             {
                 try
                 {
-                    // A reader that needed the block first decodes it itself.
-                    if (!entry.TryClaim())
+                    bool wanted;
+                    lock (_gate)
                     {
-                        return;
+                        // A later read may have asked for more of the block meanwhile: one load of all of it is cheaper.
+                        part = entry.Asked;
+                        wanted = !entry.Evicted && !_disposed;
                     }
 
-                    if (!_disposed)
+                    if (wanted)
                     {
-                        Decode(entry);
-                    }
-                    else
-                    {
-                        Abandon(entry, new ObjectDisposedException(nameof(Ps5PackageSource)));
+                        Need(entry, part);
                     }
                 }
                 catch (Exception)
                 {
                     // The entry is gone from the cache; a reader that needs the block decodes it
                     // again and reports the failure itself.
-                    _ = entry.Completion.Task.Exception;
                 }
                 finally
                 {
+                    Release(entry);
                     done(this);
                 }
             });
     }
 
     // Copies part of a decoded block: from the cache, from a decode another thread is running, or decoded here.
-    private void CopyBlock(int index, int within, Span<byte> destination)
+    private void CopyBlock(int index, BlockPart part, int within, Span<byte> destination)
     {
-        var entry = Acquire(index, out _, read: true);
+        var entry = Acquire(index, part);
         try
         {
-            // Whoever claims the block decodes it, the reader that created the entry included. A queued read-ahead decode
-            // has no deadline (long shader translations run on the same threads), so a reader that finds the
-            // block not started yet decodes it itself instead of blocking on queued work.
-            if (!entry.Completion.Task.IsCompletedSuccessfully)
-            {
-                if (entry.TryClaim())
-                {
-                    Decode(entry);
-                }
-                else
-                {
-                    entry.Completion.Task.GetAwaiter().GetResult();
-                }
-            }
-
+            Need(entry, part);
             entry.Data.AsSpan(within, destination.Length).CopyTo(destination);
         }
         finally
@@ -500,46 +505,118 @@ public sealed class Ps5PackageSource : IApp0Source
         }
     }
 
-    // Finds or creates the cache entry of a block. The caller that creates it owns the decode; one that reads the block
-    // keeps its buffer until it calls Release.
-    private CacheEntry Acquire(int index, out bool owner, bool read)
+    // Returns once the entry holds the part. Whoever comes first decodes it, a reader included: a queued read-ahead decode has
+    // no deadline (long shader translations run on the same threads), so a reader that finds it not started yet does it
+    // itself instead of blocking on queued work. The caller is between Acquire and Release.
+    private void Need(CacheEntry entry, BlockPart part)
+    {
+        BlockPart from;
+        lock (entry)
+        {
+            while (entry.Decoding && entry.Decoded < part)
+            {
+                Monitor.Wait(entry);
+            }
+
+            if (entry.Decoded >= part)
+            {
+                return;
+            }
+
+            if (entry.Failure is { } failure)
+            {
+                ExceptionDispatchInfo.Throw(failure);
+            }
+
+            entry.Decoding = true;
+            from = entry.Decoded;
+        }
+
+        try
+        {
+            Decode(entry, from, part);
+        }
+        catch (Exception exception)
+        {
+            Drop(entry);
+            lock (entry)
+            {
+                entry.Failure = exception;
+                entry.Decoding = false;
+                Monitor.PulseAll(entry);
+            }
+
+            throw;
+        }
+
+        lock (entry)
+        {
+            entry.Decoded = part;
+            entry.Decoding = false;
+            Monitor.PulseAll(entry);
+        }
+    }
+
+    // Finds or creates the cache entry of a block for a read, which keeps its buffer until it calls Release.
+    private CacheEntry Acquire(int index, BlockPart part)
     {
         lock (_gate)
         {
-            owner = !_entries.TryGetValue(index, out var entry);
-            if (entry is null)
+            var entry = Entry(index);
+            if (entry.Asked >= part)
             {
-                entry = new CacheEntry(index);
-                _entries.Add(index, entry);
+                _hits++;
             }
-            else if (entry.LruNode is { } node && node.List is not null)
+            else
             {
-                _lru.Remove(node);
-                _lru.AddFirst(node);
-            }
-
-            if (read)
-            {
-                entry.Readers++;
-                if (owner)
-                {
-                    _misses++;
-                }
-                else
-                {
-                    _hits++;
-                }
+                _misses++;
+                entry.Asked = part;
             }
 
+            entry.Users++;
             return entry;
         }
+    }
+
+    // The entry to decode ahead up to the part, acquired for that decode; null when somebody has asked for it already.
+    private CacheEntry? AskAhead(int index, BlockPart part)
+    {
+        lock (_gate)
+        {
+            var entry = Entry(index);
+            if (entry.Asked >= part)
+            {
+                return null;
+            }
+
+            entry.Asked = part;
+            entry.Users++;
+            return entry;
+        }
+    }
+
+    // Finds or creates a block's entry and makes it the most recently used. Under the cache lock.
+    private CacheEntry Entry(int index)
+    {
+        if (!_entries.TryGetValue(index, out var entry))
+        {
+            entry = new CacheEntry(index);
+            _entries.Add(index, entry);
+        }
+        else if (entry.LruNode is { } node)
+        {
+            _lru.Remove(node);
+            _lru.AddFirst(node);
+        }
+
+        return entry;
     }
 
     private void Release(CacheEntry entry)
     {
         lock (_gate)
         {
-            entry.Readers--;
+            entry.Users--;
             GiveBackIfUnused(entry);
         }
     }
@@ -547,7 +624,7 @@ public sealed class Ps5PackageSource : IApp0Source
     // Under the cache lock.
     private void GiveBackIfUnused(CacheEntry entry)
     {
-        if (entry is { Evicted: true, Readers: 0, Data: { } buffer })
+        if (entry is { Evicted: true, Users: 0, Data: { } buffer })
         {
             entry.Data = null;
             GiveBack(buffer);
@@ -581,30 +658,35 @@ public sealed class Ps5PackageSource : IApp0Source
         return GC.AllocateUninitializedArray<byte>(checked((int)size));
     }
 
-    private void Decode(CacheEntry entry)
+    // Takes the entry's block from one part to a larger one. Only the thread that set Decoding gets here.
+    private void Decode(CacheEntry entry, BlockPart from, BlockPart to)
     {
-        byte[]? buffer = null;
+        var length = checked((int)_image.GetBlock(entry.Index).Uncompressed);
+        var buffer = entry.Data ?? TakeBuffer(length);
         try
         {
-            var length = checked((int)_image.GetBlock(entry.Index).Uncompressed);
-            buffer = TakeBuffer(length);
             var started = Stopwatch.GetTimestamp();
-            _readers.Value!.DecodeBlock(entry.Index, buffer.AsSpan(0, length));
-            Interlocked.Add(ref _decodeTicks, Stopwatch.GetTimestamp() - started);
-            Interlocked.Add(ref _decodedBytes, length);
+            var stored = _readers.Value!.DecodeBlock(entry.Index, buffer.AsSpan(0, length), from, to);
+            var ticks = Stopwatch.GetTimestamp() - started;
+            var decoded = (to == BlockPart.Whole ? length : Kraken.ChunkMax) - (from == BlockPart.None ? 0 : Kraken.ChunkMax);
+            Interlocked.Add(ref _decodeTicks, ticks);
+            Interlocked.Add(ref _decodedBytes, decoded);
+            Interlocked.Add(ref _storedBytes, stored);
+            _statistics?.Decoded(from, to, stored, decoded, ticks);
         }
-        catch (Exception exception)
+        catch when (from == BlockPart.None)
         {
-            if (buffer is not null)
+            lock (_gate)
             {
-                lock (_gate)
-                {
-                    GiveBack(buffer);
-                }
+                GiveBack(buffer);
             }
 
-            Abandon(entry, exception);
             throw;
+        }
+
+        if (from != BlockPart.None)
+        {
+            return;
         }
 
         lock (_gate)
@@ -615,26 +697,87 @@ public sealed class Ps5PackageSource : IApp0Source
             // Keep at least the block just decoded, whatever the limit.
             while (_cacheBytes > _cacheBytesLimit && _lru.Last is { } oldest && oldest != entry.LruNode)
             {
-                _lru.RemoveLast();
-                _entries.Remove(oldest.Value.Index);
-                _cacheBytes -= oldest.Value.Data!.Length;
-                oldest.Value.Evicted = true;
-                GiveBackIfUnused(oldest.Value);
+                Evict(oldest.Value);
             }
         }
-
-        entry.Completion.SetResult();
     }
 
-    // Drops a failed entry so the next reader retries, and wakes the threads waiting on it.
-    private void Abandon(CacheEntry entry, Exception exception)
+    // Takes a decoded block out of the cache. Under the cache lock.
+    private void Evict(CacheEntry entry)
+    {
+        _lru.Remove(entry.LruNode!);
+        entry.LruNode = null;
+        _entries.Remove(entry.Index);
+        _cacheBytes -= entry.Data!.Length;
+        entry.Evicted = true;
+        GiveBackIfUnused(entry);
+    }
+
+    // Takes an entry whose decode failed out of the cache, so the next reader tries again.
+    private void Drop(CacheEntry entry)
     {
         lock (_gate)
         {
-            _entries.Remove(entry.Index);
+            if (entry.LruNode is not null)
+            {
+                Evict(entry);
+            }
+            else if (!entry.Evicted)
+            {
+                _entries.Remove(entry.Index);
+                entry.Evicted = true;
+            }
+        }
+    }
+
+    // SHARPEMU_PKG_STATS=1: every five seconds with work, the blocks decoded and how many of them only up to their first
+    // half, the bytes loaded and decoded, the bytes the game's reads took, and the time of the loads with their decodes
+    // (added up over the threads).
+    private sealed class PackageStatistics
+    {
+        private readonly object _gate = new();
+        private long _start = Stopwatch.GetTimestamp();
+        private long _blocks, _halves, _seconds, _stored, _decoded, _taken, _reads, _ticks, _longest;
+
+        public void Read(int bytes)
+        {
+            lock (_gate)
+            {
+                _reads++;
+                _taken += bytes;
+            }
         }
 
-        entry.Completion.TrySetException(exception);
+        public void Decoded(BlockPart from, BlockPart to, long stored, long decoded, long ticks)
+        {
+            string? report = null;
+            lock (_gate)
+            {
+                _blocks += from == BlockPart.None ? 1 : 0;
+                _halves += to == BlockPart.FirstChunk ? 1 : 0;
+                _seconds += from != BlockPart.None ? 1 : 0;
+                _stored += stored;
+                _decoded += decoded;
+                _ticks += ticks;
+                _longest = Math.Max(_longest, ticks);
+                var now = Stopwatch.GetTimestamp();
+                if (now - _start >= 5 * Stopwatch.Frequency)
+                {
+                    static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
+                    report = string.Create(CultureInfo.InvariantCulture,
+                        $"[PKG][STATS] ms={Ms(now - _start):F0} reads={_reads} read_mb={_taken / 1048576.0:F1} blocks={_blocks} first_half={_halves} " +
+                        $"second_half_later={_seconds} stored_mb={_stored / 1048576.0:F1} decoded_mb={_decoded / 1048576.0:F1} " +
+                        $"block_ms={Ms(_ticks):F0} block_max_ms={Ms(_longest):F1}");
+                    _start = now;
+                    _blocks = _halves = _seconds = _stored = _decoded = _taken = _reads = _ticks = _longest = 0;
+                }
+            }
+
+            if (report is not null)
+            {
+                Console.Error.WriteLine(report);
+            }
+        }
     }
 
     public void Dispose()
@@ -652,7 +795,7 @@ public sealed class Ps5PackageSource : IApp0Source
             Thread.Sleep(1);
         }
 
-        if (Environment.GetEnvironmentVariable(StatsVariable) == "1")
+        if (_statistics is not null)
         {
             var decodeMs = _decodeTicks * 1000.0 / Stopwatch.Frequency;
             var mib = _decodedBytes / (1024.0 * 1024);

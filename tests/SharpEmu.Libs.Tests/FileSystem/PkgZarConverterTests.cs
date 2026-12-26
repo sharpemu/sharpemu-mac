@@ -530,9 +530,19 @@ public sealed class PkgZarConverterTests : IDisposable
     // 32 KiB one stored Kraken; the outer image is laid out in order unless scrambled.
     private static byte[] BuildPs5(bool scramble)
     {
-        const long UblockSize = 0x40000;
         var files = GameFiles.Select(file => (file.Path, Data: Content(file.Path.Length + 7, file.Length))).ToList();
         files.Add(("sce_sys/param.json", System.Text.Encoding.UTF8.GetBytes("""{"titleId":"PPSA01234","applicationCategoryType":0,"override":true}""")));
+        // The 32 KiB module is stored Kraken.
+        return BuildPs5(files, scramble, block => block.Length == 0x8000 ? new StoredBlock(Ps5PkgTests.KrakenLiteralChunk(block), 1, 2) : null);
+    }
+
+    // A block as the image stores it: its bytes, the stored length of the first chunk and the NAPS codec flags.
+    internal sealed record StoredBlock(byte[] Bytes, uint FirstChunk, uint Flags);
+
+    // `store` gives a block of a file other than raw, or null.
+    internal static byte[] BuildPs5(IReadOnlyList<(string Path, byte[] Data)> files, bool scramble, Func<byte[], StoredBlock?> store)
+    {
+        const long UblockSize = 0x40000;
 
         // Logical layout: files on 4 KiB boundaries, then the metadata tail on a 64 KiB boundary.
         var placed = new List<(string Path, byte[] Data, long Offset)>();
@@ -616,7 +626,7 @@ public sealed class PkgZarConverterTests : IDisposable
             entries.Insert(0, (Offset: 0, Kind: 0));
         }
 
-        // Blocks: up to 256 KiB, cut at every boundary; the 32 KiB module is stored Kraken.
+        // Blocks: up to 256 KiB, cut at every boundary.
         var stored = new MemoryStream();
         var records = new List<byte[]>();
         long at = 0;
@@ -626,9 +636,17 @@ public sealed class PkgZarConverterTests : IDisposable
             var next = cuts.First(cut => cut > at);
             var length = (int)Math.Min(UblockSize, next - at);
             var block = logical.AsSpan((int)at, length).ToArray();
-            var kraken = length == 0x8000 && at != tailBase;
-            records.Add(Ps5PkgTests.CblockRecord((uint)(stored.Length & 0x3FFFF), kraken ? 2UL : 0));
-            stored.Write(kraken ? Ps5PkgTests.KrakenLiteralChunk(block) : block);
+            var other = at < tailBase ? store(block) : null;
+            var record = Ps5PkgTests.CblockRecord((uint)(stored.Length & 0x3FFFF), 0);
+            if (other is not null)
+            {
+                var flags = BinaryPrimitives.ReadUInt64LittleEndian(record) | ((ulong)(other.FirstChunk - 1) << 38) |
+                    ((ulong)(other.Flags & 7) << 56) | ((ulong)(other.Flags >> 4) << 59);
+                BinaryPrimitives.WriteUInt64LittleEndian(record, flags);
+            }
+
+            records.Add(record);
+            stored.Write(other?.Bytes ?? block);
             at += length;
         }
 

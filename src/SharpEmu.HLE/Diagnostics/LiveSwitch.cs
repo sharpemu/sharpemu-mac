@@ -439,6 +439,11 @@ public static class LiveSwitches
         ParseFlagEnvironment("SHARPEMU_ACM_REVERB_THREAD", Environment.GetEnvironmentVariable("SHARPEMU_ACM_REVERB_THREAD")),
         ParseFlag, static value => value != 0 ? "1" : "0"));
 
+    // A read that ends in the first half of a package block loads and decodes only that half (Ps5PackageSource).
+    public static readonly LiveSwitch PackageHalfBlocks = Add(new LiveSwitch("SHARPEMU_PKG_HALF_BLOCKS", LiveOwner.Immediate, "0|1",
+        ParseFlagEnvironment("SHARPEMU_PKG_HALF_BLOCKS", Environment.GetEnvironmentVariable("SHARPEMU_PKG_HALF_BLOCKS")),
+        ParseFlag, static value => value != 0 ? "1" : "0"));
+
     /// <summary>The delay probe's sites (<see cref="DiagDelay"/>), named delay.&lt;site&gt;; values in microseconds.</summary>
     public static readonly LiveSwitch[] Delays = CreateDelays();
 
