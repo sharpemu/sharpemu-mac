@@ -69,9 +69,12 @@ internal static class RageRenderTargetSize
     }
 
     /// <summary>The address of the sequence when exactly one executable site matches.</summary>
-    internal static ulong? Find(IReadOnlyList<EngineResolution.Segment> segments)
+    internal static ulong? Find(IReadOnlyList<EngineResolution.Segment> segments) => Find(segments, Signature);
+
+    /// <summary>The address of <paramref name="signature"/> (null bytes are wildcards) when exactly one executable site matches.</summary>
+    internal static ulong? Find(IReadOnlyList<EngineResolution.Segment> segments, byte?[] signature)
     {
-        var anchor = Signature.TakeWhile(value => value is not null).Select(value => value!.Value).ToArray();
+        var anchor = signature.TakeWhile(value => value is not null).Select(value => value!.Value).ToArray();
         ulong? found = null;
         foreach (var segment in segments)
         {
@@ -90,7 +93,7 @@ internal static class RageRenderTargetSize
                 }
 
                 var offset = from + hit;
-                if (Matches(span[offset..]))
+                if (Matches(span[offset..], signature))
                 {
                     if (found is not null)
                     {
@@ -107,16 +110,16 @@ internal static class RageRenderTargetSize
         return found;
     }
 
-    private static bool Matches(ReadOnlySpan<byte> code)
+    private static bool Matches(ReadOnlySpan<byte> code, byte?[] signature)
     {
-        if (code.Length < Signature.Length)
+        if (code.Length < signature.Length)
         {
             return false;
         }
 
-        for (var index = 0; index < Signature.Length; index++)
+        for (var index = 0; index < signature.Length; index++)
         {
-            if (Signature[index] is { } expected && code[index] != expected)
+            if (signature[index] is { } expected && code[index] != expected)
             {
                 return false;
             }

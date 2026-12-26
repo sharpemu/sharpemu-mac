@@ -57,5 +57,7 @@ public sealed class GameRootSource : IApp0Source
 
     public int Read(int file, ulong offset, Span<byte> destination) => _inner.Read(file, offset, destination);
 
+    public void Prefetch(int file, ulong offset, ulong length) => _inner.Prefetch(file, offset, length);
+
     public void Dispose() => _inner.Dispose();
 }

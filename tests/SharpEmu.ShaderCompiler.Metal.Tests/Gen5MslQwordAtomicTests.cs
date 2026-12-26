@@ -180,6 +180,46 @@ public sealed class Gen5MslQwordAtomicTests(ITestOutputHelper output)
         }
     }
 
+    // The same qword with half the lanes only reading it: an ADD_X2 of 0 takes no lock (QwordAtomicThatOnlyReads) and must
+    // still return one whole value the other lanes left there, never the low dword of one and the high dword of another.
+    [Fact]
+    public void AnX2AtomicThatChangesNothingReadsAWholeValueBetweenTheOthers()
+    {
+        const uint groups = 64;
+        const int returns = 64;
+        const int total = (int)groups * Lanes;
+        const ulong operand = 0x0000_0001_8000_0001ul;
+        const ulong initialValue = 0x0000_0000_FFFF_FF00ul;
+        var shader = CompileBound(ContendedProgram(0x52, operand, oddLanesOnlyRead: true), returns + total * 8);
+        Assert.Contains("sharpemu_pair_load(sharpemu_pair_lock(", shader.Source, StringComparison.Ordinal);
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        var initial = new byte[returns + total * 8];
+        BinaryPrimitives.WriteUInt64LittleEndian(initial, initialValue);
+        var result = Execute(shader, initial, groups, out var stepCapHits);
+        Assert.Equal(0u, stepCapHits);
+        Assert.Equal(initialValue + (ulong)total / 2 * operand, BinaryPrimitives.ReadUInt64LittleEndian(result));
+        for (var ticket = 0; ticket < total; ticket++)
+        {
+            var seen = BinaryPrimitives.ReadUInt64LittleEndian(result.AsSpan(returns + ticket * 8)) - initialValue;
+            Assert.Equal(0ul, seen % operand);
+            Assert.InRange(seen / operand, 0ul, (ulong)total / 2);
+        }
+    }
+
+    // What a 64-bit OR, XOR, ADD, SUB or AND takes no lock for, and that no other form reads without one.
+    [Theory]
+    [MemberData(nameof(QwordOpcodes))]
+    public void OnlyTheFormsThatCanLeaveTheQwordAloneReadItWithoutTheLock(uint opcode, bool glc)
+    {
+        var source = CompileBound(PerLaneProgram(opcode, glc, resource: 8), BufferBytes).Source;
+        var entry = source[source.IndexOf("kernel void", StringComparison.Ordinal)..];
+        Assert.Equal(opcode is 0x51 or 0x52 or 0x53 or 0x59 or 0x5A or 0x5B, entry.Contains("sharpemu_pair_load(", StringComparison.Ordinal));
+    }
+
     // Global X2 atomics share EmitQwordAtomic: every form compiles, GLC returns the pair.
     [Theory]
     [MemberData(nameof(QwordOpcodes))]
@@ -274,7 +314,7 @@ public sealed class Gen5MslQwordAtomicTests(ITestOutputHelper output)
 
     // Every lane takes a ticket (BUFFER_ATOMIC_ADD on the dword at 8) and runs one GLC X2
     // atomic on the qword at 0, storing what it returned at 64 + 8 * ticket.
-    private static Gen5ComputeFixture ContendedProgram(uint opcode, ulong operand)
+    private static Gen5ComputeFixture ContendedProgram(uint opcode, ulong operand, bool oddLanesOnlyRead = false)
     {
         if (opcode == 0x51)
         {
@@ -289,6 +329,15 @@ public sealed class Gen5MslQwordAtomicTests(ITestOutputHelper output)
             0x340E0C83,                         // v_lshlrev_b32 v7, 3, v6
             0x7E0802FF, (uint)operand,          // v_mov_b32 v4, operand low
             0x7E0A02FF, (uint)(operand >> 32),  // v_mov_b32 v5, operand high
+            .. oddLanesOnlyRead
+                ? new uint[]
+                {
+                    0x36100081,                 // v_and_b32 v8, 1, v0
+                    0x7D841080,                 // v_cmp_eq_u32 vcc_lo, 0, v8
+                    0x02080880,                 // v_cndmask_b32 v4, 0, v4, vcc_lo
+                    0x020A0A80,                 // v_cndmask_b32 v5, 0, v5, vcc_lo
+                }
+                : [],
             0xE0004000u | (opcode << 18), 0x80020400, // buffer_atomic_*_x2 v[4:5], off, s[8:11], 0 glc
             0xBF8C3F70,                         // s_waitcnt vmcnt(0)
             0xE0741040, 0x80020407,             // buffer_store_dwordx2 v[4:5], v7, s[8:11], 0 offen offset:64

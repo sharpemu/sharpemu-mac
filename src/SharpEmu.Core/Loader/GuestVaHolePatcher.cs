@@ -23,6 +23,7 @@ namespace SharpEmu.Core.Loader;
 // title that mixes a patched base with constants it computes from the unpatched one would split
 // between two places:
 //  - GTA V Enhanced (RAGE) stores its streaming arena base in a global;
+//  - newer RAGE builds start with that global already set, and hand out all their memory from it;
 //  - Ghost of Tsushima maps its arenas one batch entry at a time (0x10_0000_0000 for libc and its
 //    direct-memory pools, 0x11_0000_0000 and 0x15_0000_0000 for two more) from a base it keeps in a
 //    global after the call.
@@ -55,6 +56,26 @@ internal static class GuestVaHolePatcher
         0x48, 0x89, AnyByte,
         0x48, 0x89, 0x05,
     ];
+
+    // lea rdi, [rbp+disp8]; mov ecx, align; mov edx, FIXED | NO_OVERWRITE; mov rsi, size; mov rax, [r64]; mov [rbp+disp8], rax;
+    // mov rax, [rip+disp32]; mov [rdi], rax; call sceKernelReserveVirtualRange
+    // Newer RAGE builds hand out their whole address space this way: the next free address is a global, which starts at the user
+    // area's first byte and moves up by what each block got from the kernel.
+    private static readonly short[] RageArenaCursorSignature =
+    [
+        0x48, 0x8D, 0x7D, AnyByte,
+        0xB9, AnyByte, AnyByte, AnyByte, AnyByte,
+        0xBA, 0x90, 0x00, 0x40, 0x00,
+        0x48, 0x89, AnyByte,
+        0x49, 0x8B, AnyByte,
+        0x48, 0x89, 0x45, AnyByte,
+        0x48, 0x8B, 0x05, AnyByte, AnyByte, AnyByte, AnyByte,
+        0x48, 0x89, 0x07,
+        0xE8,
+    ];
+
+    // Where the global's displacement is in that signature; it counts from the end of its instruction.
+    private const int RageArenaCursorDisplacement = 27;
 
     // movabs rax, base; vmovups [rbx], ymm0; mov qword [rbx+0x20], 0; vxorps xmm0, xmm0, xmm0;
     // mov [rbx+0x28], rax - Ghost of Tsushima's engine describes each of its two virtual-memory regions
@@ -117,6 +138,25 @@ internal static class GuestVaHolePatcher
         }
 
         return sites;
+    }
+
+    // The globals a RAGE build keeps its next free address in, as offsets from the start of this code.
+    internal static List<long> FindArenaCursors(ReadOnlySpan<byte> code)
+    {
+        var cursors = new List<long>();
+        ReadOnlySpan<byte> flags = [0xBA, 0x90, 0x00, 0x40, 0x00];
+        const int flagsAt = 9;
+        for (var at = 0; code[at..].IndexOf(flags) is >= 0 and var next; at += next + 1)
+        {
+            var offset = at + next - flagsAt;
+            if (offset >= 0 && Matches(code, offset, RageArenaCursorSignature))
+            {
+                const int end = RageArenaCursorDisplacement + sizeof(int);
+                cursors.Add((long)offset + end + BitConverter.ToInt32(code.Slice(offset + RageArenaCursorDisplacement, sizeof(int))));
+            }
+        }
+
+        return cursors;
     }
 
     private static bool FeedsOneEntryBatchMap(ReadOnlySpan<byte> code, int next)
@@ -303,6 +343,11 @@ internal static class GuestVaHolePatcher
             }
 
             Span<byte> immediate = stackalloc byte[8];
+            foreach (var cursor in FindArenaCursors(bytes))
+            {
+                patched += MoveArenaCursor(memory, unchecked(segmentStart + (ulong)cursor)) ? 1 : 0;
+            }
+
             var sites = FindArenaBaseSites(bytes);
             if (sites.Count != 0 && !MovesArenaBases(bytes, sites, GuestVaHole.Translates))
             {
@@ -333,6 +378,29 @@ internal static class GuestVaHolePatcher
         }
 
         return patched;
+    }
+
+    // Moves the start of a RAGE arena that one global hands out. These builds use the AMM area too, so theirs goes above it.
+    private static bool MoveArenaCursor(IVirtualMemory memory, ulong cursor)
+    {
+        Span<byte> value = stackalloc byte[sizeof(ulong)];
+        if (!memory.TryRead(cursor, value) || BitConverter.ToUInt64(value) != WindowStart)
+        {
+            return false;
+        }
+
+        GuestVaHole.RelocateAboveAmmArea();
+        var moved = unchecked(WindowStart + GuestVaHole.Shift);
+        BitConverter.TryWriteBytes(value, moved);
+        var ok = memory.TryWrite(cursor, value);
+        Console.Error.WriteLine(
+            $"[LOADER][INFO] VA hole patch: arena start 0x{WindowStart:X} -> 0x{moved:X} in the global at 0x{cursor:X16} ok={ok}");
+        if (ok)
+        {
+            GuestVaHole.NoteArenaBaseMoved();
+        }
+
+        return ok;
     }
 
     private static int MoveRegionDescriptors(IVirtualMemory memory, ulong segmentStart, ReadOnlySpan<byte> code)

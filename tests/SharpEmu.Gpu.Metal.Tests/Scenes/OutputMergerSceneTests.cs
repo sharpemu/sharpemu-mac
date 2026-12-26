@@ -364,6 +364,54 @@ public sealed class OutputMergerSceneTests(ITestOutputHelper output) : SceneTest
         AssertClean(RunUnormCells(controls, Src));
     }
 
+    /// <summary>
+    /// A one-channel target in each order CB_COLOR_INFO.COMP_SWAP names: it stores the red, green, blue or alpha of the
+    /// shader (order 3 is an A8 mask), blended as that channel of the equation. The source is black, as a mask brush is, so
+    /// an equation that took another channel for SRC_ALPHA leaves nothing.
+    /// </summary>
+    [Theory]
+    [InlineData(0u, false)]
+    [InlineData(1u, false)]
+    [InlineData(2u, false)]
+    [InlineData(3u, false)]
+    [InlineData(3u, true)]
+    public void AOneChannelTargetBlendsTheChannelItsOrderStores(uint order, bool separateAlpha)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        const byte stored = 90;
+        float[] src = order == 3 ? [0f, 0f, 0f, 0.6f] : Src;
+        // A target without alpha reads 1 for it; the host's blend constant is per channel, so only red's and alpha's are its own.
+        float[] dst = [stored / 255f, stored / 255f, stored / 255f, order == 3 ? stored / 255f : 1f];
+        var factors = AllFactors.Where(factor => order is 0 or 3 || factor is not (ConstColor or InvConstColor)).ToArray();
+        var controls = (from source in factors from destination in factors
+            select separateAlpha ? Ctl(Zero, Max, Zero, source, Add, destination, separateAlpha: true) : Ctl(source, Add, destination)).ToArray();
+        var target = FilledTarget(rig, Size, Size, [stored]);
+        var state = new SceneState(Size, Size).ColorTarget(0, target, Size, Size, Fmt8, NtUnorm, compSwap: order, blendClamp: true);
+        SetBlendConstant(state, Constant);
+        var pm4 = new ScenePm4();
+        for (var cell = 0; cell < controls.Length; cell++)
+        {
+            state.Context[Cx.CbBlend0Control] = controls[cell];
+            DrawQuad(rig, pm4, state, ScenePrograms.InterpolatedColor, src, cell);
+        }
+
+        rig.Submit(pm4);
+        var pixels = rig.ReadImage<byte>(target, Size, Size);
+        var errors = new List<string>();
+        for (var cell = 0; cell < controls.Length; cell++)
+        {
+            var got = pixels[(cell / CellsPerRow * CellSize * (int)Size) + (cell % CellsPerRow * CellSize)];
+            var want = ToUnorm8(Blend(src, dst, Constant, controls[cell])[order]);
+            if (Math.Abs(got - want) > 1)
+            {
+                errors.Add($"order {order} ctl=0x{controls[cell]:X8}: got {got} want {want}");
+            }
+        }
+
+        AssertClean(errors);
+    }
+
     [Fact]
     public void ABlendDisabledTargetIsOverwrittenWhateverTheFactorFields()
     {

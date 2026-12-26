@@ -27,4 +27,9 @@ public interface IApp0Source : IDisposable
     // Copies file bytes from offset into destination; returns the count read, short at the end of
     // the file.
     int Read(int file, ulong offset, Span<byte> destination);
+
+    // Says that the range will be read soon: a source that has to decode it may start now, on threads of its own.
+    void Prefetch(int file, ulong offset, ulong length)
+    {
+    }
 }

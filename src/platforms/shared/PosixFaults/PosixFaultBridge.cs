@@ -73,6 +73,9 @@ internal static unsafe class PosixFaultBridge
     // saved each other's trampoline as the "previous" action and cleared each other's warm-up flag.
     private static readonly object InstallGate = new();
     private static bool _handlersInstalled;
+
+    // PosixSignalLayout.FindSignalEntry, looked up before the handlers are installed.
+    private static ulong _signalEntry;
     private static nint _signalTrampoline;
     private static bool _rawRecoveryEnabled;
 
@@ -161,6 +164,7 @@ internal static unsafe class PosixFaultBridge
             Console.Error.WriteLine("[LOADER][INFO] Raw sentinel recovery disabled by SHARPEMU_DISABLE_RAW_HANDLER=1");
         }
 
+        _signalEntry = PosixSignalLayout.FindSignalEntry();
         InstallGuestCodeReader();
         GuestImageWriteTracker.InitializeNativeFaultDiagnostics();
         WarmUpSignalPath(handlers.WarmUp);
@@ -180,7 +184,9 @@ internal static unsafe class PosixFaultBridge
         }
 
         _handlersInstalled = true;
-        Console.Error.WriteLine("[LOADER][INFO] POSIX signal exception bridge installed (SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGSYS)");
+        Console.Error.WriteLine(
+            "[LOADER][INFO] POSIX signal exception bridge installed (SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGSYS)" +
+            (_signalEntry == 0 ? "" : $", signal entry 0x{_signalEntry:X}"));
     }
 
     /// <summary>
@@ -314,6 +320,12 @@ internal static unsafe class PosixFaultBridge
             // unmapped address): restore the default action and return so the
             // re-executed instruction terminates the process.
             RestoreDefaultAction(signal);
+            return;
+        }
+
+        if (IsOvertakenFault(signal, siginfo, ucontext, _signalEntry))
+        {
+            // The other signal runs, its thread returns to the access, and that faults again.
             return;
         }
 
@@ -719,6 +731,30 @@ internal static unsafe class PosixFaultBridge
     /// <summary>The guest address of a fault: memory in the host's blocked window is mapped at its twin.</summary>
     private static ulong GetFaultAddress(nint siginfo, byte* registers) =>
         GuestAddressWindow.ToGuest(GetNativeFaultAddress(siginfo, registers));
+
+    /// <summary>
+    /// Whether another signal of the thread (the runtime stops threads with one) reached it together with the fault and was
+    /// entered first. The fault then arrives with that signal's first instruction as its place and with the address of the
+    /// access that really faulted, so nothing about the access can be read from the frame: which code made it, whether it
+    /// wrote. The first instruction itself pushes a register and touches nothing but the word below the stack pointer.
+    /// </summary>
+    internal static bool IsOvertakenFault(int signal, nint siginfo, nint ucontext, ulong signalEntry)
+    {
+        if (signalEntry == 0 || (signal != PosixSigSegv && signal != PosixSignalLayout.SigBus))
+        {
+            return false;
+        }
+
+        var registers = PosixSignalLayout.GetRegisterBase(ucontext);
+        if (registers == null || *(ulong*)(registers + PosixSignalLayout.RegisterOffsets[16]) != signalEntry)
+        {
+            return false;
+        }
+
+        const ulong Reach = 256;
+        var stack = *(ulong*)(registers + PosixSignalLayout.RegisterOffsets[4]);
+        return GetNativeFaultAddress(siginfo, registers) - (stack - Reach) >= 2 * Reach;
+    }
 
     private static bool IsUntranslatedWindowAccess(int signal, nint siginfo, nint ucontext)
     {

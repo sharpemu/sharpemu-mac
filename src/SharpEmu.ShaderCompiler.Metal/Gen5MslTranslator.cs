@@ -5259,27 +5259,15 @@ public static partial class Gen5MslTranslator
                 }
                 else
                 {
-                    // A GLC store writes through to where other workgroups' GLC loads read.
+                    // A GLC store writes through to where other workgroups' GLC loads read. Two dwords are stored without the
+                    // pair's lock (EmitPairLocked): around the stores of a BVH build it left broken trees behind.
                     _usesCoherentLoads |= glc;
-                    string DwordAddress(uint index) => byteAddress.Contiguous ? $"{byteAddress.Base} + {index * 4}u" : byteAddress.At(index * 4);
-                    void Stores()
+                    for (uint index = 0; index < dwordCount; index++)
                     {
-                        for (uint index = 0; index < dwordCount; index++)
-                        {
-                            Line(glc
-                                ? $"sharpemu_store_dword_coherent(b{bindingIndex}, {BufferBytes(bindingIndex)}, {DwordAddress(index)}, v[{sourceVectorRegister + index}]);"
-                                : StoreDwordStatement(bindingIndex, DwordAddress(index), $"v[{sourceVectorRegister + index}]"));
-                        }
-                    }
-
-                    if (glc && dwordCount == 2)
-                    {
-                        // The hardware writes the pair as one access: a GLC LOAD_DWORDX2 sees all of it or nothing.
-                        EmitPairLocked($"b{bindingIndex} + (({DwordAddress(0)}) >> 2)", Stores);
-                    }
-                    else
-                    {
-                        Stores();
+                        var dwordAddress = byteAddress.Contiguous ? $"{byteAddress.Base} + {index * 4}u" : byteAddress.At(index * 4);
+                        Line(glc
+                            ? $"sharpemu_store_dword_coherent(b{bindingIndex}, {BufferBytes(bindingIndex)}, {dwordAddress}, v[{sourceVectorRegister + index}]);"
+                            : StoreDwordStatement(bindingIndex, dwordAddress, $"v[{sourceVectorRegister + index}]"));
                     }
                 }
 

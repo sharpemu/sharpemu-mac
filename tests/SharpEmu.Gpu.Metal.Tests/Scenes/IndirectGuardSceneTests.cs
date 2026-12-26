@@ -415,6 +415,89 @@ public sealed class IndirectGuardSceneTests(ITestOutputHelper output) : SceneTes
         Assert.Equal(2, rig.Host.IndirectGuardCounts.Dispatches);
     }
 
+    private const uint ThreadDimensions = 0x21;
+
+    private static int ThreadsRun(SceneRig rig, ulong output)
+    {
+        var words = rig.Read<uint>(output, (int)(Threads * MaxGroups * 2));
+        return Enumerable.Range(0, (int)(Threads * MaxGroups)).Count(index => words[index * 2] != Untouched);
+    }
+
+    /// <summary>
+    /// Counts in threads are converted by the guard the group shares, and each dispatch runs exactly its threads, the last
+    /// group in part. Ordered by the stream they share it too; without the switch each has a conversion pass of its own.
+    /// </summary>
+    [Theory]
+    [InlineData(true, false, 1)]
+    [InlineData(true, true, 1)]
+    [InlineData(false, false, 0)]
+    [InlineData(false, true, 0)]
+    public void CountsInThreadsShareOneGuard(bool enabled, bool ordered, int guards)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var saved = LiveSwitches.OverlapThreadDispatch.Value;
+        try
+        {
+            LiveSwitches.OverlapThreadDispatch.SetNow(enabled ? 1 : 0);
+            uint[] threads = [Threads - 3, 1, (Threads * 3) + 5, 0];
+            var records = threads.Select(_ => Record(rig)).ToArray();
+            var outputs = threads.Select(_ => GroupOutput(rig)).ToArray();
+            rig.Host.NextDispatchMayOverlap = true;
+            var pm4 = new ScenePm4();
+            for (var index = 0; index < threads.Length; index++)
+            {
+                IndirectArgumentSceneTests.WriteRecordOnTheGpu(rig, pm4, records[index], threads[index], 1, 1);
+            }
+
+            pm4.Event(ScenePm4.EventCsPartialFlush);
+            for (var index = 0; index < threads.Length; index++)
+            {
+                if (ordered) pm4.Event(ScenePm4.EventCsPartialFlush);
+                Consumer(rig, pm4, outputs[index]).DispatchIndirect(records[index], ThreadDimensions);
+            }
+
+            var overlapped = rig.Host.GuestDispatchOrder.Overlapped;
+            rig.Submit(pm4);
+            Assert.Empty(rig.Fatals);
+            Assert.Equal(threads.Select(static count => (int)count), outputs.Select(address => ThreadsRun(rig, address)));
+            var counts = rig.Host.IndirectGuardCounts;
+            Assert.Equal((guards, guards * threads.Length), (counts.Dispatches, counts.DispatchRecords));
+            // The dispatches that write the records run beside each other in every case.
+            Assert.Equal((threads.Length - 1) * (enabled && !ordered ? 2 : 1), rig.Host.GuestDispatchOrder.Overlapped - overlapped);
+        }
+        finally
+        {
+            LiveSwitches.OverlapThreadDispatch.SetNow(saved);
+        }
+    }
+
+    /// <summary>Thread counts written again behind the guard that read them are converted again.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AThreadRecordRewrittenBetweenTwoDispatchesIsGuardedAgain(bool concurrentEncoder)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var record = Record(rig);
+        ulong[] outputs = [GroupOutput(rig), GroupOutput(rig)];
+        rig.Host.NextDispatchMayOverlap = concurrentEncoder;
+        var pm4 = new ScenePm4();
+        for (var index = 0u; index < 2; index++)
+        {
+            IndirectArgumentSceneTests.WriteRecordOnTheGpu(rig, pm4, record, 7 + (index * Threads), 1, 1);
+            pm4.Event(ScenePm4.EventCsPartialFlush);
+            Consumer(rig, pm4, outputs[index]).DispatchIndirect(record, ThreadDimensions);
+            pm4.Event(ScenePm4.EventCsPartialFlush);
+        }
+
+        rig.Submit(pm4);
+        Assert.Empty(rig.Fatals);
+        Assert.Equal([7, 7 + (int)Threads], outputs.Select(address => ThreadsRun(rig, address)));
+        Assert.Equal(2, rig.Host.IndirectGuardCounts.Dispatches);
+    }
+
     /// <summary>A program compiled with its group axes in another order gets its counts on those axes, or none past the cap.</summary>
     [Theory]
     [InlineData(new[] { 0, 1, 2 }, new uint[] { 3, 5, 7 }, new uint[] { 3, 5, 7 })]
