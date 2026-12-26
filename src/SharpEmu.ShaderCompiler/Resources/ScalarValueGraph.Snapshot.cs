@@ -12,11 +12,12 @@ public sealed partial class ScalarValueGraph
     // never process-local IDs. Two-pass restoration preserves loop phi cycles.
     internal void WriteSnapshot(BinaryWriter writer)
     {
-        var indices = new Dictionary<ScalarValue, int>(_values.Count);
-        for (var i = 0; i < _values.Count; i++) indices.Add(_values[i], i);
+        var planning = Planning;
+        var indices = new Dictionary<ScalarValue, int>(planning.Values.Count);
+        for (var i = 0; i < planning.Values.Count; i++) indices.Add(planning.Values[i], i);
         void Reference(ScalarValue? value) => writer.Write(value is null ? -1 : indices[value]);
-        writer.Write(_values.Count);
-        foreach (var value in _values)
+        writer.Write(planning.Values.Count);
+        foreach (var value in planning.Values)
         {
             writer.Write((byte)value.Kind);
             writer.Write((byte)value.Type);
@@ -27,8 +28,8 @@ public sealed partial class ScalarValueGraph
             writer.Write(value.PhiPredecessors.Length);
             foreach (var predecessor in value.PhiPredecessors) writer.Write(predecessor);
         }
-        writer.Write(_internedValues.Count);
-        foreach (var entry in _internedValues)
+        writer.Write(planning.InternedValues.Count);
+        foreach (var entry in planning.InternedValues)
         {
             Reference(entry.Value);
             writer.Write(entry.Payload);
@@ -58,13 +59,13 @@ public sealed partial class ScalarValueGraph
         }
         writer.Write(CallRecordArguments.Count);
         foreach (var (pc, (low, high)) in CallRecordArguments) { writer.Write(pc); Reference(low); Reference(high); }
-        writer.Write(_undefinedOrigins.Count);
-        foreach (var (value, origin) in _undefinedOrigins)
+        writer.Write(planning.UndefinedOrigins.Count);
+        foreach (var (value, origin) in planning.UndefinedOrigins)
         {
             Reference(value); writer.Write(origin.Pc); writer.Write(origin.Opcode);
         }
-        writer.Write(_bitScanInstructions.Count);
-        foreach (var (value, pc) in _bitScanInstructions) { Reference(value); writer.Write(pc); }
+        writer.Write(planning.BitScanInstructions.Count);
+        foreach (var (value, pc) in planning.BitScanInstructions) { Reference(value); writer.Write(pc); }
         writer.Write(BuilderInstruction.Pc);
         writer.Write(BuilderInstruction.Opcode ?? "");
     }
@@ -75,6 +76,7 @@ public sealed partial class ScalarValueGraph
         var graph = new ScalarValueGraph(program,
             IrControlFlowGraph.Build(program.Instructions, Gen5IrBranchResolver.Instance),
             MemoryAccessTable.Build(program, fixedFunctionVertexLoads), userDataBase, userDataCount, waveSize, excludedUserDataRegisters, dynamicUserData);
+        var planning = graph.Planning;
         int Count(int maximum = 1_000_000)
         {
             var count = reader.ReadInt32();
@@ -103,9 +105,9 @@ public sealed partial class ScalarValueGraph
                 throw new InvalidDataException("Invalid graph snapshot phi.");
             var value = ScalarValue.CreateInterned(kind, type, operation, payload, refs.Length == 0 ? [] : new ScalarValue[refs.Length]);
             if (kind == ScalarValueKind.Phi) value.SetPhiOperands(predecessors, value.Operands);
-            graph._values.Add(value);
+            planning.Values.Add(value);
         }
-        ScalarValue Node(int index) => (uint)index < (uint)count ? graph._values[index]
+        ScalarValue Node(int index) => (uint)index < (uint)count ? planning.Values[index]
             : throw new InvalidDataException("Invalid graph snapshot reference.");
         ScalarValue? Reference()
         {
@@ -114,7 +116,7 @@ public sealed partial class ScalarValueGraph
         }
         ScalarValue Required() => Reference() ?? throw new InvalidDataException("Missing graph snapshot node.");
         for (var i = 0; i < count; i++)
-            for (var j = 0; j < operands[i].Length; j++) graph._values[i].Operands[j] = Node(operands[i][j]);
+            for (var j = 0; j < operands[i].Length; j++) planning.Values[i].Operands[j] = Node(operands[i][j]);
         var internedCount = Count(count);
         for (var i = 0; i < internedCount; i++)
         {
@@ -122,9 +124,9 @@ public sealed partial class ScalarValueGraph
             var payload = reader.ReadUInt64();
             var identity = reader.ReadUInt64();
             var hash = InternHash(value.Kind, value.Type, payload, value.Operation, value.Operands, identity);
-            var head = graph._interned.TryGetValue(hash, out var first) ? first : -1;
-            graph._interned[hash] = graph._internedValues.Count;
-            graph._internedValues.Add(new(value, payload, identity, head));
+            var head = planning.Interned.TryGetValue(hash, out var first) ? first : -1;
+            planning.Interned[hash] = planning.InternedValues.Count;
+            planning.InternedValues.Add(new(value, payload, identity, head));
         }
         var accessCount = Count();
         if (accessCount != graph.Memory.Count) throw new InvalidDataException("Graph memory table changed.");
@@ -148,9 +150,9 @@ public sealed partial class ScalarValueGraph
         for (var index = 0; index < callRecordArguments; index++)
             graph.CallRecordArguments.Add(reader.ReadUInt32(), (Required(), Required()));
         var origins = Count(count);
-        for (var i = 0; i < origins; i++) graph._undefinedOrigins.Add(Required(), (reader.ReadUInt32(), reader.ReadString()));
+        for (var i = 0; i < origins; i++) planning.UndefinedOrigins.Add(Required(), (reader.ReadUInt32(), reader.ReadString()));
         var bitScans = Count(count);
-        for (var i = 0; i < bitScans; i++) graph._bitScanInstructions.Add(Required(), reader.ReadUInt32());
+        for (var i = 0; i < bitScans; i++) planning.BitScanInstructions.Add(Required(), reader.ReadUInt32());
         var pc = reader.ReadUInt32();
         var opcode = reader.ReadString();
         graph.BuilderInstruction = (pc, opcode.Length == 0 ? null! : opcode);

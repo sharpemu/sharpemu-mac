@@ -422,7 +422,32 @@ public static partial class Gen5MslTranslator
         /// <summary>The EXEC term of a condition that also guards on something else, as a
         /// prefix that disappears when every lane is provably set.</summary>
         private string ExecCondition(string rest) =>
-            _execKnownFull ? rest : $"exec && {rest}";
+            _execKnownFull ? rest : $"exec && {AndOperand(rest)}";
+
+        /// <summary><paramref name="condition"/> as an operand of <c>&amp;&amp;</c>: in parentheses when an operator
+        /// that binds looser stands outside its own. Without them "exec &amp;&amp; a || b" holds for a lane EXEC switched
+        /// off, and its store lands wherever the leftover registers point.</summary>
+        private static string AndOperand(string condition)
+        {
+            var depth = 0;
+            for (var index = 0; index < condition.Length; index++)
+            {
+                switch (condition[index])
+                {
+                    case '(' or '[' or '{':
+                        depth++;
+                        break;
+                    case ')' or ']' or '}':
+                        depth--;
+                        break;
+                    case '?' when depth == 0:
+                    case '|' when depth == 0 && index + 1 < condition.Length && condition[index + 1] == '|':
+                        return $"({condition})";
+                }
+            }
+
+            return condition;
+        }
 
         /// <summary>A value that survives only where EXEC has the lane set — the form an
         /// export or a stage output takes, since those assign unconditionally.</summary>
