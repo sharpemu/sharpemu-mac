@@ -40,7 +40,7 @@ public sealed class DispatchChainHeapTests : IDisposable
         [.. new[]
         {
             LiveSwitches.OverlapBuffersApart, LiveSwitches.OverlapSameProgram, LiveSwitches.OverlapHeap,
-            LiveSwitches.OverlapSameOutputs, LiveSwitches.OverlapSharedArena, LiveSwitches.OverlapIndirectStep, LiveSwitches.OverlapStepInPlace,
+            LiveSwitches.OverlapSameOutputs, LiveSwitches.OverlapSharedArena, LiveSwitches.OverlapIndirectStep, LiveSwitches.OverlapStepInPlace, LiveSwitches.OverlapStepWindows,
         }.Select(static live => (live, live.Value))];
     private ulong _submit;
 
@@ -507,6 +507,40 @@ public sealed class DispatchChainHeapTests : IDisposable
         Dispatch(new Use(Store: ImageA, Sample: ImageA) { Arguments = CountTable + 0x20, Hash = 2 });
 
         AssertOverlaps(true, false);
+    }
+
+    private static Use WithPointer(Use use) => use with
+    {
+        OwnDescriptors = false,
+        ReadsHeap = false,
+        // The planner's 16 MiB for a pointer whose offset nothing bounds: what it may reach beyond them is everything.
+        Ranges = [new DeviceAddressRange(0, 0x3_0000_0000, DeviceAddressRangePlanner.MaxRangeBytes, Planned: true, Written: false)],
+    };
+
+    // A pointer with a planned range and no bound reaches the row's outputs like one without a range does. Only between the
+    // programs of the row: what comes before it, after it, or fills other arrays is ordered for the same reach.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheUnprovenReachOfAStepsPointersDoesNotOrderIt(bool enabled)
+    {
+        LiveSwitches.OverlapIndirectStep.SetNow(1);
+        LiveSwitches.OverlapStepWindows.SetNow(enabled ? 1 : 0);
+        Dispatch(new Use(Written, BufferDescriptor(BufferB, 4, 16)) { Hash = 9 });
+        Dispatch(WithPointer(Material(1, CountTable)));
+        Dispatch(WithPointer(Material(2, CountTable + 0x20)));
+        Dispatch(WithPointer(Material(3, CountTable + 0x40)));
+        // Other arrays.
+        Dispatch(WithPointer(Material(4, CountTable + 0x60, output: BufferB)));
+        // Reads the row's arrays behind it, through a pointer.
+        Dispatch(WithPointer(new Use(Read, BufferDescriptor(BufferB + 0x1000, 4, 4)) { Hash = 5 }));
+        // Fills what the reader before may read.
+        Dispatch(new Use(Written, BufferDescriptor(BufferA, 4, 16)) { Hash = 6 });
+        // The first of a row, behind another program's pointer.
+        Dispatch(WithPointer(new Use(Read, BufferDescriptor(BufferB, 4, 4)) { Hash = 7 }), marked: false);
+        Dispatch(new Use(Written, BufferDescriptor(BufferA, 4, 16)) { Hash = 8, Arguments = CountTable });
+
+        AssertOverlaps(true, false, enabled, enabled, false, false, false, false, false);
     }
 
     // Where every program of the row reads back the image it writes, each updates its own work items: beside each other. A

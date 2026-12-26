@@ -316,8 +316,12 @@ internal sealed class DispatchChain : IGuardedArguments
         if (cause == OverlapCause.None)
         {
             // Last, so that its counts are the orderings nothing else asked for.
-            cause = _groupWritten.Meets(_recordPointerTails) ? OverlapCause.PointerWindowReadAfterWrite
-                : _groupPointerTails.Meets(_groupRecordWritten) ? OverlapCause.PointerWindowWriteAfterRead
+            // Between the programs of one indirect step such a reach says no more than a pointer without a planned range does
+            // (UnprovenReadsMeet): all that is known is where it starts. A row whose outputs lay behind its geometry in one
+            // arena was ordered program by program for it.
+            var step = _recordIsStep && LiveSwitches.OverlapStepWindows.Value != 0 ? _recordOutputs : 0;
+            cause = _groupWritten.MeetsOtherTag(_recordPointerTails, step) ? OverlapCause.PointerWindowReadAfterWrite
+                : _groupPointerTails.MeetsOtherTag(_groupRecordWritten, step) ? OverlapCause.PointerWindowWriteAfterRead
                 : OverlapCause.None;
         }
 
@@ -691,7 +695,7 @@ internal sealed class DispatchChain : IGuardedArguments
         _groupProgram = _groupEmpty || _groupProgram == _recordProgram ? _recordProgram : 0;
         _groupEmpty = false;
         _groupTouched.Add(_groupRecordTouched, 0);
-        _groupWritten.Add(_groupRecordWritten, _recordProgram);
+        _groupWritten.Add(_groupRecordWritten, _recordProgram, _recordOutputs);
         foreach (var span in _groupRecordRead)
         {
             _groupRead.Add(span, _recordProgram, _recordArenas.Count != 0 && _recordArenas.Contains(span) ? ArenaTag : 0);
@@ -701,7 +705,7 @@ internal sealed class DispatchChain : IGuardedArguments
         _groupAtomic.Add(_groupRecordAtomic, _recordProgram);
         _groupAddressed.Add(_recordAddressed, 0);
         _groupAddressedWritten.Add(_recordAddressedWritten, 0);
-        _groupPointerTails.Add(_recordPointerTails, _recordProgram);
+        _groupPointerTails.Add(_recordPointerTails, _recordProgram, _recordOutputs);
         _groupReadImages |= _recordReadsImages;
         _groupWroteImages |= _recordWritesImages;
         _groupIndirect |= _recordIndirect.Size != 0;
