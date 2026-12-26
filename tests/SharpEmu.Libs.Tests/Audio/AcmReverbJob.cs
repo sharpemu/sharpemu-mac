@@ -23,6 +23,9 @@ internal sealed class AcmArrayMemory : ICpuMemory
 
     public byte[] Storage { get; }
 
+    /// <summary>The guest address of the first byte of <see cref="Storage"/>.</summary>
+    public ulong Base => _base;
+
     private readonly List<(long Start, long End)> _halfRegions = [];
 
     /// <summary>Records that a range holds half-precision values (a spectrum in the half format).</summary>
@@ -389,6 +392,9 @@ internal sealed class AcmReverbJob
     }
 
     public CpuContext Context { get; }
+
+    /// <summary>Where an input channel's next block is read from.</summary>
+    public ulong InputBlock(int channel) => _inputBlocks[channel];
 
     public int BlockSize { get; }
 

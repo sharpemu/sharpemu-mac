@@ -156,13 +156,24 @@ internal sealed class AcmReverbBatches
     /// </summary>
     public void CompleteBefore(CpuContext ctx, AcmReverbRequest request)
     {
-        if (!HasStaged && Volatile.Read(ref _runningCount) == 0)
+        if (!IsIdle)
+        {
+            CompleteBefore(ctx, AcmReverbRange.Of(CpuGpuMemoryView.Resolve(ctx.Memory), [request]));
+        }
+    }
+
+    /// <summary>Whether no job is staged or started: then nothing has to run before a job in its call.</summary>
+    public bool IsIdle => !HasStaged && Volatile.Read(ref _runningCount) == 0;
+
+    /// <summary>The same for a job of another kind, by the memory it touches (null when that is not known).</summary>
+    public void CompleteBefore(CpuContext ctx, List<AcmReverbRange>? ranges)
+    {
+        if (IsIdle)
         {
             return;
         }
 
         var memory = CpuGpuMemoryView.Resolve(ctx.Memory);
-        var ranges = AcmReverbRange.Of(memory, [request]);
         List<AcmReverbRequest> staged;
         Batch[] running;
         lock (_gate)

@@ -82,11 +82,11 @@ public sealed class AcmReverbBatchTests : IDisposable
 
         public int Add() => Job.Run(batchInfo: Info);
 
-        public uint Start(bool single = false)
+        public uint Start(bool single = false, uint infos = 1)
         {
             var ctx = Job.Context;
             ctx[CpuRegister.Rdi] = AcmContext;
-            ctx[CpuRegister.Rsi] = single ? _commands : 1;
+            ctx[CpuRegister.Rsi] = single ? _commands : infos;
             ctx[CpuRegister.Rdx] = single ? Built : _infoPointer;
             ctx[CpuRegister.Rcx] = 0;
             ctx[CpuRegister.R8] = _handle;
@@ -306,6 +306,23 @@ public sealed class AcmReverbBatchTests : IDisposable
             return AcmExports.AcmConvReverbSharedInput(ctx);
         }, voice.Info));
         Assert.Equal(0ul, voice.Built);
+    }
+
+    // One title starts each batch it builds with a count of 0 and the address of its info, then waits for it and reads
+    // the outputs.
+    [Fact]
+    public void AStartWithACountOfZeroAndAnInfoStartsThatBatch()
+    {
+        var context = CreateContext();
+        var inCall = new Voice(12, context);
+        var batched = new Voice(12, context);
+        inCall.Job.NextInput();
+        batched.Job.NextInput();
+        InCall(() => Assert.Equal(0, inCall.Add()));
+        inCall.Rewind();
+        Assert.Equal(0, batched.Add());
+        Assert.Equal(0, batched.Wait(batched.Start(infos: 0)));
+        Assert.Equal(inCall.Job.Memory.Storage, batched.Job.Memory.Storage);
     }
 
     [Fact]
