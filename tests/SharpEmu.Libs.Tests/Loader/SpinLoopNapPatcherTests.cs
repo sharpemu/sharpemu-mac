@@ -203,7 +203,8 @@ public sealed unsafe class SpinLoopNapPatcherTests
         }
     }
 
-    private static readonly byte[] BaseLessTlsLoad = [0x64, 0x4C, 0x8B, 0x1C, 0x25, 0, 0, 0, 0, 0xC3]; // mov r11, fs:[0] ; ret
+    // mov r11, fs:[0x10] ; ret. A field of the thread's block takes a stub; the pointer itself (fs:[0]) is one load in place.
+    private static readonly byte[] BaseLessTlsLoad = [0x64, 0x4C, 0x8B, 0x1C, 0x25, 0x10, 0, 0, 0, 0xC3];
 
     // The scan's stub for a TLS load lives in a slab within rel32 reach of the load. Where the host
     // has no free block in reach, the load stays unpatched and the backend counts it as out of reach
