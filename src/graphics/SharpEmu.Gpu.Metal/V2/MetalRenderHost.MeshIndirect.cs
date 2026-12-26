@@ -77,7 +77,8 @@ internal sealed partial class MetalRenderHost
         uint IndexType,
         uint IndexLimit,
         ulong IndexAddress,
-        ulong IndexSize);
+        ulong IndexSize,
+        bool PacksInstances);
 
     // What the kernel wrote for one launch: its slot and, when the kernel was offered cached meshlets, their buffer and
     // the index range they stand for.
@@ -308,7 +309,8 @@ internal sealed partial class MetalRenderHost
             indexed ? _indexType == Mtl.IndexTypeUInt32 ? 2u : 1u : 0u,
             indexed ? indexLimit : 0,
             indexed ? _indexGuestAddress : 0,
-            indexed ? _indexGuestSize : 0);
+            indexed ? _indexGuestSize : 0,
+            !rectangles && PacksMeshInstances);
         if (LaunchesInPass)
         {
             _inPassLaunch = key;
@@ -456,7 +458,8 @@ internal sealed partial class MetalRenderHost
                 launch.IndexLimit,
                 MaxIndirectLaunchThreadgroups,
                 IndirectArgumentGuard.MaxInstanceCount,
-                IndirectArgumentGuard.MaxAutoVertexCount);
+                IndirectArgumentGuard.MaxAutoVertexCount,
+                launch.PacksInstances);
             (meshlets, meshletIndices, meshletFirstIndex) = OfferMeshlets(parameters, in launch, mesh, ahead);
         }
         else

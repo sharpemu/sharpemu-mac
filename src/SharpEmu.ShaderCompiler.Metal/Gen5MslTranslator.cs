@@ -106,11 +106,12 @@ public static partial class Gen5MslTranslator
             error = "the object id output and the layout's object id dword must come together";
             return false;
         }
-        // Synthetic dual-source alpha (an alpha copy at index one) has no Metal emission: the
-        // Metal path feeds dual-source blending from the program's own second export instead.
-        if (outputs.Any(output => output.DualSourceAlpha))
+        // The synthetic second source is a copy of the one output's alpha at index one.
+        if (outputs.Any(static output => output.DualSourceAlpha) &&
+            (outputs.Count != 1 || outputs[0].BlendSourceIndex != 0 || outputs[0].HostLocation != 0 ||
+             outputs[0].Kind != Gen5PixelOutputKind.Float))
         {
-            error = "synthetic dual-source alpha is not supported by the Metal backend";
+            error = "synthetic alpha requires one floating-point primary output at location zero";
             return false;
         }
         var dualSource = outputs.Any(output => output.BlendSourceIndex != 0);
@@ -1284,6 +1285,10 @@ public static partial class Gen5MslTranslator
                     };
                     source.AppendLine(
                         $"    {fieldType} mrt{binding.GuestSlot} [[color({binding.HostLocation}){(binding.BlendSourceIndex != 0 ? $", index({binding.BlendSourceIndex})" : string.Empty)}]];");
+                    if (binding.DualSourceAlpha)
+                    {
+                        source.AppendLine($"    float4 {DualSourceAlphaField} [[color({binding.HostLocation}), index(1)]];");
+                    }
                 }
 
                 if (_pixelDepthExport)
@@ -5256,12 +5261,25 @@ public static partial class Gen5MslTranslator
                 {
                     // A GLC store writes through to where other workgroups' GLC loads read.
                     _usesCoherentLoads |= glc;
-                    for (uint index = 0; index < dwordCount; index++)
+                    string DwordAddress(uint index) => byteAddress.Contiguous ? $"{byteAddress.Base} + {index * 4}u" : byteAddress.At(index * 4);
+                    void Stores()
                     {
-                        var dwordAddress = byteAddress.Contiguous ? $"{byteAddress.Base} + {index * 4}u" : byteAddress.At(index * 4);
-                        Line(glc
-                            ? $"sharpemu_store_dword_coherent(b{bindingIndex}, {BufferBytes(bindingIndex)}, {dwordAddress}, v[{sourceVectorRegister + index}]);"
-                            : StoreDwordStatement(bindingIndex, dwordAddress, $"v[{sourceVectorRegister + index}]"));
+                        for (uint index = 0; index < dwordCount; index++)
+                        {
+                            Line(glc
+                                ? $"sharpemu_store_dword_coherent(b{bindingIndex}, {BufferBytes(bindingIndex)}, {DwordAddress(index)}, v[{sourceVectorRegister + index}]);"
+                                : StoreDwordStatement(bindingIndex, DwordAddress(index), $"v[{sourceVectorRegister + index}]"));
+                        }
+                    }
+
+                    if (glc && dwordCount == 2)
+                    {
+                        // The hardware writes the pair as one access: a GLC LOAD_DWORDX2 sees all of it or nothing.
+                        EmitPairLocked($"b{bindingIndex} + (({DwordAddress(0)}) >> 2)", Stores);
+                    }
+                    else
+                    {
+                        Stores();
                     }
                 }
 

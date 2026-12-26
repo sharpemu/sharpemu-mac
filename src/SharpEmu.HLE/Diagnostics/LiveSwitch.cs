@@ -384,6 +384,10 @@ public static class LiveSwitches
     // compute encoder ahead of it (MetalRenderHost.LaunchInPass.cs).
     public static readonly LiveSwitch LaunchInPass = Add(Flag("SHARPEMU_METAL_V2_LAUNCH_IN_PASS"));
 
+    // Small instances of a primitive-shader draw share one mesh threadgroup (Gen5MslMeshLaunch.InstancesPerSubgroup). Upstream's
+    // switch for its Vulkan mesh draws (MeshInstancePacking), which read it at start only.
+    public static readonly LiveSwitch PackMeshInstances = Add(Flag("SHARPEMU_PACK_MESH_INSTANCES"));
+
     // A dispatch whose record counts the GPU loads is bounded by a proof that takes the reciprocal the translators emit
     // (DeviceRecordCountPlan.RefinedReciprocal).
     public static readonly LiveSwitch DeviceCountRefinedReciprocal = Add(Flag("SHARPEMU_DEVICE_COUNT_REFINED_RECIPROCAL"));

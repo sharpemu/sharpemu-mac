@@ -51,13 +51,28 @@ public sealed class MipStatistics
     /// <summary>A report the host measured on the GPU starts a new window here too.</summary>
     public void ClearBoundSlots() => Array.Clear(_bindingsBySlot);
 
+    private const uint SaturatedBindings = MaxSamples / SamplesPerBinding + 1;
+
+    /// <summary>
+    /// A draw bound a texture with statistics on under this counter slot (the T#'s word 6, or the snapshot's statistics
+    /// word). Every such binding goes through here, so every one also marks the title as a user of the counters.
+    /// </summary>
+    public void NoteSampled(uint slot)
+    {
+        NoteTitleUsesCounters();
+        LodStatsTelemetry.NoteSampledBinding();
+        ref var bindings = ref _bindingsBySlot[slot & ResourceSnapshot.MipStatisticsSlotWordMask];
+        if (Volatile.Read(ref bindings) < SaturatedBindings)
+        {
+            Interlocked.Increment(ref bindings);
+        }
+    }
+
     public void NoteSampled(in TextureDescriptorWords texture)
     {
         if (texture.MipStatsEnabled && !texture.IsNull)
         {
-            NoteTitleUsesCounters();
-            LodStatsTelemetry.NoteSampledBinding();
-            _bindingsBySlot[texture.MipStatsSlot]++;
+            NoteSampled(texture.MipStatsSlot);
         }
     }
 
@@ -69,7 +84,7 @@ public sealed class MipStatistics
         }
         else if ((statistics & ResourceSnapshot.MipStatisticsEnabled) != 0 && !texture.IsNull)
         {
-            _bindingsBySlot[statistics & ResourceSnapshot.MipStatisticsSlotWordMask]++;
+            NoteSampled(statistics);
         }
     }
 
@@ -189,7 +204,7 @@ public sealed class MipStatistics
 
         for (var slot = 0; slot < SlotCount; slot++)
         {
-            var samples = (uint)Math.Min((ulong)_bindingsBySlot[slot] * SamplesPerBinding, MaxSamples);
+            var samples = (uint)Math.Min((ulong)Interlocked.Exchange(ref _bindingsBySlot[slot], 0) * SamplesPerBinding, MaxSamples);
             var finestMipSampled = samples == 0 ? NoMipSampled : FinestMip;
             var clampedSamplesAndSlot = samples | ((uint)slot << 24);
             var unclampedSamplesAndFinestMip = samples | (finestMipSampled << 24);
@@ -198,7 +213,6 @@ public sealed class MipStatistics
             BinaryPrimitives.WriteUInt32LittleEndian(counter[sizeof(uint)..], unclampedSamplesAndFinestMip);
         }
 
-        Array.Clear(_bindingsBySlot);
         return true;
     }
 }

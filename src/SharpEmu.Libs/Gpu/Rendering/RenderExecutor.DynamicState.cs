@@ -64,7 +64,8 @@ public sealed partial class RenderExecutor
             colorCount,
             boundSlots,
             colorCount > 0,
-            state.Depth.HasTarget);
+            state.Depth.HasTarget,
+            banks.UserConfig.GeometryEngineControl.BreakWaveAtEndOfInstance);
         if (key == resolution.DynamicKey && ScissorTrace.Instance is not { Active: true })
         {
             return resolution.Dynamic;
@@ -204,7 +205,8 @@ public sealed partial class RenderExecutor
             PointPixels(context.PointSize >> 16),
             PointPixels(context.PointSize & 0xFFFFu),
             PointPixels(context.PointMinMax & 0xFFFFu),
-            PointPixels(context.PointMinMax >> 16));
+            PointPixels(context.PointMinMax >> 16),
+            banks.UserConfig.GeometryEngineControl.BreakWaveAtEndOfInstance);
         if (ScissorTrace.Instance is { Active: true } trace)
             trace.Draw(banks, submitId, packetAddress, framebufferWidth, framebufferHeight,
                 state.ColorCount > 0 ? state.Colors[0].Resolution.BaseAddress : 0,

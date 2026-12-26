@@ -56,6 +56,18 @@ public sealed class RenderExecutorStateTests : IDisposable
         Assert.Equal((1u, (byte)1), (state.ColorWriteCount, state.ColorWriteEnableMask));
     }
 
+    // Only that register differs between the draws, so a state kept from the draw before would miss it.
+    [Fact]
+    public void DynamicState_TakesTheBreakAtEveryInstanceFromTheGeometryControl()
+    {
+        var banks = Banks();
+        Assert.False(DrawAndTakeState(banks).BreakMeshAtInstance);
+        RegisterWriteTable.WriteUserConfigEntry(banks, UserConfigRegisterOffset.GeCntl, 1u << 18, 0);
+        Assert.True(DrawAndTakeState(banks).BreakMeshAtInstance);
+        RegisterWriteTable.WriteUserConfigEntry(banks, UserConfigRegisterOffset.GeCntl, 0, 0);
+        Assert.False(DrawAndTakeState(banks).BreakMeshAtInstance);
+    }
+
     [Theory]
     [InlineData(ChannelLayout.Bits5_6_5, 13, 0)]
     [InlineData(ChannelLayout.Bits5_5_5_1, 0, 14)]
