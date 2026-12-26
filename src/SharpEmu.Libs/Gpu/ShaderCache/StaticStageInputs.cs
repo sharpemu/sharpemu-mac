@@ -461,7 +461,7 @@ internal static class StaticStageInputs
         var mode = ShaderPipelineCache.PerVertexMode;
         if (mode == ShaderPipelineCache.PerVertexInputMode.Hybrid)
         {
-            manual = Gen5ManualInterpolation.Analyze(program, controls, info.CustomInterpolationMask, pixelInputAddress,
+            manual = ManualInterpolationCache.Analyze(program, controls, info.CustomInterpolationMask, pixelInputAddress,
                 info.GuestWave32, out _);
             if (manual is not null && manual.Interpolants.Count + (int)attributeCount > MaxPixelInputVectors)
             {
