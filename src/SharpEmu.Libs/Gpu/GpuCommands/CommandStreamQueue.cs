@@ -484,6 +484,11 @@ public sealed class CommandStreamQueue
     internal string DescribeWalkedSubmission(CommandSubmission submission)
     {
         var text = $"The submission being walked: {DescribeForReuse(submission)} kind={submission.Kind}";
+        if (submission.StreamAtSubmit is { } atSubmit)
+        {
+            text += $" at_submit={atSubmit} now={CommandStreamCheck.Describe(_host, submission.Address, submission.DwordCount)}";
+        }
+
         if (!Monitor.TryEnter(_gate, 250))
         {
             return $"{text} queues=unavailable(gate-busy) covered_resubmissions={CoveredResubmissions}";
@@ -643,6 +648,12 @@ public sealed class CommandStreamQueue
         {
             submission.DcbHash = submitHash;
             submission.DcbHashed = true;
+        }
+
+        if (CommandStreamCheck.Enabled && submission.DwordCount != 0 &&
+            submission.Kind is CommandSubmissionKind.Graphics or CommandSubmissionKind.Compute)
+        {
+            submission.StreamAtSubmit = CommandStreamCheck.Describe(_host, submission.Address, submission.DwordCount);
         }
 
         NoteCoveredResubmissionLocked(submission);

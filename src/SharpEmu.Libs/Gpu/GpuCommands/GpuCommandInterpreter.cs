@@ -237,6 +237,8 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
         {
             Console.Error.WriteLine($"[GPU][FATAL] {memory}");
         }
+
+        DumpWritesOverWalk();
     }
 
     public GpuCommandInterpreter(ICommandStreamHost host, int queueId, int interruptEventId)
