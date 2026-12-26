@@ -116,7 +116,9 @@ public sealed partial class RenderExecutor
     private byte[] RecordIndexData(byte[] scratch, int length) =>
         DirectRecorder is not null ? scratch : scratch.AsSpan(0, length).ToArray();
 
+    // By pixel program address, for the program state of the stamp (PixelStageWritesMemory).
     private readonly Dictionary<ulong, bool> _pixelStoreDecisions = new();
+    private (long ContentEpoch, long Registrations) _pixelStoreDecisionsStamp;
 
     // The draw packet asked to be executed even when its pipeline is still compiling.
     private bool _drawMustExecute;

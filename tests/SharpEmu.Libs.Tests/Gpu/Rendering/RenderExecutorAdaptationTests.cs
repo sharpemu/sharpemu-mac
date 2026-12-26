@@ -346,6 +346,55 @@ public sealed class RenderExecutorAdaptationTests : IDisposable
         Assert.Equal(1, _pipelines.PixelStoreQuestions);
     }
 
+    // A title that streams its shaders puts another program at the address of one it unloaded.
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(1, 0)]
+    public void AStoreProgramAtTheAddressOfOneWithoutStores_AndNoTarget_Draws(long contentEpoch, long registrations)
+    {
+        _pipelines.PixelMayStore = false;
+        _executor.DrawAuto(1, PixelStoreBanks(), Auto(3));
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw", StringComparison.Ordinal));
+
+        _pipelines.PixelMayStore = true;
+        _pipelines.Graphics = Programs(pixelStage: Stage(Program(ShaderStageKind.Pixel, images: [new ImageResourceInfo(ImageResourceClass.Storage, true)])));
+        _pipelines.ProgramState = new ProgramStateStamp(contentEpoch, 0, 0, registrations);
+        _executor.DrawAuto(2, PixelStoreBanks(), Auto(3));
+
+        Assert.Contains(_host.Calls, call => call.StartsWith("draw 3", StringComparison.Ordinal));
+    }
+
+    // The buffer a draw stores to can be empty at the program's first draw and bound at the next.
+    [Fact]
+    public void AStoreProgramWhoseBufferWasEmptyAtItsFirstDraw_AndNoTarget_DrawsOnceItIsBound()
+    {
+        var written = new BufferResourceInfo(false, true, false, false, false, 4, 0);
+        GraphicsPrograms WithBuffer(ulong address, uint records) =>
+            Programs(pixelStage: Stage(Program(ShaderStageKind.Pixel, buffers: [written]), buffers: [BufferDescriptor(address, 4, records)]));
+
+        _pipelines.Graphics = WithBuffer(0, 0);
+        _executor.DrawAuto(1, PixelStoreBanks(), Auto(3));
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw", StringComparison.Ordinal));
+
+        _pipelines.Graphics = WithBuffer(VertexBase, 16);
+        _executor.DrawAuto(2, PixelStoreBanks(), Auto(3));
+
+        Assert.Contains(_host.Calls, call => call.StartsWith("draw 3", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AStoreProgramThatWasNotAvailableAtItsFirstDraw_AndNoTarget_DrawsOnceItIs()
+    {
+        _pipelines.Graphics = new GraphicsPrograms(Programs().VertexInput, new PixelInputInfo()) { Available = false };
+        _executor.DrawAuto(1, PixelStoreBanks(), Auto(3));
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw", StringComparison.Ordinal));
+
+        _pipelines.Graphics = Programs(pixelStage: Stage(Program(ShaderStageKind.Pixel, images: [new ImageResourceInfo(ImageResourceClass.Storage, true)])));
+        _executor.DrawAuto(2, PixelStoreBanks(), Auto(3));
+
+        Assert.Contains(_host.Calls, call => call.StartsWith("draw 3", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void PixelProgramSamplingOnly_AndNoTarget_DrawsNothing()
     {
