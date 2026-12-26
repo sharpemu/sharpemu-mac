@@ -3034,7 +3034,7 @@ internal sealed partial class MetalRenderHost
                 return;
             }
 
-            _guestMemory.NameForCommandBuffer(buffers);
+            _guestMemory.NameDeviceAddressWindowsForCommandBuffer(buffers);
             _namedDeviceAddressWindows += buffers.Length;
             _namedDeviceAddressTotal += buffers.Length;
             submissionMark = new ResidentMark((long)_submissionSerial, version, 0);
