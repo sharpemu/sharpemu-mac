@@ -43,6 +43,7 @@ internal static unsafe class IdleWaitHooks
     private const int ScaleOffset = 16;
     private const int MinimumOffset = 24;
     private const int MaximumOffset = 32;
+    private const int RoundLimitOffset = 40;
 
     private const int PlaceOffset = 0;
     private const int StartOffset = 8;
@@ -64,7 +65,8 @@ internal static unsafe class IdleWaitHooks
     private static readonly AssemblerRegister64[] _checkRegisters = [rcx, rdx, r8, r9];
     private static readonly AssemblerRegister64[] _waitRegisters = [rbx, rbp, rsi, rdi, r10, r11, r12, r13, r14, r15];
 
-    private readonly record struct Loop(ulong WaitCall, int Instructions, ulong Policy);
+    // A work call counts as work while the word at its mark is not zero.
+    private readonly record struct Loop(ulong WaitCall, int Instructions, ulong Policy, (ulong Call, ulong Mark)[] Work);
 
     private static readonly object _gate = new();
     private static readonly List<Loop> _loops = [];
@@ -88,6 +90,45 @@ internal static unsafe class IdleWaitHooks
         }
     }
 
+    /// <summary>Whether a thread that only makes <paramref name="round"/>, a round of an installed loop, is put to sleep.</summary>
+    internal static bool Covers(IdleLoop round)
+    {
+        lock (_gate)
+        {
+            return _loops.TrueForAll(known => !round.WaitCalls.Contains(known.WaitCall) ||
+                (known.Instructions >= round.Instructions && !known.Work.Any(work => CountsAsWork(work, round))));
+        }
+    }
+
+    /// <summary>
+    /// A wait can change its round after a while, as one that looks for a deadlock once it has lasted some seconds. What
+    /// such a round calls was taken for work when the loop was installed, and is not.
+    /// </summary>
+    internal static void Extend(IdleLoop round)
+    {
+        lock (_gate)
+        {
+            for (var index = 0; index < _loops.Count; index++)
+            {
+                var known = _loops[index];
+                if (!round.WaitCalls.Contains(known.WaitCall)) continue;
+                foreach (var work in known.Work.Where(work => CountsAsWork(work, round)))
+                {
+                    Volatile.Write(ref *(ulong*)work.Mark, 0);
+                }
+
+                if (round.Instructions > known.Instructions)
+                {
+                    _loops[index] = known with { Instructions = round.Instructions };
+                    WriteRoundLimit(known.Policy, round.Instructions);
+                }
+            }
+        }
+    }
+
+    private static bool CountsAsWork((ulong Call, ulong Mark) work, IdleLoop round) =>
+        Volatile.Read(ref *(ulong*)work.Mark) != 0 && round.RoundCalls.Contains(work.Call);
+
     internal static ulong ResolveTarget(ulong target)
     {
         lock (_gate)
@@ -107,15 +148,23 @@ internal static unsafe class IdleWaitHooks
         {
             var policyAddress = (ulong)NativeMemory.AlignedAlloc(CacheLineBytes, CacheLineBytes);
             WritePolicy(policyAddress, policy);
-            _loops.Add(new Loop(loop.WaitCalls[0], loop.Instructions, policyAddress));
-            var identifier = _loops.Count;
-            foreach (var work in loop.WorkCalls)
+            WriteRoundLimit(policyAddress, loop.Instructions);
+            var marks = (ulong*)NativeMemory.Alloc((nuint)Math.Max(1, loop.WorkCalls.Length), sizeof(ulong));
+            var workCalls = new (ulong Call, ulong Mark)[loop.WorkCalls.Length];
+            for (var index = 0; index < workCalls.Length; index++)
             {
-                if (!TryRedirect(work, target => EmitWorkStub(target, identifier), changeGuestCode)) return false;
+                marks[index] = 1;
+                workCalls[index] = (loop.WorkCalls[index], (ulong)(marks + index));
             }
 
-            var roundLimit = (int)Ticks(RoundMarginMicroseconds) + loop.Instructions * CyclesPerInstruction;
-            return TryRedirect(loop.WaitCalls[0], target => EmitWaitStub(target, identifier, roundLimit, policyAddress), changeGuestCode);
+            _loops.Add(new Loop(loop.WaitCalls[0], loop.Instructions, policyAddress, workCalls));
+            var identifier = _loops.Count;
+            foreach (var (work, mark) in workCalls)
+            {
+                if (!TryRedirect(work, target => EmitWorkStub(target, identifier, mark), changeGuestCode)) return false;
+            }
+
+            return TryRedirect(loop.WaitCalls[0], target => EmitWaitStub(target, identifier, policyAddress), changeGuestCode);
         }
     }
 
@@ -240,6 +289,9 @@ internal static unsafe class IdleWaitHooks
         Volatile.Write(ref *(ulong*)(address + YieldOffset), Ticks(policy.YieldAfterMicroseconds));
     }
 
+    private static void WriteRoundLimit(ulong policyAddress, int instructions) =>
+        Volatile.Write(ref *(ulong*)(policyAddress + RoundLimitOffset), Ticks(RoundMarginMicroseconds) + (ulong)instructions * CyclesPerInstruction);
+
     private static bool TryInitialize()
     {
         // The stubs find their state with one load from the thread's slots, and sleep without managed code.
@@ -321,11 +373,14 @@ internal static unsafe class IdleWaitHooks
         return region;
     }
 
-    private static byte[] EmitWorkStub(ulong target, int identifier)
+    private static byte[] EmitWorkStub(ulong target, int identifier, ulong mark)
     {
         var a = new Assembler(64);
         var unknown = a.CreateLabel();
         a.push(rcx);
+        a.mov(rcx, mark);
+        a.mov(rcx, __qword_ptr[rcx]);
+        a.jrcxz(unknown);
         EmitReadCell(a, 0x48, 0x0C);
         a.jrcxz(unknown);
         a.mov(__dword_ptr[rcx + WorkedOffset], identifier);
@@ -335,7 +390,7 @@ internal static unsafe class IdleWaitHooks
         return Assemble(a);
     }
 
-    private static byte[] EmitWaitStub(ulong target, int identifier, int roundLimit, ulong policyAddress)
+    private static byte[] EmitWaitStub(ulong target, int identifier, ulong policyAddress)
     {
         var a = new Assembler(64);
         var attached = a.CreateLabel();
@@ -369,7 +424,7 @@ internal static unsafe class IdleWaitHooks
         a.jne(restart);
         a.cmp(__dword_ptr[r8 + WorkedOffset], identifier);
         a.je(worked);
-        a.cmp(r9, roundLimit);
+        a.cmp(r9, __qword_ptr[rcx + RoundLimitOffset]);
         a.ja(worked);
         a.mov(rdx, rax);
         a.sub(rdx, __qword_ptr[r8 + StartOffset]);
