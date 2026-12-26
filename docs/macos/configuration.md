@@ -201,7 +201,7 @@ undoes an optimization to isolate a miscompile:
 | `SHARPEMU_MSL_REGALLOC` | on | Declares both full guest register files. |
 | `SHARPEMU_MSL_REGINIT` | off | `1` zero-fills every declared register. |
 | `SHARPEMU_MSL_EXECGUARD` | on | Keeps every per-lane EXEC guard. |
-| `SHARPEMU_MSL_MOVREL` | on | Indexes the register file for relative moves. |
+| `SHARPEMU_MSL_MOVREL` | on | A relative move (`V_MOVREL*`, `V_SWAPREL`) picks its register among those the program names, which stay variables; a register that is only written through `M0` lives in an array of its own. `0` keeps the whole vector register file in one array in thread memory, which is slower. |
 | `SHARPEMU_MSL_MOVREL_SELECTS` | on | `0` leaves a relative move unbounded when vector code selects its index among constants. By default the lowest set bit of a mask built with `V_CNDMASK` and `V_OR`, times a constant, is followed like a masked or multiplied index (compilers pick a shadow cascade this way), so the move chooses among a few registers instead of switching over every register the program names. Part of the shader cache key through the translation switches. |
 | `SHARPEMU_MSL_DWORDACCESS` | on | Assembles raw buffer dwords from bytes. |
 | `SHARPEMU_MSL_BRANCHLESS_VALUES` | on | Chooses between two computed values (`V_MIN`/`V_MAX`, square roots, saturating conversions, the first set bit of a mask, a buffer's range check) with `?:` and `&&` in place again, which Metal compiles to branches. By default both sides are computed and one is selected: the same results, and large compute programs compile with less work and to fewer instructions. |
