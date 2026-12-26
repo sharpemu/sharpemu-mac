@@ -199,18 +199,123 @@ internal static class RosettaOracle
 
     public static string? SkipReason => IsRequired ? null : Binary.Value.Reason;
 
+    /// <summary>
+    /// What Rosetta makes of each program. It does not always run one the same way: on CI machines an xchg that crosses
+    /// sixteen bytes, and once a plain stosw, came back with PF and AF changed. So two processes run every program, and a
+    /// third one settles those on which they differ. A mistake of the translator still shows: no run agrees with it.
+    /// </summary>
     public static List<Machine> Run(IReadOnlyList<(byte[] Code, Machine Before)> cases)
     {
-        var path = Binary.Value.Path ?? throw new InvalidOperationException(Binary.Value.Reason);
-        using var process = Process.Start(new ProcessStartInfo(path)
+        var results = new List<Machine>(cases.Count);
+        var disputed = new List<(int Case, Machine Other)>();
+        using (var one = new Conversation(cases))
+        using (var other = new Conversation(cases))
         {
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-        })!;
-        var writer = Task.Run(() =>
+            for (var n = 0; n < cases.Count; n++)
+            {
+                results.Add(one.Next());
+                var second = other.Next();
+                if (!Same(results[n], second))
+                {
+                    disputed.Add((n, second));
+                }
+            }
+        }
+
+        if (disputed.Count != 0)
         {
-            using var input = new BufferedStream(process.StandardInput.BaseStream, 1 << 20);
-            foreach (var (code, before) in cases)
+            using var third = new Conversation([.. disputed.Select(d => cases[d.Case])]);
+            foreach (var (n, second) in disputed)
+            {
+                results[n] = Majority(results[n], second, third.Next()) ??
+                    throw new InvalidOperationException($"Rosetta gave three different answers for case {n}: {Convert.ToHexString(cases[n].Code)}");
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>What two of the three answers agree on, or null.</summary>
+    internal static Machine? Majority(Machine first, Machine second, Machine third) =>
+        Same(first, second) || Same(first, third) ? first : Same(second, third) ? second : null;
+
+    /// <summary>One process of x86-oracle.c that runs the programs in order.</summary>
+    private sealed class Conversation : IDisposable
+    {
+        private readonly IReadOnlyList<(byte[] Code, Machine Before)> _cases;
+        private readonly Process _process;
+        private readonly Task _writer;
+        private readonly BufferedStream _output;
+        private readonly byte[] _word = new byte[8];
+        private int _next;
+
+        public Conversation(IReadOnlyList<(byte[] Code, Machine Before)> cases)
+        {
+            _cases = cases;
+            _process = Process.Start(new ProcessStartInfo(Binary.Value.Path ?? throw new InvalidOperationException(Binary.Value.Reason))
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+            })!;
+            _output = new BufferedStream(_process.StandardOutput.BaseStream, 1 << 20);
+            _writer = Task.Run(Write);
+        }
+
+        public Machine Next()
+        {
+            var after = new Machine();
+            try
+            {
+                _output.ReadExactly(MemoryMarshal.AsBytes(after.Gpr.AsSpan()));
+                _output.ReadExactly(_word);
+                after.Flags = BitConverter.ToUInt32(_word) & 0x8D5;
+                _output.ReadExactly(after.Ymm);
+                _output.ReadExactly(_word);
+                after.Mxcsr = BitConverter.ToUInt32(_word);
+                _output.ReadExactly(after.Data);
+            }
+            catch (EndOfStreamException)
+            {
+                _process.WaitForExit();
+                throw new InvalidOperationException(
+                    $"The oracle died in case {_next} (exit {_process.ExitCode}): {Convert.ToHexString(_cases[_next].Code)}");
+            }
+
+            // The process ends when its input does, which is after the last program.
+            if (++_next == _cases.Count)
+            {
+                _writer.GetAwaiter().GetResult();
+                _process.WaitForExit();
+            }
+
+            return after;
+        }
+
+        /// <summary>A conversation that was given up leaves a process that still waits for programs or for a reader.</summary>
+        public void Dispose()
+        {
+            if (!_process.HasExited)
+            {
+                _process.Kill();
+                _process.WaitForExit();
+            }
+
+            try
+            {
+                _writer.GetAwaiter().GetResult();
+            }
+            catch (IOException) when (_next < _cases.Count)
+            {
+                // The write that the end of the process cut off. Next has reported why it ended.
+            }
+
+            _process.Dispose();
+        }
+
+        private void Write()
+        {
+            using var input = new BufferedStream(_process.StandardInput.BaseStream, 1 << 20);
+            foreach (var (code, before) in _cases)
             {
                 input.Write(BitConverter.GetBytes(code.Length));
                 input.Write(code);
@@ -220,63 +325,7 @@ internal static class RosettaOracle
                 input.Write(BitConverter.GetBytes((ulong)before.Mxcsr));
                 input.Write(before.Data);
             }
-        });
-        var results = new List<Machine>(cases.Count);
-        var output = new BufferedStream(process.StandardOutput.BaseStream, 1 << 20);
-        var flags = new byte[8];
-        var mxcsr = new byte[8];
-        for (var i = 0; i < cases.Count; i++)
-        {
-            var after = new Machine();
-            try
-            {
-                output.ReadExactly(MemoryMarshal.AsBytes(after.Gpr.AsSpan()));
-                output.ReadExactly(flags);
-                output.ReadExactly(after.Ymm);
-                output.ReadExactly(mxcsr);
-                output.ReadExactly(after.Data);
-            }
-            catch (EndOfStreamException)
-            {
-                process.WaitForExit();
-                throw new InvalidOperationException(
-                    $"The oracle died in case {i} (exit {process.ExitCode}): {Convert.ToHexString(cases[i].Code)}");
-            }
-
-            after.Flags = BitConverter.ToUInt32(flags) & 0x8D5;
-            after.Mxcsr = BitConverter.ToUInt32(mxcsr);
-            results.Add(after);
         }
-
-        writer.GetAwaiter().GetResult();
-        process.WaitForExit();
-        return results;
-    }
-
-    /// <summary>
-    /// What at least two of three runs agree on, for programs that Rosetta does not always run the same way. An atomic
-    /// that crosses sixteen bytes traps and Rosetta completes it in its fault handler, and on a CI machine an xchg once came
-    /// back from there with PF and AF changed. A mistake of the translator still shows: no run agrees with it.
-    /// </summary>
-    public static List<Machine> RunAgreed(IReadOnlyList<(byte[] Code, Machine Before)> cases)
-    {
-        var runs = new List<Machine>[3];
-        Parallel.For(0, runs.Length, n => runs[n] = Run(cases));
-        return Agreed(runs[0], runs[1], runs[2]);
-    }
-
-    internal static List<Machine> Agreed(List<Machine> first, List<Machine> second, List<Machine> third)
-    {
-        var agreed = new List<Machine>(first.Count);
-        for (var n = 0; n < first.Count; n++)
-        {
-            agreed.Add(
-                Same(first[n], second[n]) || Same(first[n], third[n]) ? first[n] :
-                Same(second[n], third[n]) ? second[n] :
-                throw new InvalidOperationException($"Rosetta gave three different answers for case {n}."));
-        }
-
-        return agreed;
     }
 
     private static bool Same(Machine one, Machine other) =>
