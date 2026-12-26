@@ -319,6 +319,20 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 break;
             }
 
+            case GpuRemoteMessage.CreatedShader:
+            {
+                var message = GpuSplitWire.Read<CreatedShaderMessage>(payload);
+                var header = payload[Unsafe.SizeOf<CreatedShaderMessage>()..];
+                if (header.Length != message.HeaderLength)
+                {
+                    throw new InvalidDataException(
+                        $"A CreatedShader record of {payload.Length} bytes says a header of {message.HeaderLength} bytes follows.");
+                }
+
+                AgcBackendServices.MirrorCreatedShader(_space!, message.CodeAddress, message.HeaderAddress, header.ToArray(), message.Thread);
+                break;
+            }
+
             case GpuRemoteMessage.TessellationRings:
             {
                 var message = GpuSplitWire.Read<TessellationRingsMessage>(payload);

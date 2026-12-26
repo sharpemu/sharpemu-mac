@@ -31,7 +31,7 @@ page watches 100-2600/s (batch); submissions 30 and 200-350/s; SubmitDone/flips 
 
 All records are little-endian blittable structs (`GpuSplitMessages.cs`) on the transport rings; synchronous calls use
 `SyncCallTable` both ways: A → B (`SyncCalls`, signal-safe on the A side) and B → A (`ReverseSyncCalls`, ordinary B
-threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 25; the history is in its
+threads). Add new kinds at the end of the enums; bump `GpuRemoteProtocol.Version` (now 27; the history is in its
 remarks).
 
 Revision 7 combines frame-boundary messages, input-change/display reservations and
@@ -117,6 +117,9 @@ Revision 25 carries PS5-mode upscaling (upstream #1267) in `SplitStart`: the qua
 field, and the plan's render and output size at the end of the record. A decides both when it loads the game, before B
 starts. A revision-24 peer is refused; both processes must use revision 25.
 
+Revision 27 adds `CreatedShader` (36, A → B, below). `sceAgcCreateShader` runs in A and the shader inventory is open in B,
+so until then no created program reached the background precompile with the split on. A revision-26 peer is refused.
+
 ### Start
 
 | Record | Fields | Semantics |
@@ -135,6 +138,7 @@ fused program.
 | `FlipRequest` | videoOutHandle, displayBufferIndex, address, width, height, pitch, hdrRequested, flipRequestId | `TrySubmitGuestImage`. A takes it as accepted when it sends; a refusal comes back as a `FlipEvent(Refused)` record, which A applies as `MarkFlipPresented` (the order against the export's own `CompleteFlip` does not matter). |
 | `CpuWrite` | address, size | A managed write that has landed, only for ranges the GPU-interest summary marks. B calls its stores' `MarkCpuWriteLanded` in ring order, before any later submission. |
 | `ShaderHeader` | codeAddress, headerAddress, code size, scratch dwords, input-semantics count, direct-resource count, flags (has user data, user data readable, has direct offsets), table lengths + the 0x60 header bytes, input-semantic dwords, direct-resource offsets (u16) | Mirrors `AgcExports._shaderHeadersByCode` into B (lookups stay local in B) with A's `ShaderDescriptorSnapshot` (`AgcBackendServices.MirrorShaderSnapshot`): B never captures a descriptor from guest memory. A sends the snapshot its table holds when the registration is reported; a later registration of the same code sends its own. Encoded by `SplitConvert.ToWire`, a length mismatch is refused (`InvalidDataException`). |
+| `CreatedShader` | codeAddress, headerAddress, the guest thread that created it, header length + the AGC header as `sceAgcCreateShader` found it (before the call relocates it) | Protocol 27. B's shader inventory (`ShaderInventory.CaptureForwarded`) takes it as a creation of its own, with the code read from shared guest memory, so B's background precompile (`MetalStaticPrecompile`) hears of the programs the game creates. The thread keeps the pairs apart: a geometry program followed by a pixel program on one thread is a pair. |
 | `FusedProgram` | entry, entryHeader, continuation, continuationHeader (zeros: unregistered), original entry address, entry and continuation sizes, continuation scratch dwords, flags (scratch present, SH registers present), register count + the entry's SH register pairs | Mirrors `Gen5ShaderTranslator`'s fused-program registry, which B's command streams read, keyed by B's address space, with the `FusedProgramDescriptor` the registering call captured. An unregistration carries no descriptor. |
 | `Control` | EnsureStarted(w,h), HideSplashScreen, RequestClose, CountShaderCompilation, TextInput(on), MouseCapture(on) | One-way calls of `IGuestGpuBackend`. RequestClose also requests B's session shutdown. TextInput follows A's `SystemDialogInput.WantsText` (the IME keyboard is up): B's window then turns key presses into typed text. MouseCapture (protocol 21): width 1 while A's game side wants the cursor held (`MouseLook.Enabled`, no `SystemDialogInput.MenuActive` or `Capturing`), 0 when it stops; at the start and on every change; any other width is refused, counted and reported and the cursor is not held. |
 | `HostFrame` | width, height, total, offset + piece | `Submit` of a CPU frame (splash, video), in pieces of 256 KiB written back to back. |

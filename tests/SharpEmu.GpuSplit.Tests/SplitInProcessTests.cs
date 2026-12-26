@@ -745,6 +745,27 @@ public sealed unsafe class SplitInProcessTests
         Assert.False(Gen5ShaderTranslator.TryGetFusedProgramDescriptor(space, 0xF00D_8000, out _));
     }
 
+    // Protocol 27: the GPU process's shader precompile hears of the programs the guest creates. A record whose header is
+    // not as long as it says ends the reader loudly instead of naming another program.
+    [MacOSFact]
+    public void ACreatedShaderCrossesWithItsHeader()
+    {
+        using var split = new InProcessSplit();
+        split.GuestMemory.Register(split.Guest.Address, SharedGuestMemory.ViewBytes, ReadWrite);
+        var code = split.Guest.Address + 0x1000;
+        // The smallest AGC header (its fixed part) of a compute program of one instruction, s_endpgm.
+        var header = new byte[96];
+        new byte[] { 0x31, 0x32, 0x33, 0x34, 0x18 }.CopyTo(header, 0);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(64), (uint)header.Length);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(68), sizeof(uint));
+        *(uint*)code = 0xBF810000;
+
+        var before = AgcBackendServices.CreatedShadersCaptured;
+        split.Session.SendCreatedShader(code, split.Guest.Address + 0x2000, header, thread: 3);
+        Assert.Equal(IdleOutcome.Completed, split.Session.Backend.SubmitDone(null!));
+        Assert.Equal(before + 1, AgcBackendServices.CreatedShadersCaptured);
+    }
+
     // The flip state crosses the split (protocol 17), so the split backend takes the native AGC flip packet like
     // upstream's backends; SHARPEMU_AGC_NATIVE_FLIP=0 keeps the NOP flip packet.
     [MacOSFact]

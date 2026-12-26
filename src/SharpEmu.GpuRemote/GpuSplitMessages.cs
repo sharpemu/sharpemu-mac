@@ -379,6 +379,20 @@ public enum ShaderHeaderFlags : uint
     HasDirectOffsets = 1 << 2,
 }
 
+/// <summary>
+/// One program the guest gave sceAgcCreateShader (<see cref="GpuRemoteMessage.CreatedShader"/>), followed by its AGC header
+/// (the rest of the record). <see cref="Thread"/> tells the guest's threads apart: a geometry program followed by a pixel
+/// program on one thread is a pair.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct CreatedShaderMessage
+{
+    public ulong CodeAddress;
+    public ulong HeaderAddress;
+    public int Thread;
+    public uint HeaderLength;
+}
+
 /// <summary>What sceAgcDriverSetTFRing and sceAgcDriverSetHsOffchipParam set (TessellationRings).</summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct TessellationRingsMessage

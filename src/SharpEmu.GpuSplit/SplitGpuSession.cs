@@ -284,6 +284,9 @@ public sealed class SplitGpuSession : IDisposable
             SendShaderHeader(code, header);
         }
 
+        // After the registrations above, so a program B compiles ahead is one whose header it already has.
+        AgcBackendServices.ForwardCreatedShaders(SendCreatedShader);
+
         TessellationRings.Observer = SendTessellationRings;
         SendTessellationRings();
 
@@ -411,6 +414,10 @@ public sealed class SplitGpuSession : IDisposable
 
     internal void SendShaderHeader(ulong code, ShaderDescriptorSnapshot snapshot) =>
         _ = Writer.Write(GpuRemoteMessage.ShaderHeader, SplitConvert.ToWire(code, snapshot));
+
+    internal void SendCreatedShader(ulong code, ulong header, ReadOnlySpan<byte> bytes, int thread) =>
+        _ = Writer.Write(GpuRemoteMessage.CreatedShader,
+            new CreatedShaderMessage { CodeAddress = code, HeaderAddress = header, Thread = thread, HeaderLength = (uint)bytes.Length }, bytes);
 
     /// <summary>Window options configured after the start.</summary>
     public void SendVideoOptions(HostVideoOptions options)
@@ -1062,6 +1069,7 @@ public sealed class SplitGpuSession : IDisposable
         {
             GuestCopyWatchMap.Retract(_state.InterestMap);
             AgcBackendServices.ShaderHeaderObserver = null;
+            AgcBackendServices.ForwardCreatedShaders(null);
             TessellationRings.Observer = null;
             Gen5ShaderTranslator.FusedProgramObserver = null;
             SystemDialogInput.WantsTextChanged -= SendWantsText;
