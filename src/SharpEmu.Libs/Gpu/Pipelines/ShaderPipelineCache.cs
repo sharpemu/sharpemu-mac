@@ -2317,8 +2317,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     // When that swap moves the shader's alpha out of host alpha (ABGR and ARGBorders),
     // SRC_ALPHA would read the wrong channel; the program exports the real alpha as the second source and
     // the blend uses SRC1_ALPHA instead.
+    // A target that stores nothing but alpha needs no second source: its blend reads the alpha from red (AlphaEquation).
     private static bool NeedsDualSourceAlpha(ContextRegisters context, uint slot, ColorComponentMap mapping) =>
-        mapping.Map(3) != 3 && BlendsWithSourceAlpha(context, slot);
+        mapping.Map(3) != 3 && BlendsWithSourceAlpha(context, slot) && !StoresOnlyAlpha(in context.ColorTargets[slot]);
 
     // The mapping-independent half of NeedsDualSourceAlpha:
     // an enabled, not bypassed blend that reads the source alpha.
@@ -3927,7 +3928,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         for (var index = 0; index < colors.Length; index++)
         {
             var slot = colors[index].Slot;
-            var blend = context.BlendControls[slot];
+            var blend = StoresOnlyAlpha(in context.ColorTargets[slot]) ? AlphaEquation(context.BlendControls[slot]) : context.BlendControls[slot];
             var dualSourceAlpha = colors.Length == 1 && pixelActive &&
                 (pixelInput!.TargetOutputModes[(int)slot] & DualSourceAlphaOutputMode) != 0;
             byte Factor(byte factor) => dualSourceAlpha ? ToDualSourceFactor(factor) : factor;
@@ -3945,6 +3946,35 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         NormalizeStaticParameters(parameters, depthBoundsInPipelineState);
         FillVertexInputState(vertexInput, vertexState);
         return (vertexStage, pixelStage);
+    }
+
+    // A one-channel target in ARGB order (an A8 mask) keeps the shader's alpha, which the host stores in its red channel.
+    private static bool StoresOnlyAlpha(in ColorTargetWords target) =>
+        target.Order == ChannelOrder.AlternateReversed && target.Layout is ChannelLayout.Bits8 or ChannelLayout.Bits16 or ChannelLayout.Bits32;
+
+    // The alpha half of a blend as the host's colour equation, for a target whose red channel holds the guest's alpha: every
+    // alpha of the equation is a red there, but for the blend constant's, and the saturate factor is 1 for alpha.
+    internal static BlendRegisters AlphaEquation(BlendRegisters blend)
+    {
+        blend.ColorSourceFactor = AlphaFactor(blend.SeparateAlpha ? blend.AlphaSourceFactor : blend.ColorSourceFactor);
+        blend.ColorDestinationFactor = AlphaFactor(blend.SeparateAlpha ? blend.AlphaDestinationFactor : blend.ColorDestinationFactor);
+        blend.ColorFunction = blend.SeparateAlpha ? blend.AlphaFunction : blend.ColorFunction;
+        blend.SeparateAlpha = false;
+        return blend;
+
+        static byte AlphaFactor(byte factor) => factor switch
+        {
+            4 => 2,             // SRC_ALPHA, ONE_MINUS_SRC_ALPHA
+            5 => 3,
+            6 => 8,             // DST_ALPHA, ONE_MINUS_DST_ALPHA
+            7 => 9,
+            10 => 1,            // SRC_ALPHA_SATURATE
+            13 => 19,           // CONSTANT_COLOR, ONE_MINUS_CONSTANT_COLOR
+            14 => 20,
+            17 => 15,           // SRC1_ALPHA, ONE_MINUS_SRC1_ALPHA
+            18 => 16,
+            _ => factor,
+        };
     }
 
     // Zeroes the state no backend reads, so draws that differ only there share one pipeline:
