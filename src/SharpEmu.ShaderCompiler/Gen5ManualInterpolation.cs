@@ -88,7 +88,9 @@ public sealed class Gen5ManualInterpolationPlan
     public uint Barycentrics { get; init; }
 
     /// <summary>Some instruction reads a register that a first phase (V_INTERP_P1) was left in, on a way or in lanes the
-    /// analysis finds no other value for. It takes the provoking vertex's value there, which no program has a use for.</summary>
+    /// analysis finds no other value for. There it finds what the host's input leaves in the register, not the first phase:
+    /// the provoking vertex's value, or nothing the program wrote where the param is not read at all. A read that can find
+    /// nothing but first phases has no plan where that is known: not of an else that reads what its if replaced.</summary>
     public bool LeavesFirstPhases { get; init; }
 }
 
@@ -545,8 +547,9 @@ public static class Gen5ManualInterpolation
             yield return (first.Value, load.DestinationCount);
         }
 
+        // S_BITREPLICATE_B64_B32 names its result first.
         var wide = opcode.StartsWith('S') && instruction.Control is not Gen5ScalarMemoryControl &&
-            System.Text.RegularExpressions.Regex.IsMatch(opcode, "[BIU]64$");
+            System.Text.RegularExpressions.Regex.IsMatch(opcode, "[BIU]64(B32)?$");
         foreach (var destination in instruction.Destinations)
         {
             if (destination.Kind == Gen5OperandKind.ScalarRegister)
@@ -745,6 +748,12 @@ public static class Gen5ManualInterpolation
 
         // What a lane mixture is of.
         private Content Parts { get; init; }
+
+        // P0 + I P10 of one channel and nothing else. Any other sum the first phase's instruction can make (with J, with a weight
+        // the program worked out, without P0) is a value of the program's own, which it may well read.
+        public bool IsFirstPhase => Tag == Tag.Linear && Barycentric >= 0 &&
+            Terms is [{ Basis: { Vertex: 0 } first } start, { Basis: { Vertex: 1 } second } step] && first.SameValue(second) &&
+            start.Coefficient == new Poly(1, -1, 0) && step.Coefficient == new Poly(0, 1, 0);
 
         public Value AsFirstPhase() => new(Tag.Linear) { Terms = Terms, Barycentric = Barycentric, FirstPhase = true };
 
@@ -2011,7 +2020,7 @@ public static class Gen5ManualInterpolation
 
             // A custom slot's is no part of the hardware's own interpolation: its I and P10 are the program's to combine.
             if (_firstPhases && !custom && instruction.Opcode is "VInterpP1F32" or "VInterpP1llF16" or "VInterpP1lvF16" &&
-                result is { Dependent: true, Barycentric: >= 0 })
+                control.Modifiers is not { Clamp: true } and not { OutputModifier: not 0 } && result.IsFirstPhase)
             {
                 result = result.AsFirstPhase();
             }
@@ -2378,6 +2387,11 @@ public static class Gen5ManualInterpolation
                 return;
             }
 
+            if (MayLeaveLanes(instruction))
+            {
+                (count, maybe) = (0, count + maybe);
+            }
+
             // A byte or 16-bit write keeps the rest of its register.
             var written = WrittenBytes(instruction);
             if (written != 0xFu && count == 1 && maybe == 0)
@@ -2669,6 +2683,12 @@ public static class Gen5ManualInterpolation
             instruction.Opcode is "VPermlane16B32" or "VPermlanex16B32"
                 ? instruction.Control is not Gen5Vop3Control { OperandSelect: var select } || (select & 3u) == 0
                 : ReadsDestinationByForm(instruction);
+
+        // Whether a lane of EXEC may keep what its destination held: DPP writes no lane its masks leave out, and with neither
+        // BOUND_CTRL nor, in a quad, FI none whose source lane is off or out of the row. DPP8 writes them all.
+        private static bool MayLeaveLanes(Gen5ShaderInstruction instruction) =>
+            instruction.Control is Gen5DppControl dpp &&
+            (dpp.RowMask != 0xF || dpp.BankMask != 0xF || !dpp.BoundControl && !(dpp.FetchInactive && dpp.Control <= 0xFF));
 
         private static bool ReadsDestinationByForm(Gen5ShaderInstruction instruction) =>
             DestinationReadingParts.Any(part => instruction.Opcode.Contains(part, StringComparison.Ordinal)) ||

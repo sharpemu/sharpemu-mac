@@ -776,6 +776,78 @@ public sealed class Gen5ManualInterpolationTests
         Assert.True(plan is { LeavesFirstPhases: true }, reason);
     }
 
+    [Theory]
+    // V_INTERP_P1LL_F16 v23 = P0 + weight * P10, V_INTERP_P1LV_F16 v23 = 0 + I P10: sums of the program's own, but for the first.
+    [InlineData("I", true)]
+    [InlineData("J", false)]
+    [InlineData("I+J", false)]
+    [InlineData("0.5-I", false)]
+    [InlineData("-I", false)]
+    [InlineData("I clamped", false)]
+    [InlineData("I without P0", false)]
+    public void OnlyP0AndIP10IsAFirstPhase(string sum, bool expectPlan)
+    {
+        var own = sum == "I without P0"
+            ? HalfPhase(0x24, "VInterpP1lvF16", 23, 0, high: false, Inline(128))
+            : HalfPhase(0x24, "VInterpP1llF16", 23, sum switch { "J" => 1u, "I+J" or "0.5-I" => 5u, _ => 0u }, high: false);
+        own = own with
+        {
+            Control = ((Gen5InterpolationControl)own.Control!) with
+            {
+                Modifiers = new Gen5Vop3Control(0, sum == "-I" ? 2u : 0u, 0, sum == "I clamped", 0, null),
+            },
+        };
+        var plan = AnalyzeLeft(
+            [.. HalfInstructions(20, 22, false, false),
+             sum == "0.5-I" ? Vop2(0x20, "VSubF32", 5, Inline(240), V(0)) : Vop2(0x20, "VAddF32", 5, V(0), V(1)), own,
+             Branch(0x2C, "SCbranchScc0", 0x34), Vop1(0x30, "VMovB32", 23, Inline(128)),
+             Vop2(0x34, "VMaxF32", 21, V(23), V(23)), Export(21), Export(22) with { Pc = 0xFF08 }], out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+    }
+
+    [Theory]
+    // DPP leaves out the lanes its masks name, and with FI and BOUND_CTRL clear those whose source lane is off or outside the row.
+    [InlineData(0xE4u, 0xFu, 0xFu, true, true, true)]
+    [InlineData(0xE4u, 0xFu, 0xFu, true, false, true)]
+    [InlineData(0xE4u, 0xFu, 0xFu, false, true, true)]
+    [InlineData(0x101u, 0xFu, 0xFu, false, true, false)]
+    [InlineData(0xE4u, 0xFu, 0xFu, false, false, false)]
+    [InlineData(0xE4u, 0x1u, 0xFu, true, true, false)]
+    [InlineData(0xE4u, 0xFu, 0x3u, true, true, false)]
+    public void ADppWrite_LeavesAVertexValueInTheLanesItSkips(
+        uint control, uint rowMask, uint bankMask, bool boundControl, bool fetchInactive, bool expectPlan)
+    {
+        var plan = Analyze(
+            [.. HalfInterpolation(false, result: 20),
+             Vop1(0x28, "VMovB32", 11, V(20)) with { Control = new Gen5DppControl(control, fetchInactive, boundControl, 0, 0, bankMask, rowMask) },
+             Vop2(0x30, "VMulF32", 21, V(11), V(20)), Export(21)], out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+    }
+
+    [Theory]
+    // S_BITREPLICATE_B64_B32 writes two registers: the condition's is the second.
+    [InlineData("SBitreplicateB64B32", 8u, false)]
+    [InlineData("SMovB64", 8u, false)]
+    [InlineData("SMovB32", 8u, true)]
+    [InlineData("SMovB32", 9u, false)]
+    public void AConditionWhoseRegisterAPairWrites_IsAnotherOne(string opcode, uint destination, bool expectPlan)
+    {
+        // v11 = P1; if (s9 >= 0) v11 = 0; s[8:9] = ...; if (s9 >= 0) read v11.
+        var plan = Analyze(
+            [.. HalfInterpolation(false, result: 20), CompareScalar(0x28, 9), Branch(0x2C, "SCbranchScc0", 0x34),
+             Vop1(0x30, "VMovB32", 11, Inline(128)), Sop1(0x34, opcode, destination, 4), CompareScalar(0x38, 9),
+             Branch(0x3C, "SCbranchScc0", 0x44), Vop2(0x40, "VMulF32", 21, V(11), V(20)), Vop1(0x44, "VMovB32", 24, V(20)),
+             Export(21), Export(24) with { Pc = 0xFF08 }], out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+        if (!expectPlan)
+        {
+            Assert.StartsWith("vertex value combined with an unknown at 0x40", reason);
+        }
+    }
+
     [Fact]
     public void AVertexValueLeftBesideAnotherValue_HasNoPlan()
     {
