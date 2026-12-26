@@ -3,6 +3,7 @@
 
 using System.Diagnostics;
 using System.Runtime;
+using SharpEmu.HLE.Diagnostics;
 
 namespace SharpEmu.Gpu.Metal.V2;
 
@@ -14,6 +15,12 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// pressure and the heap has grown enough since the last one, and it waits for a moment when the frame stands still for a
 /// compile anyway; after <see cref="Patience"/> without one it runs all the same.
 /// SHARPEMU_HEAP_RELIEF=0 turns it off.
+/// <para>
+/// So that it is seldom needed, a full collection in the background comes earlier than the runtime's own under pressure
+/// (<see cref="WantsSweep"/>): that one waits until the heap is 1.8 times what the last one left, 10 GB for 5.5 GB. It stops
+/// the threads for some milliseconds only and moves nothing, but what it frees is filled again before the heap grows on.
+/// SHARPEMU_HEAP_SWEEP=0 leaves it to the runtime.
+/// </para>
 /// </summary>
 internal sealed class ManagedHeapRelief
 {
@@ -26,6 +33,12 @@ internal sealed class ManagedHeapRelief
     /// <summary>A compile wait shorter than this is likely over before the collection is.</summary>
     internal static readonly TimeSpan StallBefore = TimeSpan.FromMilliseconds(100);
 
+    /// <summary>How much the heap in use has to have grown since the last full collection before a background one starts, at least.</summary>
+    internal const long MinimumSweepGrowth = 512L << 20;
+
+    /// <summary>One takes about a second of processor time for half a GB in use, so a heap that grows all the time gets one this seldom.</summary>
+    internal static readonly TimeSpan BetweenSweeps = TimeSpan.FromSeconds(30);
+
     public static ManagedHeapRelief Shared { get; } = new();
 
     private static readonly bool Enabled = Environment.GetEnvironmentVariable("SHARPEMU_HEAP_RELIEF") != "0";
@@ -35,6 +48,11 @@ internal sealed class ManagedHeapRelief
     private long _floor;
     private TimeSpan _last = TimeSpan.MinValue;
     private TimeSpan? _wantedSince;
+    private TimeSpan _lastSweep = TimeSpan.MinValue;
+    private static long _sweeps;
+
+    /// <summary>Background collections started so far.</summary>
+    internal static long Sweeps => Interlocked.Read(ref _sweeps);
 
     internal enum Step
     {
@@ -60,6 +78,38 @@ internal sealed class ManagedHeapRelief
         _wantedSince ??= now;
         return compileWait >= StallBefore || now - _wantedSince >= Patience ? Step.Compact : Step.Wait;
     }
+
+    /// <summary>
+    /// Whether to start a full collection in the background: under pressure, once the heap in use has grown by a quarter over
+    /// what the last full collection left. Says yes at most once in <see cref="BetweenSweeps"/>.
+    /// </summary>
+    internal bool WantsSweep(TimeSpan now, long inUseBytes, long inUseAfterFullBytes, MetalMemoryPressure pressure)
+    {
+        if (pressure < MetalMemoryPressure.Warn || inUseBytes < inUseAfterFullBytes + Math.Max(MinimumSweepGrowth, inUseAfterFullBytes / 4) ||
+            (_lastSweep != TimeSpan.MinValue && now - _lastSweep < BetweenSweeps))
+        {
+            return false;
+        }
+
+        _lastSweep = now;
+        return true;
+    }
+
+    // The heap without its holes, as the last collection left it.
+    private static long InUseNow => InUse(GC.GetGCMemoryInfo(GCKind.Any));
+
+    /// <summary>The heap without its holes, as the last full collection left it; 0 before the first.</summary>
+    internal static long InUseAfterFull
+    {
+        get
+        {
+            var background = GC.GetGCMemoryInfo(GCKind.Background);
+            var blocking = GC.GetGCMemoryInfo(GCKind.FullBlocking);
+            return InUse(background.Index > blocking.Index ? background : blocking);
+        }
+    }
+
+    private static long InUse(GCMemoryInfo info) => info.HeapSizeBytes - info.FragmentedBytes;
 
     /// <summary>A compaction at <paramref name="now"/> left this much committed heap.</summary>
     internal void Compacted(TimeSpan now, long committedBytes)
@@ -103,20 +153,34 @@ internal sealed class ManagedHeapRelief
         {
             Thread.Sleep(pause);
             Step step;
+            var sweep = false;
             var wait = SharpEmu.HLE.HostCompileStall.Shared.WaitingFor;
+            var pressure = MetalHostMemory.ReadPressureLevel();
             lock (_gate)
             {
-                step = Decide(Now, GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes, MetalHostMemory.ReadPressureLevel(), wait);
+                step = Decide(Now, GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes, pressure, wait);
+                if (step != Step.Compact && LiveSwitches.HeapSweep.Value != 0 && RunsInBackground)
+                {
+                    sweep = WantsSweep(Now, InUseNow, InUseAfterFull, pressure);
+                }
             }
 
             if (step == Step.Compact)
             {
                 Compact(wait >= StallBefore ? "during a compile" : "during play");
             }
+            else if (sweep)
+            {
+                Interlocked.Increment(ref _sweeps);
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: false, compacting: false);
+            }
 
             pause = step == Step.Wait ? TimeSpan.FromMilliseconds(25) : TimeSpan.FromSeconds(1);
         }
     }
+
+    // Without concurrent collections (the emulator's own process on macOS) a "background" one would stop every thread.
+    private static bool RunsInBackground => GCSettings.LatencyMode != GCLatencyMode.Batch;
 
     private static TimeSpan Now => Stopwatch.GetElapsedTime(0);
 

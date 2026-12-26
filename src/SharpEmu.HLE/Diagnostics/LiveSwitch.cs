@@ -243,6 +243,9 @@ public static class LiveSwitches
     // added (MetalRenderHost.ReadBindingMemoRanges.cs).
     public static readonly LiveSwitch ReadBindingOwnerStamp = Add(Flag("SHARPEMU_METAL_V2_READ_BINDING_OWNER_STAMP"));
 
+    // Under memory pressure a full collection runs in the background earlier than the runtime's own (ManagedHeapRelief.WantsSweep).
+    public static readonly LiveSwitch HeapSweep = Add(Flag("SHARPEMU_HEAP_SWEEP"));
+
     // A materialization no cache keeps takes its specialization from an earlier one of the same descriptor words
     // (ResourceMaterializer.MaterializeUnkept). This switch and the next two are read by the resolving threads too; each
     // materialization reads its own value and leaves nothing that depends on it.

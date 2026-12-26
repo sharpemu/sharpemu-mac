@@ -471,6 +471,7 @@ earlier behaviour, for comparisons.
 | `SHARPEMU_AMM_RELEASE_BESIDE_WORKER` | on | With the GPU process on, its worker stands still only while it forgets the pages such a run takes; the guest process then unmaps them while the worker carries on. `0` keeps it standing until they are unmapped (about 1 ms a range). |
 | `SHARPEMU_RELEASE_DECODED_SHADERS` | on | The decoded instructions of a shader nobody has read for 15 to 30 seconds are dropped and decoded again, from the captured code, when somebody asks. A large game had 700 MB of them after 25 minutes. `0` keeps them all. |
 | `SHARPEMU_HEAP_RELIEF` | on | While macOS reports memory pressure, the GPU process compacts its managed heap once that has grown by 1 GB or half, at most every 30 seconds and, for a minute, only while the frame waits for a compile anyway (it stops the process for 0.1 to 0.5 s). Also once at the end of a loading screen. `0` leaves the heap to the runtime. |
+| `SHARPEMU_HEAP_SWEEP` | on | While macOS reports memory pressure, the GPU process starts a full garbage collection in the background once the heap in use has grown by a quarter (at least 512 MB) since the last one, at most every 30 seconds. The runtime itself waits until the heap is 1.8 times as large. `0` leaves it to the runtime. |
 | `SHARPEMU_VA_HOLE_BASE=<hex>` | unset | Moves the guest's mappings out of the address range macOS reserves to this base. |
 
 ## Live switches, in-run A/B and the delay probe

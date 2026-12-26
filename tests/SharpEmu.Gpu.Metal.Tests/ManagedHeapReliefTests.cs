@@ -58,4 +58,25 @@ public sealed class ManagedHeapReliefTests
         Assert.Equal(Step.Rest, relief.Decide(At(30), 3 * GiB, MetalMemoryPressure.Normal, NoWait));
         Assert.Equal(Step.Wait, relief.Decide(At(1) + Patience, 3 * GiB, MetalMemoryPressure.Warn, NoWait));
     }
+
+    [Fact]
+    public void ABackgroundCollectionStartsAfterAQuarterMoreHeap()
+    {
+        var relief = new ManagedHeapRelief();
+        Assert.False(relief.WantsSweep(At(1), 9 * GiB, 4 * GiB, MetalMemoryPressure.Normal));
+        Assert.False(relief.WantsSweep(At(1), 5 * GiB - 1, 4 * GiB, MetalMemoryPressure.Warn));
+        // A small heap has to grow by half a GiB all the same.
+        Assert.False(relief.WantsSweep(At(1), GiB - 1, GiB / 2, MetalMemoryPressure.Critical));
+        Assert.True(relief.WantsSweep(At(1), 5 * GiB, 4 * GiB, MetalMemoryPressure.Warn));
+
+        Assert.False(relief.WantsSweep(At(1) + BetweenSweeps - At(0.1), 9 * GiB, 4 * GiB, MetalMemoryPressure.Critical));
+        Assert.True(relief.WantsSweep(At(1) + BetweenSweeps, 5 * GiB, 4 * GiB, MetalMemoryPressure.Warn));
+    }
+
+    [Fact]
+    public void WhatAFullCollectionLeftIsKnownAfterIt()
+    {
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+        Assert.InRange(InUseAfterFull, 1, GC.GetGCMemoryInfo(GCKind.FullBlocking).HeapSizeBytes);
+    }
 }
