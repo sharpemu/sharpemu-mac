@@ -129,6 +129,13 @@ internal static unsafe class PosixSignalLayout
         _ = MacOSHostMemoryProbe.TryRead((ulong)machineContext, &readProbe, 1);
     }
 
+    /// <summary>Where the kernel enters the process for every signal (_sigtramp), or 0 when the system library does not name it.</summary>
+    internal static ulong FindSignalEntry() =>
+        NativeLibrary.TryLoad("/usr/lib/libSystem.B.dylib", out var library) &&
+        NativeLibrary.TryGetExport(library, "_sigtramp", out var entry)
+            ? (ulong)entry
+            : 0;
+
     [DllImport("libc", EntryPoint = "sigaction", SetLastError = true)]
     internal static extern int Sigaction(int signum, void* act, void* oldact);
 }
