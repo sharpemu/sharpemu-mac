@@ -328,7 +328,7 @@ public sealed unsafe class SpinLoopNapPatcherTests
         private readonly SharpEmu.Core.Cpu.Native.DirectExecutionBackend _backend = new(new ModuleManager());
 
         public TlsScanFixture()
-            : this(AllocatePageWithSlabRoom())
+            : this(Cpu.RoomyCodePage.Allocate(Bytes))
         {
         }
 
@@ -381,31 +381,6 @@ public sealed unsafe class SpinLoopNapPatcherTests
             }
 
             return free;
-        }
-
-        // The page goes at the start of a fresh free 64 MiB hole, so the slab probe 16 MiB above it
-        // is free. A page wherever the host puts an unhinted mapping can sit in a small gap with
-        // nothing free in reach (CI x64 once): the scan then rightly leaves the control unpatched.
-        // Another thread can take the freed hole first, so try a fresh hole a few times and fail
-        // loudly rather than put the page somewhere else.
-        private static nint AllocatePageWithSlabRoom()
-        {
-            const nuint holeSize = 0x4000000;
-            var taken = new List<nint>();
-            for (var attempt = 0; attempt < 8; attempt++)
-            {
-                var hole = (nint)HostMemory.Alloc(null, holeSize, HostMemory.MEM_RESERVE, HostMemory.PAGE_NOACCESS);
-                Assert.NotEqual(0, hole);
-                Assert.True(HostMemory.Free((void*)hole, 0, HostMemory.MEM_RELEASE));
-                var page = (nint)HostMemory.Alloc((void*)hole, Bytes,
-                    HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_EXECUTE_READWRITE);
-                if (page == hole)
-                    return page;
-                taken.Add(hole);
-            }
-
-            Assert.Fail($"every free hole was taken before the page was placed: {string.Join(", ", taken.Select(hole => $"0x{hole:X16}"))}");
-            return 0;
         }
 
         private void SetField(string name, object value) =>

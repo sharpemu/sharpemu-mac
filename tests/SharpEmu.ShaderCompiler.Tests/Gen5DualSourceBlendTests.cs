@@ -95,13 +95,24 @@ public sealed class Gen5DualSourceBlendTests
     }
 
     [Fact]
-    public void MetalReportsUnsupportedSyntheticAlpha()
+    public void MetalExportsSyntheticAlphaAtIndexOne()
     {
-        var request = Request(new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float)
+        var request = Request(new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float, new Gen5ColorComponentMapping(0x1B))
         {
             DualSourceAlpha = true,
         });
+        Assert.True(SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.Contains("float4 mrt0 [[color(0)]];", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("[[color(0), index(1)]];", shader.Source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void MetalRejectsSyntheticAlphaBesideAnExplicitSecondSource()
+    {
+        var request = Request(
+            new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float) { DualSourceAlpha = true },
+            new Gen5PixelOutputBinding(1, 0, Gen5PixelOutputKind.Float) { ExportTarget = 1, BlendSourceIndex = 1 });
         Assert.False(SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.TryCompileProgram(request, out _, out var error));
-        Assert.Contains("synthetic dual-source alpha", error, StringComparison.Ordinal);
+        Assert.Contains("synthetic alpha", error, StringComparison.Ordinal);
     }
 }

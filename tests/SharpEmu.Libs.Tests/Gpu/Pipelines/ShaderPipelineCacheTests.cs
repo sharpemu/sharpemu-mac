@@ -241,6 +241,67 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         }
     }
 
+    // Blending with the source alpha into a target whose component order moves alpha to another channel: the program hands its
+    // alpha over as the second source, on a host that has one. 0x1B reverses the components, 0xC6 swaps red and blue.
+    [Theory]
+    [InlineData(true, 0x1B, 4, 5, true)]
+    [InlineData(true, 0x1B, 1, 5, true)]
+    [InlineData(true, 0x1B, 1, 1, false)]
+    [InlineData(true, 0xC6, 4, 5, false)]
+    [InlineData(false, 0x1B, 4, 5, false)]
+    public void AMovedSourceAlphaBecomesTheSecondBlendSource(bool supported, int mapping, int source, int destination, bool expected)
+    {
+        var guest = new PipelineTestGuest();
+        guest.Host.SupportsDualSourceBlend = supported;
+        guest.Host.ColorComponentMapping = new Gen5ColorComponentMapping((byte)mapping);
+        var vertexAddress = PipelineTestGuest.MemoryBase + 0x1000;
+        var pixelAddress = PipelineTestGuest.MemoryBase + 0x2000;
+        guest.RegisterProgram(vertexAddress, PipelineTestGuest.MemoryBase + 0x8000, PipelineTestGuest.EndProgram,
+            userDataAddress: PipelineTestGuest.MemoryBase + 0x9000);
+        guest.RegisterProgram(pixelAddress, PipelineTestGuest.MemoryBase + 0x8100, PipelineTestGuest.EndProgram);
+        var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry);
+        var banks = Banks();
+        banks.Shader.Vertex.ExportAddress = vertexAddress;
+        banks.Shader.Pixel.Address = pixelAddress;
+        banks.Context.BlendControls[0] = new BlendRegisters
+        {
+            Enable = true, ColorSourceFactor = (byte)source, ColorDestinationFactor = (byte)destination, SeparateAlpha = false,
+        };
+        var mappings = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
+        GraphicsPrograms Prepare() => cache.GetGraphicsPrograms(banks, mappings, pixelActive: true, depthBound: false);
+        Gen5PixelOutputBinding Output() => Assert.Single(guest.Compiler.Requests.Last(request =>
+            request.Stage == SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel).PixelOutputs);
+
+        var programs = Prepare();
+        Assert.True(programs.Available);
+        Assert.Equal(expected, Output().DualSourceAlpha);
+        Assert.Equal(expected, (programs.PixelInput!.TargetOutputModes[0] & ShaderPipelineCache.DualSourceAlphaOutputMode) != 0);
+        if (expected)
+        {
+            // The same program drawn without blending needs no second source.
+            banks.Context.BlendControls[0].Enable = false;
+            banks.MarkWritten(RegisterStamps.ContextBits);
+            Assert.True(Prepare().Available);
+            Assert.False(Output().DualSourceAlpha);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void StaticParameters_ReadTheSourceAlphaFromTheSecondSourceWhenTheProgramWritesIt(bool dualSourceAlpha)
+    {
+        var programs = Programs();
+        programs.PixelInput!.TargetOutputModes[0] = (byte)(0x11 | (dualSourceAlpha ? ShaderPipelineCache.DualSourceAlphaOutputMode : 0));
+        var parameters = Describe(banks => banks.Context.BlendControls[0] = new BlendRegisters
+        {
+            Enable = true, ColorSourceFactor = 4, ColorDestinationFactor = 5, AlphaSourceFactor = 5, AlphaDestinationFactor = 7, SeparateAlpha = true,
+        }, programs).StaticParameters;
+
+        Assert.Equal(dualSourceAlpha ? (17, 18) : (4, 5), ((int)parameters.GetColorSourceBlend(0), (int)parameters.GetColorDestinationBlend(0)));
+        Assert.Equal(dualSourceAlpha ? (18, 7) : (5, 7), ((int)parameters.GetAlphaSourceBlend(0), (int)parameters.GetAlphaDestinationBlend(0)));
+    }
+
     // A pixel program exports its stencil reference only on a device with VK_EXT_shader_stencil_export. Without it the request
     // exports none, so the module needs no capability the device lacks, and the early-then-late Z order tests depth early.
     [Theory]

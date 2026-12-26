@@ -248,7 +248,7 @@ public interface IShaderPipelineProvider
         GetGraphicsPrograms(banks, targetExportMapping, pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList,
             startInstanceUserData, baseVertexUserData);
 
-    // taskLaunch: an automatic indirect draw launched by the task stage (MeshTaskLaunch). Providers without task launches
+    // taskLaunch: an indirect draw launched by the task stage (MeshTaskLaunch). Providers without task launches
     // never see it: the decision is made only while MeshTaskLaunch is active.
     GraphicsPrograms GetMeshGraphicsPrograms(
         RegisterBanks banks,
@@ -256,7 +256,8 @@ public interface IShaderPipelineProvider
         ReadOnlySpan<ColorComponentMap> targetExportMapping,
         bool pixelActive,
         bool depthBound,
-        bool taskLaunch) =>
+        bool taskLaunch,
+        bool taskIndexed = false) =>
         GetMeshGraphicsPrograms(banks, userConfig, targetExportMapping, pixelActive, depthBound);
 
     PipelineHandle CreateGraphicsPipeline(

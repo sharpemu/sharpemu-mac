@@ -16,8 +16,7 @@ public sealed unsafe class InlineTlsLoadTests : IDisposable
     private const int BlockBytes = 256;
 
     private readonly DirectExecutionBackend _backend = new(new ModuleManager());
-    private readonly byte* _code = (byte*)HostMemory.Alloc(
-        null, PageBytes, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_EXECUTE_READWRITE);
+    private readonly byte* _code = (byte*)RoomyCodePage.Allocate(PageBytes);
     private readonly byte* _block = (byte*)HostMemory.Alloc(
         null, PageBytes, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_READWRITE);
 

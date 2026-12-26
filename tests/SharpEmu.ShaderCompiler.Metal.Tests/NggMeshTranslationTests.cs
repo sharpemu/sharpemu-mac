@@ -410,7 +410,7 @@ public sealed class NggMeshTranslationTests
         Assert.Contains("(((sharpemu_gs_v1 << 2u) & 0xFFFFu) << 16u);", shader.Source, StringComparison.Ordinal);
         Assert.Contains("v1 = (sharpemu_gs_v2 << 2u) & 0xFFFFu;", shader.Source, StringComparison.Ordinal);
         Assert.Contains(
-            "const uint sharpemu_mesh_vertex_slot = sharpemu_gs_vertex_start + sharpemu_tg_index;",
+            "const uint sharpemu_mesh_vertex_slot = sharpemu_gs_vertex_start + sharpemu_mesh_local_vertex;",
             shader.Source,
             StringComparison.Ordinal);
         Assert.Contains("sharpemu_draw.input_vertex_count", shader.Source, StringComparison.Ordinal);
@@ -434,8 +434,8 @@ public sealed class NggMeshTranslationTests
         Assert.Contains("device const uint* sharpemu_meshlets [[buffer(4)]]", shader.Source, StringComparison.Ordinal);
         Assert.Contains("sharpemu_meshlets_on = sharpemu_draw.meshlet_count != 0u;", shader.Source, StringComparison.Ordinal);
         Assert.Contains("sharpemu_mesh_alloc[0] = min(sharpemu_ml.w & 0xFFFFu,", shader.Source, StringComparison.Ordinal);
-        Assert.Contains("sharpemu_meshlets[sharpemu_draw.meshlet_vertex_base + sharpemu_ml.x + sharpemu_tg_index]", shader.Source, StringComparison.Ordinal);
-        Assert.Contains("sharpemu_meshlets_on ? sharpemu_ml.z + sharpemu_tg_index", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("sharpemu_meshlets[sharpemu_draw.meshlet_vertex_base + sharpemu_ml.x + sharpemu_mesh_local_vertex]", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("sharpemu_meshlets_on ? sharpemu_ml.z + sharpemu_mesh_local_prim", shader.Source, StringComparison.Ordinal);
         Assert.Equal(80u, Gen5MslMeshInfo.DrawInfoByteSize);
 
         // A GS half assembles its own input primitives and takes no meshlets.

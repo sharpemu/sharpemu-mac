@@ -3,6 +3,7 @@
 
 using System.IO.Hashing;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Gpu.Buffers;
 
 namespace SharpEmu.Gpu.Metal.V2;
 
@@ -49,6 +50,9 @@ public static class MeshletBuilder
         public uint VertexBase => MeshletCount * 4;
 
         public uint PrimitiveBase => VertexBase + (uint)VertexList.Count;
+
+        /// <summary>The counts word of the only meshlet's header, or 0 with none or several.</summary>
+        public uint SoleCounts => Headers.Count == 4 ? Headers[3] : 0;
 
         /// <summary>The number of words <see cref="CopyTo"/> writes.</summary>
         public int WordCount => Headers.Count + VertexList.Count + PrimitiveList.Count;
@@ -238,7 +242,9 @@ internal sealed class MetalMeshletCache
         Recurring,
     }
 
-    public readonly record struct Meshlets(nint Buffer, uint Count, uint VertexBase, uint PrimitiveBase);
+    /// <param name="SoleCounts">The header word of the vertex and primitive counts (Gen5MslMeshLaunch.InstancesPerMeshlet)
+    /// when the range is one meshlet, else 0.</param>
+    public readonly record struct Meshlets(nint Buffer, uint Count, uint VertexBase, uint PrimitiveBase, uint SoleCounts);
 
     private readonly record struct Key(
         ulong Address, uint IndexCount, bool Index32, uint MaxVertices, uint MaxPrimitives);
@@ -254,10 +260,15 @@ internal sealed class MetalMeshletCache
         public required uint Count;
         public required uint VertexBase;
         public required uint PrimitiveBase;
+        public required uint SoleCounts;
         public ulong ValidatedSerial;
         public ulong AheadSerial;
+        // The emulator's own stores (_hostWrites) this version was compared with guest memory behind.
+        public long HostWritesSeen;
         public ulong LastUsedSerial;
         public ulong LastUsedTick;
+
+        public Meshlets Meshlets => new(Buffer, Count, VertexBase, PrimitiveBase, SoleCounts);
     }
 
     // The versions a key holds: content that cycles through a few index patterns at one range
@@ -330,6 +341,7 @@ internal sealed class MetalMeshletCache
 
     private readonly MetalGuestMemory _guestMemory;
     private readonly ICpuMemory _memory;
+    private readonly HostWriteStamps _hostWrites = new();
     private readonly Dictionary<Key, Slot> _slots = [];
     private readonly int _maxVersions;
     private int _versionCount;
@@ -381,6 +393,11 @@ internal sealed class MetalMeshletCache
 
     public void NoteFallback(Fallback reason) => _fallbacks[(int)reason]++;
 
+    /// <summary>The emulator stores these guest bytes on the CPU at this point of the stream: a small copy or fill, or a
+    /// packet of a queue that writes as it is parsed. No recorded write names them, so a draw behind it has to look at the
+    /// range again even under the submission that already did.</summary>
+    public void OnHostWrite(ulong address, ulong size) => _hostWrites.Note(address, size);
+
     /// <summary>Returns the meshlets of the index range, building them when the range is new
     /// or its bytes changed. The caller has already established that the draw is eligible
     /// (indexed triangle list, a guest-backed index buffer no GPU work is writing).</summary>
@@ -406,13 +423,16 @@ internal sealed class MetalMeshletCache
         // An entry a draw already validated under this submission is not hashed again: the guest
         // does not rewrite an index range before the draw that reads it has run, and
         // hashing the bytes on every use was the cost that mattered (tens of milliseconds a
-        // frame on the worker). Ranges the GPU writes never get here.
+        // frame on the worker). Ranges the GPU writes never get here; the ones the emulator
+        // stored into for the stream since are hashed.
+        var hostWrites = _hostWrites.Ordinal;
         _slots.TryGetValue(key, out var slot);
         if (slot?.Validated is { } validated &&
-            (validated.ValidatedSerial == submissionSerial || (ahead && validated.AheadSerial == submissionSerial)))
+            (validated.ValidatedSerial == submissionSerial || (ahead && validated.AheadSerial == submissionSerial)) &&
+            !_hostWrites.WrittenSince(rangeAddress, rangeBytes, validated.HostWritesSeen))
         {
             Touch(validated, submissionSerial);
-            meshlets = new Meshlets(validated.Buffer, validated.Count, validated.VertexBase, validated.PrimitiveBase);
+            meshlets = validated.Meshlets;
             _draws += ahead ? 0 : 1;
             _validationsSkipped++;
             return true;
@@ -454,7 +474,7 @@ internal sealed class MetalMeshletCache
                 slot.Validated = version;
                 Validate(version);
                 Touch(version, submissionSerial);
-                meshlets = new Meshlets(version.Buffer, version.Count, version.VertexBase, version.PrimitiveBase);
+                meshlets = version.Meshlets;
                 _draws += ahead ? 0 : 1;
                 return true;
             }
@@ -557,6 +577,7 @@ internal sealed class MetalMeshletCache
             Count = built.MeshletCount,
             VertexBase = built.VertexBase,
             PrimitiveBase = built.PrimitiveBase,
+            SoleCounts = built.SoleCounts,
         };
         Validate(entry);
         // MakeRoom may have evicted the key's last version, so the slot is looked up again.
@@ -580,11 +601,12 @@ internal sealed class MetalMeshletCache
         NoteBuild(key, hash, oldHash, submissionSerial);
         _builds++;
         _draws += ahead ? 0 : 1;
-        meshlets = new Meshlets(buffer, entry.Count, entry.VertexBase, entry.PrimitiveBase);
+        meshlets = entry.Meshlets;
         return true;
 
         void Validate(Entry validatedNow)
         {
+            validatedNow.HostWritesSeen = hostWrites;
             if (ahead)
             {
                 validatedNow.AheadSerial = submissionSerial;

@@ -36,7 +36,7 @@ public struct GraphicsProgramInputs : IEquatable<GraphicsProgramInputs>
     // The vertex user data register that carries the draw's base vertex, or -1 (DrawIndexedArguments.BaseVertexUserData).
     public int BaseVertexUserData;
 
-    // An automatic indirect mesh draw launched by the task stage (MeshTaskLaunch).
+    // An indirect mesh draw launched by the task stage (MeshTaskLaunch); one with Indexed reads its indices there.
     public bool TaskLaunch;
 
     // How the pixel program reads its sample inputs (upstream's DrawSampleShading: mixed color/depth sample counts and the
@@ -305,7 +305,8 @@ public sealed partial class RenderExecutor
             }
 
             return _pipelines.GetMeshGraphicsPrograms(
-                banks, userConfig, inputs.Mapping, inputs.PixelActive, inputs.DepthBound, inputs.TaskLaunch);
+                banks, userConfig, inputs.Mapping, inputs.PixelActive, inputs.DepthBound, inputs.TaskLaunch,
+                inputs.TaskLaunch && inputs.Indexed);
         }
 
         return _pipelines.GetGraphicsPrograms(

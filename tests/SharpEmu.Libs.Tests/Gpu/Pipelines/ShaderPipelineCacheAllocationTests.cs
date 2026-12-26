@@ -59,7 +59,9 @@ public sealed class ShaderPipelineCacheAllocationTests(ITestOutputHelper output)
         // 24): of the references it adds to the per-stage objects (ShaderStageResources.TessellationBuffers,
         // ResourceSnapshot.CompactImageSpecialization, ResourceRuntimeInputs.PrepareWordReads and OriginPlan, 3b5896ee4),
         // to 664 and 1168.
-        Assert.True(perDraw[^1] <= (pixelActive ? 1168 : 664), $"bytes={perDraw[^1]}");
+        // The upstream merge 5cbb9a34e adds 8 bytes per stage, in fields only: the packed instance count and the local data pool
+        // of the stage's mesh draw parameters (MeshDrawParameters.PackedInstanceCount, LocalDataPool), to 672 and 1184.
+        Assert.True(perDraw[^1] <= (pixelActive ? 1184 : 672), $"bytes={perDraw[^1]}");
         var first = cache.GetGraphicsPrograms(banks.Shader.Vertex, banks.Shader.Pixel, banks.Context.ShaderInterface,
             banks.Context, mappings, pixelActive, depthBound: false, depthAspectBound: false);
         var second = cache.GetGraphicsPrograms(banks.Shader.Vertex, banks.Shader.Pixel, banks.Context.ShaderInterface,

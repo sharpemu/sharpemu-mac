@@ -18,19 +18,22 @@ public sealed unsafe class RunningThreadCaptureTests : IDisposable
     private const int StopOffset = 2048;
     private const int Captures = 3000;
 
+    // Each step of the loop is followed by a compare with memory and a branch.
+    private const int InstructionsPerStep = 3;
+
     // A register that holds Factor * n once the instruction at Index has run in the n-th round.
     private readonly record struct Step(int Index, int Factor, Func<GuestMachineState, ulong> Read);
 
     private static readonly Step[] _steps =
     [
-        new(0, 1, static state => state.Registers[0]),
-        new(1, 3, static state => state.Registers[1]),
-        new(2, 4, static state => state.Registers[2]),
-        new(3, 4, static state => state.Vectors[3 * GuestMachineState.LanesPerVector]),
-        new(4, 5, static state => state.Registers[8]),
-        new(5, 6, static state => state.Registers[9]),
-        new(6, 6, static state => state.Vectors[5 * GuestMachineState.LanesPerVector]),
-        new(7, 7, static state => state.Registers[11]),
+        new(0 * InstructionsPerStep, 1, static state => state.Registers[0]),
+        new(1 * InstructionsPerStep, 3, static state => state.Registers[1]),
+        new(2 * InstructionsPerStep, 4, static state => state.Registers[2]),
+        new(3 * InstructionsPerStep, 4, static state => state.Vectors[3 * GuestMachineState.LanesPerVector]),
+        new(4 * InstructionsPerStep, 5, static state => state.Registers[8]),
+        new(5 * InstructionsPerStep, 6, static state => state.Registers[9]),
+        new(6 * InstructionsPerStep, 6, static state => state.Vectors[5 * GuestMachineState.LanesPerVector]),
+        new(7 * InstructionsPerStep, 7, static state => state.Registers[11]),
     ];
 
     private readonly byte* _code = (byte*)HostMemory.Alloc(
@@ -204,6 +207,7 @@ public sealed unsafe class RunningThreadCaptureTests : IDisposable
         *(int*)(_code + StopOffset) = 0;
         var a = new Assembler(64);
         var again = a.CreateLabel();
+        var leave = a.CreateLabel();
         a.xor(eax, eax);
         a.xor(ecx, ecx);
         a.xor(edx, edx);
@@ -214,16 +218,28 @@ public sealed unsafe class RunningThreadCaptureTests : IDisposable
         a.xor(r11d, r11d);
         a.mov(r10, (ulong)(_code + StopOffset));
         a.Label(ref again);
-        a.inc(rax);
-        a.lea(rcx, __[rax + rax * 2]);
-        a.lea(rdx, __[rcx + rax]);
-        a.movq(xmm3, rdx);
-        a.lea(r8, __[rdx + rax]);
-        a.lea(r9, __[r8 + rax]);
-        a.movq(xmm5, r9);
-        a.lea(r11, __[r9 + rax]);
-        a.cmp(__dword_ptr[r10], 0);
-        a.je(again);
+        Action[] steps =
+        [
+            () => a.inc(rax),
+            () => a.lea(rcx, __[rax + rax * 2]),
+            () => a.lea(rdx, __[rcx + rax]),
+            () => a.movq(xmm3, rdx),
+            () => a.lea(r8, __[rdx + rax]),
+            () => a.lea(r9, __[r8 + rax]),
+            () => a.movq(xmm5, r9),
+            () => a.lea(r11, __[r9 + rax]),
+        ];
+        foreach (var step in steps)
+        {
+            // A signal finds the thread at an instruction that waits for memory far more often than at any other, on some
+            // hosts at nothing else: one after every step has it find the thread after each of them.
+            step();
+            a.cmp(__dword_ptr[r10], 0);
+            a.jne(leave);
+        }
+
+        a.jmp(again);
+        a.Label(ref leave);
         a.ret();
         using var stream = new MemoryStream();
         var result = a.Assemble(new StreamCodeWriter(stream), (ulong)_code, BlockEncoderOptions.ReturnNewInstructionOffsets);
