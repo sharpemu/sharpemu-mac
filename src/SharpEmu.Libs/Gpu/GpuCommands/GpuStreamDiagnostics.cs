@@ -56,7 +56,8 @@ public static class GpuStreamDiagnostics
         return state;
     }
 
-    public static bool TryHashGuest(ICommandStreamHost host, ulong address, uint dwordCount, out ulong hash)
+    /// <param name="submitting">On the thread that submits: see <see cref="CommandStreamCheck.Describe"/>.</param>
+    public static bool TryHashGuest(ICommandStreamHost host, ulong address, uint dwordCount, bool submitting, out ulong hash)
     {
         hash = FnvOffset;
         Span<uint> chunk = stackalloc uint[ReadChunkDwords];
@@ -64,7 +65,9 @@ public static class GpuStreamDiagnostics
         {
             var count = (int)Math.Min((uint)ReadChunkDwords, dwordCount - done);
             var slice = chunk.Slice(0, count);
-            if (!host.TryReadGuest(address + ((ulong)done * sizeof(uint)), MemoryMarshal.AsBytes(slice)))
+            var bytes = MemoryMarshal.AsBytes(slice);
+            var at = address + ((ulong)done * sizeof(uint));
+            if (!(submitting ? host.Memory.TryRead(at, bytes) : host.TryReadGuest(at, bytes)))
             {
                 return false;
             }
@@ -83,7 +86,7 @@ public static class GpuStreamDiagnostics
 
     internal static bool ChangedSinceSubmit(ICommandStreamHost host, CommandSubmission submission) =>
         DcbHashEnabled && submission.DcbHashed && submission.DwordCount <= ChangedSinceSubmitMaxDwords &&
-        TryHashGuest(host, submission.Address, submission.DwordCount, out var now) && now != submission.DcbHash;
+        TryHashGuest(host, submission.Address, submission.DwordCount, submitting: false, out var now) && now != submission.DcbHash;
 
     // Re-hashes the submission's top-level DCB and reports a difference from the submit-time hash.
     public static void Verify(ICommandStreamHost host, CommandSubmission submission, string at)
@@ -93,7 +96,7 @@ public static class GpuStreamDiagnostics
             return;
         }
 
-        if (!TryHashGuest(host, submission.Address, submission.DwordCount, out var now))
+        if (!TryHashGuest(host, submission.Address, submission.DwordCount, submitting: false, out var now))
         {
             return;
         }

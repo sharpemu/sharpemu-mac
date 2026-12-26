@@ -56,7 +56,9 @@ public static class CommandStreamCheck
     /// "whole(...)" when the buffer and every buffer its jumps and calls lead to are packets to their ends, else where the
     /// first one stops being so. Conditional branches are not followed.
     /// </summary>
-    internal static string Describe(ICommandStreamHost host, ulong address, uint dwordCount)
+    /// <param name="submitting">On the thread that submits: the bytes as they are. The host's own read waits for the GPU and
+    /// commits what is recorded to do so, which only the worker may.</param>
+    internal static string Describe(ICommandStreamHost host, ulong address, uint dwordCount, bool submitting)
     {
         var pending = new Queue<(ulong Address, uint Dwords)>();
         var seen = new HashSet<(ulong Address, uint Dwords)>();
@@ -70,7 +72,8 @@ public static class CommandStreamCheck
             }
 
             var words = new uint[buffer.Dwords];
-            if (!host.TryReadGuest(buffer.Address, MemoryMarshal.AsBytes(words.AsSpan())))
+            var bytes = MemoryMarshal.AsBytes(words.AsSpan());
+            if (!(submitting ? host.Memory.TryRead(buffer.Address, bytes) : host.TryReadGuest(buffer.Address, bytes)))
             {
                 return $"unreadable(buffer=0x{buffer.Address:X16}+{buffer.Dwords}dw)";
             }

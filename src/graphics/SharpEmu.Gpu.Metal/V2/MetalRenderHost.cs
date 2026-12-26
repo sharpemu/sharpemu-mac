@@ -789,10 +789,31 @@ internal sealed partial class MetalRenderHost :
     // the limits on how long a coalesced Stream flush keeps it open.
     private int _encodersInBuffer;
 
+    private long _flushesBesideTheWorker;
+
+    /// <summary>Flushes made by another thread while the worker was there to record.</summary>
+    internal long FlushesBesideTheWorker => Interlocked.Read(ref _flushesBesideTheWorker);
+
+    // Only the worker records and commits. Another thread that does ends the process sooner or later, in a Metal check that
+    // names neither thread ("commit command buffer with uncommitted encoder"), so the first one says who it was.
+    private void NoteFlushBesideTheWorker(MetalFlushCause why)
+    {
+        if (Interlocked.Increment(ref _flushesBesideTheWorker) == 1)
+        {
+            Console.Error.WriteLine($"[METAL-V2][ERROR] A thread other than the GPU worker commits the worker's command buffer: " +
+                $"thread={Thread.CurrentThread.Name} why={FlushReasonName(why)}\n{Environment.StackTrace}");
+        }
+    }
+
     private ulong FlushCommandBuffer(PassEndCause cause, MetalFlushCause why)
     {
         using var flushScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(
             SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.CommandFlush);
+        if (_relay.IsBesideTheWorker)
+        {
+            NoteFlushBesideTheWorker(why);
+        }
+
         // An upload left for a pass is made before the buffer it belongs in is committed.
         _imageCache.DrainDeferredRefreshes();
         if (SharpEmu.HLE.GpuWriteRing.Enabled && _commandBuffer != 0)

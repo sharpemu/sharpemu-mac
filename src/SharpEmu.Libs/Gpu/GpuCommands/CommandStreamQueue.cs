@@ -486,7 +486,7 @@ public sealed class CommandStreamQueue
         var text = $"The submission being walked: {DescribeForReuse(submission)} kind={submission.Kind}";
         if (submission.StreamAtSubmit is { } atSubmit)
         {
-            text += $" at_submit={atSubmit} now={CommandStreamCheck.Describe(_host, submission.Address, submission.DwordCount)}";
+            text += $" at_submit={atSubmit} now={CommandStreamCheck.Describe(_host, submission.Address, submission.DwordCount, submitting: false)}";
         }
 
         if (!Monitor.TryEnter(_gate, 250))
@@ -615,6 +615,11 @@ public sealed class CommandStreamQueue
         }
     }
 
+    // What the diagnostics read of a submission while it is accepted, on the thread that submits; tests set them.
+    internal bool HashesAtSubmit { get; init; } = GpuStreamDiagnostics.DcbHashEnabled;
+
+    internal bool ChecksAtSubmit { get; init; } = CommandStreamCheck.Enabled;
+
     private void EnqueueLocked(CommandSubmission submission)
     {
         if (!_accepting)
@@ -642,18 +647,18 @@ public sealed class CommandStreamQueue
             submission.EnqueuedTicks = System.Diagnostics.Stopwatch.GetTimestamp();
         }
 
-        if (GpuStreamDiagnostics.DcbHashEnabled && submission.DwordCount != 0 &&
+        if (HashesAtSubmit && submission.DwordCount != 0 &&
             submission.Kind is CommandSubmissionKind.Graphics or CommandSubmissionKind.Compute &&
-            GpuStreamDiagnostics.TryHashGuest(_host, submission.Address, submission.DwordCount, out var submitHash))
+            GpuStreamDiagnostics.TryHashGuest(_host, submission.Address, submission.DwordCount, submitting: true, out var submitHash))
         {
             submission.DcbHash = submitHash;
             submission.DcbHashed = true;
         }
 
-        if (CommandStreamCheck.Enabled && submission.DwordCount != 0 &&
+        if (ChecksAtSubmit && submission.DwordCount != 0 &&
             submission.Kind is CommandSubmissionKind.Graphics or CommandSubmissionKind.Compute)
         {
-            submission.StreamAtSubmit = CommandStreamCheck.Describe(_host, submission.Address, submission.DwordCount);
+            submission.StreamAtSubmit = CommandStreamCheck.Describe(_host, submission.Address, submission.DwordCount, submitting: true);
         }
 
         NoteCoveredResubmissionLocked(submission);

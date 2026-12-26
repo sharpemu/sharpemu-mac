@@ -356,13 +356,30 @@ public sealed class GpuCommandInterpreterPacketBlockTests
             runner.Host.WriteDword(PayloadOf(target + index), word);
         }
 
-        Assert.Equal("whole(buffers=2 dwords=12)", CommandStreamCheck.Describe(runner.Host, Command, 6));
+        Assert.Equal("whole(buffers=2 dwords=12)", CommandStreamCheck.Describe(runner.Host, Command, 6, submitting: true));
 
         runner.Host.WriteDword(PayloadOf(target + 2), 0);
         runner.Host.WriteDword(PayloadOf(target + 3), 0);
 
         Assert.StartsWith($"hole@0x{PayloadOf(target + 2):X16}(buffer=0x{PayloadOf(target):X16}+6dw offset=0x00002 header=0x00000000 " +
-            "after 1 packets zeros=2dw then@0x00004=0x", CommandStreamCheck.Describe(runner.Host, Command, 6));
+            "after 1 packets zeros=2dw then@0x00004=0x", CommandStreamCheck.Describe(runner.Host, Command, 6, submitting: false));
+    }
+
+    // The host's own read commits what the worker is recording and waits for it. Made while the guest submitted, it left the
+    // worker a command buffer with an encoder open, which Metal ends the process for.
+    [Fact]
+    public void TheDiagnosticsAtSubmit_LeaveTheHostAlone()
+    {
+        var host = new RecordingCommandStreamHost();
+        var queue = new CommandStreamQueue(host) { ChecksAtSubmit = true, HashesAtSubmit = true };
+        var words = Instances(4);
+        host.WriteWords(Command, words);
+
+        queue.EnqueueGraphics(Command, (uint)words.Length, 1, null);
+
+        Assert.Empty(host.GuestReads);
+        Assert.Equal($"whole(buffers=1 dwords={words.Length})", CommandStreamCheck.Describe(host, Command, (uint)words.Length, submitting: false));
+        Assert.NotEmpty(host.GuestReads);
     }
 
     [Fact]
