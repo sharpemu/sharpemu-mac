@@ -982,6 +982,117 @@ public sealed class Gen5ManualInterpolationTests
         Assert.Equal("reads the perspective and the linear barycentrics", reason);
     }
 
+    [Theory]
+    [InlineData(30u, true)]  // v30..v33: an array the program filled itself
+    [InlineData(16u, true)]  // v16..v19: nothing wrote them
+    [InlineData(9u, false)]  // v9..v12: v11 and v12 hold P1 and P2 (v10 holds P0, which a flat input gives)
+    [InlineData(12u, false)] // v12 is the first of the four
+    public void ARelativeReadWithAKnownRange_ReadsNoOtherRegister(uint first, bool expectPlan)
+    {
+        // m0 = a two-bit field of s8; v21 = v[first + m0].
+        var plan = Analyze(
+            [.. HalfInterpolation(false, result: 20),
+             .. Enumerable.Range(0, 4).Select(index => Vop1(0x40 + 4 * (uint)index, "VMovB32", 30 + (uint)index, Inline(242))),
+             IndexField(0x50), Relative(0x58, "VMovrelsB32", 21, V(first)), Export(20), Export(21) with { Pc = 0xFF08 }],
+            out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+        Assert.Equal(expectPlan ? "1 interpolations" : "VMovrelsB32 at 0x58 reads a vertex value", reason);
+        Assert.Equal(0u, plan?.Barycentrics ?? 0);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void ARelativeReadWithoutAKnownRange_ReadsEveryRegister(bool overwritten, bool expectPlan)
+    {
+        // m0 = s8, which the draw sets. v11..v15 still hold vertex values unless the program wrote them over; v0 and v1 are
+        // the barycentrics, which such a read can reach as well.
+        var plan = Analyze(
+            [.. HalfInterpolation(false, result: 20),
+             .. Enumerable.Range(0, overwritten ? 6 : 0).Select(index => Vop1(0x40 + 4 * (uint)index, "VMovB32", 10 + (uint)index, Inline(242))),
+             Sop1(0x58, "SMovB32", 124, 8), Relative(0x5C, "VMovrelsB32", 21, V(30)), Export(20), Export(21) with { Pc = 0xFF08 }],
+            out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+        if (expectPlan)
+        {
+            Assert.Equal(PerspectiveCenter, plan!.Barycentrics);
+        }
+        else
+        {
+            Assert.Equal("VMovrelsB32 at 0x5C can read the vertex value in v11: nothing bounds M0", reason);
+        }
+    }
+
+    [Theory]
+    [InlineData(0u, false, true)]  // v[10 + 1] = 1.0: v11 is P1 no more
+    [InlineData(0u, true, false)]  // v[10 + 0..3] = 1.0: v11 may still be
+    [InlineData(20u, true, true)]  // v[30 + 0..3] = 1.0: v11 is, and is not read
+    public void ARelativeWrite_ReplacesOnlyARegisterItIsKnownToReach(uint above, bool ranged, bool expectPlan)
+    {
+        var plan = Analyze(
+            [.. HalfInterpolation(false, result: 20),
+             ranged ? IndexField(0x50) : Sop1(0x50, "SMovB32", 124, 0) with { Sources = [Inline(129)] },
+             Relative(0x58, "VMovreldB32", 10 + above, Inline(242)),
+             Export(20), Export(above == 0 ? 11u : 31u) with { Pc = 0xFF08 }],
+            out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+    }
+
+    [Fact]
+    public void ARelativeWriteOfAVertexValue_KeepsPerVertexInputs()
+    {
+        Assert.Null(Analyze(
+            [.. HalfInterpolation(false, result: 20), IndexField(0x50), Relative(0x58, "VMovreldB32", 30, V(11)), Export(20)], out var reason));
+        Assert.Equal("VMovreldB32 at 0x58 reads a vertex value", reason);
+    }
+
+    [Theory]
+    [InlineData(0x0000_0002u, true)]  // v[9 + 2] is P1
+    [InlineData(0x0002_0000u, false)] // v[29 + 2] = v9, which nothing wrote
+    public void AMoveBetweenTwoRelativeRegisters_TakesTheHalvesOfM0(uint m0, bool readsVertexValue)
+    {
+        var plan = Analyze(
+            [.. HalfInterpolation(false, result: 20), Sop1(0x50, "SMovB32", 124, 0) with { Sources = [Literal(m0)] },
+             Relative(0x58, "VMovrelsd2B32", 29, V(9)), Export(20), Export(31) with { Pc = 0xFF08 }],
+            out var reason);
+
+        Assert.True(readsVertexValue == plan is null, reason);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AWaterfallOverAPerLaneIndex_ReadsTheRegistersOfItsValues(bool wave32)
+    {
+        // v31 = 3 * a two-bit field of v30. Until no lane is left: m0 = v31 of the first lane, exec = the lanes with that
+        // value, v21 = v[first + m0]. v40, v43, v46 and v49 are the only ones it reaches; v41 is a vertex value.
+        var size = wave32 ? "B32" : "B64";
+        Gen5ShaderInstruction[] Program(uint first) =>
+        [
+            .. HalfInterpolation(false, result: 20),
+            Mov(0x40, 41, 0),
+            Vop3(0x44, "VBfeU32", 31, V(30), Inline(132), Inline(130)) with { Control = null },
+            Vop2(0x4C, "VMulU32U24", 31, Inline(131), V(31)),
+            Sop1(0x50, "SMov" + size, 2, 126),
+            new(0x54, Gen5ShaderEncoding.Vop1, "VReadfirstlaneB32", [0], [V(31)], [Gen5Operand.Scalar(4)], null),
+            new(0x58, Gen5ShaderEncoding.Vopc, "VCmpxEqU32", [0], [Gen5Operand.Scalar(4), V(31)], [], null),
+            Sop1(0x5C, "SMovB32", 124, 4),
+            Relative(0x60, "VMovrelsB32", 21, V(first)),
+            new(0x64, Gen5ShaderEncoding.Sop2, "SAndn2" + size, [0], [Gen5Operand.Scalar(2), Gen5Operand.Scalar(126)], [Gen5Operand.Scalar(2)], null),
+            Sop1(0x68, "SMov" + size, 126, 2),
+            Branch(0x6C, "SCbranchScc1", 0x54),
+            Export(20),
+        ];
+
+        Assert.NotNull(Analyze(Program(40), Controls, Custom, out var reason, wave32));
+        Assert.Equal("1 interpolations", reason);
+        Assert.Null(Analyze(Program(41), Controls, Custom, out reason, wave32));
+        Assert.Equal("VMovrelsB32 at 0x60 reads a vertex value", reason);
+    }
+
     [Fact]
     public void EncodedInterpolant_RoundTrips()
     {
@@ -1239,6 +1350,13 @@ public sealed class Gen5ManualInterpolationTests
     // s_cmp_ge_i32 s[register], 0.
     private static Gen5ShaderInstruction CompareScalar(uint pc, uint register = 8) =>
         new(pc, Gen5ShaderEncoding.Sopc, "SCmpGeI32", [0], [Gen5Operand.Scalar(register), Inline(128)], [], null);
+
+    // s_bfe_u32 m0, s8, 2 bits from bit 0.
+    private static Gen5ShaderInstruction IndexField(uint pc) =>
+        new(pc, Gen5ShaderEncoding.Sop2, "SBfeU32", [0], [Gen5Operand.Scalar(8), Literal(2u << 16)], [Gen5Operand.Scalar(124)], null);
+
+    private static Gen5ShaderInstruction Relative(uint pc, string opcode, uint destination, Gen5Operand source) =>
+        Vop1(pc, opcode, destination, source) with { Sources = opcode == "VMovrelsB32" ? [source, Gen5Operand.Scalar(124)] : [source] };
 
     private static Gen5ShaderInstruction Branch(uint pc, string opcode, uint target) =>
         new(pc, Gen5ShaderEncoding.Sopp, opcode, [(ushort)((int)(target - pc - 4) / 4)], [], [], null);

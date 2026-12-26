@@ -188,8 +188,9 @@ public static class Gen5ManualInterpolation
             var unread = 0u;
             if (attributes != 0)
             {
+                var relativeOffsets = new Lazy<IReadOnlyDictionary<uint, uint[]>>(() => RelativeOffsets(program, wave32));
                 Analysis Create(uint[] locations, (ScalarCondition, bool)[] conditions) =>
-                    new(program, locations, attributes, customInterpolationMask, inputAddress, wave32, conditions);
+                    new(program, locations, attributes, customInterpolationMask, inputAddress, wave32, conditions, relativeOffsets);
                 analysis = AnalyzeByConditions(program, conditions => Create(locations, conditions), out var split);
                 rewrites = [.. analysis.Rewrites];
                 unread = UnreadAttributes(program, locations, attributes, unfed => AnalyzeSplit(conditions => Create(unfed, conditions), split, []));
@@ -232,6 +233,14 @@ public static class Gen5ManualInterpolation
             reason = failure.Message;
             return null;
         }
+    }
+
+    // The values M0 can hold at each V_MOVREL*, for those it can be said of (Gen5MoveRelativeOffsets).
+    private static IReadOnlyDictionary<uint, uint[]> RelativeOffsets(Gen5ShaderProgram program, bool wave32)
+    {
+        var full = Gen5ExecFullAnalysis.Analyze(program, wave32, trackLaneSpills: true, trackWholeWave: true, singleMasks: wave32);
+        var subsets = new Gen5ExecSubsetAnalysis(program, wave32, singleMasks: wave32);
+        return Gen5MoveRelativeOffsets.Analyze(program, (write, read) => full.Contains(write) || subsets.Covers(write, read), selects: true);
     }
 
     // A program taken apart by a condition that holds or not for the whole wave, and each half by another where it has to be.
@@ -920,14 +929,16 @@ public static class Gen5ManualInterpolation
         // Conditions of the program and what they are taken to be.
         private readonly (ScalarCondition Condition, bool Holds)[] _assumed;
         private readonly IReadOnlySet<uint> _execFullPcs;
+        private readonly Lazy<IReadOnlyDictionary<uint, uint[]>> _relativeOffsets;
         private readonly Dictionary<(uint Pc, uint Register), int> _barycentrics = [];
         private readonly HashSet<uint> _reached = [];
         private List<Gen5InterpolationRewrite>? _rewrites;
 
         public Analysis(Gen5ShaderProgram program, uint[] locations, uint attributes, uint custom, uint inputAddress, bool wave32,
-            (ScalarCondition Condition, bool Holds)[] assumed)
+            (ScalarCondition Condition, bool Holds)[] assumed, Lazy<IReadOnlyDictionary<uint, uint[]>> relativeOffsets)
         {
             _assumed = assumed;
+            _relativeOffsets = relativeOffsets;
             _program = program;
             _locations = locations;
             _attributes = attributes;
@@ -1391,8 +1402,7 @@ public static class Gen5ManualInterpolation
             }
 
             var opcode = instruction.Opcode;
-            if (opcode.StartsWith("SMovrel", StringComparison.Ordinal) || opcode.StartsWith("VMovrel", StringComparison.Ordinal) ||
-                opcode.StartsWith("VSwaprel", StringComparison.Ordinal))
+            if (opcode.StartsWith("SMovrel", StringComparison.Ordinal) || opcode.StartsWith("VSwaprel", StringComparison.Ordinal))
             {
                 throw new PlanFailure($"{opcode} at 0x{instruction.Pc:X}");
             }
@@ -1405,6 +1415,10 @@ public static class Gen5ManualInterpolation
             else if (instruction.Control is Gen5InterpolationControl interpolation)
             {
                 TransferInterpolation(instruction, interpolation, state);
+            }
+            else if (opcode.StartsWith("VMovrel", StringComparison.Ordinal))
+            {
+                TransferRelativeMove(instruction, state);
             }
             else if (!TryTransferArithmetic(instruction, state))
             {
@@ -2173,6 +2187,64 @@ public static class Gen5ManualInterpolation
                 {
                     WriteVector(state, source.Value, Value.Opaque);
                 }
+            }
+        }
+
+        // V_MOVREL*: the register it reads or writes is any of those the values of M0 reach, or any at all where nothing
+        // bounds M0. None of the ones it may read can hold a vertex value, for no rule follows a choice among registers.
+        private void TransferRelativeMove(Gen5ShaderInstruction instruction, State state)
+        {
+            var opcode = instruction.Opcode;
+            if (instruction.Destinations is not [{ Kind: Gen5OperandKind.VectorRegister } destination] || instruction.Sources.Count == 0 ||
+                WrittenBytes(instruction) != 0xFu || ReadsDestination(instruction))
+            {
+                throw new PlanFailure($"{opcode} at 0x{instruction.Pc:X}");
+            }
+
+            // V_MOVRELSD_2_B32 takes the offsets of the source and the destination from M0's low and high halves.
+            var halves = opcode == "VMovrelsd2B32";
+            var bounded = _relativeOffsets.Value.TryGetValue(instruction.Pc, out var values);
+            uint[] Reached(uint first, int shift) => !bounded
+                ? [.. Enumerable.Range(0, VectorCount).Select(static register => (uint)register)]
+                : [.. values!.Select(value => (first + (halves ? (value >> shift) & 0x3FFu : value)) & (Gen5MoveRelativeOffsets.VectorRegisterCount - 1))
+                    .Where(static register => register < VectorCount).Distinct()];
+
+            var source = instruction.Sources[0];
+            if (opcode == "VMovreldB32")
+            {
+                if (source.Kind == Gen5OperandKind.VectorRegister)
+                {
+                    RequireNoVertexValue(instruction, ReadVector(state, source.Value), ReadBytes(instruction, 0));
+                }
+            }
+            else
+            {
+                if (source.Kind != Gen5OperandKind.VectorRegister)
+                {
+                    throw new PlanFailure($"{opcode} at 0x{instruction.Pc:X}");
+                }
+
+                foreach (var register in Reached(source.Value, 0))
+                {
+                    var value = ReadVector(state, register);
+                    if (!bounded && value.Dependent && !value.IsOfBarycentricsOnly)
+                    {
+                        throw new PlanFailure($"{opcode} at 0x{instruction.Pc:X} can read the vertex value in v{register}: nothing bounds M0");
+                    }
+
+                    RequireNoVertexValue(instruction, value, ReadBytes(instruction, 0));
+                }
+            }
+
+            if (opcode == "VMovrelsB32")
+            {
+                WriteVector(state, destination.Value, Value.Opaque);
+                return;
+            }
+
+            foreach (var register in Reached(destination.Value, 16))
+            {
+                WriteVector(state, register, Value.Opaque, maybe: values is not { Length: 1 });
             }
         }
 
