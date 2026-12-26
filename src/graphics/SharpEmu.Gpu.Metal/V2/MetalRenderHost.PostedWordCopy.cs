@@ -238,7 +238,7 @@ internal sealed partial class MetalRenderHost
     private void StorePostedWordCopy(ulong destination, ReadOnlySpan<byte> data)
     {
         var size = (ulong)data.Length;
-        if (!_memory.TryWrite(destination, data))
+        if (!StoreGuest(destination, data))
         {
             throw Fatal($"A posted word copy could not be stored into readable guest memory: destination=0x{destination:X16} bytes={size}.");
         }

@@ -520,6 +520,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
         }
 
         var stopDepth = execution.Depth;
+        _host.NoteCalledCommands(address, dwordCount);
         ReadBehindEarlierWork(address, dwordCount);
         execution.Push(new PacketCursor(address, dwordCount, ringChunkBase: address));
         RunPackets(execution, stopDepth);
@@ -529,6 +530,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
     private void ChainToBuffer(ulong address, uint dwordCount, bool followedChunkAdvance = false)
     {
         var execution = RequireExecution();
+        _host.NoteCalledCommands(address, dwordCount);
         if (!followedChunkAdvance)
         {
             ReadBehindEarlierWork(address, dwordCount);

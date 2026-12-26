@@ -267,6 +267,10 @@ public static class LiveSwitches
     // read (MetalRenderHost.TakeReads.cs). What was read is noted whatever the switch says.
     public static readonly LiveSwitch TakeExactReads = Add(Verified("SHARPEMU_TAKE_EXACT_READS"));
 
+    // A program that binds a whole arena as writable is not waited for where the running submission's commands are, once it was
+    // seen to leave them alone (MetalCommandBlocks). Read by the command thread as it enters a buffer and by the worker.
+    public static readonly LiveSwitch CommandsApart = Add(Verified("SHARPEMU_METAL_V2_COMMANDS_APART"));
+
     // Reports which programs were resolved again after a refused take, and what refused it (MetalRenderHost.TakeReads.cs).
     public static readonly LiveSwitch TakeRefusals = Add(Flag("SHARPEMU_METAL_V2_TAKE_REFUSALS", unset: 0));
 

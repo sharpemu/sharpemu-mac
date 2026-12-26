@@ -108,7 +108,7 @@ internal sealed partial class MetalRenderHost :
     // The guest byte ranges recorded work may still be writing, with the submission
     // serial that finishes each. A CPU read waits only when it overlaps one whose
     // serial has not completed, and then only for that serial.
-    private readonly MetalGpuWriteRanges _gpuWrites = new();
+    private readonly MetalGpuWriteRanges _gpuWrites;
 
     // SHARPEMU_METAL_V2_GUARD_WRITES=1 only: checks that every declared GPU-side write
     // leaves the bytes either side of its range alone.
@@ -166,6 +166,8 @@ internal sealed partial class MetalRenderHost :
         _device = device;
         _queue = queue;
         _memory = memory;
+        _commandBlocks = CreateCommandBlocks();
+        _gpuWrites = new MetalGpuWriteRanges { CommandBlocks = _commandBlocks };
         SharpEmu.HLE.GuestPeek.Start(memory);
         _labelBaselineReader = memory.TryRead;
         _backing = backing;
@@ -476,6 +478,7 @@ internal sealed partial class MetalRenderHost :
         // So are the shader modules and pipeline states past their bound (ShaderCache).
         MaybeTrimShaderCache(completed);
         RetireUploadPreludes(completed);
+        CheckCommandBlocks();
         // Memory held for submissions the GPU has not finished stays under its budget: past it
         // the worker waits for the GPU here, before recording more.
         BoundDeferredMemory();
@@ -2269,7 +2272,7 @@ internal sealed partial class MetalRenderHost :
         for (var written = 0UL; written < size;)
         {
             var count = (int)Math.Min((ulong)chunk.Length, size - written);
-            if (!_memory.TryWrite(address + written, chunk[..count]))
+            if (!StoreGuest(address + written, chunk[..count]))
             {
                 break;
             }
@@ -2464,7 +2467,7 @@ internal sealed partial class MetalRenderHost :
             {
                 var count = (int)Math.Min((ulong)buffer.Length, size - copied);
                 var span = buffer.AsSpan(0, count);
-                if (!_memory.TryRead(source + copied, span) || !_memory.TryWrite(destination + copied, span))
+                if (!_memory.TryRead(source + copied, span) || !StoreGuest(destination + copied, span))
                 {
                     MetalV2Diagnostics.WarnOnce("overlap-probe-copy",
                         $"[OVERLAP-PROBE] a queued copy could not copy guest memory: destination=0x{destination:X16} " +
@@ -2490,7 +2493,7 @@ internal sealed partial class MetalRenderHost :
             {
                 var count = (int)Math.Min((ulong)buffer.Length, size - copied);
                 var span = buffer.AsSpan(0, count);
-                if (!TryReadGuest(source + copied, span) || !_memory.TryWrite(destination + copied, span))
+                if (!TryReadGuest(source + copied, span) || !StoreGuest(destination + copied, span))
                 {
                     break;
                 }
@@ -2738,6 +2741,8 @@ internal sealed partial class MetalRenderHost :
             var haveBefore = !before.IsEmpty && _memory.TryRead(address, before);
             var match = _gpuWrites.LastMatch;
             var constants = !wholeSubmission && BeginConstantReadAudit(address, size);
+            var commands = WatchCommandWait(address, size);
+            var behindApart = _gpuWrites.HasApart(CompletedSerial) ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             if (wholeSubmission || !TryWaitForWriteFence(address, size, pending))
             {
                 var landed = _commandBuffer != 0 && pending >= _submissionSerial
@@ -2752,6 +2757,16 @@ internal sealed partial class MetalRenderHost :
             if (constants)
             {
                 AuditConstantRead(address, size);
+            }
+
+            if (commands)
+            {
+                CheckCommandBlocks();
+            }
+
+            if (behindApart != 0)
+            {
+                NoteWaitBehindApart(address, size, behindApart);
             }
 
             ReportCapsAfterWait();
@@ -3644,6 +3659,7 @@ internal sealed partial class MetalRenderHost :
         _slowWaitReports = 0;
         ResetSlowCompletionReports();
         PrintConstantReads();
+        PrintCommandBlocks();
         if (WaitOrigins && _waitOrigins.Count != 0)
         {
             Console.Error.WriteLine("[METAL-V2][WAIT-ORIGINS] " + string.Join(' ',

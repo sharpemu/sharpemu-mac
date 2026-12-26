@@ -139,7 +139,7 @@ internal sealed partial class MetalRenderHost
         bool written;
         using (MetalImageCache.LandToldStore())
         {
-            written = _memory.TryWrite(replay.GuestAddress, replay.Bytes);
+            written = StoreGuest(replay.GuestAddress, replay.Bytes);
         }
 
         if (written)
