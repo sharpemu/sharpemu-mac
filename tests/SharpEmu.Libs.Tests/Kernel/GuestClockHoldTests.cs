@@ -4,6 +4,7 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Kernel;
 using Xunit;
 
@@ -50,6 +51,41 @@ public sealed class GuestClockHoldCollection
 [Collection(GuestClockHoldCollection.Name)]
 public sealed class GuestClockHoldTests
 {
+    // An audio output that sits through a hold does no work: the overlay subtracts the blocked time from its cost.
+    [Fact]
+    public void AWaitForTheClockCountsAsBlockedTime()
+    {
+        var limit = TimeSpan.FromSeconds(5);
+        var waited = TimeSpan.Zero;
+        var blocked = TimeSpan.Zero;
+        using var waiting = new ManualResetEventSlim();
+        GuestClockHold.Pause();
+        var output = new Thread(() =>
+        {
+            var before = HostBlockedTime.Total;
+            var start = Stopwatch.GetTimestamp();
+            waiting.Set();
+            GuestClockHold.WaitWhilePaused();
+            waited = Stopwatch.GetElapsedTime(start);
+            blocked = Stopwatch.GetElapsedTime(before, HostBlockedTime.Total);
+        }) { IsBackground = true };
+        try
+        {
+            output.Start();
+            Assert.True(waiting.Wait(limit));
+            Thread.Sleep(80);
+        }
+        finally
+        {
+            GuestClockHold.Resume();
+        }
+
+        Assert.True(output.Join(limit));
+        Assert.True(waited >= TimeSpan.FromMilliseconds(70), $"waited {waited.TotalMilliseconds} ms");
+        // All but the few instructions between the sleeps.
+        Assert.InRange(blocked, waited * 0.8, waited);
+    }
+
     [Fact]
     public void AHeldClockStandsStillAndResumesWithoutTheHeldTime()
     {
