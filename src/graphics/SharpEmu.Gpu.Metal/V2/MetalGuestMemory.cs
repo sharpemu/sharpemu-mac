@@ -2273,6 +2273,14 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
             .Add(buffers);
 
     /// <summary>
+    /// Names the windows a device-address program reaches for every encoder of the command buffer being recorded, in the set
+    /// that stays resident between command buffers (MetalKeptResidency).
+    /// </summary>
+    public void NameDeviceAddressWindowsForCommandBuffer(ReadOnlySpan<nint> buffers) =>
+        (_submissionResidency ?? throw GpuFatal.Fatal("Windows were named per command buffer with no per-command-buffer residency."))
+        .AddDeviceAddressWindows(buffers);
+
+    /// <summary>
     /// Commits the recorded command buffer's residency set and attaches it to
     /// <paramref name="commandBuffer"/>, about to be committed (zero: one never committed).
     /// Every path that commits a command buffer this memory began calls it first. Returns what the set holds.
