@@ -285,6 +285,54 @@ public sealed class DispatchChainTests : IDisposable
         Assert.Equal(held, chain.HoldsGuardedArguments(BufferA, 12));
     }
 
+    private static bool Places(DispatchChain chain, ShaderStageResources stage, ulong arguments, bool marked)
+    {
+        chain.NeedsHazardBarrier(new ResolvedDispatch { HasStorageWrites = true, IndirectArgumentsAddress = arguments }, in stage, promotions: 0,
+            argumentsGuarded: true);
+        var kept = chain.KeepsOverlap(marked);
+        chain.Commit(deferred: false, promotions: 0);
+        return kept;
+    }
+
+    private static ShaderStageResources ProgramOf(ulong hash, BufferResourceInfo access, ulong buffer) =>
+        Stage(new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = hash, Buffers = [access] }, [BufferDescriptor(buffer, 4, 16)]);
+
+    private static ShaderStageResources ProgramOfPointers(ulong hash, bool writes) =>
+        new(new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = hash, UsesDeviceAddresses = true, WritesDeviceAddresses = writes },
+            new ResourceSnapshot { DeviceAddressRanges = [new DeviceAddressRange(0, 0, 0, Planned: false, Written: writes)] });
+
+    // Indirect dispatches behind a guard, their counts in groups or in threads. The latter build and refit acceleration
+    // structures, where a wrong overlap damages a heap later frames read: they run beside each other only where the guest left
+    // them unordered and the checks agree, and one that stores at a place the host cannot name not even beside its own program.
+    [Theory]
+    [InlineData("two programs, buffers apart", true)]
+    [InlineData("one program on one arena", true)]
+    [InlineData("the guest orders them", false)]
+    [InlineData("reads what the first wrote", false)]
+    [InlineData("writes what the first read", false)]
+    [InlineData("counts the first wrote", false)]
+    [InlineData("a pointer read behind a write", false)]
+    [InlineData("one program storing through pointers", false)]
+    public void GuardedDispatchesArePlacedByTheChecks(string pair, bool kept)
+    {
+        const ulong counts = BufferA + 0x10_0000;
+        LiveSwitches.OverlapSameProgram.SetNow(1);
+        var (first, second, marked, arguments) = pair switch
+        {
+            "two programs, buffers apart" => (ProgramOf(1, Written, BufferA), ProgramOf(2, Written, BufferB), true, counts + 16),
+            "one program on one arena" => (ProgramOf(1, Atomic, BufferA), ProgramOf(1, Atomic, BufferA), true, counts + 16),
+            "the guest orders them" => (ProgramOf(1, Written, BufferA), ProgramOf(2, Written, BufferB), false, counts + 16),
+            "reads what the first wrote" => (ProgramOf(1, Written, BufferA), ProgramOf(2, Read, BufferA), true, counts + 16),
+            "writes what the first read" => (ProgramOf(1, Read, BufferA), ProgramOf(2, Written, BufferA), true, counts + 16),
+            "counts the first wrote" => (ProgramOf(1, Written, BufferA), ProgramOf(2, Written, BufferB), true, BufferA + 16),
+            "a pointer read behind a write" => (ProgramOf(1, Written, BufferA), ProgramOfPointers(2, writes: false), true, counts + 16),
+            _ => (ProgramOfPointers(1, writes: true), ProgramOfPointers(1, writes: true), true, counts + 16),
+        };
+        var chain = new DispatchChain();
+        Assert.False(Places(chain, first, counts, marked: false));
+        Assert.Equal(kept, Places(chain, second, arguments, marked));
+    }
+
     // A write of unknown extent may reach anything, indirect arguments included.
     [Fact]
     public void AnUnplannedWriteKeepsTheBarrier()

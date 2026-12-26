@@ -40,7 +40,7 @@ public sealed class DispatchChainHeapTests : IDisposable
         [.. new[]
         {
             LiveSwitches.OverlapBuffersApart, LiveSwitches.OverlapSameProgram, LiveSwitches.OverlapHeap,
-            LiveSwitches.OverlapSameOutputs, LiveSwitches.OverlapSharedArena, LiveSwitches.OverlapIndirectStep,
+            LiveSwitches.OverlapSameOutputs, LiveSwitches.OverlapSharedArena, LiveSwitches.OverlapIndirectStep, LiveSwitches.OverlapStepInPlace,
         }.Select(static live => (live, live.Value))];
     private ulong _submit;
 
@@ -505,6 +505,42 @@ public sealed class DispatchChainHeapTests : IDisposable
         LiveSwitches.OverlapIndirectStep.SetNow(1);
         Dispatch(new Use(Store: ImageA) { Arguments = CountTable, Hash = 1 });
         Dispatch(new Use(Store: ImageA, Sample: ImageA) { Arguments = CountTable + 0x20, Hash = 2 });
+
+        AssertOverlaps(true, false);
+    }
+
+    // Where every program of the row reads back the image it writes, each updates its own work items: beside each other. A
+    // guest barrier, another table, and a program after the row that only reads the image still order.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AStepWhoseProgramsAllUpdateItsImageRunsBesideEachOther(bool enabled)
+    {
+        LiveSwitches.OverlapIndirectStep.SetNow(1);
+        LiveSwitches.OverlapStepInPlace.SetNow(enabled ? 1 : 0);
+        Use Update(ulong hash, ulong arguments) => new(Store: ImageA, Sample: ImageA) { Arguments = arguments, Hash = hash };
+        Dispatch(Update(1, CountTable));
+        Dispatch(Update(2, CountTable + 0x20));
+        Dispatch(Update(3, CountTable + 0x40));
+        Dispatch(Update(4, CountTable + 0x60), marked: false);
+        Dispatch(Update(5, CountTable + 0x60 + DispatchChain.StepTableBytes + 0x20));
+        Dispatch(new Use(Store: ImageB, Sample: ImageA) { Arguments = CountTable + 0x60 + DispatchChain.StepTableBytes + 0x40, Hash = 6 });
+
+        AssertOverlaps(true, enabled, enabled, false, false, false);
+    }
+
+    // One program of the row that only writes the image, or updates another one too, is no part of it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnUpdatingStepTakesNoProgramThatOnlyWrites(bool onlyWritesFirst)
+    {
+        LiveSwitches.OverlapIndirectStep.SetNow(1);
+        LiveSwitches.OverlapStepInPlace.SetNow(1);
+        var writes = new Use(Store: ImageA) { Arguments = CountTable, Hash = 1 };
+        var updates = new Use(Store: ImageA, Sample: ImageA) { Arguments = CountTable + 0x20, Hash = 2 };
+        Dispatch(onlyWritesFirst ? writes : updates);
+        Dispatch(onlyWritesFirst ? updates : writes);
 
         AssertOverlaps(true, false);
     }

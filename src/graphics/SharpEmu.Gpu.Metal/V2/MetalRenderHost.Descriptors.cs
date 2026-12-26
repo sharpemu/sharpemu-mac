@@ -2222,6 +2222,7 @@ internal sealed partial class MetalRenderHost
             _threadLimitsTarget = range with
             {
                 Offset = range.Offset + ((ulong)gpuLimitsPushDword * sizeof(uint)),
+                GpuAddress = range.GpuAddress + ((ulong)gpuLimitsPushDword * sizeof(uint)),
                 Size = 3 * sizeof(uint),
             };
         }
@@ -2726,6 +2727,7 @@ internal sealed partial class MetalRenderHost
         _threadLimitsTarget = range with
         {
             Offset = range.Offset + ((ulong)layout.DispatchThreadLimitsDword * sizeof(uint)),
+            GpuAddress = range.GpuAddress + ((ulong)layout.DispatchThreadLimitsDword * sizeof(uint)),
             Size = 3 * sizeof(uint),
         };
         return range.GpuAddress;

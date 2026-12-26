@@ -422,7 +422,9 @@ internal sealed partial class RenderRecorder
             // Every earlier read of the written resources completes before this dispatch writes,
             // unless the host deferred the last dispatches' barriers and none of them touched them.
             // A host that does not guard hands the guest's own arguments back, and the dispatch reads those.
-            var argumentsGuarded = guardedDispatch.Handle != 0 && _host.GuardsIndirectArguments;
+            var threadsGuarded = record.ThreadsOnGpu && LiveSwitches.OverlapThreadDispatch.Value != 0 &&
+                _host.GuardsThreadArguments(record.IndirectArgumentsAddress);
+            var argumentsGuarded = threadsGuarded || (guardedDispatch.Handle != 0 && _host.GuardsIndirectArguments);
             if (chain.NeedsHazardBarrier(record, in stage, _host.DeferredBarrierPromotions, argumentsGuarded))
             {
                 _host.ShaderWriteHazardBarrier();
@@ -450,8 +452,17 @@ internal sealed partial class RenderRecorder
             }
             else if (record.ThreadsOnGpu)
             {
-                chain.JoinOverlapGroup();
-                if (!TryDispatchThreadsIndirect(input, record.IndirectArgumentsAddress))
+                if (threadsGuarded)
+                {
+                    _host.NoteGuardedArguments(chain);
+                    _host.NextDispatchMayOverlap = chain.KeepsOverlap(record.MayOverlap);
+                }
+                else
+                {
+                    chain.JoinOverlapGroup();
+                }
+
+                if (!TryDispatchThreadsIndirect(input, record.IndirectArgumentsAddress, threadsGuarded))
                 {
                     throw _host.Fatal(
                         $"A thread-unit indirect dispatch could not read its counts on the GPU: arguments=0x{record.IndirectArgumentsAddress:X16} shader=0x{shader:X16}.");
@@ -1100,11 +1111,11 @@ internal sealed partial class RenderRecorder
     }
 
     // Thread counts the GPU converts to group counts with the shader's local size, in the same axis order.
-    private bool TryDispatchThreadsIndirect(ComputeInputInfo input, ulong argumentsAddress)
+    private bool TryDispatchThreadsIndirect(ComputeInputInfo input, ulong argumentsAddress, bool guarded)
     {
         Span<int> axisOrder = stackalloc int[3];
         GroupAxisOrder(input, axisOrder);
-        return _host.TryDispatchThreadsIndirect(argumentsAddress, input.ThreadsX, input.ThreadsY, input.ThreadsZ, axisOrder);
+        return _host.TryDispatchThreadsIndirect(argumentsAddress, input.ThreadsX, input.ThreadsY, input.ThreadsZ, axisOrder, guarded);
     }
 
     // The shader's local workgroup axes may have been remapped at compile time (see

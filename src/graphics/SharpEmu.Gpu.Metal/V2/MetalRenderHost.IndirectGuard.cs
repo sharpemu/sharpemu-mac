@@ -54,6 +54,7 @@ internal sealed partial class MetalRenderHost
     private const uint GuardKindDispatch = 0;
     private const uint GuardKindDrawIndexed = 1;
     private const uint GuardKindDraw = 2;
+    private const uint GuardKindThreads = 3;
 
     private const string DrawGuardFunction = "sharpemu_guard_draws";
     private const string DispatchGuardFunction = "sharpemu_guard_dispatches";
@@ -85,6 +86,18 @@ internal sealed partial class MetalRenderHost
             uint kind;
             uint limits[3];
             uint axes[3];
+            uint program;
+        };
+
+        // The record of counts in threads: the group size takes the limits' place, and where the thread limits go the axes'.
+        struct sharpemu_guard_threads
+        {
+            device const uint* source;
+            device uint* slot;
+            uint kind;
+            uint local_size[3];
+            device uint* limits;
+            uint axes;
             uint program;
         };
 
@@ -121,6 +134,26 @@ internal sealed partial class MetalRenderHost
                                               device sharpemu_refused_groups& refused [[buffer(1)]])
         {
             device const sharpemu_guard_record& record = reinterpret_cast<device const sharpemu_guard_record*>(batch + 16)[group.x];
+            if (record.kind == 3u)
+            {
+                device const sharpemu_guard_threads& counted = reinterpret_cast<device const sharpemu_guard_threads*>(batch + 16)[group.x];
+                const uint3 threads = uint3(counted.source[0], counted.source[1], counted.source[2]);
+                const uint3 size = max(uint3(counted.local_size[0], counted.local_size[1], counted.local_size[2]), 1u);
+                const uint3 wanted = sharpemu_capped_groups(
+                    select((threads - 1u) / size + 1u, uint3(0u), threads == 0u), reinterpret_cast<device const uint*>(batch)[3],
+                    counted.program, refused);
+                for (uint axis = 0u; axis < 3u; axis++)
+                {
+                    counted.slot[(counted.axes >> (axis * 2u)) & 3u] = wanted[axis];
+                    if (counted.limits != nullptr)
+                    {
+                        counted.limits[axis] = threads[axis];
+                    }
+                }
+
+                return;
+            }
+
             const uint3 groups = sharpemu_capped_groups(
                 uint3(record.source[0], record.source[1], record.source[2]), record.limits[0], record.program, refused);
             for (uint axis = 0u; axis < 3u; axis++)
@@ -159,10 +192,11 @@ internal sealed partial class MetalRenderHost
             *(uint*)_contents = (uint)Count;
         }
 
-        public readonly void SetHeader(uint second, uint third)
+        public readonly void SetHeader(uint second, uint third, uint fourth = 0)
         {
             ((uint*)_contents)[1] = second;
             ((uint*)_contents)[2] = third;
+            ((uint*)_contents)[3] = fourth;
         }
     }
 
@@ -375,7 +409,7 @@ internal sealed partial class MetalRenderHost
     // The slot DispatchIndirect takes its group counts from. Called with the encoder the dispatch goes into, before its
     // pipeline and bindings are set and before OrderGuestDispatch.
     internal MetalGuestRange EncodeDispatchGuard(nint encoder, in MetalGuestRange record, ulong guestAddress,
-        ReadOnlySpan<int> physicalAxisOfLogical)
+        ReadOnlySpan<int> physicalAxisOfLogical, in ThreadCounts? threads = null)
     {
         if ((record.GpuAddress & 3) != 0)
         {
@@ -406,7 +440,7 @@ internal sealed partial class MetalRenderHost
 
             var list = _guestMemory.Allocate(GuardHeaderBytes + (GuardBatchRecords * GuardRecordBytes), 16, out var contents);
             batch.Open(contents);
-            batch.SetHeader(1, 1);
+            batch.SetHeader(1, 1, IndirectGroupCap);
             // OrderGuestDispatch starts a group with a dispatch that may not overlap.
             batch.Scope = overlaps ? _dispatchGroup : _dispatchGroup + 1;
             batch.HostWork = _computeHostWork;
@@ -424,6 +458,26 @@ internal sealed partial class MetalRenderHost
             }
 
             Interlocked.Increment(ref _dispatchGuardsRecorded);
+        }
+
+        if (threads is { } counted)
+        {
+            var limits = counted.Limits.IsValid ? counted.Limits.GpuAddress : 0;
+            batch.Add(new GuardRecord
+            {
+                Source = record.GpuAddress,
+                Slot = slot.GpuAddress,
+                Kind = GuardKindThreads,
+                Limit0 = counted.LocalX,
+                Limit1 = counted.LocalY,
+                Limit2 = counted.LocalZ,
+                Axis0 = (uint)limits,
+                Axis1 = (uint)(limits >> 32),
+                Axis2 = (uint)(physicalAxisOfLogical[0] | (physicalAxisOfLogical[1] << 2) | (physicalAxisOfLogical[2] << 4)),
+                Program = (uint)(_pendingComputePipeline?.VertexHash ?? 0),
+            });
+            Interlocked.Increment(ref _dispatchGuardRecords);
+            return slot;
         }
 
         batch.Add(new GuardRecord
