@@ -146,6 +146,23 @@ public sealed class MetalHostMovieSelectorTests
         return selector;
     }
 
+    [Fact]
+    public void ADecodedPictureIsKnownByItsPlanesWithoutAHostFrame()
+    {
+        static GuestDrawTexture Single(ulong address, uint width, uint height, bool storage = false) =>
+            new(address, width, height, Format: 1, NumberType: 0, [], IsFallback: false, IsStorage: storage);
+
+        // Three R8 planes, or R8 with R8G8; odd sizes round up.
+        Assert.Equal(1, MetalHostMovieSelector.FindDecodedLuma([Other(0x9000), Single(1, 1920, 1080), Single(2, 960, 540), Single(3, 960, 540)]));
+        Assert.Equal(1, MetalHostMovieSelector.FindDecodedLuma([Chroma(ChromaA), Luma(LumaA)]));
+        Assert.Equal(0, MetalHostMovieSelector.FindDecodedLuma([Single(1, 1919, 1079), Single(2, 960, 540), Single(3, 960, 540)]));
+        // One half-size plane, full-size ones, a plane that is written, and small textures are something else.
+        Assert.Equal(-1, MetalHostMovieSelector.FindDecodedLuma([Single(1, 1920, 1080), Single(2, 960, 540)]));
+        Assert.Equal(-1, MetalHostMovieSelector.FindDecodedLuma([Single(1, 1920, 1080), Single(2, 1920, 1080), Single(3, 1920, 1080)]));
+        Assert.Equal(-1, MetalHostMovieSelector.FindDecodedLuma([Single(1, 1920, 1080, storage: true), Chroma(ChromaA)]));
+        Assert.Equal(-1, MetalHostMovieSelector.FindDecodedLuma([Single(1, 64, 64), Single(2, 32, 32), Single(3, 32, 32)]));
+    }
+
     private static GuestDrawTexture Luma(ulong address, uint width = 1920, uint height = 1080, uint dstSelect = 0xFAC) =>
         new(address, width, height, Format: 1, NumberType: 0, [], IsFallback: false, IsStorage: false, DstSelect: dstSelect);
 

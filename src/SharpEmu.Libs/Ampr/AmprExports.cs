@@ -1595,6 +1595,7 @@ public static partial class AmprExports
             return result;
         }
 
+        TraceMovieRead(ctx, hostPath, fileOffset, bytesRead, destination, started);
         PakDirectoryTracker.OnReadCompleted(ctx, fileId, destination, fileOffset, bytesRead);
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }

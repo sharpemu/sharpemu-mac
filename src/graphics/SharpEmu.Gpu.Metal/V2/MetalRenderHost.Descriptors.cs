@@ -490,6 +490,11 @@ internal sealed partial class MetalRenderHost
         _preparedStageMask |= 1 << stageIndex;
         _stagePrepares[stageIndex]++;
         var movie = FindHostMovieBindings(info, snapshot);
+        if (MovieTrace is { } movieTrace && info.Images.Count != 0)
+        {
+            TraceMoviePlanes(movieTrace, program.Hash, info, snapshot);
+        }
+
         prepared.MovieLuma = movie.Luma;
         prepared.MovieChroma = movie.Chroma;
         // The stage binding plan for these arrays (MetalRenderHost.StagePlan.cs), or whether to keep this one's answers.

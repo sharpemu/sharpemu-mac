@@ -3133,6 +3133,7 @@ public static partial class KernelMemoryCompatExports
         // every large read on the LOH. The Bink shim patches the bytes before the guest sees
         // them, so it always stages.
         byte[]? buffer = null;
+        var asked = Media.MoviePlaybackTrace.Shared is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
         int read;
         try
         {
@@ -3188,6 +3189,11 @@ public static partial class KernelMemoryCompatExports
             if (read > 0 && buffer is not null && !ctx.Memory.TryWrite(bufferAddress, buffer.AsSpan(0, read)))
             {
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+            }
+
+            if (read > 0 && positionBefore >= 0)
+            {
+                Media.MoviePlaybackTrace.Shared?.Read("read", OpenFileName(stream), (ulong)positionBefore, (ulong)read, bufferAddress, 0, asked, ctx.Memory.TryRead);
             }
 
             if (_logIo)

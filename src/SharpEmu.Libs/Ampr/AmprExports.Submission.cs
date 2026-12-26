@@ -122,6 +122,8 @@ public static partial class AmprExports
     private static AprSession? _runtimeAprSession;
     [ThreadStatic] private static AprSession? _executingAprSession;
     [ThreadStatic] private static AprReadAhead? _executingReadAhead;
+    // SHARPEMU_TRACE_MOVIES: when the title submitted the buffer this thread runs.
+    [ThreadStatic] private static long _executingSubmitted;
     private static bool AprExecutionStopping => _executingAprSession?.Stopping == true;
 
     /// <summary>
@@ -286,6 +288,7 @@ public static partial class AmprExports
 
             _executingAprSession = session;
             _executingReadAhead = worker.ReadAhead;
+            _executingSubmitted = submission.SubmitTimestamp;
             var statistics = AprStatistics.Begin(Array.IndexOf(session.Workers, worker), submission.SubmitTimestamp);
             try { CompleteAprSubmission(submission); }
             finally

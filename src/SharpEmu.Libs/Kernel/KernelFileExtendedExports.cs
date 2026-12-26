@@ -121,6 +121,7 @@ public static partial class KernelMemoryCompatExports
         // read's staging buffer on the LOH. The read goes straight into the
         // guest's host mapping when it hands the range out in place, and
         // through a pooled buffer otherwise.
+        var asked = Media.MoviePlaybackTrace.Shared is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
         byte[]? buffer = null;
         try
         {
@@ -160,6 +161,7 @@ public static partial class KernelMemoryCompatExports
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
             }
 
+            Media.MoviePlaybackTrace.Shared?.Read("pread", OpenFileName(stream), (ulong)offset, (ulong)Math.Max(read, 0), bufferAddress, 0, asked, ctx.Memory.TryRead);
             ctx[CpuRegister.Rax] = unchecked((ulong)read);
             return (int)OrbisGen2Result.ORBIS_GEN2_OK;
         }

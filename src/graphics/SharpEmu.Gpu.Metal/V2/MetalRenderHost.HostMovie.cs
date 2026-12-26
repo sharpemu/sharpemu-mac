@@ -99,6 +99,31 @@ internal sealed partial class MetalRenderHost
             return MetalHostMovieSelector.Bindings.None;
         }
 
+        return _hostMovie.Find(DecodedTextures(info, snapshot));
+    }
+
+    internal MoviePlaybackTrace? MovieTrace { get; set; } = MoviePlaybackTrace.Shared;
+
+    // SHARPEMU_TRACE_MOVIES: a stage that samples the planes of a movie the title decoded itself.
+    private void TraceMoviePlanes(MoviePlaybackTrace trace, ulong program, ShaderResourceInfo info, ResourceSnapshot snapshot)
+    {
+        var textures = DecodedTextures(info, snapshot);
+        var luma = MetalHostMovieSelector.FindDecodedLuma(textures);
+        if (trace.Names(program))
+        {
+            trace.Describe(program, () => string.Join(' ', textures.Select(static texture =>
+                $"0x{texture.Address:X}:{texture.Width}x{texture.Height}:format={texture.Format}/{texture.NumberType}")));
+            if (luma < 0 && textures.Count != 0 && textures[0].Address != 0) luma = 0;
+        }
+
+        if (luma >= 0)
+        {
+            trace.Drawn(program, textures[luma].Address, textures[luma].Width, textures[luma].Height, _memory.TryRead);
+        }
+    }
+
+    private static List<GuestDrawTexture> DecodedTextures(ShaderResourceInfo info, ResourceSnapshot snapshot)
+    {
         var textures = new List<GuestDrawTexture>(info.Images.Count);
         for (var index = 0; index < info.Images.Count; index++)
         {
@@ -110,7 +135,7 @@ internal sealed partial class MetalRenderHost
                 : new GuestDrawTexture(0, 1, 1, 0, 0, [], true, storage));
         }
 
-        return _hostMovie.Find(textures);
+        return textures;
     }
 
     // A movie plane takes no cache image: the request is kept only for the sampler's

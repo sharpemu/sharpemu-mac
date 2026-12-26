@@ -215,7 +215,8 @@ internal sealed partial class MetalRenderHost
             return DrawRecipes.Refusal.Bindless;
         }
 
-        if (_hostMovie.HasFrame)
+        // The trace looks at the planes of every draw, which a recipe would not prepare.
+        if (_hostMovie.HasFrame || MovieTrace is not null)
         {
             return DrawRecipes.Refusal.HostMovie;
         }

@@ -217,6 +217,33 @@ internal sealed class MetalHostMovieSelector
         return Bindings.None;
     }
 
+    /// <summary>
+    /// SHARPEMU_TRACE_MOVIES: the luma plane among a stage's textures when it samples a decoded 4:2:0 picture, or -1: an
+    /// R8 unorm texture with two more R8 unorm ones, or one R8G8 unorm, of half its extent.
+    /// </summary>
+    internal static int FindDecodedLuma(IReadOnlyList<GuestDrawTexture> textures)
+    {
+        static bool Plane(GuestDrawTexture texture, uint format) =>
+            texture is { IsStorage: false, IsFallback: false, NumberType: NumberTypeUnorm } && texture.Address != 0 && texture.Format == format;
+
+        for (var index = 0; index < textures.Count; index++)
+        {
+            var luma = textures[index];
+            if (!Plane(luma, FormatR8) || luma.Width < 320 || luma.Height < 180) continue;
+            int single = 0, pairs = 0;
+            foreach (var chroma in textures)
+            {
+                if (chroma.Address == luma.Address || chroma.Width != (luma.Width + 1) / 2 || chroma.Height != (luma.Height + 1) / 2) continue;
+                if (Plane(chroma, FormatR8)) single++;
+                else if (Plane(chroma, FormatR8G8)) pairs++;
+            }
+
+            if (single >= 2 || pairs >= 1) return index;
+        }
+
+        return -1;
+    }
+
     private static bool IsLumaCandidateForFrame(GuestDrawTexture texture, uint hostWidth, uint hostHeight)
     {
         if (texture.Address == 0 ||
