@@ -410,6 +410,54 @@ public sealed partial class Ps5PkgTests
         }, extension: ".dat");
     }
 
+    // Every read used to walk the file's block list to the end of the run it lies in: a finished image is one run, so each read
+    // of a 200 GB package looked at up to 3.3 million blocks. The size of the map now follows the runs, not the blocks.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OuterFileKeepsOneExtentPerRunOfBlocks(bool scramble)
+    {
+        var blocks = 12 + 113 + 200;
+        var data = Pattern(11, blocks * 0x1000 - 123);
+        var pfs = BuildOuterPfs(0x1000, "PPRPLAIN-NOAUTH!", [("big.bin", data)], scramble);
+        WithFile(pfs, path =>
+        {
+            using var source = new PackageSource(path);
+            var outer = Ps5OuterPfs.Open(source, 0, pfs.Length, 0);
+            var big = outer.OpenFile(outer.Find("big.bin")!.Value);
+            if (scramble)
+            {
+                Assert.InRange(big.ExtentCount, 200, blocks);
+            }
+            else
+            {
+                Assert.Equal(1, big.ExtentCount);
+                // The blocks lie in order, so the last byte read has the last offset.
+                Assert.Equal(big.SourceEnd(0, 1) + 70_000, big.SourceEnd(5, 70_000 - 4));
+            }
+
+            var reads = 0;
+            source.FileReadObserver = (_, _) => reads++;
+            var random = new System.Random(5);
+            for (var i = 0; i < 300; i++)
+            {
+                var offset = random.Next(data.Length + 1);
+                var bytes = new byte[random.Next(Math.Min(40_000, data.Length - offset) + 1)];
+                big.ReadExactAt(bytes, offset);
+                Assert.True(data.AsSpan(offset, bytes.Length).SequenceEqual(bytes), $"{bytes.Length} bytes at {offset}");
+                if (bytes.Length != 0)
+                {
+                    Assert.True(big.SourceEnd(offset, bytes.Length) <= pfs.Length);
+                }
+            }
+
+            if (!scramble)
+            {
+                Assert.InRange(reads, 1, 300);
+            }
+        }, extension: ".dat");
+    }
+
     [Fact]
     public void SignedInodePointersFollowTheirHashes()
     {
