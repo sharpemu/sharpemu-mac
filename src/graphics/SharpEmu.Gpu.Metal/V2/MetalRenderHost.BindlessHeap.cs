@@ -1391,6 +1391,7 @@ internal sealed partial class MetalRenderHost
             $"restamped={Interlocked.Exchange(ref HeapRestamped, 0)} scan_dropped={Interlocked.Exchange(ref HeapScanStaleDropped, 0)} " +
             $"unread_dropped={Interlocked.Exchange(ref HeapUnreadDropped, 0)} changed={Interlocked.Exchange(ref HeapRecordsChanged, 0)} " +
             $"retried={Interlocked.Exchange(ref HeapRecordsRetried, 0)} deferred={Interlocked.Exchange(ref HeapPublishesDeferred, 0)} pending={_heapPendingPublish.Count} " +
+            $"named={Interlocked.Exchange(ref HeapTexturesNamed, 0)} fenced={Interlocked.Exchange(ref HeapEncodersFenced, 0)} " +
             $"{FormatHeapCompareCounters()} {FormatHeapWatchCounters()} " +
             $"stale_by=({Reasons(HeapStaleBy, "EachPass")}) no_stamp_by=({Reasons(HeapNoStampBy, "Dcc")}) " +
             $"many_aliases=({_imageCache.TakeManyAliases()})");
@@ -2044,7 +2045,7 @@ internal sealed partial class MetalRenderHost
                 BindlessResidency?.Add(texture);
             }
 
-            MetalNative.Send(texture, SelRetain);
+            HoldHeapTexture(texture);
             _heapDeclaredSetChanged = true;
             _heapTextureSetChanged = true;
             _heapTexturesChanged = true;
@@ -2254,7 +2255,46 @@ internal sealed partial class MetalRenderHost
     // Textures the declared list no longer names, with the submission whose encoders may still have been told of them.
     private readonly Queue<(ulong Serial, nint Texture)> _heapLetGo = new();
 
-    private void LetGoOfHeapTexture(nint texture) => _heapLetGo.Enqueue((SubmissionSerial, texture));
+    private void LetGoOfHeapTexture(nint texture)
+    {
+        _heapLetGo.Enqueue((SubmissionSerial, texture));
+        _heapSparseDeclared.Remove(texture);
+    }
+
+    // A texture joins the declared list.
+    private void HoldHeapTexture(nint texture)
+    {
+        MetalNative.Send(texture, SelRetain);
+        if (MetalNative.SendBool(texture, SelIsSparse))
+        {
+            _heapSparseDeclared.Add(texture);
+        }
+    }
+
+    // The heap textures some pass writes need not be named to an encoder while a fence orders every encoder behind the ones
+    // before it. The residency set makes them resident (HeapDeclaredResident); what naming them again adds is Metal's own
+    // hazard tracking, which orders the encoder behind each earlier one that wrote one of them. The encoder fence does that for
+    // all of them: every encoder of this backend that can write a texture updates it as it ends, and every one waits for it as
+    // it begins (WaitForPreviousEncoder), in command buffer order. One open-world title named some thousand textures to
+    // each of 190 compute encoders a frame. Inside an encoder nothing changes: naming a texture orders no two dispatches of a
+    // concurrent one, or draws of a pass; the barriers do (OrderGuestDispatch, RecordMemoryBarrier).
+    // Named as before:
+    //  * the sparse ones (_heapSparseDeclared): their memory is mapped by a resource state encoder, which has no fence;
+    //  * all of them to a serial compute encoder, which orders its dispatches by what they name and records no barrier, to an
+    //    encoder of the hoist queue (_openOnHoist), which is no part of the fence's order, and without the fence or the set.
+    // Tests set it: the live switch otherwise (SHARPEMU_METAL_V2_HEAP_FENCE_ORDERED).
+    internal bool? HeapFenceOrderedForTest { get; set; }
+
+    private readonly HashSet<nint> _heapSparseDeclared = [];
+    private static readonly nint SelIsSparse = MetalNative.Selector("isSparse");
+
+    // Report counters (worker): heap textures named to encoders, and encoders that were named the sparse ones only.
+    internal long HeapTexturesNamed, HeapEncodersFenced;
+
+    private bool HeapOrderedByFence(bool graphics) =>
+        (HeapFenceOrderedForTest ?? SharpEmu.HLE.Diagnostics.LiveSwitches.HeapFenceOrdered.Value != 0) && HeapDeclaredResident &&
+        BindlessResidency is not null && EncoderOrdering == EncoderOrderingMode.Fence && !_openOnHoist &&
+        (graphics || _computeEncoderConcurrent);
 
     private void ReleaseLetGoHeapTextures()
     {
@@ -2327,7 +2367,7 @@ internal sealed partial class MetalRenderHost
             {
                 // Held while the list names it: a texture of an array the stages at hand do not read is not noted as used,
                 // so the cache may free its image before the entry is looked at again.
-                MetalNative.Send(texture, SelRetain);
+                HoldHeapTexture(texture);
                 _heapDeclaredSetChanged = true;
             }
 
