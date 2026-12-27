@@ -24,6 +24,10 @@ public interface IHeapTextures
     /// <summary>Whether <see cref="MeetsInPlace"/> can say yes at all.</summary>
     bool HoldsInPlace(long since);
 
+    /// <summary>Moves whenever a texture that reads the guest bytes themselves comes or goes: until then
+    /// <see cref="MeetsInPlace"/> says of a span what it said before.</summary>
+    long InPlaceChanges { get; }
+
     /// <summary>Whether a texture of the arrays that reads the guest bytes themselves lies over a buffer a dispatch writes. Every
     /// other texture has storage of its own, and takes such bytes in a copy that is ordered when it is recorded.</summary>
     bool MeetsInPlace(uint arrays, GuestSpan written, long since);
@@ -53,7 +57,14 @@ public sealed class HeapTextureSpans : IHeapTextures
     private uint[] _arrays = new uint[256];
     private int _used;
     private readonly Stack<int> _free = new();
-    private readonly HashSet<int> _inPlace = [];
+    // The entries that read the guest bytes themselves, side by side: each dispatch asks about every span its group writes.
+    // _placeOf: an entry's place in them plus one, 0 for one with storage of its own.
+    private int[] _placeOf = new int[256];
+    private ulong[] _placeStarts = new ulong[32];
+    private ulong[] _placeEnds = new ulong[32];
+    private uint[] _placeArrays = new uint[32];
+    private int[] _placeEntries = new int[32];
+    private int _places;
     private readonly Removal[] _removed = new Removal[KeptRemovals];
     private long _lastInPlaceRemoval = -1;
     private readonly Answer[] _answers = new Answer[KeptAnswers];
@@ -74,7 +85,7 @@ public sealed class HeapTextureSpans : IHeapTextures
         var arrays = 1u << slot;
         var index = handle - 1;
         if (index >= 0 && _starts[index] == span.Address && _ends[index] == span.End && _arrays[index] == arrays &&
-            _inPlace.Contains(index) == inPlace)
+            (_placeOf[index] != 0) == inPlace)
         {
             return;
         }
@@ -93,13 +104,14 @@ public sealed class HeapTextureSpans : IHeapTextures
                 Array.Resize(ref _starts, index * 2);
                 Array.Resize(ref _ends, index * 2);
                 Array.Resize(ref _arrays, index * 2);
+                Array.Resize(ref _placeOf, index * 2);
             }
         }
 
         (_starts[index], _ends[index], _arrays[index]) = (span.Address, span.End, arrays);
         if (inPlace)
         {
-            _inPlace.Add(index);
+            AddPlace(index);
         }
 
         handle = index + 1;
@@ -118,7 +130,7 @@ public sealed class HeapTextureSpans : IHeapTextures
         var index = handle - 1;
         handle = 0;
         var (start, end) = (_starts[index], _ends[index]);
-        var inPlace = _inPlace.Remove(index);
+        var inPlace = RemovePlace(index);
         if (inPlace)
         {
             _lastInPlaceRemoval = Removals;
@@ -137,19 +149,48 @@ public sealed class HeapTextureSpans : IHeapTextures
     public bool Meets(uint arrays, GuestSpan written, long since) =>
         (ArraysOver(written.Address, written.End) & arrays) != 0 || MeetsRemoved(arrays, written, since, inPlaceOnly: false);
 
-    public bool HoldsInPlace(long since) => _inPlace.Count != 0 || _lastInPlaceRemoval >= since;
+    public bool HoldsInPlace(long since) => _places != 0 || _lastInPlaceRemoval >= since;
+
+    public long InPlaceChanges { get; private set; }
+
+    private void AddPlace(int index)
+    {
+        InPlaceChanges++;
+        if (_places == _placeStarts.Length)
+        {
+            Array.Resize(ref _placeStarts, _places * 2);
+            Array.Resize(ref _placeEnds, _places * 2);
+            Array.Resize(ref _placeArrays, _places * 2);
+            Array.Resize(ref _placeEntries, _places * 2);
+        }
+
+        (_placeStarts[_places], _placeEnds[_places], _placeArrays[_places], _placeEntries[_places]) =
+            (_starts[index], _ends[index], _arrays[index], index);
+        _placeOf[index] = ++_places;
+    }
+
+    // The last one takes its place.
+    private bool RemovePlace(int index)
+    {
+        var place = _placeOf[index] - 1;
+        if (place < 0)
+        {
+            return false;
+        }
+
+        InPlaceChanges++;
+        var last = --_places;
+        (_placeStarts[place], _placeEnds[place], _placeArrays[place], _placeEntries[place]) =
+            (_placeStarts[last], _placeEnds[last], _placeArrays[last], _placeEntries[last]);
+        _placeOf[_placeEntries[place]] = place + 1;
+        _placeOf[index] = 0;
+        return true;
+    }
 
     public bool MeetsInPlace(uint arrays, GuestSpan written, long since)
     {
-        foreach (var index in _inPlace)
-        {
-            if (_starts[index] < written.End && written.Address < _ends[index] && (_arrays[index] & arrays) != 0)
-            {
-                return true;
-            }
-        }
-
-        return _lastInPlaceRemoval >= since && MeetsRemoved(arrays, written, since, inPlaceOnly: true);
+        return (ArraysOver(_placeStarts, _placeEnds, _placeArrays, _places, written.Address, written.End) & arrays) != 0 ||
+            (_lastInPlaceRemoval >= since && MeetsRemoved(arrays, written, since, inPlaceOnly: true));
     }
 
     private bool MeetsRemoved(uint arrays, GuestSpan written, long since, bool inPlaceOnly)
@@ -188,14 +229,20 @@ public sealed class HeapTextureSpans : IHeapTextures
     private uint Scan(ulong start, ulong end)
     {
         _scans++;
+        return ArraysOver(_starts, _ends, _arrays, _used, start, end);
+    }
+
+    // The arrays of the first count spans that share bytes with [start, end).
+    private static uint ArraysOver(ulong[] spanStarts, ulong[] spanEnds, uint[] spanArrays, int count, ulong start, ulong end)
+    {
         var arrays = 0u;
         var index = 0;
-        ref var starts = ref MemoryMarshal.GetArrayDataReference(_starts);
-        ref var ends = ref MemoryMarshal.GetArrayDataReference(_ends);
+        ref var starts = ref MemoryMarshal.GetArrayDataReference(spanStarts);
+        ref var ends = ref MemoryMarshal.GetArrayDataReference(spanEnds);
         var (low, high) = (Vector128.Create(start), Vector128.Create(end));
-        while (index < _used)
+        while (index < count)
         {
-            if (index + Vector128<ulong>.Count <= _used &&
+            if (index + Vector128<ulong>.Count <= count &&
                 (Vector128.LessThan(Vector128.LoadUnsafe(ref starts, (nuint)index), high) &
                  Vector128.GreaterThan(Vector128.LoadUnsafe(ref ends, (nuint)index), low)) == Vector128<ulong>.Zero)
             {
@@ -203,9 +250,9 @@ public sealed class HeapTextureSpans : IHeapTextures
                 continue;
             }
 
-            if (_starts[index] < end && start < _ends[index])
+            if (spanStarts[index] < end && start < spanEnds[index])
             {
-                arrays |= _arrays[index];
+                arrays |= spanArrays[index];
             }
 
             index++;

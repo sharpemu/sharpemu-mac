@@ -31,6 +31,20 @@ internal sealed class OverlapSpans
 
     public ulong TagAt(int index) => _owners[index].Tag;
 
+    /// <summary>Whether a span with the tag was added; the newest are looked at first.</summary>
+    public bool HoldsTag(ulong tag)
+    {
+        for (var index = _count - 1; index >= 0; index--)
+        {
+            if (_owners[index].Tag == tag)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public void Clear()
     {
         for (var index = 0; index < _count; index++)
