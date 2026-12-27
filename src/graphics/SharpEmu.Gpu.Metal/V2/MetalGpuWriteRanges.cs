@@ -1566,7 +1566,9 @@ internal sealed class MetalGpuWriteRanges
         {
             LastMatch = (0, ulong.MaxValue, pending, MetalGpuWriteOrigin.Unbounded);
         }
-        else if (!protectedRead && CleanMemoEnabled && TryAnswerCleanGranules(address, end, read))
+        // The memo asks about whole granules, and a write left out over constants is compared with the very words that were asked
+        // about: it counts here, and the walk below asks about the read itself.
+        else if (!protectedRead && CleanMemoEnabled && TryAnswerCleanGranules(address, end, read & ~MetalHostRead.Constants))
         {
             return 0;
         }

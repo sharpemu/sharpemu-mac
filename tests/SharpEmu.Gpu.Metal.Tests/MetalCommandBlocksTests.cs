@@ -778,6 +778,24 @@ public sealed class MetalCommandBlocksTests
         Assert.All(writers, writer => Assert.False(arena.Blocks.IsTrusted(writer)));
     }
 
+    // Only the words of a read are the read's: a record the program makes beside them, in their line, where nobody read, takes the
+    // page until it was compared again, and no trust.
+    [Fact]
+    public void AStoreBesideTheWordsThatWereReadTakesThePageAlone()
+    {
+        var arena = new ConstantArena(this);
+        arena.Wait(0x40);
+        arena.Wait(0x40);
+        var serial = arena.Write();
+        Assert.Equal(0ul, arena.Pending(0x100, 4));
+        At(Elsewhere + 0x120)++;
+        arena.Done(serial);
+        Assert.Equal(0L, arena.Blocks.Checked.Changed);
+        Assert.True(arena.Blocks.IsTrusted(Writer));
+        serial = arena.Write();
+        Assert.Equal((serial, 0ul), (arena.Pending(0x100, 4), arena.Pending(9 * Page, 4)));
+    }
+
     // The memory was gone for one comparison: nothing counts there until it was compared again.
     [Fact]
     public void ABlockThatCouldNotBeReadLosesItsPages()
