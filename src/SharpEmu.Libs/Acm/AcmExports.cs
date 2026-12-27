@@ -652,7 +652,11 @@ public static class AcmExports
 
             var newestSpectrum = history.Slice((int)newestBlock * spectrumBytes, spectrumBytes);
             AcmConvolution.WriteBins(real, imaginary, format, newestSpectrum);
-            if (!ctx.Memory.TryWrite(historyBase + (newestBlock * (ulong)spectrumBytes), newestSpectrum))
+            var newestAddress = historyBase + (newestBlock * (ulong)spectrumBytes);
+            var written = ctx.Memory.TryWrite(newestAddress, newestSpectrum);
+            // The ring's cache entry, which this job could not use, still holds the partition of the lap before.
+            cache?.Rewritten(newestAddress, spectrumBytes);
+            if (!written)
             {
                 return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
             }

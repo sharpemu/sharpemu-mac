@@ -270,7 +270,9 @@ internal sealed class AcmSpectrumCache
     {
         if (entry.Suspect)
         {
+            // A ring's job compares only the partitions it mixes: the others stay unknown until a job uses them.
             entry.Suspect = false;
+            Array.Clear(entry.Known);
             spread = 1;
         }
 
