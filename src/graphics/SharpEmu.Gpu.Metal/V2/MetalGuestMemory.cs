@@ -1101,6 +1101,9 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         return length != 0;
     }
 
+    /// <summary>Where this process reads the backing byte at an offset (diagnostics).</summary>
+    internal nint AliasPointer(ulong backingOffset) => (nint)(_aliasBase + backingOffset);
+
     /// <summary>
     /// The window holding a backing offset as the backing is cut now: its id, the offset it
     /// ends at, and the GPU address of the offset in it. Its buffer is created if it has none.

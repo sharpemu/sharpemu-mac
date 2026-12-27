@@ -47,6 +47,7 @@ internal sealed partial class MetalRenderHost
 
     private MetalDeviceAddressReach? _reach;
     private readonly MetalWindowSet _rangeGranules = new();
+    private readonly MetalReachProbe? _reachProbe = MetalReachProbe.FromEnvironment();
     private long _deviceAddressUnplanned;
 
     // The granules an encoder running a device-address program reaches this submission: the
@@ -121,6 +122,7 @@ internal sealed partial class MetalRenderHost
         }
 
         _guestMemory.PinWindows(_deviceAddressNamedWindows);
+        _reachProbe?.Submission(Reach, _guestMemory, table, _deviceAddressNamedWindows);
         if (DeviceAddressBufferReuse)
             ResolveDeviceAddressBuffers();
     }
@@ -144,6 +146,7 @@ internal sealed partial class MetalRenderHost
         UploadDeviceAddressTable();
         _rangeGranules.Clear();
         _deviceAddressTableBuilder.AddGranulesOverlapping(address, size, _rangeGranules);
+        _reachProbe?.Planned(_rangeGranules);
         if (_rangeGranules.IsEmpty || _rangeGranules.IsSubsetOf(_deviceAddressNamed))
         {
             return;
@@ -273,6 +276,9 @@ internal sealed class MetalDeviceAddressReach
     /// <summary>The granules the title's device-address programs are known to reach.</summary>
     public MetalWindowSet Reached { get; } = new();
 
+    /// <summary>When set, takes every granule the programs reported, reached before or not (MetalReachProbe).</summary>
+    public MetalWindowSet? Reported { get; set; }
+
     /// <summary>Reads and clears the feedback; returns how many granules it added.</summary>
     public unsafe int TakeFeedback()
     {
@@ -289,6 +295,7 @@ internal sealed class MetalDeviceAddressReach
             for (var bits = (uint)Interlocked.Exchange(ref words[HeaderWords + word], 0); bits != 0; bits &= bits - 1)
             {
                 var granule = (word * 32) + System.Numerics.BitOperations.TrailingZeroCount(bits);
+                Reported?.Add(granule);
                 if (granule < _memory.GranuleCount && Reached.Add(granule))
                 {
                     added++;

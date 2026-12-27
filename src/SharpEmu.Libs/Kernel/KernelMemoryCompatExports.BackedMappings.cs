@@ -230,6 +230,7 @@ public static partial class KernelMemoryCompatExports
     // SHARPEMU_DIRECT_MEMORY_MB still overriding the direct size.
     public static void ConfigureTitleMemory(IGuestBackedSpace? owner, TitleMemoryBudget? budget)
     {
+        RegisterMapTelemetry();
         if (owner == null || budget == null) return;
         lock (_memoryGate)
         {
