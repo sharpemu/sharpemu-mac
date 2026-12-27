@@ -210,6 +210,9 @@ internal static class MetalStaticPrecompile
             _started = true;
         }
 
+        // Taken here: the list lets go of them once the prewarm has started (MetalShaderPrewarm.Start).
+        _recordedItems = MetalShaderPrewarm.Graphics?.Loaded();
+
         // Utility unless the guest is held until it completes (MetalCompileThread).
         MetalCompileThread.Start(
             "SharpEmu static shader precompile",
@@ -224,6 +227,11 @@ internal static class MetalStaticPrecompile
                 {
                     Console.Error.WriteLine($"[LOADER][WARN] Shader precompile (static) stopped: {exception.Message}");
                     _finished.Set();
+                }
+                finally
+                {
+                    // A run that ended before it planned must not keep them.
+                    _recordedItems = null;
                 }
             });
     }
@@ -472,15 +480,17 @@ internal static class MetalStaticPrecompile
         }
     }
 
+    private static IReadOnlyList<GraphicsPrewarmList.Item>? _recordedItems;
+
     private static IReadOnlyList<ShaderCorpusRecord> Recorded()
     {
-        if (MetalShaderPrewarm.Graphics is not { } graphics)
+        if (Interlocked.Exchange(ref _recordedItems, null) is not { } items)
         {
             return [];
         }
 
-        var records = new List<ShaderCorpusRecord>(graphics.LoadedCount);
-        foreach (var item in graphics.Loaded())
+        var records = new List<ShaderCorpusRecord>(items.Count);
+        foreach (var item in items)
         {
             try
             {

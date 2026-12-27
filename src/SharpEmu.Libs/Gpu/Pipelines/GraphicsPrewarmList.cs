@@ -96,9 +96,29 @@ public sealed class GraphicsPrewarmList : IDisposable
         }
     }
 
+    private volatile bool _loadedReleased;
+
+    /// <summary>
+    /// Lets go of the loaded programs once everything that reads them has them (<see cref="Loaded"/> hands out references):
+    /// the list itself needs only their identities from then on. Asking for them afterwards throws.
+    /// </summary>
+    public void ReleaseLoaded()
+    {
+        _loadedReleased = true;
+        _loadedCodes.Clear();
+        _loadedCodes.TrimExcess();
+        _loaded.Clear();
+        _loaded.TrimExcess();
+    }
+
     /// <summary>The recorded programs whose guest code is on the list, in the order they were first recorded.</summary>
     public IReadOnlyList<Item> Loaded()
     {
+        if (_loadedReleased)
+        {
+            throw new InvalidOperationException("The graphics prewarm list's loaded programs were released; nothing may read them any more.");
+        }
+
         var result = new List<Item>(_loaded.Count);
         foreach (var (identity, codeKey, body) in _loaded)
         {

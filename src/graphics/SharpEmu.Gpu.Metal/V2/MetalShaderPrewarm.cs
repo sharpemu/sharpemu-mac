@@ -502,7 +502,19 @@ internal static class MetalShaderPrewarm
         {
             try
             {
-                if (!StartCore(device) && !CompletePrecompile())
+                bool started;
+                try
+                {
+                    started = StartCore(device);
+                }
+                finally
+                {
+                    // The work queue and the static precompile hold what they still need of them.
+                    List?.ReleaseLoaded();
+                    Graphics?.ReleaseLoaded();
+                }
+
+                if (!started && !CompletePrecompile())
                 {
                     Gate.SetRunning(false);
                 }

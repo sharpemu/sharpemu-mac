@@ -201,6 +201,40 @@ public sealed class ShaderPrewarmListTests : IDisposable
         Assert.Equal([BufferDescriptorWords.Format32x4UInt, BufferDescriptorWords.Format32UInt], Formats(reloaded));
     }
 
+    // Nothing reads the loaded records once the prewarm has taken them, and they held a large title's code twice.
+    [Fact]
+    public void ReleasedRecordsAreFreedAndTheSessionStillRecords()
+    {
+        using (var list = Open())
+        {
+            CompileAtRuntime(list, BufferDescriptorWords.Format32UInt);
+        }
+
+        using (var list = Open())
+        {
+            Assert.Equal(1, list.LoadedComputeCount);
+            var code = CodeOfTheOnlyRecord(list);
+            GC.Collect();
+            Assert.True(code.IsAlive);
+
+            list.ReleaseLoaded();
+            GC.Collect();
+            Assert.False(code.IsAlive);
+            Assert.Throws<InvalidOperationException>(() => list.LoadedComputes());
+            Assert.Throws<InvalidOperationException>(() => list.LoadedGraphicsPrewarm());
+
+            // One it had, which is not written again, and a new one.
+            CompileAtRuntime(list, BufferDescriptorWords.Format32UInt);
+            CompileAtRuntime(list, BufferDescriptorWords.Format32x4UInt);
+        }
+
+        using var reloaded = Open();
+        Assert.Equal([BufferDescriptorWords.Format32UInt, BufferDescriptorWords.Format32x4UInt], Formats(reloaded));
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static WeakReference CodeOfTheOnlyRecord(ShaderPrewarmList list) => new(Assert.Single(list.LoadedComputes()).Code.Ranges[0].Bytes);
+
     // A main list without first uses keeps list order.
     [Fact]
     public void ComputeRecordsWithoutFirstUsesKeepListOrder()

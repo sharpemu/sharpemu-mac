@@ -650,6 +650,42 @@ public sealed partial class ShaderPrewarmList : IDisposable
         }
     }
 
+    private volatile bool _loadedReleased;
+
+    // Lets go of the records and the code the file held, once whoever prewarms them has taken them: nothing else reads them,
+    // and a large title's took some 60 MB for the rest of the session. Asking for them afterwards throws; what this session
+    // records is not touched.
+    public void ReleaseLoaded()
+    {
+        _loadedReleased = true;
+        _loadedCodes.Clear();
+        _loadedCodes.TrimExcess();
+        _loadedComputes.Clear();
+        _loadedComputes.TrimExcess();
+        _loadedPixels.Clear();
+        _loadedPixels.TrimExcess();
+        _loadedVertices.Clear();
+        _loadedVertices.TrimExcess();
+        _loadedPreRasterizations.Clear();
+        _loadedPreRasterizations.TrimExcess();
+        _graphicsOrder.Clear();
+        _graphicsOrder.TrimExcess();
+        _loadedGraphicsCodes.Clear();
+        _loadedGraphicsCodes.TrimExcess();
+        _loadedStages.Clear();
+        _loadedStages.TrimExcess();
+        _loadedGraphics.Clear();
+        _loadedGraphics.TrimExcess();
+    }
+
+    private void RequireLoaded()
+    {
+        if (_loadedReleased)
+        {
+            throw new InvalidOperationException("The prewarm list's loaded records were released; nothing may read them any more.");
+        }
+    }
+
     // The recorded compute programs in prewarm order (LoadedComputeStarts).
     public IReadOnlyList<(ComputePrewarmRecord Record, ShaderCodeCapture Code)> LoadedComputes() =>
         [.. LoadedComputeStarts().Select(static item => (item.Record, item.Code))];
@@ -660,6 +696,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
     // under the gate; the loaded records and codes are written only while the file loads.
     public IReadOnlyList<(ComputePrewarmRecord Record, ShaderCodeCapture Code, float StartBy)> LoadedComputeStarts()
     {
+        RequireLoaded();
         var identities = _loadedComputes.Select(static record => Identity(record)).ToArray();
         var startBy = new float[identities.Length];
         lock (_gate)
@@ -691,6 +728,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
     // The recorded whole pipelines whose stage programs and code loaded, in the order sessions created them.
     internal IReadOnlyList<PipelinePrewarmItem> LoadedPipelines()
     {
+        RequireLoaded();
         var stages = new Dictionary<ulong, PrewarmStage?>();
         PrewarmStage? Stage(ulong identity)
         {
@@ -749,7 +787,14 @@ public sealed partial class ShaderPrewarmList : IDisposable
     }
 
     // The global cache stamp cannot certify a separate caller cache or pipeline binary file.
-    public bool HasLinkedComputes => _loadedComputes.Any(record => record.Linked is not null);
+    public bool HasLinkedComputes
+    {
+        get
+        {
+            RequireLoaded();
+            return _loadedComputes.Any(record => record.Linked is not null);
+        }
+    }
 
     public static ulong Identity(ComputePrewarmRecord record) => XxHash3.HashToUInt64(SerializeCompute(record, address: 0));
 
@@ -871,6 +916,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
                 }
             }
 
+            RequireLoaded();
             // The loaded records and their order are written only while the file loads.
             var recorded = new Dictionary<ulong, int>(_loadedComputes.Count);
             for (var index = 0; index < _loadedComputes.Count; index++)
