@@ -1268,6 +1268,9 @@ public static partial class AgcExports
         public bool HasUnorderedStoresInOpenPass =>
             _recorder is not { } recorder || (LiveSwitches.FlushOrdersStores.Value != 0 && recorder.HasUnorderedStoresInOpenPass);
 
+        /// <summary>See <see cref="RenderRecorder.TakeVertexStoresToOrder"/>; asked where the draws are recorded.</summary>
+        public bool TakeVertexStoresToOrder() => _recorder?.TakeVertexStoresToOrder() == true;
+
         public void Dispatch(ulong submitId, uint endX, uint endY, uint endZ, uint dispatchInitiator, ulong indirectArgumentsAddress = 0)
         {
             var state = RequireCurrent();

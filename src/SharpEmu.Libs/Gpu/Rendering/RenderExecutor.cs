@@ -122,6 +122,9 @@ public sealed partial class RenderExecutor
     /// </summary>
     public bool TryHoldRelease() => OwnRecorder.TryHoldRelease();
 
+    /// <summary>See <see cref="RenderRecorder.TakeVertexStoresToOrder"/>.</summary>
+    internal bool TakeVertexStoresToOrder() => OwnRecorder.TakeVertexStoresToOrder();
+
     // Host index data a record carries: a scratch buffer the next draw reuses when the record is
     // recorded at once, a copy of it otherwise.
     private byte[] RecordIndexData(byte[] scratch, int length) =>

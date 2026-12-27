@@ -3186,7 +3186,10 @@ internal sealed partial class MetalRenderHost
             // Attachments need no barrier: their loads and stores run in draw order per fragment.
             if (_translation is not { HasUnorderedStoresInOpenPass: false })
             {
-                RecordMemoryBarrier(Mtl.RenderStageVertex | Mtl.RenderStageFragment,
+                // Behind a release only vertex stores are left, and a barrier after the vertex stage is the form Apple
+                // GPUs order inside a pass (ShaderWriteBarrier).
+                RecordMemoryBarrier(
+                    _translation?.TakeVertexStoresToOrder() == true ? Mtl.RenderStageVertex : Mtl.RenderStageVertex | Mtl.RenderStageFragment,
                     Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
                 _globalBarriersRecorded++;
             }

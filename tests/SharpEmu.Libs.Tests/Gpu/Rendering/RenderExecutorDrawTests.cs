@@ -2580,6 +2580,36 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.False(_executor.HasUnorderedStoresInOpenPass);
     }
 
+    // One barrier orders them: the next flush of the pass has nothing left to order.
+    [Fact]
+    public void VertexDeviceAddressStores_AreTakenToOrderOnce()
+    {
+        _host.OrdersVertexWritesInsidePass = true;
+        _pipelines.Graphics = Programs(
+            vertexStage: Stage(Program(ShaderStageKind.Vertex, usesDeviceAddresses: true, writesDeviceAddresses: true)),
+            pixelStage: Stage(Program(ShaderStageKind.Pixel)));
+        _executor.DrawIndexed(1, Banks(), Indexed(3));
+
+        Assert.True(_executor.TakeVertexStoresToOrder());
+        Assert.False(_executor.HasUnorderedStoresInOpenPass);
+        Assert.False(_executor.TakeVertexStoresToOrder());
+
+        _executor.DrawIndexed(1, Banks(), Indexed(3));
+        Assert.True(_executor.HasUnorderedStoresInOpenPass);
+        _host.RenderPassSerial++;
+        Assert.False(_executor.TakeVertexStoresToOrder());
+    }
+
+    // The pixel stores need the wide barrier or the pass end, so the vertex stores are not taken apart from them.
+    [Fact]
+    public void DeferredPixelStores_AreNotTakenAsVertexStores()
+    {
+        DrawWithPixelStores();
+
+        Assert.False(_executor.TakeVertexStoresToOrder());
+        Assert.True(_executor.HasUnorderedStoresInOpenPass);
+    }
+
     [Fact]
     public void DeferredPixelStores_NeedNothingOnceTheHostEndedTheirPass()
     {

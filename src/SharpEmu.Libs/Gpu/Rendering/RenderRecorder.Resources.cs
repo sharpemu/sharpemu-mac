@@ -29,6 +29,21 @@ internal sealed partial class RenderRecorder
         (_fragmentWritesPending && _host.RenderPassSerial == _fragmentWritesPass) ||
         (_vertexStoresUnordered && _host.RenderPassSerial == _vertexStoresPass);
 
+    /// <summary>
+    /// Asked right before a barrier is recorded for the stores of the open pass: true when they are vertex stores alone.
+    /// They then count as ordered, so the next flush does not order them again and a later one can be held.
+    /// </summary>
+    internal bool TakeVertexStoresToOrder()
+    {
+        if (!_vertexStoresUnordered || _host.RenderPassSerial != _vertexStoresPass || StoresPendInOpenPass)
+        {
+            return false;
+        }
+
+        _vertexStoresUnordered = false;
+        return true;
+    }
+
     // The buffer ranges those deferred stores may have written, or untracked when one of the
     // storing draws wrote through a device address or a storage image.
     private readonly List<(ulong Start, ulong End)> _fragmentWriteRanges = new();
