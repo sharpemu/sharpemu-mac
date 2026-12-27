@@ -20,7 +20,7 @@ KINDS = ["None", "GuestFlip", "WorkerFlip", "Shown", "GuestRun", "GuestReady", "
          "Slice", "Queued", "Job", "Work", "Commit", "Gpu", "Kernel", "Handler", "Completion", "Label", "Wait", "Signal"]
 WAITS = ["None", "Job", "JobsBefore", "ResolverPause", "GpuSerial", "WorkerIdle", "Pipeline", "CompareCrew", "StreamNoWork",
          "StreamBlocked", "StreamSpace", "StreamPosition", "ResolverGate", "ResolverIdle", "ResolveLock", "ShardLock", "EventQueue",
-         "SubmitDone"]
+         "SubmitDone", "GuestSleep"]
 MS = 1_000_000
 BASE = 1_000 * MS
 
@@ -191,6 +191,40 @@ class FrameTraceTests(unittest.TestCase):
         self.assertAlmostEqual(82, result["what_if"]["GPU x0.7"], delta=2)
         self.assertAlmostEqual(0, result["slack"]["worker"]["slope"], delta=0.05)
         self.assertLess(result["slack"]["GPU"]["shrink_ms"], 31)
+
+    def test_a_guest_that_polls_in_its_sleep_gives_a_range(self):
+        """The guest makes a frame in 10 ms, then sleeps 1 ms at a time until the GPU is done with it, which no record tells."""
+        guest, host = Process("guest"), Process("gpuhost")
+        for frame in range(6):
+            at, n = 100 * frame, frame + 1
+            guest.add("guest", "GuestRun", at, at + 100, a=77, d=guest.text("MainThread"))
+            for nap in range(90):
+                guest.add("guest", "Wait", at + 10 + nap, at + 10.9 + nap, a=900, sub="GuestSleep")
+            guest.add("guest", "GuestFlip", at + 99.95, at + 99.95, a=n)
+            host.add("worker", "Commit", at + 10, at + 11, a=n)
+            host.add("handlers", "Gpu", at + 12, at + 92, a=n)
+        result = frametrace.analyse(self.trace(guest, host))
+        self.assertAlmostEqual(81, result["mean_classes"]["guest sleep"], delta=0.5)
+        self.assertAlmostEqual(19, result["mean_classes"]["guest CPU: MainThread"], delta=0.5)
+        self.assertAlmostEqual(100, result["replay_ms"], delta=0.5)
+        # Half the guest's own work: with its sleeps as they were 90.5 ms, without them no less than what the GPU needs.
+        self.assertAlmostEqual(90.5, result["what_if"]["guest CPU x0.5"], delta=0.5)
+        self.assertAlmostEqual(80, result["what_if_awake"]["guest CPU x0.5"], delta=0.5)
+        self.assertAlmostEqual(56, result["what_if_awake"]["GPU x0.7"], delta=0.5)
+        text = io.StringIO()
+        frametrace.report(self.last, result, text)
+        self.assertRegex(text.getvalue(), r"guest CPU x0\.5 +90\.\d ms \(-9\.\d\) \.\. +80\.\d ms")
+
+    def test_a_served_call_nobody_noted_moves_with_the_guest(self):
+        """A page fault: its call leaves no record, and the thread that serves it has nothing else to do."""
+        guest, host = split_run()
+        for frame in range(6):
+            host.add("sync calls", "Serve", 100 * frame + 12, 100 * frame + 13, a=5)
+        result = frametrace.analyse(self.trace(guest, host))
+        self.assertAlmostEqual(100, result["replay_ms"], delta=0.5)
+        replay = frametrace.Replay(self.last, 0, max(leaf.end for leaves in self.last.tracks.values() for leaf in leaves))
+        serves = [node for node in replay.nodes if node[5].rec.kind == "Serve"]
+        self.assertTrue(all(links and fixed == 0 for _, _, _, links, fixed, _ in serves[1:-1]), serves)
 
     def test_two_threads_that_released_each_other_at_once_do_not_hang_it(self):
         host = Process("gpuhost")

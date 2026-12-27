@@ -206,7 +206,7 @@ class Trace:
         kind = rec.kind
         if kind == "Wait":
             return {"ResolveLock": "lock", "ShardLock": "lock", "Pipeline": "pipeline compile",
-                    "CompareCrew": "worker other"}.get(rec.sub, "wait")
+                    "CompareCrew": "worker other", "GuestSleep": "guest sleep"}.get(rec.sub, "wait")
         if kind == "Work":
             return WORK_SUBS.get(rec.sub, "worker other")
         return {"Commit": "worker commit", "Job": "resolver", "Slice": "command stream", "GuestRun": "guest CPU",
@@ -327,6 +327,16 @@ class Trace:
             ready = self.woken(rec)
             return (ready.track, ready.end) if ready else None
         return None
+
+    def guest_running(self, time):
+        """The leaf of a guest thread that holds `time` and began last, or None."""
+        found = None
+        for track in self.guests:
+            index = self.leaf_before(track, time + 1)
+            leaf = self.tracks[track][index] if index >= 0 else None
+            if leaf and leaf.end >= time and leaf.cls == "guest CPU" and (found is None or leaf.start > found.start):
+                found = leaf
+        return found
 
     def woken(self, rec):
         """The GuestReady that let the guest thread of a GuestRun go on, or None."""
@@ -515,6 +525,12 @@ class Replay:
             # What followed its own previous record at once was not held up by the other side.
             lag = leaf.start - max(begun[1], previous.end if own else begun[1])
             return [(begun, lag, "GPU start" if leaf.track == "GPU" else "wake-up")], lag if own else 0
+        if leaf.first and rec.kind == "Serve":
+            # A page fault: its handler can keep no record of the call. Some guest thread that ran then made it, so it moves with
+            # what they do; held at its distance from the call this thread served before, it would keep every frame as long as it is.
+            caller = trace.guest_running(leaf.start)
+            if caller:
+                return [((caller.track, leaf.start), 0, "none")], 0
         deps = []
         if leaf.first and rec.kind == "Work":
             deps.append(trace.was_queued(rec.a + rec.d - 1))
@@ -552,8 +568,9 @@ class Replay:
         node, share, past = link
         return self.starts[node] + (self.ends[node] - self.starts[node]) * share + past
 
-    def frame_ms(self, flips, factors=None):
-        self.run(factors)
+    def frame_ms(self, flips, factors=None, sleeps=1.0):
+        """`sleeps`: how much of the guest's sleeps to keep. What they poll for is not known: 1 is too slow, 0 too fast."""
+        self.run({**(factors or {}), "guest sleep": sleeps})
         first, last = flips[0], flips[-1]
         return (self.time_of(last.track, last.end) - self.time_of(first.track, first.end)) / 1e6 / (len(flips) - 1)
 
@@ -674,6 +691,9 @@ def analyse(trace, limit=None, what_if=True, top=10):
         result["replay_ms"] = base
         result["unmatched"] = replay.unmatched
         result["what_if"] = {name: replay.frame_ms(flips, factors_of(groups)) for name, groups in WHAT_IFS}
+        # Without the guest's sleeps nothing may hold the frame up but what the processes do themselves, and that at the least.
+        result["what_if_awake"] = {name: max(replay.frame_ms(flips, factors_of(groups), sleeps=0.0),
+                                             totals.get("GPU", 0) * factors_of(groups).get("GPU", 1.0)) for name, groups in WHAT_IFS}
         result["slack"] = {}
         for group, classes in GROUPS.items():
             total = sum(totals.get(cls, 0) for cls in classes)
@@ -735,8 +755,9 @@ def report(trace, result, out=sys.stdout):
          + (" - TOO FAR OFF: do not trust the predictions below" if abs(error) > 3 else ""))
     if result["unmatched"]:
         line(f"  {result['unmatched']} dependencies point outside the trace and are held fixed")
+    line("  What if (left: the guest's sleeps last as long as they did; right: they end when what they poll for is there)")
     for name, value in result["what_if"].items():
-        line(f"  {name:<28} {value:7.1f} ms ({value - result['replay_ms']:+.1f})")
+        line(f"  {name:<28} {value:7.1f} ms ({value - result['replay_ms']:+.1f}) .. {result['what_if_awake'][name]:7.1f} ms")
     line()
     line("Slack: how far a class can shrink before another path takes over (a further ms gains less than half of the first)")
     for group, entry in result["slack"].items():

@@ -102,6 +102,8 @@ public enum FrameTraceWait : byte
     EventQueue,
     /// <summary>A guest thread, for the GPU to be done with its frame boundary A.</summary>
     SubmitDone,
+    /// <summary>A guest thread that keeps its host thread, for the time it asked to sleep. A: microseconds.</summary>
+    GuestSleep,
 }
 
 /// <summary>One record: 48 bytes, the machine's byte order, times in Stopwatch ticks (CLOCK_UPTIME_RAW, the base of mach_absolute_time).</summary>

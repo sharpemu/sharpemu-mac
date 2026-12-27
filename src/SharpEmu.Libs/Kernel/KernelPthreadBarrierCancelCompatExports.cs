@@ -3,6 +3,7 @@
 
 using System.Collections.Concurrent;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Threading;
 
 namespace SharpEmu.Libs.Kernel;
@@ -355,6 +356,7 @@ public static class KernelPthreadBarrierCancelCompatExports
     public static int KernelSleep(CpuContext ctx)
     {
         var seconds = unchecked((uint)ctx[CpuRegister.Rdi]);
+        var traced = FrameTrace.Begin();
         var sleepStart = GuestClockHold.GuestStopwatchTicks();
         var sleepGeneration = GuestClockHold.Generation;
         if (seconds != 0)
@@ -371,6 +373,7 @@ public static class KernelPthreadBarrierCancelCompatExports
             sleepStart,
             sleepGeneration,
             seconds * System.Diagnostics.Stopwatch.Frequency);
+        FrameTrace.Wait(FrameTraceWait.GuestSleep, traced, seconds * 1_000_000UL);
         return 0;
     }
 

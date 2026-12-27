@@ -639,10 +639,12 @@ The report has:
   record explains is named as such;
 - what the guest threads that submit or flip were blocked for, and which thread made them ready;
 - what-if: the recorded work replayed with its dependencies and one class made faster. The replay with nothing changed is
-  compared with the measured frame time; more than 3 % apart is marked and the predictions are then worth nothing;
+  compared with the measured frame time; more than 3 % apart is marked and the predictions are then worth nothing. A guest
+  thread that polls sleeps in between, and what it polls for is not known: the left number keeps its sleeps as long as they
+  were, the right one lets them end at once, down to what the GPU needs. The truth lies between;
 - slack: how much of a class can go before another path takes over.
 
-What it cannot tell: a guest thread that polls a label in its own code makes no call, so its wait counts as guest CPU; the
+What it cannot tell: a guest thread that polls a label in its own code without a sleep makes no call, so its wait counts as guest CPU; the
 holder of a lock is not known; a GC pause is a total per frame, not a place on the path; the GPU counts as one server, so
 command buffers that overlap are taken one after the other.
 
