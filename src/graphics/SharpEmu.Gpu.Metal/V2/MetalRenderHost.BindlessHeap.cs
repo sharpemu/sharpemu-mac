@@ -291,6 +291,8 @@ internal sealed partial class MetalRenderHost
         public readonly Dictionary<MetalCachedImage, List<HeapEntry>> ByImage = new();
         // The images the entries' own textures are of, with how many entries each has.
         public readonly Dictionary<MetalCachedImage, int> Named = new();
+        // Where the uses of the images above are noted, for all of them at once.
+        public readonly MetalImageSharedUse Uses = new();
         public readonly HashSet<HeapEntry> EachPass = [];
         // The entries without a texture that may get one while their record stays as it is (NoteHeapEntryResolution).
         public readonly HashSet<HeapEntry> Unresolved = [];
@@ -298,6 +300,17 @@ internal sealed partial class MetalRenderHost
         // entry's stamp (StampReach); empty for an entry without one. Kept beside each other: a pass after such a change
         // reads these of every entry, and no entry.
         public readonly List<(ulong Start, ulong End)> StampRanges = [];
+    }
+
+    /// <summary>Tests: how many images the held views name, and the oldest of their last submissions.</summary>
+    internal (int Images, ulong OldestUse) HeapUsesForTest
+    {
+        get
+        {
+            var images = _heapRegionEntries.Values.SelectMany(static entries => entries.Arrays).OfType<HeapArrayEntries>()
+                .SelectMany(static array => array.Named.Keys).Distinct().ToArray();
+            return (images.Length, images.Length == 0 ? 0 : images.Min(static image => image.LastUseSerial));
+        }
     }
 
     private nint _heapElements;
@@ -1009,7 +1022,7 @@ internal sealed partial class MetalRenderHost
         array.StampRanges.Add(default);
     }
 
-    private static void RemoveFromHeapArray(HeapEntry entry)
+    private void RemoveFromHeapArray(HeapEntry entry)
     {
         if (entry.Owner is not { } array)
         {
@@ -1074,10 +1087,7 @@ internal sealed partial class MetalRenderHost
             if (partial && entries.CurrentSerial != serial)
             {
                 // Every image the view names is in use by this submission; the entries visited note theirs again.
-                foreach (var image in entries.Named.Keys)
-                {
-                    _imageCache.NoteTextureUseHeld(image);
-                }
+                _imageCache.NoteSharedUseHeld(entries.Uses, entries.Named.Keys);
             }
 
             foreach (var entry in visited)
@@ -1501,7 +1511,7 @@ internal sealed partial class MetalRenderHost
     }
 
     // Files a resolved entry in its view's index under every image its stamp depends on.
-    private static void IndexHeapEntry(HeapEntry entry)
+    private void IndexHeapEntry(HeapEntry entry)
     {
         UnindexHeapEntry(entry);
         if (entry.Owner is not { } owner)
@@ -1520,7 +1530,13 @@ internal sealed partial class MetalRenderHost
         {
             entry.IndexedStamp = dependent;
             owner.StampRanges[entry.OwnerPosition] = StampReach(dependent.RangeStart, dependent.RangeSize);
-            owner.Named[dependent.Image] = owner.Named.GetValueOrDefault(dependent.Image) + 1;
+            var names = owner.Named.GetValueOrDefault(dependent.Image);
+            owner.Named[dependent.Image] = names + 1;
+            if (names == 0)
+            {
+                _imageCache.JoinSharedUse(dependent.Image, owner.Uses);
+            }
+
             Add(owner, dependent.Image, entry);
             foreach (var other in dependent.Others ?? [])
             {
@@ -1539,7 +1555,7 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    private static void UnindexHeapEntry(HeapEntry entry)
+    private void UnindexHeapEntry(HeapEntry entry)
     {
         if (entry.Owner is not { } owner)
         {
@@ -1561,6 +1577,7 @@ internal sealed partial class MetalRenderHost
                 if (names <= 1)
                 {
                     owner.Named.Remove(stamp.Image);
+                    _imageCache.LeaveSharedUse(stamp.Image, owner.Uses);
                 }
                 else
                 {

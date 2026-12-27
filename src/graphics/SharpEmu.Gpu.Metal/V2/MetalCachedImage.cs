@@ -453,17 +453,42 @@ internal sealed partial class MetalCachedImage : IDisposable
 
     public ulong WatchEnd;
 
+    // The notes of use this image shares with others, nearly always none or one (MetalImageSharedUse).
+    private MetalImageSharedUse[] _sharedUses = [];
+
+    /// <summary>A use noted in <paramref name="shared"/> is one of this image from here on. Caller holds the cache lock.</summary>
+    public void JoinSharedUse(MetalImageSharedUse shared) => _sharedUses = [.. _sharedUses, shared];
+
+    /// <summary>The image keeps what was noted so far as its own. Caller holds the cache lock.</summary>
+    public void LeaveSharedUse(MetalImageSharedUse shared)
+    {
+        NoteUse(shared.Serial);
+        _lastAccessTick = Math.Max(_lastAccessTick, shared.Tick);
+        _lastAccessTimestamp = Math.Max(_lastAccessTimestamp, shared.Timestamp);
+        _sharedUses = Array.FindAll(_sharedUses, held => !ReferenceEquals(held, shared));
+    }
+
     private ulong _lastAccessTick;
 
     public ulong LastAccessTick
     {
-        get => _lastAccessTick;
+        get
+        {
+            var last = _lastAccessTick;
+            foreach (var shared in _sharedUses)
+            {
+                last = Math.Max(last, shared.Tick);
+            }
+
+            return last;
+        }
+
         set
         {
             _lastAccessTick = value;
             if (SharpEmu.Logging.MemoryTelemetry.Enabled)
             {
-                LastAccessTimestamp = Volatile.Read(ref AccessClock);
+                _lastAccessTimestamp = Volatile.Read(ref AccessClock);
             }
         }
     }
@@ -473,7 +498,21 @@ internal sealed partial class MetalCachedImage : IDisposable
     public ulong PreviousUseTick = ulong.MaxValue;
 
     /// <summary>Stopwatch ticks of the last use; kept only with SHARPEMU_LOG_MEMORY=1 (idle-age census).</summary>
-    public long LastAccessTimestamp;
+    public long LastAccessTimestamp
+    {
+        get
+        {
+            var last = _lastAccessTimestamp;
+            foreach (var shared in _sharedUses)
+            {
+                last = Math.Max(last, shared.Timestamp);
+            }
+
+            return last;
+        }
+    }
+
+    private long _lastAccessTimestamp;
 
     // The time a use is stamped with: read once per collection (MetalImageCache.Collect, at the end of every guest
     // submission), not per use. Every texture binding and attachment sets LastAccessTick, and a clock read there
@@ -491,13 +530,29 @@ internal sealed partial class MetalCachedImage : IDisposable
     // The newest submission that bound this image's texture or any of its views.
     // An argument buffer holds a gpuResourceID, which Metal does not retain, so
     // the Metal objects have to outlive every command buffer that named them.
-    public ulong LastUseSerial;
+    public ulong LastUseSerial
+    {
+        get
+        {
+            var last = _lastUseSerial;
+            foreach (var shared in _sharedUses)
+            {
+                last = Math.Max(last, shared.Serial);
+            }
+
+            return last;
+        }
+
+        init => _lastUseSerial = value;
+    }
+
+    private ulong _lastUseSerial;
 
     public void NoteUse(ulong serial)
     {
-        if (serial > LastUseSerial)
+        if (serial > _lastUseSerial)
         {
-            LastUseSerial = serial;
+            _lastUseSerial = serial;
         }
     }
 

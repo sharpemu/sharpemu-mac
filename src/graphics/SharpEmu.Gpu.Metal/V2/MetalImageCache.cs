@@ -2324,6 +2324,49 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         image.NoteUse(_owner.CurrentSerial);
     }
 
+    /// <summary>
+    /// <see cref="NoteTextureUseHeld"/> for all the images that joined <paramref name="shared"/>, in one step. The first use of a
+    /// frame is noted in each of them, which keeps the tick of the use before it (<see cref="TouchImage"/>); after that a use
+    /// moves nothing but the two values the images share. The caller holds the lock.
+    /// </summary>
+    internal void NoteSharedUseHeld(MetalImageSharedUse shared, Dictionary<MetalCachedImage, int>.KeyCollection images)
+    {
+        if (shared.Tick < _frameStartTick)
+        {
+            foreach (var image in images)
+            {
+                NoteTextureUseHeld(image);
+            }
+        }
+
+        shared.Tick = _collectionTick;
+        shared.Serial = _owner.CurrentSerial;
+        if (SharpEmu.Logging.MemoryTelemetry.Enabled)
+        {
+            shared.Timestamp = Volatile.Read(ref MetalCachedImage.AccessClock);
+        }
+    }
+
+    /// <summary>The image is one of those whose uses are noted in <paramref name="shared"/>, from now on.</summary>
+    internal void JoinSharedUse(MetalCachedImage image, MetalImageSharedUse shared)
+    {
+        using var held = _lock.Hold();
+        // What was noted this frame counts for the image as well now: its last use before the frame is kept first.
+        if (shared.Tick >= _frameStartTick)
+        {
+            TouchImage(image);
+        }
+
+        image.JoinSharedUse(shared);
+    }
+
+    /// <summary>The image's uses are its own again.</summary>
+    internal void LeaveSharedUse(MetalCachedImage image, MetalImageSharedUse shared)
+    {
+        using var held = _lock.Hold();
+        image.LeaveSharedUse(shared);
+    }
+
     /// <summary><see cref="TryReacquireTextureView"/> for a caller that already holds the lock (<see cref="HoldForReacquire"/>).</summary>
     /// <param name="deferredApart">The caller has seen that no waiting attachment is one of the stamp's images
     /// (<see cref="DefersRefreshOfAny"/>).</param>

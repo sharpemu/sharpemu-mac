@@ -72,6 +72,27 @@ public sealed partial class BindlessHeapSceneTests
         }
     }
 
+    // Every texture a view names is in use by each submission that reads the view, also when the pass looks at none of them:
+    // one the cache drops is kept until that submission is done.
+    [Fact]
+    public void EveryTextureOfAViewIsInUseByTheSubmissionThatReadsIt()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var heap = HeldLowRecords(rig, oneCompare: true);
+        var partial = rig.Host.HeapPartial;
+        for (var pass = 0; pass < 4; pass++)
+        {
+            var serial = rig.Host.SubmissionSerial;
+            AssertPass(rig, heap, LowKeys, key => Expected(key), $"pass {pass}");
+            var (images, oldest) = rig.Host.HeapUsesForTest;
+            Assert.Equal(4, images);
+            Assert.True(oldest >= serial, $"pass {pass}: used by {oldest}, not by {serial}");
+        }
+
+        Assert.True(rig.Host.HeapPartial > partial);
+    }
+
     // A held record and one no shader has read yet are written, by the CPU before a submission and by the stream inside
     // one: each is read by the next dispatch, whether one compare looks for them or two.
     [Theory]
