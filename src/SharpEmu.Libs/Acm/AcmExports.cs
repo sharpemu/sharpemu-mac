@@ -374,11 +374,7 @@ public static class AcmExports
     {
         if (ForwardFft)
         {
-            var result = RunForwardFft(ctx);
-            if (result != OrbisGen2Result.ORBIS_GEN2_OK)
-            {
-                return ctx.SetReturn(result);
-            }
+            RunForwardFft(ctx);
         }
 
         return AdvanceBatchInfo(ctx, 256);
@@ -390,13 +386,15 @@ public static class AcmExports
     /// stack: output pointers, then a flag. The title passes 2N points for blocks that lie N samples apart, asks for N
     /// bins of output and hands them to the reverb as they are, so a block is N samples, zero-padded, and the output is
     /// the reverb's own: N bins, unscaled, e^(-i) (<see cref="AcmConvolution.ForwardBlock"/>). The flag is 1 there;
-    /// another flag or an input that is not single precision has a meaning nobody has seen, and is refused.
+    /// another flag or an input that is not single precision has a meaning nobody has seen, and is refused. The call
+    /// succeeds and takes its packet either way (see the note at the batch exports), and also when a block lies in memory
+    /// that is not there: the other blocks run, and what was left out is said and counted.
     /// </summary>
     /// <remarks>
     /// It runs in the call: the title starts the batch right after, its input is ready, and there are only a few blocks,
     /// once for each impulse response loaded.
     /// </remarks>
-    private static OrbisGen2Result RunForwardFft(CpuContext ctx)
+    private static void RunForwardFft(CpuContext ctx)
     {
         var points = unchecked((uint)ctx[CpuRegister.Rsi]);
         var blocks = unchecked((uint)ctx[CpuRegister.Rdx]);
@@ -409,7 +407,7 @@ public static class AcmExports
             inputFormat != AcmConvolution.FormatFloat || !AcmConvolution.IsSupportedFormat(outputFormat) || flag != 1)
         {
             ReportFftRefused(points, blocks, inputFormat, outputFormat, flag);
-            return OrbisGen2Result.ORBIS_GEN2_OK;
+            return;
         }
 
         Span<ulong> pointers = stackalloc ulong[(int)blocks * 2];
@@ -417,10 +415,10 @@ public static class AcmExports
         var to = pointers[(int)blocks..];
         if (inputs == 0 || outputs == 0 ||
             !ctx.Memory.TryRead(inputs, MemoryMarshal.AsBytes(from)) ||
-            !ctx.Memory.TryRead(outputs, MemoryMarshal.AsBytes(to)) ||
-            from.Contains(0UL) || to.Contains(0UL))
+            !ctx.Memory.TryRead(outputs, MemoryMarshal.AsBytes(to)))
         {
-            return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+            ReportFftUnreachable("the pointers of its blocks", inputs, outputs, blocks);
+            return;
         }
 
         var n = (int)points / 2;
@@ -443,30 +441,32 @@ public static class AcmExports
         var real = ConvolutionScratch.Fit(ref scratch.Real, n).AsSpan(0, n);
         var imaginary = ConvolutionScratch.Fit(ref scratch.Imaginary, n).AsSpan(0, n);
         var spectrum = ConvolutionScratch.Fit(ref scratch.Impulse, spectrumBytes).AsSpan(0, spectrumBytes);
+        var transformed = 0;
         for (var block = 0; block < (int)blocks; block++)
         {
-            if (!ctx.Memory.TryRead(from[block], MemoryMarshal.AsBytes(samples)))
+            if (from[block] == 0 || to[block] == 0 || !ctx.Memory.TryRead(from[block], MemoryMarshal.AsBytes(samples)))
             {
-                return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+                ReportFftUnreachable($"block {block}", from[block], to[block], blocks);
+                continue;
             }
 
             AcmConvolution.ForwardBlock(samples, real, imaginary);
             AcmConvolution.WriteBins(real, imaginary, outputFormat, spectrum);
             if (!ctx.Memory.TryWrite(to[block], spectrum))
             {
-                return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+                ReportFftUnreachable($"block {block}", from[block], to[block], blocks);
+                continue;
             }
 
             AcmSpectrumCache.Shared.Rewritten(to[block], spectrumBytes);
+            transformed++;
         }
 
-        AcmReverbStats.TransformedFilter((int)blocks);
+        AcmReverbStats.TransformedFilter(transformed);
         if (TraceEnabled)
         {
             Trace($"fft points={points} blocks={blocks} output_format={outputFormat} input=0x{from[0]:X} output=0x{to[0]:X}");
         }
-
-        return OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
     // The job still succeeds, as it did when every FFT was left out (see the note at the batch exports), but the output
@@ -479,6 +479,20 @@ public static class AcmExports
             Console.Error.WriteLine(
                 $"[LOADER][WARN] acm.fft: a form that is not known was not run: points={points} blocks={blocks} " +
                 $"input_format={inputFormat} output_format={outputFormat} flag={flag}; its output is left as it was.");
+        }
+    }
+
+    private static int _unreachableFftReports;
+
+    // Counted with the forms that are not known (fft_refused in acm.reverb_stats).
+    private static void ReportFftUnreachable(string what, ulong input, ulong output, uint blocks)
+    {
+        AcmReverbStats.RefusedTransform();
+        if (Interlocked.Increment(ref _unreachableFftReports) <= 16)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] acm.fft: {what} of {blocks} cannot be read or written: input=0x{input:X} output=0x{output:X}; " +
+                "its output is left as it was.");
         }
     }
 

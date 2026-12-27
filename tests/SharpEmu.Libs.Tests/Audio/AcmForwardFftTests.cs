@@ -36,6 +36,9 @@ public sealed class AcmForwardFftTests : IDisposable
         public uint Flag { get; set; } = 1;
         public ulong Built { get; private set; }
 
+        // Another address for the table of input pointers than the one that holds them.
+        public ulong? InputTable { get; set; }
+
         public int Run()
         {
             var info = memory.Allocate(24);
@@ -58,7 +61,7 @@ public sealed class AcmForwardFftTests : IDisposable
             ctx[CpuRegister.Rsi] = Points;
             ctx[CpuRegister.Rdx] = (ulong)inputs.Length;
             ctx[CpuRegister.Rcx] = InputFormat;
-            ctx[CpuRegister.R8] = from;
+            ctx[CpuRegister.R8] = InputTable ?? from;
             ctx[CpuRegister.R9] = OutputFormat;
             ctx[CpuRegister.Rsp] = stack;
             var result = AcmExports.AcmFft(ctx);
@@ -145,16 +148,46 @@ public sealed class AcmForwardFftTests : IDisposable
         Assert.Equal(refused + 1, AcmReverbStats.RefusedTransforms);
     }
 
+    /// <summary>
+    /// A block without memory is left out and counted; the call still succeeds and takes its packet, as titles stop on a
+    /// submission that fails, and the blocks around it are transformed.
+    /// </summary>
+    [Theory]
+    [InlineData(0UL, false)]
+    [InlineData(0x10UL, false)]
+    [InlineData(0UL, true)]
+    [InlineData(0x10UL, true)]
+    public void ABlockThatCannotBeReadOrWrittenIsLeftOutAndCounted(ulong missing, bool isOutput)
+    {
+        var memory = new AcmArrayMemory(0x2_0000_0000, 0x10000);
+        var samples = memory.Allocate(0x400);
+        MemoryMarshal.AsBytes(Noise(2, 0x100).AsSpan()).CopyTo(Range(memory, samples, 0x400));
+        ulong[] spectra = [memory.Allocate(0x800), memory.Allocate(0x800), memory.Allocate(0x800)];
+        ulong[] inputs = [samples, isOutput ? samples : missing, samples];
+        ulong[] outputs = [spectra[0], isOutput ? missing : spectra[1], spectra[2]];
+        var refused = AcmReverbStats.RefusedTransforms;
+
+        var call = new FftCall(memory, 512, inputs, AcmConvolution.FormatFloat, outputs);
+        Assert.Equal(0, call.Run());
+        Assert.Equal(256UL, call.Built);
+        Assert.Equal(refused + 1, AcmReverbStats.RefusedTransforms);
+        Assert.NotEqual(-1, Range(memory, spectra[0], 0x800).IndexOfAnyExcept((byte)0));
+        Assert.Equal(-1, Range(memory, spectra[1], 0x800).IndexOfAnyExcept((byte)0));
+        Assert.True(Range(memory, spectra[0], 0x800).SequenceEqual(Range(memory, spectra[2], 0x800)));
+    }
+
+    /// <summary>The same for a call whose pointer tables are not there: nothing is written.</summary>
     [Fact]
-    public void ABlockThatCannotBeReadOrWrittenIsAFault()
+    public void MissingBlockPointersAreCountedAndTheCallSucceeds()
     {
         var memory = new AcmArrayMemory(0x2_0000_0000, 0x10000);
         var samples = memory.Allocate(0x400);
         var spectrum = memory.Allocate(0x800);
-        const int Fault = (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
-        Assert.Equal(Fault, new FftCall(memory, 512, [0x10], AcmConvolution.FormatFloat, [spectrum]).Run());
-        Assert.Equal(Fault, new FftCall(memory, 512, [samples], AcmConvolution.FormatFloat, [0x10]).Run());
-        Assert.Equal(Fault, new FftCall(memory, 512, [0], AcmConvolution.FormatFloat, [spectrum]).Run());
+        var refused = AcmReverbStats.RefusedTransforms;
+        var call = new FftCall(memory, 512, [samples], AcmConvolution.FormatFloat, [spectrum]) { InputTable = 0 };
+        Assert.Equal(0, call.Run());
+        Assert.Equal(256UL, call.Built);
+        Assert.Equal(refused + 1, AcmReverbStats.RefusedTransforms);
     }
 
     /// <summary>
