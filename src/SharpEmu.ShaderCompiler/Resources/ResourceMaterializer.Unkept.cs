@@ -105,6 +105,7 @@ public static partial class ResourceMaterializer
         memos ??= (SpecializationMemoTable?)Interlocked.CompareExchange(ref plan.SpecializationMemos, new SpecializationMemoTable(), null) ??
             (SpecializationMemoTable)plan.SpecializationMemos!;
         var slot = (int)((uint)Interlocked.Increment(ref plan.NextSpecializationMemo) % SpecializationMemoEntries);
+        specialization = ShareWithEarlier(memos, slot, specialization, materialized.Images, materialized.Samplers, keyImages, keySamplers);
         Volatile.Write(ref memos.Entries[slot], new SpecializationMemo
         {
             Hash = hash,

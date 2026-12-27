@@ -111,6 +111,52 @@ public sealed class UnkeptMaterializationTests : IDisposable
         Assert.Equal((5, 2, 1), (Counter(report, "hits"), Counter(report, "misses"), Counter(report, "remembered")));
     }
 
+    // Draws of one program with other images of the same kind: a memo each, one specialization, and one array for equal words. The
+    // key words are the snapshot's own unless building changed them.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MemosOfOtherDescriptorsShareWhatIsEqual(bool unkept)
+    {
+        var plan = ImageAndBuffers();
+        ResourceSpecialization Draw(uint image, bool mirrored = false)
+        {
+            var words = Words();
+            words[0] += image;
+            // CLAMP_X MIRROR_ONCE_BORDER, which the shader does itself.
+            if (mirrored) words[8] |= 7;
+            if (unkept)
+            {
+                Unkept(plan, words);
+                return Unkept(plan, words).Specialization;
+            }
+
+            var snapshot = new ResourceSnapshot();
+            var specialization = new ResourceSpecialization();
+            Assert.True(ResourceMaterializer.MaterializeFast(plan, Inputs(words), ref snapshot, ref specialization, out var failure), $"{failure}");
+            Assert.Equal(words[0], snapshot.Images[0][0]);
+            return specialization;
+        }
+
+        var first = Draw(0);
+        Assert.Same(first, Draw(0x100));
+        var other = Draw(0x200, mirrored: true);
+        Assert.NotEqual(first, other);
+        Assert.Same(first, Draw(0x300));
+
+        var entries = (Array)plan.SpecializationMemos!.GetType().GetField("Entries")!.GetValue(plan.SpecializationMemos)!;
+        var memos = entries.Cast<object?>().Where(static memo => memo is not null).ToArray();
+        Assert.Equal(4, memos.Length);
+        // The sampler is the same in the first two, and each of the others follows one with another.
+        Assert.Equal(3, memos.Select(static memo => ((uint[][])memo!.GetType().GetField("Samplers")!.GetValue(memo)!)[0]).Distinct(ReferenceEqualityComparer.Instance).Count());
+        foreach (var memo in memos)
+        {
+            uint[][] Field(string name) => (uint[][])memo!.GetType().GetField(name)!.GetValue(memo)!;
+            Assert.Same(Field("Images")[0], Field("KeyImages")[0]);
+            Assert.Same(Field("Samplers")[0], Field("KeySamplers")[0]);
+        }
+    }
+
     // Every word the specialization can depend on, changed after the memo exists: not taken for the draw that differs. Buffer
     // words: the stride and swizzle half of word 1 and all of word 3; image: any word, the mip statistics bits of words 5 and 6
     // too (the full path hands out the draw's own words); sampler: any word.

@@ -343,6 +343,43 @@ public static partial class ResourceMaterializer
 
     private const int SpecializationMemoEntries = 64;
 
+    // A program's memos differ in one or two of the descriptors their images have, and seldom in what those specialize. So a new one
+    // takes over what is equal: the specialization of one of the last few, which also spares its users the compare, and the words of
+    // the last one. Neither is ever written once a memo holds it: a hit hands both out. An open-world title's 9,300 memos held
+    // half a million arrays of eight words.
+    private const int SpecializationsCompared = 8;
+
+    private static ResourceSpecialization ShareWithEarlier(SpecializationMemoTable memos, int slot, ResourceSpecialization built,
+        uint[][] images, uint[][] samplers, uint[][] keyImages, uint[][] keySamplers)
+    {
+        if (EarlierMemo(memos, slot, 1) is { } last)
+        {
+            ShareWords(images, last.Images);
+            ShareWords(samplers, last.Samplers);
+        }
+
+        // The key was copied because building may clear a descriptor. What it left alone is the same.
+        ShareWords(keyImages, images);
+        ShareWords(keySamplers, samplers);
+        for (var back = 1; back <= SpecializationsCompared && EarlierMemo(memos, slot, back) is { } earlier; back++)
+        {
+            if (earlier.Specialization.Equals(built)) return earlier.Specialization;
+        }
+
+        return built;
+    }
+
+    private static SpecializationMemo? EarlierMemo(SpecializationMemoTable memos, int slot, int back) =>
+        Volatile.Read(ref memos.Entries[(slot + SpecializationMemoEntries - back) % SpecializationMemoEntries]);
+
+    private static void ShareWords(uint[][] words, uint[][] earlier)
+    {
+        for (var index = 0; index < Math.Min(words.Length, earlier.Length); index++)
+        {
+            if (words[index].AsSpan().SequenceEqual(earlier[index])) words[index] = earlier[index];
+        }
+    }
+
     private static ulong MixKey(ulong hash, uint word) => (hash ^ word) * 0x100000001B3UL;
 
     // The key words as MatchesOutput and MatchesMemo compare them: of each buffer the stride and the last word, of
@@ -1803,6 +1840,7 @@ public static partial class ResourceMaterializer
                 (SpecializationMemoTable)plan.SpecializationMemos!;
             var hash = SpecializationKeyHash(keyImages, keySamplers, keyBuffers);
             var slot = (int)((uint)Interlocked.Increment(ref plan.NextSpecializationMemo) % SpecializationMemoEntries);
+            nextSpecialization = ShareWithEarlier(memos, slot, nextSpecialization, nextSnapshot.Images, nextSnapshot.Samplers, keyImages, keySamplers);
             Volatile.Write(ref memos.Entries[slot], new SpecializationMemo
             {
                 Hash = hash,
