@@ -111,19 +111,53 @@ public sealed partial class KeptStageInputsTests
         Assert.Contains(programs.PixelInput.Stage.Resources.Buffers, words => words[0] == unchecked((uint)(StreamBase + 0x900)));
     }
 
-    // A key that comes back is still resolved in full and kept in the memo, which then answers it.
+    // A key that comes back is answered from the shape once more and kept in the memo, which then answers it, and misses once
+    // a word changes.
     [Fact]
-    public void ResolveShape_LeavesAKeySeenBeforeToTheMemo()
+    public void ResolveShape_KeepsTheAnswerForAKeySeenBeforeInTheMemo()
     {
         var cache = ShapeCache();
         ShapeDraw(cache, 0, 0);
         ShapeDraw(cache, 1, 1);
         Assert.Contains("taken=1,", Shapes());
         var kept = ShapeDraw(cache, 1, 1);
-        Assert.Equal(ShaderPipelineCache.ResolvePath.DrawFull, ShaderPipelineCache.t_resolvePath);
+        Assert.Equal(ShaderPipelineCache.ResolvePath.DrawShaped, ShaderPipelineCache.t_resolvePath);
+        Assert.Contains("taken=1,", Shapes());
         Assert.Same(kept, ShapeDraw(cache, 1, 1));
+        Assert.Equal(ShaderPipelineCache.ResolvePath.DrawHit, ShaderPipelineCache.t_resolvePath);
         Assert.Contains("taken=0,", Shapes());
-        Assert.Contains("hits=1,", Report());
+        var report = Report();
+        Assert.Contains("hits=1,", report);
+        Assert.Contains("verify_checked=3,", report);
+
+        _guest.WriteWords(ShapeDescriptor(1), PipelineTestGuest.BufferDescriptor(StreamBase + 0x900, 16, 4, Format32x4Float));
+        var changed = Programs(cache, pixelActive: true);
+        Assert.NotSame(kept, changed);
+        Assert.Contains(changed.VertexInput.Stage.Resources.Buffers, words => words[0] == unchecked((uint)(StreamBase + 0x900)));
+        Assert.Contains("words=1", Report());
+    }
+
+    // The first of a key's draws had no shape to take: the full resolution of the second is kept as both.
+    [Fact]
+    public void ResolveShape_IsKeptFromAResolutionTheMemoKeepsAsWell()
+    {
+        var saved = LiveSwitches.ResolveShapes.Value;
+        try
+        {
+            var cache = ShapeCache();
+            LiveSwitches.ResolveShapes.SetNow(0);
+            ShapeDraw(cache, 0, 0);
+            LiveSwitches.ResolveShapes.SetNow(1);
+            var kept = ShapeDraw(cache, 0, 0);
+            Assert.Contains("taken=0,kept=1,", Shapes());
+            Assert.Same(kept, ShapeDraw(cache, 0, 0));
+            ShapeDraw(cache, 1, 1);
+            Assert.Contains("taken=1,kept=0,", Shapes());
+        }
+        finally
+        {
+            LiveSwitches.ResolveShapes.SetNow(saved);
+        }
     }
 
     // Other registers are another shape: each input is in the half of the key before the user data
@@ -424,6 +458,7 @@ public sealed partial class KeptStageInputsTests
         shapes.Store(7, again);
         Assert.Same(again, shapes.Find(7, [1, 2])!.With([], 1));
         Assert.Same(variants[3], shapes.Find(7, [1, 2])!.With([], 2));
+        Assert.Null(shapes.Find(7, [1, 2])!.With([9], 2));
 
         // Past the most kept, the one kept longest ago goes.
         for (var mask = 100u; mask < 100 + GraphicsResolveShapes.MaxVariants - 1; mask++)

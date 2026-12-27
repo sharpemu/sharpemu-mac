@@ -207,6 +207,23 @@ public sealed partial class KeptStageInputsTests
         Assert.Equal(failed, VerifyFailedCount());
     }
 
+    // Kept in the memo by its key's second draw, a shaped answer is held to the words its tables had.
+    [Fact]
+    public void ResolveShape_KeptInTheMemoMissesOnceATableChanges()
+    {
+        var cache = TableShapeCache();
+        TableDraw(cache, AttributeTable, BufferTable, 0);
+        TableDraw(cache, AttributeTable, BufferTable, 1);
+        var kept = TableDraw(cache, AttributeTable, BufferTable, 1);
+        Assert.Contains("taken=2,", Shapes());
+        Assert.Same(kept, TableDraw(cache, AttributeTable, BufferTable, 1));
+        AssertVerified(3);
+        WriteStream(AttributeTable, BufferTable, 4, records: 5);
+        AssertStream(TableDraw(cache, AttributeTable, BufferTable, 1), 4, records: 5);
+        Assert.Contains("tables=1", Report());
+        AssertStream(kept, 0);
+    }
+
     // A tables' draw takes the shared tier once in each shard, for the shape.
     [Fact]
     public void ResolveShape_ReadsVertexTablesOffTheSharedTierWithTwoShards()

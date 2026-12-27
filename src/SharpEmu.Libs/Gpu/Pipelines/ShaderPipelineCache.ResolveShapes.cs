@@ -204,28 +204,45 @@ internal sealed partial class ShaderPipelineCache
     private GraphicsPrograms VerifyResolveShape(GraphicsResolveMemo memo, in TakenShape source, GraphicsPrograms taken, RegisterBanks banks,
         ReadOnlySpan<ColorComponentMap> targetExportMapping, in KeptGraphicsFlags flags)
     {
-        var shape = source.Shape;
-        var entry = new GraphicsResolveMemo.Entry
-        {
-            Key = [],
-            Hash = memo.Hash,
-            Programs = taken,
-            VertexShader = shape.VertexSource.Registered,
-            VertexAddress = shape.VertexSource.Address,
-            VertexHash = shape.VertexSource.Hash,
-            PixelShader = shape.PixelSource?.Registered,
-            PixelAddress = shape.PixelSource?.Address ?? 0,
-            PixelHash = shape.PixelSource?.Hash ?? 0,
-            TableWords = source.Layout is null ? null : VertexInputResolver.TableWordsOf(shape.Tables!, source.Layout),
-            AttributeTable = source.AttributeTable,
-            BufferTable = source.BufferTable,
-            PixelSemanticCount = shape.PixelSemanticCount,
-            PixelCustomMask = shape.PixelCustomMask,
-            ContentEpoch = shape.ContentEpoch,
-            DeviceDataGeneration = shape.DeviceDataGeneration,
-            TablesGeneration = shape.TablesGeneration,
-        };
+        var entry = new GraphicsResolveMemo.Entry { Key = [], Hash = memo.Hash };
+        Describe(entry, source, taken);
         return VerifyResolveMemo(memo, entry, taken, GraphicsProgramsComparer.Fingerprint(taken), banks, targetExportMapping, flags);
+    }
+
+    // Keeps a shaped answer under the filled key, as StoreResolveMemo keeps a full resolution: what a hit re-checks is what the
+    // shape was taken by. Without the shared tier.
+    private static void KeepShaped(GraphicsResolveMemo memo, in TakenShape source, GraphicsPrograms programs)
+    {
+        if (programs.VertexInput.Stage.Resources.Origin is null || (source.Shape.PixelSource is not null && programs.PixelInput.Stage.Resources.Origin is null))
+        {
+            GraphicsResolveMemo.NoteUncacheable(ResolveMemoUncacheable.Origin);
+            return;
+        }
+
+        var entry = memo.Store();
+        Describe(entry, source, programs);
+        entry.Fingerprint = memo.Mode == ResolveMemoMode.Verify ? GraphicsProgramsComparer.Fingerprint(programs) : 0;
+    }
+
+    // What revalidates the programs a shape answered with (TryTakeResolveMemo).
+    private static void Describe(GraphicsResolveMemo.Entry entry, in TakenShape source, GraphicsPrograms programs)
+    {
+        var shape = source.Shape;
+        entry.Programs = programs;
+        entry.VertexShader = shape.VertexSource.Registered;
+        entry.VertexAddress = shape.VertexSource.Address;
+        entry.VertexHash = shape.VertexSource.Hash;
+        entry.PixelShader = shape.PixelSource?.Registered;
+        entry.PixelAddress = shape.PixelSource?.Address ?? 0;
+        entry.PixelHash = shape.PixelSource?.Hash ?? 0;
+        entry.TableWords = source.Layout is null ? null : VertexInputResolver.TableWordsOf(shape.Tables!, source.Layout);
+        entry.AttributeTable = source.AttributeTable;
+        entry.BufferTable = source.BufferTable;
+        entry.PixelSemanticCount = shape.PixelSemanticCount;
+        entry.PixelCustomMask = shape.PixelCustomMask;
+        entry.ContentEpoch = shape.ContentEpoch;
+        entry.DeviceDataGeneration = shape.DeviceDataGeneration;
+        entry.TablesGeneration = shape.TablesGeneration;
     }
 
     // Keeps what the full resolution just made (_lastShape) as the shape of the filled key's registers, when another draw
