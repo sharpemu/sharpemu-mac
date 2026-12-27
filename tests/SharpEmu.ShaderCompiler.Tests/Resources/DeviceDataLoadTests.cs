@@ -152,6 +152,53 @@ public sealed class DeviceDataLoadTests
         Assert.Equal(0, pendingProbes);
     }
 
+    // A table the GPU fills is seldom seen pending as a whole: one bind finds one word pending, a later one the next. Learned
+    // word by word, the program is planned and compiled once for each.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void APendingWord_BringsTheOtherWordsOfItsTableAndNoOthers(bool compiled)
+    {
+        const ulong OtherTable = 0x2000;
+        var hash = LearnedHash + 0x30 + (compiled ? 1u : 0u);
+        var program = Program(
+            ScalarLoad(0, 0, destination: 8, count: 4),
+            ScalarLoad(8, 0, destination: 16, immediateOffset: DataOffset),
+            ScalarLoad(16, 0, destination: 17, immediateOffset: DataOffset + 4),
+            ScalarLoad(24, 2, destination: 18, immediateOffset: DataOffset),
+            Vop1(32, "VMovB32", 4, Gen5Operand.Scalar(16)),
+            Vop1(36, "VMovB32", 5, Gen5Operand.Scalar(17)),
+            Vop1(40, "VMovB32", 6, Gen5Operand.Scalar(18)),
+            BufferStore(44, 8),
+            EndProgram(52));
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, hash, 0, 4, scalarDataOnDevice: false);
+        Assert.Equal(3, plan.DeviceDataSlots.Count);
+        Assert.True(plan.Memory.TryGetIndex(8, 0, out var pending));
+        Assert.True(plan.Memory.TryGetIndex(16, 0, out var beside));
+        Assert.True(plan.Memory.TryGetIndex(24, 0, out var elsewhere));
+        if (compiled)
+        {
+            plan.CompileEvaluatorNow();
+            Assert.NotNull(plan.CompiledTableTransaction);
+        }
+
+        var first = new TestWordMemory { Base = TableBase, Words = new uint[16] };
+        var second = new TestWordMemory { Base = OtherTable, Words = new uint[16] };
+        var inputs = new ResourceRuntimeInputs
+        {
+            UserData = [(uint)TableBase, 0, (uint)OtherTable, 0],
+            ReadMemory = (ulong address, out uint value) =>
+                address >= OtherTable ? second.Read(address, out value) : first.Read(address, out value),
+            DataWritePending = address => address == TableBase + DataOffset,
+        };
+        Assert.True(RuntimeValueEvaluator.EvaluateSources(plan, [], inputs, compiled ? plan.CleanFlatSlots : [], true, out _, out _));
+
+        Assert.True(DeviceDataLoads.Contains(hash, pending));
+        Assert.True(DeviceDataLoads.Contains(hash, beside));
+        Assert.False(DeviceDataLoads.Contains(hash, elsewhere));
+        Assert.Equal(2, DeviceDataLoads.CountFor(hash));
+    }
+
     [Fact]
     public void CompiledPaths_LearnNothingWhenNoDataWordIsPending()
     {

@@ -461,14 +461,35 @@ public sealed class RuntimeValueEvaluator : IEvaluatedValues
     internal ShaderResourcePlan Plan => _plan;
 
     // Before a data-only slot is read: when the GPU may still be writing its dword, the
-    // shader learns it as a device load. This read still waits, the next plan does not.
+    // shader learns it, and the slots beside it, as device loads. This read still waits, the
+    // next plan does not.
     private void LearnPendingDataSlot(int slot, int[] memoryIndices)
     {
-        if (TryTableReadAddress(slot, out var address) && _inputs.DataWritePending!(address))
+        if (!TryTableReadAddress(slot, out var address) || !_inputs.DataWritePending!(address) ||
+            _plan.TableReads[slot].Value.Operands is not [var table, ..])
         {
-            DeviceDataLoads.Learn(_plan.Hash, memoryIndices);
+            return;
         }
+
+        // The other words read through the same pointer come with it. The GPU writes such a table word by word and frame by
+        // frame, and learning only the pending one planned and compiled the program again for each: an open-world title's
+        // ray march of 3.6 million characters of MSL three times over, eight seconds and more each time.
+        var learned = new HashSet<int>(memoryIndices);
+        foreach (var (other, indices) in _plan.DeviceDataSlots)
+        {
+            if (_plan.TableReads[other].Value.Operands is [var otherTable, ..] && IsSamePointer(table, otherTable))
+            {
+                learned.UnionWith(indices);
+            }
+        }
+
+        DeviceDataLoads.Learn(_plan.Hash, [.. learned]);
     }
+
+    private static bool IsSamePointer(ScalarValue left, ScalarValue right) =>
+        ReferenceEquals(left, right) ||
+        (left.Kind == right.Kind && left.Operands is [var low, var high, ..] && right.Operands is [var otherLow, var otherHigh, ..] &&
+            ReferenceEquals(low, otherLow) && ReferenceEquals(high, otherHigh));
 
     // The guest address a table read (plan.TableReads[slot]) loads its dword from, evaluated with these inputs; false when
     // the read is not a plain memory load or its pointer cannot be evaluated.
