@@ -44,13 +44,14 @@ public sealed class AcmReverbBatchTests : IDisposable
     /// <summary>A reverb and the batch a title builds for it, in the reverb's memory.</summary>
     private sealed class Voice
     {
-        private const ulong CommandBytes = 0x2000;
-
+        private readonly ulong _commandBytes;
         private readonly ulong _infoPointer;
         private readonly ulong _handle;
         private readonly ulong _commands;
 
-        public Voice(int seed, uint context, int blockSize = 64, int partitions = 5, int channels = 1, int filters = 2)
+        public Voice(
+            int seed, uint context, int blockSize = 64, int partitions = 5, int channels = 1, int filters = 2,
+            ulong commandBytes = 0x2000, ulong? commands = null)
         {
             Job = new AcmReverbJob(
                 seed, blockSize, partitions, channels, AcmConvolution.FormatHalf,
@@ -60,7 +61,8 @@ public sealed class AcmReverbBatchTests : IDisposable
             Info = Job.Memory.Allocate(24);
             _infoPointer = Job.Memory.Allocate(8);
             _handle = Job.Memory.Allocate(8);
-            _commands = Job.Memory.Allocate((int)CommandBytes);
+            _commandBytes = commandBytes;
+            _commands = commands ?? Job.Memory.Allocate((int)commandBytes);
             Write(_infoPointer, Info);
             Rewind();
         }
@@ -77,7 +79,7 @@ public sealed class AcmReverbBatchTests : IDisposable
         {
             Write(Info, _commands);
             Write(Info + 8, built);
-            Write(Info + 16, CommandBytes);
+            Write(Info + 16, _commandBytes);
         }
 
         public int Add() => Job.Run(batchInfo: Info);
@@ -279,8 +281,8 @@ public sealed class AcmReverbBatchTests : IDisposable
         var full = new Voice(6, context);
         inCall.Job.NextInput();
         full.Job.NextInput();
-        inCall.Rewind(0x2000 - 512);
-        full.Rewind(0x2000 - 512);
+        inCall.Rewind(0x2000);
+        full.Rewind(0x2000);
         InCall(() => Assert.Equal(0, inCall.Add()));
         Assert.Equal(0, full.Add());
         Assert.Equal(inCall.Job.Memory.Storage, full.Job.Memory.Storage);
@@ -323,6 +325,129 @@ public sealed class AcmReverbBatchTests : IDisposable
         Assert.Equal(0, batched.Add());
         Assert.Equal(0, batched.Wait(batched.Start(infos: 0)));
         Assert.Equal(inCall.Job.Memory.Storage, batched.Job.Memory.Storage);
+    }
+
+    // A mono job's batch in a buffer of just its size, 776 bytes, as that title gives it: the job waits for its start,
+    // and the batches of two reverbs whose buffers lie 776 bytes apart do not take each other's place.
+    [Fact]
+    public void AJobInABufferOfJustItsSizeRunsWithItsBatch()
+    {
+        const ulong MonoBatchBytes = 776;
+        const ulong Commands = 0x7_0000_0000;
+        var context = CreateContext();
+        var inCall = new Voice[2];
+        var batched = new Voice[2];
+        for (var voice = 0; voice < 2; voice++)
+        {
+            var commands = Commands + ((ulong)voice * MonoBatchBytes);
+            inCall[voice] = new Voice(14 + voice, context, filters: 1, commandBytes: MonoBatchBytes, commands: commands);
+            batched[voice] = new Voice(14 + voice, context, filters: 1, commandBytes: MonoBatchBytes, commands: commands);
+            inCall[voice].Job.NextInput();
+            batched[voice].Job.NextInput();
+            InCall(() => Assert.Equal(0, inCall[voice].Add()));
+            Assert.Equal(MonoBatchBytes, inCall[voice].Built);
+            inCall[voice].Rewind();
+        }
+
+        for (var voice = 0; voice < 2; voice++)
+        {
+            var before = batched[voice].Snapshot();
+            Assert.Equal(0, batched[voice].Add());
+            Assert.Equal(MonoBatchBytes, batched[voice].Built);
+            batched[voice].Rewind();
+            Assert.Equal(before, batched[voice].Job.Memory.Storage);
+            batched[voice].Rewind(MonoBatchBytes);
+        }
+
+        for (var voice = 0; voice < 2; voice++)
+        {
+            Assert.Equal(0, batched[voice].Wait(batched[voice].Start(infos: 0)));
+            Assert.Equal(inCall[voice].Job.Memory.Storage, batched[voice].Job.Memory.Storage);
+        }
+    }
+
+    /// <summary>
+    /// What a mixer thread spends on its reverbs per block of 256 samples at 48 kHz, in real time (SHARPEMU_ACM_BENCH=1):
+    /// 24 mono reverbs, each waited for and started again once per block, with the jobs in the call and on their thread.
+    /// </summary>
+    [Fact]
+    public void Benchmark_ReportsMixerTimePerBlock()
+    {
+        if (Environment.GetEnvironmentVariable("SHARPEMU_ACM_BENCH") != "1")
+        {
+            return;
+        }
+
+        const int Voices = 24;
+        var context = CreateContext();
+        var voices = Enumerable.Range(1, Voices)
+            .Select(seed => new Voice(seed, context, 256, 386, filters: 1, commandBytes: 776)).ToArray();
+        foreach (var voice in voices)
+        {
+            voice.Job.Memory.XorCompare = true;
+        }
+
+        var handles = new uint[Voices];
+        var period = Stopwatch.Frequency * 256 / 48000;
+        foreach (var worker in new[] { 0, 1, 1, 0 })
+        {
+            LiveSwitches.AcmReverbThread.SetNow(worker);
+            var wall = new List<double>();
+            var process = Process.GetCurrentProcess();
+            var processCpu = TimeSpan.Zero;
+            var mixerCpu = 0L;
+            var next = Stopwatch.GetTimestamp();
+            var start = next;
+            const int WarmUp = 200;
+            for (var block = 0; block < WarmUp + 700; block++)
+            {
+                if (block == WarmUp)
+                {
+                    process.Refresh();
+                    processCpu = process.TotalProcessorTime;
+                    mixerCpu = AcmReverbStats.ThreadCpuNanoseconds();
+                    start = Stopwatch.GetTimestamp();
+                }
+
+                foreach (var voice in voices)
+                {
+                    voice.Job.NextInput();
+                }
+
+                var began = Stopwatch.GetTimestamp();
+                for (var index = 0; index < Voices; index++)
+                {
+                    if (handles[index] != 0)
+                    {
+                        Assert.Equal(0, voices[index].Wait(handles[index]));
+                    }
+
+                    Assert.Equal(0, voices[index].Add());
+                    handles[index] = voices[index].Start(infos: 0);
+                }
+
+                if (block >= WarmUp)
+                {
+                    wall.Add(Stopwatch.GetElapsedTime(began).TotalMilliseconds);
+                }
+
+                next = Math.Max(next + period, Stopwatch.GetTimestamp() - period);
+                var idle = next - Stopwatch.GetTimestamp();
+                if (idle > 0)
+                {
+                    Thread.Sleep(TimeSpan.FromSeconds(idle / (double)Stopwatch.Frequency));
+                }
+            }
+
+            var seconds = Stopwatch.GetElapsedTime(start).TotalSeconds;
+            process.Refresh();
+            wall.Sort();
+            _output.WriteLine(
+                $"thread={worker} mixer ms/block median={wall[wall.Count / 2]:F2} p99={wall[wall.Count * 99 / 100]:F2} " +
+                $"max={wall[^1]:F2} of 5.33; blocks/s={wall.Count / seconds:F0}; cpu ms/block (inputs included) " +
+                $"mixer={(AcmReverbStats.ThreadCpuNanoseconds() - mixerCpu) / 1e6 / wall.Count:F2} " +
+                $"process={(process.TotalProcessorTime - processCpu).TotalMilliseconds / wall.Count:F2}");
+        }
     }
 
     [Fact]
@@ -538,9 +663,9 @@ public sealed class AcmReverbBatchTests : IDisposable
         void Add(Voice voice)
         {
             voice.Job.NextInput();
-            voice.Rewind(0x2000 - 1536);
+            voice.Rewind(0x2000 - 1024);
             Assert.Equal(0, voice.Add());
-            Assert.Equal(0x2000UL - 512, voice.Built);
+            Assert.Equal(0x2000UL, voice.Built);
             var gains = MemoryMarshal.Cast<byte, float>(voice.Job.Memory.Storage.AsSpan());
             Assert.Equal(1, gains.Count(0.7f));
             gains[gains.IndexOf(0.7f)] = 0.3f;

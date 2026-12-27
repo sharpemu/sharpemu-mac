@@ -23,7 +23,10 @@ namespace SharpEmu.Libs.Acm;
 /// </summary>
 internal sealed class AcmReverbBatches
 {
-    /// <summary>The bytes a reverb job takes in its batch's command buffer.</summary>
+    /// <summary>
+    /// The most bytes a reverb job takes in its batch's command buffer. Its real size follows its channels, and a title
+    /// that knows it gives a mono job's batch a buffer of 776 bytes: a job at the end of a buffer takes what is left.
+    /// </summary>
     public const ulong PacketBytes = 1024;
 
     // Staged jobs no start call has named, and batches started but not finished. A title that goes past either keeps today's
@@ -54,7 +57,7 @@ internal sealed class AcmReverbBatches
         _queue = useWorker ? new BlockingCollection<Batch>(new ConcurrentQueue<Batch>()) : null;
     }
 
-    private sealed record StagedJob(ulong Packet, AcmReverbRequest Request);
+    private sealed record StagedJob(ulong Packet, ulong Bytes, AcmReverbRequest Request);
 
     internal sealed class Batch(uint handle, uint context, ICpuMemory memory, Generation generation, List<AcmReverbRequest> jobs)
     {
@@ -76,17 +79,18 @@ internal sealed class AcmReverbBatches
 
     /// <summary>
     /// Keeps a job until the batch that holds its packet starts. False when it has to run in the call: there is no packet to
-    /// find it by, or too many staged jobs were never started.
+    /// find it by, or too many staged jobs were never started. The packet's bytes end where its command buffer does, so a
+    /// batch in the memory right behind it is another one.
     /// </summary>
-    public bool TryStage(ulong packet, AcmReverbRequest request)
+    public bool TryStage(ulong packet, AcmReverbRequest request, ulong bytes = PacketBytes)
     {
         lock (_gate)
         {
             // A title that builds its batch again, or another one in the same memory, has overwritten the packets there.
-            _staged.RemoveAll(staged => staged.Packet < packet + PacketBytes && packet < staged.Packet + PacketBytes);
+            _staged.RemoveAll(staged => staged.Packet < packet + bytes && packet < staged.Packet + staged.Bytes);
             if (_staged.Count < MaxStaged)
             {
-                _staged.Add(new StagedJob(packet, request));
+                _staged.Add(new StagedJob(packet, bytes, request));
                 Volatile.Write(ref _stagedCount, _staged.Count);
                 return true;
             }

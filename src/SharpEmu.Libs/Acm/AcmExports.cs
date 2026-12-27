@@ -271,7 +271,7 @@ public static class AcmExports
     {
         if (LiveSwitches.AcmReverbThread.Value == 0 || !HostFloatingPointControl.IsSupported ||
             !TryReadBatchInfo(ctx, ctx[CpuRegister.Rdi], out var buffer, out var built, out var size) ||
-            built > size || size - built < AcmReverbBatches.PacketBytes)
+            built >= size)
         {
             // No packet a start call could name the job by: it runs here, after the ones before it whose memory it shares.
             return ConvReverbSharedInput(ctx, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null);
@@ -282,7 +282,8 @@ public static class AcmExports
         var result = request is null
             ? OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT
             : CheckReverb(ctx.Memory, request);
-        if (result == OrbisGen2Result.ORBIS_GEN2_OK && !ReverbBatches.TryStage(buffer + built, request!))
+        if (result == OrbisGen2Result.ORBIS_GEN2_OK &&
+            !ReverbBatches.TryStage(buffer + built, request!, Math.Min(AcmReverbBatches.PacketBytes, size - built)))
         {
             ReverbBatches.CompleteBefore(ctx, request!);
             result = RunReverb(ctx, request!, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null, CurrentReverbPaths);
