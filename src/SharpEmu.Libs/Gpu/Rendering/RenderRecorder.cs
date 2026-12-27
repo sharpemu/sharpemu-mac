@@ -658,7 +658,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         var skippedInPlace = SkippedDrawRepeatsTargets(record, in state);
-        if (record.Kind != ResolvedDrawKind.Draw && !skippedInPlace)
+        if (record.Kind != ResolvedDrawKind.Draw && !skippedInPlace && !SkipsWithoutTargets(record))
         {
             DropInPlace(InPlaceDrop.Kind);
         }
@@ -730,9 +730,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     // same pass still open, the image cache's binding epoch and image set unchanged, the same target registers), the
     // acquisition would find the same attachments and change nothing, as for a draw: the skipped record then acquires
     // nothing and keeps them. Not for a record that resets the bindings (the host forgets its attachments; a skipped
-    // tessellation hull resets them too), nor for any other kind, nor for a skipped record whose targets never
-    // resolved: it has nothing to repeat with (most carry no target version, and the one path that does, a draw with
-    // no framebuffer, resets the bindings), so it drops them as before.
+    // tessellation hull resets them too), nor for any other kind. A skipped record whose targets never resolved has
+    // nothing to repeat with; SkipsWithoutTargets says what it does to the kept ones.
     private bool SkippedDrawRepeatsTargets(ResolvedDraw record, in DrawState state)
     {
         if (!SkippedDrawKeepsTargets || record.Kind != ResolvedDrawKind.Skipped || record.ResetBindings || !record.TargetsResolved ||
@@ -744,6 +743,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         _skippedKept.Increment();
         return true;
     }
+
+    // A skipped record without resolved targets does nothing on the host but reset the draw's bindings, which every drawn
+    // record does too: the targets the previous draw kept are as good after it as before, and the next draw checks them
+    // against the draw scope, the image set and the target registers itself. An indirect draw whose record holds a zero
+    // count ends with such a record. An open-world title issues about 1,000 of them a frame in runs; each dropped the
+    // kept targets, so the next one of the run and the draw behind it acquired the same targets again.
+    private static bool SkipsWithoutTargets(ResolvedDraw record) =>
+        SkippedDrawKeepsTargets && record.Kind == ResolvedDrawKind.Skipped && !record.TargetsResolved && record.TessellationHull is null;
 
     private void SetDebugInformation(in DebugInformation debug) =>
         _host.SetDebugInformation(debug.Operation, debug.SubmitId, debug.Argument0, debug.Argument1, debug.Argument2, debug.Argument3, debug.Argument4);
