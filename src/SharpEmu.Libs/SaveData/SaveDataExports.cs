@@ -2362,7 +2362,7 @@ public static class SaveDataExports
             return ctx.SetReturn(OrbisSaveDataErrorParameter);
         }
 
-        if (!File.Exists(ResolveSaveDataMemoryPath(userId, slotId)))
+        if (!IsSaveDataMemoryReady(ResolveSaveDataMemoryPath(userId, slotId)))
         {
             return ctx.SetReturn(OrbisSaveDataErrorMemoryNotReady);
         }
@@ -2377,6 +2377,22 @@ public static class SaveDataExports
             ResolveConfiguredTitleId(),
             SaveDataStorage.MemorySlotName(slotId));
         return ctx.SetReturn(0);
+    }
+
+    // The memory is usable from the setup call of this session on. A file of an earlier session does not count: a title asks,
+    // is told "not ready", sets the memory up, and learns from that call how much an earlier session left.
+    private static bool IsSaveDataMemoryReady(string path)
+    {
+        var slotDir = SlotIdentity(Path.GetDirectoryName(path)!);
+        lock (_mountGate)
+        {
+            if (!_memorySlots.Contains(slotDir))
+            {
+                return false;
+            }
+        }
+
+        return File.Exists(path);
     }
 
     private static int TransferSaveDataMemoryDirect(CpuContext ctx, bool write)
@@ -2444,8 +2460,9 @@ public static class SaveDataExports
             var path = ResolveSaveDataMemoryPath(userId, slotId);
             using (var operation = BeginSlotOperation(Path.GetDirectoryName(path)!))
             {
-                if (!File.Exists(path))
+                if (!IsSaveDataMemoryReady(path))
                 {
+                    TraceSaveData($"{traceOp} user={userId} slot={slotId} not_ready");
                     return ctx.SetReturn(OrbisSaveDataErrorMemoryNotReady);
                 }
 
@@ -2487,7 +2504,8 @@ public static class SaveDataExports
                 }
 
                 TraceSaveData(
-                    $"{traceOp} user={userId} slot={slotId} entries={data.Count} param={paramAddress != 0} icon={iconAddress != 0}");
+                    $"{traceOp} user={userId} slot={slotId} entries={data.Count} param={paramAddress != 0} icon={iconAddress != 0}" +
+                    (data.Count > 0 ? $" first=0x{data[0].Offset:X}+0x{data[0].Size:X}" : string.Empty));
                 return ctx.SetReturn(0);
             }
         }
