@@ -430,15 +430,6 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
 
     public StoreSource LastStoreSource => _storeSource;
 
-    /// <summary>
-    /// The items queued so far, any thread: whatever the producer had seen when it queued one of them happened before this
-    /// read, and is in what the reader reads after it.
-    /// </summary>
-    public long QueuedPosition => Volatile.Read(ref _queuedPosition);
-
-    /// <summary>On the consumer thread: the queue position of the item it is running, or 0 between items.</summary>
-    public long RunningPosition => _executing is null ? 0 : _ranPosition + 1;
-
     /// <summary>The items queued and not run yet, in all and behind a position (for the reports).</summary>
     public (long All, long Behind) Queued(long position)
     {

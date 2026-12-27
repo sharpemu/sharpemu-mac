@@ -69,10 +69,8 @@ internal sealed partial class MetalRenderHost
 
         var rescan = scan.LastAttempt is { } previous && previous.Frame == frame;
         var found = false;
-        scan.Compared = default;
         for (var round = 0; round < HeapCompareRounds; round++)
         {
-            var begun = BeginHeapCompare(scan, region);
             if (!TryFindChangedRecords(scan, region, frame, first: round == 0 && !rescan))
             {
                 HeapComparesApart++;
@@ -81,7 +79,6 @@ internal sealed partial class MetalRenderHost
 
             if (_heapChangedRecords.Count == 0)
             {
-                scan.Compared = begun;
                 break;
             }
 
@@ -429,7 +426,7 @@ internal sealed partial class MetalRenderHost
     private string FormatHeapCompareCounters() => string.Create(System.Globalization.CultureInfo.InvariantCulture,
         $"compares={Interlocked.Exchange(ref HeapCompares, 0)} compares_changed={Interlocked.Exchange(ref HeapComparesChanged, 0)} " +
         $"compares_copied={Interlocked.Exchange(ref HeapComparesCopied, 0)} compares_apart={Interlocked.Exchange(ref HeapComparesApart, 0)} " +
-        $"compares_twice={Interlocked.Exchange(ref HeapComparesTwice, 0)} compares_covered={Interlocked.Exchange(ref HeapComparesCovered, 0)} " +
-        $"compares_uncovered_by_write={Interlocked.Exchange(ref HeapComparesUncoveredByWrite, 0)} resynced={Interlocked.Exchange(ref HeapEntriesResynced, 0)} " +
+        $"compares_twice={Interlocked.Exchange(ref HeapComparesTwice, 0)} " +
+        $"resynced={Interlocked.Exchange(ref HeapEntriesResynced, 0)} " +
         $"compare_missed_total={HeapCompareMissed}");
 }

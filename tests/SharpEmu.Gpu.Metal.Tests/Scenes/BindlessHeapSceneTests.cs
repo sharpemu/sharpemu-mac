@@ -99,7 +99,8 @@ public sealed partial class BindlessHeapSceneTests(ITestOutputHelper output) : S
         {
             Block = rig.Memory.Allocate(0x100),
             // Apart from everything else a scene writes, for one that counts the writes to the table's page.
-            Table = ownPage ? rig.Memory.Allocate(0x4000, 0x4000) : rig.Memory.Allocate((ulong)tableRecords * RecordBytes),
+            Table = ownPage ? rig.Memory.Allocate(((ulong)tableRecords * RecordBytes + 0x3FFF) & ~0x3FFFul, 0x4000)
+                : rig.Memory.Allocate((ulong)tableRecords * RecordBytes),
             Output = rig.Memory.Allocate(KeyOffset + Lanes * 4),
             Textures = new ulong[textures],
         };

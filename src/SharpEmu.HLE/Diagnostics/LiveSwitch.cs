@@ -331,10 +331,6 @@ public static class LiveSwitches
     // 0: none.
     public static readonly LiveSwitch HeapCompareThreads = Add(Count("SHARPEMU_METAL_V2_HEAP_COMPARE_THREADS", unset: 2, most: 4));
 
-    // A texture heap is not compared again for an order point of the stream that was queued before its last compare began
-    // (MetalRenderHost.HeapOrderPoints.cs).
-    public static readonly LiveSwitch HeapOrderPointsCovered = Add(Flag("SHARPEMU_METAL_V2_HEAP_ORDER_POINTS_COVERED"));
-
     // The record pages of a large texture heap are write-watched, and only written ones compared (MetalRenderHost.HeapWatch.cs).
     // Off unless it is named: SHARPEMU_PERF_VERIFY=1 arms no page, as before.
     public static readonly LiveSwitch HeapWatch = Add(new LiveSwitch("SHARPEMU_METAL_V2_HEAP_WATCH", LiveOwner.Worker, "0|1|verify",

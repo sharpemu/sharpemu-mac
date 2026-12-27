@@ -154,62 +154,6 @@ public sealed partial class BindlessHeapSceneTests
         }
     }
 
-    // Submissions that are all queued before the worker comes to the first: the compare the first one makes began after the
-    // guest's stores before every one of them, so the others make none, and each reads the records as the guest left them.
-    // A record written after that is ordered by a submission queued later, which compares again.
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void SubmissionsQueuedBeforeAHeapWasComparedShareThatCompare(bool covered)
-    {
-        const int submissions = 6;
-        using var rig = CreateRig();
-        if (rig is null) return;
-        rig.Host.HeapOrderPointsCoveredForTest = covered;
-        rig.Host.HeapCoveredMinBytes = 1;
-        var heap = HeldLowRecords(rig, oneCompare: true);
-        Assert.True(rig.Host.UsesCommandThread);
-        var views = Enumerable.Range(0, submissions).Select(_ => SharedTable(rig, heap)).ToArray();
-        var (compares, taken) = (rig.Host.HeapCompares, rig.Host.HeapComparesCovered);
-        WriteRecord(rig, heap, 1, 3);
-        foreach (var view in views)
-        {
-            rig.Enqueue(ReadLow(rig, view));
-        }
-
-        AwaitQueued(rig);
-        rig.Drain();
-        // The changed record has the first submission compare twice: once more after its texture was resolved.
-        Assert.Equal(covered ? 2 : submissions + 1, rig.Host.HeapCompares + rig.Host.HeapComparesChanged - compares);
-        Assert.Equal(covered ? submissions - 1 : 0, rig.Host.HeapComparesCovered - taken);
-        foreach (var view in views)
-        {
-            AssertLow(rig, view, key => Expected(key == 1 ? 3 : key));
-        }
-
-        WriteRecord(rig, heap, 2, 0);
-        AssertPass(rig, heap, LowKeys, key => Expected(key switch { 1 => 3, 2 => 0, _ => key }), "written after the compare");
-        // A frame ends between two of them: the first use in the next one compares, whatever the last compare stands for.
-        (compares, taken) = (rig.Host.HeapCompares, rig.Host.HeapComparesCovered);
-        rig.Enqueue(ReadLow(rig, views[0]));
-        rig.Enqueue(ReadLow(rig, views[1]));
-        AwaitQueued(rig);
-        var preparations = 0;
-        rig.Host.PreparationProbe = () =>
-        {
-            if (++preparations == 2)
-            {
-                rig.Host.NoteFlipForCompilingDraws();
-            }
-        };
-        rig.Drain();
-        rig.Host.PreparationProbe = null;
-        Assert.Equal(2, preparations);
-        Assert.Equal((2, 0), (rig.Host.HeapCompares - compares, rig.Host.HeapComparesCovered - taken));
-        Assert.Equal(0, rig.Host.HeapCompareMissed);
-        Assert.Empty(rig.Fatals);
-    }
-
     public enum Between
     {
         StreamWrite,
@@ -219,7 +163,8 @@ public sealed partial class BindlessHeapSceneTests
     }
 
     // Between two queued submissions the stream writes a record, the host copies one itself, or a dispatch stores over records,
-    // into a buffer or an image: the compare made before that does not stand for the later submission.
+    // into a buffer or an image. The records are watched, and each of these writers says so itself: the submission before the
+    // write compares nothing, the one behind it does.
     [Theory]
     [InlineData(Between.StreamWrite)]
     [InlineData(Between.HostCopy)]
@@ -235,14 +180,16 @@ public sealed partial class BindlessHeapSceneTests
         MetalLinearWindowView.Enabled = false;
         try
         {
-            rig.Host.HeapOrderPointsCoveredForTest = true;
-            var heap = HeldLowRecords(rig, oneCompare: true, records);
+            var heap = WatchedLowRecords(rig, records: records);
             Assert.True(rig.Host.UsesCommandThread);
             var (before, after) = (SharedTable(rig, heap), SharedTable(rig, heap));
             var address = heap.Table + 2 * RecordBytes;
             var words = Record(heap, texture: 0);
             var source = rig.Memory.Upload<uint>(words, 16);
-            var (refused, taken, changed) = (rig.Host.HeapComparesUncoveredByWrite, rig.Host.HeapComparesCovered, rig.Host.HeapRecordsChanged);
+            var (skips, whole, changed) = (rig.Host.HeapWatchSkips, rig.Host.HeapWatchWhole, rig.Host.HeapRecordsChanged);
+            // Compares that read records: the pages the watch named, or all of them while a GPU write may own some.
+            long Reads() => rig.Host.HeapWatchPartial + rig.Host.HeapComparesCopied + rig.Host.HeapComparesApart;
+            var reads = Reads();
             // A copy as parsed, which the host makes itself when nothing recorded writes the bytes.
             rig.Host.CommandProcessorWritesAtParse = write == Between.HostCopy;
             rig.Enqueue(ReadLow(rig, before));
@@ -267,12 +214,16 @@ public sealed partial class BindlessHeapSceneTests
             Assert.Equal(written ? 1 : 0, rig.Host.HeapRecordsChanged - changed);
             AssertLow(rig, before, key => Expected(key), except: written ? 2 : -1);
             AssertLow(rig, after, key => Expected(key), except: written ? 2 : -1);
-            Assert.Equal(write != Between.StreamWrite, rig.Host.HeapComparesUncoveredByWrite > refused);
-            // The submission whose shader stores through the heap is itself read under the first one's compare; the one behind
-            // the write never is.
-            Assert.Equal(write == Between.ShaderStore ? 1 : 0, rig.Host.HeapComparesCovered - taken);
+            Assert.True(Reads() > reads, "the submission behind the write compared nothing");
+            // One for the submission ahead of the write, and one for the submission whose shader stores over the records, which reads
+            // the heap itself before its store. When the write is in memory by the time of the compare behind it (that is up to
+            // the GPU), the watch names its page, and once the changed records were taken, answers the second look
+            // (HeapCompareRounds): one more.
+            var ahead = write == Between.ShaderStore ? 2 : 1;
+            Assert.InRange(rig.Host.HeapWatchSkips - skips, ahead, ahead + 1);
+            Assert.Equal(whole, rig.Host.HeapWatchWhole);
             AssertPass(rig, heap, LowKeys, key => Expected(key == 2 && written ? 0 : key), "once the GPU is done");
-            Assert.Equal(0, rig.Host.HeapCompareMissed);
+            Assert.Equal(0, rig.Host.HeapWatchMissed);
             Assert.Empty(rig.Fatals);
         }
         finally

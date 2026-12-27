@@ -15,13 +15,13 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 /// </summary>
 public sealed partial class BindlessHeapSceneTests
 {
-    private static Heap WatchedLowRecords(SceneRig rig, bool verify = false)
+    private static Heap WatchedLowRecords(SceneRig rig, bool verify = false, int records = 8)
     {
         rig.Host.HeapWatchEnabled = true;
         rig.Host.HeapWatchVerify = verify;
         rig.Host.HeapWatchMinBytes = 1;
         rig.Host.HeapWatchAfterCompares = 1;
-        var heap = HeldLowRecords(rig, oneCompare: true, ownPage: true);
+        var heap = HeldLowRecords(rig, oneCompare: true, records, ownPage: true);
         rig.Host.HeapOneCompareVerify = 0;
         // The compare that makes the watch, and one that has every page armed.
         AssertPass(rig, heap, LowKeys, key => Expected(key), "watched");

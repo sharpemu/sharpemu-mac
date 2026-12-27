@@ -112,7 +112,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // overdue coalesced commit goes out before its work.
     private void BeginSliceOnWorker(int queueId, ulong submissionId)
     {
-        NoteHeapOrderPoint();
+        NoteHeapMemoryChanged();
         NoteLabelStagedReadsSubmission();
         NativeOcclusionBeginQueue(queueId);
         NoteStreamSubmission(queueId, submissionId);
@@ -255,7 +255,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         EmitOrderedGlobalBarrier();
     }
 
-    private Action? _noteHeapOrderPoint;
+    private Action? _noteHeapMemoryChanged;
 
     // A label wait or rewind the guest CPU orders its stores against: heap records it wrote before are compared again at
     // the next draw that names their view.
@@ -263,7 +263,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     {
         if (OnCommandThread)
         {
-            PostOrderingToWorker(_noteHeapOrderPoint ??= NoteHeapOrderPoint);
+            PostOrderingToWorker(_noteHeapMemoryChanged ??= NoteHeapMemoryChanged);
             return;
         }
 
@@ -1536,8 +1536,6 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             {
                 throw Fatal($"An end-of-pipe atomic add cannot update guest memory: address=0x{address:X16}.");
             }
-
-            NoteHeapHostStore(address, address + sizeof(uint));
         }, () => _commandStream?.NotifyGuestMemoryWritten(address, sizeof(uint))),
             probeRange: (address, sizeof(uint))));
     }

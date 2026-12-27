@@ -45,10 +45,6 @@ internal sealed partial class MetalRenderHost
         // The page watch of the records, once they have stayed where they are for a while (MetalRenderHost.HeapWatch.cs).
         public MetalHeapRecordWatch.View? Watch;
         public int SettledCompares;
-        // The order points of the stream's queue the last compare of the whole view stands for, and the write log and the count
-        // of the host's stores it began with; the bytes whose stores are counted (MetalRenderHost.HeapOrderPoints.cs).
-        public (long Position, ulong Writes, long Stores) Compared;
-        public (ulong Start, ulong End) StoreRange;
         public readonly List<HeapWatchSuspect> Suspects = [];
     }
 
@@ -190,8 +186,6 @@ internal sealed partial class MetalRenderHost
         scan.EntriesSynced &= sameRecords && scan.Words.Length == bytes;
         if (!sameRecords)
         {
-            // The last compare was of the records at the old place, and the host's stores were counted there.
-            scan.Compared = default;
             scan.Words = records > 1 ? next.ToArray() : new byte[bytes];
         }
         else if (scan.Words.Length != bytes)
