@@ -107,6 +107,80 @@ public static class SaveDataStorage
     public static string IconPath(string slotDir) =>
         Path.Combine(slotDir, "sce_sys", "icon0.png");
 
+    // The game's searches skip names that start with "sce_", so it never sees these folders.
+    private static string UndoPath(string slotDir, string kind) =>
+        Path.Combine(Path.GetDirectoryName(slotDir)!, "sce_undo", kind, Path.GetFileName(slotDir));
+
+    /// <summary>Keeps the slot's present state, so that <see cref="Undo"/> can go back to it. Replaces an older one.</summary>
+    public static void KeepForUndo(string slotDir)
+    {
+        DropUndo(slotDir);
+        try
+        {
+            CopyDirectory(slotDir, UndoPath(slotDir, "before"));
+        }
+        catch
+        {
+            DropUndo(slotDir);
+            throw;
+        }
+    }
+
+    /// <summary>Puts the slot back to the state of the last <see cref="KeepForUndo"/>.</summary>
+    public static void Undo(string slotDir)
+    {
+        var before = UndoPath(slotDir, "before");
+        var discarded = UndoPath(slotDir, "discarded");
+        var present = Directory.Exists(slotDir);
+        if (present)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(discarded)!);
+            Directory.Move(slotDir, discarded);
+        }
+
+        try
+        {
+            Directory.Move(before, slotDir);
+        }
+        catch when (present)
+        {
+            Directory.Move(discarded, slotDir);
+            throw;
+        }
+
+        DropUndo(slotDir);
+    }
+
+    /// <summary>Forgets the state <see cref="KeepForUndo"/> kept: the slot stays as it is.</summary>
+    public static void DropUndo(string slotDir)
+    {
+        foreach (var kind in (ReadOnlySpan<string>)["before", "discarded"])
+        {
+            var path = UndoPath(slotDir, kind);
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+    }
+
+    // File.Copy clones on APFS, so a large save costs neither time nor space there.
+    private static void CopyDirectory(string source, string destination)
+    {
+        Directory.CreateDirectory(destination);
+        foreach (var file in Directory.EnumerateFiles(source))
+        {
+            File.Copy(file, Path.Combine(destination, Path.GetFileName(file)));
+        }
+
+        foreach (var directory in Directory.EnumerateDirectories(source))
+        {
+            CopyDirectory(directory, Path.Combine(destination, Path.GetFileName(directory)));
+        }
+
+        Directory.SetLastWriteTimeUtc(destination, Directory.GetLastWriteTimeUtc(source));
+    }
+
     /// <summary>
     /// Replaces characters that are invalid in a host path segment. Empty or
     /// all-invalid input collapses to "default" so a bad guest name can never

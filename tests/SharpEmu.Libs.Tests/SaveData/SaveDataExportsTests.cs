@@ -4,6 +4,7 @@
 using System.Buffers.Binary;
 using System.Text;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.SaveData;
 using Xunit;
 
@@ -49,6 +50,8 @@ public sealed class SaveDataExportsTests : IDisposable
     private const ulong BackupTitleId = Base + 0x1380;
     private const ulong BackupDirName = Base + 0x13C0;
     private const ulong GotSize = Base + 0x1400;
+    private const ulong StatPath = Base + 0x3000;
+    private const ulong StatResult = Base + 0x3200;
     private const ulong Unmapped = Base + 0x2_0000;
 
     private const int NotFound = unchecked((int)0x809F0008);
@@ -1044,6 +1047,203 @@ public sealed class SaveDataExportsTests : IDisposable
         Assert.Equal(0, SaveDataExports.SaveDataUmount2(Reg(rsi: secondMountPoint)));
 
         Assert.Equal(ResourceBusy, SaveDataExports.SaveDataDeleteTransactionResource(Reg(rdi: unchecked((uint)resource))));
+    }
+
+    private const uint UmountDiscard = 2;
+    private const uint MountCreateOrOpen = 1u << 5;
+    private const uint MountReadOnly = 1u;
+
+    private int PreparedMount(uint mountMode)
+    {
+        Assert.Equal(0, Mount(mountMode));
+        WriteAscii(MountPointStr, MountPoint);
+        var resource = SaveDataExports.SaveDataCreateTransactionResource(Reg());
+        Prepare(resource);
+        return resource;
+    }
+
+    private int Umount(uint mode) => SaveDataExports.SaveDataUmount2(Reg(rdi: mode, rsi: MountPointStr));
+
+    private void Commit(int resource)
+    {
+        Span<byte> commit = stackalloc byte[0x28];
+        commit.Clear();
+        BinaryPrimitives.WriteInt32LittleEndian(commit, resource);
+        Assert.True(_memory.TryWrite(CommitParam, commit));
+        Assert.Equal(0, SaveDataExports.SaveDataCommit(Reg(rdi: CommitParam)));
+    }
+
+    private void WriteSave(string name, string text)
+    {
+        var path = Path.Combine(SlotDir, name);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, text);
+    }
+
+    private string[] SaveFiles() => Directory.EnumerateFiles(SlotDir, "*", SearchOption.AllDirectories)
+        .Select(path => $"{Path.GetRelativePath(SlotDir, path).Replace('\\', '/')}={File.ReadAllText(path)}")
+        .Where(file => !file.StartsWith("sce_sys/", StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToArray();
+
+    private void AssertNothingKept() => Assert.Empty(
+        Directory.EnumerateFiles(Path.Combine(_root, TitleId), "*", SearchOption.AllDirectories)
+            .Where(path => path.Contains("sce_undo", StringComparison.Ordinal)));
+
+    // A game may create a save, write a file, discard it and look whether the file is really gone.
+    [Fact]
+    public void UmountWithDiscard_DropsTheFileWrittenToANewSave()
+    {
+        var resource = PreparedMount(MountCreateOrOpen);
+        WriteSave("CHECK00.dat", "probe");
+
+        Assert.Equal(0, Umount(UmountDiscard));
+
+        Assert.Equal(0, SaveDataExports.SaveDataDeleteTransactionResource(Reg(rdi: unchecked((uint)resource))));
+        Assert.Equal(0, Mount(MountReadOnly));
+        Assert.Empty(SaveFiles());
+        AssertNothingKept();
+    }
+
+    // The kernel answers a stat from its listing of the folder, which nothing but a guest file call renews.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DiscardedAndDeletedFiles_LeaveTheKernelsDirectoryListings(bool delete)
+    {
+        PreparedMount(MountCreateOrOpen);
+        WriteSave("CHECK00.dat", "probe");
+        WriteSave("folder/deep", "probe");
+        var file = Path.Combine(SlotDir, "CHECK00.dat");
+        var deep = Path.Combine(SlotDir, "folder", "deep");
+        Assert.Equal(HostDirectoryIndex.Verdict.File, HostDirectoryIndex.Describe(file).Verdict);
+        Assert.Equal(HostDirectoryIndex.Verdict.File, HostDirectoryIndex.Describe(deep).Verdict);
+
+        Assert.Equal(0, Umount(delete ? 0u : UmountDiscard));
+        if (delete)
+        {
+            WriteBackupParam(0, DirNamePtr);
+            Assert.Equal(0, SaveDataExports.SaveDataDelete(Reg(rdi: BackupParam)));
+        }
+
+        Assert.NotEqual(HostDirectoryIndex.Verdict.File, HostDirectoryIndex.Describe(file).Verdict);
+        Assert.NotEqual(HostDirectoryIndex.Verdict.File, HostDirectoryIndex.Describe(deep).Verdict);
+    }
+
+    // The sizes and stat answers given during the update must not outlive it.
+    [Fact]
+    public void UmountWithDiscard_AnswersStatAndSizeFromTheRestoredSave()
+    {
+        WriteSave("changed", "old");
+        WriteSave("deleted", "old");
+        PreparedMount(MountCreateOrOpen);
+        WriteSave("changed", "longer");
+        WriteSave("added", "new");
+        File.Delete(Path.Combine(SlotDir, "deleted"));
+        Assert.Equal(0, Stat("changed"));
+        Assert.Equal(0, Stat("added"));
+        Assert.NotEqual(0, Stat("deleted"));
+        Assert.True(KernelMemoryCompatExports.TryGetAprFileSize(Path.Combine(SlotDir, "changed"), out var size));
+        Assert.Equal(6u, size);
+
+        Assert.Equal(0, Umount(UmountDiscard));
+        Assert.Equal(0, Mount(MountReadOnly));
+
+        Assert.Equal(0, Stat("changed"));
+        Assert.NotEqual(0, Stat("added"));
+        Assert.Equal(0, Stat("deleted"));
+        Assert.True(KernelMemoryCompatExports.TryGetAprFileSize(Path.Combine(SlotDir, "changed"), out size));
+        Assert.Equal(3u, size);
+    }
+
+    private int Stat(string name)
+    {
+        WriteAscii(StatPath, $"{MountPoint}/{name}");
+        return KernelMemoryCompatExports.KernelStat(Reg(rdi: StatPath, rsi: StatResult));
+    }
+
+    [Theory]
+    [InlineData(MountReadOnly)]
+    [InlineData(MountCreateOrOpen)]
+    public void UmountWithDiscard_PutsBackWhatTheUpdateChangedAddedAndDeleted(uint mountMode)
+    {
+        WriteSave("changed", "old");
+        WriteSave("deleted", "old");
+        WriteSave("folder/deep", "old");
+        var time = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(Path.Combine(SlotDir, "changed"), time);
+        PreparedMount(mountMode);
+        WriteSave("changed", "new");
+        WriteSave("added", "new");
+        File.Delete(Path.Combine(SlotDir, "deleted"));
+        Directory.Delete(Path.Combine(SlotDir, "folder"), recursive: true);
+
+        Assert.Equal(0, Umount(UmountDiscard));
+
+        Assert.Equal(["changed=old", "deleted=old", "folder/deep=old"], SaveFiles());
+        Assert.Equal(time, File.GetLastWriteTimeUtc(Path.Combine(SlotDir, "changed")));
+        AssertNothingKept();
+    }
+
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(1u)]
+    [InlineData(0x10000u)]
+    public void UmountWithoutDiscard_KeepsTheUpdate(uint mode)
+    {
+        WriteSave("changed", "old");
+        PreparedMount(MountCreateOrOpen);
+        WriteSave("changed", "new");
+
+        Assert.Equal(0, Umount(mode));
+
+        Assert.Equal(["changed=new"], SaveFiles());
+        AssertNothingKept();
+    }
+
+    [Fact]
+    public void UmountWithDiscard_KeepsWhatWasCommitted()
+    {
+        WriteSave("changed", "old");
+        var resource = PreparedMount(MountCreateOrOpen);
+        WriteSave("changed", "committed");
+        Commit(resource);
+        AssertNothingKept();
+        Prepare(resource);
+        WriteSave("changed", "given up");
+
+        Assert.Equal(0, Umount(UmountDiscard));
+
+        Assert.Equal(["changed=committed"], SaveFiles());
+    }
+
+    [Fact]
+    public void Commit_OfOneOfTwoUpdates_StillLetsTheOtherBeDiscarded()
+    {
+        WriteSave("changed", "old");
+        var first = PreparedMount(MountCreateOrOpen);
+        Prepare(SaveDataExports.SaveDataCreateTransactionResource(Reg()));
+        WriteSave("changed", "new");
+        Commit(first);
+
+        Assert.Equal(0, Umount(UmountDiscard));
+
+        Assert.Equal(["changed=old"], SaveFiles());
+    }
+
+    // A run that ends inside an update leaves its copy behind. It belongs to that run, not to the next update.
+    [Fact]
+    public void UmountWithDiscard_DoesNotBringBackTheCopyOfAnEarlierRun()
+    {
+        WriteSave("changed", "old");
+        PreparedMount(MountCreateOrOpen);
+        WriteSave("changed", "left by a crash");
+        SaveDataExports.ConfigureApplicationInfo(TitleId);
+
+        PreparedMount(MountCreateOrOpen);
+        WriteSave("changed", "new");
+        Assert.Equal(0, Umount(UmountDiscard));
+
+        Assert.Equal(["changed=left by a crash"], SaveFiles());
+        AssertNothingKept();
     }
 
     // Create, mount, prepare, unmount, delete is one save. A game that saves often must not run out of resources.

@@ -217,6 +217,24 @@ internal static partial class HostDirectoryIndex
         }
     }
 
+    /// <summary>
+    /// <see cref="Invalidate"/> for a directory that was deleted or exchanged as a whole: drops the listings of
+    /// everything below it too.
+    /// </summary>
+    internal static void InvalidateTree(string hostDirectory)
+    {
+        Invalidate(hostDirectory);
+        var prefix = hostDirectory + Path.DirectorySeparatorChar;
+        foreach (var (directory, _) in _directories)
+        {
+            if (directory.StartsWith(prefix, HostFsPath.Comparison) &&
+                _directories.TryRemove(directory, out var removed))
+            {
+                Interlocked.Add(ref _indexedEntries, -removed.Ordinal.Count);
+            }
+        }
+    }
+
     private static int _warmStarted;
 
     /// <summary>

@@ -9397,6 +9397,32 @@ public static partial class KernelMemoryCompatExports
         HostDirectoryIndex.Invalidate(hostPath);
     }
 
+    /// <summary>
+    /// Forgets what is known about a host directory and everything below it, for a directory that SharpEmu itself
+    /// deleted or exchanged. A guest call that changes one file forgets that file on its own.
+    /// </summary>
+    internal static void ForgetHostTree(string hostDirectory)
+    {
+        hostDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(hostDirectory));
+        ForgetTree(_aprFileSizeCache, hostDirectory);
+        ForgetTree(_aprMissingImagePaths, hostDirectory);
+        ForgetTree(_verifiedMountComponents, hostDirectory);
+        HostDirectoryIndex.InvalidateTree(hostDirectory);
+    }
+
+    private static void ForgetTree<T>(ConcurrentDictionary<string, T> cache, string hostDirectory)
+    {
+        var prefix = hostDirectory + Path.DirectorySeparatorChar;
+        cache.TryRemove(hostDirectory, out _);
+        foreach (var (path, _) in cache)
+        {
+            if (path.StartsWith(prefix, HostFsPath.Comparison))
+            {
+                cache.TryRemove(path, out _);
+            }
+        }
+    }
+
     private static string PreviewIoBytes(byte[] buffer, int count, int maxBytes)
     {
         if (count <= 0)
