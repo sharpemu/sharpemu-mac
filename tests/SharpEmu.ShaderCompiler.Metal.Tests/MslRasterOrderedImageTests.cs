@@ -37,6 +37,20 @@ public sealed class MslRasterOrderedImageTests
         Assert.Contains(RasterOrder, Compile(ShaderStage.Pixel, PixelAddress));
     }
 
+    // A long program: more compares narrow EXEC than the analysis follows lanes for, behind an address set once at the top.
+    [Fact]
+    public void AnOwnPixelReadModifyWriteBehindManyComparesIsRasterOrdered()
+    {
+        var compares = Enumerable.Range(0, 40).SelectMany(static compare => new Gen5ShaderInstruction[]
+        {
+            new(0, Gen5ShaderEncoding.Vopc, "VCmpGtF32", [0u], [Gen5Operand.Source(128), Gen5Operand.Vector((uint)(2 + (compare % 2)))], [], null),
+            new(0, Gen5ShaderEncoding.Sop1, "SAndSaveexecB64", [0u], [Gen5Operand.Scalar(106)], [Gen5Operand.Scalar(40)], null),
+            new(0, Gen5ShaderEncoding.Sop1, "SMovB64", [0u], [Gen5Operand.Scalar(40)], [Gen5Operand.Scalar(126)], null),
+        });
+
+        Assert.Contains(RasterOrder, Compile(ShaderStage.Pixel, [.. PixelAddress, .. compares]));
+    }
+
     [Fact]
     public void AnAddressThatIsNotThePixelIsNotRasterOrdered()
     {

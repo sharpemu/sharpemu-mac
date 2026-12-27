@@ -315,6 +315,113 @@ public sealed class Gen5OwnPixelImageAnalysisTests
         Assert.Equal([false], Analyze());
     }
 
+    // More compares that narrow EXEC than the analysis keeps lanes for: it gives up on them.
+    private void ManyCompares()
+    {
+        for (var compare = 0u; compare < 40; compare++)
+        {
+            Add(Vopc(0, "VCmpGtF32", Operand(0), 7 + (compare % 3)));
+            Add(Sop1(0, "SAndSaveexecB64", 20, Gen5Operand.Scalar(Vcc)));
+            Add(Sop1(0, "SMovB64", Exec, Gen5Operand.Scalar(20)));
+        }
+    }
+
+    [Fact]
+    public void ManyComparesKeepAnAddressSetOnceAtTheTopOwnPixel()
+    {
+        PixelOf();
+        ManyCompares();
+        Add(Sop1(0, "SAndSaveexecB64", 22, Gen5Operand.Scalar(Vcc)));
+        ReadModifyWrite(FirstImage);
+
+        Assert.Equal([true, true], Analyze());
+    }
+
+    [Fact]
+    public void AComparingLoopThatLeavesTheAddressAloneKeepsItOwnPixel()
+    {
+        PixelOf();
+        var loop = _pc;
+        Add(Vopc(0, "VCmpGtF32", Operand(0), 7));
+        Add(Sop1(0, "SAndSaveexecB64", 20, Gen5Operand.Scalar(Vcc)));
+        Add(MoveVector(0, 5, 7));
+        ReadModifyWrite(FirstImage);
+        Add(Sop2(0, "SOrB64", Exec, Gen5Operand.Scalar(Exec), Gen5Operand.Scalar(20)));
+        BranchTo("SCbranchScc1", loop);
+        Add(Image(0, "ImageStore", SecondImage, vectorAddress: 2));
+
+        Assert.Equal([true, true, true], Analyze());
+    }
+
+    // Any later write of the address, wherever it stands, ends what the registers hold for good.
+    [Theory]
+    [InlineData("before")]
+    [InlineData("after")]
+    [InlineData("load")]
+    [InlineData("relative")]
+    [InlineData("quad")]
+    public void ALaterWriteOfTheAddressBehindManyComparesIsNotOwnPixel(string form)
+    {
+        PixelOf();
+        ManyCompares();
+        switch (form)
+        {
+            case "before":
+                Add(MoveVector(0, 3, 7));
+                ReadModifyWrite(FirstImage);
+                break;
+            case "after":
+                ReadModifyWrite(FirstImage);
+                Add(MoveVector(0, 3, 7));
+                break;
+            case "load":
+                // The load's result is the address of the store.
+                var load = Image(0, "ImageLoad", FirstImage, vectorAddress: 2);
+                Add(load with { Control = (Gen5ImageControl)load.Control! with { VectorData = 2 } });
+                Add(Image(0, "ImageStore", FirstImage, vectorAddress: 2));
+                break;
+            case "quad":
+                // Writes v0 to v3, of which the instruction names v0.
+                Add(Vop3(0, "VMqsadU32U8", 0, Gen5Operand.Vector(8), Gen5Operand.Vector(10), Gen5Operand.Vector(12)));
+                ReadModifyWrite(FirstImage);
+                break;
+            default:
+                Add(Vop1(0, "VMovreldB32", 5, Gen5Operand.Vector(7)));
+                ReadModifyWrite(FirstImage);
+                break;
+        }
+
+        Assert.Equal([false, false], Analyze());
+    }
+
+    // The conversion ran only in the lanes of the first compare; the store runs in others too.
+    [Fact]
+    public void AnAddressSetInSomeLanesBehindManyComparesIsNotOwnPixel()
+    {
+        Add(Vopc(0, "VCmpGtF32", Operand(0), 7));
+        Add(Sop1(0, "SAndSaveexecB64", 24, Gen5Operand.Scalar(Vcc)));
+        PixelOf();
+        Add(Sop1(0, "SMovB64", Exec, Gen5Operand.Scalar(24)));
+        ManyCompares();
+        ReadModifyWrite(FirstImage);
+
+        Assert.Equal([false, false], Analyze());
+    }
+
+    // The conversion stands behind a branch: a lane may reach the store without it.
+    [Fact]
+    public void AnAddressSetBehindABranchAndManyComparesIsNotOwnPixel()
+    {
+        var skip = _pc + 32;
+        Add(Sopc(0, "SCmpLgU32", Gen5Operand.Scalar(4), Operand(0)));
+        BranchTo("SCbranchScc1", skip);
+        PixelOf();
+        ManyCompares();
+        ReadModifyWrite(FirstImage);
+
+        Assert.Equal([false, false], Analyze());
+    }
+
     // What the translator orders and the program info marks OwnPixel is one predicate: own-pixel images whose binding
     // class holds no atomic image.
     [Fact]
