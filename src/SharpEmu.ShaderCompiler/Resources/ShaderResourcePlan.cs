@@ -59,7 +59,7 @@ public sealed partial class ShaderResourcePlan
     public bool ResourceBranchesWithWrites { get; private set; }
     public IReadOnlyList<uint> ResourceBranchWrites { get; private set; } = [];
     public IReadOnlyList<ResourceTableRead> TableReads { get; private set; } = [];
-    public IReadOnlyDictionary<int, uint> FlattenedSlotByMemoryIndex { get; private set; } = new Dictionary<int, uint>();
+    public IReadOnlyDictionary<int, uint> FlattenedSlotByMemoryIndex { get; private set; } = FlattenedSlotMap.Empty;
     public IReadOnlyList<ScalarValue> DynamicReads { get; private set; } = [];
     public IReadOnlyList<byte> CleanFlatSlots { get; private set; } = [];
     public IReadOnlyList<IndirectImageAccess> IndirectImages { get; private set; } = [];

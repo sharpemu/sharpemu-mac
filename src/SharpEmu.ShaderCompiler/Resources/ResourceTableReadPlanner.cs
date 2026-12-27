@@ -21,7 +21,7 @@ public sealed class ResourceTableReadPlanner
     private readonly HashSet<ScalarValue> _dynamicReadSet = [];
     private readonly Dictionary<int, List<int>> _slotsByHash = [];
     private readonly List<(ScalarValue Read, uint Slot)> _patches = [];
-    private readonly Dictionary<int, uint> _flattenedSlotByMemoryIndex = [];
+    private readonly List<(int MemoryIndex, uint Slot)> _flattenedSlots = [];
     private readonly List<ScalarValue> _visiting = [];
     private readonly HashSet<ScalarValue> _visited = [];
     private readonly Dictionary<ScalarValue, ScalarValue> _replacements = [];
@@ -120,7 +120,7 @@ public sealed class ResourceTableReadPlanner
         }
 
         PatchReads();
-        return new Result(_reads, _dynamicReads, _replacements, _flattenedSlotByMemoryIndex, validatorReadCount);
+        return new Result(_reads, _dynamicReads, _replacements, FlattenedSlotMap.Create(_flattenedSlots), validatorReadCount);
     }
 
     private HashSet<ScalarValue> HostConsumerValues()
@@ -263,7 +263,7 @@ public sealed class ResourceTableReadPlanner
             if (read.MemoryIndex < _graph.Memory.Count)
             {
                 _graph.Memory[read.MemoryIndex].PlanningOnly = true;
-                _flattenedSlotByMemoryIndex.Add(read.MemoryIndex, slot);
+                _flattenedSlots.Add((read.MemoryIndex, slot));
             }
         }
     }
