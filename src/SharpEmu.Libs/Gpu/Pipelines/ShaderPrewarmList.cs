@@ -17,9 +17,14 @@ namespace SharpEmu.Libs.Gpu.Pipelines;
 
 internal sealed class RecordingCpuMemory(ICpuMemory inner) : ICpuMemory, ICpuMemoryWrapper
 {
-    private readonly List<(ulong Address, byte[] Bytes)> _reads = [];
+    // The bytes read, as runs. Decoding reads a program dword by dword in order, so a read that starts in the last run or
+    // right behind it only extends that run: a program of 100,000 dwords is one buffer, not 100,000 arrays to sort.
+    private readonly List<(ulong Address, List<byte> Bytes)> _runs = [];
 
     public ICpuMemory Inner => inner;
+
+    /// <summary>The runs held now (tests).</summary>
+    internal int RunCount => _runs.Count;
 
     public bool TryRead(ulong virtualAddress, Span<byte> destination)
     {
@@ -28,48 +33,66 @@ internal sealed class RecordingCpuMemory(ICpuMemory inner) : ICpuMemory, ICpuMem
             return false;
         }
 
-        _reads.Add((virtualAddress, destination.ToArray()));
+        if (destination.IsEmpty)
+        {
+            return true;
+        }
+
+        if (_runs.Count == 0 || !TryExtend(_runs[^1], virtualAddress, destination))
+        {
+            var bytes = new List<byte>(Math.Max(destination.Length, 256));
+            bytes.AddRange(destination);
+            _runs.Add((virtualAddress, bytes));
+        }
+
         return true;
     }
 
     public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source) => false;
 
+    // Adds what the run does not hold yet; false for a read that starts before the run or past its end.
+    private static bool TryExtend((ulong Address, List<byte> Bytes) run, ulong address, ReadOnlySpan<byte> data)
+    {
+        if (address < run.Address || address - run.Address > (ulong)run.Bytes.Count)
+        {
+            return false;
+        }
+
+        var known = run.Bytes.Count - (int)(address - run.Address);
+        if (known < data.Length)
+        {
+            run.Bytes.AddRange(data[known..]);
+        }
+
+        return true;
+    }
+
     public CodeRange[] TakeRanges()
     {
-        _reads.Sort(static (left, right) => left.Address.CompareTo(right.Address));
+        _runs.Sort(static (left, right) => left.Address.CompareTo(right.Address));
         var ranges = new List<CodeRange>();
-        ulong start = 0;
-        var bytes = new List<byte>();
-        foreach (var (address, data) in _reads)
+        (ulong Address, List<byte> Bytes)? merged = null;
+        foreach (var run in _runs)
         {
-            var end = start + (ulong)bytes.Count;
-            if (bytes.Count != 0 && address <= end)
+            if (merged is { } last)
             {
-                var overlap = (int)(end - address);
-                if (overlap < data.Length)
+                if (TryExtend(last, run.Address, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(run.Bytes)))
                 {
-                    bytes.AddRange(data.AsSpan(overlap).ToArray());
+                    continue;
                 }
 
-                continue;
+                ranges.Add(new CodeRange(last.Address, last.Bytes.ToArray()));
             }
 
-            if (bytes.Count != 0)
-            {
-                ranges.Add(new CodeRange(start, bytes.ToArray()));
-            }
-
-            start = address;
-            bytes.Clear();
-            bytes.AddRange(data);
+            merged = run;
         }
 
-        if (bytes.Count != 0)
+        if (merged is { } final)
         {
-            ranges.Add(new CodeRange(start, bytes.ToArray()));
+            ranges.Add(new CodeRange(final.Address, final.Bytes.ToArray()));
         }
 
-        _reads.Clear();
+        _runs.Clear();
         return ranges.ToArray();
     }
 }

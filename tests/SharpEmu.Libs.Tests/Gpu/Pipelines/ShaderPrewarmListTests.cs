@@ -796,6 +796,45 @@ public sealed class ShaderPrewarmListTests : IDisposable
         Assert.False(replay.TryRead(PipelineTestGuest.MemoryBase + 0x106, word));
     }
 
+    // A program is decoded dword by dword: that must stay one run, however long the program is, and code read out of order
+    // (a jump table, a header) is put in its place when the ranges are taken.
+    [Fact]
+    public void ReadsInOrderExtendOneRun()
+    {
+        var memory = new FakeCpuMemory(PipelineTestGuest.MemoryBase, 0x1000);
+        var code = Enumerable.Range(0, 0x200).Select(static value => (byte)(value * 7)).ToArray();
+        Assert.True(memory.TryWrite(PipelineTestGuest.MemoryBase + 0x100, code));
+        var recording = new RecordingCpuMemory(memory);
+        Span<byte> word = stackalloc byte[4];
+        for (var offset = 0; offset < 0x100; offset += word.Length)
+        {
+            Assert.True(recording.TryRead(PipelineTestGuest.MemoryBase + 0x100 + (ulong)offset, word));
+            // Looked at again, as an instruction's literal is.
+            Assert.True(recording.TryRead(PipelineTestGuest.MemoryBase + 0x100 + (ulong)offset, word));
+        }
+
+        Assert.Equal(1, recording.RunCount);
+        // Nothing read is no range.
+        Assert.True(recording.TryRead(PipelineTestGuest.MemoryBase + 0x20, []));
+        Assert.True(recording.TryRead(PipelineTestGuest.MemoryBase + 0x280, word));
+        Assert.True(recording.TryRead(PipelineTestGuest.MemoryBase + 0x1FE, word));
+        Assert.Equal(3, recording.RunCount);
+
+        var ranges = recording.TakeRanges();
+        Assert.Equal(0, recording.RunCount);
+        Assert.Collection(ranges,
+            range =>
+            {
+                Assert.Equal(PipelineTestGuest.MemoryBase + 0x100, range.Address);
+                Assert.Equal(code[..0x102], range.Bytes);
+            },
+            range =>
+            {
+                Assert.Equal(PipelineTestGuest.MemoryBase + 0x280, range.Address);
+                Assert.Equal(code[0x180..0x184], range.Bytes);
+            });
+    }
+
     [Fact]
     public void AListOfAnotherSchemaIsLeftAlone()
     {
