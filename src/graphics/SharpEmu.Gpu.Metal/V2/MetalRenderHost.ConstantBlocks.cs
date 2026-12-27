@@ -20,8 +20,9 @@ namespace SharpEmu.Gpu.Metal.V2;
 // compared when the write has completed, as command memory is.
 //
 // Being trusted is not enough: a program may leave the constants of one block alone and make an indirect record in the next. So a
-// write is left out over blocks alone that a wait compared before, every byte of them (ComparedBlocksOnly). A guest fills such
-// memory from one end, so a wait compares the blocks behind the one read with it, and they are entered with it.
+// write is left out over pages alone that a wait compared before, every byte of them (ComparedBlocksOnly). A guest fills such
+// memory from one end, so a wait compares the blocks behind the one read with it, and they are entered with it. The records lie
+// among the constants: a page that was seen to change is waited for, and the others of its block are not.
 //
 // And only the reads a resolution makes are answered so (MetalHostRead.Program): they are the ones that waited. Who asks for
 // another reason, whether an indirect record is final or an upload may be made now, is told of the write.
@@ -53,6 +54,7 @@ internal sealed partial class MetalRenderHost
     {
         Name = ("CONSTANTS-APART", "constant memory"),
         ComparedBlocksOnly = true,
+        CountsPages = static () => LiveSwitches.ConstantsApartPages.Value != 0,
         LeftOut = serial => NoteAwaited(serial, _gpuWrites.LastSequence),
     };
 

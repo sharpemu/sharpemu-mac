@@ -58,6 +58,7 @@ public sealed class ConstantsApartSceneTests(ITestOutputHelper output) : SceneTe
     ];
 
     private readonly int _constantsApart = LiveSwitches.ConstantsApart.Value;
+    private readonly int _constantPages = LiveSwitches.ConstantsApartPages.Value;
     private readonly int _commandsApart = LiveSwitches.CommandsApart.Value;
     private readonly int _constantReads = LiveSwitches.ConstantReads.Value;
     private readonly int _finalRecords = LiveSwitches.DirectFinalRecords.Value;
@@ -66,6 +67,7 @@ public sealed class ConstantsApartSceneTests(ITestOutputHelper output) : SceneTe
     public void Dispose()
     {
         LiveSwitches.ConstantsApart.SetNow(_constantsApart);
+        LiveSwitches.ConstantsApartPages.SetNow(_constantPages);
         LiveSwitches.CommandsApart.SetNow(_commandsApart);
         LiveSwitches.ConstantReads.SetNow(_constantReads);
         LiveSwitches.DirectFinalRecords.SetNow(_finalRecords);
@@ -250,6 +252,37 @@ public sealed class ConstantsApartSceneTests(ITestOutputHelper output) : SceneTe
         var (same, changed, _, unclear) = rig.Host.ConstantBlocks.Checked;
         Assert.Equal((0L, 0L), (changed, unclear));
         Assert.Equal(withoutAWait ? Proofs : mode == Compare ? passes : 0, same);
+    }
+
+    // The program makes a record in the block of the constants every time, never in the same place: in another page they are read
+    // without a wait all the same, in their own they never are.
+    [Theory]
+    [InlineData(true, true, false, true)]
+    [InlineData(false, true, false, true)]
+    [InlineData(true, false, false, false)]
+    [InlineData(false, false, false, false)]
+    [InlineData(true, true, true, false)]
+    [InlineData(false, true, true, false)]
+    public void ARecordMadeBesideTheConstantsIsWaitedForInItsPageAlone(bool draw, bool pages, bool samePage, bool withoutAWait)
+    {
+        using var rig = Begin(All);
+        if (rig is null) return;
+        LiveSwitches.ConstantsApartPages.SetNow(pages ? 1 : 0);
+        var scene = Make(rig);
+        var block = scene.Constants & ~(BlockBytes - 1);
+        scene = scene with { Constants = block + 0x18740 };
+        for (var pass = 0; pass < 6; pass++)
+        {
+            var record = block + (samePage ? 0x18000ul : 0x10000) + ((ulong)pass * 0x40);
+            var waits = rig.Host.ReadRangeWaits;
+            Assert.Equal(pass / 2, Run(rig, scene, draw, record, (uint)pass + 7, pass / 2));
+            Assert.Equal((uint)pass + 7, rig.Read<uint>(record, 1)[0]);
+            Assert.Equal(!withoutAWait || pass < Proofs, waits != rig.Host.ReadRangeWaits);
+        }
+
+        var (same, changed, _, unclear) = rig.Host.ConstantBlocks.Checked;
+        Assert.Equal((0L, 0L, 0L), (changed, unclear, rig.Host.ConstantBlocks.ChangedAround));
+        Assert.Equal(withoutAWait ? Proofs : 6, same);
     }
 
     // The arena from its start, commands included: they are read first, and what proves itself there is not trusted here.

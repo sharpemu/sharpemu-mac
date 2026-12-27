@@ -2626,6 +2626,26 @@ internal sealed partial class MetalRenderHost
         return true;
     }
 
+    // Between the ranges of a cluster lies what others read and write: a write that may be left out over a program's constants
+    // is, over the ranges themselves.
+    private bool IsEachLeftAlone(ReadOnlySpan<ulong> addresses, ReadOnlySpan<int> lengths)
+    {
+        if (_constantBlocks.Count == 0 || HostRead != MetalHostRead.Program)
+        {
+            return false;
+        }
+
+        for (var index = 0; index < addresses.Length; index++)
+        {
+            if (_gpuWrites.PendingSerial(addresses[index], (ulong)lengths[index], CompletedSerial, HostRead) != 0)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     // Ranges closer than this share one ownership and overlay test in TryCompareResidentGuestBytes.
     private const ulong CompareClusterGapBytes = 16 * 1024;
 
@@ -2724,7 +2744,8 @@ internal sealed partial class MetalRenderHost
                 _residentCompareLabelSafe++;
             }
             if (_imageCache.HasGpuModifiedImageBytes(low, size) ||
-                (_gpuWrites.MayCover(low, size) && _gpuWrites.PendingSerial(low, size, CompletedSerial, HostRead) != 0) ||
+                (_gpuWrites.MayCover(low, size) && _gpuWrites.PendingSerial(low, size, CompletedSerial, MetalHostRead.Commands) != 0 &&
+                 !IsEachLeftAlone(addresses[start..end], lengths[start..end])) ||
                 (_cpOverlay.Count != 0 &&
                  _cpOverlay.Coverage(low, size, _completedSerialReader ??= () => CompletedSerial) != MetalOverlayCoverage.None))
             {

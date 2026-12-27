@@ -317,7 +317,8 @@ internal sealed partial class MetalRenderHost
             var known = false;
             for (var attempt = 0; attempt < 4 && !known; attempt++)
             {
-                known = _gpuWrites.TryLatestSequenceSnapshot(start, length, out latest, HostRead);
+                // The whole destination is more than what is read.
+                known = _gpuWrites.TryLatestSequenceSnapshot(start, length, out latest, pass == 0 ? MetalHostRead.Commands : HostRead);
                 if (!known)
                 {
                     Thread.SpinWait(8);
@@ -931,7 +932,7 @@ internal sealed partial class MetalRenderHost
         if ((stamp & 1) != 0 || PendingCommandWriteHolds(line, size) ||
             (_imageCache.MayOwn(line, size) && _imageCache.HasGpuModifiedImageBytes(line, size)) ||
             (_labelOverlay.Count != 0 && _labelOverlay.Coverage(line, size, assumptions.Serial) != MetalOverlayCoverage.None) ||
-            !_gpuWrites.TryPendingWordMask(line, assumptions.Serial(), out var pending, out var maskStamp, MetalHostRead.Program) || maskStamp != stamp)
+            !_gpuWrites.TryPendingWordMask(line, assumptions.Serial(), out var pending, out var maskStamp, MetalHostRead.Commands) || maskStamp != stamp)
         {
             return;
         }

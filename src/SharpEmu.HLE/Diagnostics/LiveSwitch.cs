@@ -300,6 +300,10 @@ public static class LiveSwitches
     // 0 off, 1 those of draws, 2 those of dispatches too, 3 wait for all of them and compare. Read by the worker.
     public static readonly LiveSwitch ConstantsApart = Add(Count("SHARPEMU_METAL_V2_CONSTANTS_APART", unset: 1, most: 3));
 
+    // Where such a block changes, only the page that did is waited for (MetalCommandBlocks.CountsPages); off, the whole block, and
+    // the program has to be proven from the start. Read by the worker and the look-ahead.
+    public static readonly LiveSwitch ConstantsApartPages = Add(Flag("SHARPEMU_METAL_V2_CONSTANTS_APART_PAGES"));
+
     // Reports which programs were resolved again after a refused take, and what refused it (MetalRenderHost.TakeReads.cs).
     public static readonly LiveSwitch TakeRefusals = Add(Flag("SHARPEMU_METAL_V2_TAKE_REFUSALS", unset: 0));
 

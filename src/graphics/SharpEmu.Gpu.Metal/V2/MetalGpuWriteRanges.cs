@@ -86,7 +86,7 @@ internal enum MetalHostRead : byte
     /// <summary>The words a program's resources are resolved from.</summary>
     Constants = 2,
 
-    /// <summary>A resolution, whose constants may lie in either memory.</summary>
+    /// <summary>A resolution, whose constants may lie in either memory. The range is what it reads, and nothing else.</summary>
     Program = Commands | Constants,
 }
 

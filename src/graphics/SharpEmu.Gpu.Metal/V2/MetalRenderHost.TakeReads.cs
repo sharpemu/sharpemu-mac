@@ -177,7 +177,8 @@ internal sealed partial class MetalRenderHost
         while (NextRun(ref blocks, shift, address, out var start, out var length))
         {
             scope.Count(OwnerTestCounter.Recheck);
-            if (ConcurrentOwner(start, length, scope, MetalHostRead.Program) != AbandonCause.None)
+            // The parts of a line are the words that were read, those of a page more than that (ReadOfAnswer).
+            if (ConcurrentOwner(start, length, scope, shift == 2 ? MetalHostRead.Program : MetalHostRead.Commands) != AbandonCause.None)
             {
                 return false;
             }

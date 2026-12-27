@@ -457,7 +457,7 @@ public sealed class MetalCommandBlocksTests
     public void ATrustedWriterIsLeftOutOverComparedBlocksAlone()
     {
         const ulong block = MetalCommandBlocks.BlockBytes;
-        var blocks = Constants();
+        var blocks = Constants(pages: false);
         var ranges = new MetalGpuWriteRanges { ConstantBlocks = blocks, KeepsWholeBindingsApart = true, KeepsConstantsApart = true };
         blocks.Enter(0, 1, Elsewhere, 4 * block);
         ulong Write()
@@ -511,11 +511,171 @@ public sealed class MetalCommandBlocksTests
         Assert.Equal(0ul, ranges.PendingSerial(Elsewhere + (2 * block), 64, _completed, MetalHostRead.Program));
     }
 
-    private MetalCommandBlocks Constants() => new((address, bytes) =>
+    private MetalCommandBlocks Constants(bool pages = true) => new((address, bytes) =>
     {
         _memory.AsSpan((int)(address - Arena), bytes.Length).CopyTo(bytes);
         return true;
-    }) { ProofsNeeded = 2, ComparedBlocksOnly = true };
+    }) { ProofsNeeded = 2, ComparedBlocksOnly = true, CountsPages = () => pages };
+
+    private const ulong Page = 4096;
+
+    // Constants at the start of the block, records the program fills in elsewhere in it.
+    private sealed class ConstantArena
+    {
+        private readonly MetalCommandBlocksTests _test;
+
+        public ConstantArena(MetalCommandBlocksTests test, bool pages = true)
+        {
+            _test = test;
+            Blocks = test.Constants(pages);
+            Ranges = new MetalGpuWriteRanges { ConstantBlocks = Blocks, KeepsWholeBindingsApart = true, KeepsConstantsApart = true };
+            Blocks.Enter(0, 1, Elsewhere, MetalCommandBlocks.BlockBytes);
+        }
+
+        public MetalCommandBlocks Blocks { get; }
+
+        public MetalGpuWriteRanges Ranges { get; }
+
+        public ulong Write()
+        {
+            Ranges.Writer = Writer;
+            Ranges.Note(Arena, ArenaBytes, ++_test._serial);
+            Ranges.Writer = 0;
+            return _test._serial;
+        }
+
+        public void Done(ulong serial)
+        {
+            _test._completed = serial;
+            if (Blocks.Check(() => _test._completed) is { } refused) Ranges.ForgetApart(refused, constants: true);
+        }
+
+        public ulong Pending(ulong at, ulong size = 16, MetalHostRead read = MetalHostRead.Program) =>
+            Ranges.PendingSerial(Elsewhere + at, size, _test._completed, read);
+
+        // A wait for the word at `read`, while the program stores where it is told.
+        public void Wait(ulong read, params ulong[] stores)
+        {
+            var serial = Write();
+            Assert.Equal(serial, Pending(read));
+            Assert.True(Blocks.Watch(Elsewhere + read, Elsewhere + read + 16, Writer, serial, _test._completed, waits: true));
+            foreach (var at in stores) _test.At(Elsewhere + at)++;
+            Done(serial);
+        }
+    }
+
+    // Every wait sees records made in two pages of the block, each time in another place. The page the constants are in counts, those
+    // do not, and neither does any page before it was compared.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ARecordMadeInAnotherPageLeavesTheConstantsOfTheBlock(bool pages)
+    {
+        var arena = new ConstantArena(this, pages);
+        arena.Wait(0x40, 5 * Page, 6 * Page);
+        Assert.False(arena.Blocks.IsTrusted(Writer));
+        arena.Wait(0x40, (5 * Page) + 0x40, (6 * Page) + 0x20);
+        Assert.Equal(pages, arena.Blocks.IsTrusted(Writer));
+        Assert.Equal((2L, 0L, 0L, 0L), arena.Blocks.Checked);
+        if (!pages)
+        {
+            for (var wait = 0ul; wait < 8; wait++) arena.Wait(0x40, (5 * Page) + (wait * 0x40));
+            return;
+        }
+
+        var serial = arena.Write();
+        AssertPending(arena.Ranges, 0, Elsewhere, 64, MetalHostRead.Program);
+        AssertPending(arena.Ranges, 0, Elsewhere + (31 * Page), 64, MetalHostRead.Program);
+        AssertPending(arena.Ranges, serial, Elsewhere + (5 * Page), 64, MetalHostRead.Program);
+        AssertPending(arena.Ranges, serial, Elsewhere + (6 * Page) + 0x800, 64, MetalHostRead.Program);
+        // Over the end of one that counts into one that does not, and the other way round.
+        Assert.Equal((serial, serial), (arena.Pending((5 * Page) - 64, 128), arena.Pending((7 * Page) - 64, 128)));
+        AssertPending(arena.Ranges, 0, Elsewhere + (7 * Page), 64, MetalHostRead.Program);
+        // Whoever reads for another reason hears of it everywhere.
+        AssertPending(arena.Ranges, serial, Elsewhere, 64, MetalHostRead.Commands);
+        AssertPending(arena.Ranges, serial, Elsewhere, 64, MetalHostRead.None);
+    }
+
+    // The record of a later frame is made in a page that counted, where nobody had read: from then on it is waited for, until it
+    // was compared again. The other pages go on counting.
+    [Fact]
+    public void APageThatChangedIsWaitedForUntilItWasComparedAgain()
+    {
+        var arena = new ConstantArena(this);
+        arena.Wait(0x40);
+        arena.Wait(0x40);
+        var serial = arena.Write();
+        Assert.Equal((0ul, 0ul), (arena.Pending(0x40), arena.Pending(9 * Page)));
+        arena.Done(serial);
+        serial = arena.Write();
+        Assert.Equal(0ul, arena.Pending(0x40));
+        At(Elsewhere + (9 * Page) + 0x100)++;
+        var next = arena.Write();
+        arena.Done(serial);
+        Assert.Equal((0ul, next), (arena.Pending(0x40), arena.Pending(9 * Page)));
+        arena.Done(next);
+        Assert.True(arena.Blocks.IsTrusted(Writer));
+        _ = arena.Write();
+        Assert.Equal(0ul, arena.Pending(9 * Page));
+        Assert.Equal(0L, arena.Blocks.Checked.Changed);
+    }
+
+    // The page of the constants itself: no proof, and no page that counts, however often the words that were read stay the same.
+    [Fact]
+    public void ARecordMadeInThePageOfTheConstantsIsNoProof()
+    {
+        var arena = new ConstantArena(this);
+        for (var wait = 0ul; wait < 6; wait++)
+        {
+            arena.Wait(0x40, 0x400 + (wait * 0x40));
+            Assert.False(arena.Blocks.IsTrusted(Writer));
+        }
+
+        // Once in between starts the proofs again.
+        arena.Wait(0x40);
+        arena.Wait(0x40, 0x800);
+        arena.Wait(0x40);
+        Assert.False(arena.Blocks.IsTrusted(Writer));
+        arena.Wait(0x40);
+        Assert.True(arena.Blocks.IsTrusted(Writer));
+    }
+
+    // It is trusted, the page counts, and then it stores into a word that was read without a wait.
+    [Theory]
+    [InlineData(16)]
+    [InlineData(256)]
+    public void AChangedConstantRefusesTheProgramInEveryPage(int size)
+    {
+        var arena = new ConstantArena(this);
+        arena.Wait(0x40, 5 * Page);
+        arena.Wait(0x40, 5 * Page);
+        var serial = arena.Write();
+        Assert.Equal(0ul, arena.Pending(0x100, (ulong)size));
+        At(Elsewhere + 0x10C)++;
+        arena.Done(serial);
+        Assert.Equal(1L, arena.Blocks.Checked.Changed);
+        Assert.False(arena.Blocks.IsTrusted(Writer));
+        serial = arena.Write();
+        Assert.Equal((serial, serial), (arena.Pending(0x100), arena.Pending(20 * Page)));
+        arena.Done(serial);
+        for (var wait = 0; wait < 6; wait++) arena.Wait(0x40);
+    }
+
+    // The memory was gone for one comparison: nothing counts there until it was compared again.
+    [Fact]
+    public void ABlockThatCouldNotBeReadLosesItsPages()
+    {
+        var readable = true;
+        var blocks = new MetalCommandBlocks((_, bytes) => { bytes.AsSpan().Clear(); return readable; }) { ProofsNeeded = 1, ComparedBlocksOnly = true };
+        blocks.Enter(0, 1, Elsewhere, 64);
+        Assert.True(blocks.Watch(Elsewhere, Elsewhere + 64, Writer, 1, 0, waits: true));
+        Assert.Null(blocks.Check(() => 1));
+        Assert.True(blocks.Watch(Elsewhere, Elsewhere + 64, Writer, 2, 1));
+        readable = false;
+        Assert.NotNull(blocks.Check(() => 2));
+        readable = true;
+        Assert.False(blocks.Watch(Elsewhere, Elsewhere + 64, Writer, 3, 2));
+    }
 
     // A difference, and each time the submission has ended when it is seen: nothing tells the program from the guest. It is
     // waited for twice as long each time, and refused as soon as one of those waits sees it store there.
