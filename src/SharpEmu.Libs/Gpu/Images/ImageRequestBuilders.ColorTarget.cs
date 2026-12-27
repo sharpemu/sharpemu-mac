@@ -514,7 +514,9 @@ public static partial class ImageRequestBuilders
             targetFormat.HostFormat, viewType, GpuImageAspect.ColorBit, words.MipLevel, 1, view.BaseLayer, view.LayerCount, default, GpuImageUsage.ColorAttachmentBit);
         var request = new ImageRequest(description, viewDescription, ImageRole.ColorTarget);
         var (clearSupported, fixedClearSupported, clearValue) = DccClearInfo(targetFormat.HostFormat, hasDcc, in words);
+        // A format the native path has no colours for keeps the generic metadata, as a texture's does.
         if (NativeColorClearMetadata && hasDcc && fixedClearSupported && words.Order == ChannelOrder.Standard &&
+            NativeColorClear.TryDecode(0x40, targetFormat.HostFormat, alphaOnLeastSignificantBits: false, out _) &&
             !is1D && levels == 1 && samples == 1 && tileMode == GuestTileMode.RenderTarget)
         {
             var sliceSize = NativeColorClear.SliceSize(width, height, bytesPerElement);

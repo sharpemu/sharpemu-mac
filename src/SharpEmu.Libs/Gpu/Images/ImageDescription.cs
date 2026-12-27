@@ -817,6 +817,16 @@ public static class PackedClearValue
         }
 
         clear = default;
+        if (ViewFormatRules.IsIntegerFormat(format))
+        {
+            var (color, last) = IntegerOnes(format);
+            clear.Uint32_0 = channels[0] != 0 ? color : 0;
+            clear.Uint32_1 = channels[1] != 0 ? color : 0;
+            clear.Uint32_2 = channels[2] != 0 ? color : 0;
+            clear.Uint32_3 = channels[3] != 0 ? last : 0;
+            return true;
+        }
+
         clear.Float32_0 = channels[0];
         clear.Float32_1 = channels[1];
         clear.Float32_2 = channels[2];
@@ -824,8 +834,29 @@ public static class PackedClearValue
         return true;
     }
 
+    // What a fixed clear code calls one in an integer format: the largest value of the channel, not 1 (Mesa radeonsi,
+    // gfx8_get_dcc_clear_parameters). The last channel apart, as the 10-bit format has two bits of it.
+    private static (uint Color, uint Last) IntegerOnes(GpuFormat format) => format switch
+    {
+        GpuFormat.R8Uint or GpuFormat.R8G8Uint or GpuFormat.R8G8B8A8Uint => (byte.MaxValue, byte.MaxValue),
+        GpuFormat.R8Sint or GpuFormat.R8G8Sint or GpuFormat.R8G8B8A8Sint => ((uint)sbyte.MaxValue, (uint)sbyte.MaxValue),
+        GpuFormat.R16Uint or GpuFormat.R16G16Uint or GpuFormat.R16G16B16A16Uint => (ushort.MaxValue, ushort.MaxValue),
+        GpuFormat.R16Sint or GpuFormat.R16G16Sint or GpuFormat.R16G16B16A16Sint => ((uint)short.MaxValue, (uint)short.MaxValue),
+        GpuFormat.R32Uint or GpuFormat.R32G32Uint or GpuFormat.R32G32B32A32Uint => (uint.MaxValue, uint.MaxValue),
+        GpuFormat.R32Sint or GpuFormat.R32G32Sint or GpuFormat.R32G32B32A32Sint => (int.MaxValue, int.MaxValue),
+        GpuFormat.A2B10G10R10UintPack32 => (0x3FF, 0x3),
+        _ => throw new InvalidOperationException($"{format} has a DCC component count and no integer maximum."),
+    };
+
     private static uint DccComponentCount(GpuFormat format) => format switch
     {
+        GpuFormat.R8Uint or GpuFormat.R8Sint or GpuFormat.R16Uint or GpuFormat.R16Sint or GpuFormat.R32Uint or GpuFormat.R32Sint or
+        GpuFormat.R8SNorm or GpuFormat.R16SNorm => 1,
+        GpuFormat.R8G8Uint or GpuFormat.R8G8Sint or GpuFormat.R16G16Uint or GpuFormat.R16G16Sint or GpuFormat.R32G32Uint or
+        GpuFormat.R32G32Sint or GpuFormat.R8G8SNorm or GpuFormat.R16G16SNorm => 2,
+        GpuFormat.R8G8B8A8Uint or GpuFormat.R8G8B8A8Sint or GpuFormat.R16G16B16A16Uint or GpuFormat.R16G16B16A16Sint or
+        GpuFormat.R32G32B32A32Uint or GpuFormat.R32G32B32A32Sint or GpuFormat.A2B10G10R10UintPack32 or
+        GpuFormat.R8G8B8A8SNorm or GpuFormat.R16G16B16A16SNorm => 4,
         GpuFormat.R8Unorm or GpuFormat.R8Srgb or GpuFormat.R16Unorm or GpuFormat.R16Sfloat or GpuFormat.R32Sfloat => 1,
         GpuFormat.R8G8Unorm or GpuFormat.R8G8Srgb or GpuFormat.R16G16Unorm or GpuFormat.R16G16Sfloat or GpuFormat.R32G32Sfloat => 2,
         GpuFormat.R5G6B5UnormPack16 or GpuFormat.B10G11R11UfloatPack32 or GpuFormat.E5B9G9R9UfloatPack32 => 3,

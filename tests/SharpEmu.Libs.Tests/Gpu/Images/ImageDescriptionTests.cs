@@ -310,6 +310,61 @@ public sealed class ImageDescriptionTests
             GpuFormat.A2B10G10R10UnormPack32, 0xffffffff, metadata, false, out _));
     }
 
+    // "One" in an integer format is the largest value of the channel: a title that marks "nothing here" with 0xFFFFFFFF
+    // clears an R32_UINT image with key 0xC0. The channels a key's alpha bit names are those of the other formats.
+    [Theory]
+    [InlineData(GpuFormat.R32Uint, 0xC0u, true, new[] { 0xFFFFFFFFu })]
+    [InlineData(GpuFormat.R32Uint, 0xC0u, false, new[] { 0xFFFFFFFFu })]
+    [InlineData(GpuFormat.R32Uint, 0x40u, true, new[] { 0xFFFFFFFFu })]
+    [InlineData(GpuFormat.R32Uint, 0x40u, false, new[] { 0u })]
+    [InlineData(GpuFormat.R32Uint, 0x00u, false, new[] { 0u })]
+    [InlineData(GpuFormat.R32Sint, 0xC0u, false, new[] { 0x7FFFFFFFu })]
+    [InlineData(GpuFormat.R8Uint, 0xC0u, false, new[] { 0xFFu })]
+    [InlineData(GpuFormat.R8Sint, 0xC0u, false, new[] { 0x7Fu })]
+    [InlineData(GpuFormat.R16Uint, 0xC0u, false, new[] { 0xFFFFu })]
+    [InlineData(GpuFormat.R16Sint, 0xC0u, false, new[] { 0x7FFFu })]
+    [InlineData(GpuFormat.R32G32Uint, 0xC0u, true, new[] { 0xFFFFFFFFu, 0xFFFFFFFFu })]
+    [InlineData(GpuFormat.R32G32Uint, 0x80u, true, new[] { 0xFFFFFFFFu, 0u })]
+    [InlineData(GpuFormat.R16G16Uint, 0x40u, true, new[] { 0u, 0xFFFFu })]
+    [InlineData(GpuFormat.R8G8Sint, 0xC0u, true, new[] { 0x7Fu, 0x7Fu })]
+    [InlineData(GpuFormat.R8G8B8A8Uint, 0x80u, true, new[] { 0xFFu, 0xFFu, 0xFFu, 0u })]
+    [InlineData(GpuFormat.R8G8B8A8Uint, 0x40u, false, new[] { 0xFFu, 0u, 0u, 0u })]
+    [InlineData(GpuFormat.R16G16B16A16Sint, 0x40u, true, new[] { 0u, 0u, 0u, 0x7FFFu })]
+    [InlineData(GpuFormat.R32G32B32A32Uint, 0xC0u, true, new[] { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu })]
+    [InlineData(GpuFormat.A2B10G10R10UintPack32, 0xC0u, true, new[] { 0x3FFu, 0x3FFu, 0x3FFu, 0x3u })]
+    public void DccFixedClear_OneIsTheLargestValueOfAnIntegerChannel(GpuFormat format, uint code, bool alphaMsb, uint[] expected)
+    {
+        var metadata = new MetadataDescription { DccAlphaMsb = alphaMsb };
+        Assert.True(PackedClearValue.TryDecodeDccColor(format, code * 0x01010101u, metadata, false, out var clear));
+        uint[] words = [clear.Uint32_0, clear.Uint32_1, clear.Uint32_2, clear.Uint32_3];
+        Assert.Equal(expected, words[..expected.Length]);
+        Assert.True(PackedClearValue.SupportsDccFixedColor(format));
+    }
+
+    // Every colour format a texture or a target can have knows the colours of the fixed keys, so none is left as its memory was.
+    [Fact]
+    public void DccFixedClear_IsKnownInEveryUncompressedColourFormat()
+    {
+        // Block-compressed formats have no such clear, and DCC does not cover 12-byte texels.
+        var formats = Enum.GetValues<GuestPixelFormat>().Select(GuestPixelFormats.RemapTextureFormat).Distinct()
+            .Where(static format => GuestPixelFormats.HostFormat(format) != GpuFormat.Undefined &&
+                GuestPixelFormats.BlockCompressedBytes(format) == 0 && GuestPixelFormats.BytesPerElement(format) is 1 or 2 or 4 or 8 or 16)
+            .Select(GuestPixelFormats.HostFormat).Distinct().ToArray();
+        Assert.True(formats.Length > 30, $"only {formats.Length} formats were looked at");
+        var unknown = formats.Where(static format => !PackedClearValue.SupportsDccFixedColor(format)).ToArray();
+        Assert.Empty(unknown);
+    }
+
+    [Theory]
+    [InlineData(GpuFormat.R16G16SNorm)]
+    [InlineData(GpuFormat.R8G8B8A8SNorm)]
+    public void DccFixedClear_OneIsOneInASignedNormalizedFormat(GpuFormat format)
+    {
+        var metadata = new MetadataDescription { DccAlphaMsb = true };
+        Assert.True(PackedClearValue.TryDecodeDccColor(format, 0xC0C0C0C0, metadata, false, out var clear));
+        Assert.Equal((1f, 1f), (clear.Float32_0, clear.Float32_1));
+    }
+
     [Fact]
     public void PackedClears_DecodePerFormat()
     {

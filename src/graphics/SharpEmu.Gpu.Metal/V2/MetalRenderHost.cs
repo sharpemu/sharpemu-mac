@@ -3686,7 +3686,7 @@ internal sealed partial class MetalRenderHost :
             $"sampled_dcc_clears={_imageCache.TakeSampledDccClears()} " +
             $"dcc_repeats_skipped={_imageCache.TakeDccRepeatsSkipped()} dcc_run_marker_hits={_imageCache.TakeDccRunMarkerHits()} " +
             $"dcc_slices_coalesced={_imageCache.TakeDccSlicesCoalesced()} " +
-            $"dcc_clears_dropped={_imageCache.TakeDccClearsDropped()} dcc_late_skipped={_imageCache.TakeDccLateClearsSkipped()} dcc_block_expansions={_imageCache.TakeDccBlockExpansions()} " +
+            $"dcc_clears_dropped={_imageCache.TakeDccClearsDropped()} dcc_clears_refused={_imageCache.TakeDccClearsRefused()} dcc_late_skipped={_imageCache.TakeDccLateClearsSkipped()} dcc_block_expansions={_imageCache.TakeDccBlockExpansions()} " +
             $"cmask_clears={_imageCache.TakeCmaskClears()} cmask_dropped={_imageCache.TakeCmaskClearsDropped()} " +
             $"cmask_unsettled={_imageCache.TakeCmaskUnsettled()} cmask_waits={_imageCache.TakeCmaskWaits()} " +
             $"depth_clear_loads_ro={_imageCache.TakeReadOnlyDepthClearLoads()} stencil_planes_moved={_imageCache.TakeMovedStencilPlanes()} " +

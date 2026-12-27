@@ -2450,8 +2450,18 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 // Metadata that recorded work is still writing is not settled enough to read.
                 if (sliceSize == 0 ||
                     _owner.HasPendingGpuWrite(metadataAddress + sliceSize * layer, sliceSize) ||
-                    !TryReadGuestDccClear(metadataAddress, sliceSize, layer, out guestSlice, out var code) ||
-                    !PackedClearValue.TryDecodeDccColor(
+                    !TryReadGuestDccClear(metadataAddress, sliceSize, layer, out guestSlice, out var code))
+                {
+                    continue;
+                }
+
+                if (FixedDccClearRefusalLocked(imageIdentifier, request.ColorMetadataFormat, code) is { } refusal)
+                {
+                    ReportFixedDccClearRefused(in description, request.ColorMetadataFormat, guestSlice, code, refusal);
+                    continue;
+                }
+
+                if (!PackedClearValue.TryDecodeDccColor(
                         request.ColorMetadataFormat, code * 0x01010101u, description.Metadata,
                         allowClearToRegister: false, out clear))
                 {

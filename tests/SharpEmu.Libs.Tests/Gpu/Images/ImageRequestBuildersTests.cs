@@ -228,6 +228,31 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
         Assert.Equal((ulong)layers * 0x1000, description.Metadata.Range.Size);
     }
 
+    // An integer target's DCC clear to ones is decoded from the generic metadata: the native path has no colours for it.
+    [Theory]
+    [InlineData(ChannelLayout.Bits8_8_8_8, ChannelType.UNorm, true)]
+    [InlineData(ChannelLayout.Bits32, ChannelType.UInt, false)]
+    public void ColorTarget_AnIntegerTargetTakesFixedDccClearsFromGenericMetadata(ChannelLayout layout, ChannelType type, bool native)
+    {
+        var words = RegisterWords.Color(Base, 64, 64, GuestTileMode.RenderTarget, layout: layout, type: type);
+        words = words with { Info = words.Info | (1u << 28), DccAddress = 0x1_2000_0000 };
+        var previous = ImageRequestBuilders.NativeColorClearMetadata;
+        ImageRequestBuilders.NativeColorClearMetadata = true;
+        ColorTargetResolution resolution;
+        try
+        {
+            resolution = ImageRequestBuilders.ColorTarget(words, 0xF, 0, false)!.Value;
+        }
+        finally
+        {
+            ImageRequestBuilders.NativeColorClearMetadata = previous;
+        }
+
+        Assert.Equal(MetadataKind.Dcc, resolution.Request.Description.Metadata.Kind);
+        Assert.True(resolution.MetadataFixedClearSupported);
+        Assert.Equal(native, resolution.Request.Description.Metadata.NativeColorClear);
+    }
+
     private readonly HeadlessVulkan? _vulkan;
 
     public ImageRequestBuildersTests(HeadlessVulkanFixture fixture) => _vulkan = fixture.Vulkan;

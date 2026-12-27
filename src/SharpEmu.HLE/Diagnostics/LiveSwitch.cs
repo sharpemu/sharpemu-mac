@@ -345,6 +345,10 @@ public static class LiveSwitches
     // (MetalImageCache.ScanMemoisedDcc); off looks it up in full each time.
     public static readonly LiveSwitch DccTextureMemo = Add(Flag("SHARPEMU_METAL_V2_DCC_TEXTURE_MEMO"));
 
+    // A DCC clear to ones reaches a surface of an integer format too (MetalImageCache.DccFixedClears.cs); off leaves such a
+    // surface as its memory was.
+    public static readonly LiveSwitch DccIntegerClears = Add(Flag("SHARPEMU_METAL_V2_DCC_INTEGER_CLEARS"));
+
     // How many threads help the worker compare a large texture heap with what it last saw of it (MetalRenderHost.HeapCompare.cs);
     // 0: none.
     public static readonly LiveSwitch HeapCompareThreads = Add(Count("SHARPEMU_METAL_V2_HEAP_COMPARE_THREADS", unset: 2, most: 4));

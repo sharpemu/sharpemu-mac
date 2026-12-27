@@ -1199,11 +1199,11 @@ internal static unsafe partial class VulkanVideoPresenter
                     // fast-cleared to (0,0,0,1) and only sampled must still read that clear, not stale zeros.
                     var clearValue = default(ClearColorValue);
                     var tracked = _imageCache.IsMetadataCleared(metadataAddress, layer, out var metadataValue) &&
-                        TryDecodeDccClear((byte)metadataValue, false, (byte)metadataValue == DccClearToZero || fixedClearSupported, default, out clearValue);
+                        TryDecodeDccClearFor(image.Description.PixelFormat, image.Description.Metadata, (byte)metadataValue, false, (byte)metadataValue == DccClearToZero || fixedClearSupported, default, out clearValue);
                     ulong guestSlice = 0;
                     if (!tracked &&
                         (sliceSize == 0 || !_imageCache.TryReadGuestDccClear(metadataAddress, sliceSize, layer, out guestSlice, out var code) ||
-                         !TryDecodeDccClear(code, false, fixedClearSupported, default, out clearValue)))
+                         !TryDecodeDccClearFor(image.Description.PixelFormat, image.Description.Metadata, code, false, fixedClearSupported, default, out clearValue)))
                     {
                         if (ImageClearTrace.Enabled) _imageCache.TraceVolumeClear("sampled-skip", binding.Request, image, $"layer={layer}");
                         continue;

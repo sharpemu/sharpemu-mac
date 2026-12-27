@@ -2627,7 +2627,8 @@ internal sealed partial class MetalImageCache
                 byte code;
                 var recorded = false;
                 var expands = false;
-                GpuClearColor clear;
+                var clear = default(GpuClearColor);
+                string? clearRefusal;
                 using (var held = _lock.Hold())
                 {
                     if (!pending)
@@ -2657,7 +2658,9 @@ internal sealed partial class MetalImageCache
 
                     // DCC describes the surface's texel, which a storage binding can reach through an integer view
                     // (upstream ImageRequest.ColorMetadataFormat): the clear is decoded and applied in that format.
-                    if (!PackedClearValue.TryDecodeDccColor(
+                    clearRefusal = FixedDccClearRefusalLocked(imageIdentifier, request.ColorMetadataFormat, code);
+                    if (clearRefusal is null &&
+                        !PackedClearValue.TryDecodeDccColor(
                             request.ColorMetadataFormat,
                             code * 0x01010101u,
                             description.Metadata,
@@ -2729,6 +2732,13 @@ internal sealed partial class MetalImageCache
                     }
 
                     ForgetDeferredDccSlice(imageIdentifier, address);
+                    continue;
+                }
+
+                if (clearRefusal is not null)
+                {
+                    ForgetDeferredDccSlice(imageIdentifier, address);
+                    ReportFixedDccClearRefused(in request.Description, request.ColorMetadataFormat, address, code, clearRefusal);
                     continue;
                 }
 
@@ -2941,8 +2951,7 @@ internal sealed partial class MetalImageCache
         // A volume has no 2D view of one plane, so it is cleared in its own format, and
         // only a colour-renderable view format is worth a view a render pass can clear.
         // An integer view's clear is an integer, which the texture's own format would take for a colour.
-        var reinterprets = !volume &&
-            (PackedClearValue.SupportsDccFixedColor(viewFormat) || viewFormat is GpuFormat.R32Uint or GpuFormat.R32Sint) &&
+        var reinterprets = !volume && PackedClearValue.SupportsDccFixedColor(viewFormat) &&
             MetalV2Formats.PixelFormat(viewFormat) != shape.PixelFormat;
         var layerCount = Math.Max(range.LayerCount, 1);
         var clearView = new ImageViewDescription(
@@ -3138,6 +3147,7 @@ internal sealed partial class MetalImageCache
         var metadataAddress = request.Description.Metadata.Range.Address;
         if (!IsMetadataCleared(metadataAddress, first, out var metadataValue) ||
             !TryDecodeDccClear(
+                in request,
                 (byte)metadataValue,
                 resolution.MetadataClearSupported,
                 resolution.MetadataFixedClearSupported,
@@ -3164,7 +3174,8 @@ internal sealed partial class MetalImageCache
         return true;
     }
 
-    private static bool TryDecodeDccClear(
+    private bool TryDecodeDccClear(
+        in ImageRequest request,
         byte code,
         bool registerClearSupported,
         bool fixedClearSupported,
@@ -3172,6 +3183,20 @@ internal sealed partial class MetalImageCache
         out GpuClearColor clearValue)
     {
         clearValue = default;
+        var format = request.ColorMetadataFormat;
+        if (FixedDccClearRefusal(format, code) is { } refusal)
+        {
+            ReportFixedDccClearRefused(in request.Description, format, request.Description.Metadata.Range.Address, code, refusal);
+            return false;
+        }
+
+        // The ones of an integer target are the largest values of its channels.
+        if (code is 0x40 or 0x80 or 0xc0 && ViewFormatRules.IsIntegerFormat(format))
+        {
+            return PackedClearValue.TryDecodeDccColor(
+                format, code * 0x01010101u, request.Description.Metadata, allowClearToRegister: false, out clearValue) && fixedClearSupported;
+        }
+
         switch (code)
         {
             case 0x00:
