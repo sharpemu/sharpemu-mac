@@ -96,6 +96,11 @@ internal static class RageSceneScale
             }
 
             EngineResolution.Report("RAGE", "scene size", plan.SceneWidth, plan.SceneHeight, plan.Description);
+            if (plan.SceneWidth > limit.Width || plan.SceneHeight > limit.Height)
+            {
+                warn($"the scene cap of {limit.Width}x{limit.Height} was not reached for {mode}: the title holds its scale at a " +
+                    $"smallest value, which makes the scene {plan.SceneWidth}x{plan.SceneHeight}.");
+            }
         }
 
         return true;
@@ -117,7 +122,8 @@ internal static class RageSceneScale
         var ownSize = $"{Scaled(own, width)}x{Scaled(own, height)}";
         if (scale >= own)
         {
-            return new Plan([], $"the title's own size, within the cap of {limit.Width}x{limit.Height}", sceneWidth, sceneHeight);
+            var within = sceneWidth <= limit.Width && sceneHeight <= limit.Height ? $", within the cap of {limit.Width}x{limit.Height}" : "";
+            return new Plan([], $"the title's own size{within}", sceneWidth, sceneHeight);
         }
 
         var toConstant = new byte[4];

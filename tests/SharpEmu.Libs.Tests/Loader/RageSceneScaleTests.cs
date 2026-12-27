@@ -242,6 +242,27 @@ public sealed class RageSceneScaleTests
         Assert.Empty(unknown.Writes);
     }
 
+    // The console's upscaler does not go below a fifth of the display: a cap under that is written as far as it goes, and said.
+    [Theory]
+    [InlineData(3840u, 2160u, 640u, 360u, "768x432")]
+    [InlineData(1920u, 1080u, 960u, 540u, null)]
+    [InlineData(1920u, 1080u, 3840u, 2160u, null)]
+    public void ACapTheTitlesSmallestScaleIsAboveIsReportedAsNotReached(
+        uint width, uint height, uint capWidth, uint capHeight, string? scene)
+    {
+        var warnings = new List<string>();
+        Assert.True(RageSceneScale.Apply(new WriteLog(), Segments(Build()), width, height, (capWidth, capHeight), warnings.Add));
+
+        if (scene is null)
+        {
+            Assert.Empty(warnings);
+            return;
+        }
+
+        var warning = Assert.Single(warnings, text => text.Contains(scene, StringComparison.Ordinal));
+        Assert.StartsWith($"the scene cap of {capWidth}x{capHeight} was not reached for the console's upscaler", warning);
+    }
+
     private sealed class WriteLog : ICpuMemory
     {
         public List<(ulong Address, byte[] Bytes)> Writes { get; } = [];
