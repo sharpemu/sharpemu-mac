@@ -18,6 +18,7 @@ public sealed class DeviceBindingPlanTests
     private const uint Target = 0x2_0000;
     private const uint CountOffset = 0x7C;
     private const uint AddressOffset = 0x58;
+    private const uint DataOffset = 0x60;
     private const uint StorePc = 60, LoadPc = 100, LaneStorePc = 140, ExtraPc = 160;
 
     // The registry of learned words is process-wide: a hash of its own for every test.
@@ -27,7 +28,7 @@ public sealed class DeviceBindingPlanTests
 
     // s[0:1] a header, s[2:3] the target. Stores through a V# with the header's count, loads through one at the header's address
     // and stores through a V# its lanes put together, which no host can evaluate.
-    private static Gen5ShaderProgram BuilderProgram(bool laneStore = true, uint word1 = 4u << 16, uint word3 = 0x16204, bool typed = false) => Program(
+    private static Gen5ShaderProgram BuilderProgram(bool laneStore = true, uint word1 = 4u << 16, uint word3 = 0x16204, bool typed = false, bool data = false) => Program(
     [
         ScalarLoad(0, 0, 20, immediateOffset: (int)CountOffset),
         ScalarLoad(8, 0, 12, 2, immediateOffset: (int)AddressOffset),
@@ -42,7 +43,13 @@ public sealed class DeviceBindingPlanTests
         laneStore ? BufferAccess(LaneStorePc, "BufferStoreDword", 16, indexEnabled: true) : Nop(LaneStorePc),
         // A typed access through the counted V#: its binding needs the words in any case.
         typed ? BufferLoad(ExtraPc, 8, formatted: true) : Nop(ExtraPc),
-        EndProgram(168),
+        // A word of the header that is stored and nothing else.
+        .. data ? new[]
+        {
+            ScalarLoad(168, 0, 40, immediateOffset: (int)DataOffset), Vop1(176, "VMovB32", 7, Gen5Operand.Scalar(40)),
+            BufferAccess(180, "BufferStoreDword", 8, vectorData: 7, indexEnabled: true),
+        } : [],
+        EndProgram(188),
     ]);
 
     private static ShaderResourcePlan Plan(Gen5ShaderProgram program, ulong hash) =>
@@ -164,5 +171,38 @@ public sealed class DeviceBindingPlanTests
         var ranges = DeviceAddressRangePlanner.Evaluate(Plan(program, hash), Inputs([Header, 0], NoRead, NoRead));
         Assert.Contains(ranges, static range => range is { Planned: false, Written: true, Base: 0, Size: 0 });
         Assert.DoesNotContain("unknown_bases=0", DeviceBindingPlan.TakeCounters(), StringComparison.Ordinal);
+    }
+
+    // Such a plan is materialized from its program and by no cache (MaterializeUnkept), so nothing walks its table: a data word
+    // the GPU may still write has to be learned there, or every dispatch waits for it.
+    [Fact]
+    public void ADataWordOfALearnedPlanIsLearnedWithoutACache()
+    {
+        // The check of every materialization walks the table itself, and would learn the word.
+        using var suspension = MaterializationProgramCheck.Suspend();
+        var (program, hash) = (BuilderProgram(data: true), NewHash());
+        Assert.True(DeviceBindingPlan.LearnPending(Plan(program, hash), InputsFor(HeaderMemory().Read), static _ => true));
+        var plan = Plan(program, hash);
+        Assert.NotNull(plan.DeviceBindings);
+        Assert.NotEmpty(plan.DeviceDataSlots);
+        Assert.True(ResourceMaterializer.CanMaterializeUncached(plan));
+        var learned = DeviceDataLoads.CountFor(hash);
+
+        var memory = HeaderMemory();
+        var inputs = new ResourceRuntimeInputs
+        {
+            UserData = new uint[] { Header, 0, Target, 0 },
+            ReadMemory = memory.Read,
+            ReadCleanMemory = memory.Read,
+            DataWritePending = static address => address == Header + DataOffset,
+        };
+        for (var dispatch = 0; dispatch < 64; dispatch++)
+        {
+            var snapshot = new ResourceSnapshot();
+            var specialization = new ResourceSpecialization();
+            Assert.True(ResourceMaterializer.MaterializeUnkept(plan, inputs, ref snapshot, ref specialization, out var failure), $"{failure}");
+        }
+
+        Assert.NotEqual(learned, DeviceDataLoads.CountFor(hash));
     }
 }

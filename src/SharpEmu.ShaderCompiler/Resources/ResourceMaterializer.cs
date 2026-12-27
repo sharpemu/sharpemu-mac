@@ -1987,7 +1987,7 @@ public static partial class ResourceMaterializer
         bool[] activeSources = [];
         var program = inputs.TablePhase is null && !captureSelectorDiagnostic ? plan.MaterializationProgram : null;
         var spareValues = program is not null ? TakeSourceList() : null;
-        if (program is not null && DeviceAddressRangePlanner.AddsInterpretedRanges(plan))
+        if (program is not null && (ExtendsPlannedRanges(plan) || plan.HeapRecordSources.Count != 0))
         {
             RuntimeValueEvaluator.LearnPendingDataOfProgram(plan, inputs);
         }
