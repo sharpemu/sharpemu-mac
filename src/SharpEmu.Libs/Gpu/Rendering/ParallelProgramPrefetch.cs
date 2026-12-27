@@ -1910,6 +1910,13 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
     public static long ResolvingJob => _resolvingJob - 1;
 
+    // A power of two (ResolveCore). Counted per thread, apart from the materialization timings' own sample, which a job of one
+    // of each would otherwise always give to the same one.
+    private const uint DispatchTimingSample = 16;
+
+    [ThreadStatic]
+    private static uint _timedDispatches;
+
     private void ResolveCore(Job job)
     {
         // Read before the host's state: the items counted had run before anything the resolution reads.
@@ -1929,8 +1936,10 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         {
             if (job.Compute is { } compute)
             {
-                // Only a dispatch's job keeps its resolving time (dispatch_saved_ms); a draw's read the clock for nothing.
-                var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                // Only a dispatch's job keeps its resolving time (dispatch_saved_ms); a draw's read the clock for nothing. One job
+                // in DispatchTimingSample is timed and counts that many times: two clock reads at each of a few thousand
+                // dispatches a frame were most of a millisecond.
+                var started = (++_timedDispatches & (DispatchTimingSample - 1)) == 0 ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 // Before the lookup, as for a draw: a take under another stamp is refused (ComputeRefusal.Replanned).
                 job.ProgramState = _executor.ProgramState;
                 var mark = MarkAllocation(AllocationStep.Begin, 0);
@@ -1959,7 +1968,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
                 MarkAllocation(AllocationStep.Bindings, mark);
 
-                job.ResolveTicks = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+                job.ResolveTicks = started == 0 ? 0 : (System.Diagnostics.Stopwatch.GetTimestamp() - started) * DispatchTimingSample;
                 Interlocked.Increment(ref _resolvedCount);
                 Interlocked.Increment(ref _shards[job.Shard].Resolved);
                 Settle(job, 1);
