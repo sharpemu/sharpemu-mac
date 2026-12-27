@@ -2702,6 +2702,7 @@ public sealed partial class AmprAmmTests
         amm.Submit();
         var file = reads.File("floor.bin", [1, 2, 3, 4, 5, 6, 7, 8]);
         var read = reads.Submit(0, 0x7429, reads.Wait(reads.Label, 1), reads.Read(file, prt, 8), reads.Write(reads.Status, 2));
+        var passes = AmprExports.AmprWarningTotals.OrderFloor;
         var started = Stopwatch.GetTimestamp();
         amm.Record(c => c.UnmapToPrt(prt, 0x10 * Page));
         var unmap = reads.Track(amm.SubmitRaw(amm.Context));
@@ -2713,6 +2714,12 @@ public sealed partial class AmprAmmTests
         amm.Write(reads.Label, 1);
         Assert.True(read.Wait(ReadBuffers.Timeout));
         Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT, read.ExecutionResult);
+
+        // The passage is counted, and the line of the read that failed names the buffer the unmap went past: its own.
+        Assert.Equal(passes + 1, AmprExports.AmprWarningTotals.OrderFloor);
+        var passed = System.Text.RegularExpressions.Regex.Match(amm.Errors, @"ampr\.order_floor .* past #(\d+) count=");
+        Assert.True(passed.Success, amm.Errors);
+        Assert.Matches($@"command failed: .* submitted=\d+ms#{passed.Groups[1].Value} .*UnmapToPrt:\S+#\d+>{passed.Groups[1].Value}\b", amm.Errors);
     }
 
     // A read in flight longer than the floor is work that goes on: an unmap of its pages waits for it however long it takes.

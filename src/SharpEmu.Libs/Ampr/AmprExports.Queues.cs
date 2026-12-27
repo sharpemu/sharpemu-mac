@@ -425,7 +425,7 @@ public static partial class AmprExports
         public bool Waits { get; } = waits;
         public long Admitted { get; } = Stopwatch.GetTimestamp();
         // The last earlier buffer one of its commands went past although it holds the command's memory: that buffer could not
-        // finish while the command waited.
+        // finish while the command waited, or nothing showed that it would (the floor).
         public long LetPast;
     }
 
@@ -461,7 +461,10 @@ public static partial class AmprExports
         private static readonly List<QueueOrder> _queues = [];
         private static readonly long FloorTicks = Stopwatch.Frequency;
         private static long _sequence;
-        private static int _floorReports;
+        private static long _floorPasses;
+
+        // The commands that went past earlier work after the floor, since the start.
+        public static long FloorPasses => Interlocked.Read(ref _floorPasses);
 
         // Visible: held by earlier work that pending work shows can finish. Presumed: only by earlier work that can
         // finish if a writer no pending work shows comes.
@@ -637,12 +640,14 @@ public static partial class AmprExports
                         var left = hold == Hold.Visible ? FloorTicks : FloorTicks - (now - presumedSince);
                         if (left <= 0)
                         {
-                            if (Interlocked.Increment(ref _floorReports) <= 64)
+                            work.LetPast = LastHolder(work, address, end, unmap);
+                            var count = Interlocked.Increment(ref _floorPasses);
+                            if (count <= 64 || (count & 0x3FF) == 0)
                             {
                                 Console.Error.WriteLine(
                                     $"[LOADER][WARN] ampr.order_floor queue='{queue.Name}' record={record} {(unmap ? "unmap" : "read")}=0x{address:X}+0x{size:X} " +
                                     $"held_ms={(now - presumedSince) * 1000 / Stopwatch.Frequency}: the earlier work it waits for is parked on a wait " +
-                                    "no pending work meets; it goes on");
+                                    $"no pending work meets; it goes on past #{work.LetPast} count={count}");
                             }
 
                             return;
@@ -738,6 +743,19 @@ public static partial class AmprExports
 
             if (hold == Hold.None && passed != 0) work.LetPast = passed;
             return hold;
+        }
+
+        // The last earlier buffer that holds the range.
+        private static long LastHolder(OrderedWork work, ulong start, ulong end, bool unmap)
+        {
+            var last = 0L;
+            foreach (var earlier in _pending)
+            {
+                if (earlier.Sequence >= work.Sequence) break;
+                if (Holds(earlier, work, start, end, unmap, 0)) last = earlier.Sequence;
+            }
+
+            return last;
         }
 
         // The queues that can go on while the command at record of blocked waits (a least fixed point; its own queue
@@ -890,8 +908,8 @@ public static partial class AmprExports
     internal static (int Pending, int Queues) SubmissionOrderCountsForTests => SubmissionOrder.Counts;
 
     // How often what the capped warnings of these names report has happened, since the start.
-    internal static (long HeaderChanged, long UnknownRecords) AmprWarningTotals =>
-        (Interlocked.Read(ref _headerChanges), Interlocked.Read(ref _unknownRecords));
+    internal static (long OrderFloor, long HeaderChanged, long UnknownRecords) AmprWarningTotals =>
+        (SubmissionOrder.FloorPasses, Interlocked.Read(ref _headerChanges), Interlocked.Read(ref _unknownRecords));
 
     // The record of the result a submission writes when its buffer ends: after every command.
     private const int ResultRecord = int.MaxValue;
