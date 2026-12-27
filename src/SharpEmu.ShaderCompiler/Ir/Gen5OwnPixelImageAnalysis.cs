@@ -283,15 +283,16 @@ public static class Gen5OwnPixelImageAnalysis
 
     private static bool IsOwnPixel(Gen5ShaderInstruction instruction, MemoryAccessInfo access, State? state)
     {
-        // An access the analysis never reached says no rather than reason about dead code.
-        if (state is null || !IsLoadOrStore(access) || instruction.Control is not Gen5ImageControl { A16: false } control)
+        // An access the analysis never reached says no rather than reason about dead code. A texel of a one-dimensional
+        // image is no pixel's own: every pixel of a column of the target addresses it.
+        if (state is null || !IsLoadOrStore(access) || instruction.Control is not Gen5ImageControl { A16: false } control ||
+            access.ImageDimension is ImageDimension.Dim1D or ImageDimension.Dim1DArray)
         {
             return false;
         }
 
-        var oneDimensional = access.ImageDimension is ImageDimension.Dim1D or ImageDimension.Dim1DArray;
         return Holds(state, control.GetAddressRegister(0), Value.PixelX) &&
-            (oneDimensional || Holds(state, control.GetAddressRegister(1), Value.PixelY));
+            Holds(state, control.GetAddressRegister(1), Value.PixelY);
     }
 
     // Whether the register holds the value in every lane of EXEC.
@@ -1037,6 +1038,21 @@ public static class Gen5OwnPixelImageAnalysis
                     Write(destination, width, exec);
                     // A 32-bit form in wave64 writes EXEC_LO alone.
                     output.Exec = next is { } whole && (wave32 || width >= 2) ? whole : Atom(instruction.Pc, 1);
+                    return;
+                }
+
+                if (opcode.Contains("Wrexec", StringComparison.Ordinal))
+                {
+                    // The new mask goes to EXEC and to the destination.
+                    var exec = input.Exec;
+                    Mask? next = !wave32 && width < 2 || Read(0) is not { } source ? null : opcode switch
+                    {
+                        "SAndn1WrexecB64" or "SAndn1WrexecB32" => ~source & exec,
+                        "SAndn2WrexecB64" or "SAndn2WrexecB32" => source & ~exec,
+                        _ => null,
+                    };
+                    Write(destination, width, next);
+                    output.Exec = next ?? Atom(instruction.Pc, 1);
                     return;
                 }
             }

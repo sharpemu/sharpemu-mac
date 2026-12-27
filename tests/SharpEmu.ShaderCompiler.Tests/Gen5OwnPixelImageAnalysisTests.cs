@@ -285,6 +285,56 @@ public sealed class Gen5OwnPixelImageAnalysisTests
         Assert.Equal([true], Analyze());
     }
 
+    // S_ANDN2_WREXEC_B64 writes the lanes of its source that EXEC lacks to EXEC as well as to its destination. After the
+    // then side (x = 7) that is the else side, whose lanes hold the pixel; a second one is back in the then lanes.
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    public void AMaskWriteThatAlsoNarrowsExecIsFollowed(int writes, bool ownPixel)
+    {
+        PixelOf();
+        Add(Vopc(0, "VCmpGtF32", Operand(0), 7));
+        Add(Sop1(0, "SAndSaveexecB64", 20, Gen5Operand.Scalar(Vcc)));
+        Add(MoveVector(0, 2, 7));
+        for (var write = 0; write < writes; write++)
+        {
+            Add(Sop1(0, "SAndn2WrexecB64", 24, Gen5Operand.Scalar(20)));
+        }
+
+        Add(Image(0, "ImageStore", FirstImage, vectorAddress: 2));
+
+        Assert.Equal([ownPixel], Analyze());
+    }
+
+    // S_ANDN1_WREXEC_B64 keeps the lanes of EXEC its source lacks: behind the join, those the compare did not hold in.
+    [Fact]
+    public void AMaskWriteThatRemovesTheThenLanesFromExecIsFollowed()
+    {
+        PixelOf();
+        Add(Vopc(0, "VCmpGtF32", Operand(0), 7));
+        Add(Sop1(0, "SAndSaveexecB64", 20, Gen5Operand.Scalar(Vcc)));
+        Add(MoveVector(0, 2, 7));
+        Add(Sop1(0, "SMovB64", Exec, Gen5Operand.Scalar(20)));
+        Add(Image(0, "ImageStore", SecondImage, vectorAddress: 2));
+        Add(Sop1(0, "SAndn1WrexecB64", 24, Gen5Operand.Scalar(Vcc)));
+        Add(Image(0, "ImageStore", FirstImage, vectorAddress: 2));
+
+        Assert.Equal([false, true], Analyze());
+    }
+
+    // Every pixel of a column of the target addresses the same texel of a one-dimensional image.
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(4u)]
+    public void AOneDimensionalImageIsNotOwnPixel(uint dimension)
+    {
+        PixelOf();
+        Add(Image(0, "ImageLoad", FirstImage, dimension: dimension, vectorAddress: 2));
+        Add(Image(0, "ImageStore", FirstImage, dimension: dimension, vectorAddress: 2));
+
+        Assert.Equal([false, false], Analyze());
+    }
+
     // A relative scalar move writes SGPR[destination + M0], not the register it names: it may overwrite the saved
     // else mask (M0 = 2 from s22) or EXEC itself (M0 = 6 from s120), so the then lanes holding x = 7 may store.
     [Theory]
