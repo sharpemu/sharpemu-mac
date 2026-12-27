@@ -83,7 +83,7 @@ internal static class MetalLibraryPrewarm
         public int State;
         public nint Library;
         public long ReadyTicks;
-        public readonly ManualResetEventSlim Done = new(false);
+        public readonly MetalAwaitedCompile Compile = new();
     }
 
     /// <summary>One recorded source as the list file holds it, for the loader and its tests.</summary>
@@ -377,14 +377,19 @@ internal static class MetalLibraryPrewarm
             return;
         }
 
-        using var background = MetalCompilerService.Background();
+        using var background = MetalCompilerService.Background(slot.Compile.HeldBack);
 
         var started = Stopwatch.GetTimestamp();
         try
         {
             var source = Decompress(slot.Compressed!);
             var library = MetalRenderHost.TryCompileLibrary(_device, source, slot.UsesPerVertexInputs, out var error);
-            if (library == 0)
+            if (slot.Compile.GivenUp)
+            {
+                // A module waited for it and compiles it itself.
+                Interlocked.Increment(ref _claimed);
+            }
+            else if (library == 0)
             {
                 // The runtime compiles it again and reports the error where it knows the shader.
                 Interlocked.Increment(ref _failed);
@@ -420,7 +425,7 @@ internal static class MetalLibraryPrewarm
             Interlocked.Add(ref _compileTicks, Stopwatch.GetTimestamp() - started);
             slot.Compressed = null;
             Volatile.Write(ref slot.State, Ready);
-            slot.Done.Set();
+            slot.Compile.Finish();
         }
     }
 
@@ -500,7 +505,8 @@ internal static class MetalLibraryPrewarm
 
     /// <summary>
     /// The prewarmed library for this source, retained for the caller, waiting for it when
-    /// its compile is under way. False when the caller has to compile it, and then
+    /// its compile is under way and not held back behind the game's others
+    /// (<see cref="MetalAwaitedCompile"/>). False when the caller has to compile it, and then
     /// <see cref="NoteCompiled"/> is owed.
     /// </summary>
     public static bool TryTake(ulong key, out nint library)
@@ -526,7 +532,7 @@ internal static class MetalLibraryPrewarm
         if (Volatile.Read(ref slot.State) == Compiling)
         {
             var started = Stopwatch.GetTimestamp();
-            slot.Done.Wait();
+            slot.Compile.Wait();
             var waited = Stopwatch.GetTimestamp() - started;
             Interlocked.Add(ref _waitTicks, waited);
             Interlocked.Increment(ref _waits);

@@ -46,24 +46,39 @@ internal static class MetalCompilerService
     // Attempts of a background compile that do not count, because a compile of the game's ran beside them.
     private const int MaxDisturbedAttempts = 3;
 
-    private static readonly MetalCompileGate Gate = new();
+    internal static readonly MetalCompileGate Gate = new();
 
     [ThreadStatic]
     private static int t_background;
 
+    [ThreadStatic]
+    private static Func<bool>? t_heldBack;
+
     /// <summary>Whether this thread's compiles are ones nothing waits for.</summary>
     internal static bool InBackground => t_background != 0;
 
-    internal readonly ref struct BackgroundScope
+    internal readonly ref struct BackgroundScope(Func<bool>? outer)
     {
-        public void Dispose() => t_background--;
+        private readonly Func<bool>? _outer = outer;
+
+        public void Dispose()
+        {
+            t_background--;
+            t_heldBack = _outer;
+        }
     }
 
-    /// <summary>The compiles this thread makes until the scope ends are ones nothing waits for.</summary>
-    internal static BackgroundScope Background()
+    /// <summary>
+    /// The compiles this thread makes until the scope ends are ones nothing waits for. The game may wait for one all the same
+    /// (<see cref="MetalAwaitedCompile"/>): <paramref name="heldBack"/> is then asked, outside the gate, each time one has to
+    /// stand behind the game's, and its true gives the compile up.
+    /// </summary>
+    internal static BackgroundScope Background(Func<bool>? heldBack = null)
     {
+        var scope = new BackgroundScope(t_heldBack);
         t_background++;
-        return default;
+        t_heldBack = heldBack;
+        return scope;
     }
 
     /// <summary>One Metal compile: the object it made, or 0 with the NSError.</summary>
@@ -71,7 +86,8 @@ internal static class MetalCompilerService
 
     /// <summary>
     /// Runs <paramref name="compile"/> beside the others, and again alone while the compiler service keeps going away.
-    /// 0 with <paramref name="error"/> when it failed, for that reason or another.
+    /// 0 with <paramref name="error"/> when it failed, for that reason or another; 0 also when a background compile was given
+    /// up to the game (<see cref="Background"/>).
     /// </summary>
     internal static nint Run(Compile compile, string what, ref nint error) => Run(compile, what, ref error, out _);
 
@@ -103,8 +119,18 @@ internal static class MetalCompilerService
     {
         loss = MetalCompilerLoss.None;
         var background = InBackground;
+        var heldBack = background ? t_heldBack : null;
         nint made;
-        gate.EnterBeside(background);
+        if (!gate.TryEnterBeside(background))
+        {
+            if (heldBack?.Invoke() == true)
+            {
+                return 0;
+            }
+
+            gate.EnterBeside(background);
+        }
+
         try
         {
             made = compile(ref error);
@@ -124,6 +150,13 @@ internal static class MetalCompilerService
                 Console.Error.WriteLine(
                     $"[METAL-V2][WARN] The Metal compiler service keeps going away while it builds {what} " +
                     (explained ? "with nothing beside it." : "(macOS was short of memory, or the game compiled beside it)."));
+                break;
+            }
+
+            if (heldBack?.Invoke() == true)
+            {
+                Console.Error.WriteLine(
+                    $"[METAL-V2][WARN] The Metal compiler service went away while building {what}; the game waits for it and builds it itself.");
                 break;
             }
 

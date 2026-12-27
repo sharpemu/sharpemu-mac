@@ -26,15 +26,38 @@ internal sealed class MetalCompileGate
     {
         lock (_sync)
         {
-            while (_gameAlone || _gameWaitingAlone != 0 ||
-                (background && (_gameAsking != 0 || _backgroundAlone || _backgroundWaitingAlone != 0)))
+            while (HasToWait(background))
             {
                 Monitor.Wait(_sync);
             }
 
-            _running++;
-            _backgroundJoined |= _backgroundAlone;
+            StartBeside();
         }
+    }
+
+    /// <summary>As <see cref="EnterBeside"/> when that need not wait; false, without having entered, when it does.</summary>
+    internal bool TryEnterBeside(bool background)
+    {
+        lock (_sync)
+        {
+            if (HasToWait(background))
+            {
+                return false;
+            }
+
+            StartBeside();
+            return true;
+        }
+    }
+
+    private bool HasToWait(bool background) =>
+        _gameAlone || _gameWaitingAlone != 0 ||
+        (background && (_gameAsking != 0 || _backgroundAlone || _backgroundWaitingAlone != 0));
+
+    private void StartBeside()
+    {
+        _running++;
+        _backgroundJoined |= _backgroundAlone;
     }
 
     /// <summary>A turn alone will be wanted: <see cref="EnterAlone"/> must follow.</summary>

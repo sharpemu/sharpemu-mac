@@ -248,4 +248,111 @@ public sealed class MetalCompilerServiceTests
         Assert.Equal(6, attempts);
         Assert.Equal(MetalCompilerLoss.Unexplained, loss);
     }
+
+    // The service goes away on a prewarm's compile, and the game, which has another compile running all along, waits for that
+    // source: alone, the prewarm would get its turn only once the game compiles nothing.
+    [Fact]
+    public void TheGameTakesOverACompileItWaitsForWhenThatHasToBeTriedAgain()
+    {
+        var gate = new MetalCompileGate();
+        var compiling = new MetalAwaitedCompile();
+        var attempts = 0;
+        gate.EnterBeside(background: false);
+        try
+        {
+            var prewarm = Task.Run(() =>
+            {
+                using var background = MetalCompilerService.Background(compiling.HeldBack);
+                nint error = 0;
+                return MetalCompilerService.Run(
+                    gate, (ref nint next) =>
+                    {
+                        attempts++;
+                        SpinWait.SpinUntil(() => compiling.IsWaitedFor, TimeSpan.FromSeconds(10));
+                        next = WentAway;
+                        return 0;
+                    },
+                    "a prewarmed compute", Describe, [1, 1], Plenty, ref error, out _);
+            });
+
+            Assert.True(compiling.Wait(10_000), "the game still waits for the prewarm's compile");
+            Assert.True(prewarm.Wait(TimeSpan.FromSeconds(10)));
+            Assert.Equal(0, prewarm.Result);
+            Assert.Equal(1, attempts);
+            Assert.True(compiling.GivenUp);
+
+            nint own = 0;
+            Assert.Equal(7, MetalCompilerService.Run(
+                gate, (ref nint _) => 7, "the same compute", Describe, [1, 1], Plenty, ref own, out _));
+        }
+        finally
+        {
+            gate.Exit(alone: false, background: false);
+        }
+    }
+
+    // As above, for a prewarm's compile that has not started: one of the game's is between two attempts.
+    [Fact]
+    public void TheGameTakesOverACompileItWaitsForThatStandsAtTheGate()
+    {
+        var gate = new MetalCompileGate();
+        var compiling = new MetalAwaitedCompile();
+        gate.AskAlone(background: false);
+        var waited = Task.Run(() => compiling.Wait(10_000));
+        Assert.True(SpinWait.SpinUntil(() => compiling.IsWaitedFor, TimeSpan.FromSeconds(10)));
+        var attempts = 0;
+        var prewarm = Task.Run(() =>
+        {
+            using var background = MetalCompilerService.Background(compiling.HeldBack);
+            nint error = 0;
+            return MetalCompilerService.Run(
+                gate, (ref nint _) => ++attempts, "a prewarmed compute", Describe, [1, 1], Plenty, ref error, out _);
+        });
+
+        try
+        {
+            Assert.True(waited.Wait(TimeSpan.FromSeconds(20)) && waited.Result, "the game still waits for the prewarm's compile");
+            Assert.True(prewarm.Wait(TimeSpan.FromSeconds(10)));
+            Assert.Equal((0, 0), ((int)prewarm.Result, attempts));
+            Assert.True(compiling.GivenUp);
+        }
+        finally
+        {
+            gate.EnterAlone(background: false);
+            gate.Exit(alone: true, background: false);
+        }
+    }
+
+    [Fact]
+    public void ACompileNobodyWaitsForIsTriedAgainAndNobodyWaitsForItFromThenOn()
+    {
+        var compiling = new MetalAwaitedCompile();
+        var attempts = 0;
+        nint error = 0;
+        using (MetalCompilerService.Background(compiling.HeldBack))
+        {
+            var made = MetalCompilerService.Run(
+                new MetalCompileGate(), (ref nint next) =>
+                {
+                    Assert.Equal(attempts != 0, compiling.IsOver);
+                    next = attempts++ == 0 ? WentAway : 0;
+                    return attempts == 1 ? 0 : 7;
+                },
+                "a prewarmed compute", Describe, [1, 1], Plenty, ref error, out _);
+            Assert.Equal(7, made);
+        }
+
+        Assert.Equal(2, attempts);
+        Assert.False(compiling.GivenUp);
+        Assert.True(compiling.Wait(0));
+        Assert.False(MetalCompilerService.InBackground);
+    }
+
+    [Theory]
+    [InlineData("Compilation failed due to an interrupted connection: XPC_ERROR_CONNECTION_INTERRUPTED.", true)]
+    [InlineData("XPC_ERROR_CONNECTION_INVALID", true)]
+    [InlineData("program_source:4:2: error: use of undeclared identifier", false)]
+    [InlineData(null, false)]
+    public void OnlyAServiceThatWentAwayIsAFailureOfTheService(string? description, bool failure) =>
+        Assert.Equal(failure, MetalCompilerService.IsFailure(description));
 }
