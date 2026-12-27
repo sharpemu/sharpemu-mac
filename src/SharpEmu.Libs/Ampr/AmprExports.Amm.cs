@@ -1288,6 +1288,7 @@ public static partial class AmprExports
             _ammMappings.Clear();
             _ammPrt.Clear();
             _ammPageHolders.Clear();
+            AmmHistory.ResetLocked();
             _ammAreaReserved = false;
             _ammAddressSlot = 0;
         }

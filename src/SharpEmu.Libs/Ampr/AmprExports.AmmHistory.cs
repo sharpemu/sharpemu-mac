@@ -33,6 +33,13 @@ public static partial class AmprExports
             _entries[_count++ & (Length - 1)] = new(Stopwatch.GetTimestamp(), AmmCommandKind.Unmap, address, 0, size, 0,
                 work?.Sequence ?? 0, work?.LetPast ?? 0, true);
 
+        // Under _ammGate.
+        public static void ResetLocked()
+        {
+            Array.Clear(_entries);
+            _count = 0;
+        }
+
         /// <summary>The mapped pages of the range now, the last commands that touched it, the newest first, and the submitted
         /// ones that have not run yet. With a time limit it reads the commands without the lock when a stopped thread, or this
         /// one, holds it: unlocked=1, and an entry may then be half written.</summary>
