@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 
@@ -123,8 +124,45 @@ internal sealed partial class MaterializationProgram
     private static ILevelReader? LevelReader(ResourceRuntimeInputs inputs) =>
         IndirectRebind && !inputs.ReadsClean && inputs.TablePhase is null && !ResourceMaterializer.SpeculativeReadActive &&
         inputs.ReadResidentMemory?.Target is ILevelReader host && ReferenceEquals(host, inputs.ReadMemory?.Target) &&
-        ReferenceEquals(host, inputs.PrepareWordReads?.Target) && ReferenceEquals(host, inputs.ReadCleanMemory?.Target)
+        (inputs.PrepareWordReads is null || ReferenceEquals(host, inputs.PrepareWordReads.Target)) &&
+        ReferenceEquals(host, inputs.ReadCleanMemory?.Target)
             ? host : null;
+
+    // A run's bytes into its registers; each word is loaded once. Four words are widened at a time where the run's
+    // registers follow each other (WordRun.LinearTarget).
+    internal static void StoreRun(in WordRun run, ReadOnlySpan<byte> bytes, int[] targets, int[] offsets, ulong[] values, bool[] valid)
+    {
+        if (run.LinearTarget < 0)
+        {
+            for (var i = run.Start; i < run.End; i++)
+            {
+                values[targets[i]] = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes[offsets[i]..]);
+                valid[targets[i]] = true;
+            }
+
+            return;
+        }
+
+        var words = MemoryMarshal.Cast<byte, uint>(bytes[..run.Bytes]);
+        ref var source = ref MemoryMarshal.GetReference(words);
+        ref var value = ref MemoryMarshal.GetReference(values.AsSpan(run.LinearTarget, words.Length));
+        ref var known = ref MemoryMarshal.GetReference(valid.AsSpan(run.LinearTarget, words.Length));
+        var word = 0;
+        for (; word <= words.Length - 4; word += 4)
+        {
+            var (low, high) = Vector128.Widen(Vector128.LoadUnsafe(ref source, (nuint)word));
+            low.StoreUnsafe(ref value, (nuint)word);
+            high.StoreUnsafe(ref value, (nuint)word + 2);
+            // Four times true.
+            Unsafe.WriteUnaligned(ref Unsafe.As<bool, byte>(ref Unsafe.Add(ref known, word)), 0x01010101u);
+        }
+
+        for (; word < words.Length; word++)
+        {
+            Unsafe.Add(ref value, word) = Unsafe.Add(ref source, word);
+            Unsafe.Add(ref known, word) = true;
+        }
+    }
 
     // A level often loads each descriptor in consecutive words from one pointer. Only the
     // offsets and result registers are static. Resolve the live pointers and read the bytes
@@ -171,23 +209,6 @@ internal sealed partial class MaterializationProgram
                 start = end;
             }
             return useful ? new([.. runs], Array.ConvertAll(reads, read => read.Target), offsets) : null;
-        }
-
-        // The reader already completed into private scratch. Widen four unsigned words
-        // per load, then finish the tail without reading beyond the guest range.
-        private static void StoreLinear(in WordRun run, ReadOnlySpan<byte> bytes, Scratch scratch)
-        {
-            var words = MemoryMarshal.Cast<byte, uint>(bytes);
-            var values = scratch.Values.AsSpan(run.LinearTarget, words.Length);
-            var i = 0;
-            if (Vector256.IsHardwareAccelerated)
-                for (; i <= words.Length - 4; i += 4)
-                {
-                    var packed = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(words), (nuint)i);
-                    Vector256.WidenLower(packed.ToVector256()).StoreUnsafe(ref MemoryMarshal.GetReference(values), (nuint)i);
-                }
-            for (; i < words.Length; i++) values[i] = words[i];
-            scratch.Valid.AsSpan(run.LinearTarget, words.Length).Fill(true);
         }
 
         private static long RelativeOffset(ReadStep read) => read.Kind == ScalarValueKind.ScalarBufferWord
@@ -249,47 +270,40 @@ internal sealed partial class MaterializationProgram
             if (runs.Length > 1 && LevelReader(inputs) is { } reader &&
                 reader.TryLevel(runs, addresses, targets, offsets, scratch.Values, scratch.Valid))
             {
-                // A recording evaluation (ReadProof) notes every word it reads, in the order the loops below do.
                 if (scratch.Recording)
-                    foreach (var run in runs)
-                        for (var i = run.Start; i < run.End; i++)
-                            scratch.NoteRead(addresses[run.Start] + (uint)offsets[i], (uint)scratch.Values[targets[i]]);
+                    foreach (var run in runs) NoteRun(in run, scratch);
                 return true;
             }
 
             prepare?.Invoke(addresses.AsSpan(0, reads.Length));
             foreach (var run in runs)
             {
-                var address = addresses[run.Start];
                 if (run.Bytes > sizeof(uint))
                 {
                     var bytes = scratch.ReadBuffer(run.Bytes);
-                    if (resident(address, bytes, inputs.ReadsClean))
+                    if (resident(addresses[run.Start], bytes, inputs.ReadsClean))
                     {
-                        // A linear store notes no words.
-                        if (run.LinearTarget >= 0 && !scratch.Recording)
-                        {
-                            StoreLinear(in run, bytes, scratch);
-                            continue;
-                        }
-                        for (var i = run.Start; i < run.End; i++)
-                        {
-                            var word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes[offsets[i]..]);
-                            scratch.Values[targets[i]] = word;
-                            scratch.Valid[targets[i]] = true;
-                            // A recording evaluation (ReadProof) notes every word it reads, as ReadLevel does.
-                            if (scratch.Recording)
-                            {
-                                scratch.NoteRead(address + (uint)offsets[i], word);
-                            }
-                        }
+                        StoreRun(in run, bytes, targets, offsets, scratch.Values, scratch.Valid);
+                        if (scratch.Recording) NoteRun(in run, scratch);
                         continue;
                     }
                 }
-                for (var i = run.Start; i < run.End; i++)
-                    ReadWord(inputs, address + (uint)offsets[i], scratch.NullBases[run.Start], reads[i].Absolute, targets[i], scratch);
+                ReadWords(in run, reads, inputs, scratch);
             }
             return true;
+        }
+
+        private void ReadWords(in WordRun run, ReadStep[] reads, ResourceRuntimeInputs inputs, Scratch scratch)
+        {
+            for (var i = run.Start; i < run.End; i++)
+                ReadWord(inputs, scratch.Addresses[run.Start] + (uint)offsets[i], scratch.NullBases[run.Start], reads[i].Absolute, targets[i], scratch);
+        }
+
+        // A recording evaluation (ReadProof) notes every word it reads, in the order of the level's reads, as ReadLevel does.
+        private void NoteRun(in WordRun run, Scratch scratch)
+        {
+            for (var i = run.Start; i < run.End; i++)
+                scratch.NoteRead(scratch.Addresses[run.Start] + (uint)offsets[i], (uint)scratch.Values[targets[i]]);
         }
     }
 

@@ -20,8 +20,16 @@ public sealed class IndirectLevelReaderTests
     private const ulong FirstTable = PipelineTestGuest.MemoryBase + 0x40000;
     private const ulong SecondTable = PipelineTestGuest.MemoryBase + 0x50000;
 
-    private sealed class LevelHost(ICpuMemory memory) : FakePipelineHost(memory), MaterializationProgram.ILevelReader
+    private sealed class LevelHost(ICpuMemory memory) : FakePipelineHost(memory), MaterializationProgram.ILevelReader, IShaderPipelineHost
     {
+        public int Prepared { get; private set; }
+
+        public bool Prepares { get; set; }
+
+        bool IShaderPipelineHost.PreparesGuestWordReads => Prepares;
+
+        void IShaderPipelineHost.PrepareGuestWordReads(ReadOnlySpan<ulong> addresses) => Prepared++;
+
         public int Levels { get; private set; }
 
         public bool Declines { get; set; }
@@ -60,10 +68,10 @@ public sealed class IndirectLevelReaderTests
         0xBF810000,
     ];
 
-    private static (ShaderPipelineCache Cache, PipelineTestGuest Guest, LevelHost Host, RegisterBanks Banks) Setup()
+    private static (ShaderPipelineCache Cache, PipelineTestGuest Guest, LevelHost Host, RegisterBanks Banks) Setup(bool prepares = false)
     {
         var guest = new PipelineTestGuest();
-        var host = new LevelHost(guest.Memory) { ResidentReads = true, ComputeImageDescriptorLimits = ImageBindingTestProgram.Limits };
+        var host = new LevelHost(guest.Memory) { ResidentReads = true, Prepares = prepares, ComputeImageDescriptorLimits = ImageBindingTestProgram.Limits };
         guest.RegisterProgram(CodeAddress, HeaderAddress, Code);
         foreach (var table in new[] { FirstTable, SecondTable })
         {
@@ -115,6 +123,17 @@ public sealed class IndirectLevelReaderTests
         Assert.Contains(rebound.Input.Stage.Resources.Images, image => image[0] == 0x83u);
         Assert.Contains(rebound.Input.Stage.Resources.Images, image => image[0] == 0x20u);
         Assert.DoesNotContain(first.Input.Stage.Resources.Images, image => image[0] == 0x83u);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnlyAHostThatPreparesWordsIsGivenTheirAddresses(bool prepares)
+    {
+        using var fatal = new FatalScope();
+        var (cache, _, host, banks) = Setup(prepares);
+        Assert.True(cache.GetComputeProgram(banks, 0x8001, 1, 1, 1).Available);
+        Assert.Equal(prepares, host.Prepared != 0);
     }
 
     [Fact]

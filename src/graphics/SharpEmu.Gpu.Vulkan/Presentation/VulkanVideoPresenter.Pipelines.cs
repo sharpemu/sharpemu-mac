@@ -583,6 +583,8 @@ internal static unsafe partial class VulkanVideoPresenter
         // when they lie in more than one readback window, so the reads that follow find them clean. A word its read serves
         // without a round trip (a clean page, a known write, queued work it waits for) is left to that read, and words of
         // one window are left to the round trip of the first of them: no round trip is added, and the words read are the same.
+        public bool PreparesGuestWordReads => true;
+
         public void PrepareGuestWordReads(ReadOnlySpan<ulong> addresses)
         {
             // A run barrier can resolve a worker's member here while the renderer waits for it.

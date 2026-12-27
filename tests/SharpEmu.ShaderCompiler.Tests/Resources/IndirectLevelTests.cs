@@ -83,6 +83,31 @@ public sealed class IndirectLevelTests
         Assert.Equal(2 * calls, reader.Reads);
     }
 
+    // Four words at a time and the rest one by one, into registers that follow each other; the ones around them stay.
+    [Theory]
+    [InlineData(4)]
+    [InlineData(7)]
+    [InlineData(8)]
+    [InlineData(17)]
+    public void ARunIsStoredIntoItsRegistersAlone(int words)
+    {
+        var bytes = MemoryMarshal.AsBytes(Enumerable.Range(0, words).Select(word => 0xF0000001u + (uint)word).ToArray().AsSpan()).ToArray();
+        int[] offsets = [.. Enumerable.Range(0, words).Select(word => word * 4)];
+        foreach (var linear in new[] { true, false })
+        {
+            int[] targets = [.. Enumerable.Range(0, words).Select(word => linear ? 3 + word : 3 + words - 1 - word)];
+            var values = Enumerable.Repeat(ulong.MaxValue, words + 6).ToArray();
+            var valid = new bool[words + 6];
+            MaterializationProgram.StoreRun(new(0, words, words * 4, linear ? 3 : -1), bytes, targets, offsets, values, valid);
+            for (var register = 0; register < values.Length; register++)
+            {
+                var word = Array.IndexOf(targets, register);
+                Assert.Equal(word >= 0 ? 0xF0000001ul + (ulong)word : ulong.MaxValue, values[register]);
+                Assert.Equal(word >= 0, valid[register]);
+            }
+        }
+    }
+
     // A host that compares recorded words (ResourceMaterializer.ReadProofs) records every evaluation. The words a level
     // reader read are in the proof as they are without one, so a revalidation still sees any of them change.
     [Fact]

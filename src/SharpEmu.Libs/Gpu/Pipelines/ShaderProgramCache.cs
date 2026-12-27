@@ -688,7 +688,7 @@ internal sealed partial class ShaderProgramCache
     private readonly bool _spirvDumpEnabled = string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_DUMP_SPIRV"), "1", StringComparison.Ordinal);
 
     private readonly GuestWordReader _readGuestWord;
-    private readonly GuestWordReadsPreparer _prepareGuestWordReads;
+    private readonly GuestWordReadsPreparer? _prepareGuestWordReads;
     private readonly GuestWordReader _readCleanGuestWord;
     private readonly ResidentGuestBytesReader _readResidentGuestBytes;
     private readonly ResidentGuestBytesReader? _prefetchResidentGuestBytes;
@@ -724,7 +724,7 @@ internal sealed partial class ShaderProgramCache
         _compiler = compiler;
         _host = host;
         _readGuestWord = ReadGuestWord;
-        _prepareGuestWordReads = PrepareGuestWordReads;
+        _prepareGuestWordReads = host.PreparesGuestWordReads ? PrepareGuestWordReads : null;
         _levelReader = host as MaterializationProgram.ILevelReader;
         _readCleanGuestWord = ReadCleanGuestWord;
         _readResidentGuestBytes = ReadResidentGuestBytes;

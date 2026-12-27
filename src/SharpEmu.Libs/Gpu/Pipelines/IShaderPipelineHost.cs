@@ -228,6 +228,9 @@ public interface IShaderPipelineHost
     {
     }
 
+    // Whether PrepareGuestWordReads does anything: without it no materialization collects the addresses of its words.
+    bool PreparesGuestWordReads => false;
+
     // Reads one guest dword only when no GPU work may still own the range.
     bool TryReadCleanGuestWord(ulong address, out uint word);
 
