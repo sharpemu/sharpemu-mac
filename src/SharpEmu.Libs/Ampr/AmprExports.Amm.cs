@@ -569,8 +569,13 @@ public static partial class AmprExports
     // A prefix with both kept the worker parked while it mapped, which is most of its work: a title that streams its world
     // sends a few dozen commands at once, and the worker stood for 30 to 80 ms. So the pages the prefix takes are released
     // first, in a change of their own, and the commands then run over ranges the GPU knows nothing of. No command of a prefix
-    // takes pages an earlier one maps (OverlapsPrefix), and each still releases what it finds, so the outcome is the same. A
-    // prefix that moves pages or changes their protection needs them where they are and stays whole.
+    // takes pages an earlier one maps (OverlapsPrefix), and each still releases what it finds, so the outcome of a prefix that
+    // runs to its end is the same. A prefix that moves pages or changes their protection needs them where they are and stays whole.
+    //
+    // A command that fails ends its buffer, and the pages of the commands behind it are then gone although those never ran. No
+    // title can depend on them: the console ends the application on a failed command (ReportAmmFailure). An UnmapToPrt of a
+    // range that is not PRT is looked at first; what is left is a map or a commit the pool has no pages for, and this
+    // release makes that rarer, since the pages of the whole prefix are back in the pool before the first one asks.
     private static void ReleaseTakenPagesFirst(CpuContext ctx, CapturedCommands captured, int start, int end)
     {
         if (!AmmReleasesFirst) return;
