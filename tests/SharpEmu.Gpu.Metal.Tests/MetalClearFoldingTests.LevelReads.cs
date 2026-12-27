@@ -61,6 +61,9 @@ public sealed unsafe partial class MetalClearFoldingTests
         public bool Read(MetalRenderHost host) =>
             ((MaterializationProgram.ILevelReader)host).TryLevel(Runs, Addresses, Targets, Offsets, Values, Valid);
 
+        public bool ReadRuns(MetalRenderHost host, out ulong left) =>
+            ((MaterializationProgram.ILevelReader)host).TryRuns(Runs, Addresses, Targets, Offsets, Values, Valid, out left);
+
         public void AssertUntouched()
         {
             Assert.All(Values, value => Assert.Equal(Untouched, value));

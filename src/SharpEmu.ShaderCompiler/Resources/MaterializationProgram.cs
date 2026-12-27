@@ -116,13 +116,24 @@ internal sealed partial class MaterializationProgram
         bool CanSkipFullGuard => false;
         bool TryLevel(WordRun[] runs, ulong[] addresses, int[] targets, int[] offsets, ulong[] values, bool[] valid);
         bool TryGuard(ulong address, Span<uint> words);
+
+        // On a thread that resolves ahead of the GPU worker: every run of two words or more that a resident read of it
+        // (ReadResidentMemory) would answer is read into its registers, asked about and noted as that read is. The runs
+        // named in left (bit n: run n) are the caller's to read word by word. False: nothing was asked or read.
+        bool TryRuns(WordRun[] runs, ulong[] addresses, int[] targets, int[] offsets, ulong[] values, bool[] valid, out ulong left)
+        {
+            left = 0;
+            return false;
+        }
     }
 
     [ThreadStatic] internal static bool IndirectRebind;
 
+    private static ILevelReader? LevelReader(ResourceRuntimeInputs inputs) => IndirectRebind ? RunReader(inputs) : null;
+
     // A recorder, a speculative read or a replacement delegate must still see every read.
-    private static ILevelReader? LevelReader(ResourceRuntimeInputs inputs) =>
-        IndirectRebind && !inputs.ReadsClean && inputs.TablePhase is null && !ResourceMaterializer.SpeculativeReadActive &&
+    private static ILevelReader? RunReader(ResourceRuntimeInputs inputs) =>
+        !inputs.ReadsClean && inputs.TablePhase is null && !ResourceMaterializer.SpeculativeReadActive &&
         inputs.ReadResidentMemory?.Target is ILevelReader host && ReferenceEquals(host, inputs.ReadMemory?.Target) &&
         (inputs.PrepareWordReads is null || ReferenceEquals(host, inputs.PrepareWordReads.Target)) &&
         ReferenceEquals(host, inputs.ReadCleanMemory?.Target)
@@ -272,6 +283,18 @@ internal sealed partial class MaterializationProgram
             {
                 if (scratch.Recording)
                     foreach (var run in runs) NoteRun(in run, scratch);
+                return true;
+            }
+
+            if (RunReader(inputs) is { } runReader &&
+                runReader.TryRuns(runs, addresses, targets, offsets, scratch.Values, scratch.Valid, out var left))
+            {
+                if (left == 0 && !scratch.Recording) return true;
+                for (var index = 0; index < runs.Length; index++, left >>= 1)
+                {
+                    if ((left & 1) != 0) ReadWords(in runs[index], reads, inputs, scratch);
+                    else if (scratch.Recording) NoteRun(in runs[index], scratch);
+                }
                 return true;
             }
 

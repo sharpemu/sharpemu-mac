@@ -20,6 +20,13 @@ internal sealed partial class ShaderProgramCache : MaterializationProgram.ILevel
         ulong[] values, bool[] valid) =>
         _levelReader is { } reader && !TracesLookups && reader.TryLevel(runs, addresses, targets, offsets, values, valid);
 
+    bool MaterializationProgram.ILevelReader.TryRuns(MaterializationProgram.WordRun[] runs, ulong[] addresses, int[] targets, int[] offsets,
+        ulong[] values, bool[] valid, out ulong left)
+    {
+        left = 0;
+        return _levelReader is { } reader && !TracesLookups && reader.TryRuns(runs, addresses, targets, offsets, values, valid, out left);
+    }
+
     bool MaterializationProgram.ILevelReader.TryGuard(ulong address, Span<uint> words) =>
         _levelReader is { } reader && !TracesLookups && reader.TryGuard(address, words);
 }

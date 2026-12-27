@@ -22,6 +22,10 @@ public sealed class IndirectLevelReaderTests
 
     private sealed class LevelHost(ICpuMemory memory) : FakePipelineHost(memory), MaterializationProgram.ILevelReader, IShaderPipelineHost
     {
+        public int RunCalls { get; private set; }
+
+        public bool ReadsRuns { get; set; }
+
         public int Prepared { get; private set; }
 
         public bool Prepares { get; set; }
@@ -29,6 +33,22 @@ public sealed class IndirectLevelReaderTests
         bool IShaderPipelineHost.PreparesGuestWordReads => Prepares;
 
         void IShaderPipelineHost.PrepareGuestWordReads(ReadOnlySpan<ulong> addresses) => Prepared++;
+
+        public bool TryRuns(MaterializationProgram.WordRun[] runs, ulong[] addresses, int[] targets, int[] offsets, ulong[] values, bool[] valid,
+            out ulong left)
+        {
+            left = 0;
+            if (!ReadsRuns)
+            {
+                return false;
+            }
+
+            RunCalls++;
+            var levels = Levels;
+            var read = TryLevel(runs, addresses, targets, offsets, values, valid);
+            Levels = levels;
+            return read;
+        }
 
         public int Levels { get; private set; }
 
@@ -134,6 +154,25 @@ public sealed class IndirectLevelReaderTests
         var (cache, _, host, banks) = Setup(prepares);
         Assert.True(cache.GetComputeProgram(banks, 0x8001, 1, 1, 1).Available);
         Assert.Equal(prepares, host.Prepared != 0);
+    }
+
+    // A direct dispatch's rebind hands the runs of its level on in one call, with or without a host that prepares words.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADirectRebindReadsItsRunsInOneCall(bool prepares)
+    {
+        using var fatal = new FatalScope();
+        var (cache, guest, host, banks) = Setup(prepares);
+        Assert.True(cache.GetComputeProgram(banks, 0x8001, 1, 1, 1).Available);
+        var prepared = host.Prepared;
+        host.ReadsRuns = true;
+        guest.WriteWords(SecondTable + 0x1000, 0x83, 77u << 20, 3u | (3u << 14), 0xFACu | (9u << 28), 0, 0, 0, 0);
+        SetTable(banks, 2, SecondTable + 0x1000);
+        var rebound = cache.GetComputeProgram(banks, 0x8001, 1, 1, 1);
+        Assert.Contains(rebound.Input.Stage.Resources.Images, image => image[0] == 0x83u);
+        Assert.Contains(rebound.Input.Stage.Resources.Images, image => image[0] == 0x20u);
+        Assert.Equal((1, 0, prepared), (host.RunCalls, host.Levels, host.Prepared));
     }
 
     [Fact]

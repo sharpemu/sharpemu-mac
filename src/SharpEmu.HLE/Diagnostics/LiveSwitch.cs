@@ -285,6 +285,10 @@ public static class LiveSwitches
     // either way stays valid.
     public static readonly LiveSwitch FastHeapPrograms = Add(Flag("SHARPEMU_RESOURCE_FAST_HEAP_PROGRAMS"));
 
+    // A resolving thread reads the descriptor runs of a level in one call (MetalRenderHost.LevelReads.cs, TryRuns). Read
+    // there at each level: what a resolution notes about its reads is the same either way.
+    public static readonly LiveSwitch ResolveRunReads = Add(Flag("SHARPEMU_METAL_V2_RESOLVE_RUN_READS"));
+
     // The binding packet pool holds what a full command queue has in flight, not 512 (MetalRenderHost.BindingPackets.cs).
     public static readonly LiveSwitch DeepPacketPool = Add(Flag("SHARPEMU_METAL_V2_PACKET_POOL_DEEP"));
 

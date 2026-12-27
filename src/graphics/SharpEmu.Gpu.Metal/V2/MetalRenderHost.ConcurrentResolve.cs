@@ -344,10 +344,15 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         MaskVerified,
         // Words a pending copy writes, answered from the copy line (TryReadGuestWordConcurrent).
         CopyLineWord,
+        // Descriptor runs a resolution read in one call for their level, and those of the same levels left to their words
+        // (MetalRenderHost.LevelReads.cs, TryRuns).
+        GroupedRun,
+        GroupedRunLeft,
     }
 
     private static readonly string[] OwnerTestCounterNames =
-        ["page", "line", "word", "recheck", "image_locks", "serial_reads", "overlay_calls", "mask_words", "mask_stale", "mask_refused", "mask_verified", "copy_line_words"];
+        ["page", "line", "word", "recheck", "image_locks", "serial_reads", "overlay_calls", "mask_words", "mask_stale", "mask_refused", "mask_verified", "copy_line_words", "grouped_runs",
+            "grouped_runs_left"];
 
     private readonly long[] _ownerTests = new long[OwnerTestCounterNames.Length];
 
