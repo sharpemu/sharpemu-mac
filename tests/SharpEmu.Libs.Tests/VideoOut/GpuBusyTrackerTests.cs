@@ -113,4 +113,19 @@ public sealed class GpuBusyTrackerTests
 
         Assert.Equal(200.001, tracker.TakeBusySeconds(0, 300), 6);
     }
+
+    // With the display off nobody takes the time: a run of ten minutes filled the list, and each command buffer sorted it again.
+    [Fact]
+    public void ATrackerNobodyReadsSortsOnceForManyBuffersAndKeepsTheNewest()
+    {
+        var tracker = new GpuBusyTracker();
+        const int buffers = 4 * GpuBusyTracker.MaxIntervals;
+        for (var index = 0; index < buffers; index++)
+        {
+            tracker.Record(index, index + 0.5);
+        }
+
+        Assert.InRange(tracker.Merges, 1, 8);
+        Assert.Equal(50, tracker.TakeBusySeconds(buffers - 100, buffers), 6);
+    }
 }

@@ -16,18 +16,23 @@ namespace SharpEmu.Libs.VideoOut;
 /// </remarks>
 internal sealed class GpuBusyTracker
 {
-    // A window rarely holds more than a few thousand command buffers; past this the list is
-    // merged in place, and if even the merged list is full the interval is dropped.
-    private const int MaxIntervals = 1 << 16;
+    // A window rarely holds more than a few thousand command buffers; past this the list is merged in place, and if that
+    // leaves it more than half full the older half goes. Only a tracker nobody reads gets there (the display is off): with
+    // the oldest kept instead, every further command buffer sorted the whole list again, on the GPU worker, for good.
+    internal const int MaxIntervals = 1 << 16;
 
     private readonly object _gate = new();
     private Interval[] _intervals = new Interval[256];
     private int _count;
+    private long _merges;
     private double _countedUntil = double.NegativeInfinity;
     private bool _hasSamples;
 
     /// <summary>True once any interval has been recorded; false means the backend does not report GPU time.</summary>
     public bool HasSamples => Volatile.Read(ref _hasSamples);
+
+    /// <summary>How often the list was sorted (tests).</summary>
+    internal long Merges => _merges;
 
     /// <summary>Records one command buffer's GPU execution interval.</summary>
     public void Record(double start, double end)
@@ -48,9 +53,10 @@ internal sealed class GpuBusyTracker
                 else
                 {
                     Merge();
-                    if (_count == _intervals.Length)
+                    if (_count > MaxIntervals / 2)
                     {
-                        return;
+                        Array.Copy(_intervals, _count - MaxIntervals / 2, _intervals, 0, MaxIntervals / 2);
+                        _count = MaxIntervals / 2;
                     }
                 }
             }
@@ -113,6 +119,7 @@ internal sealed class GpuBusyTracker
             return;
         }
 
+        _merges++;
         Array.Sort(_intervals, 0, _count, StartComparer.Instance);
         var merged = 0;
         for (var index = 1; index < _count; index++)
