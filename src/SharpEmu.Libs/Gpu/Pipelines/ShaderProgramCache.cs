@@ -3416,6 +3416,25 @@ internal sealed partial class ShaderProgramCache
             memory.Kind is MemoryResourceKind.LocalDataShare or MemoryResourceKind.Scratch) &&
         !plan.Graph.Program.Instructions.Any(static instruction => instruction.Control is SharpEmu.ShaderCompiler.ShaderCallFaultControl);
 
+    // ShaderProgramInfo.FixedStores, for a permutation whose buffers are the plan's, one for one.
+    internal static FixedBufferStores.Run[]?[]? FindFixedStores(ShaderResourcePlan plan, ShaderResourceInfo permutation)
+    {
+        if (permutation.Buffers.Count != plan.Info.Buffers.Count)
+        {
+            return null;
+        }
+
+        for (var index = 0; index < permutation.Buffers.Count; index++)
+        {
+            if (permutation.Buffers[index].Source != plan.Info.Buffers[index].Source)
+            {
+                return null;
+            }
+        }
+
+        return FixedBufferStores.Find(plan);
+    }
+
     // Table blocks are for graphics stages: compute programs that read their buffers through them gave wrong results
     // or stalled, so compute programs keep descriptor buffer bindings.
     private bool UsesTableBlocks(ShaderStage stage) => UsesTableBlocks(_host, stage);
@@ -4747,6 +4766,7 @@ internal sealed partial class ShaderProgramCache
             DeviceAddressHandleCount = entry.Plan.DeviceAddressRanges.Count,
             DeviceWritesOnlyThroughTables = DeviceWritesOnlyThroughTables(entry.Plan),
             StoresNoGuestMemory = StoresNoGuestMemory(entry.Plan),
+            FixedStores = FindFixedStores(entry.Plan, info),
             ConstantStoreValue = FindConstantStoreValue(entry.Program),
             HasBitwiseExclusiveOr = entry.HasBitwiseExclusiveOr,
             ConstantFill = entry.ConstantFill,

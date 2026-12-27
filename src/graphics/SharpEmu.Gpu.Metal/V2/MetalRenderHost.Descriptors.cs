@@ -1671,10 +1671,7 @@ internal sealed partial class MetalRenderHost
                     SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.SetWriter(stage.Program.Hash);
                 }
 
-                _gpuWrites.Writer = stage.Program.Hash;
-                NoteGuestMemoryWrite(descriptor.Address, size, MetalGpuWriteOrigin.StorageBuffer);
-                _gpuWrites.Writer = 0;
-                NoteWriteProvenance(descriptor.Address, size, stage.Program.Hash, 0);
+                NoteStorageBufferWrite(stage, index, in descriptor, size, in range);
             }
         }
 

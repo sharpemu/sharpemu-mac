@@ -126,6 +126,12 @@ public class ShaderProgramInfo
     /// </summary>
     public bool DeviceWritesOnlyThroughTables { get; init; }
 
+    /// <summary>
+    /// By the index of the buffer in <see cref="Buffers"/>: the bytes the program can store through it, where all its stores
+    /// have constant offsets (FixedBufferStores); null where they may land anywhere in the buffer, or when no buffer has any.
+    /// </summary>
+    public FixedBufferStores.Run[]?[]? FixedStores { get; init; }
+
     // Whether no permutation of the program can store in guest memory (ShaderProgramCache.StoresNoGuestMemory); false when
     // unknown. Internal, so not a part of the permutation's name (GraphicsPrewarmList).
     internal bool StoresNoGuestMemory { get; init; }

@@ -97,6 +97,16 @@ if (args.Length == 2 && string.Equals(args[0], "--corpus-plan", StringComparison
         _ => $"{value.Kind}({string.Join(", ", value.Operands.Select(operand => Describe(operand, depth + 1)))})",
     };
     Console.WriteLine($"hash=0x{plan.Hash:X16} device={plan.Info.UsesDeviceAddresses} writes={plan.Info.WritesDeviceAddresses} table_reads={plan.TableReads.Count} data_from={plan.DataSlotStart} ranges={plan.DeviceAddressRanges.Count} tables={plan.DeviceDescriptorTables.Count} unplanned_writes={plan.UnplannedDeviceDescriptorWrites}");
+    var fixedStores = FixedBufferStores.Find(plan);
+    for (var buffer = 0; buffer < plan.Info.Buffers.Count; buffer++)
+    {
+        if (plan.Info.Buffers[buffer].Written)
+        {
+            var runs = fixedStores?[buffer] is { } found ? string.Join(' ', found.Select(static run => $"0x{run.Offset:X}+0x{run.Size:X}")) : "anywhere";
+            Console.WriteLine($"  written buffer {buffer}: first_pc=0x{plan.Info.Buffers[buffer].FirstUsePc:X} stores={runs}");
+        }
+    }
+
     foreach (var read in plan.TableReads) Console.WriteLine($"  host word {read.FlatOffset}: {Describe(read.Value, 0)}");
     for (var index = 0; index < plan.Memory.Count; index++)
     {

@@ -314,6 +314,10 @@ public static class LiveSwitches
     // the program has to be proven from the start. Read by the worker and the look-ahead.
     public static readonly LiveSwitch ConstantsApartPages = Add(Flag("SHARPEMU_METAL_V2_CONSTANTS_APART_PAGES"));
 
+    // A storage buffer a program only stores into at constant offsets is recorded as written there, not whole
+    // (MetalRenderHost.FixedStores.cs). Read by the worker as it binds the buffer.
+    public static readonly LiveSwitch FixedStoreRecords = Add(Flag("SHARPEMU_METAL_V2_FIXED_STORE_RECORDS"));
+
     // Reports which programs were resolved again after a refused take, and what refused it (MetalRenderHost.TakeReads.cs).
     public static readonly LiveSwitch TakeRefusals = Add(Flag("SHARPEMU_METAL_V2_TAKE_REFUSALS", unset: 0));
 

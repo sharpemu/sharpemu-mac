@@ -1629,7 +1629,8 @@ internal sealed partial class MetalRenderHost :
             {
                 var w = _recentWriters[(_recentWriterNext - back + _recentWriters.Length) % _recentWriters.Length];
                 if (w.Desc is null || w.Start > _lastReadAddress || w.End <= _lastReadAddress) continue;
-                line.Append($"serial={w.Serial}:{w.Desc}; ");
+                // The write as it was recorded, from the word that was read.
+                line.Append($"serial={w.Serial}:[-0x{_lastReadAddress - w.Start:X}..+0x{w.End - _lastReadAddress:X}):{w.Desc}; ");
                 found++;
             }
 
@@ -3802,6 +3803,7 @@ internal sealed partial class MetalRenderHost :
             // Backing chunks a release or clear did not empty because pending GPU work may read them (GuestBackingDiscardGuard).
             .Append(FormatBackingKept())
             .Append(FormatRecordTableReachCounters())
+            .Append(FormatFixedStoreCounters())
             // Reads that waited for an unbounded write, by whether the guest's protections let a GPU store reach them.
             .Append(" unbounded_read_waits=(gpu_writable=").Append(Interlocked.Exchange(ref _unboundedWaitsGpuWritable, 0))
             .Append(",gpu_readonly=").Append(Interlocked.Exchange(ref _unboundedWaitsGpuReadOnly, 0)).Append(')')
