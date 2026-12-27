@@ -222,6 +222,14 @@ public static class LiveSwitches
         },
         static value => value switch { 1 => "1", 2 => "verify", 3 => "census", _ => "0" }));
 
+    // A guest flush behind own-pixel image stores leaves the render pass open (RenderRecorder.HeldReleases). Read when a
+    // pass gets its first deferred store: a pass that is open at the change keeps what it began with.
+    public static readonly LiveSwitch HoldOwnPixelReleases = Add(Flag("SHARPEMU_HOLD_OWN_PIXEL_RELEASES"));
+
+    // A guest flush or invalidate orders the shader stores of the open render pass: it ends a pass with deferred fragment
+    // stores (unless HoldOwnPixelReleases holds it) and records a barrier for vertex stores. Read at each flush.
+    public static readonly LiveSwitch FlushOrdersStores = Add(Flag("SHARPEMU_FLUSH_ORDERS_STORES"));
+
     // The command thread submits no resolution for a draw it expects to repeat (AgcExports.DeferWholeDraw).
     public static readonly LiveSwitch DrawRepeatWithoutJobs = Add(Flag("SHARPEMU_DRAW_REPEAT_WITHOUT_JOBS"));
 

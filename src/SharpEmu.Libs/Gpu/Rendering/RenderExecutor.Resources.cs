@@ -107,6 +107,11 @@ public sealed partial class RenderExecutor
             }
         }
 
+        return UsesGlobalDataShare(program) ? "gds" : null;
+    }
+
+    internal static bool UsesGlobalDataShare(ShaderProgramInfo program)
+    {
         if (program.Bindings is { } bindings)
         {
             // By index: a foreach over the interface boxes its enumerator, once per draw.
@@ -115,12 +120,12 @@ public sealed partial class RenderExecutor
             {
                 if (descriptors[index].Kind == SharpEmu.ShaderCompiler.Resources.DescriptorBindingKind.GlobalDataShare)
                 {
-                    return "gds";
+                    return true;
                 }
             }
         }
 
-        return null;
+        return false;
     }
 
     // SHARPEMU_SKIP_PS=<hash>[,<hash>...]: draws whose pixel program is one of these are not made,

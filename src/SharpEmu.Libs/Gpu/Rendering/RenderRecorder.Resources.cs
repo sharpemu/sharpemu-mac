@@ -36,9 +36,23 @@ internal sealed partial class RenderRecorder
 
     /// <summary>
     /// A consumer of earlier shader stores can follow: the guest flushed or invalidated its
-    /// caches. Ends the render pass that holds deferred fragment-stage stores, if any.
+    /// caches. Ends the render pass that holds deferred fragment-stage stores, if any, unless every
+    /// later draw is ordered against them (TryHoldRelease).
     /// </summary>
-    internal void ReleaseShaderWrites() => ReleaseFragmentWrites();
+    internal void ReleaseShaderWrites()
+    {
+        if (TryHoldRelease())
+        {
+            return;
+        }
+
+        if (StoresPendInOpenPass)
+        {
+            _releasesRefused[(int)(_holdRefusal == HoldRefusal.None ? HoldRefusal.VertexStore : _holdRefusal)].Increment();
+        }
+
+        ReleaseFragmentWrites();
+    }
 
     // Ends the pass a deferred fragment store was made in and records the barrier the storing
     // draw would have recorded. A pass the host has ended since needs neither: the encoder
@@ -61,12 +75,18 @@ internal sealed partial class RenderRecorder
     }
 
     // Whether a deferred fragment store may have written the range: always when a storing
-    // draw wrote memory no buffer range names.
+    // draw wrote memory no buffer range names, except where the stores are own-pixel image
+    // stores alone, whose bytes are known (RenderRecorder.HeldReleases).
     private bool FragmentWritesMayCover(ulong address, ulong size)
     {
         if (!_fragmentWritesPending)
         {
             return false;
+        }
+
+        if (_host.RenderPassSerial == _fragmentWritesPass && _holdRefusal == HoldRefusal.None)
+        {
+            return OverHeldBytes(address, size);
         }
 
         if (_fragmentWritesUntracked || _host.RenderPassSerial != _fragmentWritesPass)

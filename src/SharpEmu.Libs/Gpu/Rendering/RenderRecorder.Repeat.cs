@@ -202,7 +202,7 @@ internal sealed partial class RenderRecorder
 
         // A deferred fragment store of the open pass: the full path checks the draw's image reads against it
         // (ReleaseFragmentWritesForImageReads) and may end the pass.
-        if (_fragmentWritesPending)
+        if (StoresPendInOpenPass)
         {
             return DrawRepeat.Refusal.PendingStores;
         }

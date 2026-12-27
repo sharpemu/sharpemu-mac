@@ -443,6 +443,15 @@ internal sealed class RecordingRenderHost : IRenderHost
     }
 
     private bool _renderingOpen;
+    private bool _passHasDraws;
+
+    public bool RenderPassHasDraws => _renderingOpen && _passHasDraws;
+
+    private void NoteDrawCall(string call)
+    {
+        _passHasDraws = _renderingOpen;
+        Calls.Add(call);
+    }
 
     public void EndRendering()
     {
@@ -450,6 +459,7 @@ internal sealed class RecordingRenderHost : IRenderHost
         if (_renderingOpen)
         {
             _renderingOpen = false;
+            _passHasDraws = false;
             RenderPassSerial++;
         }
     }
@@ -465,10 +475,10 @@ internal sealed class RecordingRenderHost : IRenderHost
     public void BindPipeline(GpuBindPoint bindPoint, in PipelineHandle pipeline) => Calls.Add($"bind_pipeline {bindPoint} {pipeline.Pipeline:X}");
 
     public void Draw(uint vertexCount, uint instanceCount, uint firstVertex, uint firstInstance) =>
-        Calls.Add($"draw {vertexCount} {instanceCount} {firstVertex} {firstInstance}");
+        NoteDrawCall($"draw {vertexCount} {instanceCount} {firstVertex} {firstInstance}");
 
     public void DrawIndexed(uint indexCount, uint instanceCount, uint firstIndex, int vertexOffset, uint firstInstance) =>
-        Calls.Add($"draw_indexed {indexCount} {instanceCount} {firstIndex} {vertexOffset} {firstInstance}");
+        NoteDrawCall($"draw_indexed {indexCount} {instanceCount} {firstIndex} {vertexOffset} {firstInstance}");
 
     public void PrepareIndirectDraw(in PipelineHandle pipeline, ulong argumentsAddress, BufferBinding arguments, bool indexed, uint indexLimit) =>
         Calls.Add($"prepare_indirect {argumentsAddress:X} {arguments.Handle:X}:{arguments.Offset:X} indexed={indexed} limit={indexLimit}");
@@ -570,10 +580,10 @@ internal sealed class RecordingRenderHost : IRenderHost
     }
 
     public void DrawIndirect(BufferBinding arguments) =>
-        Calls.Add($"draw_indirect {arguments.Handle:X}:{arguments.Offset:X}");
+        NoteDrawCall($"draw_indirect {arguments.Handle:X}:{arguments.Offset:X}");
 
     public void DrawIndexedIndirect(BufferBinding arguments) =>
-        Calls.Add($"draw_indexed_indirect {arguments.Handle:X}:{arguments.Offset:X}");
+        NoteDrawCall($"draw_indexed_indirect {arguments.Handle:X}:{arguments.Offset:X}");
 
     /// <summary>Set to false for a backend that runs the program as a mesh pipeline.</summary>
     public bool IndirectDrawArgumentsTaken { get; set; } = true;
@@ -609,7 +619,7 @@ internal sealed class RecordingRenderHost : IRenderHost
     }
 
     public void DrawMeshTasks(uint groupCountX, uint groupCountY, uint groupCountZ) =>
-        Calls.Add($"draw_mesh {groupCountX} {groupCountY} {groupCountZ}");
+        NoteDrawCall($"draw_mesh {groupCountX} {groupCountY} {groupCountZ}");
 
     public void Dispatch(uint groupsX, uint groupsY, uint groupsZ)
     {

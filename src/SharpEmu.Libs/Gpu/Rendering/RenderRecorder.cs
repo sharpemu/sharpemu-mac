@@ -58,7 +58,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         FormattableString.Invariant($"draw_replays={_drawReplays.Take()} draw_replays_table={_drawTableReplays.Take()} draw_replay_misses={_drawReplayMisses.Take()} ") +
         "replay_seal_refused=" + TakeSealRefusals() + " replay_miss=" + TakeReplayMisses() + " unreplayable_programs=" + DescribeUnreplayablePrograms() +
         " draw_recipes=[" + DrawRecipes.TakeReport() + "]" +
-        " " + TakeDispatchReplayReport() + FormattableString.Invariant($" store_read_releases={TakeImageReadReleases()} own_pixel_reads={TakeOwnPixelReads()}") +
+        " " + TakeDispatchReplayReport() + FormattableString.Invariant($" store_read_releases={TakeImageReadReleases()} own_pixel_reads={TakeOwnPixelReads()}") + TakeHeldReleaseReport() +
         (DrawReplayClassifier.Enabled ? " " + DrawReplayClassifier.TakeReport() : "");
 
     // Why a draw did not get the previous draw's targets (RepeatsPreviousTargets): the previous draw left none
@@ -904,6 +904,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             // Only then: ending the pass stores and reloads every attachment, and a run of
             // GPU-driven draws whose fragment stages store (a material or tile pass) would
             // otherwise end one pass per draw.
+            if (StoresPendInOpenPass)
+            {
+                _argumentReleases.Increment();
+            }
+
             ReleaseFragmentWrites();
         }
 
@@ -914,6 +919,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         // The draw samples or loads an image a deferred fragment store of the open pass wrote.
         ReleaseFragmentWritesForImageReads(vertexInput.Stage, state.PixelActive ? pixelInput.Stage : null);
+        CheckDrawAgainstHeldStores(record, ref state);
 
         TraceTargetWriters(ref state, pixelInput.Stage.Program?.Hash ?? 0, vertexInput.Stage);
         TraceBlendState(ref state, context, pixelInput.Stage.Program?.Hash ?? 0);
@@ -1426,9 +1432,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             // in this pass reads them before the guest says so; the pass end and the barrier
             // wait for the first consumer (ReleaseFragmentWrites).
             writeStages &= ~GpuPipelineStage.FragmentShaderBit;
+            var firstStores = !StoresPendInOpenPass;
             NoteFragmentWrites(pixelInput.Stage);
             _fragmentWritesPending = true;
             _fragmentWritesPass = _host.RenderPassSerial;
+            if (firstStores)
+            {
+                NoteFirstStoresForHold(record, ref state);
+            }
         }
 
         if (writeStages != GpuPipelineStage.None)

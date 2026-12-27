@@ -3008,6 +3008,8 @@ internal sealed partial class MetalRenderHost
 
     public long RenderPassSerial => _renderPassSerial;
 
+    public bool RenderPassHasDraws => _renderingActive && _passDrawCount != 0;
+
     // The pass's own state when it opened (a union pass's, with its extra attachments): its renderTargetArrayLength.
     public uint RenderPassLayers => _renderingActive ? Math.Max(_renderingState.Layers, 1u) : 0;
 

@@ -3,6 +3,7 @@
 
 using System.Runtime.CompilerServices;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
@@ -1248,16 +1249,24 @@ public static partial class AgcExports
         }
 
 
-        // Runs where the draws run: a host that defers fragment-write pass ends interprets its
-        // stream on the render thread, so no deferred work can be ahead of this.
+        // These three run where the draws are recorded, behind every deferred one before them. The recorder has the
+        // answers: the executor hands its records to a sink here and knows of no pass (RenderExecutor.DirectRecorder), so
+        // asking it left every flush without effect. SHARPEMU_FLUSH_ORDERS_STORES=0 (live) does that again.
         public void ReleaseShaderWrites()
         {
             System.Diagnostics.Debug.Assert(!Producing, "Shader writes are released on the thread that records the draws.");
-            _executor?.ReleaseShaderWrites();
+            if (LiveSwitches.FlushOrdersStores.Value != 0)
+            {
+                _recorder?.ReleaseShaderWrites();
+            }
         }
 
-        /// <summary>See <see cref="RenderExecutor.HasUnorderedStoresInOpenPass"/>; read where the draws run.</summary>
-        public bool HasUnorderedStoresInOpenPass => _executor?.HasUnorderedStoresInOpenPass ?? true;
+        /// <summary>See <see cref="RenderRecorder.TryHoldRelease"/>; asked where the draws are recorded.</summary>
+        public bool TryHoldRelease() => LiveSwitches.FlushOrdersStores.Value != 0 && _recorder?.TryHoldRelease() == true;
+
+        /// <summary>See <see cref="RenderRecorder.HasUnorderedStoresInOpenPass"/>; read where the draws are recorded.</summary>
+        public bool HasUnorderedStoresInOpenPass =>
+            _recorder is not { } recorder || (LiveSwitches.FlushOrdersStores.Value != 0 && recorder.HasUnorderedStoresInOpenPass);
 
         public void Dispatch(ulong submitId, uint endX, uint endY, uint endZ, uint dispatchInitiator, ulong indirectArgumentsAddress = 0)
         {

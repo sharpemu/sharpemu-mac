@@ -227,11 +227,32 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     internal static bool ElidesRepeatOrdering(bool elide, long postSequence, long postedAt, int kind, int postedKind, bool prologueOwed) =>
         elide && postedAt >= 0 && postSequence == postedAt && (kind & ~postedKind) == 0 && !prologueOwed;
 
-    // On the worker: what the two items did, in their order.
+    // On the worker: what the two items did, in their order. A release the open pass can hold needs no barrier either:
+    // both are decided at one point behind the deferred draws, so the barrier is not recorded for stores the release holds.
     private void OrderBarrierAndRelease()
     {
-        EmitGlobalBarrier();
-        ReleaseShaderWrites();
+        if (TryDeferBehindDraws(_orderBarrierAndReleaseNow ??= OrderBarrierAndReleaseNow))
+        {
+            return;
+        }
+
+        DrainDraws();
+        OrderBarrierAndReleaseNow();
+    }
+
+    private Action? _orderBarrierAndReleaseNow;
+
+    private void OrderBarrierAndReleaseNow()
+    {
+        if (_renderEncoder != 0 && MetalV2Diagnostics.ElideGlobalBarriers && _translation is { } translation && translation.TryHoldRelease())
+        {
+            _globalBarriersElided++;
+            return;
+        }
+
+        // The release first: a pass it ends needs no barrier any more. One it leaves open has only vertex stores to order.
+        _translation?.ReleaseShaderWrites();
+        EmitOrderedGlobalBarrier();
     }
 
     private Action? _noteHeapOrderPoint;
