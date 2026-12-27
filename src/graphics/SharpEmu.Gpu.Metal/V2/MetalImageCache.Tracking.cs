@@ -902,9 +902,14 @@ internal sealed partial class MetalImageCache
     private const int DccClaimPageShift = 12;
     private const ulong DccClaimIndexMaxPages = 64;
 
+    // The same starts by 2 MiB block, asked first: a store over more pages than are looked up one by one (an arena a shader
+    // writes, bound by hundreds of dispatches a frame) walked every claim each time.
+    private readonly MetalStartBlocks _dccClaimBlocks = new();
+
     // Caller holds the lock.
     private void IndexDccClaim(ulong address)
     {
+        _dccClaimBlocks.Add(address);
         System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(
             _dccClaimPages, address >> DccClaimPageShift, out _)++;
     }
@@ -919,6 +924,7 @@ internal sealed partial class MetalImageCache
             return;
         }
 
+        _dccClaimBlocks.Remove(address);
         if (--count <= 0)
         {
             _dccClaimPages.Remove(page);
@@ -938,9 +944,19 @@ internal sealed partial class MetalImageCache
             return false;
         }
 
+        if (address + (size - 1) < address)
+        {
+            return true;
+        }
+
+        if (!_dccClaimBlocks.MayHold(address, address + (size - 1)))
+        {
+            return false;
+        }
+
         var first = address >> DccClaimPageShift;
         var last = (address + (size - 1)) >> DccClaimPageShift;
-        if (address + (size - 1) < address || last - first >= DccClaimIndexMaxPages)
+        if (last - first >= DccClaimIndexMaxPages)
         {
             return true;
         }
@@ -1629,6 +1645,7 @@ internal sealed partial class MetalImageCache
     // fill that each GPU store and each slice lookup made (a frame leaves hundreds). The sizes only grow,
     // so the bound only loosens. SHARPEMU_METAL_V2_DCC_CLAIM_INDEX=0 walks them all, as before.
     private readonly Dictionary<ulong, int> _recordedDccFillPages = new();
+    private readonly MetalStartBlocks _recordedDccFillBlocks = new();
     private ulong _recordedDccFillMaxSize;
 
     // Caller holds the lock.
@@ -1640,6 +1657,7 @@ internal sealed partial class MetalImageCache
         }
 
         _recordedDccFills[address] = fill;
+        _recordedDccFillBlocks.Add(address);
         System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(
             _recordedDccFillPages, address >> DccClaimPageShift, out _)++;
         _recordedDccFillMaxSize = Math.Max(_recordedDccFillMaxSize, fill.Size);
@@ -1658,6 +1676,7 @@ internal sealed partial class MetalImageCache
     {
         var page = address >> DccClaimPageShift;
         ref var count = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef(_recordedDccFillPages, page);
+        _recordedDccFillBlocks.Remove(address);
         if (!System.Runtime.CompilerServices.Unsafe.IsNullRef(ref count) && --count <= 0)
         {
             _recordedDccFillPages.Remove(page);
@@ -1678,6 +1697,11 @@ internal sealed partial class MetalImageCache
         }
 
         var lowestStart = address >= _recordedDccFillMaxSize ? address - (_recordedDccFillMaxSize - 1) : 0;
+        if (!_recordedDccFillBlocks.MayHold(lowestStart, address + (size - 1)))
+        {
+            return false;
+        }
+
         var first = lowestStart >> DccClaimPageShift;
         var last = (address + (size - 1)) >> DccClaimPageShift;
         if (last - first >= DccClaimIndexMaxPages)

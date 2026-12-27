@@ -486,6 +486,11 @@ public sealed unsafe partial class MetalDccMaterializationTests(ITestOutputHelpe
     [InlineData(MetadataAddress, 8ul, true)]
     [InlineData(MetadataAddress - 8, 16ul, true)]
     [InlineData(GuestBase, 0x20000ul, true)]
+    // Wider than the pages looked up one by one: answered from the 2 MiB blocks first.
+    [InlineData(GuestBase - 0x80_0000, 0x100_0000ul, true)]
+    [InlineData(GuestBase, 0x60_0000ul, true)]
+    [InlineData(GuestBase + 0x20_0000, 0x100_0000ul, false)]
+    [InlineData(MetadataAddress + 1, 0x100_0000ul, false)]
     public void MaterializeDcc_GpuStoreReArmsOnlyOverTheSliceStart(ulong address, ulong size, bool rearms)
     {
         if (!RequireDevice()) return;
@@ -551,21 +556,26 @@ public sealed unsafe partial class MetalDccMaterializationTests(ITestOutputHelpe
         Assert.Equal(0, rig.Owner.Fills);
     }
 
-    // A store over the metadata after the fill replaces what the fill wrote.
-    [Fact]
-    public void MaterializeDcc_RecordedFillOverwrittenStillDefers()
+    // A store over the metadata after the fill replaces what the fill wrote, however wide the store; one beside it does not.
+    [Theory]
+    [InlineData(MetadataAddress, SliceSize, 0)]
+    [InlineData(GuestBase - 0x80_0000, 0x100_0000ul, 0)]
+    [InlineData(MetadataAddress + SliceSize - 1, 0x100_0000ul, 0)]
+    [InlineData(MetadataAddress + SliceSize, 0x100_0000ul, 1)]
+    [InlineData(GuestBase + 0x20_0000, 0x100_0000ul, 1)]
+    public void MaterializeDcc_RecordedFillOverwrittenStillDefers(ulong address, ulong size, int clears)
     {
         if (!RequireDevice()) return;
         using var rig = new Rig(Device.Value);
         rig.Lookup(ImageRole.ColorTarget);
         rig.Cache.TryAbsorbDccFill(MetadataAddress, SliceSize, 0);
         rig.Cache.InvalidateMemoryFromGpu(MetadataAddress, SliceSize);
-        rig.Cache.InvalidateMemoryFromGpu(MetadataAddress, SliceSize);
+        rig.Cache.InvalidateMemoryFromGpu(address, size);
         rig.Owner.Pending = true;
 
         rig.Lookup(ImageRole.ColorTarget);
 
-        Assert.Equal(0, rig.Owner.Clears);
+        Assert.Equal(clears, rig.Owner.Clears);
     }
 
     [Fact]

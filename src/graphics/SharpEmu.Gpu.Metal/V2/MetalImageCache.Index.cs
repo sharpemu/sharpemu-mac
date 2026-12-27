@@ -463,16 +463,19 @@ internal sealed class MetalImagePageOwners
                 continue;
             }
 
+            // Whole vectors of counts at a time: an arena a shader stores to spans thousands of pages, and is asked about for
+            // every dispatch that binds it.
             var leafLast = Math.Min(last, page | CountLeafMask);
-            for (; page <= leafLast; page++)
+            if (leaf.AsSpan((int)(page & CountLeafMask), (int)(leafLast - page) + 1).ContainsAnyExcept(0))
             {
-                if (Volatile.Read(ref leaf[page & CountLeafMask]) != 0)
-                {
-                    return true;
-                }
+                return true;
             }
+
+            page = leafLast + 1;
         }
 
+        // The counts were read before anything the caller reads next, as with a volatile read of each.
+        Volatile.ReadBarrier();
         return false;
     }
 
