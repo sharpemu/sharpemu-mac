@@ -8,7 +8,16 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.FileSystem;
 
+// Tests that count the blocks a package source decodes: they share a live switch (PackageHalfBlocks), which one of them
+// changes.
+[CollectionDefinition(Name)]
+public sealed class Ps5PackageBlocksCollection
+{
+    public const string Name = "Ps5PackageBlocks";
+}
+
 // Blocks of a PS5 package, and the reads that need only the first half of one. Synthetic data only.
+[Collection(Ps5PackageBlocksCollection.Name)]
 public sealed class Ps5PackageBlockTests
 {
     private const int Half = 0x20000;
