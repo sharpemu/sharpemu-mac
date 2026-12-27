@@ -319,6 +319,10 @@ public static class LiveSwitches
     // (MetalImageCache.TryStampTextureLocked).
     public static readonly LiveSwitch MemoMaxAliases = Add(Count("SHARPEMU_METAL_V2_MEMO_MAX_ALIASES", unset: 1024, most: 65536));
 
+    // A sampled binding whose T# names no memory takes the one-texel image of its shape from a table
+    // (MetalRenderHost.NullTextures.cs).
+    public static readonly LiveSwitch NullTextures = Add(Verified("SHARPEMU_METAL_V2_NULL_TEXTURES"));
+
     // How many threads help the worker compare a large texture heap with what it last saw of it (MetalRenderHost.HeapCompare.cs);
     // 0: none.
     public static readonly LiveSwitch HeapCompareThreads = Add(Count("SHARPEMU_METAL_V2_HEAP_COMPARE_THREADS", unset: 2, most: 4));

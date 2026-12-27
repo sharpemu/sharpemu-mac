@@ -4,6 +4,7 @@
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
@@ -358,6 +359,9 @@ internal sealed partial class MetalRenderHost
 
         // Where the owner index stood when the stamp was last confirmed (MetalImageCache.TextureStampMayHold).
         public long OwnersAt = -1;
+
+        // Of the null texture table, not of the memo (MetalRenderHost.NullTextures.cs).
+        public bool Null;
     }
 
     private readonly Dictionary<TextureMemoKey, TextureMemoEntry> _textureMemo = new(TextureMemoKeyComparer.Instance);
@@ -381,9 +385,21 @@ internal sealed partial class MetalRenderHost
     }
     private long _textureMemoHits, _textureMemoLate, _textureMemoMisses, _textureMemoStores;
 
+    // The bindings no stamp was given for, by why (MetalImageCache.MemoRefusal): each is looked up in full every time.
+    private readonly long[] _textureMemoRefused = new long[(int)MetalImageCache.MemoRefusal.Count];
+
+    private string TakeTextureMemoRefusals()
+    {
+        var text = string.Join(",", _textureMemoRefused.Select((count, reason) => (count, reason)).Where(by => by.count != 0)
+            .Select(by => $"{(MetalImageCache.MemoRefusal)by.reason}:{by.count}"));
+        Array.Clear(_textureMemoRefused);
+        return text;
+    }
+
     internal string TakeTextureMemoCounters()
     {
-        var text = $"hits={_textureMemoHits} late={_textureMemoLate} misses={_textureMemoMisses} stores={_textureMemoStores} entries={_textureMemo.Count}";
+        var text = $"hits={_textureMemoHits} late={_textureMemoLate} misses={_textureMemoMisses} stores={_textureMemoStores} entries={_textureMemo.Count} " +
+            $"unstamped_by=[{TakeTextureMemoRefusals()}] {TakeNullTextureCounters()}";
         _textureMemoHits = _textureMemoLate = _textureMemoMisses = _textureMemoStores = 0;
         return text;
     }
@@ -514,6 +530,7 @@ internal sealed partial class MetalRenderHost
             _stagePlanEntries = new TextureMemoEntry?[info.Images.Count];
         }
 
+        var nullTextures = LiveSwitches.NullTextures.Value;
         for (var index = 0; index < info.Images.Count; index++)
         {
             // The half of a run-time compare pair the shader does not sample for this T# binds null (DepthCompare.cs).
@@ -522,6 +539,16 @@ internal sealed partial class MetalRenderHost
             {
                 prepared.MemoHits[index] = null;
                 PrepareHostMovieBinding(prepared, info.Images[index], words, index);
+                continue;
+            }
+
+            if (nullTextures != 0 && TryNullTexture(prepared, info.Images[index], words, index, nullTextures))
+            {
+                if (storePlan)
+                {
+                    _stagePlanEntries[index] = null;
+                }
+
                 continue;
             }
 
@@ -1256,13 +1283,16 @@ internal sealed partial class MetalRenderHost
     private int ReacquireMemoRun(MetalStageBindings stage, int first)
     {
         var count = 0;
+        var serial = _submissionSerial;
         using (var held = _imageCache.HoldForReacquire())
         {
             for (var index = first; index < stage.ImageCount; index++)
             {
                 if (index == stage.MovieLuma || index == stage.MovieChroma ||
                     stage.MemoHits[index] is not { } hit ||
-                    !_imageCache.TryReacquireTextureViewHeld(hit.Image, in hit.Request, in hit.Stamp, ref hit.OwnersAt))
+                    !(hit.Null
+                        ? _imageCache.TryReacquireNullTextureHeld(hit.Image, in hit.Stamp, serial)
+                        : _imageCache.TryReacquireTextureViewHeld(hit.Image, in hit.Request, in hit.Stamp, ref hit.OwnersAt)))
                 {
                     break;
                 }
@@ -1275,7 +1305,7 @@ internal sealed partial class MetalRenderHost
             }
         }
 
-        for (var index = first; index < first + count; index++)
+        for (var index = first; DumpTargetsEnabled && index < first + count; index++)
         {
             var hit = stage.MemoHits[index]!;
             NotePendingInputDump(hit.Texture, hit.Image, index, ImageRole.Texture);
@@ -1358,6 +1388,14 @@ internal sealed partial class MetalRenderHost
                     if (stamp is { } held)
                     {
                         RememberTexture(stage, index, identifier, in request, in held);
+                    }
+                    else
+                    {
+                        _textureMemoRefused[(int)_imageCache.LastStampRefusal]++;
+                        if (LiveSwitches.NullTextures.Value != 0)
+                        {
+                            RememberNullTexture(stage, info.Images[index], index, identifier, in request);
+                        }
                     }
                 }
                 else
