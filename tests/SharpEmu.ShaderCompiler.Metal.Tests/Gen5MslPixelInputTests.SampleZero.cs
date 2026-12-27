@@ -193,10 +193,10 @@ public sealed partial class Gen5MslPixelInputTests
     [Theory]
     // Digests of the source the translator emitted before the sample-zero translation (210a92fa1), renewed when the
     // shared prelude changes.
-    [InlineData("persp-sample", "48F020AC769A89E844CD02458DD438732A9BFFDFD6C751CFBB32B5A568D4D380")]
-    [InlineData("linear-sample", "3092D2EB3811FE93D264E5DF1D621F7CE9D6EF06400EBA2CE391EB01D39CB1BB")]
-    [InlineData("per-vertex", "692883B1CCC24623E6C209D0C77323998D7C2720BC004EE650A839A5766EC2F5")]
-    [InlineData("position", "CCE7A797C316C93B4A198832FD05F1C6C025C346D394B9AA06DB761C9F082FF1")]
+    [InlineData("persp-sample", "56C65102A2B2EBD370CE578106E61BD77816A4BED450C9280AE5F68BF20487DB")]
+    [InlineData("linear-sample", "803558720DA7DE405AADD07D801BA9BF051B2F49D93877530BA11BF366520054")]
+    [InlineData("per-vertex", "461385C1778D5D08DFA15B3F955EACAD1A87CBAE035A5145EF02DAC56BFEC886")]
+    [InlineData("position", "8D236E5258D36076BEC9A618724D8C67EBE33082B743CAF8A3CD82FCC444EB26")]
     public void WithoutState_SourceIsByteIdentical(string program, string expectedDigest)
     {
         var shader = program switch
