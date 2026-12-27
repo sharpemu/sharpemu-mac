@@ -65,8 +65,9 @@ public sealed class DeviceBindingSceneTests(ITestOutputHelper output) : SceneTes
         return new(header, Enumerable.Range(0, steps).Select(_ => rig.Memory.Allocate(Lanes * 4, 256)).ToArray());
     }
 
-    // Every step in one submission, over cleared targets; what each stored, and the count they left.
-    private void Run(SceneRig rig, Scene scene, uint marker, uint count)
+    // Every step in one submission, over cleared targets; what each stored, and the count they left. packetsFirst: the packets
+    // are read before a step is recorded, so that no wait is one of theirs.
+    private void Run(SceneRig rig, Scene scene, uint marker, uint count, bool packetsFirst = false)
     {
         var pm4 = new ScenePm4();
         for (var step = 0; step < scene.Targets.Length; step++)
@@ -77,7 +78,9 @@ public sealed class DeviceBindingSceneTests(ITestOutputHelper output) : SceneTes
             pm4.Event(ScenePm4.EventCsPartialFlush);
         }
 
-        rig.Submit(pm4);
+        rig.Enqueue(pm4.ToArray());
+        if (packetsFirst) rig.ReadPackets();
+        rig.Drain();
         Assert.Empty(rig.Fatals);
         for (var step = 0; step < scene.Targets.Length; step++, count += Grows)
         {
@@ -104,7 +107,7 @@ public sealed class DeviceBindingSceneTests(ITestOutputHelper output) : SceneTes
         for (var pass = 1u; pass <= 3; pass++)
         {
             waits = rig.Host.ReadRangeWaits;
-            Run(rig, scene, 0x1000_0000 + (pass << 20), FirstCount + (pass * steps * Grows));
+            Run(rig, scene, 0x1000_0000 + (pass << 20), FirstCount + (pass * steps * Grows), packetsFirst: true);
             Assert.Equal(waits, rig.Host.ReadRangeWaits);
         }
     }
