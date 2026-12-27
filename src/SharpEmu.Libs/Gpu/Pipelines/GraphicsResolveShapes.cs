@@ -25,6 +25,36 @@ internal enum ResolveShapeRefusal
     Count,
 }
 
+// Why a full resolution was not kept as the shape of its registers (ShaderPipelineCache.StoreResolveShape): the first that holds.
+internal enum ResolveShapeNotKept
+{
+    // The draw has no programs.
+    Unavailable,
+    // A guest mesh stage, or a native tessellation draw.
+    Mesh,
+    Tessellation,
+    // The outputs of an amplified primitive shader follow the pixel permutation (StageCompileOptions.MeshOutputLocationMask).
+    PixelOutputs,
+    // A stage has shader calls, or a program was linked meanwhile.
+    Calls,
+    Linked,
+    // A device data load was learned, a program entry replaced or the vertex table metadata dropped meanwhile.
+    DeviceData,
+    Content,
+    TablesDropped,
+    // A stage without a shader header.
+    RawProgram,
+    // The entry the lookup named last does not hold the permutation the stage was handed (a fallback, or a program planned
+    // again without its device record counts).
+    VertexEntry,
+    PixelEntry,
+    // The program's header was not read for vertex tables.
+    NoTableMetadata,
+    // The program's vertex inputs come from the tables its user data names.
+    VertexTables,
+    Count,
+}
+
 // What the full resolutions of a resolver shard's draws have in common when only their user data differs: a draw whose
 // registers (the memo key up to its user data) are those of a draw resolved before takes that draw's programs and input
 // descriptions and materializes the two stages from its own user data (ShaderPipelineCache.TryTakeResolveShape). Used under
@@ -79,18 +109,20 @@ internal sealed class GraphicsResolveShapes
     private static readonly ThreadCounter _taken = new();
     private static readonly ThreadCounter _kept = new();
     private static readonly ThreadCounter _cleared = new();
-    private static readonly ThreadCounter _notKept = new();
+    private static readonly ThreadCounter[] _notKept =
+        Enumerable.Range(0, (int)ResolveShapeNotKept.Count).Select(_ => new ThreadCounter()).ToArray();
     private static readonly ThreadCounter[] _refused =
         Enumerable.Range(0, (int)ResolveShapeRefusal.Count).Select(_ => new ThreadCounter()).ToArray();
     private static readonly ThreadCounter[] _stageRefused =
         Enumerable.Range(0, (int)ShaderProgramCache.UnsharedRefusal.Count).Select(_ => new ThreadCounter()).ToArray();
     private static readonly string[] RefusalNames = ["new", "stale", "header", "semantics", "not_fast", "stage"];
+    private static readonly string[] NotKeptNames =
+        ["unavailable", "mesh", "tessellation", "pixel_outputs", "calls", "linked", "device_data", "content", "tables_dropped", "raw_program",
+            "vertex_entry", "pixel_entry", "no_table_metadata", "vertex_tables"];
 
     public static void NoteTaken() => _taken.Increment();
 
-    // A resolution whose draws cannot share a shape: its vertex inputs come from tables its user data names, its programs
-    // have shader calls, tessellation or a mesh stage, or something it read changed meanwhile.
-    public static void NoteNotKept() => _notKept.Increment();
+    public static void NoteNotKept(ResolveShapeNotKept why) => _notKept[(int)why].Increment();
 
     public static void NoteRefused(ResolveShapeRefusal why) => _refused[(int)why].Increment();
 
@@ -102,7 +134,8 @@ internal sealed class GraphicsResolveShapes
 
     // The resolve_shapes=(...) part of the prefetch counters.
     public static string TakeReport() => FormattableString.Invariant(
-        $"resolve_shapes=(taken={_taken.Take()},kept={_kept.Take()},not_kept={_notKept.Take()},cleared={_cleared.Take()},") +
+        $"resolve_shapes=(taken={_taken.Take()},kept={_kept.Take()},cleared={_cleared.Take()},") +
+        "not_kept_by=(" + string.Join(",", NotKeptNames.Select((name, index) => FormattableString.Invariant($"{name}={_notKept[index].Take()}"))) + ")," +
         "refused_by=(" + string.Join(",", RefusalNames.Select((name, index) => FormattableString.Invariant($"{name}={_refused[index].Take()}"))) + ")," +
         "stage_refused_by=(" + string.Join(",", ShaderProgramCache.UnsharedRefusalNames.Select((name, index) =>
             FormattableString.Invariant($"{name}={_stageRefused[index].Take()}"))) + "))";

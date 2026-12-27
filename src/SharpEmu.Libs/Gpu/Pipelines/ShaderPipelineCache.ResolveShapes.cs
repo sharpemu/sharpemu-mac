@@ -170,17 +170,9 @@ internal sealed partial class ShaderPipelineCache
         long contentEpoch, long linkedLookups, long tablesGeneration)
     {
         var resolved = _lastShape;
-        if (!programs.Available || programs.MeshInput is not null || programs.Tessellation is not null ||
-            programs.VertexInput.Tessellation is not null || resolved.OutputsFollowPixel ||
-            _programs.LinkedLookups != linkedLookups || HasCalls(programs.VertexInput.Stage) || HasCalls(programs.PixelInput.Stage) ||
-            DeviceDataLoads.Generation != deviceDataGeneration || _programs.ContentEpoch != contentEpoch ||
-            _vertexTables.Generation != tablesGeneration ||
-            !MadeBy(resolved.VertexEntry, resolved.VertexSource, programs.VertexInput.Stage) ||
-            (pixelActive && !MadeBy(resolved.PixelEntry, resolved.PixelSource, programs.PixelInput.Stage)) ||
-            !_vertexTables.TryGet(resolved.VertexSource!.Registered, resolved.VertexSource.Hash, out var metadata) || metadata is null ||
-            VertexInputResolver.ReadsTables(metadata))
+        if (NotKept(resolved, programs, pixelActive, deviceDataGeneration, contentEpoch, linkedLookups, tablesGeneration) is { } why)
         {
-            GraphicsResolveShapes.NoteNotKept();
+            GraphicsResolveShapes.NoteNotKept(why);
             return;
         }
 
@@ -210,11 +202,30 @@ internal sealed partial class ShaderPipelineCache
         });
     }
 
-    // Whether the entry the lookup named last holds the permutation the stage was handed (a fallback or a program planned
-    // without its device record counts is another entry's), of a program with a shader header.
+    private ResolveShapeNotKept? NotKept(in ResolvedShape resolved, GraphicsPrograms programs, bool pixelActive, int deviceDataGeneration,
+        long contentEpoch, long linkedLookups, long tablesGeneration) =>
+        !programs.Available ? ResolveShapeNotKept.Unavailable
+        : programs.MeshInput is not null ? ResolveShapeNotKept.Mesh
+        : programs.Tessellation is not null || programs.VertexInput.Tessellation is not null ? ResolveShapeNotKept.Tessellation
+        : resolved.OutputsFollowPixel ? ResolveShapeNotKept.PixelOutputs
+        : HasCalls(programs.VertexInput.Stage) || HasCalls(programs.PixelInput.Stage) ? ResolveShapeNotKept.Calls
+        : _programs.LinkedLookups != linkedLookups ? ResolveShapeNotKept.Linked
+        : DeviceDataLoads.Generation != deviceDataGeneration ? ResolveShapeNotKept.DeviceData
+        : _programs.ContentEpoch != contentEpoch ? ResolveShapeNotKept.Content
+        : _vertexTables.Generation != tablesGeneration ? ResolveShapeNotKept.TablesDropped
+        : resolved.VertexSource is { Registered.IsRawProgram: true } || (pixelActive && resolved.PixelSource is { Registered.IsRawProgram: true })
+            ? ResolveShapeNotKept.RawProgram
+        : !MadeBy(resolved.VertexEntry, resolved.VertexSource, programs.VertexInput.Stage) ? ResolveShapeNotKept.VertexEntry
+        : pixelActive && !MadeBy(resolved.PixelEntry, resolved.PixelSource, programs.PixelInput.Stage) ? ResolveShapeNotKept.PixelEntry
+        : !_vertexTables.TryGet(resolved.VertexSource!.Registered, resolved.VertexSource.Hash, out var metadata) || metadata is null
+            ? ResolveShapeNotKept.NoTableMetadata
+        : VertexInputResolver.ReadsTables(metadata) ? ResolveShapeNotKept.VertexTables
+        : null;
+
+    // Whether the entry the lookup named last holds the permutation the stage was handed.
     private static bool MadeBy(ProgramSourceEntry? entry, ShaderSource? source, in ShaderStageResources stage)
     {
-        if (entry is null || source is null || source.Registered.IsRawProgram || stage.Program is not { } program)
+        if (entry is null || source is null || stage.Program is not { } program)
         {
             return false;
         }

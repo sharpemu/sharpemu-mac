@@ -220,7 +220,8 @@ public sealed partial class KeptStageInputsTests
         PointPixelAt(ShapeDescriptor(1));
         Programs(cache, pixelActive: true);
         var report = Shapes();
-        Assert.Contains("taken=0,kept=0,not_kept=2,", report);
+        Assert.Contains("taken=0,kept=0,", report);
+        Assert.Contains("no_table_metadata=0,vertex_tables=2)", report);
     }
 
     // A fused program run as a primitive shader reads its user data behind the pointer in s[0:1], which is a register.
