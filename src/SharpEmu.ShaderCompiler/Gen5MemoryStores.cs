@@ -38,6 +38,8 @@ public static class Gen5MemoryStores
         return opcode.Contains("Store", StringComparison.Ordinal) ||
             opcode.Contains("Atomic", StringComparison.Ordinal) ||
             opcode.StartsWith("Ds", StringComparison.Ordinal) ||
+            // A buffer instruction the decoder has no name for.
+            opcode.StartsWith("MubufRaw", StringComparison.Ordinal) ||
             opcode is "SSwappcB64" or "SSetpcB64" or "SCallB64" or "SRfeB64";
     }
 }

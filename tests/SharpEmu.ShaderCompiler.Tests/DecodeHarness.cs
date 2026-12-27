@@ -32,6 +32,17 @@ internal static class DecodeHarness
         return Gen5ShaderTranslator.TryDecodeProgram(context, ShaderAddress, out program, out error);
     }
 
+    // The name the decoder has for one instruction, or false when it knows none.
+    public static bool TryName(uint word, uint extra, out string name)
+    {
+        var memory = new TestCpuMemory(ShaderAddress, 0x100);
+        var next = new byte[sizeof(uint)];
+        BinaryPrimitives.WriteUInt32LittleEndian(next, extra);
+        Assert.True(memory.TryWrite(ShaderAddress + sizeof(uint), next));
+        return Gen5ShaderTranslator.TryDecodeInstructionForPreflight(
+            new CpuContext(memory, Generation.Gen5), (uint)ShaderAddress, word, out name, out _, out _) && name.Length != 0;
+    }
+
     private sealed class TestCpuMemory(ulong baseAddress, int size) : ICpuMemory
     {
         private readonly byte[] _storage = new byte[size];
