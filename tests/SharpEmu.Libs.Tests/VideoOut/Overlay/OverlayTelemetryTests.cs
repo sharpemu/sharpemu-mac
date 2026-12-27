@@ -294,6 +294,65 @@ public sealed class OverlayTelemetryTests : IDisposable
         }
     }
 
+    // Captured frames take at most their share of the time: a long frame puts the next capture off past the floor.
+    [Fact]
+    public void ALongCapturedFramePutsTheNextCaptureOff()
+    {
+        if (RenderPhaseProfile.OverlayPhaseSample == 1 || RenderPhaseProfile.Enabled)
+        {
+            return;
+        }
+
+        var (floor, share) = (RenderPhaseProfile.OverlayPhaseMinTicks, RenderPhaseProfile.OverlayPhaseTimeShare);
+        RenderPhaseProfile.OverlayPhaseMinTicks = 1;
+        RenderPhaseProfile.OverlayPhaseTimeShare = 1_000_000;
+        try
+        {
+            RenderPhaseProfile.SetOverlayCapture(false, false);
+            RenderPhaseProfile.SetOverlayCapture(true, true);
+            Assert.True(RenderPhaseProfile.Measuring);
+            Thread.Sleep(2);
+            RenderPhaseProfile.RecordFrame();
+            for (var frame = 0; frame < RenderPhaseProfile.OverlayPhaseSample * 3; frame++)
+            {
+                Assert.False(RenderPhaseProfile.Measuring);
+                RenderPhaseProfile.RecordFrame();
+            }
+
+            Assert.False(RenderPhaseProfile.Measuring);
+            RenderPhaseProfile.OverlayPhaseTimeShare = 0;
+            RenderPhaseProfile.RecordFrame();
+            Assert.True(RenderPhaseProfile.Measuring);
+        }
+        finally
+        {
+            RenderPhaseProfile.OverlayPhaseMinTicks = floor;
+            RenderPhaseProfile.OverlayPhaseTimeShare = share;
+            RenderPhaseProfile.SetOverlayCapture(false, false);
+        }
+    }
+
+    [Fact]
+    public void TheCaptureIntervalIsTheFloorOrTheFramesShareUpToTenSeconds()
+    {
+        var floor = RenderPhaseProfile.OverlayPhaseMinTicks;
+        try
+        {
+            RenderPhaseProfile.OverlayPhaseMinTicks = 1000 * Ms;
+            Assert.Equal(1000 * Ms, RenderPhaseProfile.OverlayPhaseInterval(16 * Ms));
+            Assert.Equal(4400 * Ms, RenderPhaseProfile.OverlayPhaseInterval(220 * Ms));
+            Assert.Equal(10_000 * Ms, RenderPhaseProfile.OverlayPhaseInterval(8000 * Ms));
+
+            // Sampling by frame count alone.
+            RenderPhaseProfile.OverlayPhaseMinTicks = 0;
+            Assert.Equal(0, RenderPhaseProfile.OverlayPhaseInterval(220 * Ms));
+        }
+        finally
+        {
+            RenderPhaseProfile.OverlayPhaseMinTicks = floor;
+        }
+    }
+
     [Fact]
     public void FramesBetweenCapturedOnesShowTheLastCapturedRenderBreakdown()
     {
