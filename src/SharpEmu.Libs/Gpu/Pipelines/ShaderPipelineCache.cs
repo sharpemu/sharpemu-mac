@@ -3232,7 +3232,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         kept.ValueSpan(count).SequenceEqual(current.ValueSpan(count)) &&
         kept.KindSpan(count).SequenceEqual(current.KindSpan(count));
 
-    private static bool SameComputeShape(ComputeStageRegisters? kept, ComputeStageRegisters current) =>
+    // Every register but the user scalars, which are compared or read again, and the scratch ring's size, which only a raw
+    // program's registration reads (RawScratchDwords): a raw program is never kept.
+    internal static bool SameComputeShape(ComputeStageRegisters? kept, ComputeStageRegisters current) =>
         kept is not null &&
         kept.Address == current.Address && kept.ProgramChecksum == current.ProgramChecksum &&
         kept.ThreadsX == current.ThreadsX && kept.ThreadsY == current.ThreadsY && kept.ThreadsZ == current.ThreadsZ &&
