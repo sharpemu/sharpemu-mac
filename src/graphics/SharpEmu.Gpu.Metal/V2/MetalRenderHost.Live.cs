@@ -35,6 +35,7 @@ internal sealed partial class MetalRenderHost
         LiveSwitches.CommitWantedWhenGpuDry.Subscribe(this, static (host, value) => host.CommitWantedWhenGpuDry = value);
         LiveSwitches.GpuDryMinCommands.Subscribe(this, static (host, value) => host.GpuDryMinCommands = value);
         LiveSwitches.GpuDryMinMicroseconds.Subscribe(this, static (host, value) => host.GpuDryMinTicks = GpuDryTicks(value));
+        LiveSwitches.ReachTrim.Subscribe(this, static (host, value) => host.ReachTrimMode = value);
         LiveSwitches.HeapWatch.Subscribe(this, static (host, value) =>
         {
             // A watch that missed a write is not trusted again (MetalRenderHost.HeapWatch.cs).

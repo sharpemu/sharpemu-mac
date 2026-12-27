@@ -119,6 +119,37 @@ public sealed class MetalDeviceAddressIncrementalTests : IDisposable
         Assert.Equal(3, Rebuild(table, memory, moved));
     }
 
+    [Fact]
+    public void TheGranulesOfWhatWasMappedAgainAreCollectedUntilTheyAreCleared()
+    {
+        MetalDeviceAddressTable.Incremental = MetalDeviceAddressTable.IncrementalMode.On;
+        var memory = new Memory();
+        var table = new MetalDeviceAddressTable();
+        Rebuild(table, memory, Spans);
+        Assert.True(table.Remapped.IsEmpty);
+        memory.Change(Base + 0x40_0000 + 0x10_0000, Page);
+        Rebuild(table, memory, Spans);
+        // The third span's second granule, then a new span's as well.
+        Assert.Equal([5], Granules(table));
+        Rebuild(table, memory, [.. Spans, (Base + 0x80_0000, 2 * Page)]);
+        Assert.Equal([5, 8], Granules(table));
+        table.Remapped.Clear();
+        Rebuild(table, memory, Spans);
+        // What went is mapped no more: no granule of the table.
+        Assert.Empty(Granules(table));
+
+        static List<int> Granules(MetalDeviceAddressTable table)
+        {
+            var granules = new List<int>();
+            foreach (var granule in table.Remapped)
+            {
+                granules.Add(granule);
+            }
+
+            return granules;
+        }
+    }
+
     // =verify resolves the kept spans as well and fails when the backing moved without a journalled change.
     [Fact]
     public void VerifyFailsOnABackingChangeTheJournalDidNotName()
