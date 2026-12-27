@@ -98,6 +98,26 @@ public sealed class DeviceDescriptorTableTests
         Assert.Equal(written.Length, written.Select(range => range.Handle).Distinct().Count());
     }
 
+    // The planned words come from the plan's program and the ranges of the table the shader walks are added after them; the
+    // fast path, which adds none, leaves such a plan alone.
+    [Fact]
+    public void ProgramWithATable_IsMaterializedFromItsProgramWithTheTablesRanges()
+    {
+        var plan = Extract(BinningProgram());
+        Assert.NotNull(plan.MaterializationProgram);
+        Assert.False(ResourceMaterializer.CanMaterializeFast(plan));
+
+        ResourceSnapshot snapshot = null!;
+        ResourceSpecialization specialization = null!;
+        foreach (var count in new uint[] { 3, 0, 1 })
+        {
+            var inputs = Inputs([(uint)Table, 0], TableMemory(count).Read);
+            Assert.True(ResourceMaterializer.Materialize(plan, inputs, ref snapshot, ref specialization));
+            Assert.Equal(DeviceAddressRangePlanner.Evaluate(plan, inputs), snapshot.DeviceAddressRanges);
+            Assert.Equal((int)count, Written(snapshot.DeviceAddressRanges).Length);
+        }
+    }
+
     [Fact]
     public void LoopThatRunsNoIteration_WritesNothing()
     {

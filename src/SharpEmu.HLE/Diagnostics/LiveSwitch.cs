@@ -275,6 +275,11 @@ public static class LiveSwitches
     // The objects a materialization is done with when it returns are used again by the next one of its thread.
     public static readonly LiveSwitch MaterializationScratch = Add(Flag("SHARPEMU_MATERIALIZATION_SCRATCH"));
 
+    // A program that reads the bindless heap evaluates its heap V#s with its other descriptors and takes the fast path
+    // (ResourceMaterializer.CanMaterializeFast). Read by the resolving threads at each materialization; a snapshot made
+    // either way stays valid.
+    public static readonly LiveSwitch FastHeapPrograms = Add(Flag("SHARPEMU_RESOURCE_FAST_HEAP_PROGRAMS"));
+
     // The binding packet pool holds what a full command queue has in flight, not 512 (MetalRenderHost.BindingPackets.cs).
     public static readonly LiveSwitch DeepPacketPool = Add(Flag("SHARPEMU_METAL_V2_PACKET_POOL_DEEP"));
 

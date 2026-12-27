@@ -114,6 +114,12 @@ public sealed partial class ShaderResourcePlan
     // ResourceMaterializer.SpecializationMemoTable.
     internal object? SpecializationMemos;
     internal int NextSpecializationMemo;
+
+    // The heap views the last fast materialization made, for draws that read the same heaps (ResourceMaterializer.HeapsOf).
+    internal BindlessHeapDescriptor[]? LastHeaps;
+
+    // How often the materialization program evaluated this plan (RuntimeValueEvaluator.LearnPendingDataOfProgram); it may wrap.
+    internal int ProgramEvaluations;
     // ResourceMaterializer.Unkept.cs: the key hashes seen once, by their low bits; a key is remembered the second time.
     internal ulong[]? SeenSpecializationKeys;
     // How many of the plan's next materializations record a read proof (ResourceMaterializer.WantsReadProof).

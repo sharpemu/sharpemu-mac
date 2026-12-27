@@ -570,6 +570,30 @@ public sealed class RuntimeValueEvaluator : IEvaluatedValues
         return true;
     }
 
+    // Evaluations of a plan whose every one asks for pending data words, and how many of the later ones share one ask.
+    private const int DataAsksAtFirst = 16;
+    private const int DataAskPeriod = 32;
+
+    // A materialization program reads the table itself too, for a plan whose data words the walk below learned before it had
+    // one. The asks cost a walk to each word's address, so a plan that ran some draws without a pending word is asked at one
+    // evaluation in DataAskPeriod: a word the GPU writes every frame is still learned within a few frames, and until then its
+    // read waits as it does whenever it is learned.
+    internal static void LearnPendingDataOfProgram(ShaderResourcePlan plan, ResourceRuntimeInputs inputs)
+    {
+        if (inputs.DataWritePending is null || plan.DeviceDataSlots.Count == 0)
+        {
+            return;
+        }
+
+        // Unlocked: two threads that count one evaluation ask once more or once less.
+        var evaluations = plan.ProgramEvaluations;
+        plan.ProgramEvaluations = evaluations + 1;
+        if ((uint)evaluations < DataAsksAtFirst || evaluations % DataAskPeriod == 0)
+        {
+            LearnPendingDataSlots(plan, inputs);
+        }
+    }
+
     // The compiled transactions read the table themselves, so the walk below that learns a
     // pending data slot before reading it never runs for them. The same probe is made here,
     // before the transaction reads (and waits for) the word, and only for a slot whose loads

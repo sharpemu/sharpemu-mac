@@ -24,6 +24,7 @@ public sealed class UnkeptMaterializationTests : IDisposable
     private readonly int _memo = LiveSwitches.SpecializationMemoUnkept.Value;
     private readonly int _demand = LiveSwitches.ReadProofOnDemand.Value;
     private readonly int _scratch = LiveSwitches.MaterializationScratch.Value;
+    private readonly int _heapPrograms = LiveSwitches.FastHeapPrograms.Value;
     // These count what the materializations they make do; the check of every materialization would add its own.
     private readonly MaterializationProgramCheck.Suspension _suspension = MaterializationProgramCheck.Suspend();
 
@@ -39,6 +40,7 @@ public sealed class UnkeptMaterializationTests : IDisposable
     {
         ResourceMaterializer.SpecializationGuards = _guards;
         Set(_memo, _demand, _scratch);
+        LiveSwitches.FastHeapPrograms.SetNow(_heapPrograms);
         _suspension.Dispose();
     }
 
@@ -158,10 +160,12 @@ public sealed class UnkeptMaterializationTests : IDisposable
         Assert.NotNull(specialization);
     }
 
-    // A program that reads the bindless heap: its heaps are the draw's, not the memo's.
+    // A program that reads the bindless heap: its heaps are the draw's, not the memo's. Off the fast path, which such a
+    // program takes unless the switch is off (FastHeapMaterializationTests).
     [Fact]
     public void AHeapProgramKeepsItsOwnHeap()
     {
+        LiveSwitches.FastHeapPrograms.SetNow(0);
         var plan = Extract(ResourceTrackerTests.LaneIndexedImageProgram(), stage: ShaderStage.Compute, bindlessHeap: true);
         Assert.False(ResourceMaterializer.CanMaterializeFast(plan));
         for (var draw = 0u; draw < 4; draw++)

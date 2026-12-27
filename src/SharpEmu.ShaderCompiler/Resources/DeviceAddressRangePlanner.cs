@@ -1347,6 +1347,26 @@ public static class DeviceAddressRangePlanner
         return plan.DeviceBindings?.Append(plan, inputs, ranges) ?? ranges;
     }
 
+    // Evaluate, for a caller whose materialization program evaluated the planned ranges with the other words of the draw:
+    // only what the planner adds after them is evaluated here.
+    internal static DeviceAddressRange[] Extend(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, DeviceAddressRange[] planned)
+    {
+        var ranges = planned;
+        if (AddsInterpretedRanges(plan))
+        {
+            using var scratch = RuntimeEvaluationScratch.Rent();
+            ranges = AddFunctionAndTableRanges(plan, new RuntimeValueEvaluator(scratch, plan, inputs), planned);
+        }
+
+        ranges = plan.DeviceRecordCounts?.Append(plan, inputs, ranges) ?? ranges;
+        return plan.DeviceBindings?.Append(plan, inputs, ranges) ?? ranges;
+    }
+
+    // The plan has ranges past the planned ones: those of the function buffers of linked callees and of the descriptor tables
+    // the shader walks itself.
+    internal static bool AddsInterpretedRanges(ShaderResourcePlan plan) =>
+        plan.Graph.Program.FunctionBufferAccesses.Count != 0 || plan.DeviceDescriptorTables.Count != 0;
+
     // One evaluator for every range and then the function V#s; the reference of CompiledDeviceAddressRanges.
     internal static DeviceAddressRange[] EvaluateInterpreted(ShaderResourcePlan plan, ResourceRuntimeInputs inputs)
     {
@@ -1363,8 +1383,12 @@ public static class DeviceAddressRangePlanner
             result[index] = EvaluateRange(range, planned, low, high);
         }
 
-        if (plan.Graph.Program.FunctionBufferAccesses.Count == 0 && plan.DeviceDescriptorTables.Count == 0) return result;
-        var functionRanges = new List<DeviceAddressRange>(result);
+        return AddsInterpretedRanges(plan) ? AddFunctionAndTableRanges(plan, evaluator, result) : result;
+    }
+
+    private static DeviceAddressRange[] AddFunctionAndTableRanges(ShaderResourcePlan plan, RuntimeValueEvaluator evaluator, DeviceAddressRange[] planned)
+    {
+        var functionRanges = new List<DeviceAddressRange>(planned);
         var seen = new HashSet<(ulong Base, ulong Size, bool Written)>();
         foreach (var memory in plan.Memory.Entries)
         {

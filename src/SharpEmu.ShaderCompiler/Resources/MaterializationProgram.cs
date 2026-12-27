@@ -302,6 +302,11 @@ internal sealed partial class MaterializationProgram
     private readonly uint[] _tableOffsets;
     private readonly int[] _rangeLow;
     private readonly int[] _rangeHigh;
+    // The registers of the four words of each heap V# (ShaderResourcePlan.HeapRecordSources), heap after heap.
+    private readonly int[] _heapWords;
+
+    // The program evaluates the plan's heap V#s too (Output.HeapWords); without any there is nothing it leaves out.
+    internal bool EvaluatesHeaps { get; }
 
     [ThreadStatic]
     private static Scratch? _scratch;
@@ -384,8 +389,10 @@ internal sealed partial class MaterializationProgram
     }
 
     private MaterializationProgram(int registerCount, ulong[] constants, bool[] constantValid, Level[] levels, int[][] sourceWords, int[] tableWords,
-        uint[] tableOffsets, int[] rangeLow, int[] rangeHigh)
+        uint[] tableOffsets, int[] rangeLow, int[] rangeHigh, int[]? heapWords)
     {
+        _heapWords = heapWords ?? [];
+        EvaluatesHeaps = heapWords is not null;
         _registerCount = registerCount;
         _constants = constants;
         _constantValid = constantValid;
@@ -404,12 +411,12 @@ internal sealed partial class MaterializationProgram
 
     internal static MaterializationProgram? Build(ShaderResourcePlan plan, out string reason)
     {
-        // DeviceAddressRangePlanner.Evaluate appends ranges for stores through V#s a program loads
-        // itself (function buffer accesses, device descriptor tables); the program evaluates only
-        // the planned handle ranges, so such plans take the full materialization.
+        // DeviceAddressRangePlanner.Evaluate appends ranges for stores through V#s a program loads itself (function buffer
+        // accesses, device descriptor tables). The program evaluates the planned ranges only; the full materialization adds
+        // those after it (DeviceAddressRangePlanner.Extend), and the fast one, which cannot, refuses such plans
+        // (ResourceMaterializer.CanMaterializeFast).
         reason = plan.IndirectImages.Count != 0 ? "indirect_images" : plan.BufferCandidateTables.Count != 0 ? "candidate_tables" :
-            plan.DeviceDescriptorTables.Count != 0 ||
-            plan.Graph.Program.FunctionBufferAccesses.Count != 0 ? "device_descriptor_tables" : "";
+            AddedRangePlans ? "" : DeviceAddressRangePlanner.AddsInterpretedRanges(plan) ? "device_descriptor_tables" : "";
         if (reason.Length != 0)
         {
             return null;
@@ -433,13 +440,20 @@ internal sealed partial class MaterializationProgram
             }
         }
 
+        // A heap V# the program cannot evaluate is left to ResourceMaterializer.TryEvaluateHeaps, on the full path, and
+        // costs the rest of the plan nothing: built again without them.
+        if (plan.HeapRecordSources.Count != 0 && Build(plan, new Builder(plan), heaps: true) is { } whole)
+        {
+            return whole;
+        }
+
         var builder = new Builder(plan);
-        var program = Build(plan, builder);
+        var program = Build(plan, builder, heaps: plan.HeapRecordSources.Count == 0);
         reason = program is null ? builder.Reason ?? "layout" : "";
         return program;
     }
 
-    private static MaterializationProgram? Build(ShaderResourcePlan plan, Builder builder)
+    private static MaterializationProgram? Build(ShaderResourcePlan plan, Builder builder, bool heaps)
     {
         var sourceWords = new int[plan.MaterializationSources.Count][];
         for (var index = 0; index < sourceWords.Length; index++)
@@ -492,8 +506,29 @@ internal sealed partial class MaterializationProgram
             }
         }
 
-        return builder.Finish(sourceWords, tableWords, tableOffsets, rangeLow, rangeHigh);
+        int[]? heapWords = null;
+        if (heaps)
+        {
+            heapWords = new int[plan.HeapRecordSources.Count * HeapDwords];
+            for (var index = 0; index < heapWords.Length; index++)
+            {
+                var source = plan.HeapRecordSources[index / HeapDwords].Source;
+                if (source >= plan.DescriptorSources.Count || plan.DescriptorSources[(int)source].Dwords is not { Length: HeapDwords } dwords ||
+                    !builder.Register(dwords[index % HeapDwords], out heapWords[index]))
+                {
+                    return null;
+                }
+            }
+        }
+
+        return builder.Finish(sourceWords, tableWords, tableOffsets, rangeLow, rangeHigh, heapWords);
     }
+
+    internal const int HeapDwords = 4;
+
+    // SHARPEMU_RESOURCE_ADDED_RANGE_PROGRAMS=0 builds no program for a plan the planner adds ranges to, as before: every
+    // descriptor and table word of it is walked by the general evaluator.
+    private static readonly bool AddedRangePlans = Environment.GetEnvironmentVariable("SHARPEMU_RESOURCE_ADDED_RANGE_PROGRAMS") != "0";
 
     private sealed class Builder(ShaderResourcePlan plan)
     {
@@ -689,7 +724,8 @@ internal sealed partial class MaterializationProgram
             }
         }
 
-        public MaterializationProgram Finish(int[][] sourceWords, int[] tableWords, uint[] tableOffsets, int[] rangeLow, int[] rangeHigh)
+        public MaterializationProgram Finish(int[][] sourceWords, int[] tableWords, uint[] tableOffsets, int[] rangeLow, int[] rangeHigh,
+            int[]? heapWords)
         {
             var levelCount = 1;
             foreach (var level in _registerLevels)
@@ -728,7 +764,7 @@ internal sealed partial class MaterializationProgram
             }
 
             return new MaterializationProgram(_constants.Count, [.. _constants], [.. _constantValid], levels, sourceWords, tableWords, tableOffsets,
-                rangeLow, rangeHigh);
+                rangeLow, rangeHigh, heapWords);
         }
     }
 
@@ -758,12 +794,17 @@ internal sealed partial class MaterializationProgram
         public int TableLength;
         public DeviceAddressRange[] Ranges = new DeviceAddressRange[8];
         public int RangeCount;
+        // The words of the plan's heap V#s, heap after heap.
+        public uint[] Heaps = new uint[2 * HeapDwords];
+        public int HeapCount;
 
         public Span<uint> Source(int index) => Words.AsSpan(Offsets[index], Offsets[index + 1] - Offsets[index]);
 
         public Span<uint> TableWords => Table.AsSpan(0, TableLength);
 
         public ReadOnlySpan<DeviceAddressRange> RangeValues => Ranges.AsSpan(0, RangeCount);
+
+        public ReadOnlySpan<uint> HeapWords(int heap) => Heaps.AsSpan(heap * HeapDwords, HeapDwords);
     }
 
     internal bool TryRunInto(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, int additionalTableWords, Output output) =>
@@ -1141,6 +1182,24 @@ internal sealed partial class MaterializationProgram
         for (var index = 0; index < planned.Count; index++)
         {
             output.Ranges[index] = RangeOf(planned[index], index, values, valid);
+        }
+
+        // Every draw reads its heap V#s, whatever its branches leave active (TryEvaluateHeaps).
+        if (output.Heaps.Length < _heapWords.Length)
+        {
+            output.Heaps = new uint[_heapWords.Length];
+        }
+
+        output.HeapCount = _heapWords.Length / HeapDwords;
+        for (var index = 0; index < _heapWords.Length; index++)
+        {
+            var register = _heapWords[index];
+            if (!valid[register])
+            {
+                return false;
+            }
+
+            output.Heaps[index] = (uint)values[register];
         }
 
         return true;

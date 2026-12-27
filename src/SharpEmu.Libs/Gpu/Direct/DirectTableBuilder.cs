@@ -68,7 +68,8 @@ internal sealed class DirectTableBuilder
 
     private string Run()
     {
-        if (!ResourceMaterializer.CanMaterializeFast(_plan)) return "materialization";
+        // The table holds no heap views.
+        if (!ResourceMaterializer.CanMaterializeFast(_plan) || _plan.HeapRecordSources.Count != 0) return "materialization";
         if (_plan.WrittenRangeCount != 0) return "written_ranges";
         SourceWords = new int[_plan.MaterializationSources.Count][];
         for (var index = 0; index < SourceWords.Length; index++)
