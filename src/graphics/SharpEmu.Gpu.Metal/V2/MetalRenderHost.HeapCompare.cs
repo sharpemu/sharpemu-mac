@@ -40,6 +40,8 @@ internal sealed partial class MetalRenderHost
     // Report counters (worker): compares made once for both readers, those that found a changed record, those that had to
     // copy the records first, those left to the separate compares because a GPU write may own a byte, every due compare of
     // a scanned view made twice, entries compared with the scan's copy on their own, and what the verify mode found missed.
+    // The ticks are the worker's time in the compares made once, with what they found resolved.
+    internal long HeapCompareTicks;
     internal long HeapCompares, HeapComparesChanged, HeapComparesCopied, HeapComparesApart, HeapComparesTwice, HeapEntriesResynced,
         HeapCompareMissed;
     private long _heapCompareSample;
@@ -69,10 +71,12 @@ internal sealed partial class MetalRenderHost
 
         var rescan = scan.LastAttempt is { } previous && previous.Frame == frame;
         var found = false;
+        var begun = System.Diagnostics.Stopwatch.GetTimestamp();
         for (var round = 0; round < HeapCompareRounds; round++)
         {
             if (!TryFindChangedRecords(scan, region, frame, first: round == 0 && !rescan))
             {
+                HeapCompareTicks += System.Diagnostics.Stopwatch.GetTimestamp() - begun;
                 HeapComparesApart++;
                 return false;
             }
@@ -86,6 +90,7 @@ internal sealed partial class MetalRenderHost
             TakeChangedRecords(scan, region, rescan);
         }
 
+        HeapCompareTicks += System.Diagnostics.Stopwatch.GetTimestamp() - begun;
         HeapCompares++;
         HeapComparesChanged += found ? 1 : 0;
         HeapRescans += rescan ? 1 : 0;
@@ -426,6 +431,7 @@ internal sealed partial class MetalRenderHost
     private string FormatHeapCompareCounters() => string.Create(System.Globalization.CultureInfo.InvariantCulture,
         $"compares={Interlocked.Exchange(ref HeapCompares, 0)} compares_changed={Interlocked.Exchange(ref HeapComparesChanged, 0)} " +
         $"compares_copied={Interlocked.Exchange(ref HeapComparesCopied, 0)} compares_apart={Interlocked.Exchange(ref HeapComparesApart, 0)} " +
+        $"compare_us={TakeMicroseconds(ref HeapCompareTicks)} " +
         $"compares_twice={Interlocked.Exchange(ref HeapComparesTwice, 0)} " +
         $"resynced={Interlocked.Exchange(ref HeapEntriesResynced, 0)} " +
         $"compare_missed_total={HeapCompareMissed}");

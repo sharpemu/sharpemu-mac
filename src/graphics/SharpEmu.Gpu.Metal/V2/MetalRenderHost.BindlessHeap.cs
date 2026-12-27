@@ -1056,6 +1056,7 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
+        var begun = System.Diagnostics.Stopwatch.GetTimestamp();
         HeapPassStartsForTest?.Invoke();
         long changes, stencilOwners;
         var frame = Interlocked.Read(ref _flips);
@@ -1185,6 +1186,7 @@ internal sealed partial class MetalRenderHost
         entries.CurrentStencilOwners = stencilOwners;
         entries.CurrentFrame = frame;
         entries.CurrentChanges = changes;
+        HeapPassTicks += System.Diagnostics.Stopwatch.GetTimestamp() - begun;
     }
 
     // SHARPEMU_METAL_V2_HEAP_PARTIAL=0 looks at every entry of a view on every pass, as before.
@@ -1391,6 +1393,7 @@ internal sealed partial class MetalRenderHost
             $"restamped={Interlocked.Exchange(ref HeapRestamped, 0)} scan_dropped={Interlocked.Exchange(ref HeapScanStaleDropped, 0)} " +
             $"unread_dropped={Interlocked.Exchange(ref HeapUnreadDropped, 0)} changed={Interlocked.Exchange(ref HeapRecordsChanged, 0)} " +
             $"retried={Interlocked.Exchange(ref HeapRecordsRetried, 0)} deferred={Interlocked.Exchange(ref HeapPublishesDeferred, 0)} pending={_heapPendingPublish.Count} " +
+            $"pass_us={TakeMicroseconds(ref HeapPassTicks)} declare_us={TakeMicroseconds(ref HeapDeclareTicks)} " +
             $"named={Interlocked.Exchange(ref HeapTexturesNamed, 0)} fenced={Interlocked.Exchange(ref HeapEncodersFenced, 0)} " +
             $"{FormatHeapCompareCounters()} {FormatHeapWatchCounters()} " +
             $"stale_by=({Reasons(HeapStaleBy, "EachPass")}) no_stamp_by=({Reasons(HeapNoStampBy, "Dcc")}) " +
@@ -2290,6 +2293,12 @@ internal sealed partial class MetalRenderHost
 
     // Report counters (worker): heap textures named to encoders, and encoders that were named the sparse ones only.
     internal long HeapTexturesNamed, HeapEncodersFenced;
+
+    // The worker's time in the passes over a view's entries, with what they looked up again, and in naming the heap's textures.
+    internal long HeapPassTicks, HeapDeclareTicks;
+
+    private static long TakeMicroseconds(ref long ticks) =>
+        Interlocked.Exchange(ref ticks, 0) * 1_000_000 / System.Diagnostics.Stopwatch.Frequency;
 
     private bool HeapOrderedByFence(bool graphics) =>
         (HeapFenceOrderedForTest ?? SharpEmu.HLE.Diagnostics.LiveSwitches.HeapFenceOrdered.Value != 0) && HeapDeclaredResident &&
