@@ -45,8 +45,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 // the other has such a difference now and then at the first end. It says nothing about the other: it is the block that has to be
 // proven again behind each of them, by twice the waits, and that they are waited for in for good after MaxPlaceStrikes. (An
 // open-world title: eight in one buffer of 150 KB during ten minutes of cutscenes had all seven programs refused everywhere, for
-// a wait of 30 ms in each frame of play over constants 10 MB further on, which never changed.) Everywhere is refused who was the
-// only suspect, and who was one MaxStrikes times: that program makes constants wherever it is.
+// a wait of 30 ms in each frame of play over constants 10 MB further on, which never changed.) Who was the only suspect did make
+// what was read there, and is refused in that block at once; that says no more about the next one. (The same title: the one of
+// the seven that fills in records at the first end kept the whole wait.) Everywhere is refused who was a suspect MaxStrikes
+// times: that program makes constants wherever it is.
 internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 {
     // Constants and tables lie in the naturally aligned block their packets are in (MetalRenderHost.ConstantReads.cs).
@@ -889,14 +891,16 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
                 _strikes[writer] = _strikes.GetValueOrDefault(writer) + 1;
             }
 
-            if (writers.Count == 1 || _strikes[writer] >= MaxStrikes)
+            if (_strikes[writer] >= MaxStrikes)
             {
                 _ = _refused.Add(writer);
                 _ = _trusted.Remove(writer);
             }
 
             var pages = DoubtPlace(block, writer, lost);
-            _placesRefused += ++pages.Strikes == MaxPlaceStrikes ? 1 : 0;
+            var refusedBefore = pages.Refused;
+            pages.Strikes = writers.Count == 1 ? Math.Max(pages.Strikes + 1, MaxPlaceStrikes) : pages.Strikes + 1;
+            _placesRefused += pages.Refused && !refusedBefore ? 1 : 0;
             needed = Math.Max(needed, pages.Needed);
             refusedHere += pages.Refused ? 1 : 0;
         }
@@ -973,7 +977,7 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     public string TakeCounters()
     {
         return $"blocks={Count} watched={Volatile.Read(ref _watchedCount)} copied={Interlocked.Exchange(ref _copied, 0)} same_total={_same} changed_total={_changed} around_total={_around} " +
-            $"nearby_total={_nearby} late_total={_late} unclear_total={_unclear} ahead_total={_ahead} unread_total={_unread} full={Interlocked.Exchange(ref _full, 0)} trusted={_trusted.Count} refused={_refused.Count} proving={_proofs.Count - _trusted.Count}" +
-            (ComparedBlocksOnly ? $" changed_pages={_changedPages} places={_compared.Count} places_refused={_placesRefused}" : string.Empty);
+            $"nearby_total={_nearby} late_total={_late} unclear_total={_unclear} ahead_total={_ahead} unread_total={_unread} full={Interlocked.Exchange(ref _full, 0)} trusted={_trusted.Count} refused={_refused.Count}" +
+            (ComparedBlocksOnly ? $" changed_pages={_changedPages} places={_compared.Count} places_refused={_placesRefused}" : $" proving={_proofs.Count - _trusted.Count}");
     }
 }

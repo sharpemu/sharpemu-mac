@@ -643,11 +643,11 @@ public sealed class MetalCommandBlocksTests
         Assert.Equal(0L, arena.Blocks.Checked.Changed);
     }
 
-    // It is trusted, the page counts, and then it stores into a word that was read without a wait.
+    // It is trusted, the page counts, and then it stores into a word that was read without a wait. Nobody else can have done it.
     [Theory]
     [InlineData(16)]
     [InlineData(256)]
-    public void AChangedConstantRefusesTheProgramInEveryPage(int size)
+    public void AChangedConstantRefusesTheProgramInEveryPageOfTheBlock(int size)
     {
         var arena = new ConstantArena(this);
         arena.Wait(0x40, 5 * Page);
@@ -657,9 +657,9 @@ public sealed class MetalCommandBlocksTests
         At(Elsewhere + 0x10C)++;
         arena.Done(serial);
         Assert.Equal(1L, arena.Blocks.Checked.Changed);
-        Assert.False(arena.Blocks.IsTrusted(Writer));
         serial = arena.Write();
         Assert.Equal((serial, serial), (arena.Pending(0x100), arena.Pending(20 * Page)));
+        Assert.Equal("place", arena.Blocks.WhyWaited(Writer, Elsewhere + 0x100, Elsewhere + 0x110));
         arena.Done(serial);
         for (var wait = 0; wait < 6; wait++) arena.Wait(0x40);
     }
@@ -771,14 +771,39 @@ public sealed class MetalCommandBlocksTests
         Assert.Equal("refused", arena.Blocks.WhyWaited(Seven[0], Elsewhere + 0x40, Elsewhere + 0x50));
     }
 
-    // Nobody else can have done it: once is enough.
-    [Fact]
-    public void ASingleSuspectIsRefusedAtOnce()
+    // Nobody else can have done it: once is enough in that block. It fills in records there, which makes it no writer of the
+    // constants in the next one: there it is compared like any other, before and after.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ASingleSuspectIsRefusedAtOnceInThatBlockAlone(bool provenBefore)
     {
         var arena = new ConstantArena(this);
+        arena.Blocks.Enter(0, 1, Elsewhere + OtherBlock, 64);
+        for (var wait = 0; provenBefore && wait < 2; wait++) arena.Wait(OtherBlock + 0x40);
         arena.Wait(0x40, 0x44);
-        Assert.Contains(":refused", arena.Blocks.Describe(Writer));
+        Assert.DoesNotContain("refused", arena.Blocks.Describe(Writer));
         for (var wait = 0; wait < 40; wait++) arena.Wait(0x40);
+        Assert.Equal("place", arena.Blocks.WhyWaited(Writer, Elsewhere + 0x40, Elsewhere + 0x50));
+        for (var wait = 0; !provenBefore && wait < 2; wait++) arena.Wait(OtherBlock + 0x40);
+        var serial = arena.Write();
+        Assert.Equal((serial, 0ul), (arena.Pending(0x40), arena.Pending(OtherBlock + 0x40)));
+        Assert.Contains("places_refused=1", arena.Blocks.TakeCounters());
+    }
+
+    // It does make constants wherever it is, in one block after the other: everywhere at last, though each of them saw it once.
+    [Fact]
+    public void ASingleSuspectInEveryBlockIsRefusedEverywhere()
+    {
+        var arena = new ConstantArena(this);
+        arena.Blocks.Enter(0, 1, Elsewhere, (MetalCommandBlocks.MaxStrikes + 1) * (ulong)MetalCommandBlocks.BlockBytes);
+        for (var strike = 0ul; strike < MetalCommandBlocks.MaxStrikes; strike++)
+        {
+            Assert.DoesNotContain("refused", arena.Blocks.Describe(Writer));
+            arena.Wait((strike * MetalCommandBlocks.BlockBytes) + 0x40, (strike * MetalCommandBlocks.BlockBytes) + 0x44);
+        }
+
+        Assert.Contains(":refused*16", arena.Blocks.Describe(Writer));
         Assert.False(arena.Blocks.IsTrusted(Writer));
     }
 

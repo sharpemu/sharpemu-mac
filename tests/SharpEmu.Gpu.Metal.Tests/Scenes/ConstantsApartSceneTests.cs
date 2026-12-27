@@ -349,12 +349,26 @@ public sealed class ConstantsApartSceneTests(ITestOutputHelper output) : SceneTe
         using var rig = Begin(All);
         if (rig is null) return;
         var scene = Make(rig);
-        Assert.Equal((5, true), RunBehindSeven(rig, scene, scene.Constants, (uint)scene.Sources[5], 0));
+        // A GPU that is done before the reader is looked at leaves nothing to wait for: no comparison, and no proof.
+        for (var pass = 0; pass < 200 && rig.Host.ConstantBlocks.Checked.Changed == 0; pass++)
+        {
+            Assert.Equal(5, RunBehindSeven(rig, scene, scene.Constants, (uint)scene.Sources[5], 0).Source);
+        }
+
         Assert.Equal((1L, 0L), (rig.Host.ConstantBlocks.Checked.Changed, rig.Host.ConstantBlocks.Checked.Unclear));
         AssertWriters(rig, ":proving*1");
-        for (var pass = 0; pass < (2 * Proofs) + 3; pass++)
+        var (waits, passes) = (0, 0);
+        for (; passes < 200 && waits < 2 * Proofs; passes++)
         {
-            Assert.Equal((pass % 5, pass < 2 * Proofs), RunBehindSeven(rig, scene, scene.Behind, (uint)pass + 7, pass % 5));
+            var (source, waited) = RunBehindSeven(rig, scene, scene.Behind, (uint)passes + 7, passes % 5);
+            Assert.Equal(passes % 5, source);
+            waits += waited ? 1 : 0;
+        }
+
+        Assert.Equal(2 * Proofs, waits);
+        for (var pass = passes; pass < passes + 3; pass++)
+        {
+            Assert.Equal((pass % 5, false), RunBehindSeven(rig, scene, scene.Behind, (uint)pass + 7, pass % 5));
         }
 
         AssertWriters(rig, ":trusted*1");
