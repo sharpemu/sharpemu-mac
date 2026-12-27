@@ -336,10 +336,10 @@ public static class LiveSwitches
     public static readonly LiveSwitch HeapFenceOrdered = Add(Flag("SHARPEMU_METAL_V2_HEAP_FENCE_ORDERED"));
 
     // The record pages of a large texture heap are write-watched, and only written ones compared (MetalRenderHost.HeapWatch.cs).
-    // Off unless it is named: SHARPEMU_PERF_VERIFY=1 arms no page, as before.
+    // SHARPEMU_PERF_VERIFY=1 does not turn its verify mode on, which compares all of the records every time.
     public static readonly LiveSwitch HeapWatch = Add(new LiveSwitch("SHARPEMU_METAL_V2_HEAP_WATCH", LiveOwner.Worker, "0|1|verify",
         ParseVerifiedEnvironment("SHARPEMU_METAL_V2_HEAP_WATCH", Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_HEAP_WATCH"),
-            verifiesByDefault: false, unset: 0),
+            verifiesByDefault: false),
         ParseVerified,
         static value => value switch { 0 => "0", 2 => "verify", _ => "1" }));
 
