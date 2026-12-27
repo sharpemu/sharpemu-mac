@@ -165,6 +165,48 @@ public sealed class HeldReleaseSceneTests(ITestOutputHelper output) : SceneTestB
         }
     });
 
+    // No flush between the draws: only the rule for indirect records (SHARPEMU_ARGUMENTS_BESIDE_IMAGE_STORES) ends a pass.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void IndirectDrawsWhoseRecordsLieBesideTheStoredImageShareAPass(bool compared) => WithHeldReleases(false, () =>
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        const int draws = 24;
+        var image = rig.LinearImage(Size, Size, 4, System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(Start()));
+        var depth = rig.Memory.Allocate(0x20000, 0x10000);
+        var arguments = rig.Memory.Upload<uint>([(uint)FullTarget.Length, 1, 0, 0]);
+        var pm4 = new ScenePm4();
+        for (var draw = 1u; draw <= draws; draw++)
+        {
+            rig.DrawMeshIndirect(pm4, TestOnlyState(depth), FullTarget, arguments, Decal(), [.. Descriptors.Texture(image, Format32UInt, Size, Size), draw]);
+        }
+
+        var initial = LiveSwitches.ArgumentsBesideImageStores.Value;
+        long passes;
+        try
+        {
+            LiveSwitches.ArgumentsBesideImageStores.SetNow(compared ? 1 : 0);
+            var before = ((IRenderHost)rig.Host).RenderPassSerial;
+            rig.Submit(pm4);
+            passes = ((IRenderHost)rig.Host).RenderPassSerial - before;
+        }
+        finally
+        {
+            LiveSwitches.ArgumentsBesideImageStores.SetNow(initial);
+        }
+
+        Output.WriteLine($"passes={passes}");
+        var pixels = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(rig.ReadImage(image, Size, Size)).ToArray();
+        for (var pixel = 0; pixel < pixels.Length; pixel++)
+        {
+            Assert.Equal(Expected((uint)pixel, draws), pixels[pixel]);
+        }
+
+        Assert.True(compared ? passes <= 4 : passes >= draws, $"passes={passes} compared={compared}");
+    });
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

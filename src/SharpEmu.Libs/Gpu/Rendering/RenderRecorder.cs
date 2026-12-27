@@ -898,6 +898,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         if (emission.IndirectArgumentsAddress != 0 &&
             FragmentWritesMayCover(
                 emission.IndirectArgumentsAddress,
+                record.IndirectOffsets is not null ? record.IndirectBytes :
                 emission.Indexed ? RenderExecutor.IndexedIndirectArgumentsSize : RenderExecutor.AutoIndirectArgumentsSize))
         {
             // The GPU reads the arguments, which a deferred fragment store may have written.

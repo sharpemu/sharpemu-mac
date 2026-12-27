@@ -226,6 +226,10 @@ public static class LiveSwitches
     // pass gets its first deferred store: a pass that is open at the change keeps what it began with.
     public static readonly LiveSwitch HoldOwnPixelReleases = Add(Flag("SHARPEMU_HOLD_OWN_PIXEL_RELEASES"));
 
+    // An indirect draw ends a pass with deferred image stores only when its record may lie in the bytes they went to
+    // (RenderRecorder.FragmentWritesMayCover). Read when a draw's stores are deferred.
+    public static readonly LiveSwitch ArgumentsBesideImageStores = Add(Flag("SHARPEMU_ARGUMENTS_BESIDE_IMAGE_STORES"));
+
     // A guest flush or invalidate orders the shader stores of the open render pass: it ends a pass with deferred fragment
     // stores (unless HoldOwnPixelReleases holds it) and records a barrier for vertex stores. Read at each flush.
     public static readonly LiveSwitch FlushOrdersStores = Add(Flag("SHARPEMU_FLUSH_ORDERS_STORES"));
