@@ -189,14 +189,23 @@ public sealed partial class BindlessHeapSceneTests
 
         WriteRecord(rig, heap, 2, 0);
         AssertPass(rig, heap, LowKeys, key => Expected(key switch { 1 => 3, 2 => 0, _ => key }), "written after the compare");
-        // The first use in a frame compares, whatever was compared in the last one.
-        taken = rig.Host.HeapComparesCovered;
+        // A frame ends between two of them: the first use in the next one compares, whatever the last compare stands for.
+        (compares, taken) = (rig.Host.HeapCompares, rig.Host.HeapComparesCovered);
         rig.Enqueue(ReadLow(rig, views[0]));
         rig.Enqueue(ReadLow(rig, views[1]));
         AwaitQueued(rig);
-        rig.Host.NoteFlipForCompilingDraws();
+        var preparations = 0;
+        rig.Host.PreparationProbe = () =>
+        {
+            if (++preparations == 2)
+            {
+                rig.Host.NoteFlipForCompilingDraws();
+            }
+        };
         rig.Drain();
-        Assert.Equal(covered ? 1 : 0, rig.Host.HeapComparesCovered - taken);
+        rig.Host.PreparationProbe = null;
+        Assert.Equal(2, preparations);
+        Assert.Equal((2, 0), (rig.Host.HeapCompares - compares, rig.Host.HeapComparesCovered - taken));
         Assert.Equal(0, rig.Host.HeapCompareMissed);
         Assert.Empty(rig.Fatals);
     }
