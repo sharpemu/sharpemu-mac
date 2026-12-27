@@ -212,9 +212,6 @@ internal sealed partial class MetalRenderHost :
                 new MetalStagedRangeBackend(_guestMemory, pages), MetalStagedRangeCache.ConfiguredBudgetBytes);
             _imageCache.StagedRanges = _stagedRanges;
         }
-
-        _heapRecordWatch = new MetalHeapRecordWatch(pages);
-        _imageCache.HeapRecords = _heapRecordWatch;
         _completions = new MetalCompletionQueue(_sharedEvent)
         {
             // A failure the handler records while the worker is parked: the worker acts on it now,
@@ -1774,7 +1771,6 @@ internal sealed partial class MetalRenderHost :
         {
             _stagedStorageCopies?.Forget(address, size);
             _stagedRanges?.OnGpuWrite(address, size, origin);
-            _heapRecordWatch?.OnWritten(address, size);
             NoteLabelStagedReadsWrite(address, size);
         }
 
@@ -1815,7 +1811,6 @@ internal sealed partial class MetalRenderHost :
         if (ConservativeReads)
         {
             SupersedeAllKernelCopyChecks();
-            _heapRecordWatch?.OnWrittenAnywhere();
             _gpuWrites.NoteUnbounded(SubmissionSerial, _commandStream?.CurrentRegionVersion ?? 0);
             _cpOverlay.Clear();
             _labelOverlay.Clear();
@@ -1955,7 +1950,6 @@ internal sealed partial class MetalRenderHost :
         // The store may reach DCC metadata without re-arming a claim there.
         _imageCache.ForgetAllStandingDccClaims();
         SupersedeAllKernelCopyChecks();
-        _heapRecordWatch?.OnWrittenAnywhere();
         _gpuWrites.NoteUnbounded(SubmissionSerial, _commandStream?.CurrentRegionVersion ?? 0);
         _cpOverlay.Clear();
         _labelOverlay.Clear();

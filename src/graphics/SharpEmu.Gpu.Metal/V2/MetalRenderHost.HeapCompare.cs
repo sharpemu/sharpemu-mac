@@ -74,7 +74,7 @@ internal sealed partial class MetalRenderHost
         var begun = System.Diagnostics.Stopwatch.GetTimestamp();
         for (var round = 0; round < HeapCompareRounds; round++)
         {
-            if (!TryFindChangedRecords(scan, region, frame, first: round == 0 && !rescan))
+            if (!TryFindChangedRecords(scan, region))
             {
                 HeapCompareTicks += System.Diagnostics.Stopwatch.GetTimestamp() - begun;
                 HeapComparesApart++;
@@ -118,8 +118,8 @@ internal sealed partial class MetalRenderHost
     }
 
     // The records whose bytes are no longer the scan's copy, with their bytes in its scratch; false when a GPU write may
-    // still own some of the bytes. first: the frame's first compare of the view.
-    private bool TryFindChangedRecords(HeapRecordScan scan, BindlessHeapViewTable.Region region, long frame, bool first)
+    // still own some of the bytes.
+    private bool TryFindChangedRecords(HeapRecordScan scan, BindlessHeapViewTable.Region region)
     {
         _heapChangedRecords.Clear();
         var address = region.View.DescriptorAddress(region.Heap, 0);
@@ -137,13 +137,7 @@ internal sealed partial class MetalRenderHost
             return true;
         }
 
-        var watch = HeapWatchOf(scan, address, size);
-        if (watch is not null)
-        {
-            return TryFindChangedWatchedRecords(watch, scan, region, frame, first);
-        }
-
-        return TryCompareHeapBytes(scan, region, 0, scan.Words.Length);
+        return TryCompareHeapBytes(scan, region);
     }
 
     // Whether a read of these bytes returns what guest memory holds: no image the GPU wrote owns one, no recorded GPU write
@@ -172,18 +166,17 @@ internal sealed partial class MetalRenderHost
     // The view being compared, for the threads that share it (CompareHeapBlock).
     private ulong _heapBlocksAddress;
     private HeapRecordScan? _heapBlocksScan;
-    private (int From, int To) _heapBlocksRange;
     private HeapBlock[] _heapBlocks = [];
     private Action<int>? _compareHeapBlock;
     private readonly MetalCompareCrew _heapCompareCrew = new("SharpEmu heap compare");
 
-    // Compares bytes [from, to) of a view, whole records, with the scan's copy where they lie in memory. Only a block that
+    // Compares the bytes of a view with the scan's copy where they lie in memory. Only a block that
     // differs is copied, and its records are looked for in the copy: the guest may be writing them. A title's texture heap is a
     // few megabytes, compared a dozen times a frame, so a large one is shared with a few threads that do nothing else: what
     // they read was written before this call, and nothing changes the scan's copy until all of them are done.
-    private bool TryCompareHeapBytes(HeapRecordScan scan, BindlessHeapViewTable.Region region, int from, int to)
+    private bool TryCompareHeapBytes(HeapRecordScan scan, BindlessHeapViewTable.Region region)
     {
-        var count = (to - from + HeapCompareBlockBytes - 1) / HeapCompareBlockBytes;
+        var count = (scan.Words.Length + HeapCompareBlockBytes - 1) / HeapCompareBlockBytes;
         if (_heapBlocks.Length < count)
         {
             _heapBlocks = new HeapBlock[count];
@@ -191,7 +184,6 @@ internal sealed partial class MetalRenderHost
 
         _heapBlocksAddress = region.View.DescriptorAddress(region.Heap, 0);
         _heapBlocksScan = scan;
-        _heapBlocksRange = (from, to);
         // Fewer blocks than these are done before a thread has woken.
         var helpers = count >= HeapCompareSharedBlocks ? SharpEmu.HLE.Diagnostics.LiveSwitches.HeapCompareThreads.Value : 0;
         _heapCompareCrew.Run(count, helpers, _compareHeapBlock ??= CompareHeapBlock);
@@ -205,8 +197,8 @@ internal sealed partial class MetalRenderHost
                 continue;
             }
 
-            var at = from + (block * HeapCompareBlockBytes);
-            var length = Math.Min(HeapCompareBlockBytes, to - at);
+            var at = block * HeapCompareBlockBytes;
+            var length = Math.Min(HeapCompareBlockBytes, scan.Words.Length - at);
             var read = scan.Scratch.AsSpan(at, length);
             if (_heapBlocks[block] == HeapBlock.Apart && !_backing.TryReadBacking(_heapBlocksAddress + (ulong)at, read))
             {
@@ -224,8 +216,8 @@ internal sealed partial class MetalRenderHost
     private void CompareHeapBlock(int block)
     {
         var scan = _heapBlocksScan!;
-        var at = _heapBlocksRange.From + (block * HeapCompareBlockBytes);
-        var length = Math.Min(HeapCompareBlockBytes, _heapBlocksRange.To - at);
+        var at = block * HeapCompareBlockBytes;
+        var length = Math.Min(HeapCompareBlockBytes, scan.Words.Length - at);
         _heapBlocks[block] = !HoldsMemory(_heapBlocksAddress + (ulong)at, scan.Words.AsSpan(at, length), scan.Scratch.AsSpan(at, length), out var same)
             ? HeapBlock.Apart
             : same ? HeapBlock.Same : HeapBlock.Differs;

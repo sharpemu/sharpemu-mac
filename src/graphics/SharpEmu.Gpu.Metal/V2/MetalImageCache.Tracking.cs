@@ -423,12 +423,6 @@ internal sealed partial class MetalImageCache
 
         // A cached staged copy over the page is stale from here; the store may land once its watch is gone.
         var stagedHit = StagedRanges?.OnCpuWrite(address, size) ?? false;
-        // So is what the bindless heap compared of its records there. A write that has landed did so past the watch.
-        if (HeapRecords is { } records)
-        {
-            stagedHit |= publish ? records.OnGuestStore(address, size) : records.OnWritten(address, size);
-        }
-
         var mayOwn = _pageOwners.MayHaveOwners(address, size);
         // A depth image's stencil plane is not in the page index (MetalImageCache.StencilPlaneWrites.cs).
         var planes = MayHaveStencilPlane(address, size);
@@ -510,11 +504,6 @@ internal sealed partial class MetalImageCache
             stagedHit = staged.OnPreciseCpuWrite(address, size, _guestMemory.IsBacked(address, size));
         }
 
-        if (HeapRecords is { ViewCount: > 0 } records)
-        {
-            stagedHit |= _guestMemory.IsBacked(address, size) ? records.OnWritten(address, size) : records.OnGuestStore(address, size);
-        }
-
         var mayOwn = _pageOwners.MayHaveOwners(address, size);
         var planes = MayHaveStencilPlane(address, size);
         if (!mayOwn && !planes && !MetadataWatchOverlaps(address, size) && !_dccKeyFills.MayTouchPages(address, size))
@@ -587,7 +576,6 @@ internal sealed partial class MetalImageCache
         }
 
         StagedRanges?.OnHostWrite(address, size);
-        HeapRecords?.OnWritten(address, size);
         var backed = _guestMemory.IsBacked(address, size);
         var planes = MayHaveStencilPlane(address, size);
         using var held = _lock.Hold();
@@ -616,7 +604,6 @@ internal sealed partial class MetalImageCache
         }
 
         StagedRanges?.OnHostWrite(address, size);
-        HeapRecords?.OnWritten(address, size);
         var planes = MayHaveStencilPlane(address, size);
         using var held = _lock.Hold();
         ForgetHtileWordsLocked(address, size);
@@ -699,7 +686,6 @@ internal sealed partial class MetalImageCache
 
         _owner.BeforeGuestUnmap(address, size);
         StagedRanges?.OnUnmap(address, size);
-        HeapRecords?.OnGuestStore(address, size);
         _guestMemory.OnGuestUnmap(address, size);
         SingleCopy?.OnGuestUnmap(address, size);
         using var held = _lock.Hold();
@@ -757,7 +743,6 @@ internal sealed partial class MetalImageCache
     public void StopWatching()
     {
         StagedRanges?.StopWatching();
-        HeapRecords?.StopWatching();
         SingleCopy?.StopWatching();
         using var held = _lock.Hold();
         _watchingStopped = true;

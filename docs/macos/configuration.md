@@ -453,7 +453,6 @@ earlier behaviour, for comparisons.
 | `SHARPEMU_METAL_V2_HEAP_SET_RANGES` | on | When a texture is created or dropped, a pass looks only at the heap entries over that texture's memory. `0` looks at every entry; `SHARPEMU_METAL_V2_HEAP_PARTIAL=verify` checks these passes too. |
 | `SHARPEMU_METAL_V2_HEAP_WATCH_TOGETHER` | on | The memory of the heap textures a pass loads again is watched for guest writes in one step, with one wait for the guest process. `0` watches and waits for each texture. |
 | `SHARPEMU_METAL_V2_HEAP_ONE_COMPARE` | on | The heap's records are compared with guest memory once for everything that depends on them. `0` compares them separately for the resolved entries and for the search for newly written records; `verify` compares every entry again and names any that was missed; `sample` does that after one compare in 61. |
-| `SHARPEMU_METAL_V2_HEAP_WATCH` | off | Experimental. `1` write-protects the memory pages of a large heap that stays in place and compares only the pages something wrote. The whole heap is still compared once a frame, and a write that went unnoticed turns this off for the rest of the run. `verify` protects the pages too, but compares the whole heap every time and names what would have been missed. |
 | `SHARPEMU_METAL_V2_HEAP_ARRAYS` | on | A view of the heap is kept current only for the texture classes the stage's shader reads. `0` makes every class current. |
 | `SHARPEMU_METAL_V2_HEAP_READ_FRAMES` | 30 | A record of a large heap that no shader has read for this many frames (up to twice as many) is not looked up again when its texture goes stale; a shader that reads it again brings it back, and reads nothing until then. `0` keeps every record. |
 | `SHARPEMU_METAL_V2_HEAP_SCAN_KEEP` | off | `1` looks up again a stale heap entry that only the record scan knows, instead of dropping it. |
@@ -595,7 +594,6 @@ its subscribers reset what depends on it there:
 | `SHARPEMU_METAL_V2_HEAP_COMPARE_THREADS` | `0` to `4` | None needed: read at each comparison. |
 | `SHARPEMU_METAL_V2_DA_REACH_TRIM` | `0`, `1`, `verify` | None needed: decided per command buffer. After `0` everything reached is resident again at once. |
 | `SHARPEMU_METAL_V2_HEAP_FENCE_ORDERED` | `0`, `1` | None needed: decided for each encoder. |
-| `SHARPEMU_METAL_V2_HEAP_WATCH` | `0`, `1`, `verify` | None needed: pages are protected once a heap was compared 32 times in its place, and let go at its first comparison after `0`. After a missed write `1` is refused, with a warning in the log. |
 | `SHARPEMU_METAL_V2_COMMANDS_APART` | `0`, `1`, `verify` | None needed: read as each write is recorded. One left out before the switch stays so until it completes. Coming from `0`, a submission counts from its next slice. |
 | `SHARPEMU_METAL_V2_CONSTANTS_APART` | `0` to `3` | None needed: read as each write is recorded and at each read that is about to wait. A write left out before the switch stays so until it completes. |
 | `SHARPEMU_METAL_V2_CONSTANTS_APART_PAGES` | `0`, `1` | None needed: read at each question and each comparison. |

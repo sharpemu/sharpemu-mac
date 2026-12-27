@@ -248,10 +248,6 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     /// <summary>The staged guest ranges whose page watches and invalidations share this cache's hooks.</summary>
     public MetalStagedRangeCache? StagedRanges { get; set; }
-
-    /// <summary>The bindless heap's record pages, told of every write the staged ranges are told of
-    /// (MetalHeapRecordWatch).</summary>
-    public MetalHeapRecordWatch? HeapRecords { get; set; }
     private readonly SortedDictionary<ulong, SurfaceMetadata> _surfaceMetadata = new();
     private readonly Dictionary<(GpuFormat Format, bool Volume, bool Storage), ResourceSlotIdentifier> _nullImages = new();
 

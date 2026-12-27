@@ -430,11 +430,6 @@ internal sealed partial class MetalRenderHost
         _callRecordTextures.Order.Clear();
         Array.Clear(_callRecordTextures.Arrays);
         _heapRegionEntries.Clear();
-        foreach (var scan in _heapRecordScans.Values)
-        {
-            DropHeapWatch(scan);
-        }
-
         _heapRecordScans.Clear();
         _heapImageViews.ReleaseIdle(ulong.MaxValue, ulong.MaxValue, static _ => { });
         _heapSamplerViews.ReleaseIdle(ulong.MaxValue, ulong.MaxValue, static _ => { });
@@ -825,9 +820,8 @@ internal sealed partial class MetalRenderHost
     {
         HeapReleasedRegions++;
         var sampler = region.Heap.Sampler;
-        if (_heapRecordScans.Remove(region, out var scan))
+        if (_heapRecordScans.Remove(region))
         {
-            DropHeapWatch(scan);
             _heapSpansDirty = true;
         }
 
@@ -1395,7 +1389,7 @@ internal sealed partial class MetalRenderHost
             $"retried={Interlocked.Exchange(ref HeapRecordsRetried, 0)} deferred={Interlocked.Exchange(ref HeapPublishesDeferred, 0)} pending={_heapPendingPublish.Count} " +
             $"pass_us={TakeMicroseconds(ref HeapPassTicks)} declare_us={TakeMicroseconds(ref HeapDeclareTicks)} " +
             $"named={Interlocked.Exchange(ref HeapTexturesNamed, 0)} fenced={Interlocked.Exchange(ref HeapEncodersFenced, 0)} " +
-            $"{FormatHeapCompareCounters()} {FormatHeapWatchCounters()} " +
+            $"{FormatHeapCompareCounters()} " +
             $"stale_by=({Reasons(HeapStaleBy, "EachPass")}) no_stamp_by=({Reasons(HeapNoStampBy, "Dcc")}) " +
             $"many_aliases=({_imageCache.TakeManyAliases()})");
         Array.Clear(HeapStaleBy);
