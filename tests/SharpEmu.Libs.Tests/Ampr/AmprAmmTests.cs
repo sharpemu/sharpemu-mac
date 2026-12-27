@@ -572,6 +572,7 @@ public sealed class AmprAmmTests
                 data.AsSpan().Fill((byte)(n + 1));
                 while (!Volatile.Read(ref stop))
                 {
+                    GcSafePoint.Poll();
                     if (!memory.TryWrite(start + 0x1000, data))
                     {
                         Interlocked.Increment(ref failed);
