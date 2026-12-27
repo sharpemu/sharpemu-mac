@@ -796,6 +796,45 @@ public sealed class MetalCommandBlocksTests
         Assert.Equal((serial, 0ul), (arena.Pending(0x100, 4), arena.Pending(9 * Page, 4)));
     }
 
+    // Resolvers ask while the worker compares. The page is compared, and has changed, between a resolver's look at whether it
+    // counts and its copy of the block: the next write is not left out over it.
+    [Fact]
+    public void APageThatChangesWhileItIsAskedAboutIsWaitedFor()
+    {
+        Action? between = null;
+        var blocks = new MetalCommandBlocks((address, bytes) =>
+        {
+            _memory.AsSpan((int)(address - Arena), bytes.Length).CopyTo(bytes);
+            return true;
+        })
+        {
+            ProofsNeeded = 2,
+            ComparedBlocksOnly = true,
+            CountsPages = () =>
+            {
+                Interlocked.Exchange(ref between, null)?.Invoke();
+                return true;
+            },
+        };
+        blocks.Enter(0, 1, Elsewhere, MetalCommandBlocks.BlockBytes);
+        bool Watch(ulong at, ulong serial, ulong completed, bool waits = false) =>
+            blocks.Watch(Elsewhere + at, Elsewhere + at + 16, Writer, serial, completed, waits);
+
+        // One page of the block does not count, so whether pages do is asked for the others.
+        Assert.True(Watch(0x40, 1, 0, waits: true));
+        At(Elsewhere + (5 * Page))++;
+        _ = blocks.Check(static () => 1);
+        Assert.False(Watch(5 * Page, 2, 1));
+        Assert.True(Watch(9 * Page, 2, 1));
+
+        At(Elsewhere + (9 * Page) + 0x100)++;
+        HashSet<ulong>? lost = null;
+        between = () => lost = blocks.Check(static () => 2);
+        Assert.False(Watch(9 * Page, 3, 1));
+        Assert.NotNull(lost);
+        Assert.False(Watch(9 * Page, 3, 2));
+    }
+
     // The memory was gone for one comparison: nothing counts there until it was compared again.
     [Fact]
     public void ABlockThatCouldNotBeReadLosesItsPages()

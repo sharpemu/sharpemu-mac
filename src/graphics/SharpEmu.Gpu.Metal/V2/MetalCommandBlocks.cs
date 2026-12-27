@@ -350,6 +350,12 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 
         lock (block)
         {
+            // Again: a comparison since then may have seen a page change.
+            if (ComparedBlocksOnly && !waits && !IsCompared(block, writer, from, to))
+            {
+                return false;
+            }
+
             if (block.Before is null)
             {
                 if (Volatile.Read(ref _watchedCount) >= MaxWatched)
