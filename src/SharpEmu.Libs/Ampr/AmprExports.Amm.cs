@@ -341,17 +341,17 @@ public static partial class AmprExports
             (hasProtection && !IsValidAmmProtection(command.Protection)) ||
             (hasMask && !IsValidAmmProtection(command.Mask)))
         {
-            return SetAmmResult(ctx, KernelEinval);
+            return RefuseAmmCommand(ctx, command, KernelEinval);
         }
 
         if (!TryGetCommandBufferState(ctx, commandBuffer, out var buffer, out _, out var state) || state is null)
         {
-            return SetAmmResult(ctx, KernelEfault);
+            return RefuseAmmCommand(ctx, command, KernelEfault);
         }
 
         if (buffer == 0)
         {
-            return SetAmmResult(ctx, KernelEperm);
+            return RefuseAmmCommand(ctx, command, KernelEperm);
         }
 
         Span<byte> record = stackalloc byte[(int)AmmCommandRecordSize(command.Kind, command.DirectOffset.HasValue)];
@@ -398,7 +398,7 @@ public static partial class AmprExports
         {
             command.RecordOffset = state.WriteOffset;
             if (!AppendCommandBufferRecord(ctx, commandBuffer, record))
-                return SetAmmResult(ctx, KernelEbusy);
+                return RefuseAmmCommand(ctx, command, KernelEbusy);
             state.AmmCommands.Add(command);
         }
 

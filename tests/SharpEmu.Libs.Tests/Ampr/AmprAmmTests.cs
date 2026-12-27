@@ -1819,6 +1819,116 @@ public sealed class AmprAmmTests
         Assert.Equal(0x0807060504030201UL, amm.Read(prt));
     }
 
+    // A crash in the area names the commands that made or took the page, and says nothing about an address outside it.
+    [AmmFact]
+    public void AFaultReportNamesTheMappingCommandsOfThePage()
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        amm.Give(0x40_0000, auto: true);
+        var prt = AreaStart + 0x880_0000;
+        amm.Record(c => c.MapAsPrt(prt, 0x20 * Page));
+        amm.Record(c => c.AllocatePaForPrt(prt, 0x10 * Page, 0, CpuReadWrite));
+        amm.Submit();
+        amm.Record(c => c.UnmapToPrt(prt + 8 * Page, 8 * Page));
+        amm.Submit();
+
+        var gone = AmprExports.DescribeAmmFault(prt + 9 * Page + 0xD00);
+        Assert.Equal(2, gone.Length);
+        Assert.StartsWith($"AMM page 0x{prt + 9 * Page:X}+0x{Page:X}: mapped=[] commands=[", gone[0]);
+        var unmap = gone[0].IndexOf($"UnmapToPrt:0x{prt + 8 * Page:X}+0x{8 * Page:X}", StringComparison.Ordinal);
+        var commit = gone[0].IndexOf($"AllocatePaForPrt:0x{prt:X}+0x{0x10 * Page:X}", StringComparison.Ordinal);
+        Assert.True(unmap >= 0 && unmap < commit, gone[0]);
+        Assert.EndsWith("pending=[]", gone[0]);
+        Assert.Contains($"mapped=[0x{prt:X}+0x{8 * Page:X}]", gone[1]);
+
+        Assert.Contains($"mapped=[0x{prt:X}+0x{Page:X}]", AmprExports.DescribeAmmFault(prt)[0]);
+        Assert.Empty(AmprExports.DescribeAmmFault(AreaStart - 1));
+        Assert.Empty(AmprExports.DescribeAmmFault(AmprExports.AmmMultimapAreaEnd));
+    }
+
+    // The thread that faults, or one the crash stopped, can hold the mapping lock: the report still ends, with the commands.
+    [AmmTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFaultReportEndsWhileTheMappingLockIsHeld(bool byThisThread)
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        amm.Give(0x40_0000, auto: true);
+        var page = AreaStart + 0x8C0_0000;
+        amm.Record(c => c.Map(page, Page, 0, CpuReadWrite));
+        amm.Submit();
+        var gate = typeof(AmprExports).GetField("_ammGate",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+
+        string[]? lines = null;
+        var report = new Thread(() =>
+        {
+            if (byThisThread) Monitor.Enter(gate);
+            try
+            {
+                lines = AmprExports.DescribeAmmFault(page);
+            }
+            finally
+            {
+                if (byThisThread) Monitor.Exit(gate);
+            }
+        });
+        if (!byThisThread) Monitor.Enter(gate);
+        try
+        {
+            report.Start();
+            Assert.True(report.Join(TimeSpan.FromSeconds(20)), "the report waits for the lock");
+        }
+        finally
+        {
+            if (!byThisThread) Monitor.Exit(gate);
+        }
+
+        Assert.Contains(" mapped=? unlocked=1 commands=[Map:", lines![0]);
+    }
+
+    // A command that was submitted and has not run is what tells a completion seen too early from a mapping that was lost.
+    [AmmFact]
+    public void AFaultReportNamesTheCommandsThatHaveNotRun()
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        using var reads = new ReadBuffers(amm, asyncReads: true);
+        amm.Give(0x40_0000, auto: true);
+        var page = AreaStart + 0x900_0000;
+        reads.Wait(reads.Label, 1)(amm.Context, amm.CommandBuffer);
+        amm.Record(c => c.Map(page, Page, 0, CpuReadWrite));
+        var map = reads.Track(amm.SubmitRaw(amm.Context));
+
+        Assert.True(SpinWait.SpinUntil(() => AmprExports.DescribeAmmFault(page)[0].Contains("(parked:", StringComparison.Ordinal), ReadBuffers.Timeout));
+        var line = AmprExports.DescribeAmmFault(page)[0];
+        Assert.Contains(" mapped=[] commands=[] ", line);
+        Assert.Contains($" pending=[map:0x{page:X}+0x{Page:X}#", line);
+        Assert.Contains($"(parked:0x{reads.Label:X})]", line);
+
+        amm.Write(reads.Label, 1);
+        Assert.True(map.Wait(ReadBuffers.Timeout));
+        Assert.EndsWith("pending=[]", AmprExports.DescribeAmmFault(page)[0]);
+    }
+
+    // The title may ignore the result: the log names the command that was not recorded.
+    [AmmFact]
+    public void ARefusedCommandIsReported()
+    {
+        using var amm = new AmmHarness(bindBuffer: false);
+        amm.RequireArea();
+
+        Assert.Equal(Eperm, amm.Record(c => c.AllocatePaForPrt(AreaStart + 0x940_0000, Page, 0, CpuReadWrite), allowFailure: true));
+
+        Assert.Contains($"ampr.amm command refused: buffer=0x{amm.CommandBuffer:X16} AllocatePaForPrt=0x{AreaStart + 0x940_0000:X}+0x{Page:X} result=0x{Eperm:X8}",
+            amm.Errors);
+    }
+
     // Titles stream with a read that waits on a label or counter which the map of its pages writes, and submit the read
     // first: the map does not wait for that read, so neither waits forever.
     [AmmTheory]

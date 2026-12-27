@@ -4,6 +4,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using SharpEmu.HLE;
 
 namespace SharpEmu.Libs.Ampr;
 
@@ -32,18 +33,31 @@ public static partial class AmprExports
             _entries[_count++ & (Length - 1)] = new(Stopwatch.GetTimestamp(), AmmCommandKind.Unmap, address, 0, size, 0,
                 work?.Sequence ?? 0, work?.LetPast ?? 0, true);
 
-        /// <summary>The mapped pages of the range now, and the last commands that touched it, the newest first.</summary>
-        public static string Describe(ulong address, ulong size)
+        /// <summary>The mapped pages of the range now, the last commands that touched it, the newest first, and the submitted
+        /// ones that have not run yet. With a time limit it reads the commands without the lock when a stopped thread, or this
+        /// one, holds it: unlocked=1, and an entry may then be half written.</summary>
+        public static string Describe(ulong address, ulong size, int lockLimitMs = Timeout.Infinite)
         {
             var end = SubmissionOrder.End(address, size);
             var now = Stopwatch.GetTimestamp();
             var text = new StringBuilder();
-            lock (_ammGate)
+            var locked = (lockLimitMs == Timeout.Infinite || !Monitor.IsEntered(_ammGate)) && Monitor.TryEnter(_ammGate, lockLimitMs);
+            try
             {
-                var mapped = new List<(ulong Start, ulong End)>();
-                AddMappedPagesLocked(mapped, address, end - address);
-                text.Append(" mapped=[").AppendJoin(' ', mapped.Take(Shown).Select(static run => $"0x{run.Start:X}+0x{run.End - run.Start:X}"))
-                    .Append("] commands=[");
+                if (locked)
+                {
+                    var mapped = new List<(ulong Start, ulong End)>();
+                    AddMappedPagesLocked(mapped, address, end - address);
+                    text.Append(" mapped=[").AppendJoin(' ', mapped.Take(Shown).Select(static run => $"0x{run.Start:X}+0x{run.End - run.Start:X}"));
+                    if (mapped.Count > Shown) text.Append(CultureInfo.InvariantCulture, $" +{mapped.Count - Shown}");
+                    text.Append(']');
+                }
+                else
+                {
+                    text.Append(" mapped=? unlocked=1");
+                }
+
+                text.Append(" commands=[");
                 var shown = 0;
                 for (var i = _count - 1; i >= 0 && i >= _count - Length && shown < Shown; i--)
                 {
@@ -58,8 +72,48 @@ public static partial class AmprExports
                     if (entry.Passed != 0) text.Append(CultureInfo.InvariantCulture, $">{entry.Passed}");
                 }
 
-                return text.Append(CultureInfo.InvariantCulture, $"] of={_count}").ToString();
+                text.Append(CultureInfo.InvariantCulture, $"] of={_count}");
             }
+            finally
+            {
+                if (locked) Monitor.Exit(_ammGate);
+            }
+
+            // After the gate: the submission order reads the mapping ledger under a lock of its own.
+            return text.Append(SubmissionOrder.DescribePending(address, end, Shown, lockLimitMs)).ToString();
         }
+    }
+
+    private const int FaultLockLimitMs = 200;
+    private const ulong FaultBlockSize = 0x20_0000;
+
+    /// <summary>For the crash report: what the memory manager knows of the page a fault hit, and of the block around it.
+    /// Nothing for an address outside its area. It never waits long for a lock: the faulting thread or a stopped one may hold it.</summary>
+    internal static string[] DescribeAmmFault(ulong address)
+    {
+        if (address is < AmmAreaStart or >= AmmMultimapAreaEnd) return [];
+        var page = address & ~(AmmPageSize - 1);
+        var block = address & ~(FaultBlockSize - 1);
+        return
+        [
+            $"AMM page 0x{page:X}+0x{AmmPageSize:X}:{AmmHistory.Describe(page, AmmPageSize, FaultLockLimitMs)}",
+            $"AMM block 0x{block:X}+0x{FaultBlockSize:X}:{AmmHistory.Describe(block, FaultBlockSize, FaultLockLimitMs)}",
+        ];
+    }
+
+    private static int _refusedAmmCommands;
+
+    // A title may ignore the result, and its memory is then missing minutes later with nothing to show why.
+    private static int RefuseAmmCommand(CpuContext ctx, AmmCommand command, int result)
+    {
+        var count = Interlocked.Increment(ref _refusedAmmCommands);
+        if (count <= 32 || (count & 0x3FF) == 0)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] ampr.amm command refused: buffer=0x{ctx[CpuRegister.Rdi]:X16} {command.Kind}=0x{command.Address:X}+0x{command.Size:X} " +
+                $"result=0x{result:X8} count={count}");
+        }
+
+        return SetAmmResult(ctx, result);
     }
 }

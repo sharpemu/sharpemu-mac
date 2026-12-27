@@ -6,6 +6,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Text;
 using System.Threading;
 
 namespace SharpEmu.Libs.Ampr;
@@ -498,6 +499,39 @@ public static partial class AmprExports
             get
             {
                 lock (_gate) return (_pending.Count, _queues.Count);
+            }
+        }
+
+        /// <summary>For a report: the submitted reads and mapping changes of the range that have not run, the oldest first, and
+        /// what their queue waits on.</summary>
+        public static string DescribePending(ulong address, ulong end, int limit, int lockLimitMs)
+        {
+            if (!Monitor.TryEnter(_gate, lockLimitMs)) return " pending=?";
+            try
+            {
+                var text = new StringBuilder(" pending=[");
+                var shown = 0;
+                foreach (var work in _pending)
+                {
+                    for (var i = work.FirstPending; i < work.Ranges.Length && shown < limit; i++)
+                    {
+                        var range = work.Ranges[i];
+                        if (range.Start >= end || address >= range.End) continue;
+                        text.Append(CultureInfo.InvariantCulture,
+                            $"{(shown++ == 0 ? "" : " ")}{(range.Mapping ? "map" : "read")}:0x{range.Start:X}+0x{range.End - range.Start:X}#{work.Sequence}" +
+                            $"@-{(Stopwatch.GetTimestamp() - work.Admitted) * 1000 / Stopwatch.Frequency}ms/{work.Queue.Name}");
+                        if (work.Queue.Parked is { } wait)
+                            text.Append(CultureInfo.InvariantCulture, $"(parked:{(wait.Counter is { } counter ? $"counter{counter.Counter}" : $"0x{wait.Address!.Address:X}")})");
+                        else if (work.Queue.Held is not null)
+                            text.Append("(held)");
+                    }
+                }
+
+                return text.Append(']').ToString();
+            }
+            finally
+            {
+                Monitor.Exit(_gate);
             }
         }
 
