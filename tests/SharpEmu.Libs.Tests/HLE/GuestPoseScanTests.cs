@@ -6,7 +6,9 @@ using System.Runtime.InteropServices;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Tests.Memory.GuestMemory;
 using Xunit;
+using static SharpEmu.Libs.Tests.Memory.HostViews.HostViewTestSupport;
 
 namespace SharpEmu.Libs.Tests.HLE;
 
@@ -96,6 +98,22 @@ public sealed unsafe class GuestPoseScanTests
     }
 
     [Fact]
+    public void NothingIsReadWhenItIsNotKnownWhatIsResident()
+    {
+        var backing = new byte[Size];
+        Put(backing, 0x20000, Turn(0.6f, down: true), 1f);
+
+        fixed (byte* alias = backing)
+        {
+            var result = GuestPoseScan.Scan(Views, alias, Size, (_, _, _, _) => false);
+
+            Assert.Equal("residency_unknown", result.Error);
+            Assert.Empty(result.Matrices);
+            Assert.Equal(0UL, result.Scanned);
+        }
+    }
+
+    [Fact]
     public void ARunAcrossTwoChunksIsOnePaletteAndEveryAccessIsGivenBack()
     {
         var backing = new byte[Size];
@@ -107,13 +125,14 @@ public sealed unsafe class GuestPoseScanTests
         int entered = 0, left = 0;
         fixed (byte* alias = backing)
         {
-            var result = GuestPoseScan.Scan(Views, alias, Size, residency: null, () => ++entered > 1, () => left++);
+            var result = GuestPoseScan.Scan(Views, alias, Size, residency: null, () => ++entered > 0, () => left++);
 
             Assert.Equal(40, Assert.Single(result.Palettes).Bones);
             Assert.Empty(result.Matrices);
             Assert.Null(result.Error);
-            Assert.Equal(entered - 1, left); // the first was refused and asked for again
-            Assert.Equal("backing_access_refused", GuestPoseScan.Scan(Views, alias, Size, null, () => false, () => left++).Error);
+            Assert.True(entered > 1);
+            Assert.Equal(entered, left);
+            Assert.Equal("backing_gone", GuestPoseScan.Scan(Views, alias, Size, null, () => false, () => left++).Error);
         }
     }
 
@@ -190,5 +209,53 @@ public sealed unsafe class GuestPoseScanTests
             rotation.AsSpan(row * 3, 3).CopyTo(floats[(row * 4)..]);
             floats[row * 4 + 3] = translation;
         }
+    }
+}
+
+/// <summary>The same search over a real backing, with its own page and access checks.</summary>
+[Collection(GuestMemoryStateCollection.Name)]
+public sealed class GuestPoseScanBackingTests
+{
+    [Fact]
+    public void ACopyInFlightNeitherRefusesTheScanNorWaitsForIt()
+    {
+        if (!Supported || OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        const ulong Size = 0x20_0000;
+        var host = HostViewMemory.Create();
+        var hole = AlignUp(Size, host.Granularity);
+        var address = ReserveFreeHole(host, hole);
+        using (var store = new SharedBackingViews(host, Size))
+        {
+            Assert.True(store.TryMapReservedRange(address, Size, 0, HostPageProtection.ReadWrite, out _));
+            float[] upsideDown = [1f, 0f, 0f, 10f, 0f, -1f, 0f, 20f, 0f, 0f, -1f, 30f];
+            Assert.True(store.TryWriteBacking(address + 0x12340, MemoryMarshal.AsBytes<float>(upsideDown)));
+            Assert.True(store.TrySnapshotViews(out var records));
+
+            // Held open for the whole scan. It refuses the access that guest reads and writes take.
+            Assert.True(store.TryReserveCopy(address + 0x10_0000, address + 0x8_0000, 0x1000, out var copy));
+            try
+            {
+                Assert.False(store.TryEnterAliasAccess());
+                var result = GuestPoseScan.Scan(store, records);
+                Assert.Null(result.Error);
+                Assert.Equal([0x12340UL], Assert.Single(result.Matrices).Value.Offsets);
+                // One 64 KiB chunk of the backing was touched. Reading the rest would make it resident.
+                Assert.True(result.Skipped > Size / 2, $"only {result.Skipped} of {Size} bytes were skipped");
+            }
+            finally
+            {
+                copy.Dispose();
+            }
+
+            // Every access was given back, or this would wait and then throw.
+            Assert.True(store.TryEnterAliasAccess());
+            store.ExitAliasAccess();
+        }
+
+        Assert.True(host.FreeHole(address, hole));
     }
 }

@@ -3,6 +3,7 @@
 
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using SharpEmu.HLE.Diagnostics;
 
@@ -97,6 +98,13 @@ public static unsafe class GuestPoseScan
             return;
         }
 
+        if (OperatingSystem.IsWindows())
+        {
+            // There the backing is committed as it is touched, and nothing here says which pages can be read.
+            Console.Error.WriteLine($"[POSE-SCAN][ERROR] n={number} refused: not supported on Windows.");
+            return;
+        }
+
         if (Volatile.Read(ref _scans) >= MaxScans || Interlocked.CompareExchange(ref _running, 1, 0) != 0)
         {
             Console.Error.WriteLine($"[POSE-SCAN][ERROR] n={number} refused: a scan is running, or {MaxScans} were made.");
@@ -119,14 +127,13 @@ public static unsafe class GuestPoseScan
 
             var started = Stopwatch.GetTimestamp();
             var alias = (byte*)views.AliasBase;
-            var result = Scan(records, alias, views.Size,
-                OperatingSystem.IsWindows() ? null : GuestBackingForensics.IsResidentPosix, views.TryEnterAliasAccess, views.ExitAliasAccess);
+            var result = Scan(views, records);
             var path = SharpEmu.Logging.SharpEmuPaths.LogsPath($"pose-scan-{Environment.ProcessId}-{number}.txt");
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             bool cut;
             using (var file = new StreamWriter(path, append: false, new UTF8Encoding(false)))
             {
-                cut = Write(result, records, alias, file, MaxFileBytes, views.TryEnterAliasAccess, views.ExitAliasAccess);
+                cut = Write(result, records, alias, file, MaxFileBytes, views.TryEnterLifetimeAccess, views.ExitLifetimeAccess);
             }
 
             Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
@@ -153,12 +160,25 @@ public static unsafe class GuestPoseScan
     // A bent back or a raised arm turns some bones: most of them have to point down.
     internal static bool IsUpsideDown(Palette palette) => palette.Down * 2 > palette.Bones;
 
-    // enter and leave keep the alias mapped and wait for unlocked copies; they are held for one chunk at a time.
+    // The access that only keeps the alias mapped: a copy in flight neither refuses it nor waits for it. Titles copy all
+    // the time, and a matrix read while it is copied is at worst missed.
+    internal static Result Scan(SharedBackingViews views, IReadOnlyList<ViewRecord> records) =>
+        Scan(records, (byte*)views.AliasBase, views.Size, GuestBackingForensics.IsResidentPosix,
+            views.TryEnterLifetimeAccess, views.ExitLifetimeAccess);
+
+    // enter and leave keep the alias mapped, for one chunk at a time; enter is refused once the backing goes away.
     internal static Result Scan(IReadOnlyList<ViewRecord> records, byte* alias, ulong backingSize,
         GuestBackingForensics.ResidencyQuery? residency, Func<bool>? enter = null, Action? leave = null)
     {
         var result = new Result();
         var vector = GuestBackingForensics.ResidencyVector(residency);
+        // Without an answer everything would count as resident, and reading it all would page a running game out.
+        var unknown = false;
+        GuestBackingForensics.ResidencyQuery? asked = residency is null ? null : (start, length, pageSize, pages) =>
+        {
+            unknown |= !residency(start, length, pageSize, pages);
+            return !unknown;
+        };
         foreach (var (spanStart, spanEnd) in GuestBackingForensics.MappedSpans(records, backingSize))
         {
             // Where the last run ended: it may reach into the next chunk or batch.
@@ -166,15 +186,21 @@ public static unsafe class GuestPoseScan
             for (var batchStart = spanStart; batchStart < spanEnd; batchStart += GuestBackingForensics.Batch)
             {
                 var batchEnd = Math.Min(spanEnd, batchStart + GuestBackingForensics.Batch);
-                foreach (var (runStart, runEnd) in
-                    GuestBackingForensics.ResidentRuns(alias, batchStart, batchEnd, residency, vector, ref result.Skipped))
+                var runs = GuestBackingForensics.ResidentRuns(alias, batchStart, batchEnd, asked, vector, ref result.Skipped);
+                if (unknown)
+                {
+                    result.Error = "residency_unknown";
+                    return result;
+                }
+
+                foreach (var (runStart, runEnd) in runs)
                 {
                     result.Scanned += runEnd - runStart;
                     for (var chunk = runStart; chunk < runEnd; chunk += ChunkBytes)
                     {
-                        if (!TryEnter(enter))
+                        if (enter is not null && !enter())
                         {
-                            result.Error = "backing_access_refused";
+                            result.Error = "backing_gone";
                             return result;
                         }
 
@@ -195,23 +221,9 @@ public static unsafe class GuestPoseScan
         return result;
     }
 
-    private static bool TryEnter(Func<bool>? enter)
-    {
-        // An unlocked copy refuses accesses while it is reserved, for a moment.
-        for (var attempt = 0; enter is not null && !enter(); attempt++)
-        {
-            if (attempt == 1000)
-            {
-                return false;
-            }
-
-            Thread.Sleep(1);
-        }
-
-        return true;
-    }
-
-    // Matrices that begin in [cursor, end); what they read ends at limit, where the resident bytes end.
+    // Matrices that begin in [cursor, end); what they read ends at limit, where the resident bytes end. Optimized from its
+    // first call: a scan is over before the runtime would have replaced the first version.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void ScanChunk(Result result, byte* alias, ref ulong cursor, ulong end, ulong limit)
     {
         while (cursor < end && cursor + RotationBytes <= limit)
@@ -242,6 +254,7 @@ public static unsafe class GuestPoseScan
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool IsRotation(float* m)
     {
         const float Tolerance = 0.01f;
@@ -414,7 +427,7 @@ public static unsafe class GuestPoseScan
 
             var start = Math.Max(view.Offset, offset >= ContextBytes ? offset - ContextBytes : 0);
             var end = Math.Min(view.Offset + view.Size, offset + MatrixBytes + ContextBytes);
-            if (!TryEnter(enter))
+            if (enter is not null && !enter())
             {
                 break;
             }

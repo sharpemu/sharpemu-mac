@@ -1925,7 +1925,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
     // Keeps the alias alive without admitting a lock-free byte access: the locked paths
     // (which wait for overlapping reservations first and never wait while pinned), receipts
     // and unlocked copies. Not refused by copy reservations, and not waited for by them.
-    private bool TryEnterLifetimeAccess()
+    internal bool TryEnterLifetimeAccess()
     {
         Interlocked.Increment(ref _lifetimeAccesses);
         if (TryEnterBackingAccess()) return true;
@@ -1933,7 +1933,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
         return false;
     }
 
-    private void ExitLifetimeAccess()
+    internal void ExitLifetimeAccess()
     {
         _backing!.ExitAccess();
         Interlocked.Decrement(ref _lifetimeAccesses);

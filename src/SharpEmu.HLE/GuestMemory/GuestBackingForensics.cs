@@ -301,8 +301,20 @@ public static unsafe class GuestBackingForensics
         {
             fixed (byte* output = vector)
             {
-                return MinCore(start, (nuint)length, output) == 0;
+                if (MinCore(start, (nuint)length, output) != 0)
+                {
+                    return false;
+                }
             }
+
+            // Only the lowest bit says that a page is there. macOS sets others for pages nobody touched
+            // (MINCORE_ANONYMOUS): reading those would make every one of them resident.
+            foreach (ref var page in vector.AsSpan())
+            {
+                page &= 1;
+            }
+
+            return true;
         }
         catch (Exception exception) when (exception is DllNotFoundException or EntryPointNotFoundException)
         {
