@@ -77,6 +77,8 @@ internal sealed partial class MetalImageCache
 
     void IGuestImageStore.NoteMapped(ulong address, ulong size)
     {
+        // Before the return below: a view can be stale without any range in the list of unmapped ones.
+        _guestMemory.OnGuestMapped(address, size);
         if (!_anyGuestUnmapped || !IsValidRange(address, size))
         {
             return;
