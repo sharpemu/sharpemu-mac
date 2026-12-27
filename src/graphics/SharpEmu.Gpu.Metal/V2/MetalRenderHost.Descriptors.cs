@@ -1106,7 +1106,7 @@ internal sealed partial class MetalRenderHost
             : ClampMappedSize(address, size);
 
     private static long DeviceAddressMappingVersion() =>
-        SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Current?.SpanVersion ?? 0;
+        SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Current?.MappedVersion ?? 0;
 
     /// <summary>
     /// A device-address program can reach any mapped guest page through the page table, past

@@ -34,6 +34,7 @@ public sealed class GuestGpuMemory : IDisposable
     private static long _lastWriteRetryVersion;
 
     private readonly PageGuard _pages;
+    private readonly IGuestBackedSpace? _backedSpace;
     private readonly ReaderWriterLockSlim _spansLock = new();
     private readonly SpanSet _spans = new();
     private SpanSnapshot? _spanSnapshot = SpanSnapshot.Empty;
@@ -46,6 +47,15 @@ public sealed class GuestGpuMemory : IDisposable
     public long SpanVersion => Interlocked.Read(ref _spanVersion);
 
     public long UnmapVersion => Interlocked.Read(ref _unmapVersion);
+
+    /// <summary>
+    /// The version of what the address space answers about a range (whether it is mapped), for a memo of such an answer; read
+    /// it before asking. The guest process of the split unmaps some ranges only after the GPU side has forgotten them
+    /// (AmprExports.ReleaseBesideTheWorker), so an answer given in between is older than the unmap although no span has
+    /// changed since.
+    /// </summary>
+    public long MappedVersion => SpanVersion + (_backedSpace?.MappingGeneration ?? 0);
+
     private sealed record GpuAttachment(IGpuQueueRelay? Gpu, IGpuTickScheduler? Scheduler);
 
     private readonly object _attachGate = new();
@@ -57,6 +67,7 @@ public sealed class GuestGpuMemory : IDisposable
     public GuestGpuMemory(IGuestAddressSpace addressSpace)
     {
         AddressSpace = addressSpace;
+        _backedSpace = addressSpace as IGuestBackedSpace;
         _pages = new PageGuard(addressSpace);
     }
 
