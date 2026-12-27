@@ -35,7 +35,41 @@ internal sealed class Ps5InnerImage
     // Reader behind ReadAt and CopyTo; not shared with the parallel extraction workers.
     private readonly BlockReader _defaultReader;
 
-    internal readonly record struct UBlock(long Logical, long OnDisk, uint Compressed, uint Uncompressed, bool Kraken, uint EvenComp, uint Flags);
+    // One block of the image. A 200 GB package has two million of them, all in memory: the lengths (at most 256 KiB, the first
+    // chunk's at most 128 KiB) and the codec flags (8 bits) share a word.
+    internal readonly record struct UBlock
+    {
+        private const int LengthBits = 19;
+        private const int FlagBits = 8;
+        private readonly ulong _lengths;
+
+        public UBlock(long logical, long onDisk, uint compressed, uint uncompressed, uint evenComp, uint flags)
+        {
+            if (compressed >= 1u << LengthBits || uncompressed >= 1u << LengthBits || evenComp >= 1u << (LengthBits - 1) || flags >= 1u << FlagBits)
+            {
+                throw new InvalidDataException($"A block of {compressed} -> {uncompressed} bytes (first chunk {evenComp}, flags 0x{flags:X}) does not exist.");
+            }
+
+            Logical = logical;
+            OnDisk = onDisk;
+            _lengths = compressed | ((ulong)uncompressed << LengthBits) | ((ulong)evenComp << (2 * LengthBits)) | ((ulong)flags << (3 * LengthBits - 1));
+        }
+
+        public long Logical { get; }
+
+        // Offset in the stored image.
+        public long OnDisk { get; }
+
+        // Stored bytes; 0 for a sparse block.
+        public uint Compressed => (uint)_lengths & ((1u << LengthBits) - 1);
+
+        public uint Uncompressed => (uint)(_lengths >> LengthBits) & ((1u << LengthBits) - 1);
+
+        // Stored bytes of the first chunk.
+        public uint EvenComp => (uint)(_lengths >> (2 * LengthBits)) & ((1u << (LengthBits - 1)) - 1);
+
+        public uint Flags => (uint)(_lengths >> (3 * LengthBits - 1));
+    }
 
     private Ps5InnerImage(Ps5OuterFile image, UBlock[] blocks, ulong[] boundaries, long mount)
     {
@@ -294,6 +328,30 @@ internal sealed class Ps5InnerImage
         return index;
     }
 
+    // How much of a block to decode. A block of two chunks can stop after the first and go on later; the stored bytes of the
+    // second are not read until then.
+    internal enum BlockPart
+    {
+        None,
+        FirstChunk,
+        Whole,
+    }
+
+    // The part that holds the first `length` bytes of a block.
+    internal static BlockPart PartFor(in UBlock block, long length) =>
+        length <= Kraken.ChunkMax && FirstChunkStored(block) != 0 ? BlockPart.FirstChunk : BlockPart.Whole;
+
+    // Stored bytes of the chunk a block's first ChunkMax bytes decode from, or 0 when only the whole block decodes.
+    private static uint FirstChunkStored(in UBlock block)
+    {
+        if (block.Compressed == block.Uncompressed)
+        {
+            return block.Uncompressed > Kraken.ChunkMax ? (uint)Kraken.ChunkMax : 0;
+        }
+
+        return Kraken.HasTwoChunks(block.Compressed, block.EvenComp, block.Uncompressed) ? block.EvenComp : 0;
+    }
+
     // Decode state of one thread: the last decoded block and its stored payload.
     internal sealed class BlockReader
     {
@@ -347,7 +405,11 @@ internal sealed class Ps5InnerImage
         // Decodes one block into `destination` (exactly the block's uncompressed size); a sparse
         // block reads as zeros. It leaves the CopyTo state alone, so a caller with its own block
         // cache can decode on any thread with that thread's reader.
-        internal void DecodeBlock(int index, byte[] destination)
+        internal void DecodeBlock(int index, Span<byte> destination) => DecodeBlock(index, destination, BlockPart.None, BlockPart.Whole);
+
+        // Takes the block in `destination` (the whole block's room) from one part to a larger one, which PartFor named.
+        // Bytes past the new part are undefined, bytes of the old one stay. Returns the stored bytes read.
+        internal int DecodeBlock(int index, Span<byte> destination, BlockPart from, BlockPart to)
         {
             var block = _owner._blocks[index];
             if (destination.Length != block.Uncompressed)
@@ -357,40 +419,62 @@ internal sealed class Ps5InnerImage
 
             if (block.Compressed == 0)
             {
-                Array.Clear(destination);
-                return;
+                destination.Clear();
+                return 0;
+            }
+
+            var first = from == BlockPart.None && to == BlockPart.Whole ? 0 : (int)FirstChunkStored(block);
+            var start = from == BlockPart.None ? 0 : first;
+            var end = to == BlockPart.Whole ? (int)block.Compressed : first;
+            if (from >= to || start >= end)
+            {
+                throw new ArgumentOutOfRangeException(nameof(to));
+            }
+
+            if (block.Compressed == block.Uncompressed)
+            {
+                // Stored as it is.
+                _owner._image.ReadExactAt(destination[start..end], block.OnDisk + start);
+                return end - start;
             }
 
             // Compressed sizes differ from block to block: the buffer only grows, and each block reads the front of it.
-            if (_payload.Length < block.Compressed)
+            if (_payload.Length < end - start)
             {
                 _payload = new byte[block.Compressed];
             }
 
-            var payload = _payload.AsSpan(0, (int)block.Compressed);
-            _owner._image.ReadExactAt(payload, block.OnDisk);
-            if (payload.Length == destination.Length)
-            {
-                payload.CopyTo(destination);
-                return;
-            }
-
+            var payload = _payload.AsSpan(0, end - start);
+            _owner._image.ReadExactAt(payload, block.OnDisk + start);
             try
             {
-                Kraken.DecodeBlock(payload, block.Flags, block.EvenComp, destination);
+                if (from != BlockPart.None)
+                {
+                    Kraken.DecodeSecondChunk(payload, block.Flags, destination);
+                }
+                else if (to == BlockPart.Whole)
+                {
+                    Kraken.DecodeBlock(payload, block.Flags, block.EvenComp, destination);
+                }
+                else
+                {
+                    Kraken.DecodeFirstChunk(payload, block.Flags, destination);
+                }
             }
             catch (InvalidDataException exception)
             {
                 throw new InvalidDataException(
                     $"{exception.Message} (block at logical 0x{block.Logical:X}, stored at 0x{block.OnDisk:X}, {block.Compressed} -> {block.Uncompressed} bytes, flags 0x{block.Flags:X}).");
             }
+
+            return end - start;
         }
     }
 
     // Builds the logical-to-stored block list from the CblockInfo records.
     internal static UBlock[] WalkBlocks(Ps5Naps layout, NapsCblock[] records, long mount)
     {
-        var output = new List<UBlock>((int)Math.Min(layout.Counts.NumUblocks + 16L, 1 << 20));
+        var output = new List<UBlock>((int)Math.Min(layout.Counts.NumUblocks, records.Length) + 16);
         long onDisk = 0;
         long uncompressed = 0;
         var i = 0;
@@ -435,7 +519,6 @@ internal sealed class Ps5InnerImage
                 onDisk,
                 (uint)diff,
                 (uint)length,
-                record.IsKraken || diff != length,
                 record.EvenComp,
                 record.KrakenFlags));
             onDisk += diff;
@@ -475,7 +558,7 @@ internal sealed class Ps5InnerImage
                 throw new InvalidDataException($"Empty sparse region at 0x{uncompressed:X}.");
             }
 
-            output.Add(new UBlock(uncompressed, 0, 0, (uint)length, false, 0, 0));
+            output.Add(new UBlock(uncompressed, 0, 0, (uint)length, 0, 0));
             uncompressed += length;
         }
     }

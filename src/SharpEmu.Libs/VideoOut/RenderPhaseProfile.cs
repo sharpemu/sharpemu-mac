@@ -320,12 +320,25 @@ public static class RenderPhaseProfile
             ? Math.Clamp(minMs, 0, 10_000)
             : 1000) * Stopwatch.Frequency / 1000;
 
+    // And at most one part in this many of the time is captured: a captured frame of an open-world title with 3,300 draws
+    // costs about a fifth more, and at 4.5 fps a second is five frames, so one frame in five was timed. Below 20 fps the
+    // breakdown is refreshed less often than once a second instead, but at least every ten: a captured frame that sat in a
+    // loading screen for seconds must not freeze it for minutes.
+    internal static int OverlayPhaseTimeShare { get; set; } = 20;
+    private static readonly long OverlayPhaseLongestWait = 10 * Stopwatch.Frequency;
+
+    /// <summary>The ticks from the begin of one captured frame, which took this long, to the begin of the next one.</summary>
+    internal static long OverlayPhaseInterval(long capturedTicks) =>
+        OverlayPhaseMinTicks == 0 ? 0 : Math.Max(OverlayPhaseMinTicks, Math.Min(OverlayPhaseLongestWait, capturedTicks * OverlayPhaseTimeShare));
+
     private static bool _overlayPhasesWanted;
     private static bool _overlayTimelineWanted;
     // Render thread: presented frames left before the next captured one.
     private static int _overlaySkip;
     // When the capture last resumed; a charge never reaches back past it (the paused frames read no clock).
     private static long _overlayCaptureStart;
+    // Render thread: how long the last captured frame took.
+    private static long _overlayCaptureTicks;
 
     /// <summary>The overlay wants the render breakdown but captures it on sampled frames only.</summary>
     internal static bool OverlayPhasesSampled => _overlayPhasesWanted && OverlayPhaseSample > 1 && !Enabled;
@@ -761,6 +774,7 @@ public static class RenderPhaseProfile
             {
                 // Pause for the frames until the next sample (scopes opened before keep closing normally).
                 _overlaySkip = OverlayPhaseSample - 1;
+                _overlayCaptureTicks = now - Volatile.Read(ref _overlayCaptureStart);
                 _overlayTimeline = false;
                 _overlayPhases = false;
             }
@@ -770,7 +784,7 @@ public static class RenderPhaseProfile
             Overlay.OverlayTelemetry.EndRenderFrame(now, null, null);
             _overlaySegments?.Clear();
             if (_overlayPhasesWanted && --_overlaySkip <= 0 &&
-                now - Volatile.Read(ref _overlayCaptureStart) >= OverlayPhaseMinTicks)
+                now - Volatile.Read(ref _overlayCaptureStart) >= OverlayPhaseInterval(_overlayCaptureTicks))
             {
                 // The next frame is captured from here.
                 Array.Clear(_framePhaseTicks);

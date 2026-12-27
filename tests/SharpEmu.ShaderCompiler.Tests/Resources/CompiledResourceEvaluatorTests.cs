@@ -9,6 +9,28 @@ namespace SharpEmu.ShaderCompiler.Tests.Resources;
 
 public sealed class CompiledResourceEvaluatorTests
 {
+    // Compiling pays back after tens of thousands of uses, if at all, so a plan of a few frames stays interpreted.
+    [Fact]
+    public void AnEvaluatorIsCompiledOnlyAfterManyUses()
+    {
+        Assert.True(CompiledResourceEvaluator.DefaultUsesBeforeCompile >= 10_000);
+        var plan = Extract(Program(BufferLoad(0, 0), EndProgram(8)));
+        for (var use = 1; use < CompiledResourceEvaluator.UsesBeforeCompile; use++) Assert.Null(plan.CompiledEvaluator);
+        Assert.False(plan.EvaluatorCompileStarted);
+
+        _ = plan.CompiledEvaluator;
+        Assert.True(plan.EvaluatorCompileStarted);
+        Assert.True(SpinWait.SpinUntil(() => plan.CompiledEvaluator is not null, TimeSpan.FromSeconds(60)));
+    }
+
+    [Theory]
+    [InlineData(null, CompiledResourceEvaluator.DefaultUsesBeforeCompile)]
+    [InlineData("256", 256)]
+    [InlineData("0", CompiledResourceEvaluator.DefaultUsesBeforeCompile)]
+    [InlineData("-3", CompiledResourceEvaluator.DefaultUsesBeforeCompile)]
+    [InlineData("often", CompiledResourceEvaluator.DefaultUsesBeforeCompile)]
+    public void TheNumberOfUsesCanBeSet(string? text, int uses) => Assert.Equal(uses, CompiledResourceEvaluator.ParseUses(text));
+
     [Fact]
     public void UniformOperationsMatchTheInterpreterWithFullWidthOperands()
     {

@@ -167,7 +167,8 @@ internal sealed partial class MetalRenderHost :
         _queue = queue;
         _memory = memory;
         _commandBlocks = CreateCommandBlocks();
-        _gpuWrites = new MetalGpuWriteRanges { CommandBlocks = _commandBlocks };
+        _constantBlocks = CreateConstantBlocks();
+        _gpuWrites = new MetalGpuWriteRanges { CommandBlocks = _commandBlocks, ConstantBlocks = _constantBlocks };
         SharpEmu.HLE.GuestPeek.Start(memory);
         _labelBaselineReader = memory.TryRead;
         _backing = backing;
@@ -211,9 +212,6 @@ internal sealed partial class MetalRenderHost :
                 new MetalStagedRangeBackend(_guestMemory, pages), MetalStagedRangeCache.ConfiguredBudgetBytes);
             _imageCache.StagedRanges = _stagedRanges;
         }
-
-        _heapRecordWatch = new MetalHeapRecordWatch(pages);
-        _imageCache.HeapRecords = _heapRecordWatch;
         _completions = new MetalCompletionQueue(_sharedEvent)
         {
             // A failure the handler records while the worker is parked: the worker acts on it now,
@@ -1541,8 +1539,12 @@ internal sealed partial class MetalRenderHost :
             var key = match.Origin == MetalGpuWriteOrigin.Unbounded
                 ? $"Unbounded(0x{_unboundedProducer:X16})"
                 : match.Origin.ToString();
-            key += $"<-0x{SharpEmu.ShaderCompiler.Resources.MaterializingShader.Hash:X16}@q{_streamQueue}";
-            _waitOrigins[key] = _waitOrigins.GetValueOrDefault(key) + 1;
+            // A stage with no program: its resources from before are compared with memory.
+            key += $"<-{SharpEmu.HLE.GuestMemory.GuestReadContext.ShaderStage ?? SharpEmu.HLE.GuestMemory.GuestReadContext.KeptStage}:0x{SharpEmu.ShaderCompiler.Resources.MaterializingShader.Hash:X16}" +
+                $"@{StreamRingName}{(_dispatchResolver != 0 ? "/dispatch" : string.Empty)}/{_constantRefusal}";
+            var origin = _waitOrigins.GetValueOrDefault(key);
+            _waitOrigins[key] = (origin.Count + 1, origin.Ticks + finished - started, origin.Changed);
+            _waitOrigin = key;
             if (WaitStacks)
             {
                 NoteWaitStack(finished - started);
@@ -1624,7 +1626,8 @@ internal sealed partial class MetalRenderHost :
             {
                 var w = _recentWriters[(_recentWriterNext - back + _recentWriters.Length) % _recentWriters.Length];
                 if (w.Desc is null || w.Start > _lastReadAddress || w.End <= _lastReadAddress) continue;
-                line.Append($"serial={w.Serial}:{w.Desc}; ");
+                // The write as it was recorded, from the word that was read.
+                line.Append($"serial={w.Serial}:[-0x{_lastReadAddress - w.Start:X}..+0x{w.End - _lastReadAddress:X}):{w.Desc}; ");
                 found++;
             }
 
@@ -1768,7 +1771,6 @@ internal sealed partial class MetalRenderHost :
         {
             _stagedStorageCopies?.Forget(address, size);
             _stagedRanges?.OnGpuWrite(address, size, origin);
-            _heapRecordWatch?.OnWritten(address, size);
             NoteLabelStagedReadsWrite(address, size);
         }
 
@@ -1809,7 +1811,6 @@ internal sealed partial class MetalRenderHost :
         if (ConservativeReads)
         {
             SupersedeAllKernelCopyChecks();
-            _heapRecordWatch?.OnWrittenAnywhere();
             _gpuWrites.NoteUnbounded(SubmissionSerial, _commandStream?.CurrentRegionVersion ?? 0);
             _cpOverlay.Clear();
             _labelOverlay.Clear();
@@ -1851,7 +1852,9 @@ internal sealed partial class MetalRenderHost :
     // The next slot to write, always within the ring.
     private int _recentWriterNext;
 
-    private readonly Dictionary<string, int> _waitOrigins = new(StringComparer.Ordinal);
+    // By the write that was waited for, who read, and why the read was not made ahead of it (ConstantRefusal).
+    private readonly Dictionary<string, (int Count, long Ticks, int Changed)> _waitOrigins = new(StringComparer.Ordinal);
+    private string? _waitOrigin;
 
     // SHARPEMU_LOG_WAIT_STACKS=1 (with WAIT_ORIGINS, diagnostic): every read-range wait also counted by the managed
     // callers that made the read (the first frames past the read plumbing), with the time it waited; printed with
@@ -1947,7 +1950,6 @@ internal sealed partial class MetalRenderHost :
         // The store may reach DCC metadata without re-arming a claim there.
         _imageCache.ForgetAllStandingDccClaims();
         SupersedeAllKernelCopyChecks();
-        _heapRecordWatch?.OnWrittenAnywhere();
         _gpuWrites.NoteUnbounded(SubmissionSerial, _commandStream?.CurrentRegionVersion ?? 0);
         _cpOverlay.Clear();
         _labelOverlay.Clear();
@@ -2685,7 +2687,7 @@ internal sealed partial class MetalRenderHost :
 
     // Whether WaitForGuestBytes would wait, by the tests it makes.
     private bool OwesGuestBytes(ulong address, ulong size) =>
-        _imageCache.HasGpuModifiedImageBytes(address, size) || _imageCache.HasStaleHtile(address, size) || PendingSerialHinted(address, size) != 0;
+        _imageCache.HasGpuModifiedImageBytes(address, size) || _imageCache.HasStaleHtile(address, size) || PendingSerialHinted(address, size, HostRead) != 0;
 
     public void SynchronizeShaderCode(ulong address, ulong size)
     {
@@ -2750,10 +2752,18 @@ internal sealed partial class MetalRenderHost :
 
         // The serial hint first: reading the completed serial is a message send, and almost every
         // read here (register tables, operands) finds nothing pending at all.
-        var pending = PendingSerialHinted(address, size);
+        var pending = PendingSerialHinted(address, size, wholeSubmission ? MetalHostRead.Commands : HostRead);
         if (pending != 0)
         {
             AbandonSpeculativeWait(address, size);
+            // Constants of the program being resolved, in memory only programs known to leave it alone could have stored to.
+            var constantBlock = !wholeSubmission && EnterConstantBlock(address, size);
+            if (constantBlock && (pending = PendingSerialHinted(address, size, MetalHostRead.Program)) == 0)
+            {
+                _constantReadsApart++;
+                return;
+            }
+
             if (size <= SmallReadWaitBytes || WaitOrigins)
             {
                 ReportSmallReadWaitSite(address, size);
@@ -2767,7 +2777,7 @@ internal sealed partial class MetalRenderHost :
             var haveBefore = !before.IsEmpty && _memory.TryRead(address, before);
             var match = _gpuWrites.LastMatch;
             var constants = !wholeSubmission && BeginConstantReadAudit(address, size);
-            var commands = WatchCommandWait(address, size);
+            var commands = WatchCommandWait(address, size) | (constantBlock && WatchConstantWait(address, size));
             var behindApart = _gpuWrites.HasApart(CompletedSerial) ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             if (wholeSubmission || !TryWaitForWriteFence(address, size, pending))
             {
@@ -2855,6 +2865,10 @@ internal sealed partial class MetalRenderHost :
         if (changed)
         {
             _waitBytesChanged++;
+            if (_waitOrigin is { } waited && _waitOrigins.TryGetValue(waited, out var origin))
+            {
+                _waitOrigins[waited] = origin with { Changed = origin.Changed + 1 };
+            }
         }
         else
         {
@@ -2927,9 +2941,20 @@ internal sealed partial class MetalRenderHost :
     private const int SmallReadWaitCallers = 10;
     private readonly HashSet<string> _smallReadWaitSites = new(StringComparer.Ordinal);
 
+    // The programs whose reads were looked at, and how many of the stream's own were. Looking up the callers costs more than most
+    // of these reads wait (a write fence may have passed already), and one program's resolution always reads the same way.
+    private readonly HashSet<ulong> _smallReadWaitPrograms = [];
+    private long _smallReadWaitsOfStream;
+
+    internal bool LooksAtSmallReadWait()
+    {
+        var program = SharpEmu.ShaderCompiler.Resources.MaterializingShader.Hash;
+        return program != 0 ? _smallReadWaitPrograms.Add(program) : ++_smallReadWaitsOfStream <= 256 || _smallReadWaitsOfStream % 64 == 0;
+    }
+
     private void ReportSmallReadWaitSite(ulong address, ulong size)
     {
-        if (_smallReadWaitSites.Count >= MaxSmallReadWaitSites)
+        if (_smallReadWaitSites.Count >= MaxSmallReadWaitSites || !LooksAtSmallReadWait())
         {
             return;
         }
@@ -3686,11 +3711,15 @@ internal sealed partial class MetalRenderHost :
         ResetSlowCompletionReports();
         PrintConstantReads();
         PrintCommandBlocks();
+        PrintConstantBlocks();
         if (WaitOrigins && _waitOrigins.Count != 0)
         {
             Console.Error.WriteLine("[METAL-V2][WAIT-ORIGINS] " + string.Join(' ',
-                _waitOrigins.OrderByDescending(static pair => pair.Value).Take(12).Select(static pair => $"{pair.Key}={pair.Value}")));
+                _waitOrigins.OrderByDescending(static pair => pair.Value.Ticks).Take(12).Select(static pair => string.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $"{pair.Key}={pair.Value.Count}/{pair.Value.Ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1}ms/{pair.Value.Changed}"))));
             _waitOrigins.Clear();
+            _waitOrigin = null;
             PrintWaitStacks();
         }
         var reasons = new System.Text.StringBuilder();
@@ -3751,6 +3780,7 @@ internal sealed partial class MetalRenderHost :
             .Append(TakeWordLineCounters())
             .Append(TakeLevelReadCounters())
             .Append(SharpEmu.ShaderCompiler.Resources.DeviceRecordCountPlan.TakeCounters())
+            .Append(SharpEmu.ShaderCompiler.Resources.DeviceBindingPlan.TakeCounters())
             .Append(TakeResidentCompareCounters())
             .Append(" poll_flushes=").Append(TakePollFlushes())
             .Append(" transient_commits=").Append(TakeTransientCommits())
@@ -3767,6 +3797,7 @@ internal sealed partial class MetalRenderHost :
             // Backing chunks a release or clear did not empty because pending GPU work may read them (GuestBackingDiscardGuard).
             .Append(FormatBackingKept())
             .Append(FormatRecordTableReachCounters())
+            .Append(FormatFixedStoreCounters())
             // Reads that waited for an unbounded write, by whether the guest's protections let a GPU store reach them.
             .Append(" unbounded_read_waits=(gpu_writable=").Append(Interlocked.Exchange(ref _unboundedWaitsGpuWritable, 0))
             .Append(",gpu_readonly=").Append(Interlocked.Exchange(ref _unboundedWaitsGpuReadOnly, 0)).Append(')')
@@ -4170,6 +4201,7 @@ internal sealed partial class MetalRenderHost :
         DisposeOcclusionAudit();
         DisposeWriteFences();
         DisposeConstantReads();
+        _heapCompareCrew.Dispose();
         DisposeHostMovie();
         DisposeBindlessHeap();
         DisposeBindlessImages();

@@ -64,6 +64,8 @@ public static class EnvironmentSettings
             [new("auto"), new("1"), new("0")], macOnly: true),
         Toggle("NoFlipPacing", "SHARPEMU_NO_FLIP_PACING", EnvironmentSettingGroup.Performance, enabled: false),
         Toggle("SpinNap", "SHARPEMU_SPIN_NAP", EnvironmentSettingGroup.Performance, enabled: true),
+        Choice("SceneResolution", "SHARPEMU_TITLE_SCENE_RESOLUTION", EnvironmentSettingGroup.Performance, "auto",
+            [new("auto"), new("900p", "1600 x 900 (900p)"), new("720p", "1280 x 720 (720p)"), new("540p", "960 x 540 (540p)")]),
         Choice("ImageBudget", "SHARPEMU_METAL_V2_IMAGE_BUDGET_MB", EnvironmentSettingGroup.Performance, "auto",
             [new("auto"), new("2048", "2 GB"), new("4096", "4 GB"), new("6144", "6 GB"), new("8192", "8 GB"),
              new("12288", "12 GB"), new("16384", "16 GB")],

@@ -113,15 +113,72 @@ public sealed class SkippedDrawTargetsTests : IDisposable
         Assert.Equal(0, next);
     }
 
-    // A skipped record whose targets did not resolve has nothing to repeat with, whatever its fields say: the kept
-    // targets are dropped and the draw itself acquires them.
+    // A skipped record whose targets did not resolve acquires nothing: the targets the draw before it kept stand.
     [Fact]
-    public void ASkippedRecordWithUnresolvedTargetsDropsTheKeptTargets()
+    public void ASkippedRecordWithUnresolvedTargetsLeavesTheKeptTargets()
     {
         _sink.OnSkippedWithTargets = record => record.TargetsResolved = false;
-        var (mesh, _) = DrawPlainMeshPlain(Banks());
+        var (mesh, next) = DrawPlainMeshPlain(Banks());
 
-        Assert.Equal(1, mesh);
+        Assert.Equal(0, mesh);
+        Assert.Equal(0, next);
+    }
+
+    // An indirect draw that turns out empty: its record, then a skipped one that resets the bindings and has no targets.
+    private void DrawEmptyMesh(ulong submit, RegisterBanks banks)
+    {
+        _host.WriteGuest(IndirectArguments, new byte[5 * sizeof(uint)]);
+        _executor.DrawIndexed(submit, banks, MeshIndirect());
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw_indexed", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(true, 0, 0)]
+    [InlineData(false, 3, 1)]
+    public void ARunOfEmptyDrawsLeavesTheTargetsToTheDrawBehindIt(bool keeps, int emptyLookups, int nextLookups)
+    {
+        RenderRecorder.SkippedDrawKeepsTargets = keeps;
+        var banks = Banks();
+        _executor.DrawIndexed(7, banks, Indexed(6));
+        _host.Calls.Clear();
+        for (var draw = 0ul; draw < 3; draw++)
+        {
+            DrawEmptyMesh(8 + draw, banks);
+        }
+
+        Assert.Equal(emptyLookups, TargetLookups());
+        _host.Calls.Clear();
+        _executor.DrawIndexed(20, banks, Indexed(6));
+
+        Assert.Equal(nextLookups, TargetLookups());
+        Assert.Contains(_host.Calls, call => call.StartsWith("draw_indexed 6 1 ", StringComparison.Ordinal));
+    }
+
+    // What the empty draws leave is checked by the next draw as ever: other registers and a moved scope acquire.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ADrawBehindEmptyDrawsWithOtherTargetsOrInAnotherScopeAcquires(bool otherTargets)
+    {
+        var banks = Banks();
+        _executor.DrawIndexed(7, banks, Indexed(6));
+        _host.Calls.Clear();
+        DrawEmptyMesh(8, banks);
+        Assert.Equal(0, TargetLookups());
+        if (otherTargets)
+        {
+            banks.Context.ColorTargets[0] = RegisterWords.Color(SecondColorBase, 64, 64);
+            banks.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
+        }
+        else
+        {
+            _host.Scope = new DrawScopeToken(1, 2, 1);
+        }
+
+        _host.Calls.Clear();
+        _executor.DrawIndexed(9, banks, Indexed(6));
+
+        Assert.Equal(1, TargetLookups());
     }
 
     // A host that reuses targets only for the same programs (no wide reuse) decides the repeat by the resolved targets

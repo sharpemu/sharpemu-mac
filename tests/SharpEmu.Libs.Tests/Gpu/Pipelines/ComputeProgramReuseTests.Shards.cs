@@ -10,8 +10,8 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Gpu.Pipelines;
 
-// Dispatches with resolver shards: a kept program holds or rebinds off the shared tier where it can, and every take of
-// that tier is counted by reason (ShaderPipelineCache.TakeShardReport).
+// Dispatches with resolver shards and with one resolver: a kept program holds or rebinds off the shared tier where it can,
+// and every take of that tier is counted by reason (ShaderPipelineCache.TakeShardReport).
 public sealed partial class ComputeProgramReuseTests
 {
     [Fact]
@@ -33,7 +33,10 @@ public sealed partial class ComputeProgramReuseTests
             expected.Add(single.GetComputeProgram(banks, 0x8001, 1, 1, 1));
         }
 
-        Assert.Contains("shared_takes=0 ", ShaderPipelineCache.TakeShardReport());
+        // The worker's form on a host that predicts kernels: every dispatch takes the shared tier, and is counted.
+        var singleReport = ShaderPipelineCache.TakeShardReport();
+        Assert.Contains("shared_takes=4 ", singleReport);
+        Assert.Matches(@"shared_by=\([^)]*compute_worker=4\b", singleReport);
         banks = Banks();
         for (var index = 0; index < userData.Length; index++)
         {

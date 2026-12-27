@@ -18,6 +18,8 @@ using SharpEmu.Libs.Gpu.Pipelines;
 //   mode=gpu  synthetic GPU-time benchmark of every translated shader (see GpuBench.cs)
 //   mode=scene  small dispatches of programs that load their V#s at run time (see GpuBench.Scene.cs)
 //   mode=gpureport csv=<gpu-*.csv,...> out=<dir>   ranking and variant A/B tables (GpuBenchReport.cs)
+//   mode=computematch inventory=<pipeline_cache/<title>> slow=<file of hashes> corpus=<dir>   predicted against recorded
+//             compute specializations and MSL (see ComputeMatch.cs)
 //   mode=analysis hash=<comma-separated hex hashes> reports graphics IR opportunities only
 //   workers=4 tworkers=4 priority=normal|below limit=0 order=list|bigfirst
 //   salt=<text>  prefixes every source with a comment, so the front end misses its cache
@@ -277,7 +279,7 @@ internal static class Program
         }
         else if (mode == "computematch")
         {
-            return Derivation.ComputeMatch(dir, Arg);
+            return ComputeMatch.Run(dir, Arg);
         }
         else if (mode == "analysis")
         {

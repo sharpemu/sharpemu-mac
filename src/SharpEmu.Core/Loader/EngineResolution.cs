@@ -39,20 +39,24 @@ internal static class EngineResolution
         Environment.GetEnvironmentVariable("SHARPEMU_APP0_DIR") is { Length: > 0 } root ? root : App0Archive.Root;
 
     /// <summary>Runs every adapter on the main executable and the title's /app0. Called once,
-    /// after relocation and before any patcher that moves code.</summary>
+    /// after relocation and before any patcher that moves code. <paramref name="sceneCapTaken"/>: the title's own
+    /// display patch already used the scene cap (<see cref="TitleDisplayPatches.SceneEnvironmentVariable"/>).</summary>
     public static void ApplyMainExecutable(
         IVirtualMemory memory,
         IReadOnlyList<ProgramHeader> programHeaders,
-        ulong imageBase)
+        ulong imageBase,
+        bool sceneCapTaken = false)
     {
         if (!IsEnabled)
         {
+            WarnSceneCapUnused(sceneCapTaken, $"{EnvironmentVariable}=0 turns the scene size adapters off");
             return;
         }
 
         var (width, height) = SharpEmu.Libs.VideoOut.HostVideoHost.CurrentOptions.GuestDisplaySize;
         if (width == 0 || height == 0)
         {
+            WarnSceneCapUnused(sceneCapTaken, "the display size is not known");
             return;
         }
 
@@ -64,7 +68,22 @@ internal static class EngineResolution
         Run("RAGE", () => RageResolutionPatch.Apply(memory, segments, width, height));
         Run("RAGE", () => RageRenderTargetSize.Apply(memory, segments, width, height));
         Run("RAGE", () => RageInterfaceScale.Apply(memory, segments, width, height));
+        if (TitleDisplayPatches.SelectedSceneLimit is { } limit && !sceneCapTaken)
+        {
+            Run("RAGE", () => sceneCapTaken = RageSceneScale.Apply(memory, segments, width, height, limit));
+            WarnSceneCapUnused(sceneCapTaken, "no adapter knows this title's scene size");
+        }
+
         Run("small engine", () => PackedDisplaySizeScanner.Apply(memory, segments, width, height));
+    }
+
+    // The user asked for a scene cap and nothing took it.
+    private static void WarnSceneCapUnused(bool taken, string reason)
+    {
+        if (!taken && TitleDisplayPatches.SelectedSceneLimit is not null)
+        {
+            Warn("scene cap", $"{TitleDisplayPatches.SceneEnvironmentVariable} has no effect: {reason}.");
+        }
     }
 
     private static void Run(string engine, Action adapter)

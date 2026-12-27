@@ -21,6 +21,15 @@ public interface IGuestImageStore
 
     void Unregister(ulong address, ulong size);
 
+    // Several ranges at once: a store in another process hears of them in one call.
+    void Unregister(IReadOnlyList<GuestSpan> ranges)
+    {
+        foreach (var range in ranges)
+        {
+            Unregister(range.Address, range.Size);
+        }
+    }
+
     // The guest mapped the range (again), before its contents are marked written.
     void NoteMapped(ulong address, ulong size) { }
 

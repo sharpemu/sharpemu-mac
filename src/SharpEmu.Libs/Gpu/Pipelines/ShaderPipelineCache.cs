@@ -149,10 +149,16 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             return source;
         }
 
-        var userData = new uint[VertexUserDataBase + source.UserData.Length];
+        return BehindGeometryPointer(source, source.UserData, geometryUserDataAddress);
+    }
+
+    // The source with these user data words behind the pointer in s[0:1].
+    private static ShaderSource BehindGeometryPointer(ShaderSource source, uint[] words, ulong geometryUserDataAddress)
+    {
+        var userData = new uint[VertexUserDataBase + words.Length];
         userData[0] = (uint)geometryUserDataAddress;
         userData[1] = (uint)(geometryUserDataAddress >> 32);
-        source.UserData.CopyTo(userData, (int)VertexUserDataBase);
+        words.CopyTo(userData, (int)VertexUserDataBase);
         return source with
         {
             UserData = userData,
@@ -361,8 +367,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
         _shards = shards;
         // A memo hit's revalidation of a cached (not fast) materialization reads the materialization cache, which only
-        // the shared tier may use.
-        _programs.MaterializationGate = count == 1 ? null : _resolveGate;
+        // the shared tier may use; so does that of a kept dispatch answered off it (TryGetComputeProgramUnshared).
+        _programs.MaterializationGate = _resolveGate;
     }
 
     private static GraphicsResolveMemo? NewMemoLike(GraphicsResolveMemo? memo) =>
@@ -413,23 +419,52 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         DrawHit,        // the shard memo's entry, revalidated
         DrawRebuilt,    // the entry rebuilt from its words revalidation
         DrawFull,       // a full graphics resolution (memo miss)
+        DrawShaped,     // the programs of an earlier draw with the same registers, for this draw's user data (ResolveShapes)
         ComputeKept,    // the kept compute program
         ComputeRebound, // the kept program rebound to new user data
         ComputeResolve, // a full compute resolution
         Count,
     }
 
-    internal static readonly string[] ResolvePathNames = ["other", "draw_hit", "draw_rebuilt", "draw_full", "compute_kept", "compute_rebound", "compute_resolve"];
+    internal static readonly string[] ResolvePathNames = ["other", "draw_hit", "draw_rebuilt", "draw_full", "draw_shaped", "compute_kept", "compute_rebound", "compute_resolve"];
 
     [ThreadStatic]
     internal static ResolvePath t_resolvePath;
+
+    // What this thread's last resolution had to make for the first time.
+    internal enum ResolveWork : byte
+    {
+        None,
+        Permutation, // a permutation of a known program: translated, or loaded from the disk cache
+        Program,     // the program itself: decoded and planned (ShaderProgramCache.CreateEntry)
+    }
+
+    [ThreadStatic]
+    internal static ResolveWork t_resolveWork;
+
+    // How a job of the prefetch was answered, for the worker's wait by it (wait_by=): the path its resolution took, or
+    // before that what it had to make first, or that it was given up (AbandonedJob).
+    internal static readonly string[] JobKindNames = [.. ResolvePathNames, "permutation", "program", "abandoned"];
+
+    internal static readonly int AbandonedJob = JobKindNames.Length - 1;
+
+    internal static void BeginJobKind()
+    {
+        t_resolvePath = ResolvePath.Other;
+        t_resolveWork = ResolveWork.None;
+    }
+
+    internal static int JobKind =>
+        t_resolveWork == ResolveWork.None ? (int)t_resolvePath : (int)ResolvePath.Count + (int)t_resolveWork - 1;
 
     // Why a resolution took the shared tier (shared_by= and shared_wait_by= in TakeShardReport).
     internal enum SharedReason
     {
         DrawNew,        // a draw whose key the shard's memo does not hold
         DrawMiss,       // a draw whose memo entry missed for another reason, or that cannot be kept (uncacheable)
-        DrawUnsharded,  // a draw resolved without a shard's memo (memo off)
+        // Any draw with one resolver, or one resolved without a shard's memo (memo off). With one resolver a memo miss takes
+        // the tier again inside, and that take is counted as well, as DrawNew or DrawMiss.
+        DrawUnsharded,
         Nested,         // a draw resolved inside another resolution on one thread (ResolveNestedShared)
         Verify,         // RESOLVE_MEMO=verify's full resolutions
         ComputeResolve, // a dispatch with no kept program of its shape: resolved in full
@@ -446,9 +481,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     private static readonly ThreadCounter[] _sharedTakesBy = Enumerable.Range(0, (int)SharedReason.Count).Select(_ => new ThreadCounter()).ToArray();
     private static readonly ThreadCounter[] _sharedWaitTicksBy = Enumerable.Range(0, (int)SharedReason.Count).Select(_ => new ThreadCounter()).ToArray();
 
-    // Dispatches answered off the shared tier with shards (kept, rebound), and the rebindings it had to make, by why.
+    // Dispatches answered off the shared tier (kept, rebound), and the rebindings it had to make, by why.
     private static readonly ThreadCounter _unsharedComputeKept = new();
     private static readonly ThreadCounter _unsharedComputeRebound = new();
+    private static readonly ThreadCounter _unsharedRechecks = new();
     private static readonly ThreadCounter[] _rebindSharedBy =
         Enumerable.Range(0, (int)ShaderProgramCache.UnsharedRefusal.Count).Select(_ => new ThreadCounter()).ToArray();
 
@@ -475,18 +511,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             FormattableString.Invariant($"shard_wait_ms={Milliseconds(_shardWaitTicks.Take())} sharded_draws={_shardedDraws.Take()} ") +
             FormattableString.Invariant($"nested_shared={_nestedShared.Take()} materialization_shared={ShaderProgramCache.TakeMaterializationGateTakes()} ") +
             FormattableString.Invariant($"shared_by=({by}) shared_wait_by=({waitBy}) ") +
-            FormattableString.Invariant($"unshared_compute=(kept={_unsharedComputeKept.Take()},rebound={_unsharedComputeRebound.Take()}) rebind_shared_by=({rebind})");
+            FormattableString.Invariant($"unshared_compute=(kept={_unsharedComputeKept.Take()},rebound={_unsharedComputeRebound.Take()}) rebind_shared_by=({rebind}) ") +
+            FormattableString.Invariant($"unshared_recheck={_unsharedRechecks.Take()}");
     }
 
-    // The shared tier's gate; timed and counted by reason with shards (with one shard, exactly the lock it always was).
+    // The shared tier's gate, counted by reason, and timed when another thread holds it: with one resolver that is the
+    // GPU worker resolving for itself what the prefetch refused, or the resolver while the worker does.
     private void EnterShared(SharedReason reason)
     {
-        if (_shards.Length == 1)
-        {
-            Monitor.Enter(_resolveGate);
-            return;
-        }
-
         _sharedTakes.Increment();
         _sharedTakesBy[(int)reason].Increment();
         if (Monitor.TryEnter(_resolveGate))
@@ -773,6 +805,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         in KeptGraphicsFlags flags)
     {
         var cacheable = false;
+        var keepShape = false;
         var fillSerial = 0L;
         var sharedReason = SharedReason.DrawMiss;
         if (_registry.HasFrontend)
@@ -819,13 +852,25 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             {
                 GraphicsResolveMemo.NoteMiss(ResolveMemoMiss.New);
                 sharedReason = SharedReason.DrawNew;
-                GraphicsResolveMemo.NoteKeyMiss(memo.ClassifyMiss());
-                // GraphicsResolveMemo.DefaultAdmitSeen: a key's first miss resolves in full without being kept.
+                // GraphicsResolveMemo.DefaultAdmitSeen: a key's first miss is answered without being kept, from the shape of
+                // its registers when there is one.
                 if (memo.AdmitSeen && !memo.SeenBefore())
                 {
                     GraphicsResolveMemo.NoteNotAdmitted();
                     cacheable = false;
+                    var shapes = LiveSwitches.ResolveShapes.Value;
+                    if (shapes != 0 && TryTakeResolveShape(memo, banks, flags, out keepShape) is { } shaped)
+                    {
+                        GraphicsResolveMemo.NoteKeyMiss(ResolveMemoKeyMiss.UserDataOnly);
+                        _graphicsShaped.Increment();
+                        t_resolvePath = ResolvePath.DrawShaped;
+                        return shapes == 2 || memo.Mode == ResolveMemoMode.Verify
+                            ? VerifyResolveShape(memo, shaped, banks, targetExportMapping, flags)
+                            : shaped;
+                    }
                 }
+
+                GraphicsResolveMemo.NoteKeyMiss(memo.ClassifyMiss());
             }
         }
 
@@ -849,6 +894,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             else if (cacheable)
             {
                 StoreResolveMemo(memo, banks, programs, flags.PixelActive, deviceDataGeneration, contentEpoch, linkedLookups, tablesGeneration);
+            }
+            else if (keepShape && memo.FillSerial == fillSerial)
+            {
+                StoreResolveShape(memo, programs, flags.PixelActive, deviceDataGeneration, contentEpoch, linkedLookups, tablesGeneration);
             }
 
             return programs;
@@ -1364,8 +1413,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     /// prefetch report): by the draw's own kept programs, by a full resolution, and what the resolve memo did.
     /// </summary>
     public static string TakeGraphicsResolveReport() =>
-        FormattableString.Invariant($"graphics_kept={_graphicsKept.Take()} graphics_resolved={_graphicsResolved.Take()} ") +
-        GraphicsResolveMemo.TakeReport() + " " + ResourceMaterializer.TakeReadProofReport();
+        FormattableString.Invariant($"graphics_kept={_graphicsKept.Take()} graphics_resolved={_graphicsResolved.Take()} graphics_shaped={_graphicsShaped.Take()} ") +
+        GraphicsResolveMemo.TakeReport() + " " + GraphicsResolveShapes.TakeReport() + " " + ResourceMaterializer.TakeReadProofReport() +
+        " materialization=(" + ResourceMaterializer.TakeProgramReport() + ")";
 
     // Besides upstream's register stamps, the fork's resolution reads the host viewport transform (dynamic
     // viewport registers, compared resolved), the depth aspects and triangle-list assembly (per-vertex pixel
@@ -1887,6 +1937,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ShaderProgram pixelProgramHandle = default;
         ShaderStageResources vertexStage;
         ShaderStageResources pixelStage = default;
+        ProgramSourceEntry? pixelEntry = null;
+        ProgramSourceEntry? vertexEntry;
         TessellationDrawPrograms? tessellationPrograms = null;
         profileScope.SwitchPhase(RenderPhaseProfile.Phase.ProgramSharedGateWait);
         lock (_gate)
@@ -1914,6 +1966,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                     out pixelProgramHandle,
                     out pixelStage))
                     return new GraphicsPrograms { Available = false };
+                pixelEntry = ShaderProgramCache.LastEntry;
             }
 
             var vertexOptions = _vertexOptions;
@@ -1941,6 +1994,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 out vertexProgram,
                 out vertexStage))
                 return new GraphicsPrograms { Available = false };
+            vertexEntry = ShaderProgramCache.LastEntry;
 
             vertexInfo.Stage = vertexStage;
             if (tessellated)
@@ -1965,6 +2019,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             pixelInfo.Stage = pixelStage;
         }
 
+        _lastShape = new(vertexEntry, vertexSource, !ReferenceEquals(vertexCompileSource, vertexSource), pixelEntry, pixelSource,
+            OutputsFollowPixel: mesh is not null || primitiveShader is { AmplifiedVerticesOut: > 0 });
         return new GraphicsPrograms
         {
             Vertex = vertexProgram,
@@ -2068,6 +2124,22 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
         var count = (int)Math.Min(shader.InputSemanticsCount, (uint)PixelInputInfo.InterpolatorCount);
         return count == 0 ? [] : count <= shader.InputSemantics.Length ? shader.InputSemantics.AsSpan(0, count).ToArray() : null;
+    }
+
+    public bool PixelProgramMayStore(RegisterBanks banks)
+    {
+        // A frontend reads its programs with the draw's user data and names its own instructions.
+        if (_registry.HasFrontend)
+        {
+            return true;
+        }
+
+        var pixel = banks.Shader.Pixel;
+        var ringSize = banks.Context.ShaderInterface.ScratchRingSize;
+        var source = PrepareSource(pixel.Address, ShaderStage.Pixel, "pixel", [], userDataBase: 0, out _,
+            allowRawCode: RawScratchKnown(pixel.Resource2.ScratchEnable, ringSize),
+            rawScratchDwords: RawScratchDwords(pixel.Resource2.ScratchEnable, ringSize));
+        return Gen5MemoryStores.MayStore(_programs.Decode(source));
     }
 
     // The interpolated attributes a pixel program reads, ascending. A program never changes, and this
@@ -2556,9 +2628,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         refusal = ComputePrefetchRefusal.None;
         var compute = banks.Shader.Compute;
         var sharedReason = retry is not null ? SharedReason.ComputeRetry : SharedReason.ComputeResolve;
-        // With shards, a dispatch whose kept program holds or rebinds off the shared tier never takes it (the kept programs
-        // are this thread's own); the worker's form only where it predicts nothing (WithPrediction returns the program).
-        if (_shards.Length > 1 && UnsharedCompute && retry is null && !Monitor.IsEntered(_resolveGate))
+        // A dispatch whose kept program holds or rebinds off the shared tier never takes it (the kept programs are this
+        // thread's own); the worker's form only where it predicts nothing (WithPrediction returns the program) and no
+        // ticket can answer it. With one resolver too: the worker resolves the dispatches the prefetch refused, mostly
+        // for words the GPU still has to write, and waited for those holding the gate, so the resolver stood still, and
+        // the worker then waited for a resolver that had got no further.
+        if (UnsharedCompute && retry is null && (ahead || Tickets is null) && !Monitor.IsEntered(_resolveGate))
         {
             if (!ahead && PredictsKernels)
             {
@@ -2681,7 +2756,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         }
     }
 
-    // GetComputeProgramKept's kept and rebound answers without the shared tier (shards only): true with the answer, false
+    // GetComputeProgramKept's kept and rebound answers without the shared tier: true with the answer, false
     // with why the shared tier must make it (reason), having changed nothing the shared path reads differently.
     private bool TryGetComputeProgramUnshared(ComputeStageRegisters compute, uint dispatchInitiator, uint dimensionX, uint dimensionY, uint dimensionZ,
         bool indirect, bool ahead, bool gpuThreadCounts, out ComputeProgram? result, out ComputePrefetchRefusal refusal, ref SharedReason reason)
@@ -2743,8 +2818,18 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         reason = SharedReason.ComputeRebind;
         if (kept.RecheckDue || (kept.Rebinds + 1) % IdentityRecheckPeriod == 0)
         {
-            _rebindSharedBy[(int)ShaderProgramCache.UnsharedRefusal.Recheck].Increment();
-            return false;
+            // The recheck asks whether the address still holds the program: its header and its code's identity, which a memo
+            // hit asks at every draw off the shared tier (ShaderHeaderRegistry and ShaderIdentityMemo lock their own state).
+            // With both unchanged a full resolution finds the entry again, as the rest of its key is the kept shape's. Any
+            // other answer is the shared tier's, and so is every recheck where an entry planned again does not follow (Newest).
+            if (!ShaderProgramCache.KeepsReplannedPrograms || !SameProgram(kept.Source!, "compute"))
+            {
+                _rebindSharedBy[(int)ShaderProgramCache.UnsharedRefusal.Recheck].Increment();
+                return false;
+            }
+
+            kept.RecheckDue = false;
+            _unsharedRechecks.Increment();
         }
 
         var userData = UserData(compute.UserScalars, compute.UserScalarCount, probeWrittenRegisters: false, compute.Address, "compute", ref t_computeUserData);
@@ -2761,9 +2846,17 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ShaderProgram handle;
         ShaderStageResources stage;
         ShaderProgramCache.UnsharedRefusal refused;
-        using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPreparation))
+        var previousRebind = MaterializationProgram.IndirectRebind;
+        // As RebindIndirect.
+        MaterializationProgram.IndirectRebind = previousRebind || (indirect && !ShaderProgramCache.SpeculativeResolve);
+        try
         {
+            using var workScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPreparation);
             completed = _programs.TryCompleteProgramUnshared(entry, source, options, ref pushDataCursor, out handle, out stage, out refused);
+        }
+        finally
+        {
+            MaterializationProgram.IndirectRebind = previousRebind;
         }
 
         options.ComputeInfo = null;
@@ -2788,8 +2881,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         return true;
     }
 
-    // SHARPEMU_RESOLVE_UNSHARED_COMPUTE=0: with shards, every dispatch takes the shared tier as with one resolver.
-    internal static bool UnsharedCompute { get; set; } = Environment.GetEnvironmentVariable("SHARPEMU_RESOLVE_UNSHARED_COMPUTE") != "0";
+    // SHARPEMU_RESOLVE_UNSHARED_COMPUTE=0: every dispatch takes the shared tier.
+    internal static bool UnsharedCompute
+    {
+        get => LiveSwitches.ResolveUnsharedCompute.Value != 0;
+        set => LiveSwitches.ResolveUnsharedCompute.SetNow(value ? 1 : 0);
+    }
 
     // This thread's user data memo and lookup options for unshared rebindings (the cache's own are the shared tier's).
     [ThreadStatic]
@@ -3135,7 +3232,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         kept.ValueSpan(count).SequenceEqual(current.ValueSpan(count)) &&
         kept.KindSpan(count).SequenceEqual(current.KindSpan(count));
 
-    private static bool SameComputeShape(ComputeStageRegisters? kept, ComputeStageRegisters current) =>
+    // Every register but the user scalars, which are compared or read again, and the scratch ring's size, which only a raw
+    // program's registration reads (RawScratchDwords): a raw program is never kept.
+    internal static bool SameComputeShape(ComputeStageRegisters? kept, ComputeStageRegisters current) =>
         kept is not null &&
         kept.Address == current.Address && kept.ProgramChecksum == current.ProgramChecksum &&
         kept.ThreadsX == current.ThreadsX && kept.ThreadsY == current.ThreadsY && kept.ThreadsZ == current.ThreadsZ &&

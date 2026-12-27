@@ -117,6 +117,7 @@ public sealed partial class ShaderPrewarmList
     // met, records of equal times in load order. A state whose program or code is missing is left out.
     internal IReadOnlyList<GraphicsPrewarmItem> LoadedGraphicsPrewarm()
     {
+        RequireLoaded();
         var items = new List<GraphicsPrewarmItem>(_graphicsOrder.Count);
         foreach (var (kind, index, firstUse) in _graphicsOrder.OrderBy(static item => item.FirstUse))
         {

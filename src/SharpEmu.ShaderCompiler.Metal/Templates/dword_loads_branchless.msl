@@ -16,17 +16,19 @@ static inline uint sharpemu_load_dword({{space}} uint* b, uint bytes, uint addr)
 
 // Up to four consecutive raw dwords of an S_BUFFER_LOAD/BUFFER_LOAD_DWORDXn, each what
 // sharpemu_load_dword reads at addr + 4 * i, wrapping with the address as it does.
+// The components are written out: Metal's compiler unrolls a loop over them at every place the function is
+// inlined, several hundred in a large program, and each time walks everything computed from the result.
 template <int N>
 static inline uint4 sharpemu_load_dwords({{space}} uint* b, uint bytes, uint addr)
 {
-    uint4 result = uint4(0u);
     uint words = bytes >> 2;
     uint last = max(words, 1u) - 1u;
-    for (int i = 0; i < N; i++)
-    {
-        uint index = ((addr >> 2) + (uint)i) & 0x3FFFFFFFu;
-        uint value = b[index > last ? last : index];
-        result[i] = index < words ? value : 0u;
-    }
-    return result;
+    uint4 index = ((addr >> 2) + uint4(0u, 1u, 2u, 3u)) & 0x3FFFFFFFu;
+    uint4 read = min(index, uint4(last));
+    uint4 result = uint4(0u);
+    result.x = b[read.x];
+    if (N > 1) result.y = b[read.y];
+    if (N > 2) result.z = b[read.z];
+    if (N > 3) result.w = b[read.w];
+    return select(uint4(0u), result, index < words);
 }

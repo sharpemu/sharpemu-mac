@@ -256,7 +256,7 @@ public static partial class Gen5MslTranslator
                 _request.Program, _pixelInputCntl, _request.PixelCustomInterpolationMask);
             if (_request.PixelManualInterpolation)
             {
-                _manualInterpolation = Gen5ManualInterpolation.Analyze(
+                _manualInterpolation = ManualInterpolationCache.Analyze(
                     _request.Program, _pixelInputCntl, _request.PixelCustomInterpolationMask, _pixelInputAddress,
                     _request.PixelGuestWave32, out var reason);
                 _manualInterpolationFailure = _manualInterpolation is null ? reason : null;

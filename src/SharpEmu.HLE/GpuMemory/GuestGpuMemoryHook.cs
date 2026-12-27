@@ -218,6 +218,19 @@ public static class GuestGpuMemoryHook
         _current.Unregister(address, size);
     }
 
+    /// <summary><see cref="NoteUnmapped(ulong, ulong)"/> of several ranges, in one stop of the GPU worker.</summary>
+    public static void NoteUnmapped(IReadOnlyList<GuestSpan> ranges)
+    {
+        if (_current is not { } current)
+        {
+            return;
+        }
+
+        var known = ranges.Where(range => IsWithinGpuAddressSpace(range.Address, range.Size)).ToArray();
+        Interlocked.Add(ref _unmapped, known.Length);
+        current.Unregister(known);
+    }
+
     public static bool TryResolveFault(FaultKind kind, ulong address)
     {
         if (_current == null && Traces(address, 8))

@@ -38,6 +38,59 @@ public sealed class DescriptorBindingAliasTests
             .Find(DescriptorBindingKind.Samplers)!.Resources.Count);
     }
 
+    // A host that separates compute samplers (IndependentComputeSamplers) gives each its own slot, whichever S#s a dispatch
+    // repeats, as long as every copy fits its budget; a record keyed by its equal samplers becomes the same program.
+    [Theory]
+    [InlineData(true, 8u, true)]
+    [InlineData(true, 7u, false)]
+    [InlineData(false, 8u, false)]
+    public void ComputeSamplersKeepIndependentBindingsWhereTheHostSeparatesThem(bool separates, uint samplerSlots, bool independent)
+    {
+        var program = Program(ScalarLoad(0, 0, 16, 8, 0), ScalarLoad(8, 0, 24, 4, 32),
+            Image(16, "ImageSampleLz", 16, 24), ScalarLoad(24, 0, 24, 4, 48),
+            Image(32, "ImageSampleLz", 16, 24), EndProgram(40));
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 2,
+            stableImageLimits: new(16, 16, samplerSlots, 16, 32) { IndependentComputeSamplers = separates });
+        ResourceSpecialization Dispatch(uint secondSampler)
+        {
+            var memory = new TestWordMemory { Words = new uint[0x10000 / 4] };
+            ResourceTrackerTests.WriteImage(memory, 0x1000, ResourceTrackerTests.ImageDescriptor());
+            memory.At(0x1030) = secondSampler;
+            var snapshot = new ResourceSnapshot();
+            var specialization = new ResourceSpecialization();
+            Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x1000, 0], memory.Read, memory.Read),
+                ref snapshot, ref specialization));
+            return specialization;
+        }
+
+        var equal = Dispatch(0);
+        Assert.Equal(independent, equal.SamplerDescriptorGroups.Count == 0);
+        Assert.Equal(independent, equal.Equals(Dispatch(1)));
+        var old = equal.Clone();
+        old.SamplerDescriptorGroups.Clear();
+        old.SamplerDescriptorGroups.AddRange([0u, 0u]);
+        Assert.Equal(equal, ResourceMaterializer.CanonicalPrewarm(plan, old));
+        Assert.Equal(2, old.SamplerDescriptorGroups.Count);
+        var resources = ResourceMaterializer.ApplyTo(plan, equal);
+        Assert.Equal(independent ? 2 : 1, BindingLayout.Allocate(resources.Info, [], false, true, false)
+            .Find(DescriptorBindingKind.Samplers)!.Resources.Count);
+        Compile(plan, resources);
+    }
+
+    // Before any dispatch, an image only DIM_CUBE instructions read is a cube.
+    [Theory]
+    [InlineData(3u, 3u, true)]
+    [InlineData(3u, 5u, false)]
+    [InlineData(5u, 5u, false)]
+    public void TheDefaultSpecializationTakesCubesFromTheInstructions(uint first, uint second, bool cube)
+    {
+        var plan = Extract(Program(ScalarLoad(0, 0, 16, 8, 0), ScalarLoad(8, 0, 24, 4, 32),
+            Image(16, "ImageSampleLz", 16, 24, dimension: first), Image(24, "ImageSampleLz", 16, 24, dimension: second),
+            EndProgram(32)), userDataCount: 2);
+        var image = Assert.Single(ResourceSpecialization.Default(plan.Info).Images);
+        Assert.Equal((ImageDimension.Dim2DArray, cube), (image.Dimension, image.Cube));
+    }
+
     [Theory]
     [InlineData(16)]
     [InlineData(96)]

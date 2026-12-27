@@ -185,6 +185,8 @@ public static partial class Gen5VectorObservationAnalysis
         var opcode = instruction.Opcode;
         if (opcode.StartsWith("VMovrel", StringComparison.Ordinal) || opcode == "VSwaprelB32" ||
             opcode.Contains("Raw", StringComparison.Ordinal) ||
+            // The quad SADs read and write two or four registers from one named operand.
+            opcode is "VQsadPkU16U8" or "VMqsadPkU16U8" or "VMqsadU32U8" ||
             opcode is "SSetpcB64" or "SSwappcB64" or "SRfeB64" or "SCbranchJoin" or "SCbranchGFork" or "SCbranchIFork")
         {
             return false;

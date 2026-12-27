@@ -50,6 +50,25 @@ public static class AgcBackendServices
         AgcExports.MirrorShaderSnapshot(codeAddress, snapshot);
 
     /// <summary>
+    /// Forwards every program sceAgcCreateShader is given from now on - code address, header address, the header before the
+    /// call relocates it, the creating thread - instead of keeping it for a shader inventory of this process: the two-process
+    /// split's guest process sends them to the GPU process, whose precompile (MetalStaticPrecompile) wants to hear of them.
+    /// Null ends it.
+    /// </summary>
+    public static void ForwardCreatedShaders(CreatedShaderForwarder? forward) =>
+        Gpu.ShaderCache.ShaderInventory.Forward(forward is null ? null : (code, header, bytes, thread) => forward(code, header, bytes, thread));
+
+    /// <summary>One program sceAgcCreateShader was given (<see cref="ForwardCreatedShaders"/>).</summary>
+    public delegate void CreatedShaderForwarder(ulong codeAddress, ulong headerAddress, ReadOnlySpan<byte> header, int thread);
+
+    /// <summary>The GPU process's side of <see cref="ForwardCreatedShaders"/>; the code is read from <paramref name="memory"/>.</summary>
+    public static void MirrorCreatedShader(ICpuMemory memory, ulong codeAddress, ulong headerAddress, byte[] header, int thread) =>
+        Gpu.ShaderCache.ShaderInventory.CaptureForwarded(memory, codeAddress, headerAddress, header, thread);
+
+    /// <summary>The creations this process captured or took from the guest process, for the log and tests.</summary>
+    public static long CreatedShadersCaptured => Gpu.ShaderCache.ShaderInventory.Captured;
+
+    /// <summary>
     /// Which flip packet sceAgcDcbSetFlip records: <paramref name="setting"/> (SHARPEMU_AGC_NATIVE_FLIP) "1" or "0" forces
     /// the native release-memory flip or the emulator's NOP flip; otherwise the backend's
     /// <see cref="IGuestGpuBackend.RecordsNativeAgcFlips"/> decides. With no backend at all (the shared engine on its own,

@@ -28,7 +28,11 @@ internal enum Gen5MslPreludes
     NormalizedConversions = 1 << 11,
     // Saturating buffer offsets (index_offset_prelude.msl); BufferOffset always carries it.
     IndexOffset = 1 << 12,
-    All = (1 << 13) - 1,
+    // The children a DS_BVH_STACK_PUSH8_POP1_RTN_B32 pushes (bvh_stack_prelude.msl).
+    BvhStack = 1 << 13,
+    // Formatted loads through a V# in scalar registers (device_format_fetch_prelude.msl); always carries BufferOffset.
+    DeviceFormatFetch = 1 << 14,
+    All = (1 << 15) - 1,
 }
 
 // Compiles shader requests into Metal source with argument-buffer bindings.
@@ -45,16 +49,16 @@ public static partial class Gen5MslTranslator
     internal static string RenderModulePreludes(Gen5MslPreludes preludes) =>
         RenderModulePreludes(preludes, Gen5MslCodegenOptions.FromEnvironment);
 
-    internal static string RenderModulePreludes(Gen5MslPreludes preludes, Gen5MslCodegenOptions options)
+    internal static string RenderModulePreludes(Gen5MslPreludes preludes, Gen5MslCodegenOptions options, bool outOfLineDeviceAddresses = false)
     {
         var source = new StringBuilder();
         source.AppendLine("#include <metal_stdlib>");
         source.AppendLine();
         source.AppendLine("using namespace metal;");
         source.AppendLine();
-        CompilationContext.AppendLeadingPreludes(source, preludes, deviceFallbackCalls: options.DeviceFallbackCalls);
+        CompilationContext.AppendLeadingPreludes(source, preludes, outOfLineDeviceAddresses, options.DeviceFallbackCalls);
         CompilationContext.AppendTrailingPreludes(source, preludes, options.BranchlessDwordLoads, options.CheapFloatWrappers,
-            options.DeviceFallbackCalls, options.FloatBvhBoxes);
+            options.DeviceFallbackCalls, options.FloatBvhBoxes, outOfLineDeviceAddresses);
         return source.ToString();
     }
 
@@ -449,6 +453,7 @@ public static partial class Gen5MslTranslator
         private int _formatBufferLoads;
         private bool _usesDecodedFormatLoads;
         private bool _usesFormatFetch;
+        private bool _usesDeviceFormatFetch;
         // A formatted store that finds its format when it runs: the program carries sharpemu_format_pack.
         private bool _usesRuntimeFormatStore;
         // A formatted access through a split (GCN) runtime V#: the program carries sharpemu_gcn_split_formats.
@@ -1192,7 +1197,7 @@ public static partial class Gen5MslTranslator
             EmitShaderCallPrelude(source);
 
             AppendTrailingPreludes(source, preludes, _options.BranchlessDwordLoads, _options.CheapFloatWrappers,
-                _usesCoherentDeviceFallbackCalls, _options.FloatBvhBoxes);
+                _usesCoherentDeviceFallbackCalls, _options.FloatBvhBoxes, _outOfLineDeviceAddresses);
             if (UsesMipStatisticsConstant)
             {
                 source.AppendLine(
@@ -1858,6 +1863,11 @@ public static partial class Gen5MslTranslator
                 preludes |= Gen5MslPreludes.FormatFetch;
             }
 
+            if (_usesDeviceFormatFetch)
+            {
+                preludes |= Gen5MslPreludes.DeviceFormatFetch;
+            }
+
             if (_usesCoherentLoads)
             {
                 preludes |= Gen5MslPreludes.CoherentLoads;
@@ -1878,6 +1888,11 @@ public static partial class Gen5MslTranslator
                 preludes |= Gen5MslPreludes.Bvh;
             }
 
+            if (_request.Program.Instructions.Any(static instruction => instruction.Opcode == "DsBvhStackPush8Pop1RtnB32"))
+            {
+                preludes |= Gen5MslPreludes.BvhStack;
+            }
+
             if (_usesMipStatistics)
             {
                 preludes |= Gen5MslPreludes.MipStatistics;
@@ -1895,7 +1910,7 @@ public static partial class Gen5MslTranslator
             bool deviceFallbackCalls = false, bool addressRegions = false)
         {
             // The decoder (format_load_prelude.msl) reads the format tables.
-            if ((preludes & (Gen5MslPreludes.FormatLoads | Gen5MslPreludes.DecodedFormatLoads | Gen5MslPreludes.FormatFetch)) != 0)
+            if ((preludes & (Gen5MslPreludes.FormatLoads | Gen5MslPreludes.DecodedFormatLoads | Gen5MslPreludes.FormatFetch | Gen5MslPreludes.DeviceFormatFetch)) != 0)
             {
                 EmitFormatLoadPrelude(source);
             }
@@ -1917,7 +1932,7 @@ public static partial class Gen5MslTranslator
             AppendTrailingPreludes(source, preludes, branchlessDwordLoads, exponentDenormalFlush: false);
 
         internal static void AppendTrailingPreludes(StringBuilder source, Gen5MslPreludes preludes, bool branchlessDwordLoads,
-            bool exponentDenormalFlush, bool deviceFallbackCalls = false, bool floatBvhBoxes = true)
+            bool exponentDenormalFlush, bool deviceFallbackCalls = false, bool floatBvhBoxes = true, bool outOfLineDeviceAddresses = false)
         {
             var dwordLoads = branchlessDwordLoads ? "dword_loads_branchless" : "dword_loads_checked";
             source.Append(MslTemplates.Render(
@@ -1941,12 +1956,12 @@ public static partial class Gen5MslTranslator
                     ("dword_loads_constant", MslTemplates.Render(dwordLoads, ("space", "constant")))));
             }
 
-            if ((preludes & (Gen5MslPreludes.IndexOffset | Gen5MslPreludes.BufferOffset)) != 0)
+            if ((preludes & (Gen5MslPreludes.IndexOffset | Gen5MslPreludes.BufferOffset | Gen5MslPreludes.DeviceFormatFetch)) != 0)
             {
                 source.Append(MslTemplates.Render("index_offset_prelude"));
             }
 
-            if ((preludes & Gen5MslPreludes.BufferOffset) != 0)
+            if ((preludes & (Gen5MslPreludes.BufferOffset | Gen5MslPreludes.DeviceFormatFetch)) != 0)
             {
                 source.Append(MslTemplates.Render("buffer_offset_prelude"));
             }
@@ -1959,6 +1974,14 @@ public static partial class Gen5MslTranslator
             if ((preludes & Gen5MslPreludes.FormatFetch) != 0)
             {
                 source.Append(MslTemplates.Render("format_fetch_prelude"));
+            }
+
+            if ((preludes & Gen5MslPreludes.DeviceFormatFetch) != 0)
+            {
+                source.Append(MslTemplates.Render(
+                    "device_format_fetch_prelude",
+                    ("device_address_linkage", DeviceAddressLinkage(outOfLineDeviceAddresses)),
+                    ("address_mask", FormatULong(DeviceAddressPaging.AddressMask))));
             }
 
             if ((preludes & (Gen5MslPreludes.CoherentLoads | Gen5MslPreludes.PairLocks)) != 0)
@@ -1987,6 +2010,11 @@ public static partial class Gen5MslTranslator
                 }
 
                 source.Append(MslTemplates.Render("bvh_prelude"));
+            }
+
+            if ((preludes & Gen5MslPreludes.BvhStack) != 0)
+            {
+                source.Append(MslTemplates.Render("bvh_stack_prelude"));
             }
 
             if ((preludes & Gen5MslPreludes.MipStatistics) != 0)
@@ -3221,8 +3249,10 @@ public static partial class Gen5MslTranslator
             // INDEX_STRIDE (bits 16-17) and ADD_TID_ENABLE (bit 20); the materializer keeps
             // the swizzle only for a nonzero stride.
             var packedStride = specialized.PackedStride;
-            var addThreadId = (packedStride & (1u << 20)) != 0;
-            if (addThreadId && !HasRealWaveLanes)
+            // The program reads the flags as well (PortableBufferWord.RuntimeFlags).
+            var runtimeFlags = packedStride == PortableBufferWord.RuntimeFlags;
+            var addThreadId = (packedStride & (1u << PortableBufferWord.AddThreadIdBit)) != 0;
+            if ((addThreadId || runtimeFlags) && !HasRealWaveLanes)
             {
                 // ADD_TID_ENABLE adds the lane in the wave to the index; a stage that models
                 // one lane has no lane id to add.
@@ -3234,40 +3264,45 @@ public static partial class Gen5MslTranslator
             var descriptorFormat = specialized.DescriptorFormat;
             var descriptorWord3 = FormatUInt((specialized.DescriptorFormat << 12) | (specialized.DescriptorSwizzle & 0xFFF));
             string? word3Constant = null;
+            string? addThreadIdCondition = addThreadId ? "true" : null;
+            string? runtimeIndexStride = null;
             var readsFormat = PortableBufferWord.ReadsFormatAtRuntime(specialized);
             if (_request.Bindings is { BufferWordCount: not 0 } portable && (uint)bindingIndex < portable.MemoryOffsetCount)
             {
                 // Portable buffers (PortableBufferWord): the V#'s stride, and the format word
-                // of a formatted buffer the program only reads, come from the shader data.
+                // of a formatted buffer the program only reads, come from the shader data,
+                // each a function constant (PortableBufferWord.ConstantsEnabled), declared
+                // only where the program uses it: the stride where an index multiplies it,
+                // word 3 where an untyped formatted load decodes it.
                 var words = portable.FirstBufferWordDword() + (uint)bindingIndex * PortableBufferWord.DwordCount;
-                if (BufferWordConstantsEnabled)
+                var strideWord = BufferWordConstantsEnabled &&
+                    (runtimeFlags || BufferIndex(control, addThreadIdCondition) != "0u")
+                    ? BufferWordConstant(bindingIndex, 0, words, out _)
+                    : ShaderDataDword(words);
+                if (runtimeFlags)
                 {
-                    // Each word a function constant (PortableBufferWord.ConstantsEnabled), declared
-                    // only where the program uses it: the stride where an index multiplies it,
-                    // word 3 where an untyped formatted load decodes it.
-                    var strideWord = BufferIndex(control, addThreadId ? "true" : null) != "0u"
-                        ? BufferWordConstant(bindingIndex, 0, words, out _)
-                        : ShaderDataDword(words);
-                    stride = Temp("uint", $"({strideWord} & 0x{PortableBufferWord.StrideMask:X}u)");
-                    if (readsFormat)
-                    {
-                        descriptorWord3 = Temp(
-                            "uint",
-                            IsFormatBufferLoad(instruction.Opcode) && !control.Typed
-                                ? BufferWordConstant(bindingIndex, 1, words + 1, out word3Constant)
-                                : ShaderDataDword(words + 1));
-                    }
+                    strideWord = Temp("uint", strideWord);
+                    addThreadIdCondition = $"(({strideWord} >> {PortableBufferWord.AddThreadIdBit}u) & 1u) != 0u";
+                    // 0: the records lie one after another.
+                    runtimeIndexStride = Temp("uint",
+                        $"(({strideWord} >> {PortableBufferWord.SwizzleEnableBit}u) & 1u) != 0u ? 8u << (({strideWord} >> {PortableBufferWord.IndexStrideShift}u) & 3u) : 0u");
                 }
-                else
+
+                stride = Temp("uint", $"({strideWord} & 0x{PortableBufferWord.StrideMask:X}u)");
+                if (readsFormat)
                 {
-                    stride = Temp("uint", $"({ShaderDataDword(words)} & 0x{PortableBufferWord.StrideMask:X}u)");
-                    if (readsFormat)
-                    {
-                        descriptorWord3 = Temp("uint", ShaderDataDword(words + 1));
-                    }
+                    descriptorWord3 = Temp(
+                        "uint",
+                        BufferWordConstantsEnabled && IsFormatBufferLoad(instruction.Opcode) && !control.Typed
+                            ? BufferWordConstant(bindingIndex, 1, words + 1, out word3Constant)
+                            : ShaderDataDword(words + 1));
                 }
             }
-
+            else if (runtimeFlags)
+            {
+                error = $"buffer {bindingIndex} reads its placement at run time, but the layout has no word for it";
+                return false;
+            }
             else if (specialized.FormatSlot >= 0 && descriptorFormat == DescriptorConstants.InvalidFormat)
             {
                 // Without portable words a compute program's formatted accesses still read word 3 at run time, from the
@@ -3288,14 +3323,31 @@ public static partial class Gen5MslTranslator
             var scalarOffset = instruction.Sources.Count > 2
                 ? SourceExpression(instruction.Sources[2], instruction)
                 : "0u";
-            var vectorIndex = BufferIndex(control, addThreadId ? "true" : null);
+            var vectorIndex = BufferIndex(control, addThreadIdCondition);
             var vectorOffset = control.OffsetEnabled
                 ? $"v[{control.VectorAddress + (control.IndexEnabled ? 1u : 0u)}]"
                 : "0u";
             BufferAddress address;
-            if ((packedStride & (1u << 14)) != 0)
+            if (runtimeIndexStride is not null)
             {
-                var indexStride = 8u << (int)((packedStride >> 16) & 3);
+                // Both placements: the address a buffer without SWIZZLE_ENABLE has below, and the swizzled one.
+                var linear = Temp("uint", ApplySaturatingByteBias(
+                    bindingIndex,
+                    IndexOffset($"(0x{unchecked((uint)control.OffsetBytes):X}u + {scalarOffset} + {vectorOffset})", vectorIndex, stride)));
+                var swizzled = PlacedBufferAddress(
+                    scalarOffset,
+                    vectorIndex,
+                    $"(0x{unchecked((uint)control.OffsetBytes):X}u + {vectorOffset})",
+                    stride,
+                    runtimeIndexStride,
+                    placed => ApplySaturatingByteBias(bindingIndex, placed));
+                address = new BufferAddress(
+                    swizzled.Base,
+                    distance => Temp("uint", $"{runtimeIndexStride} == 0u ? sharpemu_offset_add({linear}, {distance}) : {swizzled.Place!(distance)}"));
+            }
+            else if ((packedStride & (1u << PortableBufferWord.SwizzleEnableBit)) != 0)
+            {
+                var indexStride = 8u << (int)((packedStride >> PortableBufferWord.IndexStrideShift) & 3);
                 address = PlacedBufferAddress(
                     scalarOffset,
                     vectorIndex,
@@ -3320,7 +3372,7 @@ public static partial class Gen5MslTranslator
             {
                 if (readsFormat)
                 {
-                    EmitRuntimeBufferFormatStore(bindingIndex, address, control.VectorData, descriptorWord3, components, d16);
+                    EmitRuntimeBufferFormatStore(bindingIndex, address, control.VectorData, descriptorWord3, components, d16, control.Glc);
                     return true;
                 }
 
@@ -3624,16 +3676,16 @@ public static partial class Gen5MslTranslator
             {
                 var formats = componentCount switch
                 {
-                    1 => $"{dataFormat} == 4u || {dataFormat} == 11u || {dataFormat} == 13u || {dataFormat} == 14u",
-                    2 => $"{dataFormat} == 11u || {dataFormat} == 13u || {dataFormat} == 14u",
-                    _ => $"{dataFormat} == 13u || {dataFormat} == 14u",
+                    1 => $"{dataFormat} == 4u {EitherOf} {dataFormat} == 11u {EitherOf} {dataFormat} == 13u {EitherOf} {dataFormat} == 14u",
+                    2 => $"{dataFormat} == 11u {EitherOf} {dataFormat} == 13u {EitherOf} {dataFormat} == 14u",
+                    _ => $"{dataFormat} == 13u {EitherOf} {dataFormat} == 14u",
                 };
                 var selectorMask = (1u << (int)(componentCount * 3)) - 1;
                 // A float3 XYZW fetch may read one extra dword only when it is in
                 // bounds; the final short element retains the general decoder.
                 var inRange = memory.ElementInBounds(byteAddress.Base, $"{componentCount * sizeof(uint)}u");
-                Line($"if (({formats}) && ({numberFormat} == 4u || {numberFormat} == 5u || {numberFormat} == 7u) && " +
-                    $"({word3} & 0x{selectorMask:X}u) == 0x{0xFACu & selectorMask:X}u && {inRange})");
+                Line($"if (({formats}) {BothOf} ({numberFormat} == 4u {EitherOf} {numberFormat} == 5u {EitherOf} {numberFormat} == 7u) {BothOf} " +
+                    $"(({word3} & 0x{selectorMask:X}u) == 0x{0xFACu & selectorMask:X}u) {BothOf} {inRange})");
                 Line("{");
                 _indent++;
                 var words = Temp("uint4", memory.LoadWords!(componentCount, byteAddress.Base));
@@ -3651,11 +3703,16 @@ public static partial class Gen5MslTranslator
                 Line("{");
                 _indent++;
             }
-            // The element-at-once decoder (format_fetch_prelude.msl), called at any count.
-            if (_options.FormatFetch && memory.Fetch is not null && byteAddress.Contiguous)
+            // The element-at-once decoder (format_fetch_prelude.msl), called at any count; for a V# in scalar
+            // registers, whose placement is only known when it runs, device_format_fetch_prelude.msl.
+            var boundFetch = _options.FormatFetch && memory.Fetch is not null && byteAddress.Contiguous;
+            if (boundFetch || memory.DeviceFetch is not null)
             {
-                _usesFormatFetch = true;
-                var fetched = Temp("uint4", memory.Fetch(byteAddress.Base, word3, componentCount));
+                _usesFormatFetch |= boundFetch;
+                _usesDeviceFormatFetch |= !boundFetch;
+                var fetched = Temp("uint4", boundFetch
+                    ? memory.Fetch!(byteAddress.Base, word3, componentCount)
+                    : memory.DeviceFetch!(word3, componentCount));
                 var fetchedValues = new string[componentCount];
                 for (var destination = 0; destination < fetchedValues.Length; destination++)
                 {
@@ -3899,6 +3956,26 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
+            // Through a V# in scalar registers the element is read by one call here too: the same decoder with the
+            // instruction's format and every destination on its own component. Only the V#'s OOB_SELECT (word 3 bits
+            // 28-29) still counts, and whether it is bound; a component the format lacks reads zero.
+            if (memory.DeviceFetch is not null)
+            {
+                _usesDeviceFormatFetch = true;
+                var bound = Temp("bool", $"(({descriptorWord3} >> 12) & 0x7Fu) != 0u");
+                var fetched = Temp("uint4", memory.DeviceFetch(
+                    $"(({descriptorWord3} & 0x30000000u) | 0x{(control.TypedFormat << 12) | DescriptorConstants.IdentityDestinationSelect:X}u)",
+                    transferred));
+                var components = new string[transferred];
+                for (uint destination = 0; destination < transferred; destination++)
+                {
+                    components[destination] = destination < componentCount ? $"{bound} ? {fetched}[{destination}] : 0u" : "0u";
+                }
+
+                StoreFormatLoadComponents(control.VectorData, components, d16, $"{numberFormat}u");
+                return true;
+            }
+
             // All transferred components must be bound and inside the binding.
             var accessBytes = Gfx10UnifiedFormat.GetAccessByteSize(dataFormat, transferred);
             var inBounds = AccessInBounds(memory, byteAddress, accessBytes);
@@ -3987,18 +4064,20 @@ public static partial class Gen5MslTranslator
             {
                 // Dword components are dword aligned and keep their register bits (a D16
                 // store's widened half).
+                _usesCoherentLoads |= control.Glc;
                 for (uint component = 0; component < componentCount; component++)
                 {
                     Gfx10UnifiedFormat.TryGetComponentLayout(dataFormat, component, out var byteOffset, out _, out _);
-                    Line(StoreDwordStatement(
-                        bindingIndex,
-                        byteAddress.At(byteOffset),
-                        FormatStoreComponent(control.VectorData, component, d16, $"{numberFormat}u")));
+                    var stored = FormatStoreComponent(control.VectorData, component, d16, $"{numberFormat}u");
+                    Line(control.Glc
+                        ? $"sharpemu_store_dword_coherent(b{bindingIndex}, {BufferBytes(bindingIndex)}, {byteAddress.At(byteOffset)}, {stored});"
+                        : StoreDwordStatement(bindingIndex, byteAddress.At(byteOffset), stored));
                 }
             }
             else
             {
                 var dwordCount = (elementBytes + 3) / 4;
+                var coherent = control.Glc ? "_coherent" : string.Empty;
                 var values = new string[4];
                 var masks = new uint[4];
                 Array.Fill(values, "0u");
@@ -4018,7 +4097,7 @@ public static partial class Gen5MslTranslator
                 if (byteAddress.Contiguous)
                 {
                     Line(
-                        $"sharpemu_store_element(b{bindingIndex}, {BufferBytes(bindingIndex)}, {byteAddress.Base}, {dwordCount}u, " +
+                        $"sharpemu_store_element{coherent}(b{bindingIndex}, {byteAddress.Base}, {dwordCount}u, " +
                         $"uint4({values[0]}, {values[1]}, {values[2]}, {values[3]}), " +
                         $"uint4(0x{masks[0]:X}u, 0x{masks[1]:X}u, 0x{masks[2]:X}u, 0x{masks[3]:X}u));");
                 }
@@ -4028,7 +4107,7 @@ public static partial class Gen5MslTranslator
                     for (uint dword = 0; dword < dwordCount; dword++)
                     {
                         Line(
-                            $"sharpemu_store_element(b{bindingIndex}, {BufferBytes(bindingIndex)}, {byteAddress.At(dword * sizeof(uint))}, 1u, " +
+                            $"sharpemu_store_element{coherent}(b{bindingIndex}, {byteAddress.At(dword * sizeof(uint))}, 1u, " +
                             $"uint4({values[dword]}, 0u, 0u, 0u), uint4(0x{masks[dword]:X}u, 0u, 0u, 0u));");
                     }
                 }
@@ -4047,9 +4126,11 @@ public static partial class Gen5MslTranslator
             uint vectorData,
             string descriptorWord3,
             uint transferred,
-            FormatD16 d16)
+            FormatD16 d16,
+            bool glc)
         {
             _usesRuntimeFormatStore = true;
+            var coherent = glc ? "_coherent" : string.Empty;
             var numberFormat = d16.Enabled
                 ? Temp("uint", $"(sharpemu_gfx10_formats[({descriptorWord3} >> 12) & 0x7Fu] >> 8) & 0xFFu")
                 : string.Empty;
@@ -4063,12 +4144,12 @@ public static partial class Gen5MslTranslator
                 "uint",
                 $"sharpemu_format_pack({descriptorWord3}, uint4({string.Join(", ", registers)}), {transferred}u, {values}, {masks}, {align})");
             var memory = BindingFormatMemory(bindingIndex);
-            var buffer = $"b{bindingIndex}, {BufferBytes(bindingIndex)}";
+            var buffer = $"b{bindingIndex}";
             if (byteAddress.Contiguous)
             {
                 Line($"if ({ExecCondition($"{bytes} != 0u && {memory.ElementInBounds(byteAddress.Base, bytes)}")})");
                 Line("{");
-                Line($"    sharpemu_store_element({buffer}, {byteAddress.Base} & ~{align}, ({bytes} + 3u) >> 2u, {values}, {masks});");
+                Line($"    sharpemu_store_element{coherent}({buffer}, {byteAddress.Base} & ~{align}, ({bytes} + 3u) >> 2u, {values}, {masks});");
                 Line("}");
                 return;
             }
@@ -4086,7 +4167,7 @@ public static partial class Gen5MslTranslator
             for (uint dword = 0; dword < transferred; dword++)
             {
                 Line(
-                    $"    sharpemu_store_element({buffer}, {byteAddress.At(dword * sizeof(uint))} & ~{align}, 1u, " +
+                    $"    sharpemu_store_element{coherent}({buffer}, {byteAddress.At(dword * sizeof(uint))} & ~{align}, 1u, " +
                     $"uint4({values}[{dword}], 0u, 0u, 0u), uint4({masks}[{dword}], 0u, 0u, 0u));");
             }
 
@@ -4099,14 +4180,16 @@ public static partial class Gen5MslTranslator
         // the unaligned word holding those bytes; LoadWords, when present, loads a run of
         // whole dwords. ZeroInvalidFormat reads a format the table cannot decode as zero.
         // Decode, when present, is the whole general decoder of a contiguous element as one
-        // call (address, word 3, components): the destination values as a uint4.
+        // call (address, word 3, components): the destination values as a uint4. DeviceFetch is
+        // that call for a V# in scalar registers (word 3, components), which places the element itself.
         private readonly record struct FormatMemory(
             Func<string, string, string> ElementInBounds,
             Func<string, string, string, string> LoadWord,
             Func<uint, string, string>? LoadWords,
             bool ZeroInvalidFormat,
             Func<string, string, uint, string>? Decode = null,
-            Func<string, string, uint, string>? Fetch = null);
+            Func<string, string, uint, string>? Fetch = null,
+            Func<string, uint, string>? DeviceFetch = null);
 
         // A GLC load reads its words through the coherent helpers (coherent_load_prelude).
         private FormatMemory BindingFormatMemory(int bindingIndex, bool glc = false)
@@ -4266,7 +4349,7 @@ public static partial class Gen5MslTranslator
 
                     var mask = Temp("uint", "sharpemu_ballot(exec)");
                     count = Temp("uint", $"popcount({mask})");
-                    first = Temp("uint", $"{mask} == 0u ? 0u : (uint)ctz({mask})");
+                    first = Temp("uint", FirstSetLane(mask));
                     var firstValue = Temp("uint", "0u");
                     Line($"if ({ExecCondition($"{inBounds} && sharpemu_lane == {first}")})");
                     Line("{");
@@ -4522,6 +4605,24 @@ public static partial class Gen5MslTranslator
             var inRange = _ldsGuestDwords == 0 ? null : LdsBytesInRange(byteAddress, bytes, _ldsGuestDwords);
             BeginExecGuard();
             BeginLdsGuard(inRange);
+            if (_options.NativeSubwordLds && HasSharedLds)
+            {
+                // A byte or short store leaves the bytes beside it alone, as the compare-exchange below does.
+                if (bytes == 1)
+                {
+                    Line($"{LdsSubword("uchar", byteAddress, 0)} = (uchar){value};");
+                }
+                else
+                {
+                    Line($"if (({byteAddress} & 1u) == 0u) {{ {LdsSubword("uchar2", byteAddress, 0)} = as_type<uchar2>((ushort){value}); }}");
+                    Line($"else {{ {LdsSubword("uchar", byteAddress, 0)} = (uchar){value}; {LdsSubword("uchar", byteAddress, 1)} = (uchar)({value} >> 8u); }}");
+                }
+
+                EndLdsGuard(inRange);
+                EndExecGuard();
+                return true;
+            }
+
             EmitLdsMaskedWrite(LdsIndex(byteAddress, 0), $"{value} << {shift}", $"0x{mask:X}u << {shift}");
             if (bytes == 2)
             {
@@ -4535,6 +4636,15 @@ public static partial class Gen5MslTranslator
             EndLdsGuard(inRange);
             EndExecGuard();
             return true;
+        }
+
+        // The byte (uchar) or aligned short (uchar2) of LDS at a byte address, inside the word LdsIndex gives it. Not a
+        // ushort: the compiler may take that and the uint LDS is declared with for different memory, and reorder the two.
+        private string LdsSubword(string type, string byteAddress, uint offsetBytes)
+        {
+            var at = offsetBytes == 0 ? byteAddress : $"({byteAddress} + {offsetBytes}u)";
+            var part = type == "uchar" ? $"{at} & 3u" : $"({at} >> 1u) & 1u";
+            return $"(({LdsAddressSpace} {type}*)&sharpemu_lds[{LdsIndex(byteAddress, offsetBytes)}])[{part}]";
         }
 
         // Merges the masked bits of one LDS word; a zero mask leaves the word alone.
@@ -4588,8 +4698,14 @@ public static partial class Gen5MslTranslator
             var byteAddress = Temp("uint", $"{address} + {control.SingleOffsetBytes}u");
             var shift = Temp("uint", $"({byteAddress} & 3u) << 3u");
             var inRange = _ldsGuestDwords == 0 ? null : LdsBytesInRange(byteAddress, bits / 8, _ldsGuestDwords);
-            var low = Temp("uint", LdsOrZero(inRange, $"sharpemu_lds[{LdsIndex(byteAddress, 0)}]"));
-            var raw = bits == 8
+            var native = _options.NativeSubwordLds && HasSharedLds;
+            var low = native ? string.Empty : Temp("uint", LdsOrZero(inRange, $"sharpemu_lds[{LdsIndex(byteAddress, 0)}]"));
+            var raw = native
+                ? Temp("uint", LdsOrZero(inRange, bits == 8
+                    ? $"(uint){LdsSubword("uchar", byteAddress, 0)}"
+                    : $"(({byteAddress} & 1u) == 0u ? (uint)as_type<ushort>({LdsSubword("uchar2", byteAddress, 0)}) : " +
+                      $"((uint){LdsSubword("uchar", byteAddress, 0)} | ((uint){LdsSubword("uchar", byteAddress, 1)} << 8u)))"))
+                : bits == 8
                 ? Temp("uint", $"({low} >> {shift}) & 0xFFu")
                 : Temp(
                     "uint",

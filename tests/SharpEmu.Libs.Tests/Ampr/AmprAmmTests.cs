@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Core.Memory;
 using SharpEmu.Core.Cpu;
@@ -20,7 +21,7 @@ namespace SharpEmu.Libs.Tests.Ampr;
 // The AMM commands run against a real guest address space, the way the title's submit does. The cases follow the
 // AMM behaviour AnyPS5 tests: auto and direct maps, remaps and multimaps, protection changes, and PRT ranges.
 [Collection(KernelMemoryCompatStateCollection.Name)]
-public sealed class AmprAmmTests
+public sealed partial class AmprAmmTests
 {
     private const ulong Page = 0x4000;
     private const ulong AreaStart = 0x80_0000_0000UL;
@@ -393,6 +394,244 @@ public sealed class AmprAmmTests
         amm.Submit();
 
         Assert.False(amm.TryRead(range, out _));
+    }
+
+    // The GPU worker stands still while pages go, not while the same commands map others: the pool here is so small that the
+    // new pages are the released ones.
+    [AmmTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ThePagesACommandRunTakesAreReleasedBeforeItMapsAny(bool releaseFirst)
+    {
+        const ulong size = 0x10_0000, unmapped = AreaStart + 0x1200_0000, replaced = unmapped + size;
+        const ulong mapped = unmapped + 4 * size, committed = unmapped + 5 * size;
+        if (Environment.SystemPageSize != 4096)
+        {
+            throw new AmmAreaUnavailableException("The GPU memory manager needs native 4 KiB page protection.");
+        }
+
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+        amm.Give(2 * size, auto: true);
+        using var memory = new GuestGpuMemory(amm.Kernel.Memory);
+        var changes = new List<string>();
+        var relay = new RecordingRelay(() => changes.Add(
+            $"{memory.Covers(unmapped, 4)} {memory.Covers(replaced, 4)} {memory.Covers(mapped, 4)} {memory.Covers(committed, 4)}"));
+        var (previous, setting) = (GuestGpuMemoryHook.Current, AmprExports.AmmReleasesFirst);
+        AmprExports.AmmReleasesFirst = releaseFirst;
+        GuestGpuMemoryHook.Attach(memory);
+        memory.AttachGpuQueue(relay, null);
+        try
+        {
+            amm.Record(c => c.Map(unmapped, size, 0, CpuGpuReadWrite));
+            amm.Record(c => c.Map(replaced, size, 0, CpuGpuReadWrite));
+            amm.Submit();
+            Assert.Empty(changes);
+
+            amm.Record(c => c.Unmap(unmapped, size));
+            amm.Record(c => c.Counter(117, 41));
+            amm.Record(c => c.Map(replaced, size, 0, CpuGpuReadWrite));
+            amm.Record(c => c.Map(mapped, size / 2, 0, CpuGpuReadWrite));
+            amm.Record(c => c.AllocatePaForPrt(committed, size / 2, 0, CpuGpuReadWrite));
+            amm.Submit();
+
+            // One change stops the worker, and at its end: nothing mapped yet, or everything.
+            Assert.Equal([releaseFirst ? "False False False False" : "False True True True"], changes);
+            Assert.False(memory.Covers(unmapped, 4));
+            Assert.True(memory.Covers(replaced, size) && memory.Covers(mapped, size / 2) && memory.Covers(committed, size / 2));
+            Assert.Equal(41UL, AmprExports.ReadCounter(117, 1));
+            amm.Write(replaced + size - 8, 7);
+            amm.Write(committed + size / 2 - 8, 8);
+
+            // The pool is empty now: the run releases a range and fails at the map that asks for more than that.
+            changes.Clear();
+            amm.Record(c => c.Unmap(mapped, size / 2));
+            amm.Record(c => c.Map(unmapped, size, 0, CpuGpuReadWrite));
+            amm.Submit(Eagain);
+            Assert.Single(changes);
+            Assert.False(memory.Covers(mapped, 4) || memory.Covers(unmapped, 4));
+
+            // A move needs its source where it is: the run stays one change.
+            changes.Clear();
+            amm.Record(c => c.Remap(unmapped, committed, size / 2, CpuGpuReadWrite));
+            amm.Record(c => c.Map(mapped, size / 2, 0, CpuGpuReadWrite));
+            amm.Submit();
+            Assert.Equal(["True True True False"], changes);
+        }
+        finally
+        {
+            memory.AttachGpuQueue(null, null);
+            GuestGpuMemoryHook.Attach(previous);
+            AmprExports.AmmReleasesFirst = setting;
+        }
+    }
+
+    // A GPU side in another process has views of its own: its worker stands still while it forgets the pages a run takes, and
+    // they are unmapped after that. The pool is so small again that the new pages are the released ones.
+    [AmmTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WithTheGpuSideElsewhereTheTakenPagesAreUnmappedAfterItForgotThem(bool besideWorker)
+    {
+        const ulong size = 0x10_0000, unmapped = AreaStart + 0x1300_0000, replaced = unmapped + size, other = unmapped + 4 * size;
+        if (Environment.SystemPageSize != 4096)
+        {
+            throw new AmmAreaUnavailableException("The GPU memory manager needs native 4 KiB page protection.");
+        }
+
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+        amm.Give(2 * size, auto: true);
+        using var memory = new GuestGpuMemory(amm.Kernel.Memory);
+        var changes = new List<string>();
+        var relay = new RecordingRelay(() => changes.Add(
+            $"known={memory.Covers(unmapped, 4)},{memory.Covers(replaced, 4)} mapped={amm.TryRead(unmapped, out _)},{amm.TryRead(replaced, out _)}"));
+        var (previous, setting) = (GuestGpuMemoryHook.Current, AmprExports.AmmReleasesBesideWorker);
+        AmprExports.AmmReleasesBesideWorker = besideWorker;
+        GuestGpuMemoryHook.Attach(memory);
+        memory.AttachGpuQueue(relay, null);
+        memory.AttachSpanObserver(new SilentSpanObserver());
+        try
+        {
+            amm.Record(c => c.Map(unmapped, size, 0, CpuGpuReadWrite));
+            amm.Record(c => c.Map(replaced, size, 0, CpuGpuReadWrite));
+            amm.Submit();
+            Assert.Empty(changes);
+
+            amm.Record(c => c.Unmap(unmapped, size));
+            amm.Record(c => c.Map(replaced, size, 0, CpuGpuReadWrite));
+            amm.Record(c => c.Map(other, size, 0, CpuGpuReadWrite));
+            amm.Submit();
+            Assert.Equal([besideWorker ? "known=False,False mapped=True,True" : "known=False,False mapped=False,False"], changes);
+            Assert.False(memory.Covers(unmapped, 4) || amm.TryRead(unmapped, out _));
+            Assert.True(memory.Covers(replaced, size) && memory.Covers(other, size));
+            amm.Write(replaced + size - 8, 7);
+            amm.Write(other + size - 8, 8);
+
+            // A run that only takes pages.
+            changes.Clear();
+            amm.Record(c => c.Unmap(replaced, size / 2));
+            amm.Record(c => c.Unmap(other, size));
+            amm.Submit();
+            Assert.Equal([$"known=False,False mapped=False,{besideWorker}"], changes);
+            Assert.False(amm.TryRead(replaced, out _) || amm.TryRead(other, out _) || memory.Covers(other, 4));
+            Assert.True(memory.Covers(replaced + size / 2, size / 2) && amm.TryRead(replaced + size - 8, out var kept) && kept == 7);
+
+            // Pages that could not be unmapped are known to the GPU side again.
+            GuestGpuMemoryHook.NoteUnmapped([new GuestSpan(replaced + size / 2, size / 2)]);
+            Assert.False(memory.Covers(replaced + size / 2, 4));
+            Assert.False(KernelMemoryCompatExports.TryReleaseForgottenRange(replaced + size / 2, size / 2, static () => Eagain));
+            Assert.True(memory.Covers(replaced + size / 2, size / 2));
+        }
+        finally
+        {
+            memory.AttachSpanObserver(null);
+            memory.AttachGpuQueue(null, null);
+            GuestGpuMemoryHook.Attach(previous);
+            AmprExports.AmmReleasesBesideWorker = setting;
+        }
+    }
+
+    // A file read lands in pages that stay mapped while other commands map and unmap the pages right before and after them.
+    // Its pages are mapped in pieces, so the write spans several views and regions.
+    [AmmTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AWriteToMappedPagesLandsWhileTheirNeighboursComeAndGo(bool withGpuMemory)
+    {
+        const ulong before = AreaStart + 0x1500_0000, start = before + 8 * Page, middle = start + 3 * Page, end = start + 10 * Page;
+        if (withGpuMemory && Environment.SystemPageSize != 4096)
+        {
+            throw new AmmAreaUnavailableException("The GPU memory manager needs native 4 KiB page protection.");
+        }
+
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+        amm.Give(0x100 * Page, auto: true);
+        using var gpu = withGpuMemory ? new GuestGpuMemory(amm.Kernel.Memory) : null;
+        var previous = GuestGpuMemoryHook.Current;
+        if (gpu is not null)
+        {
+            GuestGpuMemoryHook.Attach(gpu);
+        }
+
+        try
+        {
+            // Mapped out of order, so the pieces are not one run of the pool.
+            amm.Record(c => c.Map(middle, end - middle, 0, CpuGpuReadWrite));
+            amm.Record(c => c.Map(before, 2 * Page, 0, CpuGpuReadWrite));
+            amm.Record(c => c.Map(start, middle - start, 0, CpuGpuReadWrite));
+            amm.Submit();
+
+            var stop = false;
+            long writes = 0, failed = 0;
+            var memory = amm.Context.Memory;
+            var writers = Enumerable.Range(0, 2).Select(n => Task.Factory.StartNew(() =>
+            {
+                var data = new byte[0x2_0000];
+                data.AsSpan().Fill((byte)(n + 1));
+                while (!Volatile.Read(ref stop))
+                {
+                    GcSafePoint.Poll();
+                    if (!memory.TryWrite(start + 0x1000, data))
+                    {
+                        Interlocked.Increment(ref failed);
+                    }
+
+                    Interlocked.Increment(ref writes);
+                }
+            }, TaskCreationOptions.LongRunning)).ToArray();
+            var seconds = double.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_TEST_STRESS_SECONDS"), out var asked) ? asked : 1;
+            var changes = 0;
+            for (var clock = Stopwatch.StartNew(); clock.Elapsed.TotalSeconds < seconds; changes++)
+            {
+                amm.Record(c => c.Map(before, 8 * Page, 0, CpuGpuReadWrite));
+                amm.Record(c => c.Map(end, 8 * Page, 0, CpuGpuReadWrite));
+                amm.Submit();
+                amm.Record(c => c.Unmap(end, 8 * Page));
+                amm.Record(c => c.Unmap(before, 8 * Page));
+                amm.Submit();
+            }
+
+            Volatile.Write(ref stop, true);
+            Task.WaitAll(writers);
+            Assert.True(failed == 0, $"{failed} of {writes} writes failed beside {changes} changes");
+            Assert.True(writes > 100 && changes > 10, $"{writes} writes, {changes} changes");
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+        }
+    }
+
+    private sealed class SilentSpanObserver : IGuestSpanObserver
+    {
+        public bool OnSpanRegistered(ulong address, ulong size, GuestPageProtection protection) => false;
+        public bool OnSpanProtected(ulong address, ulong size, GuestPageProtection protection) => false;
+    }
+
+    // Runs relayed work at once, as the GPU worker, and calls back at the end of each piece.
+    // Calls ran for each change the GPU worker is stopped for. Posted notices do not stop it.
+    private sealed class RecordingRelay(Action ran) : IGpuQueueRelay
+    {
+        public bool IsGpuQueueThread { get; private set; }
+        public void Post(Action work) => Run(work);
+        public void RunOnGpuQueue(Action work) => _ = TryRunOnGpuQueue(work);
+
+        public bool TryRunOnGpuQueue(Action work)
+        {
+            Run(work);
+            ran();
+            return true;
+        }
+
+        private void Run(Action work)
+        {
+            var nested = IsGpuQueueThread;
+            IsGpuQueueThread = true;
+            try { work(); }
+            finally { IsGpuQueueThread = nested; }
+        }
     }
 
     [AmmFact]
@@ -1414,6 +1653,111 @@ public sealed class AmprAmmTests
         Assert.True(SpinWait.SpinUntil(() => !amm.TryRead(prt, out _), ReadBuffers.Timeout), "the unmap never ran");
     }
 
+    // The kernel entries have queues of their own (AmprExports.Submission): the reads a title submits there take the same
+    // place in the order.
+    [AmmTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnUnmapWaitsForAReadQueuedByTheKernelEntryBeforeIt(bool submitsWithId)
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        using var reads = new ReadBuffers(amm, asyncReads: true);
+        amm.Give(0x40_0000, auto: true);
+        var prt = AreaStart + 0x700_0000;
+        amm.Record(c => c.MapAsPrt(prt, 0x10 * Page));
+        amm.Record(c => c.AllocatePaForPrt(prt, 0x10 * Page, 0, CpuReadWrite));
+        amm.Submit();
+        var file = reads.File("first.bin", [1, 2, 3, 4, 5, 6, 7, 8]);
+        var result = reads.Status + 0x40;
+        amm.Write(result, ulong.MaxValue);
+        reads.SubmitWithResult(0, 1, reads.Status + 0x80, reads.Wait(reads.Label, 1));
+        if (submitsWithId)
+        {
+            reads.SubmitWithResult(1, 1, result, reads.Read(file, prt, 8), reads.Write(reads.Status, 2));
+        }
+        else
+        {
+            reads.SubmitToKernel(1, 1, reads.Read(file, prt, 8), reads.Write(reads.Status, 2));
+        }
+
+        amm.Record(c => c.UnmapToPrt(prt, 0x10 * Page));
+        var unmap = reads.Track(amm.SubmitRaw(amm.Context));
+
+        Assert.True(amm.TryRead(prt, out _), "the unmap ran before the read submitted ahead of it");
+        amm.Write(reads.Label, 1);
+        Assert.True(SpinWait.SpinUntil(() => amm.Read(reads.Status) == 2, ReadBuffers.Timeout), "the read failed");
+        Assert.True(unmap.Wait(ReadBuffers.Timeout), "the unmap never ran");
+        Assert.Equal(0, unmap.ExecutionResult);
+        Assert.False(amm.TryRead(prt, out _));
+        if (submitsWithId) Assert.Equal(0UL, amm.Read(result));
+    }
+
+    [AmmFact]
+    public void AReadQueuedByTheKernelEntryWaitsForAMappingChangeSubmittedBeforeIt()
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        using var reads = new ReadBuffers(amm, asyncReads: true);
+        amm.Give(0x40_0000, auto: true);
+        var prt = AreaStart + 0x740_0000;
+        amm.Record(c => c.MapAsPrt(prt, 0x10 * Page));
+        amm.Record(c => c.AllocatePaForPrt(prt, 0x10 * Page, 0, CpuReadWrite));
+        amm.Submit();
+        var first = reads.File("first.bin", [1, 2, 3, 4, 5, 6, 7, 8]);
+        var second = reads.File("second.bin", [9, 9, 9, 9, 9, 9, 9, 9]);
+        reads.SubmitToKernel(0, 1, reads.Wait(reads.Label, 1));
+        reads.SubmitToKernel(1, 1, reads.Read(first, prt, 8), reads.Write(reads.Status, 2));
+        amm.Record(c => c.UnmapToPrt(prt, 0x10 * Page));
+        amm.Record(c => c.AllocatePaForPrt(prt, 0x10 * Page, 0, CpuReadWrite));
+        reads.Track(amm.SubmitRaw(amm.Context));
+
+        reads.SubmitToKernel(2, 2, reads.Read(second, prt, 8), reads.Write(reads.Status + 8, 2));
+
+        Assert.False(SpinWait.SpinUntil(() => amm.Read(reads.Status + 8) == 2, 150),
+            "a read ran before the mapping change submitted ahead of it");
+        amm.Write(reads.Label, 1);
+        Assert.True(SpinWait.SpinUntil(() => amm.Read(reads.Status) == 2 && amm.Read(reads.Status + 8) == 2, ReadBuffers.Timeout));
+        Assert.Equal(0x0909090909090909UL, amm.Read(prt));
+    }
+
+    // A title waits for the writes after a failed read for ever, so the failure must be seen: which read, and how many
+    // commands were dropped with it.
+    [AmmFact]
+    public void AFailedReadOfTheKernelEntryIsReported()
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        using var reads = new ReadBuffers(amm, asyncReads: true);
+        amm.Give(0x40_0000, auto: true);
+        var prt = AreaStart + 0x780_0000;
+        amm.Record(c => c.MapAsPrt(prt, 0x10 * Page));
+        amm.Record(c => c.AllocatePaForPrt(prt, 0x10 * Page, 0, CpuReadWrite));
+        amm.Submit();
+        amm.Record(c => c.UnmapToPrt(prt, 0x10 * Page));
+        amm.Submit();
+        var file = reads.File("nowhere.bin", [1, 2, 3, 4, 5, 6, 7, 8]);
+        var result = reads.Status + 0x40;
+        amm.Write(result, 0);
+        var failures = AmprExports.AprFailures;
+        reads.SubmitWithResult(0, 1, result, reads.Read(file, prt, 8), reads.Write(reads.Status, 2));
+
+        Assert.True(SpinWait.SpinUntil(() => AmprExports.AprFailures > failures, ReadBuffers.Timeout), "nobody was told of the failed read");
+        Assert.NotEqual(0UL, amm.Read(result));
+        Assert.Equal(0UL, amm.Read(reads.Status));
+        if (failures < 32)
+        {
+            Assert.True(SpinWait.SpinUntil(() => amm.Errors.Contains($"to=0x{prt:X}+0x8", StringComparison.Ordinal), ReadBuffers.Timeout));
+            Assert.Contains("kind=0 dropped_after=1 read ", amm.Errors);
+            // Who took the pages: the newest command that touched them comes first.
+            Assert.Contains($" let_past=0 mapped=[] commands=[UnmapToPrt:0x{prt:X}+0x4", amm.Errors);
+            Assert.Contains($" AllocatePaForPrt:0x{prt:X}+0x4", amm.Errors);
+        }
+    }
+
     // A mapping change that waits for an earlier read holds later reads of its pages too, whichever queue they use.
     [AmmFact]
     public void AReadWaitsForAMappingChangeSubmittedBeforeIt()
@@ -1473,6 +1817,116 @@ public sealed class AmprAmmTests
         amm.Write(reads.Label, 1);
         Assert.True(read.Wait(ReadBuffers.Timeout));
         Assert.Equal(0x0807060504030201UL, amm.Read(prt));
+    }
+
+    // A crash in the area names the commands that made or took the page, and says nothing about an address outside it.
+    [AmmFact]
+    public void AFaultReportNamesTheMappingCommandsOfThePage()
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        amm.Give(0x40_0000, auto: true);
+        var prt = AreaStart + 0x880_0000;
+        amm.Record(c => c.MapAsPrt(prt, 0x20 * Page));
+        amm.Record(c => c.AllocatePaForPrt(prt, 0x10 * Page, 0, CpuReadWrite));
+        amm.Submit();
+        amm.Record(c => c.UnmapToPrt(prt + 8 * Page, 8 * Page));
+        amm.Submit();
+
+        var gone = AmprExports.DescribeAmmFault(prt + 9 * Page + 0xD00);
+        Assert.Equal(2, gone.Length);
+        Assert.StartsWith($"AMM page 0x{prt + 9 * Page:X}+0x{Page:X}: mapped=[] commands=[", gone[0]);
+        var unmap = gone[0].IndexOf($"UnmapToPrt:0x{prt + 8 * Page:X}+0x{8 * Page:X}", StringComparison.Ordinal);
+        var commit = gone[0].IndexOf($"AllocatePaForPrt:0x{prt:X}+0x{0x10 * Page:X}", StringComparison.Ordinal);
+        Assert.True(unmap >= 0 && unmap < commit, gone[0]);
+        Assert.EndsWith("pending=[]", gone[0]);
+        Assert.Contains($"mapped=[0x{prt:X}+0x{8 * Page:X}]", gone[1]);
+
+        Assert.Contains($"mapped=[0x{prt:X}+0x{Page:X}]", AmprExports.DescribeAmmFault(prt)[0]);
+        Assert.Empty(AmprExports.DescribeAmmFault(AreaStart - 1));
+        Assert.Empty(AmprExports.DescribeAmmFault(AmprExports.AmmMultimapAreaEnd));
+    }
+
+    // The thread that faults, or one the crash stopped, can hold the mapping lock: the report still ends, with the commands.
+    [AmmTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFaultReportEndsWhileTheMappingLockIsHeld(bool byThisThread)
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        amm.Give(0x40_0000, auto: true);
+        var page = AreaStart + 0x8C0_0000;
+        amm.Record(c => c.Map(page, Page, 0, CpuReadWrite));
+        amm.Submit();
+        var gate = typeof(AmprExports).GetField("_ammGate",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+
+        string[]? lines = null;
+        var report = new Thread(() =>
+        {
+            if (byThisThread) Monitor.Enter(gate);
+            try
+            {
+                lines = AmprExports.DescribeAmmFault(page);
+            }
+            finally
+            {
+                if (byThisThread) Monitor.Exit(gate);
+            }
+        });
+        if (!byThisThread) Monitor.Enter(gate);
+        try
+        {
+            report.Start();
+            Assert.True(report.Join(TimeSpan.FromSeconds(20)), "the report waits for the lock");
+        }
+        finally
+        {
+            if (!byThisThread) Monitor.Exit(gate);
+        }
+
+        Assert.Contains(" mapped=? unlocked=1 commands=[Map:", lines![0]);
+    }
+
+    // A command that was submitted and has not run is what tells a completion seen too early from a mapping that was lost.
+    [AmmFact]
+    public void AFaultReportNamesTheCommandsThatHaveNotRun()
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        using var reads = new ReadBuffers(amm, asyncReads: true);
+        amm.Give(0x40_0000, auto: true);
+        var page = AreaStart + 0x900_0000;
+        reads.Wait(reads.Label, 1)(amm.Context, amm.CommandBuffer);
+        amm.Record(c => c.Map(page, Page, 0, CpuReadWrite));
+        var map = reads.Track(amm.SubmitRaw(amm.Context));
+
+        Assert.True(SpinWait.SpinUntil(() => AmprExports.DescribeAmmFault(page)[0].Contains("(parked:", StringComparison.Ordinal), ReadBuffers.Timeout));
+        var line = AmprExports.DescribeAmmFault(page)[0];
+        Assert.Contains(" mapped=[] commands=[] ", line);
+        Assert.Contains($" pending=[map:0x{page:X}+0x{Page:X}#", line);
+        Assert.Contains($"(parked:0x{reads.Label:X})]", line);
+
+        amm.Write(reads.Label, 1);
+        Assert.True(map.Wait(ReadBuffers.Timeout));
+        Assert.EndsWith("pending=[]", AmprExports.DescribeAmmFault(page)[0]);
+    }
+
+    // The title may ignore the result: the log names the command that was not recorded.
+    [AmmFact]
+    public void ARefusedCommandIsReported()
+    {
+        using var amm = new AmmHarness(bindBuffer: false);
+        amm.RequireArea();
+
+        Assert.Equal(Eperm, amm.Record(c => c.AllocatePaForPrt(AreaStart + 0x940_0000, Page, 0, CpuReadWrite), allowFailure: true));
+
+        Assert.Contains($"ampr.amm command refused: buffer=0x{amm.CommandBuffer:X16} AllocatePaForPrt=0x{AreaStart + 0x940_0000:X}+0x{Page:X} result=0x{Eperm:X8}",
+            amm.Errors);
     }
 
     // Titles stream with a read that waits on a label or counter which the map of its pages writes, and submit the read
@@ -1551,6 +2005,48 @@ public sealed class AmprAmmTests
         Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT, read.ExecutionResult);
         Assert.Equal(0UL, amm.Read(reads.Status));
         Assert.False(amm.TryRead(prt, out _));
+    }
+
+    // The same with the first buffer submitted while the kernel queues had no place in the order: the switch may be set
+    // while the game runs, and what its queue is stopped on must be known all the same, or the unmap waits for ever for a
+    // read that is stuck behind it.
+    [AmmFact]
+    public void AnUnmapDoesNotWaitForAReadBehindABufferSubmittedWithoutTheOrder()
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        var before = LiveSwitches.AprMappingOrder.Value;
+        using var reads = new ReadBuffers(amm, asyncReads: true);
+        amm.Give(0x40_0000, auto: true);
+        var prt = AreaStart + 0x7C0_0000;
+        amm.Record(c => c.MapAsPrt(prt, 0x10 * Page));
+        amm.Record(c => c.AllocatePaForPrt(prt, 0x10 * Page, 0, CpuReadWrite));
+        amm.Submit();
+        var file = reads.File("behind.bin", [1, 2, 3, 4, 5, 6, 7, 8]);
+        const byte counter = 120;
+        var mark = (uint)AmprExports.ReadCounter(counter, 1) + 1;
+        reads.ReleaseOnDispose(() => reads.Submit(3, 0x7418, reads.WriteCounter(counter, mark)));
+        try
+        {
+            LiveSwitches.AprMappingOrder.SetNow(0);
+            reads.SubmitToKernel(0, 1, reads.WaitCounter(counter, mark));
+            LiveSwitches.AprMappingOrder.SetNow(1);
+            reads.SubmitToKernel(1, 1, reads.Read(file, prt, 8), reads.Write(reads.Status, 2));
+            amm.Record(c => c.UnmapToPrt(prt, 0x10 * Page));
+            amm.Record(c => c.AllocatePaForPrt(prt, 0x10 * Page, 0, CpuReadWrite));
+            amm.Record(c => c.Counter(counter, mark));
+            var unmap = reads.Track(amm.SubmitRaw(amm.Context));
+
+            Assert.True(unmap.Wait(ReadBuffers.Timeout), "the unmap waited for a read that is stuck behind it");
+            Assert.Equal(0, unmap.ExecutionResult);
+            Assert.True(SpinWait.SpinUntil(() => amm.Read(reads.Status) == 2, ReadBuffers.Timeout), "the read never ran");
+            Assert.Equal(0x0807060504030201UL, amm.Read(prt));
+        }
+        finally
+        {
+            LiveSwitches.AprMappingOrder.SetNow(before);
+        }
     }
 
     // An unmap that waits on a counter which the read of its pages writes, submitted before the read: the read does not
@@ -2206,6 +2702,7 @@ public sealed class AmprAmmTests
         amm.Submit();
         var file = reads.File("floor.bin", [1, 2, 3, 4, 5, 6, 7, 8]);
         var read = reads.Submit(0, 0x7429, reads.Wait(reads.Label, 1), reads.Read(file, prt, 8), reads.Write(reads.Status, 2));
+        var passes = AmprExports.AmprWarningTotals.OrderFloor;
         var started = Stopwatch.GetTimestamp();
         amm.Record(c => c.UnmapToPrt(prt, 0x10 * Page));
         var unmap = reads.Track(amm.SubmitRaw(amm.Context));
@@ -2217,6 +2714,59 @@ public sealed class AmprAmmTests
         amm.Write(reads.Label, 1);
         Assert.True(read.Wait(ReadBuffers.Timeout));
         Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT, read.ExecutionResult);
+
+        // The passage is counted, and the line of the read that failed names the buffer the unmap went past: its own.
+        Assert.Equal(passes + 1, AmprExports.AmprWarningTotals.OrderFloor);
+        var passed = System.Text.RegularExpressions.Regex.Match(amm.Errors, @"ampr\.order_floor .* past #(\d+) count=");
+        Assert.True(passed.Success, amm.Errors);
+        Assert.Matches($@"command failed: .* submitted=\d+ms#{passed.Groups[1].Value} .*UnmapToPrt:\S+#\d+>{passed.Groups[1].Value}\b", amm.Errors);
+    }
+
+    // SHARPEMU_LOG_AMM=1: a line for each command as it runs and for each range released before its commands, up to a limit.
+    [AmmFact]
+    public void TheCommandLogHasALineForEachCommandUntilItsLimit()
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+        var limit = AmprExports.AmmTraceLimit;
+        AmprExports.TraceAmm = true;
+        try
+        {
+            amm.Give(0x40_0000, auto: true);
+            var prt = AreaStart + 0xD00_0000;
+            amm.Record(c => c.MapAsPrt(prt, 0x10 * Page));
+            amm.Record(c => c.AllocatePaForPrt(prt, 4 * Page, 0, CpuReadWrite));
+            amm.Submit();
+            amm.Record(c => c.UnmapToPrt(prt, 4 * Page));
+            amm.Record(c => c.AllocatePaForPrt(prt + 4 * Page, 4 * Page, 0, CpuReadWrite));
+            amm.Submit();
+            amm.Record(c => c.UnmapToPrt(prt + 0x10 * Page, Page));
+            amm.Submit(Einval);
+            var lines = amm.Errors.Split(Environment.NewLine).Where(line => line.StartsWith("[AMM]", StringComparison.Ordinal)).ToArray();
+            Assert.Collection(lines,
+                line => Assert.Matches($@"MapAsPrt 0x{prt:X}\+0x{0x10 * Page:X} result=0x0 buffer=#\d+ record=0 let_past=0$", line),
+                line => Assert.Matches($@"AllocatePaForPrt 0x{prt:X}\+0x{4 * Page:X} result=0x0 buffer=#\d+ record=1 let_past=0$", line),
+                line => Assert.Matches($@"released ahead 0x{prt:X}\+0x{4 * Page:X} buffer=#\d+ let_past=0$", line),
+                line => Assert.Matches($@"UnmapToPrt 0x{prt:X}\+0x{4 * Page:X} result=0x0 buffer=#\d+ record=0 let_past=0$", line),
+                line => Assert.Matches($@"AllocatePaForPrt 0x{prt + 4 * Page:X}\+0x{4 * Page:X} result=0x0 buffer=#\d+ record=1 let_past=0$", line),
+                line => Assert.Matches($@"UnmapToPrt 0x{prt + 0x10 * Page:X}\+0x{Page:X} result=0x{Einval:X} buffer=#\d+ record=0 let_past=0$", line));
+
+            AmprExports.AmmTraceLimit = (lines.Length + 1, limit.Bytes);
+            for (var i = 0; i < 3; i++)
+            {
+                amm.Record(c => c.MapAsPrt(prt, 0x10 * Page));
+                amm.Submit();
+            }
+
+            var limited = amm.Errors.Split(Environment.NewLine).Where(line => line.StartsWith("[AMM]", StringComparison.Ordinal)).ToArray();
+            Assert.Equal(lines.Length + 2, limited.Length);
+            Assert.Contains($"stops here after {lines.Length + 1} lines", limited[^1], StringComparison.Ordinal);
+        }
+        finally
+        {
+            AmprExports.TraceAmm = false;
+            AmprExports.AmmTraceLimit = limit;
+        }
     }
 
     // A read in flight longer than the floor is work that goes on: an unmap of its pages waits for it however long it takes.
@@ -2390,6 +2940,16 @@ public sealed class AmprAmmTests
             Assert.Equal(0, KernelAprCompatExports.KernelAprSubmitCommandBufferAndGetResult(context));
             Assert.True(context.TryReadUInt32(id, out var submission));
             lock (_submissions) _resultSubmissions.Add(submission);
+        }
+
+        // Through the kernel entry that returns no id: nothing can wait for the buffer.
+        public void SubmitToKernel(uint slot, uint priority, params Action<CpuContext, ulong>[] commands)
+        {
+            var context = ContextFor(slot);
+            var buffer = Build(context, slot, commands);
+            context[CpuRegister.Rdi] = buffer;
+            context[CpuRegister.Rsi] = priority;
+            Assert.Equal(0, KernelAprCompatExports.KernelAprSubmitCommandBuffer(context));
         }
 
         private CpuContext ContextFor(uint slot)

@@ -323,6 +323,7 @@ internal static partial class MetalV2Presenter
             MetalTranslationCache.Start(_device);
             // Before the prewarm, whose libraries it may already hold.
             MetalBinaryArchive.Start(_device);
+            ManagedHeapRelief.Shared.Start();
             MetalShaderPrewarm.Start(_device);
             if (HostMainThread.IsAvailable)
             {
@@ -1320,13 +1321,13 @@ internal static partial class MetalV2Presenter
         try
         {
             nint compileError = 0;
-            vertexLibrary = MetalNative.Send(
+            vertexLibrary = MetalCompilerService.Send(
                 device,
                 MetalNative.Selector("newLibraryWithSource:options:error:"),
                 MetalNative.NsString(MslFixedShaders.CreateFullscreenVertex(1)),
                 options,
                 ref compileError);
-            fragmentLibrary = MetalNative.Send(
+            fragmentLibrary = MetalCompilerService.Send(
                 device,
                 MetalNative.Selector("newLibraryWithSource:options:error:"),
                 MetalNative.NsString(fragmentSource ?? MslFixedShaders.CreatePresentFragment()),
@@ -1369,7 +1370,7 @@ internal static partial class MetalV2Presenter
             }
 
             nint pipelineError = 0;
-            pipeline = MetalNative.Send(
+            pipeline = MetalCompilerService.Send(
                 device,
                 MetalNative.Selector("newRenderPipelineStateWithDescriptor:error:"),
                 descriptor,

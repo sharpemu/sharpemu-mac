@@ -15,6 +15,9 @@ public static partial class Gen5MslTranslator
     /// </summary>
     internal const int FormatFetchConstantSiteLimit = 64;
 
+    /// <summary>The default <see cref="Gen5MslCodegenOptions.BufferWordConstantInstructionLimit"/>.</summary>
+    internal const int BufferWordConstantInstructionLimit = 2048;
+
     private sealed partial class CompilationContext
     {
         // The buffer-word function constants the program reads (PortableBufferWord.ConstantsEnabled):
@@ -22,7 +25,13 @@ public static partial class Gen5MslTranslator
         private readonly SortedDictionary<uint, uint> _bufferWordConstants = new();
         private bool _usesFormatFetchConstant;
 
-        private bool BufferWordConstantsEnabled => _options.BufferWordConstants ?? PortableBufferWord.ConstantsEnabled;
+        // Not in a program past the instruction limit: with undefined constants its function is optimized a second time
+        // before its first dispatch, every set of values costs another compile of the whole program, and what the values
+        // fold away there is a few percent of it (Gen5MslCodegenOptions.BufferWordConstantInstructionLimit).
+        private bool BufferWordConstantsEnabled =>
+            (_options.BufferWordConstants ?? PortableBufferWord.ConstantsEnabled) &&
+            (_options.BufferWordConstantInstructionLimit == 0 ||
+                _request.Program.Instructions.Count <= _options.BufferWordConstantInstructionLimit);
 
         // A portable buffer's run-time word: the function constant when the function was made
         // with a value for it, the shader data otherwise. Declares the constant.

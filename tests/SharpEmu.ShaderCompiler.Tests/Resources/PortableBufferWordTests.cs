@@ -20,8 +20,35 @@ public sealed class PortableBufferWordTests
         uint[] descriptor = [0x1000, 0xC0000000 | (stride << 16), 1, (22u << 12) | swizzle | (1u << 23)];
         var packed = PortableBufferWord.Pack(descriptor);
         Assert.Equal(2, PortableBufferWord.DwordCount);
-        Assert.Equal(stride, packed.Stride);
+        Assert.Equal(stride, packed.PackedStride & PortableBufferWord.StrideMask);
         Assert.Equal(descriptor[3], packed.DescriptorWord3);
+    }
+
+    // SWIZZLE_ENABLE counts only for a nonzero stride, and INDEX_STRIDE only for a swizzled buffer.
+    [Theory]
+    [InlineData(false, 16u, 2u, false, 16u)]
+    [InlineData(false, 16u, 2u, true, 16u | (1u << 20))]
+    [InlineData(true, 16u, 2u, false, 16u | (1u << 14) | (2u << 16))]
+    [InlineData(true, 16u, 0u, true, 16u | (1u << 14) | (1u << 20))]
+    [InlineData(true, 0u, 3u, true, 1u << 20)]
+    [InlineData(true, 0u, 3u, false, 0u)]
+    public void ThePackedStrideHoldsWhatPlacesTheRecords(bool swizzle, uint stride, uint indexStride, bool addThreadId, uint packed)
+    {
+        uint[] descriptor = [0x1000, (swizzle ? 1u << 31 : 0) | (stride << 16), 1, (indexStride << 21) | (addThreadId ? 1u << 23 : 0)];
+        Assert.Equal(packed, PortableBufferWord.Pack(descriptor).PackedStride);
+        Assert.NotEqual(PortableBufferWord.RuntimeFlags, packed);
+    }
+
+    // With the flags read at run time nothing of the V#'s placement is left in the specialization.
+    [Fact]
+    public void ABufferWhoseFlagsAreReadAtRunTimeKeepsNoneOfThem()
+    {
+        var raw = new BufferResource { Read = true };
+        var plain = PortableBufferWord.Normalize(new BufferSpecialization(48, 0, 0xFAC), raw, runtimeFlags: true);
+        Assert.Equal(PortableBufferWord.RuntimeFlags, plain.PackedStride);
+        Assert.Equal(plain, PortableBufferWord.Normalize(new BufferSpecialization(0x11C000 | 48, 0, 0xFAC), raw, runtimeFlags: true));
+        // A recorded specialization is normalized again when it is applied.
+        Assert.Equal(plain, PortableBufferWord.Normalize(plain, raw));
     }
 
     [Fact]

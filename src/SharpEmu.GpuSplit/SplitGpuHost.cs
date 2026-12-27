@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
 using SharpEmu.GpuRemote;
@@ -316,6 +317,20 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             {
                 var snapshot = SplitConvert.ShaderSnapshotFromWire(payload, out var code);
                 AgcBackendServices.MirrorShaderSnapshot(code, snapshot);
+                break;
+            }
+
+            case GpuRemoteMessage.CreatedShader:
+            {
+                var message = GpuSplitWire.Read<CreatedShaderMessage>(payload);
+                var header = payload[Unsafe.SizeOf<CreatedShaderMessage>()..];
+                if (header.Length != message.HeaderLength)
+                {
+                    throw new InvalidDataException(
+                        $"A CreatedShader record of {payload.Length} bytes says a header of {message.HeaderLength} bytes follows.");
+                }
+
+                AgcBackendServices.MirrorCreatedShader(_space!, message.CodeAddress, message.HeaderAddress, header.ToArray(), message.Thread);
                 break;
             }
 
@@ -828,16 +843,27 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
                 case GpuRemoteSyncOpcode.SpanUnregister:
                 {
                     var call = GpuSplitWire.Read<SpanRequest>(request);
-                    var memory = _memory!;
-                    // Inside a bracket the worker is parked in it: the unregistration runs there, as it
-                    // runs on the worker in one process.
-                    if (call.BracketId == 0 || !_brackets.TryGetValue(call.BracketId, out var bracket) ||
-                        !bracket.TryRun(() => memory.Unregister(call.Address, call.Size), BracketWorkWait))
+                    Unregister([new GuestSpan(call.Address, call.Size)], call.BracketId);
+                    return 0;
+                }
+
+                case GpuRemoteSyncOpcode.SpanUnregisterList:
+                {
+                    var call = GpuSplitWire.Read<SpanListRequest>(request);
+                    var ranges = MemoryMarshal.Cast<byte, SpanListRange>(request[Unsafe.SizeOf<SpanListRequest>()..]);
+                    if (call.Count == 0 || call.Count > (uint)ranges.Length)
                     {
-                        memory.Unregister(call.Address, call.Size);
+                        status = GpuSplitStatus.Failed;
+                        return 0;
                     }
 
-                    _ = WaitApplied(LastRequested);
+                    var spans = new GuestSpan[call.Count];
+                    for (var index = 0; index < spans.Length; index++)
+                    {
+                        spans[index] = new GuestSpan(ranges[index].Address, ranges[index].Size);
+                    }
+
+                    Unregister(spans, call.BracketId);
                     return 0;
                 }
 
@@ -888,6 +914,20 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
         }
 
         Interlocked.Increment(ref _residencyChanges);
+    }
+
+    // Inside a bracket the worker is parked in it: the unregistration runs there, as it runs on the worker in one process.
+    // The guest unmaps the ranges once this answers, with every protection asked for them landed.
+    private void Unregister(GuestSpan[] ranges, ulong bracketId)
+    {
+        var memory = _memory!;
+        if (bracketId == 0 || !_brackets.TryGetValue(bracketId, out var bracket) ||
+            !bracket.TryRun(() => memory.Unregister(ranges), BracketWorkWait))
+        {
+            memory.Unregister(ranges);
+        }
+
+        _ = WaitApplied(LastRequested);
     }
 
     private readonly Dictionary<int, (ulong Address, ulong Size)> _lazyRanges = [];

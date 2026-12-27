@@ -90,14 +90,13 @@ internal sealed class CompiledDeviceAddressRanges
 
     internal static FunctionBuffer[]? FunctionBuffers(ShaderResourcePlan plan)
     {
-        var accesses = plan.Graph.Program.FunctionBufferAccesses;
-        if (accesses.Count == 0) return null;
+        if (plan.Graph.Program.FunctionBufferAccesses.Count == 0) return null;
         var functions = new List<FunctionBuffer>();
         foreach (var memory in plan.Memory.Entries)
         {
-            if (!memory.DeviceDescriptor || !accesses.Contains(memory.Pc)) continue;
+            if (!plan.IsFunctionBuffer(memory)) continue;
             if (!plan.Memory.TryGetIndex(memory.Pc, memory.ComponentIndex, out var memoryIndex) ||
-                plan.Accesses[memoryIndex]?.Handle is not { Kind: ScalarValueKind.BufferHandle, Operands.Length: 4 } handle)
+                plan.RuntimeAccess(memoryIndex)?.Handle is not { Kind: ScalarValueKind.BufferHandle, Operands.Length: 4 } handle)
             {
                 functions.Add(new(null, false));
                 break;
@@ -648,7 +647,7 @@ internal sealed class CompiledDeviceAddressRanges
                 Expression.Assign(_known, Expression.Field(_state, nameof(State.Known))),
                 Expression.Switch(typeof(void), _root, Fail(), null, cases),
                 Expression.Label(_return, Expression.Constant(false)));
-            return Expression.Lambda<Func<State, int, bool>>(body, _state, _root).Compile();
+            return GeneratedMethodMemory.CompileAndRelease(Expression.Lambda<Func<State, int, bool>>(body, _state, _root).Compile());
         }
 
         internal Func<State, int, bool> CompilePartitioned(List<(int Root, ScalarValue Value)> roots, out int partitions)

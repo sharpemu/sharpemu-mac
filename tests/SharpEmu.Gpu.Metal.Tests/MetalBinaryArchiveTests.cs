@@ -917,6 +917,26 @@ public sealed class MetalBinaryArchiveTests(ITestOutputHelper output) : IDisposa
         MetalNative.SendVoid(library, MetalNative.Selector("release"));
     }
 
+    // Loaded, a guess of this session is a file the archive keeps, and whoever stored it has counted it already.
+    [Fact]
+    public void AStoredLibraryTheGameLoadedIsCountedOnce()
+    {
+        if (!RequireDevice()) return;
+        var key = MetalBinaryArchive.LibraryKey(PixelSource, usesPerVertexInputs: false);
+        using var archive = MetalBinaryArchive.Open(_root, Device.Value, "translator-a", Budget);
+        Assert.True(archive.WaitLoaded(TimeSpan.FromSeconds(10)));
+        var bytes = Store(archive, PixelSource, "gen5_ps", Gen5MslStage.Pixel, key);
+        Assert.True(bytes > 0);
+        Assert.Equal(0, archive.KeptDiskBytes([]));
+
+        var library = archive.TryLoadLibrary(key);
+        Assert.NotEqual(0, library);
+        MetalNative.SendVoid(library, MetalNative.Selector("release"));
+        Assert.Equal(1, archive.StoredUsed);
+        Assert.Equal(bytes, archive.KeptDiskBytes([]));
+        Assert.Equal(0, archive.KeptDiskBytes([key]));
+    }
+
     // A library compiled from MSL that no pipeline is made from (a prewarm's, or a module the
     // game creates and never draws) is stored from its source once noted, after the delay a
     // pipeline has to store it first, and the next start loads it instead of compiling it.
@@ -946,6 +966,75 @@ public sealed class MetalBinaryArchiveTests(ITestOutputHelper output) : IDisposa
             var function = Function(library, "gen5_ps");
             MetalNative.SendVoid(function, MetalNative.Selector("release"));
             MetalNative.SendVoid(library, MetalNative.Selector("release"));
+        }
+        finally
+        {
+            MetalUnstoredLibraries.Delay = delay;
+        }
+    }
+
+    // A large source that waits for the driver held up all the others behind it, and every one kept its text meanwhile.
+    [Fact]
+    public void WhatWaitsToBeStoredTakesNoMemoryAndASmallOneDoesNotWaitForALargeOne()
+    {
+        if (!RequireDevice()) return;
+        var filler = string.Concat(Enumerable.Range(0, MetalCompileScheduler.HeavySourceLength / 16).Select(static line => $"// line {line,8}\n"));
+        var large = PixelSource + "\n" + filler;
+        Assert.True(large.Length >= MetalCompileScheduler.HeavySourceLength);
+        var largeKey = MetalBinaryArchive.LibraryKey(large, usesPerVertexInputs: false);
+        var smallKey = MetalBinaryArchive.LibraryKey(PixelSource, usesPerVertexInputs: false);
+        var delay = MetalUnstoredLibraries.Delay;
+        MetalUnstoredLibraries.Delay = TimeSpan.FromHours(1);
+        try
+        {
+            using var archive = MetalBinaryArchive.Open(_root, Device.Value, "translator-a", Budget);
+            var guess = MetalCompileScheduler.Shared.EnterGuess(MetalCompileScheduler.HeavySourceLength, static () => false);
+            Task<int> drain;
+            try
+            {
+                MetalUnstoredLibraries.Note(archive, Device.Value, largeKey, large, usesPerVertexInputs: false);
+                MetalUnstoredLibraries.Note(archive, Device.Value, smallKey, PixelSource, usesPerVertexInputs: false);
+                Assert.True(MetalUnstoredLibraries.IsWaiting(largeKey) && MetalUnstoredLibraries.IsWaiting(smallKey));
+                Assert.Equal(0, MetalUnstoredLibraries.Waiting.Bytes);
+
+                drain = Task.Factory.StartNew(static () => MetalUnstoredLibraries.Drain(TimeSpan.Zero), TaskCreationOptions.LongRunning);
+                Assert.True(SpinWait.SpinUntil(() => archive.IsStored(smallKey), TimeSpan.FromSeconds(30)));
+                Assert.False(archive.IsStored(largeKey));
+                Assert.False(drain.IsCompleted);
+            }
+            finally
+            {
+                guess.Dispose();
+            }
+
+            Assert.True(drain.Wait(TimeSpan.FromSeconds(60)));
+            Assert.True(archive.IsStored(largeKey));
+            Assert.False(MetalUnstoredLibraries.IsWaiting(largeKey) || MetalUnstoredLibraries.IsWaiting(smallKey));
+        }
+        finally
+        {
+            MetalUnstoredLibraries.Delay = delay;
+        }
+    }
+
+    [Fact]
+    public void ALibraryAPipelineStoredIsLetGoBeforeItIsDue()
+    {
+        if (!RequireDevice()) return;
+        var key = MetalBinaryArchive.LibraryKey(PixelSource, usesPerVertexInputs: false);
+        var delay = MetalUnstoredLibraries.Delay;
+        MetalUnstoredLibraries.Delay = TimeSpan.FromHours(1);
+        try
+        {
+            using var archive = MetalBinaryArchive.Open(_root, Device.Value, "translator-a", Budget);
+            MetalUnstoredLibraries.Note(archive, Device.Value, key, PixelSource, usesPerVertexInputs: false);
+            MetalUnstoredLibraries.Drain(TimeSpan.FromHours(1));
+            Assert.True(MetalUnstoredLibraries.IsWaiting(key));
+
+            Assert.True(Store(archive, PixelSource, "gen5_ps", Gen5MslStage.Pixel, key) > 0);
+            // What the thread asks for while the guest is held.
+            Assert.Equal(0, MetalUnstoredLibraries.Drain(TimeSpan.MaxValue));
+            Assert.False(MetalUnstoredLibraries.IsWaiting(key));
         }
         finally
         {

@@ -89,7 +89,7 @@ public static partial class Gen5MslTranslator
                     }
 
                     var mask = Temp("uint", "sharpemu_ballot(exec)");
-                    var firstLane = Temp("uint", $"{mask} == 0u ? 0u : (uint)ctz({mask})");
+                    var firstLane = Temp("uint", FirstSetLane(mask));
                     StoreScalar(
                         instruction.Destinations[0].Value,
                         Temp("uint", ShuffleLane(value, firstLane)));
@@ -530,7 +530,7 @@ public static partial class Gen5MslTranslator
                 "VBfrevB32" => $"reverse_bits({RawSource(instruction, 0)})",
                 "VBcntU32B32" => $"(popcount({RawSource(instruction, 0)}) + ({RawSource(instruction, 1)}))",
                 "VFfblB32" =>
-                    $"(({RawSource(instruction, 0)}) == 0u ? 0xFFFFFFFFu : (uint)ctz({RawSource(instruction, 0)}))",
+                    Pick($"({RawSource(instruction, 0)}) == 0u", "0xFFFFFFFFu", $"(uint)ctz({RawSource(instruction, 0)})"),
                 "VFfbhU32" => EmitFindFirstBitHigh(instruction, signed: false),
                 "VFfbhI32" => EmitFindFirstBitHigh(instruction, signed: true),
 
@@ -815,12 +815,12 @@ public static partial class Gen5MslTranslator
 
         // D.u = (unsigned)S0.f: out-of-range values (infinity included) saturate and NaN
         // is 0 (ISA 12.8, V_CVT_U32_F32). A bare MSL float-to-uint cast is undefined there.
-        private static string SaturatedFloatToUint(string x) =>
-            $"({x} >= 4294967296.0f ? 0xFFFFFFFFu : (uint)clamp(isnan({x}) ? 0.0f : {x}, 0.0f, 4294967040.0f))";
+        private string SaturatedFloatToUint(string x) =>
+            Pick($"{x} >= 4294967296.0f", "0xFFFFFFFFu", $"(uint)clamp({Number(x)}, 0.0f, 4294967040.0f)");
 
         // V_CVT_I32_F32 and the rounding variants: saturate to INT_MIN..INT_MAX, NaN is 0.
         private string SaturatedFloatToInt(string x) =>
-            AsUInt($"({x} >= 2147483648.0f ? 2147483647 : (int)clamp(isnan({x}) ? 0.0f : {x}, -2147483648.0f, 2147483520.0f))");
+            AsUInt(Pick($"{x} >= 2147483648.0f", "2147483647", $"(int)clamp({Number(x)}, -2147483648.0f, 2147483520.0f)"));
 
         // ISA 12.12: D.i = (S0.i >> S1[4:0]) & ((1 << S2[4:0]) - 1), the field sign-extended
         // from its top bit; a zero width gives 0 and offset + width may pass 32.
@@ -1179,7 +1179,7 @@ public static partial class Gen5MslTranslator
             {
                 // V_FFBH_U32 counts from bit 31, so 31 - findMSB is just the
                 // leading-zero count; a zero source has no set bit and reports ~0.
-                return $"({source} == 0u ? 0xFFFFFFFFu : (uint)clz({source}))";
+                return Pick($"{source} == 0u", "0xFFFFFFFFu", $"(uint)clz({source})");
             }
 
             // V_FFBH_I32 looks for the first bit that differs from the sign, which
@@ -1188,7 +1188,7 @@ public static partial class Gen5MslTranslator
             var magnitude = Temp(
                 "uint",
                 $"(({source} & 0x80000000u) != 0u) ? ~{source} : {source}");
-            return $"({magnitude} == 0u ? 0xFFFFFFFFu : (uint)clz({magnitude}))";
+            return Pick($"{magnitude} == 0u", "0xFFFFFFFFu", $"(uint)clz({magnitude})");
         }
 
         // ---- VOP3P: packed and mixed 16-bit math ----
@@ -2482,13 +2482,13 @@ public static partial class Gen5MslTranslator
                     return true;
                 }
                 case "SFF0I32B32":
-                    StoreScalar(destination, Temp("uint", $"{left} == 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint)ctz(~{left})"));
+                    StoreScalar(destination, Temp("uint", Pick($"{left} == 0xFFFFFFFFu", "0xFFFFFFFFu", $"(uint)ctz(~{left})")));
                     return true;
                 case "SFlbitI32":
                 {
                     // The first bit below the sign that differs from it; -1 for 0 and -1.
                     var magnitude = Temp("uint", $"(({left} & 0x80000000u) != 0u) ? ~{left} : {left}");
-                    StoreScalar(destination, Temp("uint", $"{magnitude} == 0u ? 0xFFFFFFFFu : (uint)clz({magnitude})"));
+                    StoreScalar(destination, Temp("uint", Pick($"{magnitude} == 0u", "0xFFFFFFFFu", $"(uint)clz({magnitude})")));
                     return true;
                 }
                 case "SSextI32I8":
@@ -2502,7 +2502,7 @@ public static partial class Gen5MslTranslator
                 {
                     var result = Temp(
                         "uint",
-                        $"{left} == 0u ? 0xFFFFFFFFu : (uint){(instruction.Opcode == "SFlbitI32B32" ? "clz" : "ctz")}({left})");
+                        Pick($"{left} == 0u", "0xFFFFFFFFu", $"(uint){(instruction.Opcode == "SFlbitI32B32" ? "clz" : "ctz")}({left})"));
                     StoreScalar(destination, result);
                     return true;
                 }
@@ -3149,7 +3149,7 @@ public static partial class Gen5MslTranslator
                 // -0 by then). The flushed operand's sign picks the ISA's NaN without testing the
                 // result and the operand for NaN; a NaN operand still passes through the function.
                 var flushed = Temp("float", $"sharpemu_flush_f32_denorm({operand})");
-                return FloatResult(instruction, $"({flushed} < 0.0f ? as_type<float>(0xFFC00000u) : {function}({flushed}))");
+                return FloatResult(instruction, Pick($"{flushed} < 0.0f", "as_type<float>(0xFFC00000u)", $"{function}({flushed})"));
             }
 
             if (cycle is not null)
@@ -3167,7 +3167,7 @@ public static partial class Gen5MslTranslator
         private string EmitFractF32(Gen5ShaderInstruction instruction)
         {
             var operand = Temp("float", F(instruction, 0));
-            return FloatResult(instruction, $"(isinf({operand}) ? as_type<float>(0xFFC00000u) : fract({operand}))");
+            return FloatResult(instruction, Pick($"isinf({operand})", "as_type<float>(0xFFC00000u)", $"fract({operand})"));
         }
 
         /// <summary>V_FRACT_F16: S0 + -floor(S0) rounded once to f16 (upstream EmitFraction(half: true)). The
@@ -3177,7 +3177,7 @@ public static partial class Gen5MslTranslator
         private string EmitFractF16(Gen5ShaderInstruction instruction)
         {
             var operand = Temp("float", F16(instruction, 0));
-            var fraction = Temp("float", $"(isinf({operand}) ? as_type<float>(0xFFC00000u) : fract({operand}))");
+            var fraction = Temp("float", Pick($"isinf({operand})", "as_type<float>(0xFFC00000u)", $"fract({operand})"));
             return $"({fraction} >= 0.999755859375f ? 0.99951171875f : {fraction})";
         }
 
@@ -3333,6 +3333,11 @@ public static partial class Gen5MslTranslator
 
                 var a = Temp("uint", left!);
                 var b = Temp("uint", right!);
+                if (_options.BranchlessValues)
+                {
+                    return $"sharpemu_{(max ? "fmax" : "fmin")}_f32({a}, {b})";
+                }
+
                 var fa = AsFloat(a);
                 var fb = AsFloat(b);
                 return $"(isnan({fa}) ? {b} : ({fa} == {fb} ? ({a} {(max ? "&" : "|")} {b}) : as_type<uint>({(max ? "fmax" : "fmin")}({fa}, {fb}))))";

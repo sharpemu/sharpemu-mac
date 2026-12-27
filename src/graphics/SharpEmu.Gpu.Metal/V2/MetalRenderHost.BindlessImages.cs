@@ -974,7 +974,19 @@ internal sealed partial class MetalRenderHost
             }
 
             device.DeclaredEncoder = _encoderEpoch;
-            var declared = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(device.Declared);
+            var begun = System.Diagnostics.Stopwatch.GetTimestamp();
+            ReadOnlySpan<nint> declared = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(device.Declared);
+            if (ReferenceEquals(device, _heapTextures))
+            {
+                if (HeapOrderedByFence(graphics))
+                {
+                    HeapEncodersFenced++;
+                    declared = _heapSparseDeclared.Count == 0 ? [] : _heapSparseDeclared.ToArray();
+                }
+
+                HeapTexturesNamed += declared.Length;
+            }
+
             if (declared.Length == 0)
             {
                 continue;
@@ -993,6 +1005,8 @@ internal sealed partial class MetalRenderHost
                         encoder, SelUseResourcesUsage, textures, (nuint)declared.Length, Mtl.ResourceUsageRead);
                 }
             }
+
+            HeapDeclareTicks += ReferenceEquals(device, _heapTextures) ? System.Diagnostics.Stopwatch.GetTimestamp() - begun : 0;
         }
     }
 

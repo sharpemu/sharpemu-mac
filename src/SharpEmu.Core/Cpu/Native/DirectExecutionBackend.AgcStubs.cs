@@ -18,7 +18,7 @@ public sealed unsafe partial class DirectExecutionBackend
 	internal static bool IsAgcStubImport(string nid) =>
 		AgcExports.TryGetPacketStubSpec(nid, out _) || AgcExports.TryGetVariablePacketStub(nid, out _) ||
 		AgcExports.TryGetRegIndirectPatchStub(nid, out _) || AgcExports.TryGetPayloadAddressStub(nid) ||
-		AgcExports.TryGetPrimStateStub(nid);
+		AgcExports.TryGetPrimStateStub(nid) || AgcExports.TryGetReleaseMemStub(nid);
 
 	internal static bool IsAgcStubAllowed(string nid, bool packetStubsEnabled, bool patchStubsEnabled, IModuleManager exports)
 	{
@@ -32,7 +32,7 @@ public sealed unsafe partial class DirectExecutionBackend
 			return patchStubsEnabled && exports.TryGetExport(nid, out _);
 		}
 
-		if (AgcExports.TryGetPayloadAddressStub(nid) || AgcExports.TryGetPrimStateStub(nid))
+		if (AgcExports.TryGetPayloadAddressStub(nid) || AgcExports.TryGetPrimStateStub(nid) || AgcExports.TryGetReleaseMemStub(nid))
 		{
 			return exports.TryGetExport(nid, out _);
 		}
@@ -45,6 +45,8 @@ public sealed unsafe partial class DirectExecutionBackend
 			? EmitGuestAgcPayloadAddressStub(fallbackTrampoline)
 			: AgcExports.TryGetPrimStateStub(nid)
 			? EmitGuestAgcPrimStateStub(fallbackTrampoline)
+			: AgcExports.TryGetReleaseMemStub(nid)
+			? EmitGuestAgcReleaseMemStub(fallbackTrampoline, writerRecord)
 			: AgcExports.TryGetRegIndirectPatchStub(nid, out var patchSpec)
 			? EmitGuestAgcRegIndirectPatchStub(patchSpec, fallbackTrampoline)
 			: AgcExports.TryGetVariablePacketStub(nid, out var variableKind)

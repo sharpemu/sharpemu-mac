@@ -131,6 +131,18 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
         return new Scope(this, compile);
     }
 
+    /// <summary>How long the waits in progress now have lasted; zero while there is none.</summary>
+    public TimeSpan WaitingFor
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _active == 0 ? TimeSpan.Zero : Stopwatch.GetElapsedTime(_joinedStart);
+            }
+        }
+    }
+
     // Whether the host holds frames, or did within the grace. A stall can be many short waits, with moments between them in
     // which none is active; one look at such a moment must not take the stall for over. The other process's waits count as
     // this one's. A wait for another GPU thread (BeginWorkerWait) holds frames too, so a caller must not take the answer

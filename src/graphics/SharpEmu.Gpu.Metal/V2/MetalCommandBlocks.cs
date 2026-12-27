@@ -3,6 +3,7 @@
 
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Numerics;
 
 namespace SharpEmu.Gpu.Metal.V2;
 
@@ -19,16 +20,30 @@ namespace SharpEmu.Gpu.Metal.V2;
 // as a write over command memory (MetalGpuWriteRanges, Record.Apart); everywhere else it counts as before.
 //
 // The first answer that leaves such a write out keeps a copy of the block, taken before the answer is given, and the block is
-// compared with it once the write has completed. Equal where anyone was answered: the bytes read since were the ones they would
-// have waited for. Different there, and no other recorded write says why: what was recorded in between may have used old words.
-// It is reported, and the programs that may have done it are waited for from then on. A difference in the rest of the block
-// changed nothing anyone read (the guest may still write behind the commands it has submitted); it only is no proof. A difference that may also be the guest's own, because the
-// submission has completed by the time of the comparison, takes the trust away until it is proven again. (The packets of a submission are read from the copy made
-// when it was submitted without asking any of this.)
+// compared with it once the write has completed. Only a read that would have waited is answered so (MetalHostRead). Equal where anyone was answered: the bytes read since were the ones they would
+// have waited for. Different in a word somebody was answered about by itself, and no other recorded write says why: what was
+// recorded in between may have used old words. It is reported, and the programs that may have done it are waited for from then on.
+//
+// Most answers are for a whole line or page, of which a few words are read. A guest writes its next command buffer right behind
+// the one the stream is in, often into the same line, so a difference there says neither that a word that was read changed nor
+// that a program changed it. It is reported too, and takes the trust away until the program is proven again, by twice the waits
+// each time. (An open-world title: refusing for good on the first of them, after ten minutes of play, cost a wait of 11 ms in
+// every later frame.) So does a difference that may be the guest's own because the submission has completed by the time of the
+// comparison. A difference in the rest of the block changed nothing anyone read; it only is no proof.
+// (The packets of a submission are read from the copy made when it was submitted without asking any of this.)
 //
 // The packets of a submission's own buffer and of the ones it calls name the blocks, for as long as the submission runs:
 // afterwards the guest may use the memory for anything. Blocks are entered by the thread that walks the stream and left on the
 // worker, behind the last work of the submission. Any thread may ask.
+//
+// A second one of these stands for the memory programs read their constants from, elsewhere in the arena, with proofs and
+// refusals of its own (MetalRenderHost.ConstantBlocks.cs). There the worker enters a block, and what was not compared page by
+// page is not left out (ComparedBlocksOnly).
+//
+// All programs that bind the arena are suspects of a difference there, in every frame the same ones, and one of them made it or
+// the guest did. Refusing them all for good for it would end this for the rest of the run at the first scene change. So the
+// proofs of each start again and it needs twice as many, and so does the page. For good is refused who was the only suspect, and
+// who was one MaxStrikes times: a program that does make constants is one every time.
 internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 {
     // Constants and tables lie in the naturally aligned block their packets are in (MetalRenderHost.ConstantReads.cs).
@@ -40,7 +55,22 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     private const int MaxWatched = 128;
     private const int MaxOtherWrites = 1024;
     private const int MaxReports = 32;
+    private const int MaxProofsNeeded = 1 << 20;
+
+    /// <summary>The comparisons with a changed word somebody had read that a program may be a suspect of (ComparedBlocksOnly).</summary>
+    internal const int MaxStrikes = 8;
+
+    // Pairs of a program and a block it was seen to leave alone. All are forgotten beyond this, and compared again.
+    private const int MaxCompared = 1 << 16;
+
+    // A line has as many words as an ulong has bits.
     private const int LineShift = 8;
+    private const int LineBytes = 1 << LineShift;
+    private const int LineCount = BlockBytes >> LineShift;
+
+    // What is compared and left out for itself with ComparedBlocksOnly; a block has as many as an uint has bits.
+    private const int PageShift = 12;
+    private const int PageCount = BlockBytes >> PageShift;
 
     private sealed class Block(ulong index)
     {
@@ -49,15 +79,17 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
         // The submissions with packets in it that have not ended (under _gate).
         public int Users;
 
-        // The rest under the block's own lock. Before: its bytes when the first write still pending was left out.
+        // The rest under the block's own lock. Before: its bytes when the first write still pending was left out, or waited for.
         public byte[]? Before;
         public ulong Serial;
         public ulong LastWriter;
         public ulong ArenaWrites;
         public readonly HashSet<ulong> Writers = [];
 
-        // The 256-byte lines somebody was answered about since the copy.
-        public readonly ulong[] Asked = new ulong[BlockBytes >> LineShift >> 6];
+        // What somebody was answered about since the copy: the words of each 256-byte line asked about in part, and the lines
+        // asked about whole (a line, page or granule question: which words of it are read is not known here).
+        public readonly ulong[] AskedWords = new ulong[LineCount];
+        public readonly ulong[] AskedLines = new ulong[LineCount >> 6];
 
         // Once its last submission has ended: the serial that lets the guest have it back.
         public ulong EndSerial = ulong.MaxValue;
@@ -85,12 +117,49 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     private readonly HashSet<ulong> _trusted = [];
     private readonly HashSet<ulong> _refused = [];
 
+    // The waits a program needs that was near a difference before; ProofsNeeded for the others.
+    private readonly Dictionary<ulong, int> _needed = [];
+
+    // What was found in the pages of a block behind a program (ComparedBlocksOnly): a bit for each that was the same in every
+    // byte when it was last compared. Written by the worker, read by any thread.
+    private sealed class ComparedPages
+    {
+        public uint Same;
+
+        // The comparisons a page has to be the same in before it counts again, null when none has more than one to go. The worker's.
+        public int[]? Left;
+    }
+
+    private readonly ConcurrentDictionary<(ulong Writer, ulong Block), ComparedPages> _compared = new();
+    private long _changedPages;
+
+    // How often a program was a suspect of a changed word that somebody had read, and those that are in this pass of Check
+    // (ComparedBlocksOnly): a guest that starts another scene changes several blocks at once.
+    private readonly Dictionary<ulong, int> _strikes = [];
+    private readonly HashSet<ulong> _struck = [];
+
     // The programs whose whole bindings were recorded last: a difference may be the store of one recorded behind the copy.
     private readonly ulong[] _arenaWriters = new ulong[64];
     private ulong _arenaWrites;
 
-    private long _copied, _same, _changed, _late, _unclear, _nearby, _full;
-    private int _reports, _nearbyReports;
+    private long _copied, _same, _changed, _late, _unclear, _around, _nearby, _full, _ahead, _unread;
+    private int _reports, _aroundReports, _nearbyReports, _unclearReports;
+
+    /// <summary>What the report calls itself and the memory.</summary>
+    public (string Tag, string Memory) Name { get; init; } = ("COMMANDS-APART", "command memory");
+
+    /// <summary>
+    /// A write is left out only over pages that a wait has compared before, and that were the same in every byte then: being
+    /// trusted for one page says nothing about the next. Command memory is too short-lived for it. Every word of a question
+    /// is taken for one that is read then: whoever asks about more must not count on such an answer.
+    /// </summary>
+    public bool ComparedBlocksOnly { get; init; }
+
+    /// <summary>
+    /// With <see cref="ComparedBlocksOnly"/>: false when one changed page speaks against its whole block, and against the proofs
+    /// of the program so far. A guest keeps the records its programs fill in among the constants of the frame.
+    /// </summary>
+    public Func<bool> CountsPages { get; init; } = static () => true;
 
     /// <summary>The compared waits that have to change nothing before a program is trusted. Tests set it.</summary>
     public int ProofsNeeded { get; set; } = 8;
@@ -103,6 +172,12 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 
     /// <summary>Compared blocks since the start: unchanged; changed; unchanged once the submission had ended; changed with no telling by what.</summary>
     public (long Same, long Changed, long Late, long Unclear) Checked => (_same, _changed, _late, _unclear);
+
+    /// <summary>Compared blocks that changed in a line or page somebody was answered about as a whole.</summary>
+    public long ChangedAround => _around;
+
+    /// <summary>Blocks compared ahead of any read of them, and blocks that could not be read again to be compared.</summary>
+    public (long Ahead, long Unread) CheckedApart => (_ahead, _unread);
 
     public bool IsTrusted(ulong writer) => _trusted.Contains(writer);
 
@@ -193,9 +268,10 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 
     /// <summary>
     /// Whether [address, end) is command memory, which is then compared once the write has completed: from here on the bytes may
-    /// be read. False when it is not, or no copy could be kept.
+    /// be read. False when it is not, or no copy could be kept. <paramref name="waits"/>: the write is waited for, to judge the
+    /// program by what it changes.
     /// </summary>
-    public bool Watch(ulong address, ulong end, ulong writer, ulong serial, ulong completed)
+    public bool Watch(ulong address, ulong end, ulong writer, ulong serial, ulong completed, bool waits = false)
     {
         if (Volatile.Read(ref _count) == 0 || (end - 1 >> Shift) - (address >> Shift) >= MaxAskedBlocks)
         {
@@ -204,29 +280,68 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 
         for (var index = address >> Shift; index <= end - 1 >> Shift; index++)
         {
-            if (!_blocks.TryGetValue(index, out var block) || !Watch(block, writer, serial, completed))
+            var start = index << Shift;
+            var (from, to) = (address > start ? (int)(address - start) : 0, (int)Math.Min(end - start, BlockBytes));
+            if (!_blocks.TryGetValue(index, out var block) || !Watch(block, writer, serial, completed, waits, from, to))
             {
                 return false;
             }
 
             // Before the caller reads: a comparison that misses these has seen the write complete.
-            var start = index << Shift;
-            var last = (int)((Math.Min(end - start, BlockBytes) - 1) >> LineShift);
-            for (var line = address > start ? (int)((address - start) >> LineShift) : 0; line <= last; line++)
-            {
-                ref var asked = ref block.Asked[line >> 6];
-                if ((Volatile.Read(ref asked) & (1ul << (line & 63))) == 0)
-                {
-                    _ = Interlocked.Or(ref asked, 1ul << (line & 63));
-                }
-            }
+            Ask(block, from, to);
         }
 
         return true;
     }
 
-    private bool Watch(Block block, ulong writer, ulong serial, ulong completed)
+    /// <summary>A write that is waited for covers the block, which nobody has read yet: compared with it, it may be left out over it later.</summary>
+    public void WatchAhead(ulong address, ulong writer, ulong serial, ulong completed)
     {
+        if (_blocks.TryGetValue(address >> Shift, out var block))
+        {
+            _ = Watch(block, writer, serial, completed, waits: true, 0, BlockBytes);
+        }
+    }
+
+    // The bytes [from, to) of the block. Whole lines of command memory are asked about by those who read a few words of them.
+    private void Ask(Block block, int from, int to)
+    {
+        for (var line = from >> LineShift; line <= to - 1 >> LineShift; line++)
+        {
+            var first = Math.Max(from - (line << LineShift), 0);
+            var end = Math.Min(to - (line << LineShift), LineBytes);
+            var whole = first == 0 && end == LineBytes && !ComparedBlocksOnly;
+            ref var asked = ref whole ? ref block.AskedLines[line >> 6] : ref block.AskedWords[line];
+            var bits = whole ? 1ul << (line & 63) : ulong.MaxValue >> (63 - (end - 1 >> 2)) & ulong.MaxValue << (first >> 2);
+            if ((Volatile.Read(ref asked) & bits) != bits)
+            {
+                _ = Interlocked.Or(ref asked, bits);
+            }
+        }
+    }
+
+    // Whether every page of [from, to) was compared behind the writer and counts.
+    private bool IsCompared(Block block, ulong writer, int from, int to)
+    {
+        if (!_compared.TryGetValue((writer, block.Index), out var pages))
+        {
+            return false;
+        }
+
+        var same = Volatile.Read(ref pages.Same);
+        return (same & PagesOf(from, to)) == PagesOf(from, to) && (same == uint.MaxValue || CountsPages());
+    }
+
+    private static uint PagesOf(int from, int to) =>
+        uint.MaxValue >> (PageCount - 1 - (to - 1 >> PageShift)) & uint.MaxValue << (from >> PageShift);
+
+    private bool Watch(Block block, ulong writer, ulong serial, ulong completed, bool waits, int from, int to)
+    {
+        if (ComparedBlocksOnly && !waits && !IsCompared(block, writer, from, to))
+        {
+            return false;
+        }
+
         // Nearly every question is about a write the block is already watched for. LastWriter is written behind the rest.
         if (Volatile.Read(ref block.LastWriter) == writer && Volatile.Read(ref block.Serial) >= serial)
         {
@@ -235,6 +350,12 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 
         lock (block)
         {
+            // Again: a comparison since then may have seen a page change.
+            if (ComparedBlocksOnly && !waits && !IsCompared(block, writer, from, to))
+            {
+                return false;
+            }
+
             if (block.Before is null)
             {
                 if (Volatile.Read(ref _watchedCount) >= MaxWatched)
@@ -257,7 +378,8 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
                 // Those that had landed are in the copy.
                 block.Others.RemoveAll(write => write.Serial <= completed);
                 block.LostSerial = block.LostSerial > completed ? block.LostSerial : 0;
-                Array.Clear(block.Asked);
+                Array.Clear(block.AskedWords);
+                Array.Clear(block.AskedLines);
                 block.Before = copy;
                 block.ArenaWrites = Volatile.Read(ref _arenaWrites);
                 Interlocked.Increment(ref _copied);
@@ -270,7 +392,8 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 
             _ = block.Writers.Add(writer);
             Volatile.Write(ref block.Serial, Math.Max(block.Serial, serial));
-            Volatile.Write(ref block.LastWriter, writer);
+            // The shortcut above is for writes that may be left out: a wait's says nothing about that.
+            Volatile.Write(ref block.LastWriter, waits && ComparedBlocksOnly ? 0 : writer);
         }
 
         LeftOut?.Invoke(serial);
@@ -333,7 +456,8 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     }
 
     /// <summary>
-    /// Compares the blocks whose writes have completed. Returns the programs that are not trusted any more, null when none.
+    /// Compares the blocks whose writes have completed. Returns the programs that are not trusted any more, null when every
+    /// answer given before still holds.
     /// </summary>
     public HashSet<ulong>? Check(Func<ulong> completedSerial)
     {
@@ -343,6 +467,7 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
         }
 
         var completed = completedSerial();
+        _struck.Clear();
         _checking.Clear();
         lock (_watched)
         {
@@ -360,30 +485,68 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
                 }
 
                 var nearby = -1;
-                var different = read(block.Index << Shift, _after) ? FirstUnexplained(block, before, out nearby) : -1;
+                var around = -1;
+                var readable = read(block.Index << Shift, _after);
+                var different = readable ? FirstUnexplained(block, before, out around, out nearby) : -1;
                 // Asked again behind the read: with its submission complete the guest may have stored there meanwhile.
                 var ended = Volatile.Read(ref block.EndSerial) <= completedSerial();
-                if (different < 0)
+                var changed = ComparedBlocksOnly && (!readable || different >= 0 || around >= 0 || nearby >= 0) ? ChangedPages(block, before, readable) : 0;
+                if (changed != 0 && NoteChanged(block, changed, readable))
+                {
+                    // Trusted as before, but answers that left it out over these pages do not hold any more.
+                    lost ??= [];
+                }
+
+                if (!readable)
+                {
+                    // The guest took the memory away: nothing is known of what the write did there.
+                    _unread++;
+                }
+                else if (block.AskedLines.AsSpan().IndexOfAnyExcept(0ul) < 0 && block.AskedWords.AsSpan().IndexOfAnyExcept(0ul) < 0)
+                {
+                    // Watched ahead of the reads: it says something about the block, and nothing about the program.
+                    _ahead++;
+                    if (!ended && (nearby < 0 || CountsPages()))
+                    {
+                        NoteCompared(block, changed);
+                    }
+                }
+                else if (different < 0 && around < 0)
                 {
                     _ = ended ? _late++ : _same++;
+                    // Where only compared pages count, one that changed says nothing about a program that left those read alone.
+                    var elsewhere = changed != 0 && CountsPages() && (changed & AskedPages(block)) == 0;
                     if (nearby >= 0)
                     {
-                        NoteNearby(block, before, nearby);
+                        NoteNearby(block, before, nearby, elsewhere);
                     }
-                    else if (!ended)
+
+                    if (!ended && (nearby < 0 || elsewhere))
                     {
-                        Prove(block);
+                        Prove(block, changed);
                     }
                 }
                 else if (ended || block.LostSerial != 0)
                 {
                     _unclear++;
-                    Doubt(block, lost ??= []);
+                    DoubtUnclear(block, before, different >= 0 ? different : around, lost ??= []);
+                }
+                else if (different < 0)
+                {
+                    _around++;
+                    Doubt(block, before, around, lost ??= []);
                 }
                 else
                 {
                     _changed++;
-                    Refuse(block, before, different, lost ??= []);
+                    if (ComparedBlocksOnly && CountsPages())
+                    {
+                        Strike(block, before, different, changed & AskedPages(block), lost ??= []);
+                    }
+                    else
+                    {
+                        Refuse(block, before, different, lost ??= []);
+                    }
                 }
 
                 block.Before = null;
@@ -402,11 +565,11 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
         return lost;
     }
 
-    // The first differing word no write with a range of its own covers, in a line somebody was answered about, and the first in
-    // any other (nearby); -1 when there is none.
-    private int FirstUnexplained(Block block, byte[] before, out int nearby)
+    // The first differing word no write with a range of its own covers that somebody was answered about, the first in a line
+    // somebody was answered about whole (around), and the first anywhere else (nearby); -1 when there is none.
+    private int FirstUnexplained(Block block, byte[] before, out int around, out int nearby)
     {
-        nearby = -1;
+        around = nearby = -1;
         var start = block.Index << Shift;
         for (var at = 0; at < BlockBytes;)
         {
@@ -418,25 +581,27 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
             }
 
             var word = start + (ulong)at;
-            var covered = word;
-            foreach (var write in block.Others)
-            {
-                if (write.Start < covered + sizeof(uint) && write.End > covered)
-                {
-                    covered = Math.Max(covered, write.End);
-                }
-            }
-
+            var covered = CoveredTo(block, word);
             if (covered == word)
             {
                 var line = at >> LineShift;
-                if ((block.Asked[line >> 6] & (1ul << (line & 63))) != 0)
+                var asked = block.AskedWords[line] >> (at >> 2 & 63);
+                if ((asked & 1) != 0)
                 {
                     return at;
                 }
 
-                nearby = nearby < 0 ? at : nearby;
-                at = (line + 1) << LineShift;
+                if ((block.AskedLines[line >> 6] & (1ul << (line & 63))) != 0)
+                {
+                    around = around < 0 ? at : around;
+                }
+                else
+                {
+                    nearby = nearby < 0 ? at : nearby;
+                }
+
+                // To the line's next word somebody was answered about, or past the line.
+                at = asked == 0 ? (line + 1) << LineShift : at + (BitOperations.TrailingZeroCount(asked) << 2);
                 continue;
             }
 
@@ -446,13 +611,91 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
         return -1;
     }
 
-    // Who is trusted stays so: what was read is right. Nobody comes to be trusted by it, and starts again.
-    private void NoteNearby(Block block, byte[] before, int at)
+    // How far the writes with a range of their own explain a difference at the word: the word itself when none does.
+    private static ulong CoveredTo(Block block, ulong word)
+    {
+        var covered = word;
+        foreach (var write in block.Others)
+        {
+            if (write.Start < covered + sizeof(uint) && write.End > covered)
+            {
+                covered = Math.Max(covered, write.End);
+            }
+        }
+
+        return covered;
+    }
+
+    // The pages with a difference no write with a range of its own covers; all of them when nothing could be read.
+    private uint ChangedPages(Block block, byte[] before, bool readable)
+    {
+        if (!readable)
+        {
+            return uint.MaxValue;
+        }
+
+        var changed = 0u;
+        var start = block.Index << Shift;
+        for (var at = 0; at < BlockBytes;)
+        {
+            at = (at + before.AsSpan(at).CommonPrefixLength(_after.AsSpan(at))) & ~3;
+            if (at >= BlockBytes)
+            {
+                break;
+            }
+
+            var covered = CoveredTo(block, start + (ulong)at);
+            if (covered == start + (ulong)at)
+            {
+                changed |= 1u << (at >> PageShift);
+                at = ((at >> PageShift) + 1) << PageShift;
+            }
+            else
+            {
+                at = (int)Math.Min(covered - start + 3 & ~3ul, BlockBytes);
+            }
+        }
+
+        return changed;
+    }
+
+    // The pages somebody was answered about, or waited for (ComparedBlocksOnly: always by the word).
+    private static uint AskedPages(Block block)
+    {
+        var asked = 0u;
+        for (var line = 0; line < LineCount; line++)
+        {
+            asked |= block.AskedWords[line] != 0 ? 1u << (line << LineShift >> PageShift) : 0;
+        }
+
+        return asked;
+    }
+
+    // These pages do not count any more for anyone who may have changed them. True when one of them did.
+    private bool NoteChanged(Block block, uint changed, bool readable)
+    {
+        var counted = false;
+        _changedPages += readable ? BitOperations.PopCount(changed) : 0;
+        foreach (var writer in Suspects(block))
+        {
+            if (_compared.TryGetValue((writer, block.Index), out var pages))
+            {
+                counted |= (pages.Same & changed) != 0;
+                Volatile.Write(ref pages.Same, pages.Same & ~changed);
+            }
+        }
+
+        return counted;
+    }
+
+    // Who is trusted stays so: what was read is right. Nobody comes to be trusted by it, and starts again, unless it is elsewhere:
+    // in no page that was read.
+    private void NoteNearby(Block block, byte[] before, int at, bool elsewhere)
     {
         _nearby++;
         foreach (var writer in block.Writers)
         {
-            if (!_trusted.Contains(writer))
+            if (!elsewhere && !_trusted.Contains(writer))
             {
                 _ = _proofs.Remove(writer);
             }
@@ -460,7 +703,8 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 
         if (_nearbyReports++ < MaxReports / 4)
         {
-            Report("changed where nothing was read", block, before, at, block.Writers, "none of them comes to be trusted by this comparison.");
+            Report("changed where nothing was read", block, before, at, block.Writers,
+                elsewhere ? "they are waited for in that page." : "none of them comes to be trusted by this comparison.");
         }
     }
 
@@ -468,13 +712,44 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     {
         var bytes = Math.Min(16, BlockBytes - at);
         Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"[METAL-V2][COMMANDS-APART] command memory {what} behind a write over all of its arena: address=0x{(block.Index << Shift) + (ulong)at:X16} ") +
+            $"[METAL-V2][{Name.Tag}] {Name.Memory} {what} behind a write over all of its arena: address=0x{(block.Index << Shift) + (ulong)at:X16} ") +
             $"before={Convert.ToHexString(before.AsSpan(at, bytes))} after={Convert.ToHexString(_after.AsSpan(at, bytes))} serial={block.Serial} " +
             $"writers=[{string.Join(',', writers.Select(static writer => $"0x{writer:X16}"))}]: {then}");
     }
 
-    private void Prove(Block block)
+    // The pages that did not change were the same in every byte behind those that were waited for.
+    private void NoteCompared(Block block, uint changed)
     {
+        if (!ComparedBlocksOnly)
+        {
+            return;
+        }
+
+        if (_compared.Count >= MaxCompared)
+        {
+            _compared.Clear();
+        }
+
+        foreach (var writer in block.Writers)
+        {
+            var pages = _compared.GetOrAdd((writer, block.Index), static _ => new ComparedPages());
+            var same = ~changed;
+            for (var waits = pages.Left is null ? 0 : same & ~pages.Same; waits != 0; waits &= waits - 1)
+            {
+                var page = BitOperations.TrailingZeroCount(waits);
+                if (pages.Left![page] > 0 && --pages.Left[page] > 0)
+                {
+                    same &= ~(1u << page);
+                }
+            }
+
+            Volatile.Write(ref pages.Same, pages.Same | same);
+        }
+    }
+
+    private void Prove(Block block, uint changed)
+    {
+        NoteCompared(block, changed);
         foreach (var writer in block.Writers)
         {
             if (_refused.Contains(writer))
@@ -484,7 +759,7 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 
             var proofs = _proofs.GetValueOrDefault(writer) + 1;
             _proofs[writer] = proofs;
-            if (proofs >= ProofsNeeded)
+            if (proofs >= _needed.GetValueOrDefault(writer, ProofsNeeded))
             {
                 _ = _trusted.Add(writer);
             }
@@ -505,7 +780,30 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     }
 
     // One of them stored there, or something else did: the guest, once the submission was complete, or a write there was no
-    // room to keep. They have to be waited for and proven again, and a wait inside the submission can tell.
+    // room to keep. They have to be waited for and proven again, by twice the waits each time. A wait inside the submission can
+    // tell: a program that stores there now and then does it in one of them before long, and is refused; a guest does not.
+    private void DoubtUnclear(Block block, byte[] before, int at, HashSet<ulong> lost)
+    {
+        var writers = Suspects(block);
+        NeedTwice(writers);
+        Doubt(block, lost);
+        if (_unclearReports++ < MaxReports)
+        {
+            Report("changed, by the program or by what came after its submission,", block, before, at, writers,
+                "what was recorded since a trusted one may have used the old words; each is waited for until it has been proven again, " +
+                $"by up to {writers.Max(writer => _needed[writer])} waits.");
+        }
+    }
+
+    private void NeedTwice(HashSet<ulong> writers)
+    {
+        foreach (var writer in writers)
+        {
+            _needed[writer] = Math.Min(_needed.GetValueOrDefault(writer, ProofsNeeded) * 2, MaxProofsNeeded);
+        }
+    }
+
+    // They have to be waited for and proven again.
     private void Doubt(Block block, HashSet<ulong> lost)
     {
         foreach (var writer in Suspects(block))
@@ -516,6 +814,88 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
                 _ = lost.Add(writer);
             }
         }
+    }
+
+    // The difference is in a line that was answered about, not known to be in a word that was read.
+    private void Doubt(Block block, byte[] before, int at, HashSet<ulong> lost)
+    {
+        var writers = Suspects(block);
+        NeedTwice(writers);
+        Doubt(block, lost);
+        if (_aroundReports++ < MaxReports)
+        {
+            Report("changed next to what was read", block, before, at, writers,
+                $"each is waited for until it has been proven again, by up to {writers.Max(writer => _needed[writer])} waits.");
+        }
+    }
+
+    // A word somebody had read did change, in one of these pages. (See the type's remarks.)
+    private void Strike(Block block, byte[] before, int at, uint pages, HashSet<ulong> lost)
+    {
+        var writers = Suspects(block);
+        foreach (var writer in writers)
+        {
+            if (_struck.Add(writer))
+            {
+                _needed[writer] = Math.Min(_needed.GetValueOrDefault(writer, ProofsNeeded) * 2, MaxProofsNeeded);
+                _strikes[writer] = _strikes.GetValueOrDefault(writer) + 1;
+            }
+
+            if (writers.Count == 1 || _strikes[writer] >= MaxStrikes)
+            {
+                _ = _refused.Add(writer);
+            }
+
+            var compared = _compared.GetOrAdd((writer, block.Index), static _ => new ComparedPages());
+            compared.Left ??= new int[PageCount];
+            for (var left = pages; left != 0; left &= left - 1)
+            {
+                compared.Left[BitOperations.TrailingZeroCount(left)] = _needed[writer];
+            }
+        }
+
+        Doubt(block, lost);
+        if (_reports++ < MaxReports)
+        {
+            Report("changed", block, before, at, writers, (lost.Count == 0 ? string.Empty : "what was recorded since a trusted one may have used the old words; ") +
+                $"each is waited for until it has been proven again, by up to {writers.Max(writer => _needed[writer])} waits, " +
+                $"{writers.Count(_refused.Contains)} of {writers.Count} for good.");
+        }
+    }
+
+    /// <summary>For the report, of a program that is waited for over [address, end) all the same: why. The worker's.</summary>
+    public string WhyWaited(ulong writer, ulong address, ulong end)
+    {
+        if (_refused.Contains(writer))
+        {
+            return "refused";
+        }
+
+        if (!_trusted.Contains(writer))
+        {
+            return "proving";
+        }
+
+        for (var index = address >> Shift; index <= end - 1 >> Shift; index++)
+        {
+            var start = index << Shift;
+            if (_blocks.TryGetValue(index, out var block) &&
+                !IsCompared(block, writer, address > start ? (int)(address - start) : 0, (int)Math.Min(end - start, BlockBytes)))
+            {
+                return "page";
+            }
+        }
+
+        // The write was recorded before the program was trusted, or no copy could be kept.
+        return "earlier";
+    }
+
+    /// <summary>For the report: what is thought of the program. The worker's.</summary>
+    public string Describe(ulong writer)
+    {
+        var strikes = _strikes.GetValueOrDefault(writer);
+        return $"{writer:X16}:" + (_refused.Contains(writer) ? "refused" : _trusted.Contains(writer) ? "trusted"
+            : $"proving{_proofs.GetValueOrDefault(writer)}/{_needed.GetValueOrDefault(writer, ProofsNeeded)}") + (strikes == 0 ? string.Empty : $"*{strikes}");
     }
 
     private void Refuse(Block block, byte[] before, int at, HashSet<ulong> lost)
@@ -541,7 +921,8 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     /// <summary>For the report; the counts since the last one, then the programs now.</summary>
     public string TakeCounters()
     {
-        return $"blocks={Count} watched={Volatile.Read(ref _watchedCount)} copied={Interlocked.Exchange(ref _copied, 0)} same_total={_same} changed_total={_changed} " +
-            $"nearby_total={_nearby} late_total={_late} unclear_total={_unclear} full={Interlocked.Exchange(ref _full, 0)} trusted={_trusted.Count} refused={_refused.Count} proving={_proofs.Count - _trusted.Count}";
+        return $"blocks={Count} watched={Volatile.Read(ref _watchedCount)} copied={Interlocked.Exchange(ref _copied, 0)} same_total={_same} changed_total={_changed} around_total={_around} " +
+            $"nearby_total={_nearby} late_total={_late} unclear_total={_unclear} ahead_total={_ahead} unread_total={_unread} full={Interlocked.Exchange(ref _full, 0)} trusted={_trusted.Count} refused={_refused.Count} proving={_proofs.Count - _trusted.Count}" +
+            (ComparedBlocksOnly ? $" changed_pages={_changedPages} needed_most={(_needed.Count == 0 ? ProofsNeeded : _needed.Values.Max())}" : string.Empty);
     }
 }

@@ -201,7 +201,7 @@ internal sealed class CompiledBranchTransaction
             body.Add(Expression.Label(_done, Expression.Constant(true)));
             var lambda = Expression.Lambda<Func<ResourceRuntimeInputs, bool[], IEvaluatedValues, List<DescriptorWords>, uint[], bool>>(
                 Expression.Block(_locals, body), _input, _active, _selection, _descriptors, _table);
-            return new CompiledBranchTransaction(lambda.Compile(),
+            return new CompiledBranchTransaction(GeneratedMethodMemory.CompileAndRelease(lambda.Compile()),
                 plan.MaterializationSources.Select(index => plan.DescriptorSources[(int)index].Dwords.Length).ToArray(),
                 plan.TableReads.Count, plan.DescriptorSources.Count, plan.CleanFlatSlots.Any(slot => slot != 0));
         }

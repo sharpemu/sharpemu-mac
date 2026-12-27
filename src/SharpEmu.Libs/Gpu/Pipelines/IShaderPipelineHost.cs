@@ -228,6 +228,9 @@ public interface IShaderPipelineHost
     {
     }
 
+    // Whether PrepareGuestWordReads does anything: without it no materialization collects the addresses of its words.
+    bool PreparesGuestWordReads => false;
+
     // Reads one guest dword only when no GPU work may still own the range.
     bool TryReadCleanGuestWord(ulong address, out uint word);
 
@@ -263,6 +266,10 @@ public interface IShaderPipelineHost
     // host that returns a delegate lets a shader whose data-only table words the GPU writes
     // be re-planned to load them on the device (DeviceDataLoads); null keeps them flattened.
     Func<ulong, bool>? DataWritePending => null;
+
+    // As DataWritePending, but true as well for a store nobody evaluated the range of, which may write any address: the host
+    // waits for that one too before it reads a word a buffer needs (DeviceBindingPlan). Null learns no buffer words.
+    Func<ulong, bool>? BindingWritePending => null;
     bool TryCopyImage(in ImageRequest source, in ImageRequest destination) => false;
 
     uint[] NormalizeImageDescriptor(IShaderFrontend frontend, ReadOnlySpan<uint> words,

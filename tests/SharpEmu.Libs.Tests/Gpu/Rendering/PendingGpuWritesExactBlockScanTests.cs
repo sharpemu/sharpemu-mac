@@ -3,11 +3,13 @@
 
 using System.Reflection;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Gpu.Rendering;
 
-// The visited-entry counters are process-wide.
+// The visited-entry counters are process-wide: no other test may scan between the two reports of one.
+[Collection(SchedulingStateCollection.Name)]
 public sealed class PendingGpuWritesExactBlockScanTests
 {
     [Fact]

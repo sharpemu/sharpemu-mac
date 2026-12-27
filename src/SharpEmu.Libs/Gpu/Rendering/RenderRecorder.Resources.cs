@@ -1,8 +1,10 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.ShaderCompiler.Resources;
 
 namespace SharpEmu.Libs.Gpu.Rendering;
 
@@ -29,16 +31,45 @@ internal sealed partial class RenderRecorder
         (_fragmentWritesPending && _host.RenderPassSerial == _fragmentWritesPass) ||
         (_vertexStoresUnordered && _host.RenderPassSerial == _vertexStoresPass);
 
-    // The buffer ranges those deferred stores may have written, or untracked when one of the
-    // storing draws wrote through a device address or a storage image.
+    /// <summary>
+    /// Asked right before a barrier is recorded for the stores of the open pass: true when they are vertex stores alone.
+    /// They then count as ordered, so the next flush does not order them again and a later one can be held.
+    /// </summary>
+    internal bool TakeVertexStoresToOrder()
+    {
+        if (!_vertexStoresUnordered || _host.RenderPassSerial != _vertexStoresPass || StoresPendInOpenPass)
+        {
+            return false;
+        }
+
+        _vertexStoresUnordered = false;
+        return true;
+    }
+
+    // The buffer ranges those deferred stores may have written, or untracked when one of the storing draws wrote bytes
+    // that neither these ranges nor the stored images (_fragmentImageWriteRanges) name.
     private readonly List<(ulong Start, ulong End)> _fragmentWriteRanges = new();
     private bool _fragmentWritesUntracked;
 
     /// <summary>
     /// A consumer of earlier shader stores can follow: the guest flushed or invalidated its
-    /// caches. Ends the render pass that holds deferred fragment-stage stores, if any.
+    /// caches. Ends the render pass that holds deferred fragment-stage stores, if any, unless every
+    /// later draw is ordered against them (TryHoldRelease).
     /// </summary>
-    internal void ReleaseShaderWrites() => ReleaseFragmentWrites();
+    internal void ReleaseShaderWrites()
+    {
+        if (TryHoldRelease())
+        {
+            return;
+        }
+
+        if (StoresPendInOpenPass)
+        {
+            _releasesRefused[(int)(_holdRefusal == HoldRefusal.None ? HoldRefusal.VertexStore : _holdRefusal)].Increment();
+        }
+
+        ReleaseFragmentWrites();
+    }
 
     // Ends the pass a deferred fragment store was made in and records the barrier the storing
     // draw would have recorded. A pass the host has ended since needs neither: the encoder
@@ -60,8 +91,10 @@ internal sealed partial class RenderRecorder
         _host.ShaderWriteBarrier(GpuPipelineStage.FragmentShaderBit);
     }
 
-    // Whether a deferred fragment store may have written the range: always when a storing
-    // draw wrote memory no buffer range names.
+    // Whether a deferred fragment store may have written the range: always when a storing draw wrote memory nothing
+    // names, else when it meets the bytes of a stored buffer or image. An open-world title's texture feedback (a pixel
+    // stage that stores to an image it binds) precedes GPU-counted draws in most of its passes: taking every image store
+    // for a possible write of their records ended about 70 passes a frame there.
     private bool FragmentWritesMayCover(ulong address, ulong size)
     {
         if (!_fragmentWritesPending)
@@ -69,7 +102,13 @@ internal sealed partial class RenderRecorder
             return false;
         }
 
-        if (_fragmentWritesUntracked || _host.RenderPassSerial != _fragmentWritesPass)
+        if (_host.RenderPassSerial == _fragmentWritesPass && _holdRefusal == HoldRefusal.None)
+        {
+            return OverHeldBytes(address, size);
+        }
+
+        if (_fragmentWritesUntracked || _host.RenderPassSerial != _fragmentWritesPass ||
+            _fragmentImageStoresUnresolved || _fragmentImageAtomicsUnresolved || OverHeldBytes(address, size))
         {
             return true;
         }
@@ -98,7 +137,8 @@ internal sealed partial class RenderRecorder
 
         NoteFragmentImageWrites(in stage);
         var program = stage.Program!;
-        if (program.WritesDeviceAddresses || RenderExecutor.WritesStorageImage(program))
+        if (program.WritesDeviceAddresses || WritesThroughCallRecords(in stage) ||
+            (RenderExecutor.WritesStorageImage(program) && !NamesStoredImages(program)))
         {
             // Untracked for indirect arguments; the buffer ranges still serve image reads
             // (ReadsFragmentWrites), which check storage images on their own.
@@ -130,6 +170,44 @@ internal sealed partial class RenderRecorder
                 return;
             }
         }
+    }
+
+    // Whether NoteFragmentImageWrites has the bytes of every image the program stores to, or has marked them unresolved.
+    // Each candidate of an indirectly selected storage image is an image of the program with its own descriptor. The slot
+    // of a bindless table is not: its descriptor is null, which would read as an image that stores nowhere.
+    private static bool NamesStoredImages(ShaderProgramInfo program)
+    {
+        if (!ReleaseForImageReads || LiveSwitches.ArgumentsBesideImageStores.Value == 0)
+        {
+            return false;
+        }
+
+        // Without its shape an image is unresolved already (ResolveImageBytes).
+        var shapes = program.Resources?.Info.Images;
+        for (var index = 0; index < program.Images.Length; index++)
+        {
+            if (program.Images[index] is { Written: true, Class: ImageResourceClass.Storage } && shapes is not null && index < shapes.Count &&
+                shapes[index].BindlessSlot != DescriptorConstants.NoIndex)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // The buffers a called program computes from its call record are in no descriptor of the stage.
+    private static bool WritesThroughCallRecords(in ShaderStageResources stage)
+    {
+        foreach (var range in stage.CallRecordRanges ?? [])
+        {
+            if (range.Written)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // Adds a stored buffer range, unless a recorded range holds it; one it meets or touches grows to the union, so

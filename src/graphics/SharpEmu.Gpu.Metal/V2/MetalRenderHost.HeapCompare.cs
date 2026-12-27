@@ -40,6 +40,8 @@ internal sealed partial class MetalRenderHost
     // Report counters (worker): compares made once for both readers, those that found a changed record, those that had to
     // copy the records first, those left to the separate compares because a GPU write may own a byte, every due compare of
     // a scanned view made twice, entries compared with the scan's copy on their own, and what the verify mode found missed.
+    // The ticks are the worker's time in the compares made once, with what they found resolved.
+    internal long HeapCompareTicks;
     internal long HeapCompares, HeapComparesChanged, HeapComparesCopied, HeapComparesApart, HeapComparesTwice, HeapEntriesResynced,
         HeapCompareMissed;
     private long _heapCompareSample;
@@ -69,10 +71,12 @@ internal sealed partial class MetalRenderHost
 
         var rescan = scan.LastAttempt is { } previous && previous.Frame == frame;
         var found = false;
+        var begun = System.Diagnostics.Stopwatch.GetTimestamp();
         for (var round = 0; round < HeapCompareRounds; round++)
         {
-            if (!TryFindChangedRecords(scan, region, frame, first: round == 0 && !rescan))
+            if (!TryFindChangedRecords(scan, region))
             {
+                HeapCompareTicks += System.Diagnostics.Stopwatch.GetTimestamp() - begun;
                 HeapComparesApart++;
                 return false;
             }
@@ -86,6 +90,7 @@ internal sealed partial class MetalRenderHost
             TakeChangedRecords(scan, region, rescan);
         }
 
+        HeapCompareTicks += System.Diagnostics.Stopwatch.GetTimestamp() - begun;
         HeapCompares++;
         HeapComparesChanged += found ? 1 : 0;
         HeapRescans += rescan ? 1 : 0;
@@ -113,8 +118,8 @@ internal sealed partial class MetalRenderHost
     }
 
     // The records whose bytes are no longer the scan's copy, with their bytes in its scratch; false when a GPU write may
-    // still own some of the bytes. first: the frame's first compare of the view.
-    private bool TryFindChangedRecords(HeapRecordScan scan, BindlessHeapViewTable.Region region, long frame, bool first)
+    // still own some of the bytes.
+    private bool TryFindChangedRecords(HeapRecordScan scan, BindlessHeapViewTable.Region region)
     {
         _heapChangedRecords.Clear();
         var address = region.View.DescriptorAddress(region.Heap, 0);
@@ -132,13 +137,7 @@ internal sealed partial class MetalRenderHost
             return true;
         }
 
-        var watch = HeapWatchOf(scan, address, size);
-        if (watch is not null)
-        {
-            return TryFindChangedWatchedRecords(watch, scan, region, frame, first);
-        }
-
-        return TryCompareHeapBytes(scan, region, 0, scan.Words.Length);
+        return TryCompareHeapBytes(scan, region);
     }
 
     // Whether a read of these bytes returns what guest memory holds: no image the GPU wrote owns one, no recorded GPU write
@@ -161,33 +160,67 @@ internal sealed partial class MetalRenderHost
     // The bytes compared at a time: what a view's memory is contiguous over, as a rule, and what is copied when they differ.
     private const int HeapCompareBlockBytes = 64 << 10;
 
-    // Compares bytes [from, to) of a view, whole records, with the scan's copy where they lie in memory. Only a block that
-    // differs is copied, and its records are looked for in the copy: the guest may be writing them.
-    private bool TryCompareHeapBytes(HeapRecordScan scan, BindlessHeapViewTable.Region region, int from, int to)
+    // A block looked at: memory holds the scan's copy, holds something else (the scratch has it), or is not one run of the backing.
+    private enum HeapBlock : byte { Same, Differs, Apart }
+
+    // The view being compared, for the threads that share it (CompareHeapBlock).
+    private ulong _heapBlocksAddress;
+    private HeapRecordScan? _heapBlocksScan;
+    private HeapBlock[] _heapBlocks = [];
+    private Action<int>? _compareHeapBlock;
+    private readonly MetalCompareCrew _heapCompareCrew = new("SharpEmu heap compare");
+
+    // Compares the bytes of a view with the scan's copy where they lie in memory. Only a block that
+    // differs is copied, and its records are looked for in the copy: the guest may be writing them. A title's texture heap is a
+    // few megabytes, compared a dozen times a frame, so a large one is shared with a few threads that do nothing else: what
+    // they read was written before this call, and nothing changes the scan's copy until all of them are done.
+    private bool TryCompareHeapBytes(HeapRecordScan scan, BindlessHeapViewTable.Region region)
     {
-        var address = region.View.DescriptorAddress(region.Heap, 0);
-        var recordBytes = (int)region.Heap.DescriptorBytes;
-        for (var at = from; at < to; at += HeapCompareBlockBytes)
+        var count = (scan.Words.Length + HeapCompareBlockBytes - 1) / HeapCompareBlockBytes;
+        if (_heapBlocks.Length < count)
         {
-            var length = Math.Min(HeapCompareBlockBytes, to - at);
-            var held = scan.Words.AsSpan(at, length);
-            var read = scan.Scratch.AsSpan(at, length);
-            if (HoldsMemory(address + (ulong)at, held, read, out var same))
+            _heapBlocks = new HeapBlock[count];
+        }
+
+        _heapBlocksAddress = region.View.DescriptorAddress(region.Heap, 0);
+        _heapBlocksScan = scan;
+        // Fewer blocks than these are done before a thread has woken.
+        var helpers = count >= HeapCompareSharedBlocks ? SharpEmu.HLE.Diagnostics.LiveSwitches.HeapCompareThreads.Value : 0;
+        _heapCompareCrew.Run(count, helpers, _compareHeapBlock ??= CompareHeapBlock);
+        _heapBlocksScan = null;
+
+        var recordBytes = (int)region.Heap.DescriptorBytes;
+        for (var block = 0; block < count; block++)
+        {
+            if (_heapBlocks[block] == HeapBlock.Same)
             {
-                if (same)
-                {
-                    continue;
-                }
+                continue;
             }
-            else if (!_backing.TryReadBacking(address + (ulong)at, read))
+
+            var at = block * HeapCompareBlockBytes;
+            var length = Math.Min(HeapCompareBlockBytes, scan.Words.Length - at);
+            var read = scan.Scratch.AsSpan(at, length);
+            if (_heapBlocks[block] == HeapBlock.Apart && !_backing.TryReadBacking(_heapBlocksAddress + (ulong)at, read))
             {
                 return false;
             }
 
-            CollectChangedRecords(held, read, recordBytes, at / recordBytes, _heapChangedRecords);
+            CollectChangedRecords(scan.Words.AsSpan(at, length), read, recordBytes, at / recordBytes, _heapChangedRecords);
         }
 
         return true;
+    }
+
+    private const int HeapCompareSharedBlocks = 8;
+
+    private void CompareHeapBlock(int block)
+    {
+        var scan = _heapBlocksScan!;
+        var at = block * HeapCompareBlockBytes;
+        var length = Math.Min(HeapCompareBlockBytes, scan.Words.Length - at);
+        _heapBlocks[block] = !HoldsMemory(_heapBlocksAddress + (ulong)at, scan.Words.AsSpan(at, length), scan.Scratch.AsSpan(at, length), out var same)
+            ? HeapBlock.Apart
+            : same ? HeapBlock.Same : HeapBlock.Differs;
     }
 
     // Whether memory holds these bytes, compared in place, with a copy of memory's when it does not; false when the range is
@@ -390,6 +423,8 @@ internal sealed partial class MetalRenderHost
     private string FormatHeapCompareCounters() => string.Create(System.Globalization.CultureInfo.InvariantCulture,
         $"compares={Interlocked.Exchange(ref HeapCompares, 0)} compares_changed={Interlocked.Exchange(ref HeapComparesChanged, 0)} " +
         $"compares_copied={Interlocked.Exchange(ref HeapComparesCopied, 0)} compares_apart={Interlocked.Exchange(ref HeapComparesApart, 0)} " +
-        $"compares_twice={Interlocked.Exchange(ref HeapComparesTwice, 0)} resynced={Interlocked.Exchange(ref HeapEntriesResynced, 0)} " +
+        $"compare_us={TakeMicroseconds(ref HeapCompareTicks)} " +
+        $"compares_twice={Interlocked.Exchange(ref HeapComparesTwice, 0)} " +
+        $"resynced={Interlocked.Exchange(ref HeapEntriesResynced, 0)} " +
         $"compare_missed_total={HeapCompareMissed}");
 }

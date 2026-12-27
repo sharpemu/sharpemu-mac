@@ -120,37 +120,43 @@ internal static class ScalarGraphDiskCache
                 }
 
                 var bytes = compressed.GetBuffer().AsSpan(0, (int)compressed.Length);
-                lock (WriteLock)
-                {
-                    Directory.CreateDirectory(directory);
-                    // Keep a bounded cache across compiler versions too. No live
-                    // analysis objects or guest memory are retained by the cache.
-                    var entryBytes = compressed.Length + 32;
-                    var capBytes = directory == SharedCachePath ? SharedMaxCacheBytes : MaxCacheBytes;
-                    if (!CountedBytes.TryGetValue(directory, out var counted) || counted + entryBytes > capBytes)
-                    {
-                        counted = Trim(directory, entryBytes, capBytes, capBytes == MaxCacheBytes ? TrimTargetBytes : capBytes / 10 * 9);
-                    }
-
-                    CountedBytes[directory] = counted + entryBytes;
-                    var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                    try
-                    {
-                        using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                        {
-                            file.Write(SHA256.HashData(bytes));
-                            file.Write(bytes);
-                        }
-                        File.Move(temporary, path, true);
-                    }
-                    finally { File.Delete(temporary); }
-                }
+                Store(directory, path, bytes);
                 if (Trace) Console.Error.WriteLine($"[SHADER_ANALYSIS_CACHE] miss key={key} bytes={bytes.Length}");
             }
             if (stream.Capacity > 4 * 1024 * 1024) _snapshotBuffer = null;
         }
         catch (Exception error) when (IsCacheFailure(error)) { }
         return graph;
+    }
+
+    /// <summary>Writes one entry, trimming the folder to its cap first. It throws what the file system throws.</summary>
+    internal static void Store(string directory, string path, ReadOnlySpan<byte> bytes)
+    {
+        lock (WriteLock)
+        {
+            Directory.CreateDirectory(directory);
+            // Keep a bounded cache across compiler versions too. No live
+            // analysis objects or guest memory are retained by the cache.
+            var entryBytes = bytes.Length + 32;
+            var capBytes = directory == SharedCachePath ? SharedMaxCacheBytes : MaxCacheBytes;
+            if (!CountedBytes.TryGetValue(directory, out var counted) || counted + entryBytes > capBytes)
+            {
+                counted = Trim(directory, entryBytes, capBytes, capBytes == MaxCacheBytes ? TrimTargetBytes : capBytes / 10 * 9);
+            }
+
+            CountedBytes[directory] = counted + entryBytes;
+            var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    file.Write(SHA256.HashData(bytes));
+                    file.Write(bytes);
+                }
+                File.Move(temporary, path, true);
+            }
+            finally { File.Delete(temporary); }
+        }
     }
 
     internal static string Key(Gen5ShaderProgram program, uint userDataBase, uint userDataCount,
@@ -169,23 +175,72 @@ internal static class ScalarGraphDiskCache
             var loads = fixedFunctionVertexLoads?.Order().ToArray() ?? [];
             writer.Write(loads.Length);
             foreach (var load in loads) writer.Write(load);
-            writer.Write(program.Instructions.Count);
-            foreach (var instruction in program.Instructions)
-            {
-                writer.Write(instruction.Pc); writer.Write(instruction.ProgramOffset); writer.Write((int)instruction.Encoding); writer.Write(instruction.Opcode);
-                writer.Write(instruction.Words.Count);
-                foreach (var word in instruction.Words) writer.Write(word);
-                writer.Write(instruction.Sources.Count);
-                foreach (var operand in instruction.Sources) { writer.Write((int)operand.Kind); writer.Write(operand.Value); }
-                writer.Write(instruction.Destinations.Count);
-                foreach (var operand in instruction.Destinations) { writer.Write((int)operand.Kind); writer.Write(operand.Value); }
-                // Controls are a closed set of decoded record types. Include the
-                // runtime type and every property, including variable NSA arrays.
-                writer.Write(instruction.Control?.GetType().FullName ?? "");
-                writer.Write(instruction.Control is { } control ? JsonSerializer.Serialize(control, control.GetType()) : "");
-            }
+            WriteProgram(writer, program);
         }
         return Convert.ToHexString(hash.GetHashAndReset());
+    }
+
+    // Everything decoded of the program.
+    private static void WriteProgram(BinaryWriter writer, Gen5ShaderProgram program)
+    {
+        writer.Write(program.Instructions.Count);
+        foreach (var instruction in program.Instructions)
+        {
+            writer.Write(instruction.Pc); writer.Write(instruction.ProgramOffset); writer.Write((int)instruction.Encoding); writer.Write(instruction.Opcode);
+            writer.Write(instruction.Words.Count);
+            foreach (var word in instruction.Words) writer.Write(word);
+            writer.Write(instruction.Sources.Count);
+            foreach (var operand in instruction.Sources) { writer.Write((int)operand.Kind); writer.Write(operand.Value); }
+            writer.Write(instruction.Destinations.Count);
+            foreach (var operand in instruction.Destinations) { writer.Write((int)operand.Kind); writer.Write(operand.Value); }
+            // Controls are a closed set of decoded record types. Include the
+            // runtime type and every property, including variable NSA arrays.
+            writer.Write(instruction.Control?.GetType().FullName ?? "");
+            writer.Write(instruction.Control is { } control ? JsonSerializer.Serialize(control, control.GetType()) : "");
+        }
+    }
+
+    /// <summary>The name of an analysis' result in the cache: what it is of, and the code that made it.</summary>
+    internal static string KeyOf(Gen5ShaderProgram program, Action<BinaryWriter> inputs)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var stream = new HashingStream(hash);
+        using (var writer = new BinaryWriter(stream, Encoding.UTF8, true))
+        {
+            writer.Write(AssemblyCodeIdentity.Of(typeof(ScalarValueGraph).Assembly));
+            inputs(writer);
+            WriteProgram(writer, program);
+        }
+
+        return Convert.ToHexString(hash.GetHashAndReset());
+    }
+
+    /// <summary>The folder for results of the running game; null when no game named one or the cache is off.</summary>
+    internal static string? GameFolder => (CachePath ?? _gameFolder) is { } folder && folder != "0" ? folder : null;
+
+    /// <summary>The bytes <see cref="Store"/> wrote to <paramref name="path"/>; null without a whole entry.</summary>
+    internal static byte[]? TryLoad(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            var bytes = File.ReadAllBytes(path);
+            if (bytes.Length <= 32 || !CryptographicOperations.FixedTimeEquals(bytes.AsSpan(0, 32), SHA256.HashData(bytes.AsSpan(32))))
+            {
+                return null;
+            }
+
+            MarkUsed(path);
+            return bytes[32..];
+        }
+        catch (Exception error) when (IsCacheFailure(error))
+        {
+            return null;
+        }
     }
 
     /// <summary>A write-only stream that feeds what it is given to a hash instead of keeping it.</summary>
@@ -221,14 +276,14 @@ internal static class ScalarGraphDiskCache
     }
 
     /// <summary>
-    /// Lists the directory's graphs and, when they hold more than <paramref name="limit"/>
+    /// Lists the directory's entries and, when they hold more than <paramref name="limit"/>
     /// bytes, deletes the oldest until at most <paramref name="target"/> bytes are left.
     /// Returns the bytes left.
     /// </summary>
     internal static long Prune(string directory, long limit, long target)
     {
         Listings.AddOrUpdate(directory, 1, static (_, count) => count + 1);
-        var entries = new DirectoryInfo(directory).GetFiles("*.graph").OrderBy(f => f.LastWriteTimeUtc).ToArray();
+        var entries = Entries(directory).OrderBy(f => f.LastWriteTimeUtc).ToArray();
         var total = entries.Sum(f => f.Length);
         if (total <= limit) return total;
         foreach (var entry in entries)
@@ -264,7 +319,7 @@ internal static class ScalarGraphDiskCache
     internal static long Trim(string directory, long entryBytes, long capBytes, long targetBytes)
     {
         Listings.AddOrUpdate(directory, 1, static (_, count) => count + 1);
-        var entries = new DirectoryInfo(directory).GetFiles("*.graph");
+        var entries = Entries(directory);
         var total = entries.Sum(static entry => entry.Length);
         if (total + entryBytes <= capBytes) return total;
         foreach (var entry in entries.OrderBy(LastUse))
@@ -277,9 +332,15 @@ internal static class ScalarGraphDiskCache
         return total;
     }
 
+    private static FileInfo[] Entries(string directory)
+    {
+        var folder = new DirectoryInfo(directory);
+        return [.. folder.GetFiles("*.graph"), .. folder.GetFiles("*" + ManualInterpolationCache.Extension)];
+    }
+
     private static DateTime LastUse(FileInfo entry) =>
         entry.LastAccessTimeUtc > entry.LastWriteTimeUtc ? entry.LastAccessTimeUtc : entry.LastWriteTimeUtc;
 
-    private static bool IsCacheFailure(Exception error) => error is IOException or UnauthorizedAccessException or
+    internal static bool IsCacheFailure(Exception error) => error is IOException or UnauthorizedAccessException or
         InvalidDataException or ArgumentException or OverflowException;
 }

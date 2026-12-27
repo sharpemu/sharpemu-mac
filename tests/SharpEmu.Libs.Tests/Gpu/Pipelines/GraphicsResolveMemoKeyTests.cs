@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Reflection;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
@@ -71,6 +72,56 @@ public sealed class GraphicsResolveMemoKeyTests
         var over = Banks();
         over.Shader.Vertex.GeometryResource2 = over.Shader.Vertex.GeometryResource2 with { UserScalarCount = 40 };
         Assert.False(Fill(memo, over));
+    }
+
+    public static TheoryData<string> ShaderInterfaceFields =>
+        [.. typeof(ShaderInterfaceRegisters).GetFields(BindingFlags.Instance | BindingFlags.Public).Select(static register => register.Name)];
+
+    // The key holds the whole shader interface, so a register added to it has to come into the key as well. Alpha to mask was
+    // missing: a depth-only cutout was drawn with the pixel program of the same draw without it, and wrote depth everywhere.
+    [Theory]
+    [MemberData(nameof(ShaderInterfaceFields))]
+    public void EveryRegisterOfTheShaderInterfaceIsInTheKey(string name)
+    {
+        var memo = new GraphicsResolveMemo(ResolveMemoMode.Shadow, 64);
+        Assert.True(Fill(memo, Banks()));
+        var (key, registers) = (memo.Key.ToArray(), memo.RegisterKey.ToArray());
+        var banks = Banks();
+        var field = typeof(ShaderInterfaceRegisters).GetField(name)!;
+        var target = banks.ShaderInterfaceForWrite;
+        var value = field.GetValue(target)!;
+        if (value is Array array)
+        {
+            array.SetValue(Changed(array.GetValue(array.Length - 1)!), array.Length - 1);
+        }
+        else
+        {
+            field.SetValue(target, Changed(value));
+        }
+
+        Assert.True(Fill(memo, banks));
+        Assert.NotEqual(key, memo.Key.ToArray());
+        Assert.NotEqual(registers, memo.RegisterKey.ToArray());
+    }
+
+    // The value with one bit of each of its fields turned.
+    private static object Changed(object value)
+    {
+        switch (value)
+        {
+            case bool flag: return !flag;
+            case byte number: return (byte)(number ^ 1);
+            case uint number: return number ^ 1;
+        }
+
+        var type = value.GetType();
+        Assert.True(type is { IsValueType: true, IsPrimitive: false }, $"{type} is not known to this test.");
+        foreach (var field in type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+        {
+            field.SetValue(value, field.FieldType.IsEnum ? Enum.ToObject(field.FieldType, 1) : Changed(field.GetValue(value)!));
+        }
+
+        return value;
     }
 
     // One set (capacity = ways) keeps that many keys and replaces the least recently used one.

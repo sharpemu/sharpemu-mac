@@ -35,6 +35,14 @@ internal static partial class CorpusCommand
         var files = Directory.EnumerateFiles(directories[0], "*" + ShaderCorpus.FileExtension).Order(StringComparer.Ordinal).ToArray();
         var failures = new List<Failure>();
         var succeeded = 0;
+        // SHARPEMU_CORPUS_INTERPOLATION=1: only times the interpolation analysis of the pixel programs (the median of three),
+        // the slowest first, with a digest of every result to compare two versions of it. SHARPEMU_CORPUS_INTERPOLATION_RESULTS=
+        // <file> also writes the results themselves, one line per program.
+        if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_INTERPOLATION") == "1")
+        {
+            return TimeInterpolation(files);
+        }
+
         foreach (var file in files)
         {
             var name = Path.GetFileNameWithoutExtension(file);
@@ -57,6 +65,61 @@ internal static partial class CorpusCommand
         Console.WriteLine($"corpus: {files.Length} records, {succeeded} ok, {failures.Count} failed{(metal ? " (with xcrun metal)" : string.Empty)}, " +
             $"{GC.GetTotalAllocatedBytes(precise: true) / 1048576} MB allocated, {GC.CollectionCount(0)} gen0 collections");
         return failures.Count == 0 ? 0 : 1;
+    }
+
+    private static int TimeInterpolation(string[] files)
+    {
+        var timed = new List<(double Milliseconds, string Line)>();
+        var results = new List<string>();
+        using var digest = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        foreach (var file in files)
+        {
+            SharpEmu.ShaderCompiler.ShaderCompileRequest? request;
+            try
+            {
+                var record = ShaderCorpus.Load(file);
+                if (record.Options?.PixelInfo is null || !ShaderCorpus.TryBuildRequest(record, out request, out _) || request is null)
+                {
+                    continue;
+                }
+            }
+            catch (Exception exception) when (exception is InvalidDataException or IOException or InvalidOperationException or NotSupportedException)
+            {
+                continue;
+            }
+
+            var controls = request.PixelInputCntl?.ToArray() ?? [];
+            var times = new double[3];
+            string reason = string.Empty, result = string.Empty;
+            for (var run = 0; run < times.Length; run++)
+            {
+                var started = Stopwatch.GetTimestamp();
+                var plan = SharpEmu.ShaderCompiler.Gen5ManualInterpolation.Analyze(request.Program, controls,
+                    request.PixelCustomInterpolationMask, request.PixelInputAddress, request.PixelGuestWave32, out reason);
+                times[run] = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                result = reason + System.Text.Json.JsonSerializer.Serialize(plan);
+            }
+
+            Array.Sort(times);
+            var name = Path.GetFileNameWithoutExtension(file);
+            results.Add($"{name} {result}");
+            digest.AppendData(System.Text.Encoding.UTF8.GetBytes($"{name} {result}\n"));
+            timed.Add((times[1], $"{times[1],8:F1} ms  {request.Program.Instructions.Count,6} instructions  {name}  {reason[..Math.Min(reason.Length, 90)]}"));
+        }
+
+        if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_INTERPOLATION_RESULTS") is { Length: > 0 } path)
+        {
+            File.WriteAllLines(path, results);
+        }
+
+        foreach (var (_, line) in timed.OrderByDescending(static entry => entry.Milliseconds).Take(20))
+        {
+            Console.WriteLine(line);
+        }
+
+        Console.WriteLine($"interpolation: {timed.Count} pixel programs, {timed.Sum(static entry => entry.Milliseconds):F0} ms, over 20 ms: " +
+            $"{timed.Count(static entry => entry.Milliseconds > 20)}, digest {Convert.ToHexString(digest.GetHashAndReset())[..16]}");
+        return 0;
     }
 
     private static bool TryTranslate(string file, bool metal, out string error)
@@ -108,6 +171,23 @@ internal static partial class CorpusCommand
                     pixel.PixelGuestWave32, out _)?.EncodedInterpolants(pixel.PixelSampleZeroState) ?? [];
                 pairedOptions.MeshOutputLocationMask =
                     pairedOptions.PrimitiveShader is { AmplifiedVerticesOut: > 0 } ? pixelShader.InputLocationMask : null;
+            }
+
+            // SHARPEMU_CORPUS_LEARN_BINDINGS=1: only the programs whose buffer words a run could learn (DeviceBindingPlan),
+            // translated with those words left to the shader.
+            if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_LEARN_BINDINGS") == "1")
+            {
+                if (!ShaderCorpus.TryLearnBindings(record, out record, out var words, out error))
+                {
+                    return false;
+                }
+
+                if (words is null)
+                {
+                    return true;
+                }
+
+                Console.WriteLine($"{Path.GetFileNameWithoutExtension(file)} words {words}");
             }
 
             if (!ShaderCorpus.TryBuildRequest(record, out var request, out error))

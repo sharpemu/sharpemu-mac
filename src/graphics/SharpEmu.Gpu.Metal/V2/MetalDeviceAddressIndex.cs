@@ -32,9 +32,15 @@ internal static class MetalDeviceAddressIndex
 
     /// <summary>Builds the index for entries sorted by first page, or an empty array when
     /// there are none.</summary>
-    internal static uint[] Build(IReadOnlyList<(ulong FirstPage, ulong PageCount, ulong Base)> entries, int maxGranules = MaxGranules)
+    internal static uint[] Build(IReadOnlyList<(ulong FirstPage, ulong PageCount, ulong Base)> entries, int maxGranules = MaxGranules) =>
+        Build(entries is List<(ulong FirstPage, ulong PageCount, ulong Base)> list
+            ? System.Runtime.InteropServices.CollectionsMarshal.AsSpan(list) : [.. entries], maxGranules, []);
+
+    /// <summary>The index of these entries, written into <paramref name="held"/>, the
+    /// words of an earlier index nobody reads any more, when it has the length the new one needs.</summary>
+    internal static uint[] Build(ReadOnlySpan<(ulong FirstPage, ulong PageCount, ulong Base)> entries, int maxGranules, uint[] held)
     {
-        if (entries.Count == 0)
+        if (entries.Length == 0)
         {
             return [];
         }
@@ -50,7 +56,7 @@ internal static class MetalDeviceAddressIndex
 
         var baseGranule = firstPage >> shift;
         var count = (int)((lastPage >> shift) - baseGranule + 1);
-        var words = new uint[HeaderDwords + count * 2];
+        var words = held.Length == HeaderDwords + count * 2 ? held : new uint[HeaderDwords + count * 2];
         words[0] = (uint)shift;
         words[1] = (uint)count;
         words[2] = (uint)baseGranule;
@@ -63,12 +69,12 @@ internal static class MetalDeviceAddressIndex
         {
             var start = (baseGranule + (ulong)granule) << shift;
             var next = start + (1UL << shift);
-            while (lowCursor < entries.Count && entries[lowCursor].FirstPage <= start)
+            while (lowCursor < entries.Length && entries[lowCursor].FirstPage <= start)
             {
                 lowCursor++;
             }
 
-            while (highCursor < entries.Count && entries[highCursor].FirstPage < next)
+            while (highCursor < entries.Length && entries[highCursor].FirstPage < next)
             {
                 highCursor++;
             }

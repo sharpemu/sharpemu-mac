@@ -413,6 +413,27 @@ public sealed unsafe class RemoteGuestAddressSpaceTests : IDisposable
         Assert.Empty(changes);
     }
 
+    // The guest process unmaps some ranges only after this side forgot them: an answer about the range kept from before the
+    // unmap must not stand after it, although no span changed.
+    [MacOSFact]
+    public void AnUnmapAfterTheSpansWereForgottenMovesTheMappedVersion()
+    {
+        using var memory = new GuestGpuMemory(_space);
+        var forgotten = _guest.Address + SharedGuestMemory.Chunk;
+        memory.Register(_guest.Address, 2 * SharedGuestMemory.Chunk, GuestPageProtection.Read | GuestPageProtection.Write);
+        memory.Unregister(forgotten, SharedGuestMemory.Chunk);
+
+        var version = memory.MappedVersion;
+        Assert.True(_space.CanRead(forgotten, SharedGuestMemory.Chunk));
+        Assert.Equal(version, memory.MappedVersion);
+
+        var spans = memory.SpanVersion;
+        Assert.True(_guest.Views.Unmap(forgotten, SharedGuestMemory.Chunk, out _));
+        Assert.False(_space.CanRead(forgotten, SharedGuestMemory.Chunk));
+        Assert.Equal(spans, memory.SpanVersion);
+        Assert.NotEqual(version, memory.MappedVersion);
+    }
+
     [MacOSFact]
     public void AliasesAreMirrorAddressesAndHostViewsReplicaAddresses()
     {

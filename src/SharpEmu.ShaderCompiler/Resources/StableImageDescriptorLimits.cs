@@ -4,13 +4,24 @@
 namespace SharpEmu.ShaderCompiler.Resources;
 
 // Zero limits preserve compact bindings. Admission depends only on the immutable plan and host
-// limits, never on descriptor equality or the current image formats. Samplers still coalesce.
+// limits, never on descriptor equality or the current image formats. Samplers still coalesce,
+// except where the host separates them (IndependentComputeSamplers).
 public readonly record struct StableImageDescriptorLimits(
     uint SampledImages, uint StorageImages, uint Samplers, uint StorageBuffers, uint Resources)
 {
     public bool FitsAlongsideBindlessHeap { get; init; }
     public bool DynamicStorageImageIndexing { get; init; }
     public bool NonUniformStorageImageIndexing { get; init; }
+    // A compute program binds each of its samplers to a slot of its own, whatever S#s a dispatch repeats, so which of them
+    // are equal keys no program and is not needed to compile one ahead of its first dispatch. For a host whose sampler slots
+    // cost nothing (graphics stages bind so already, ResourceMaterializer.UseIndependentBindings).
+    // Not written when unset, which the graphics prewarm list always keeps it (GraphicsPrewarmList.Record).
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IndependentComputeSamplers { get; init; }
+
+    // Depends only on the immutable plan and the limits, like the image admission below.
+    internal bool SeparatesSamplers(ShaderResourcePlan plan) => IndependentComputeSamplers && plan.Stage == ShaderStage.Compute &&
+        (ulong)plan.Info.Samplers.Count * 4 <= Samplers;
 
     internal bool FitsDenseStorageTables(ShaderResourcePlan plan)
     {

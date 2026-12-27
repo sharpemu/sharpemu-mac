@@ -213,7 +213,7 @@ public sealed class ShaderCompileRequest
         DynamicStorageImageIndexing = plan.ImageLimits.DynamicStorageImageIndexing;
         NonUniformStorageImageIndexing = plan.ImageLimits.NonUniformStorageImageIndexing;
 
-        FlattenedSlotByMemoryIndex = new Dictionary<int, uint>(plan.FlattenedSlotByMemoryIndex);
+        FlattenedSlotByMemoryIndex = plan.FlattenedSlotByMemoryIndex;
         FlattenedTableReservedWords = (uint)plan.FlattenedTableReservedCount;
         var heapImages = new Dictionary<int, HeapRecordUse>();
         var heapSamplers = new Dictionary<int, HeapRecordUse>();

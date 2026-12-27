@@ -50,8 +50,11 @@ public static class GpuRemoteProtocol
     /// 25: <see cref="SplitStartMessage.UpscalingQuality"/> and the upscaling plan after it (PS5-mode upscaling: the GPU
     /// process scales to the plan's output, and captures without a Pro console).
     /// 26: <see cref="SubmitCommandStreamMessage.RegionVersion"/> and <see cref="GpuRemoteReverseOpcode.MayGpuWriteSince"/>
-    /// (B answers reads no shader store can reach from A's protections).</remarks>
-    public const uint Version = 26;
+    /// (B answers reads no shader store can reach from A's protections).
+    /// 27: <see cref="GpuRemoteMessage.CreatedShader"/> (the GPU process's shader precompile hears of the programs the
+    /// guest creates).
+    /// 28: <see cref="GpuRemoteSyncOpcode.SpanUnregisterList"/> (several unmapped ranges in one call).</remarks>
+    public const uint Version = 28;
 
 }
 
@@ -175,6 +178,10 @@ public enum GpuRemoteMessage : uint
     /// <summary>A → B: <see cref="InputSettingsMessage"/>, then the JSON: a settings change made in A's in-game menu
     /// when no launcher channel carries it (a CLI launch).</summary>
     InputSettings = 35,
+
+    /// <summary>A → B: <see cref="CreatedShaderMessage"/>, then the program's AGC header as sceAgcCreateShader found it
+    /// (before it is relocated). B reads the code from guest memory.</summary>
+    CreatedShader = 36,
 }
 
 /// <summary>Opcodes of the A → B synchronous call table.</summary>
@@ -218,6 +225,9 @@ public enum GpuRemoteSyncOpcode : uint
 
     /// <summary>A PSSR capture request or question of the guest's (<see cref="PssrCaptureRequest"/> → <see cref="ValueResponse"/>).</summary>
     PssrCapture = 13,
+
+    /// <summary><see cref="SpanListRequest"/> and its ranges → nothing: several spans unregistered in A at once.</summary>
+    SpanUnregisterList = 14,
 }
 
 /// <summary>Opcodes of the B → A synchronous call table: what B's GPU code asks of A's video-out state.</summary>

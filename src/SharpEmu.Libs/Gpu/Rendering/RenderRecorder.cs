@@ -58,7 +58,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         FormattableString.Invariant($"draw_replays={_drawReplays.Take()} draw_replays_table={_drawTableReplays.Take()} draw_replay_misses={_drawReplayMisses.Take()} ") +
         "replay_seal_refused=" + TakeSealRefusals() + " replay_miss=" + TakeReplayMisses() + " unreplayable_programs=" + DescribeUnreplayablePrograms() +
         " draw_recipes=[" + DrawRecipes.TakeReport() + "]" +
-        " " + TakeDispatchReplayReport() + FormattableString.Invariant($" store_read_releases={TakeImageReadReleases()} own_pixel_reads={TakeOwnPixelReads()}") +
+        " " + TakeDispatchReplayReport() + FormattableString.Invariant($" store_read_releases={TakeImageReadReleases()} own_pixel_reads={TakeOwnPixelReads()}") + TakeHeldReleaseReport() +
         (DrawReplayClassifier.Enabled ? " " + DrawReplayClassifier.TakeReport() : "");
 
     // Why a draw did not get the previous draw's targets (RepeatsPreviousTargets): the previous draw left none
@@ -658,7 +658,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         var skippedInPlace = SkippedDrawRepeatsTargets(record, in state);
-        if (record.Kind != ResolvedDrawKind.Draw && !skippedInPlace)
+        if (record.Kind != ResolvedDrawKind.Draw && !skippedInPlace && !SkipsWithoutTargets(record))
         {
             DropInPlace(InPlaceDrop.Kind);
         }
@@ -730,9 +730,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     // same pass still open, the image cache's binding epoch and image set unchanged, the same target registers), the
     // acquisition would find the same attachments and change nothing, as for a draw: the skipped record then acquires
     // nothing and keeps them. Not for a record that resets the bindings (the host forgets its attachments; a skipped
-    // tessellation hull resets them too), nor for any other kind, nor for a skipped record whose targets never
-    // resolved: it has nothing to repeat with (most carry no target version, and the one path that does, a draw with
-    // no framebuffer, resets the bindings), so it drops them as before.
+    // tessellation hull resets them too), nor for any other kind. A skipped record whose targets never resolved has
+    // nothing to repeat with; SkipsWithoutTargets says what it does to the kept ones.
     private bool SkippedDrawRepeatsTargets(ResolvedDraw record, in DrawState state)
     {
         if (!SkippedDrawKeepsTargets || record.Kind != ResolvedDrawKind.Skipped || record.ResetBindings || !record.TargetsResolved ||
@@ -744,6 +743,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         _skippedKept.Increment();
         return true;
     }
+
+    // A skipped record without resolved targets does nothing on the host but reset the draw's bindings, which every drawn
+    // record does too: the targets the previous draw kept are as good after it as before, and the next draw checks them
+    // against the draw scope, the image set and the target registers itself. An indirect draw whose record holds a zero
+    // count ends with such a record. An open-world title issues about 1,000 of them a frame in runs; each dropped the
+    // kept targets, so the next one of the run and the draw behind it acquired the same targets again.
+    private static bool SkipsWithoutTargets(ResolvedDraw record) =>
+        SkippedDrawKeepsTargets && record.Kind == ResolvedDrawKind.Skipped && !record.TargetsResolved && record.TessellationHull is null;
 
     private void SetDebugInformation(in DebugInformation debug) =>
         _host.SetDebugInformation(debug.Operation, debug.SubmitId, debug.Argument0, debug.Argument1, debug.Argument2, debug.Argument3, debug.Argument4);
@@ -898,12 +905,18 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         if (emission.IndirectArgumentsAddress != 0 &&
             FragmentWritesMayCover(
                 emission.IndirectArgumentsAddress,
+                record.IndirectOffsets is not null ? record.IndirectBytes :
                 emission.Indexed ? RenderExecutor.IndexedIndirectArgumentsSize : RenderExecutor.AutoIndirectArgumentsSize))
         {
             // The GPU reads the arguments, which a deferred fragment store may have written.
             // Only then: ending the pass stores and reloads every attachment, and a run of
             // GPU-driven draws whose fragment stages store (a material or tile pass) would
             // otherwise end one pass per draw.
+            if (StoresPendInOpenPass)
+            {
+                _argumentReleases.Increment();
+            }
+
             ReleaseFragmentWrites();
         }
 
@@ -914,6 +927,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         // The draw samples or loads an image a deferred fragment store of the open pass wrote.
         ReleaseFragmentWritesForImageReads(vertexInput.Stage, state.PixelActive ? pixelInput.Stage : null);
+        CheckDrawAgainstHeldStores(record, ref state);
 
         TraceTargetWriters(ref state, pixelInput.Stage.Program?.Hash ?? 0, vertexInput.Stage);
         TraceBlendState(ref state, context, pixelInput.Stage.Program?.Hash ?? 0);
@@ -1426,9 +1440,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             // in this pass reads them before the guest says so; the pass end and the barrier
             // wait for the first consumer (ReleaseFragmentWrites).
             writeStages &= ~GpuPipelineStage.FragmentShaderBit;
+            var firstStores = !StoresPendInOpenPass;
             NoteFragmentWrites(pixelInput.Stage);
             _fragmentWritesPending = true;
             _fragmentWritesPass = _host.RenderPassSerial;
+            if (firstStores)
+            {
+                NoteFirstStoresForHold(record, ref state);
+            }
         }
 
         if (writeStages != GpuPipelineStage.None)

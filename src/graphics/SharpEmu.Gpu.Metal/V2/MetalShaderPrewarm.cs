@@ -12,6 +12,7 @@ using SharpEmu.Libs.VideoOut;
 using SharpEmu.Logging;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Metal;
+using SharpEmu.ShaderCompiler.Resources;
 
 namespace SharpEmu.Gpu.Metal.V2;
 
@@ -438,7 +439,7 @@ internal static class MetalShaderPrewarm
     private static readonly bool SkipsArchived =
         Environment.GetEnvironmentVariable("SHARPEMU_SHADER_PREWARM_SKIP_ARCHIVED") != "0";
     private static readonly ConcurrentQueue<ulong> _completed = new();
-    private static readonly ConcurrentDictionary<string, ManualResetEventSlim> _inFlight = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, MetalAwaitedCompile> _inFlight = new(StringComparer.Ordinal);
 
     // Set on a prewarm thread once it compiles at Utility (the computes the guest is not held
     // for): a runtime compile does not wait for one of its compiles, which a busy machine may
@@ -446,7 +447,7 @@ internal static class MetalShaderPrewarm
     [ThreadStatic]
     private static bool _onUtilityThread;
 
-    private static readonly ConcurrentDictionary<ManualResetEventSlim, byte> _utilityCompiles = new();
+    private static readonly ConcurrentDictionary<MetalAwaitedCompile, byte> _utilityCompiles = new();
 
     /// <summary>
     /// Compiles in flight at once. The MSL front end runs in the driver's compiler service
@@ -463,7 +464,15 @@ internal static class MetalShaderPrewarm
     internal static int WorkerCount { get; } =
         int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_COMPILE_WORKERS"), out var workers) && workers > 0
             ? Math.Min(workers, Environment.ProcessorCount)
-            : Math.Clamp(Environment.ProcessorCount * 3 / 5, 1, 6);
+            : DefaultWorkerCount(Environment.ProcessorCount, MetalHostMemory.Physical);
+
+    /// <summary>
+    /// Three fifths of the cores, as measured above. Six at most was the measured machine's: one with more cores and the
+    /// memory for it runs more, a compile for each four gigabytes (a library of a few megabytes of MSL takes the compiler
+    /// service about one).
+    /// </summary>
+    internal static int DefaultWorkerCount(int processors, ulong memoryBytes) =>
+        Math.Clamp(processors * 3 / 5, 1, Math.Max(6, (int)Math.Min(memoryBytes >> 32, 64)));
 
     /// <summary>The list the shader cache records into; null while prewarm is off.</summary>
     public static ShaderPrewarmList? List => Volatile.Read(ref _list);
@@ -493,7 +502,19 @@ internal static class MetalShaderPrewarm
         {
             try
             {
-                if (!StartCore(device) && !CompletePrecompile())
+                bool started;
+                try
+                {
+                    started = StartCore(device);
+                }
+                finally
+                {
+                    // The work queue and the static precompile hold what they still need of them.
+                    List?.ReleaseLoaded();
+                    Graphics?.ReleaseLoaded();
+                }
+
+                if (!started && !CompletePrecompile())
                 {
                     Gate.SetRunning(false);
                 }
@@ -602,7 +623,7 @@ internal static class MetalShaderPrewarm
 
         Console.Error.WriteLine(
             $"[LOADER][INFO] Shader prewarm started: compute={pending.Count} graphics={graphics.Count} held={held} " +
-            $"resumed={resumed} workers={workerCount}");
+            $"resumed={resumed} replanned={list.LoadedComputes().Count(item => IsReplanned(list, item.Record))} workers={workerCount}");
         if (held > 0)
         {
             Gate.SetRunning(true);
@@ -702,6 +723,7 @@ internal static class MetalShaderPrewarm
                         }
                         else
                         {
+                            CompactHeap();
                             Gate.SetRunning(false);
                             // The graphics libraries of past sessions go ahead of the computes
                             // the guest was not held for (see YieldToTheGame).
@@ -901,9 +923,20 @@ internal static class MetalShaderPrewarm
         var completed = list.ReadProgress(stamp);
         resumed = completed.Count;
         return list.LoadedComputes()
-            .Where(item => !completed.Contains(ShaderPrewarmList.Identity(item.Record)))
+            .Where(item => !completed.Contains(ShaderPrewarmList.Identity(item.Record)) && !IsReplanned(list, item.Record))
             .ToList();
     }
+
+    // A record of the plan its program had until the game showed it another way: until its image tables proved to need heap
+    // records (ShaderProgramCache.PreferHeapRecords), or its buffers to place their records in several ways
+    // (ShaderProgramCache.ReadBufferFlags). Every later session plans the program the new way from the start, and nothing
+    // asks for the module this record describes again. One title's list held 205 of the first kind, a third of all the source
+    // it had to compile.
+    internal static bool IsReplanned(ShaderPrewarmList list, ComputePrewarmRecord record) =>
+        (!record.PreferHeapRecords && MetalRenderHost.BindlessHeapEnabled &&
+            list.PrefersHeapRecords(record.Hash, record.CodeSize, record.ContinuationAddressOffset)) ||
+        (!record.ReadsBufferFlags() && PortableBufferWord.RuntimeFlagsEnabled &&
+            list.ReadsBufferFlags(record.Hash, record.CodeSize, record.ContinuationAddressOffset));
 
     /// <summary>
     /// Every recorded compute and graphics program holds the guest unless
@@ -956,7 +989,18 @@ internal static class MetalShaderPrewarm
         BeginLibraries();
         if (!CompletePrecompile())
         {
+            CompactHeap();
             Gate.SetRunning(false);
+        }
+    }
+
+    // Translating a large game's list leaves gigabytes of garbage and holes (7 GB of heap for 3 in use). Gone before the game
+    // goes on, while nobody sees the pause.
+    private static void CompactHeap()
+    {
+        if (!Gate.InBackground)
+        {
+            ManagedHeapRelief.Shared.CompactBeforeTheGame();
         }
     }
 
@@ -1143,7 +1187,8 @@ internal static class MetalShaderPrewarm
     /// <summary>
     /// Waits while the prewarm compiles this module's source, so a dispatch that comes for
     /// a compute the background prewarm has in hand takes its cached library instead of
-    /// starting the same front-end compile a second time.
+    /// starting the same front-end compile a second time. Not while that compile is held back
+    /// behind the game's others (<see cref="MetalAwaitedCompile"/>).
     /// </summary>
     public static void WaitWhileCompiling(MetalCompiledGuestShader shader)
     {
@@ -1152,7 +1197,7 @@ internal static class MetalShaderPrewarm
             return;
         }
 
-        if (_inFlight.TryGetValue(Identity(shader), out var compiling) && !compiling.IsSet &&
+        if (_inFlight.TryGetValue(Identity(shader), out var compiling) && !compiling.IsOver &&
             !_utilityCompiles.ContainsKey(compiling))
         {
             var started = Stopwatch.GetTimestamp();
@@ -1239,6 +1284,20 @@ internal static class MetalShaderPrewarm
             bindlessHeap: MetalRenderHost.BindlessHeapEnabled,
             prepared: prepared);
 
+    /// <summary>What the live host answers a compute program's plan and request, as <see cref="TryCompileCompute"/> passes it:
+    /// a program predicted under other answers (StaticShaderPlanner) is not the one a dispatch asks for.</summary>
+    internal static ShaderCorpusHostFlags ComputeHost(SharpEmu.ShaderCompiler.Resources.StableImageDescriptorLimits stableImageLimits) => new()
+    {
+        SharedInt64Atomics = MetalRenderHost.PrewarmSharedInt64Atomics,
+        ExecGuardElision = MetalRenderHost.PrewarmExecGuardElision,
+        SignedZeroInfNanPreserve = MetalRenderHost.PrewarmSignedZeroInfNanPreserve,
+        RuntimeImageSwizzles = MetalRenderHost.PrewarmRuntimeImageSwizzles,
+        NonUniformSampledImageIndexing = MetalRenderHost.PrewarmNonUniformSampledImageIndexing,
+        ComputeImageLimits = stableImageLimits,
+        GraphicsImageLimits = stableImageLimits,
+        BindlessHeap = MetalRenderHost.BindlessHeapEnabled,
+    };
+
     // False when a stop turned the record away before its compile: it is not done, and the next start takes it.
     private static bool PrewarmComputePipeline(
         ComputePrewarmRecord record,
@@ -1308,8 +1367,8 @@ internal static class MetalShaderPrewarm
             return true;
         }
 
-        // Not disposed: a dispatch may still be waking from it.
-        var compiling = new ManualResetEventSlim(false);
+        var compiling = new MetalAwaitedCompile();
+        using var background = MetalCompilerService.Background(compiling.HeldBack);
         if (_onUtilityThread)
         {
             _utilityCompiles[compiling] = 0;
@@ -1319,7 +1378,7 @@ internal static class MetalShaderPrewarm
         var compileStarted = Stopwatch.GetTimestamp();
         try
         {
-            CompileComputePipeline(record, metal, device);
+            CompileComputePipeline(record, metal, device, compiling);
         }
         finally
         {
@@ -1334,13 +1393,14 @@ internal static class MetalShaderPrewarm
 
             _inFlight.TryRemove(identity, out _);
             _utilityCompiles.TryRemove(compiling, out _);
-            compiling.Set();
+            compiling.Finish();
         }
 
         return true;
     }
 
-    private static void CompileComputePipeline(ComputePrewarmRecord record, MetalCompiledGuestShader metal, nint device)
+    private static void CompileComputePipeline(
+        ComputePrewarmRecord record, MetalCompiledGuestShader metal, nint device, MetalAwaitedCompile compiling)
     {
         string error;
         var pool = MetalNative.objc_autoreleasePoolPush();
@@ -1353,7 +1413,7 @@ internal static class MetalShaderPrewarm
                 device, metal.Shader.Source, metal.Shader.UsesPerVertexInputs, out error);
             if (library == 0)
             {
-                NoteFailure(record, error);
+                NoteFailure(record, error, compiling);
                 return;
             }
 
@@ -1369,10 +1429,14 @@ internal static class MetalShaderPrewarm
             }
 
             nint pipelineError = 0;
-            state = MetalNative.Send(device, SelNewComputePipelineState, function, ref pipelineError);
+            var entry = function;
+            state = MetalCompilerService.Run(
+                (ref nint next) => MetalNative.Send(device, SelNewComputePipelineState, entry, ref next),
+                $"compute pipeline 0x{record.Hash:X16}",
+                ref pipelineError);
             if (state == 0)
             {
-                NoteFailure(record, MetalNative.DescribeError(pipelineError));
+                NoteFailure(record, MetalNative.DescribeError(pipelineError), compiling);
                 return;
             }
 
@@ -1402,8 +1466,14 @@ internal static class MetalShaderPrewarm
         }
     }
 
-    private static void NoteFailure(ComputePrewarmRecord record, string error)
+    private static void NoteFailure(ComputePrewarmRecord record, string error, MetalAwaitedCompile? compiling = null)
     {
+        // The game took it over: its own compile says what becomes of it.
+        if (compiling?.GivenUp == true)
+        {
+            return;
+        }
+
         if (Interlocked.Increment(ref _failed) <= MaxLoggedPrewarmFailures)
         {
             Console.Error.WriteLine(

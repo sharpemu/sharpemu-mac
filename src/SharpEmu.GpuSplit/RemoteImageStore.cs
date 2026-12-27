@@ -240,6 +240,29 @@ internal sealed unsafe class RemoteImageStore : IGuestImageStore, IGuestSpanObse
             BracketId = RemoteGpuQueueRelay.CurrentBracket,
         }, SplitGpuSession.LongCallNanoseconds);
 
+    // As many ranges a call as its request holds.
+    public void Unregister(IReadOnlyList<GuestSpan> ranges)
+    {
+        if (ranges.Count == 1)
+        {
+            Unregister(ranges[0].Address, ranges[0].Size);
+            return;
+        }
+
+        Span<byte> request = stackalloc byte[SpanListRequest.MaxBytes];
+        for (var next = 0; next < ranges.Count;)
+        {
+            var count = Math.Min(ranges.Count - next, SpanListRequest.MaxRanges);
+            var length = GpuSplitWire.Write(request, new SpanListRequest { BracketId = RemoteGpuQueueRelay.CurrentBracket, Count = (uint)count });
+            for (var end = next + count; next < end; next++)
+            {
+                length += GpuSplitWire.Write(request[length..], new SpanListRange { Address = ranges[next].Address, Size = ranges[next].Size });
+            }
+
+            _ = _session.Call(GpuRemoteSyncOpcode.SpanUnregisterList, request[..length], SplitGpuSession.LongCallNanoseconds);
+        }
+    }
+
     // The GPU process's page guard owns the host protections: it derives them from the ledger these
     // calls keep equal to this process's, with its watches, and they are applied here before the
     // call answers. When the call fails this process's own guard applies the plain guest ones.

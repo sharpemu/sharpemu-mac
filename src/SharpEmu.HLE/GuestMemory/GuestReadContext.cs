@@ -16,6 +16,7 @@ public static class GuestReadContext
     [ThreadStatic] private static bool t_lineFill;
     [ThreadStatic] private static ulong t_shaderHash;
     [ThreadStatic] private static string? t_shaderStage;
+    [ThreadStatic] private static string? t_keptStage;
     // Queue + 1 and job + 1: zero is "none".
     [ThreadStatic] private static int t_queue;
     [ThreadStatic] private static ulong t_submission;
@@ -65,6 +66,20 @@ public static class GuestReadContext
         var scope = new Scope(Field.Shader, t_shaderStage, false, t_shaderHash);
         t_shaderHash = hash;
         t_shaderStage = stage;
+        return scope;
+    }
+
+    /// <summary>
+    /// The stage whose resources, kept from an earlier draw or dispatch, are being compared with memory (null: none). The
+    /// words are those a resolution of it reads. ShaderHash stays zero: what goes by it is meant for a resolution.
+    /// </summary>
+    public static string? KeptStage => t_keptStage;
+
+    /// <summary>The reads inside the scope compare the stage's kept resources; the previous stage comes back at its end.</summary>
+    public static Scope EnterKeptStage(string stage)
+    {
+        var scope = new Scope(Field.KeptStage, t_keptStage, false);
+        t_keptStage = stage;
         return scope;
     }
 
@@ -164,6 +179,7 @@ public static class GuestReadContext
         t_nullBase = t_lineFill = false;
         t_shaderHash = 0;
         t_shaderStage = null;
+        t_keptStage = null;
         t_queue = 0;
         t_submission = t_packet = 0;
         t_packetSource = null;
@@ -178,6 +194,7 @@ public static class GuestReadContext
         NullBase,
         LineFill,
         Shader,
+        KeptStage,
     }
 
     /// <summary>Restores the field it set when disposed; the default scope restores nothing.</summary>
@@ -212,6 +229,9 @@ public static class GuestReadContext
                 case Field.Shader:
                     t_shaderHash = _hash;
                     t_shaderStage = _reader;
+                    break;
+                case Field.KeptStage:
+                    t_keptStage = _reader;
                     break;
             }
         }

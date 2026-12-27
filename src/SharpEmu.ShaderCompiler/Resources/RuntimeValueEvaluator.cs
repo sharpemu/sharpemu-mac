@@ -461,14 +461,35 @@ public sealed class RuntimeValueEvaluator : IEvaluatedValues
     internal ShaderResourcePlan Plan => _plan;
 
     // Before a data-only slot is read: when the GPU may still be writing its dword, the
-    // shader learns it as a device load. This read still waits, the next plan does not.
+    // shader learns it, and the slots beside it, as device loads. This read still waits, the
+    // next plan does not.
     private void LearnPendingDataSlot(int slot, int[] memoryIndices)
     {
-        if (TryTableReadAddress(slot, out var address) && _inputs.DataWritePending!(address))
+        if (!TryTableReadAddress(slot, out var address) || !_inputs.DataWritePending!(address) ||
+            _plan.TableReads[slot].Value.Operands is not [var table, ..])
         {
-            DeviceDataLoads.Learn(_plan.Hash, memoryIndices);
+            return;
         }
+
+        // The other words read through the same pointer come with it. The GPU writes such a table word by word and frame by
+        // frame, and learning only the pending one planned and compiled the program again for each: an open-world title's
+        // ray march of 3.6 million characters of MSL three times over, eight seconds and more each time.
+        var learned = new HashSet<int>(memoryIndices);
+        foreach (var (other, indices) in _plan.DeviceDataSlots)
+        {
+            if (_plan.TableReads[other].Value.Operands is [var otherTable, ..] && IsSamePointer(table, otherTable))
+            {
+                learned.UnionWith(indices);
+            }
+        }
+
+        DeviceDataLoads.Learn(_plan.Hash, [.. learned]);
     }
+
+    private static bool IsSamePointer(ScalarValue left, ScalarValue right) =>
+        ReferenceEquals(left, right) ||
+        (left.Kind == right.Kind && left.Operands is [var low, var high, ..] && right.Operands is [var otherLow, var otherHigh, ..] &&
+            ReferenceEquals(low, otherLow) && ReferenceEquals(high, otherHigh));
 
     // The guest address a table read (plan.TableReads[slot]) loads its dword from, evaluated with these inputs; false when
     // the read is not a plain memory load or its pointer cannot be evaluated.
@@ -547,6 +568,30 @@ public sealed class RuntimeValueEvaluator : IEvaluatedValues
 
         result = baseAddress + forward;
         return true;
+    }
+
+    // Evaluations of a plan whose every one asks for pending data words, and how many of the later ones share one ask.
+    private const int DataAsksAtFirst = 16;
+    private const int DataAskPeriod = 32;
+
+    // A materialization program reads the table itself too, for a plan whose data words the walk below learned before it had
+    // one. The asks cost a walk to each word's address, so a plan that ran some draws without a pending word is asked at one
+    // evaluation in DataAskPeriod: a word the GPU writes every frame is still learned within a few frames, and until then its
+    // read waits as it does whenever it is learned.
+    internal static void LearnPendingDataOfProgram(ShaderResourcePlan plan, ResourceRuntimeInputs inputs)
+    {
+        if (inputs.DataWritePending is null || plan.DeviceDataSlots.Count == 0)
+        {
+            return;
+        }
+
+        // Unlocked: two threads that count one evaluation ask once more or once less.
+        var evaluations = plan.ProgramEvaluations;
+        plan.ProgramEvaluations = evaluations + 1;
+        if ((uint)evaluations < DataAsksAtFirst || evaluations % DataAskPeriod == 0)
+        {
+            LearnPendingDataSlots(plan, inputs);
+        }
     }
 
     // The compiled transactions read the table themselves, so the walk below that learns a

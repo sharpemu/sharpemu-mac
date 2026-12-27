@@ -47,6 +47,26 @@ public sealed class HostCompileStallTests
         Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Prompt);
     }
 
+    [Fact]
+    public void WaitingForIsTheTimeOfTheWaitsInProgress()
+    {
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, joinGap: Prompt);
+        Assert.Equal(TimeSpan.Zero, stall.WaitingFor);
+        using (stall.Begin())
+        {
+            Thread.Sleep(Quick);
+            Assert.True(stall.WaitingFor >= Quick);
+        }
+
+        // Within the grace a sleep is still held, but no frame waits.
+        Assert.Equal(TimeSpan.Zero, stall.WaitingFor);
+        using (stall.Begin())
+        {
+            // A wait that follows at once belongs to the same stall.
+            Assert.True(stall.WaitingFor >= Quick);
+        }
+    }
+
     // The guest stall watchdog counts a compile as the GPU side working (GuestGpuProgress), whether or not it holds sleeps.
     [Theory]
     [InlineData(true)]

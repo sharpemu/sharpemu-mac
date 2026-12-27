@@ -34,6 +34,7 @@ public sealed class DeviceAddressOpenBufferSceneTests(ITestOutputHelper output) 
         // Both dispatches go into one command buffer, whatever the machine's load.
         host.CoalesceMaxTicks = long.MaxValue / 4;
         host.CommitWhenGpuDry = false;
+        host.CommitWantedWhenGpuDry = 0;
         var region = rig.Memory.Origin + (8 * Mebibyte);
         var data = region + 0x10000;
         rig.Memory.Write<uint>(data, Enumerable.Range(0, 512).Select(i => (uint)i * 3 + 7).ToArray());

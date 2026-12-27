@@ -330,7 +330,7 @@ internal sealed unsafe partial class MetalTiler : IDisposable
             var options = MetalNative.Send(MetalNative.Send(MetalNative.Class("MTLCompileOptions"), SelAlloc), SelInit);
             MetalNative.ApplyMslCompileOptions(options);
             nint error = 0;
-            var library = MetalNative.Send(_device, SelNewLibrary, MetalNative.NsString(source), options, ref error);
+            var library = MetalCompilerService.Send(_device, SelNewLibrary, MetalNative.NsString(source), options, ref error);
             Release(options);
             if (library == 0)
             {
@@ -377,7 +377,7 @@ internal sealed unsafe partial class MetalTiler : IDisposable
             }
 
             error = 0;
-            var pipeline = MetalNative.Send(_device, SelNewComputePipeline, function, ref error);
+            var pipeline = MetalCompilerService.Send(_device, SelNewComputePipeline, function, ref error);
             Release(function);
             if (pipeline == 0)
             {

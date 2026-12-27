@@ -24,7 +24,7 @@ public static partial class OverlayTelemetry
         float MainMs, float MainBlockedMs, int MainCalls, float WorkerMs, float WorkerBlockedMs, int WorkerCalls);
 
     /// <summary>Test hook: see <see cref="Bridge.RoundTripForTests"/>.</summary>
-    internal static void RoundTripForTests(ulong mainThreadId, Action<int, ImportDelta> visit,
+    internal static OpenHleCall RoundTripForTests(ulong mainThreadId, Action<int, ImportDelta> visit,
         List<(long Start, long End, int Import, OverlayLane Lane)> calls) =>
         Bridge.RoundTripForTests(mainThreadId, visit, calls);
 
@@ -34,7 +34,7 @@ public static partial class OverlayTelemetry
     private static class Bridge
     {
         private const uint Magic = 0x424F4553; // "SEOB"
-        private const int LayoutVersion = 3;
+        private const int LayoutVersion = 4;
         internal const int MaxImports = 8192;
         private const int MaxThreads = 512;
         private const int NameBytes = 96;
@@ -54,6 +54,9 @@ public static partial class OverlayTelemetry
         private const int MainThreadOffset = 56;     // written by the GPU host: the guest main thread
         private const int WorkerThreadOffset = 64;   // written by the GPU host: the busiest worker
         private const int CallWriteOffset = 72;      // calls ever written to the ring
+        // The call each timed thread has not returned from: start ns (0 for none), import as in the ring. Main, then worker.
+        private const int OpenCallsOffset = 80;
+        private const int OpenCallBytes = 16;
         private const int HeaderBytes = 128;
         private const int ThreadsOffset = HeaderBytes;
         // Per import: main-thread ticks (100 ns), main calls, worker ticks, worker calls, and the part
@@ -186,6 +189,8 @@ public static partial class OverlayTelemetry
 
             var mainId = Volatile.Read(ref *(ulong*)(basePointer + MainThreadOffset));
             var workerId = Volatile.Read(ref *(ulong*)(basePointer + WorkerThreadOffset));
+            Span<OpenHleCall> openCalls = stackalloc OpenHleCall[2];
+            openCalls.Clear();
             foreach (var slot in slots)
             {
                 var arrays = slot.Arrays;
@@ -229,6 +234,7 @@ public static partial class OverlayTelemetry
                 slot.TakeLongCalls(long.MinValue, long.MaxValue, state.Calls);
                 var lane = isMain ? 0 : slot.ThreadId == workerId && workerId != 0 ? 1 : -1;
                 if (lane < 0) continue;
+                openCalls[lane] = slot.Open;
                 foreach (var (callStart, callEnd, import) in state.Calls)
                 {
                     var entry = basePointer + CallsOffset + (state.CallsWritten % CallEntries) * CallBytes;
@@ -238,6 +244,13 @@ public static partial class OverlayTelemetry
                     *(int*)(entry + 20) = lane;
                     state.CallsWritten++;
                 }
+            }
+
+            for (var lane = 0; lane < openCalls.Length; lane++)
+            {
+                var entry = basePointer + OpenCallsOffset + lane * OpenCallBytes;
+                Volatile.Write(ref *(int*)(entry + 8), openCalls[lane].Import);
+                Volatile.Write(ref *(long*)entry, openCalls[lane].StartTicks == 0 ? 0 : ToNanoseconds(openCalls[lane].StartTicks));
             }
 
             Volatile.Write(ref *(long*)(basePointer + CallWriteOffset), state.CallsWritten);
@@ -401,6 +414,16 @@ public static partial class OverlayTelemetry
             }
         }
 
+        /// <summary>The call the lane's thread was in when the guest last published, not ended (default for none).</summary>
+        internal static unsafe OpenHleCall OpenCall(OverlayLane lane) => _base == null ? default : OpenCall(_base, lane);
+
+        private static unsafe OpenHleCall OpenCall(byte* basePointer, OverlayLane lane)
+        {
+            var entry = basePointer + OpenCallsOffset + (lane == OverlayLane.GuestMain ? 0 : OpenCallBytes);
+            var start = Volatile.Read(ref *(long*)entry);
+            return start == 0 ? default : new OpenHleCall(FromNanoseconds(start), Volatile.Read(ref *(int*)(entry + 8)));
+        }
+
         internal static unsafe void ReadGuestThreads()
         {
             GuestThreads.Clear();
@@ -473,7 +496,7 @@ public static partial class OverlayTelemetry
         /// private buffer and reads them back the way the GPU host does, without a mapping file or
         /// the publisher thread.
         /// </summary>
-        internal static unsafe void RoundTripForTests(ulong mainThreadId, Action<int, ImportDelta> visit,
+        internal static unsafe OpenHleCall RoundTripForTests(ulong mainThreadId, Action<int, ImportDelta> visit,
             List<(long Start, long End, int Import, OverlayLane Lane)> calls)
         {
             var buffer = (byte*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)TotalBytes);
@@ -485,6 +508,7 @@ public static partial class OverlayTelemetry
                 TakeImportDeltas(buffer, visit);
                 long callsRead = 0;
                 TakeCalls(buffer, ref callsRead, calls);
+                return OpenCall(buffer, OverlayLane.GuestMain);
             }
             finally
             {

@@ -33,7 +33,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// <para>
 /// A view keeps the pages it was made over: measured on an M4, a buffer over a mapping that
 /// was replaced afterwards still read the old pages. So a view is dropped as soon as the
-/// guest unmaps any of its range (<see cref="OnGuestUnmap"/>), and its buffer is released
+/// guest unmaps any of its range (<see cref="OnGuestUnmap"/>) or maps it again
+/// (<see cref="OnGuestMapped"/>), and its buffer is released
 /// once the submissions that bound it have completed. Making a view over a PROT_NONE page
 /// fails; the binding is then staged as before. Views are cached by range and reused by any
 /// binding inside one, named only by the submissions that bind them, released after
@@ -202,7 +203,16 @@ internal sealed partial class MetalGuestMemory
     }
 
     /// <summary>The guest unmapped a range: views over any of it go, and their buffers once the GPU is done.</summary>
-    public void OnGuestUnmap(ulong address, ulong size)
+    public void OnGuestUnmap(ulong address, ulong size) => DropViews(address, size);
+
+    /// <summary>
+    /// The guest mapped a range (again). Pages a title streams are forgotten first and unmapped while the GPU worker runs on
+    /// (AmprExports.ReleaseBesideTheWorker), so a bind in between made its view over the pages that were about to go, and no
+    /// other unmap follows. This comes behind the mapping and ahead of the work the guest submits next.
+    /// </summary>
+    public void OnGuestMapped(ulong address, ulong size) => DropViews(address, size);
+
+    private void DropViews(ulong address, ulong size)
     {
         if (size == 0 || Volatile.Read(ref _viewCount) == 0)
         {

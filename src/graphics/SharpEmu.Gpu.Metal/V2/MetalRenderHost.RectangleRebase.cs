@@ -234,7 +234,7 @@ internal sealed partial class MetalRenderHost
                 MetalNative.Selector("init"));
             MetalNative.ApplyMslCompileOptions(options);
             nint error = 0;
-            var library = MetalNative.Send(
+            var library = MetalCompilerService.Send(
                 _device, MetalNative.Selector("newLibraryWithSource:options:error:"),
                 MetalNative.NsString(RectangleRebaseSource), options, ref error);
             MetalNative.SendVoid(options, SelRelease);
@@ -257,7 +257,7 @@ internal sealed partial class MetalRenderHost
             MetalNative.SendVoid(descriptor, MetalNative.Selector("setVertexFunction:"), function);
             MetalNative.SendVoidBool(descriptor, MetalNative.Selector("setRasterizationEnabled:"), false);
             error = 0;
-            var pipeline = MetalNative.Send(
+            var pipeline = MetalCompilerService.Send(
                 _device, MetalNative.Selector("newRenderPipelineStateWithDescriptor:error:"), descriptor, ref error);
             MetalNative.SendVoid(descriptor, SelRelease);
             MetalNative.SendVoid(function, SelRelease);

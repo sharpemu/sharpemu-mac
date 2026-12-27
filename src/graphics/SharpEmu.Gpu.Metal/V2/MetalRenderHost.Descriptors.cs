@@ -4,6 +4,7 @@
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
@@ -355,6 +356,16 @@ internal sealed partial class MetalRenderHost
         public nint Texture;
         public ulong ResourceId;
         public MetalImageCache.TextureMemoStamp Stamp;
+
+        // Where the owner index stood when the stamp was last confirmed (MetalImageCache.TextureStampMayHold).
+        public long OwnersAt = -1;
+
+        // Of the null texture table, not of the memo (MetalRenderHost.NullTextures.cs).
+        public bool Null;
+
+        // The request brings DCC metadata, which changes without the cache counting it: each use scans it first
+        // (MetalImageCache.ScanMemoisedDcc), and no replay or recipe, which would not, may stand on the entry.
+        public bool ScansDcc;
     }
 
     private readonly Dictionary<TextureMemoKey, TextureMemoEntry> _textureMemo = new(TextureMemoKeyComparer.Instance);
@@ -378,10 +389,22 @@ internal sealed partial class MetalRenderHost
     }
     private long _textureMemoHits, _textureMemoLate, _textureMemoMisses, _textureMemoStores;
 
+    // The bindings no stamp was given for, by why (MetalImageCache.MemoRefusal): each is looked up in full every time.
+    private readonly long[] _textureMemoRefused = new long[(int)MetalImageCache.MemoRefusal.Count];
+
+    private string TakeTextureMemoRefusals()
+    {
+        var text = string.Join(",", _textureMemoRefused.Select((count, reason) => (count, reason)).Where(by => by.count != 0)
+            .Select(by => $"{(MetalImageCache.MemoRefusal)by.reason}:{by.count}"));
+        Array.Clear(_textureMemoRefused);
+        return text;
+    }
+
     internal string TakeTextureMemoCounters()
     {
-        var text = $"hits={_textureMemoHits} late={_textureMemoLate} misses={_textureMemoMisses} stores={_textureMemoStores} entries={_textureMemo.Count}";
-        _textureMemoHits = _textureMemoLate = _textureMemoMisses = _textureMemoStores = 0;
+        var text = $"hits={_textureMemoHits} late={_textureMemoLate} misses={_textureMemoMisses} stores={_textureMemoStores} entries={_textureMemo.Count} dcc_scans={_textureMemoDccScans} " +
+            $"unstamped_by=[{TakeTextureMemoRefusals()}] {TakeNullTextureCounters()}";
+        _textureMemoHits = _textureMemoLate = _textureMemoMisses = _textureMemoStores = _textureMemoDccScans = 0;
         return text;
     }
 
@@ -412,7 +435,8 @@ internal sealed partial class MetalRenderHost
     // A hit when the key's entry is there and its stamp may hold; otherwise notes the key for the full resolution.
     private bool TextureMemoAnswer(MetalStageBindings prepared, TextureMemoEntry? entry, in TextureMemoKey key, int index)
     {
-        if (entry is not null && _imageCache.TextureStampMayHold(in entry.Stamp))
+        if (entry is not null && _imageCache.TextureStampMayHold(in entry.Stamp, entry.OwnersAt) &&
+            (!entry.ScansDcc || MemoisedDccHolds(entry)))
         {
             // The request stays the entry's (MetalStageBindings.RequestAt): a copy is a quarter-kilobyte of
             // reference-holding struct per sampled binding per draw.
@@ -429,6 +453,23 @@ internal sealed partial class MetalRenderHost
         return false;
     }
 
+    private long _textureMemoDccScans;
+
+    internal long TextureMemoDccScans => _textureMemoDccScans;
+
+    // The lookup's scan of a DCC binding's metadata, and whether the stamp still holds after it.
+    private bool MemoisedDccHolds(TextureMemoEntry entry)
+    {
+        if (LiveSwitches.DccTextureMemo.Value == 0)
+        {
+            return false;
+        }
+
+        _textureMemoDccScans++;
+        return _imageCache.ScanMemoisedDcc(entry.Image, in entry.Request, in entry.Stamp) &&
+            _imageCache.TextureStampMayHold(in entry.Stamp, entry.OwnersAt);
+    }
+
     // Drops every entry; the stage plans made before it keep none of theirs (_textureMemoGeneration).
     internal void ClearTextureMemo()
     {
@@ -439,7 +480,12 @@ internal sealed partial class MetalRenderHost
     private void RememberTexture(MetalStageBindings stage, int index, ResourceSlotIdentifier identifier, in ImageRequest request,
         in MetalImageCache.TextureMemoStamp stamp)
     {
-        NoteReplayStamped(stage, index);
+        var scansDcc = request.Description.Metadata.Kind == MetadataKind.Dcc;
+        if (!scansDcc)
+        {
+            NoteReplayStamped(stage, index);
+        }
+
         var key = stage.MemoKeys[index];
         if (!_textureMemo.TryGetValue(key, out var entry))
         {
@@ -457,6 +503,8 @@ internal sealed partial class MetalRenderHost
         entry.Texture = stage.Textures[index];
         entry.ResourceId = stage.TextureIds[index];
         entry.Stamp = stamp;
+        entry.OwnersAt = -1;
+        entry.ScansDcc = scansDcc;
         _textureMemoStores++;
     }
 
@@ -490,6 +538,11 @@ internal sealed partial class MetalRenderHost
         _preparedStageMask |= 1 << stageIndex;
         _stagePrepares[stageIndex]++;
         var movie = FindHostMovieBindings(info, snapshot);
+        if (MovieTrace is { } movieTrace && info.Images.Count != 0)
+        {
+            TraceMoviePlanes(movieTrace, program.Hash, info, snapshot);
+        }
+
         prepared.MovieLuma = movie.Luma;
         prepared.MovieChroma = movie.Chroma;
         // The stage binding plan for these arrays (MetalRenderHost.StagePlan.cs), or whether to keep this one's answers.
@@ -505,6 +558,7 @@ internal sealed partial class MetalRenderHost
             _stagePlanEntries = new TextureMemoEntry?[info.Images.Count];
         }
 
+        var nullTextures = LiveSwitches.NullTextures.Value;
         for (var index = 0; index < info.Images.Count; index++)
         {
             // The half of a run-time compare pair the shader does not sample for this T# binds null (DepthCompare.cs).
@@ -513,6 +567,16 @@ internal sealed partial class MetalRenderHost
             {
                 prepared.MemoHits[index] = null;
                 PrepareHostMovieBinding(prepared, info.Images[index], words, index);
+                continue;
+            }
+
+            if (nullTextures != 0 && TryNullTexture(prepared, info.Images[index], words, index, nullTextures))
+            {
+                if (storePlan)
+                {
+                    _stagePlanEntries[index] = null;
+                }
+
                 continue;
             }
 
@@ -1042,7 +1106,7 @@ internal sealed partial class MetalRenderHost
             : ClampMappedSize(address, size);
 
     private static long DeviceAddressMappingVersion() =>
-        SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Current?.SpanVersion ?? 0;
+        SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Current?.MappedVersion ?? 0;
 
     /// <summary>
     /// A device-address program can reach any mapped guest page through the page table, past
@@ -1247,13 +1311,16 @@ internal sealed partial class MetalRenderHost
     private int ReacquireMemoRun(MetalStageBindings stage, int first)
     {
         var count = 0;
+        var serial = _submissionSerial;
         using (var held = _imageCache.HoldForReacquire())
         {
             for (var index = first; index < stage.ImageCount; index++)
             {
                 if (index == stage.MovieLuma || index == stage.MovieChroma ||
                     stage.MemoHits[index] is not { } hit ||
-                    !_imageCache.TryReacquireTextureViewHeld(hit.Image, in hit.Request, in hit.Stamp))
+                    !(hit.Null
+                        ? _imageCache.TryReacquireNullTextureHeld(hit.Image, in hit.Stamp, serial)
+                        : _imageCache.TryReacquireTextureViewHeld(hit.Image, in hit.Request, in hit.Stamp, ref hit.OwnersAt)))
                 {
                     break;
                 }
@@ -1266,7 +1333,7 @@ internal sealed partial class MetalRenderHost
             }
         }
 
-        for (var index = first; index < first + count; index++)
+        for (var index = first; DumpTargetsEnabled && index < first + count; index++)
         {
             var hit = stage.MemoHits[index]!;
             NotePendingInputDump(hit.Texture, hit.Image, index, ImageRole.Texture);
@@ -1345,10 +1412,19 @@ internal sealed partial class MetalRenderHost
                 if (stage.MemoWanted[index] && !stage.IsStorage[index])
                 {
                     stage.Textures[index] = _imageCache.AcquireTextureViewForMemo(
-                        identifier, request with { Role = role }, stage.MemoPages[index], out stage.TextureIds[index], out var stamp);
+                        identifier, request with { Role = role }, stage.MemoPages[index], out stage.TextureIds[index], out var stamp,
+                        scansDcc: LiveSwitches.DccTextureMemo.Value != 0);
                     if (stamp is { } held)
                     {
                         RememberTexture(stage, index, identifier, in request, in held);
+                    }
+                    else
+                    {
+                        _textureMemoRefused[(int)_imageCache.LastStampRefusal]++;
+                        if (LiveSwitches.NullTextures.Value != 0)
+                        {
+                            RememberNullTexture(stage, info.Images[index], index, identifier, in request);
+                        }
                     }
                 }
                 else
@@ -1438,6 +1514,47 @@ internal sealed partial class MetalRenderHost
         var written = info.Buffers[index].Written;
         var computeStage = stage.Program.Stage == ShaderStageKind.Compute;
         _storageBindHash = stage.Program.Hash;
+        // Nearly every buffer is read only and answered here, tens of thousands a frame; the frame of the method below, with its
+        // scopes and messages, cost each of them more than its answer.
+        var asked = !written && _spans.Count == 0 && !SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled;
+        if (asked)
+        {
+            _readOnlyBufferBinds++;
+            if (TryBindReadAgain(stage, index, descriptor.Address, requested, computeStage))
+            {
+                return;
+            }
+        }
+
+        BindStageStorageBufferInFull(stage, index, info, snapshot, in descriptor, requested, asked);
+    }
+
+    // A range bound read-only before, whose binding still stands (MetalRenderHost.ReadBindingMemo.cs): mapped whole, nothing to
+    // flush or order, the same window.
+    private bool TryBindReadAgain(MetalStageBindings stage, int index, ulong address, ulong requested, bool computeStage)
+    {
+        if (!TryReadBindingMemo(address, requested, computeStage, out var memo))
+        {
+            return false;
+        }
+
+        if (ReadBindingMemoVerify)
+        {
+            VerifyReadBinding(address, requested, computeStage, MetalWritebackCause.StorageDescriptor, memo);
+        }
+
+        stage.Buffers[index] = memo;
+        stage.BufferLengths[index] = BoundBufferBytes(requested, memo);
+        return true;
+    }
+
+    // asked: a read-only binding the memo has no answer for.
+    private void BindStageStorageBufferInFull(
+        MetalStageBindings stage, int index, ShaderResourceInfo info, ResourceSnapshot snapshot, in BufferDescriptorWords descriptor,
+        ulong requested, bool asked)
+    {
+        var written = info.Buffers[index].Written;
+        var computeStage = stage.Program.Stage == ShaderStageKind.Compute;
         if (written && computeStage && RefusesAfterCap(requested))
         {
             BindAsNullAfterCap(stage, index, descriptor.Address, requested);
@@ -1456,24 +1573,11 @@ internal sealed partial class MetalRenderHost
         {
             _writtenBufferBinds++;
         }
-        else if (isShared)
+        else if (!asked)
         {
             _readOnlyBufferBinds++;
-        }
-        else
-        {
-            _readOnlyBufferBinds++;
-            // A range bound read-only before, whose binding still stands (MetalRenderHost.ReadBindingMemo.cs):
-            // mapped whole, nothing to flush or order, the same window.
-            if (TryReadBindingMemo(descriptor.Address, requested, computeStage, out var memo))
+            if (!isShared && TryBindReadAgain(stage, index, descriptor.Address, requested, computeStage))
             {
-                if (ReadBindingMemoVerify)
-                {
-                    VerifyReadBinding(descriptor.Address, requested, computeStage, MetalWritebackCause.StorageDescriptor, memo);
-                }
-
-                stage.Buffers[index] = memo;
-                stage.BufferLengths[index] = BoundBufferBytes(requested, memo);
                 return;
             }
         }
@@ -1567,10 +1671,7 @@ internal sealed partial class MetalRenderHost
                     SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.SetWriter(stage.Program.Hash);
                 }
 
-                _gpuWrites.Writer = stage.Program.Hash;
-                NoteGuestMemoryWrite(descriptor.Address, size, MetalGpuWriteOrigin.StorageBuffer);
-                _gpuWrites.Writer = 0;
-                NoteWriteProvenance(descriptor.Address, size, stage.Program.Hash, 0);
+                NoteStorageBufferWrite(stage, index, in descriptor, size, in range);
             }
         }
 
@@ -1694,6 +1795,12 @@ internal sealed partial class MetalRenderHost
                 // Nothing evaluated this handle, so the store's destination is unknown, and
                 // so is what it reads: every copy still owed lands first.
                 OrderDeviceRange(stage, 0, ulong.MaxValue);
+                if (range.Base != 0 && DeviceRangeIsMapped(range.Base))
+                {
+                    // Where a V# with a record count the GPU writes begins is known (DeviceBindingPlan).
+                    NameDeviceAddressRangeReach(range.Base, range.Size);
+                }
+
                 if (range.Written && handleCount >= 0 && range.Handle >= (uint)handleCount)
                 {
                     unplannedTable = true;

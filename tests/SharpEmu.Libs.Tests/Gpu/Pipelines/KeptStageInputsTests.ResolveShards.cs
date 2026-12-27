@@ -71,14 +71,15 @@ public sealed partial class KeptStageInputsTests
     }
 
     [Fact]
-    public void ResolveShards_OneShardKeepsTheSharedTierAsTheOnlyGate()
+    public void ResolveShards_OneShardRoutesNothingAndGuardsTheMaterializationCache()
     {
         var cache = MemoCache(ResolveMemoMode.On);
         cache.ResolveShardCount = 1;
         UseLoadingPixelProgram(Descriptor);
         Assert.Same(Programs(cache, pixelActive: true), Programs(cache, pixelActive: true));
-        // No shard routing and no separate gate for the materialization cache: the one gate covers everything, as before.
         Assert.Equal(0, cache.ResolveShardOf(_banks, compute: false));
-        Assert.Null(cache.Programs.MaterializationGate);
+        // The GPU worker's kept dispatches revalidate off the shared tier while the one resolver is in it, so the
+        // materialization cache needs its gate here too.
+        Assert.NotNull(cache.Programs.MaterializationGate);
     }
 }

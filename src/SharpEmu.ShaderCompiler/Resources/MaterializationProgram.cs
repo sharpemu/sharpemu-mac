@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 
@@ -115,16 +116,64 @@ internal sealed partial class MaterializationProgram
         bool CanSkipFullGuard => false;
         bool TryLevel(WordRun[] runs, ulong[] addresses, int[] targets, int[] offsets, ulong[] values, bool[] valid);
         bool TryGuard(ulong address, Span<uint> words);
+
+        // On a thread that resolves ahead of the GPU worker: every run of two words or more that a resident read of it
+        // (ReadResidentMemory) would answer is read into its registers, asked about and noted as that read is. The runs
+        // named in left (bit n: run n) are the caller's to read word by word. False: nothing was asked or read.
+        bool TryRuns(WordRun[] runs, ulong[] addresses, int[] targets, int[] offsets, ulong[] values, bool[] valid, out ulong left)
+        {
+            left = 0;
+            return false;
+        }
     }
 
     [ThreadStatic] internal static bool IndirectRebind;
 
+    private static ILevelReader? LevelReader(ResourceRuntimeInputs inputs) => IndirectRebind ? RunReader(inputs) : null;
+
     // A recorder, a speculative read or a replacement delegate must still see every read.
-    private static ILevelReader? LevelReader(ResourceRuntimeInputs inputs) =>
-        IndirectRebind && !inputs.ReadsClean && inputs.TablePhase is null && !ResourceMaterializer.SpeculativeReadActive &&
+    private static ILevelReader? RunReader(ResourceRuntimeInputs inputs) =>
+        !inputs.ReadsClean && inputs.TablePhase is null && !ResourceMaterializer.SpeculativeReadActive &&
         inputs.ReadResidentMemory?.Target is ILevelReader host && ReferenceEquals(host, inputs.ReadMemory?.Target) &&
-        ReferenceEquals(host, inputs.PrepareWordReads?.Target) && ReferenceEquals(host, inputs.ReadCleanMemory?.Target)
+        (inputs.PrepareWordReads is null || ReferenceEquals(host, inputs.PrepareWordReads.Target)) &&
+        ReferenceEquals(host, inputs.ReadCleanMemory?.Target)
             ? host : null;
+
+    // A run's bytes into its registers; each word is loaded once. Four words are widened at a time where the run's
+    // registers follow each other (WordRun.LinearTarget).
+    internal static void StoreRun(in WordRun run, ReadOnlySpan<byte> bytes, int[] targets, int[] offsets, ulong[] values, bool[] valid)
+    {
+        if (run.LinearTarget < 0)
+        {
+            for (var i = run.Start; i < run.End; i++)
+            {
+                values[targets[i]] = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes[offsets[i]..]);
+                valid[targets[i]] = true;
+            }
+
+            return;
+        }
+
+        var words = MemoryMarshal.Cast<byte, uint>(bytes[..run.Bytes]);
+        ref var source = ref MemoryMarshal.GetReference(words);
+        ref var value = ref MemoryMarshal.GetReference(values.AsSpan(run.LinearTarget, words.Length));
+        ref var known = ref MemoryMarshal.GetReference(valid.AsSpan(run.LinearTarget, words.Length));
+        var word = 0;
+        for (; word <= words.Length - 4; word += 4)
+        {
+            var (low, high) = Vector128.Widen(Vector128.LoadUnsafe(ref source, (nuint)word));
+            low.StoreUnsafe(ref value, (nuint)word);
+            high.StoreUnsafe(ref value, (nuint)word + 2);
+            // Four times true.
+            Unsafe.WriteUnaligned(ref Unsafe.As<bool, byte>(ref Unsafe.Add(ref known, word)), 0x01010101u);
+        }
+
+        for (; word < words.Length; word++)
+        {
+            Unsafe.Add(ref value, word) = Unsafe.Add(ref source, word);
+            Unsafe.Add(ref known, word) = true;
+        }
+    }
 
     // A level often loads each descriptor in consecutive words from one pointer. Only the
     // offsets and result registers are static. Resolve the live pointers and read the bytes
@@ -171,23 +220,6 @@ internal sealed partial class MaterializationProgram
                 start = end;
             }
             return useful ? new([.. runs], Array.ConvertAll(reads, read => read.Target), offsets) : null;
-        }
-
-        // The reader already completed into private scratch. Widen four unsigned words
-        // per load, then finish the tail without reading beyond the guest range.
-        private static void StoreLinear(in WordRun run, ReadOnlySpan<byte> bytes, Scratch scratch)
-        {
-            var words = MemoryMarshal.Cast<byte, uint>(bytes);
-            var values = scratch.Values.AsSpan(run.LinearTarget, words.Length);
-            var i = 0;
-            if (Vector256.IsHardwareAccelerated)
-                for (; i <= words.Length - 4; i += 4)
-                {
-                    var packed = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(words), (nuint)i);
-                    Vector256.WidenLower(packed.ToVector256()).StoreUnsafe(ref MemoryMarshal.GetReference(values), (nuint)i);
-                }
-            for (; i < words.Length; i++) values[i] = words[i];
-            scratch.Valid.AsSpan(run.LinearTarget, words.Length).Fill(true);
         }
 
         private static long RelativeOffset(ReadStep read) => read.Kind == ScalarValueKind.ScalarBufferWord
@@ -249,47 +281,52 @@ internal sealed partial class MaterializationProgram
             if (runs.Length > 1 && LevelReader(inputs) is { } reader &&
                 reader.TryLevel(runs, addresses, targets, offsets, scratch.Values, scratch.Valid))
             {
-                // A recording evaluation (ReadProof) notes every word it reads, in the order the loops below do.
                 if (scratch.Recording)
-                    foreach (var run in runs)
-                        for (var i = run.Start; i < run.End; i++)
-                            scratch.NoteRead(addresses[run.Start] + (uint)offsets[i], (uint)scratch.Values[targets[i]]);
+                    foreach (var run in runs) NoteRun(in run, scratch);
+                return true;
+            }
+
+            if (RunReader(inputs) is { } runReader &&
+                runReader.TryRuns(runs, addresses, targets, offsets, scratch.Values, scratch.Valid, out var left))
+            {
+                if (left == 0 && !scratch.Recording) return true;
+                for (var index = 0; index < runs.Length; index++, left >>= 1)
+                {
+                    if ((left & 1) != 0) ReadWords(in runs[index], reads, inputs, scratch);
+                    else if (scratch.Recording) NoteRun(in runs[index], scratch);
+                }
                 return true;
             }
 
             prepare?.Invoke(addresses.AsSpan(0, reads.Length));
             foreach (var run in runs)
             {
-                var address = addresses[run.Start];
                 if (run.Bytes > sizeof(uint))
                 {
                     var bytes = scratch.ReadBuffer(run.Bytes);
-                    if (resident(address, bytes, inputs.ReadsClean))
+                    if (resident(addresses[run.Start], bytes, inputs.ReadsClean))
                     {
-                        // A linear store notes no words.
-                        if (run.LinearTarget >= 0 && !scratch.Recording)
-                        {
-                            StoreLinear(in run, bytes, scratch);
-                            continue;
-                        }
-                        for (var i = run.Start; i < run.End; i++)
-                        {
-                            var word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes[offsets[i]..]);
-                            scratch.Values[targets[i]] = word;
-                            scratch.Valid[targets[i]] = true;
-                            // A recording evaluation (ReadProof) notes every word it reads, as ReadLevel does.
-                            if (scratch.Recording)
-                            {
-                                scratch.NoteRead(address + (uint)offsets[i], word);
-                            }
-                        }
+                        StoreRun(in run, bytes, targets, offsets, scratch.Values, scratch.Valid);
+                        if (scratch.Recording) NoteRun(in run, scratch);
                         continue;
                     }
                 }
-                for (var i = run.Start; i < run.End; i++)
-                    ReadWord(inputs, address + (uint)offsets[i], scratch.NullBases[run.Start], reads[i].Absolute, targets[i], scratch);
+                ReadWords(in run, reads, inputs, scratch);
             }
             return true;
+        }
+
+        private void ReadWords(in WordRun run, ReadStep[] reads, ResourceRuntimeInputs inputs, Scratch scratch)
+        {
+            for (var i = run.Start; i < run.End; i++)
+                ReadWord(inputs, scratch.Addresses[run.Start] + (uint)offsets[i], scratch.NullBases[run.Start], reads[i].Absolute, targets[i], scratch);
+        }
+
+        // A recording evaluation (ReadProof) notes every word it reads, in the order of the level's reads, as ReadLevel does.
+        private void NoteRun(in WordRun run, Scratch scratch)
+        {
+            for (var i = run.Start; i < run.End; i++)
+                scratch.NoteRead(scratch.Addresses[run.Start] + (uint)offsets[i], (uint)scratch.Values[targets[i]]);
         }
     }
 
@@ -302,6 +339,11 @@ internal sealed partial class MaterializationProgram
     private readonly uint[] _tableOffsets;
     private readonly int[] _rangeLow;
     private readonly int[] _rangeHigh;
+    // The registers of the four words of each heap V# (ShaderResourcePlan.HeapRecordSources), heap after heap.
+    private readonly int[] _heapWords;
+
+    // The program evaluates the plan's heap V#s too (Output.HeapWords); without any there is nothing it leaves out.
+    internal bool EvaluatesHeaps { get; }
 
     [ThreadStatic]
     private static Scratch? _scratch;
@@ -384,8 +426,10 @@ internal sealed partial class MaterializationProgram
     }
 
     private MaterializationProgram(int registerCount, ulong[] constants, bool[] constantValid, Level[] levels, int[][] sourceWords, int[] tableWords,
-        uint[] tableOffsets, int[] rangeLow, int[] rangeHigh)
+        uint[] tableOffsets, int[] rangeLow, int[] rangeHigh, int[]? heapWords)
     {
+        _heapWords = heapWords ?? [];
+        EvaluatesHeaps = heapWords is not null;
         _registerCount = registerCount;
         _constants = constants;
         _constantValid = constantValid;
@@ -404,12 +448,12 @@ internal sealed partial class MaterializationProgram
 
     internal static MaterializationProgram? Build(ShaderResourcePlan plan, out string reason)
     {
-        // DeviceAddressRangePlanner.Evaluate appends ranges for stores through V#s a program loads
-        // itself (function buffer accesses, device descriptor tables); the program evaluates only
-        // the planned handle ranges, so such plans take the full materialization.
+        // DeviceAddressRangePlanner.Evaluate appends ranges for stores through V#s a program loads itself (function buffer
+        // accesses, device descriptor tables). The program evaluates the planned ranges only; the full materialization adds
+        // those after it (DeviceAddressRangePlanner.Extend), and the fast one, which cannot, refuses such plans
+        // (ResourceMaterializer.CanMaterializeFast).
         reason = plan.IndirectImages.Count != 0 ? "indirect_images" : plan.BufferCandidateTables.Count != 0 ? "candidate_tables" :
-            plan.DeviceDescriptorTables.Count != 0 ||
-            plan.Graph.Program.FunctionBufferAccesses.Count != 0 ? "device_descriptor_tables" : "";
+            AddedRangePlans ? "" : DeviceAddressRangePlanner.AddsInterpretedRanges(plan) ? "device_descriptor_tables" : "";
         if (reason.Length != 0)
         {
             return null;
@@ -433,13 +477,20 @@ internal sealed partial class MaterializationProgram
             }
         }
 
+        // A heap V# the program cannot evaluate is left to ResourceMaterializer.TryEvaluateHeaps, on the full path, and
+        // costs the rest of the plan nothing: built again without them.
+        if (plan.HeapRecordSources.Count != 0 && Build(plan, new Builder(plan), heaps: true) is { } whole)
+        {
+            return whole;
+        }
+
         var builder = new Builder(plan);
-        var program = Build(plan, builder);
+        var program = Build(plan, builder, heaps: plan.HeapRecordSources.Count == 0);
         reason = program is null ? builder.Reason ?? "layout" : "";
         return program;
     }
 
-    private static MaterializationProgram? Build(ShaderResourcePlan plan, Builder builder)
+    private static MaterializationProgram? Build(ShaderResourcePlan plan, Builder builder, bool heaps)
     {
         var sourceWords = new int[plan.MaterializationSources.Count][];
         for (var index = 0; index < sourceWords.Length; index++)
@@ -492,8 +543,29 @@ internal sealed partial class MaterializationProgram
             }
         }
 
-        return builder.Finish(sourceWords, tableWords, tableOffsets, rangeLow, rangeHigh);
+        int[]? heapWords = null;
+        if (heaps)
+        {
+            heapWords = new int[plan.HeapRecordSources.Count * HeapDwords];
+            for (var index = 0; index < heapWords.Length; index++)
+            {
+                var source = plan.HeapRecordSources[index / HeapDwords].Source;
+                if (source >= plan.DescriptorSources.Count || plan.DescriptorSources[(int)source].Dwords is not { Length: HeapDwords } dwords ||
+                    !builder.Register(dwords[index % HeapDwords], out heapWords[index]))
+                {
+                    return null;
+                }
+            }
+        }
+
+        return builder.Finish(sourceWords, tableWords, tableOffsets, rangeLow, rangeHigh, heapWords);
     }
+
+    internal const int HeapDwords = 4;
+
+    // SHARPEMU_RESOURCE_ADDED_RANGE_PROGRAMS=0 builds no program for a plan the planner adds ranges to, as before: every
+    // descriptor and table word of it is walked by the general evaluator.
+    private static readonly bool AddedRangePlans = Environment.GetEnvironmentVariable("SHARPEMU_RESOURCE_ADDED_RANGE_PROGRAMS") != "0";
 
     private sealed class Builder(ShaderResourcePlan plan)
     {
@@ -689,7 +761,8 @@ internal sealed partial class MaterializationProgram
             }
         }
 
-        public MaterializationProgram Finish(int[][] sourceWords, int[] tableWords, uint[] tableOffsets, int[] rangeLow, int[] rangeHigh)
+        public MaterializationProgram Finish(int[][] sourceWords, int[] tableWords, uint[] tableOffsets, int[] rangeLow, int[] rangeHigh,
+            int[]? heapWords)
         {
             var levelCount = 1;
             foreach (var level in _registerLevels)
@@ -728,7 +801,7 @@ internal sealed partial class MaterializationProgram
             }
 
             return new MaterializationProgram(_constants.Count, [.. _constants], [.. _constantValid], levels, sourceWords, tableWords, tableOffsets,
-                rangeLow, rangeHigh);
+                rangeLow, rangeHigh, heapWords);
         }
     }
 
@@ -758,12 +831,17 @@ internal sealed partial class MaterializationProgram
         public int TableLength;
         public DeviceAddressRange[] Ranges = new DeviceAddressRange[8];
         public int RangeCount;
+        // The words of the plan's heap V#s, heap after heap.
+        public uint[] Heaps = new uint[2 * HeapDwords];
+        public int HeapCount;
 
         public Span<uint> Source(int index) => Words.AsSpan(Offsets[index], Offsets[index + 1] - Offsets[index]);
 
         public Span<uint> TableWords => Table.AsSpan(0, TableLength);
 
         public ReadOnlySpan<DeviceAddressRange> RangeValues => Ranges.AsSpan(0, RangeCount);
+
+        public ReadOnlySpan<uint> HeapWords(int heap) => Heaps.AsSpan(heap * HeapDwords, HeapDwords);
     }
 
     internal bool TryRunInto(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, int additionalTableWords, Output output) =>
@@ -1141,6 +1219,24 @@ internal sealed partial class MaterializationProgram
         for (var index = 0; index < planned.Count; index++)
         {
             output.Ranges[index] = RangeOf(planned[index], index, values, valid);
+        }
+
+        // Every draw reads its heap V#s, whatever its branches leave active (TryEvaluateHeaps).
+        if (output.Heaps.Length < _heapWords.Length)
+        {
+            output.Heaps = new uint[_heapWords.Length];
+        }
+
+        output.HeapCount = _heapWords.Length / HeapDwords;
+        for (var index = 0; index < _heapWords.Length; index++)
+        {
+            var register = _heapWords[index];
+            if (!valid[register])
+            {
+                return false;
+            }
+
+            output.Heaps[index] = (uint)values[register];
         }
 
         return true;

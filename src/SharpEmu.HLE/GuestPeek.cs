@@ -10,10 +10,13 @@ namespace SharpEmu.HLE;
 /// a line whenever the bytes change, so a value the title computes once (a resolution, a mode flag) can be watched
 /// being written without a debugger. A path is <c>base[,offset...]</c>: start at base, then for each offset read the
 /// 64-bit pointer at the current address and add the offset (so <c>G,8,0xC18</c> is <c>*(*G + 8) + 0xC18</c>).
-/// Numbers are hex with or without 0x. Off unless the variable is set.
+/// Numbers are hex with or without 0x. SHARPEMU_GUEST_PEEK_MS=<c>1..1000</c> sets another interval, for a value that
+/// lives for one frame only. A path is logged at most 5,000 times. Off unless the variable is set.
 /// </summary>
 public static class GuestPeek
 {
+    internal const int DefaultIntervalMs = 200;
+    private const int MaxLinesPerPath = 5000;
     private static int _started;
 
     public static void Start(ICpuMemory memory)
@@ -40,8 +43,25 @@ public static class GuestPeek
             }
         }
 
-        var thread = new Thread(() => Run(memory, entries)) { IsBackground = true, Name = "GuestPeek" };
+        var interval = ParseInterval(Environment.GetEnvironmentVariable("SHARPEMU_GUEST_PEEK_MS"));
+        var thread = new Thread(() => Run(memory, entries, interval)) { IsBackground = true, Name = "GuestPeek" };
         thread.Start();
+    }
+
+    internal static int ParseInterval(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return DefaultIntervalMs;
+        }
+
+        if (int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var interval) && interval is >= 1 and <= 1000)
+        {
+            return interval;
+        }
+
+        Console.Error.WriteLine($"[PEEK] SHARPEMU_GUEST_PEEK_MS='{text}' is not a number from 1 to 1000; using {DefaultIntervalMs}.");
+        return DefaultIntervalMs;
     }
 
     private static ulong ParseHex(string text)
@@ -55,8 +75,9 @@ public static class GuestPeek
         return ulong.Parse(text, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
     }
 
-    private static void Run(ICpuMemory memory, List<(string Text, ulong[] Path, int Length)> entries)
+    private static void Run(ICpuMemory memory, List<(string Text, ulong[] Path, int Length)> entries, int interval)
     {
+        var lines = new int[entries.Count];
         var last = new string?[entries.Count];
         var lastAddress = new ulong[entries.Count];
         var clock = System.Diagnostics.Stopwatch.StartNew();
@@ -70,6 +91,11 @@ public static class GuestPeek
 
             for (var i = 0; i < entries.Count; i++)
             {
+                if (lines[i] > MaxLinesPerPath)
+                {
+                    continue;
+                }
+
                 var (text, path, length) = entries[i];
                 var address = path[0];
                 var resolved = true;
@@ -85,12 +111,18 @@ public static class GuestPeek
                 {
                     last[i] = hex;
                     lastAddress[i] = address;
+                    if (++lines[i] > MaxLinesPerPath)
+                    {
+                        Console.Error.WriteLine($"[PEEK] path={text} changed {MaxLinesPerPath} times; no longer logged");
+                        continue;
+                    }
+
                     Console.Error.WriteLine(
                         $"[PEEK] t={clock.ElapsedMilliseconds}ms path={text} address=0x{address:X16} bytes={hex}");
                 }
             }
 
-            Thread.Sleep(200);
+            Thread.Sleep(interval);
         }
     }
 }

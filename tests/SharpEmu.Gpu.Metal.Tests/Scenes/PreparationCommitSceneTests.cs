@@ -68,6 +68,9 @@ public sealed class PreparationCommitSceneTests(ITestOutputHelper output) : Scen
         Assert.Equal(4, reported.Length);
         Assert.All(reported, line => Assert.Contains(dispatch ? "A dispatch is" : "A draw is", line));
         Assert.All(reported, line => Assert.Contains("cause=Budget", line));
+        // Stacks are only taken once there is something to report, so the first line has none and the next ones do.
+        Assert.Contains("not kept", reported[0]);
+        Assert.All(reported[1..], line => Assert.DoesNotContain("not kept", line));
         Assert.Contains(nameof(ACommitBetweenPreparingAndEncodingIsReported), lines.ToString());
         Assert.Empty(rig.Fatals);
     }

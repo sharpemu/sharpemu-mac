@@ -3,6 +3,7 @@
 
 using System.Collections.Generic;
 using System.Linq;
+using SharpEmu.ShaderCompiler.Ir;
 
 namespace SharpEmu.ShaderCompiler.Resources;
 
@@ -130,6 +131,23 @@ public sealed class ResourceSpecialization : IEquatable<ResourceSpecialization>
             First("samplers", Samplers, other.Samplers) ?? "unequal";
     }
 
+    /// <summary>Whether the two differ in nothing but how the plan's own buffers place their records (their PackedStride).</summary>
+    public bool DiffersOnlyInBufferPlacement(ResourceSpecialization other)
+    {
+        if (Buffers.Count != other.Buffers.Count || Equals(other))
+        {
+            return false;
+        }
+
+        var placedAlike = other.Clone();
+        for (var index = 0; index < Buffers.Count; index++)
+        {
+            placedAlike.Buffers[index] = other.Buffers[index] with { PackedStride = Buffers[index].PackedStride };
+        }
+
+        return Equals(placedAlike);
+    }
+
     public override int GetHashCode()
     {
         var hash = new HashCode();
@@ -168,7 +186,8 @@ public sealed class ResourceSpecialization : IEquatable<ResourceSpecialization>
         Samplers = [.. Samplers],
     };
 
-    // The specialization of a plan before any draw: raw buffers and the tracked image classes.
+    // The specialization of a plan before any draw: raw buffers and the tracked image classes. An image every access of
+    // which is a DIM_CUBE instruction is a cube: nothing else can be read through it (ImageResource.CubeAccess).
     // stableImageBindings: the plan's image binding policy (ShaderResourcePlan.StableImageBindings), which ApplyTo checks.
     public static ResourceSpecialization Default(ShaderResourceInfo info, bool stableImageBindings = false) => new()
     {
@@ -181,8 +200,30 @@ public sealed class ResourceSpecialization : IEquatable<ResourceSpecialization>
                 : image.NumericClass,
             image.Dimension == ImageDimension.Unknown ? ImageDimension.Dim2D : image.Dimension,
             image.MipCount, image.ConversionFormat, image.ShaderSwizzle,
-            image.IndirectRoot, image.IndirectMappingOffset, image.IndirectSearchIterations, image.Cube, image.EmulatedCompareFunction)).ToList(),
+            image.IndirectRoot, image.IndirectMappingOffset, image.IndirectSearchIterations, image.Cube || image.CubeAccess, image.EmulatedCompareFunction)).ToList(),
     };
+
+    // What a dispatch or draw of the plan will most likely specialize it with, for work done before the first one: Default,
+    // with the numeric class of a directly bound image taken from what the program does with its texels. An image the shader
+    // picks at run time (a heap or call record, a table) has a fixed class here, and the shader asks for the real one.
+    public static ResourceSpecialization Predict(ShaderResourcePlan plan)
+    {
+        var specialization = Default(plan.Info, plan.StableImageBindings);
+        var classes = Gen5ImageLoadClassAnalysis.Analyze(plan.Graph.Program, plan.Graph.Memory.Entries, plan.Info.Images.Count);
+        for (var index = 0; index < classes.Length; index++)
+        {
+            var image = plan.Info.Images[index];
+            var source = plan.DescriptorSources[(int)image.Source];
+            if (source.Heap is null && source.CallRecord is null && source.IndirectImage is null &&
+                classes[index] is ImageNumericClass.Uint or ImageNumericClass.Sint && image.NumericClass == ImageNumericClass.Unsupported &&
+                !image.Atomic && !image.DepthCompare && image.IndirectRoot == DescriptorConstants.NoIndex)
+            {
+                specialization.Images[index] = specialization.Images[index] with { NumericClass = classes[index] };
+            }
+        }
+
+        return specialization;
+    }
 }
 
 // A plan's resource tables with one draw's specialization applied, which the emitter

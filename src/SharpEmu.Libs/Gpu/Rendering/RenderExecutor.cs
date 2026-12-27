@@ -98,25 +98,41 @@ public sealed partial class RenderExecutor
     // Vulkan presenter's slice workers). Record-side state the stream asks about lives there.
     private RenderRecorder? DirectRecorder => _recorder as RenderRecorder;
 
+    // For the questions about the open pass: an executor that hands its records to a sink has no answer to them, and one
+    // it made up would leave stores unordered. Its owner asks the recorder behind the sink.
+    private RenderRecorder OwnRecorder => DirectRecorder ??
+        throw new InvalidOperationException("This executor's records go to a sink: ask the recorder behind it about the open pass.");
+
     /// <summary>
     /// Whether the open render pass holds shader stores no barrier has ordered yet: fragment stores
     /// whose pass end is deferred, or vertex stores the draw's own barrier does not cover. A guest
     /// cache flush or invalidate in the pass has nothing else to make visible to later draws.
     /// </summary>
-    public bool HasUnorderedStoresInOpenPass => DirectRecorder?.HasUnorderedStoresInOpenPass ?? false;
+    public bool HasUnorderedStoresInOpenPass => OwnRecorder.HasUnorderedStoresInOpenPass;
 
     /// <summary>
     /// A consumer of earlier shader stores can follow: the guest flushed or invalidated its
     /// caches. Ends the render pass that holds deferred fragment-stage stores, if any.
     /// </summary>
-    public void ReleaseShaderWrites() => DirectRecorder?.ReleaseShaderWrites();
+    public void ReleaseShaderWrites() => OwnRecorder.ReleaseShaderWrites();
+
+    /// <summary>
+    /// A guest flush the open pass needs neither a barrier nor its end for: its deferred stores are ordered per pixel, and
+    /// every later draw is checked against them (RenderRecorder.HeldReleases). False when the caller has to order them.
+    /// </summary>
+    public bool TryHoldRelease() => OwnRecorder.TryHoldRelease();
+
+    /// <summary>See <see cref="RenderRecorder.TakeVertexStoresToOrder"/>.</summary>
+    internal bool TakeVertexStoresToOrder() => OwnRecorder.TakeVertexStoresToOrder();
 
     // Host index data a record carries: a scratch buffer the next draw reuses when the record is
     // recorded at once, a copy of it otherwise.
     private byte[] RecordIndexData(byte[] scratch, int length) =>
         DirectRecorder is not null ? scratch : scratch.AsSpan(0, length).ToArray();
 
+    // By pixel program address, for the program state of the stamp (PixelStageWritesMemory).
     private readonly Dictionary<ulong, bool> _pixelStoreDecisions = new();
+    private (long ContentEpoch, long Registrations) _pixelStoreDecisionsStamp;
 
     // The draw packet asked to be executed even when its pipeline is still compiling.
     private bool _drawMustExecute;

@@ -271,6 +271,34 @@ public sealed partial class Ps5PkgTests
         }, readAhead: 0);
     }
 
+    // A block's buffer as garbage is a large object: a game that streams would collect the whole heap several times a second.
+    [Fact]
+    public void BlocksThatReplaceOthersUseTheirBuffersAgain()
+    {
+        WithSource((source, expected) =>
+        {
+            var files = ListFiles(source, source.LookUp(string.Empty), string.Empty).Where(expected.ContainsKey).ToArray();
+            void ReadEverything()
+            {
+                foreach (var file in files)
+                {
+                    Assert.Equal(expected[file], ReadAll(source, source.LookUp(file), int.MaxValue));
+                }
+            }
+
+            ReadEverything();
+            var (made, decoded) = (source.BuffersMade, source.DecodedBytes);
+            Assert.NotEqual(0, made);
+            for (var round = 0; round < 20; round++)
+            {
+                ReadEverything();
+            }
+
+            Assert.True(source.DecodedBytes >= 10 * decoded, "The cache of one block must decode again.");
+            Assert.Equal(made, source.BuffersMade);
+        }, cacheBytes: 1, readAhead: 0);
+    }
+
     [Theory]
     [InlineData(256L << 20, 8)]
     [InlineData(0x10000, 4)]

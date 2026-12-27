@@ -554,15 +554,9 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
     // the buffer, and the call reads it as any packet is read: bytes the GPU owns or a queued
     // command-processor write covers still wait. Grand Theft Auto V street: command-thread round trips
     // 10.7-12.3k -> 3.5k per 2 s, 31.4 -> 33.4 median fps (means 31.3 -> 35.0), interleaved runs.
-    // SHARPEMU_CALL_READ_BEHIND=all reads behind earlier work at every call.
-    private static readonly bool CallsReadBehindAllWork =
-        Environment.GetEnvironmentVariable("SHARPEMU_CALL_READ_BEHIND") == "all";
-
-    // Set by a packet that may order earlier work before the command processor's reads; cleared by
-    // the read behind that work. Kept across submissions: an ordering packet at the end of one
-    // submission still covers a call at the start of the next.
-    private bool _callReadsBehindWork = true;
-
+    // SHARPEMU_CALL_READ_BEHIND=all reads behind earlier work at every call; the packets that count, and what else it can be set
+    // to, are in GpuCommandInterpreter.CallReads.cs.
+    //
     // Packets that order no earlier work before what the command processor reads next: state, draws,
     // dispatches, the end-of-pipe signals (a release writes its label once the work before it is
     // done, but the command processor does not wait for it; a wait on that label does) and a rewind
@@ -579,22 +573,6 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
                 PacketOpcode.EventWriteEndOfPipe or PacketOpcode.EventWriteEndOfShader or PacketOpcode.Rewind => true,
             _ => false,
         };
-
-    // The read names the whole buffer, so a host that waits for that work brings all of it in at once.
-    private void ReadBehindEarlierWork(ulong address, uint dwordCount)
-    {
-        if (!_callReadsBehindWork && !CallsReadBehindAllWork)
-        {
-            return;
-        }
-
-        _callReadsBehindWork = false;
-        Span<byte> first = stackalloc byte[sizeof(uint)];
-        var span = CommandSpan(address, BufferEnd(address, dwordCount));
-        _ = CallsReadBehindAllWork
-            ? _host.TryReadCommandSpan(address, first, span, operand: true)
-            : _host.TryReadCalledCommands(address, first, span, (ulong)dwordCount * sizeof(uint));
-    }
 
     // The most of a command buffer one read names to the host (ICommandStreamHost.TryReadCommandSpan).
     internal const ulong MaxCommandSpanBytes = 1UL << 20;
@@ -849,11 +827,6 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
                 _dispatchMayOverlap = false;
             }
 
-            if (!_callReadsBehindWork && !LeavesCallReadUnordered(opcode, header))
-            {
-                _callReadsBehindWork = true;
-            }
-
             var handler = _packetHandlers[opcode];
             if (handler is null)
             {
@@ -879,6 +852,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
                 }
             }
 
+            NoteCallReadOrder(opcode, header, payload);
             if (!KeepsPacketWindows(header, payload))
             {
                 _packetWindowGeneration++;
@@ -1035,7 +1009,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
 
                 if (opcode != PacketOpcode.Nop) _lastWriteLength = 0;
                 if (_dispatchMayOverlap && !DispatchOverlap.Keeps(opcode, header)) _dispatchMayOverlap = false;
-                if (!_callReadsBehindWork && !LeavesCallReadUnordered(opcode, header)) _callReadsBehindWork = true;
+                NoteCallReadOrder(opcode, header, payload);
                 _packetAddress = cursor.Address + (ulong)offset * sizeof(uint);
                 var packet = new PacketContext(header, _packetAddress, offset, cursor.Remaining, cursor.DwordCount);
                 _packetSerial++;

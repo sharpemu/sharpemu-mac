@@ -234,6 +234,50 @@ static inline uint sharpemu_format_d16_expand(uint value, uint nfmt)
     return as_type<uint>((float)as_type<half>((ushort)(value & 0xFFFFu)));
 }
 
+// The bits mask names of one dword, merged by an atomic access: for bits narrower than a byte, and for a GLC
+// store, whose value goes to the device-coherent level (coherent_load_prelude.msl).
+static inline void sharpemu_merge_word_coherent(device uint* word, uint value, uint mask)
+{
+    device atomic_uint* shared = (device atomic_uint*)word;
+    if (mask == 0xFFFFFFFFu)
+    {
+        atomic_store_explicit(shared, value, memory_order_relaxed);
+        return;
+    }
+    uint observed = atomic_load_explicit(shared, memory_order_relaxed);
+    while (!atomic_compare_exchange_weak_explicit(shared, &observed, (observed & ~mask) | (value & mask), memory_order_relaxed, memory_order_relaxed))
+    {
+    }
+}
+
+// The bits mask names of one dword, merged in place: the other bits survive stores from neighbouring
+// invocations. Metal stores a byte without touching the bytes beside it, so whole bytes are stored as
+// they are. Only bits that share a byte with bits the store leaves alone (a 10-bit component of a dword)
+// need the compare-exchange, which costs several times a store, more when many lanes store one dword.
+static inline void sharpemu_merge_word(device uint* word, uint value, uint mask)
+{
+    if (mask == 0xFFFFFFFFu)
+    {
+        *word = value;
+        return;
+    }
+    uint whole = ((mask & 0x7F7F7F7Fu) + 0x01010101u) & mask & 0x80808080u;
+    uint named = (((mask & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | mask) & 0x80808080u;
+    if (whole == named)
+    {
+        device uchar* p = (device uchar*)word;
+        for (uint i = 0u; i < 4u; i++)
+        {
+            if ((mask >> (i * 8u) & 0xFFu) != 0u)
+            {
+                p[i] = (uchar)(value >> (i * 8u));
+            }
+        }
+        return;
+    }
+    sharpemu_merge_word_coherent(word, value, mask);
+}
+
 struct Gen5AddressRange
 {
     ulong first_page;
@@ -388,7 +432,7 @@ static inline void sharpemu_store_device_dword(device const Gen5AddressRange* ra
     }
 }
 
-static inline void sharpemu_store_device_masked_word(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache, ulong address, uint value, uint mask)
+static inline void sharpemu_store_device_masked_word(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache, ulong address, uint value, uint mask, bool glc)
 {
     if (mask == 0u)
     {
@@ -400,20 +444,18 @@ static inline void sharpemu_store_device_masked_word(device const Gen5AddressRan
     {
         return;
     }
-    if (mask == 0xFFFFFFFFu)
+    if (glc)
     {
-        *word = value;
-        return;
+        sharpemu_merge_word_coherent(word, value, mask);
     }
-    device atomic_uint* atomic_word = (device atomic_uint*)word;
-    uint observed = atomic_load_explicit(atomic_word, memory_order_relaxed);
-    while (!atomic_compare_exchange_weak_explicit(atomic_word, &observed, (observed & ~mask) | value, memory_order_relaxed, memory_order_relaxed))
+    else
     {
+        sharpemu_merge_word(word, value, mask);
     }
 }
 
 // A sub-dword store merges into the dwords it touches.
-static inline void sharpemu_store_device_bytes(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache, ulong address, uint value, uint count)
+static inline void sharpemu_store_device_bytes(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache, ulong address, uint value, uint count, bool glc)
 {
     uint element_mask = count == 1u ? 0xFFu : 0xFFFFu;
     uint alignment = (uint)(address & 3ul);
@@ -422,8 +464,8 @@ static inline void sharpemu_store_device_bytes(device const Gen5AddressRange* ra
     uint carry_shift = 32u - shift;
     bool crosses = alignment + count > 4u;
     uint masked = value & element_mask;
-    sharpemu_store_device_masked_word(ranges, range_count, faults, fault_words, cache, aligned, masked << shift, element_mask << shift);
-    sharpemu_store_device_masked_word(ranges, range_count, faults, fault_words, cache, aligned + 4ul, crosses ? (masked >> carry_shift) : 0u, crosses ? (element_mask >> carry_shift) : 0u);
+    sharpemu_store_device_masked_word(ranges, range_count, faults, fault_words, cache, aligned, masked << shift, element_mask << shift, glc);
+    sharpemu_store_device_masked_word(ranges, range_count, faults, fault_words, cache, aligned + 4ul, crosses ? (masked >> carry_shift) : 0u, crosses ? (element_mask >> carry_shift) : 0u, glc);
 }
 
 // BUFFER/GLOBAL/GDS ATOMIC_INC_U32 and ATOMIC_DEC_U32 wrap against DATA (RDNA2 ISA MUBUF/FLAT atomics):
@@ -499,6 +541,61 @@ struct Gen5StageResources
     device atomic_uint* step_report [[id(2)]];
 };
 
+// condition ? yes : no with both sides computed first. Written with ?: in place, a side that calls a function
+// (fmax, sqrt, ctz) or tests more conditions stays a branch in the compiled program: four in ten basic blocks of
+// a large compute program came from such expressions, on values that have no side effect.
+template <typename T>
+static inline T sharpemu_pick(bool condition, T yes, T no)
+{
+    return condition ? yes : no;
+}
+
+// V_MAX_F32 and V_MIN_F32 of two registers while f32 input denormals are flushed (TryNativeMinMaxF32 in
+// Gen5MslTranslator.Alu.cs): fmax and fmin give the number when one operand is NaN; a NaN a answers b, and operands
+// that compare equal (the same bits, or +0 and -0) need the AND or OR of the bits.
+static inline uint sharpemu_fmax_f32(uint a, uint b)
+{
+    float x = as_type<float>(a);
+    float y = as_type<float>(b);
+    uint number = as_type<uint>(fmax(x, y));
+    uint equal = a & b;
+    uint ordered = x == y ? equal : number;
+    return isnan(x) ? b : ordered;
+}
+
+static inline uint sharpemu_fmin_f32(uint a, uint b)
+{
+    float x = as_type<float>(a);
+    float y = as_type<float>(b);
+    uint number = as_type<uint>(fmin(x, y));
+    uint equal = a | b;
+    uint ordered = x == y ? equal : number;
+    return isnan(x) ? b : ordered;
+}
+
+// Whether bytes at an element's unswizzled offset are in range of a V# in scalar registers, by the OOB_SELECT of its
+// word 3 (DeviceBufferOutOfRangeCheck in Gen5MslTranslator.Resources.cs has the rules). No operand passes 32 bits: a
+// stride has 14, and soffset is taken off records only where it is not past them. A subtraction that wraps belongs to
+// a comparison the test beside it has already failed.
+static inline bool sharpemu_element_in_range(
+    uint word3, uint index, uint records, uint soffset, uint stride, bool swizzled, uint offset, uint bytes, bool formatted)
+{
+    uint mode = (word3 >> 28u) & 3u;
+    bool valid = ((word3 >> 12u) & 0x7Fu) != 0u;
+    bool reducible = soffset <= records;
+    uint reduced = reducible ? records - soffset : 0u;
+    bool in_record = (bytes <= stride) & (offset <= stride - bytes);
+    bool below_stride = offset < stride;
+    bool structured = (index < records) & (formatted ? in_record : below_stride);
+    bool raw_swizzled = (index < reduced) & in_record;
+    bool raw_linear = (bytes <= reduced) & (offset <= reduced - bytes);
+    bool raw = reducible & (swizzled ? raw_swizzled : raw_linear);
+    bool indexed = index < records;
+    bool bound = records != 0u;
+    bool in_range = mode == 0u ? structured : mode == 1u ? indexed : mode == 2u ? bound : raw;
+    return valid & in_range;
+}
+
 // A raw dword load: the address truncates to the dword it lands in, which is what the
 // hardware does for S_BUFFER_LOAD_DWORD and BUFFER_LOAD_DWORD and what the SPIR-V
 // backend emits. Out of range reads zero. The load is always issued, and a select discards
@@ -517,19 +614,21 @@ static inline uint sharpemu_load_dword(device uint* b, uint bytes, uint addr)
 
 // Up to four consecutive raw dwords of an S_BUFFER_LOAD/BUFFER_LOAD_DWORDXn, each what
 // sharpemu_load_dword reads at addr + 4 * i, wrapping with the address as it does.
+// The components are written out: Metal's compiler unrolls a loop over them at every place the function is
+// inlined, several hundred in a large program, and each time walks everything computed from the result.
 template <int N>
 static inline uint4 sharpemu_load_dwords(device uint* b, uint bytes, uint addr)
 {
-    uint4 result = uint4(0u);
     uint words = bytes >> 2;
     uint last = max(words, 1u) - 1u;
-    for (int i = 0; i < N; i++)
-    {
-        uint index = ((addr >> 2) + (uint)i) & 0x3FFFFFFFu;
-        uint value = b[index > last ? last : index];
-        result[i] = index < words ? value : 0u;
-    }
-    return result;
+    uint4 index = ((addr >> 2) + uint4(0u, 1u, 2u, 3u)) & 0x3FFFFFFFu;
+    uint4 read = min(index, uint4(last));
+    uint4 result = uint4(0u);
+    result.x = b[read.x];
+    if (N > 1) result.y = b[read.y];
+    if (N > 2) result.z = b[read.z];
+    if (N > 3) result.w = b[read.w];
+    return select(uint4(0u), result, index < words);
 }
 
 // The dword at an aligned address with only its bytes past the binding's end zero. A format
@@ -570,6 +669,8 @@ static inline uint sharpemu_load_word(device uint* b, uint bytes, uint addr)
 // are whole dwords. An aligned run that lies inside the binding is plain dword loads;
 // anything else (an odd bias, a run that crosses the end) reads each dword through
 // sharpemu_load_word, which assembles a straddled dword and reads zero past the end.
+// The components are written out: Metal's compiler unrolls a loop over them at every place the function is
+// inlined, several hundred in a large program, and each time walks everything computed from the result.
 template <int N>
 static inline uint4 sharpemu_load_words(device uint* b, uint bytes, uint addr)
 {
@@ -577,17 +678,17 @@ static inline uint4 sharpemu_load_words(device uint* b, uint bytes, uint addr)
     if ((addr & 3u) == 0u && addr <= bytes && (uint)(4 * N) <= bytes - addr)
     {
         uint index = addr >> 2;
-        for (int i = 0; i < N; i++)
-        {
-            result[i] = b[index + (uint)i];
-        }
+        result.x = b[index];
+        if (N > 1) result.y = b[index + 1u];
+        if (N > 2) result.z = b[index + 2u];
+        if (N > 3) result.w = b[index + 3u];
     }
     else
     {
-        for (int i = 0; i < N; i++)
-        {
-            result[i] = sharpemu_load_word(b, bytes, addr + (uint)(4 * i));
-        }
+        result.x = sharpemu_load_word(b, bytes, addr);
+        if (N > 1) result.y = sharpemu_load_word(b, bytes, addr + 4u);
+        if (N > 2) result.z = sharpemu_load_word(b, bytes, addr + 8u);
+        if (N > 3) result.w = sharpemu_load_word(b, bytes, addr + 12u);
     }
     return result;
 }
@@ -638,44 +739,60 @@ static inline void sharpemu_store_bytes(device uint* b, uint bytes, uint addr, u
     }
 }
 
-static inline void sharpemu_store_masked_word(device uint* b, uint bytes, uint index, uint value, uint mask)
+// One dword of a formatted element at any byte address: aligned dwords and halves as such, other whole
+// bytes one by one, anything narrower through the one or two dwords it lies in. A half goes in as two bytes at
+// once: the compiler may take a ushort and a uint for different memory, and a load of the dword after the store
+// in the same thread for one before it. Bytes may be part of anything.
+static inline void sharpemu_store_element_word(device uint* b, uint addr, uint value, uint mask)
 {
-    if (mask == 0u || index >= (bytes >> 2))
+    device uchar* p = (device uchar*)b + addr;
+    if (mask == 0xFFFFFFFFu && (addr & 3u) == 0u)
     {
-        return;
+        b[addr >> 2] = value;
     }
-    if (mask == 0xFFFFFFFFu)
+    else if (mask == 0xFFFFu && (addr & 1u) == 0u)
     {
-        b[index] = value;
-        return;
+        *(device uchar2*)p = as_type<uchar2>((ushort)value);
     }
-    // The other bits of the word survive stores from neighbouring invocations.
-    device atomic_uint* word = (device atomic_uint*)(b + index);
-    uint observed = atomic_load_explicit(word, memory_order_relaxed);
-    while (!atomic_compare_exchange_weak_explicit(word, &observed, (observed & ~mask) | value, memory_order_relaxed, memory_order_relaxed))
+    else if (mask == 0xFFu)
     {
+        *p = (uchar)value;
+    }
+    else
+    {
+        uint shift = (addr & 3u) * 8u;
+        sharpemu_merge_word(b + (addr >> 2), value << shift, mask << shift);
+        if (shift != 0u && (mask >> (32u - shift)) != 0u)
+        {
+            sharpemu_merge_word(b + (addr >> 2) + 1u, value >> (32u - shift), mask >> (32u - shift));
+        }
     }
 }
 
-static inline void sharpemu_store_element(device uint* b, uint bytes, uint addr, uint count, uint4 values, uint4 masks)
+// The count dwords of a formatted element. The caller has checked the element's bytes against the
+// binding's end, whose size need not be a multiple of four.
+static inline void sharpemu_store_element(device uint* b, uint addr, uint count, uint4 values, uint4 masks)
+{
+    for (uint k = 0u; k < count; k++)
+    {
+        sharpemu_store_element_word(b, addr + k * 4u, values[k], masks[k]);
+    }
+}
+
+static inline void sharpemu_store_element_coherent(device uint* b, uint addr, uint count, uint4 values, uint4 masks)
 {
     uint shift = (addr & 3u) * 8u;
-    uint index = addr >> 2;
-    uint carryValue = 0u;
-    uint carryMask = 0u;
-    for (uint k = 0u; k <= count; k++)
+    for (uint k = 0u; k < count; k++)
     {
-        uint value = carryValue;
-        uint mask = carryMask;
-        if (k < count)
+        device uint* word = b + (addr >> 2) + k;
+        if ((masks[k] << shift) != 0u)
         {
-            uint element = values[k] & masks[k];
-            value |= element << shift;
-            mask |= masks[k] << shift;
-            carryValue = shift == 0u ? 0u : element >> (32u - shift);
-            carryMask = shift == 0u ? 0u : masks[k] >> (32u - shift);
+            sharpemu_merge_word_coherent(word, values[k] << shift, masks[k] << shift);
         }
-        sharpemu_store_masked_word(b, bytes, index + k, value, mask);
+        if (shift != 0u && (masks[k] >> (32u - shift)) != 0u)
+        {
+            sharpemu_merge_word_coherent(word + 1u, values[k] >> (32u - shift), masks[k] >> (32u - shift));
+        }
     }
 }
 
@@ -940,7 +1057,7 @@ static inline bool sharpemu_step_capped(device atomic_uint* report)
         {
             uint t6 = sharpemu_format_encode(v2, 8u, 0u, 3u);
             uint t7 = sharpemu_format_encode(v3, 8u, 0u, 3u);
-            sharpemu_store_element(b0, sharpemu_resources.buffer_bytes[0], t3, 1u, uint4(t6 | (t7 << 8u), 0u, 0u, 0u), uint4(0xFFFFu, 0x0u, 0x0u, 0x0u));
+            sharpemu_store_element(b0, t3, 1u, uint4(t6 | (t7 << 8u), 0u, 0u, 0u), uint4(0xFFFFu, 0x0u, 0x0u, 0x0u));
         }
     }
 }

@@ -447,6 +447,33 @@ public sealed class DrawRecipeSceneTests(ITestOutputHelper output) : SceneTestBa
     }
 
     // The switch flipped in a run (LiveSwitches): nothing kept from before the flip is played after it.
+    // A draw that repeats plays a recipe and prepares nothing: the movie trace has to see it all the same.
+    [Fact]
+    public void TheMovieTraceSeesEveryDrawOfAPlane()
+    {
+        using var rig = CreateRig();
+        if (rig is null || EngineReplayOff) return;
+        DrawRecipes.Mode = DrawRecipes.RecipeMode.On;
+        var world = Warm(rig);
+        var before = world.Render();
+        _ = DrawRecipes.TakeReport();
+        var lines = new List<string>();
+        var clock = 0L;
+        // Three seconds between two draws, so each has its line.
+        rig.Host.MovieTrace = new SharpEmu.Libs.Media.MoviePlaybackTrace(lines.Add, () => clock += 3 * System.Diagnostics.Stopwatch.Frequency, _ => true);
+        Assert.Equal(before, world.Render());
+        Assert.Equal(0, TakeCounters("traced")["plays"]);
+        var luma = $"[MEDIA][PLANES] luma=0x{world.Textures[0]:X} {TextureSize}x{TextureSize} ";
+        Assert.Equal(1 + Rounds, lines.Count);
+        Assert.Contains($"textures: 0x{world.Textures[0]:X}:{TextureSize}x{TextureSize}:format=", lines[0]);
+        Assert.All(lines[1..], line => Assert.StartsWith(luma, line));
+        Assert.EndsWith("zero=0 draws=3 changes=0 unreadable=0", lines[^1]);
+
+        world.Fill(world.Textures[0], 0);
+        world.Render();
+        Assert.Contains(lines, line => line.EndsWith("zero=1 draws=4 changes=1 unreadable=0: became zero"));
+    }
+
     [Fact]
     public void AFlipOfTheSwitchStartsWithoutRecipes()
     {

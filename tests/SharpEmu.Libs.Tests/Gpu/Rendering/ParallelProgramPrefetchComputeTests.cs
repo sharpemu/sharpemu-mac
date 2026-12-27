@@ -173,6 +173,57 @@ public sealed class ParallelProgramPrefetchComputeTests : IDisposable
         Assert.Equal(0, _concurrent.CrossChecks);
     }
 
+    // A wait on the resolver is laid at what the job it waited for had to do: its path, what that made for the first time,
+    // or that it was given up in the end.
+    [Theory]
+    [InlineData("rebound", "compute_rebound")]
+    [InlineData("permutation", "permutation")]
+    [InlineData("program", "program")]
+    [InlineData("abandoned", "abandoned")]
+    public void AWaitIsCountedByHowItsJobWasAnswered(string work, string kind)
+    {
+        using var started = new ManualResetEventSlim();
+        using var go = new ManualResetEventSlim();
+        _pipelines.BeforeComputeAhead = () =>
+        {
+            started.Set();
+            go.Wait();
+            SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.t_resolvePath = SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.ResolvePath.ComputeRebound;
+            SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.t_resolveWork = work switch
+            {
+                "permutation" => SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.ResolveWork.Permutation,
+                "program" => SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.ResolveWork.Program,
+                _ => SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.ResolveWork.None,
+            };
+            if (work == "abandoned") throw new InvalidOperationException("The GPU still writes a word of it.");
+        };
+        _prefetch.TakeResolverReport();
+        var banks = Banks().Snapshot();
+        _prefetch.Current = _prefetch.SubmitCompute(banks, 0, Initiator, 4, 2, 1, indirect: false);
+        started.Wait();
+        // The job goes on only once this thread waits for it, and a little later, so that the wait has a length.
+        var taker = Thread.CurrentThread;
+        var taking = false;
+        var release = new Thread(() =>
+        {
+            SpinWait.SpinUntil(() => Volatile.Read(ref taking) && (taker.ThreadState & ThreadState.WaitSleepJoin) != 0, TimeSpan.FromSeconds(20));
+            Thread.Sleep(5);
+            go.Set();
+        }) { IsBackground = true };
+        release.Start();
+        Volatile.Write(ref taking, true);
+        Assert.Equal(work != "abandoned", _prefetch.TryTakeCompute(banks, Initiator, 4, 2, 1, indirect: false, out _));
+        release.Join();
+
+        // The released job is counted once, with its time, and the report starts again from nothing.
+        var waits = WaitsBy().Where(static field => !field.EndsWith("=0.0/0", StringComparison.Ordinal));
+        Assert.Matches($"^{kind}=[1-9][0-9.]*/1$", Assert.Single(waits));
+        Assert.All(WaitsBy(), static field => Assert.EndsWith("=0.0/0", field));
+
+        string[] WaitsBy() =>
+            System.Text.RegularExpressions.Regex.Match(_prefetch.TakeResolverReport(), @"wait_by=\(([^)]*)\)").Groups[1].Value.Split(',');
+    }
+
     [Fact]
     public void AnAbandonedResolutionIsRefused()
     {

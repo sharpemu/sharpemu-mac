@@ -390,8 +390,8 @@ public sealed class SelfLoader : ISelfLoader
         if (clearVirtualMemory)
         {
             GuestBytePatcher.ApplyFromEnvironment(virtualMemory, programHeaders, imageBase);
-            ApplyTitleDisplayPatch(virtualMemory, programHeaders, imageBase, applicationInfo.TitleId);
-            EngineResolution.ApplyMainExecutable(virtualMemory, programHeaders, imageBase);
+            var titlePatched = ApplyTitleDisplayPatch(virtualMemory, programHeaders, imageBase, applicationInfo.TitleId);
+            EngineResolution.ApplyMainExecutable(virtualMemory, programHeaders, imageBase, sceneCapTaken: titlePatched);
             ApplyDemonsSoulsConvars(applicationInfo.TitleId);
         }
 
@@ -706,7 +706,7 @@ public sealed class SelfLoader : ISelfLoader
 
     /// <summary>Rewrites a title's compiled display sizes to the display the host advertises
     /// through sceVideoOut; see <see cref="TitleDisplayPatches"/>.</summary>
-    private static void ApplyTitleDisplayPatch(
+    private static bool ApplyTitleDisplayPatch(
         IVirtualMemory virtualMemory,
         IReadOnlyList<ProgramHeader> programHeaders,
         ulong imageBase,
@@ -715,11 +715,12 @@ public sealed class SelfLoader : ISelfLoader
         var (width, height) = SharpEmu.Libs.VideoOut.HostVideoHost.CurrentOptions.GuestDisplaySize;
         try
         {
-            TitleDisplayPatches.Apply(virtualMemory, programHeaders, imageBase, titleId, width, height);
+            return TitleDisplayPatches.Apply(virtualMemory, programHeaders, imageBase, titleId, width, height);
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             Console.Error.WriteLine($"[LOADER][WARN] title display size patch failed: {exception.Message}");
+            return false;
         }
     }
 

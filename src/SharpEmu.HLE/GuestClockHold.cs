@@ -307,10 +307,11 @@ public static unsafe class GuestClockHold
     }
 
     // Blocks while the guest clock stands still: an output that blocks on the device does not let blocks through during a
-    // hold, nor build a debt to catch up on afterwards.
+    // hold, nor build a debt to catch up on afterwards. The wait counts as blocked time (HostBlockedTime), like the
+    // device's own: the overlay would otherwise show a shader compile as work of the audio call that sat through it.
     public static void WaitWhilePaused()
     {
         while (Paused)
-            Thread.Sleep(1);
+            Host.HostBlockedTime.Sleep(1);
     }
 }

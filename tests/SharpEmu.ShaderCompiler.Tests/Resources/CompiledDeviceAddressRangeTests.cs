@@ -54,12 +54,14 @@ public sealed partial class CompiledDeviceAddressRangeTests
     private sealed record Scenario(Func<ShaderResourcePlan> Extract, uint[] UserData, Dictionary<ulong, uint> Words,
         ulong[]? FailOnce = null, Action<ShaderResourcePlan>? Prepare = null);
 
-    // A fresh plan built under the path's mode, evaluated once through DeviceAddressRangePlanner.Evaluate.
-    private static Outcome Run(Path path, Scenario scenario)
+    // A fresh plan built under the path's mode, evaluated once through DeviceAddressRangePlanner.Evaluate. A finished plan has
+    // released what only planning reads before its first draw, and before it is compiled.
+    private static Outcome Run(Path path, Scenario scenario, bool released)
     {
         using var scope = new Scope(path);
         var plan = scenario.Extract();
         scenario.Prepare?.Invoke(plan);
+        if (released) plan.ReleasePlanningTables();
         plan.CompileEvaluatorNow();
         if (path == Path.Off) Assert.Null(plan.CompiledRanges);
         else Assert.Null(Assert.IsType<CompiledDeviceAddressRanges>(plan.CompiledRanges).Refusal);
@@ -82,11 +84,15 @@ public sealed partial class CompiledDeviceAddressRangeTests
     // Runs both paths; the compiled code must match the interpreter's ranges or exception and its reads.
     private static Outcome RunAll(Scenario scenario)
     {
-        var reference = Run(Path.Off, scenario);
-        var outcome = Run(Path.On, scenario);
-        Assert.Equal(reference.Error, outcome.Error);
-        Assert.Equal(reference.Ranges, outcome.Ranges);
-        Assert.Equal(reference.Reads, outcome.Reads);
+        var reference = Run(Path.Off, scenario, released: false);
+        foreach (var (path, released) in new[] { (Path.On, false), (Path.Off, true), (Path.On, true) })
+        {
+            var outcome = Run(path, scenario, released);
+            Assert.Equal(reference.Error, outcome.Error);
+            Assert.Equal(reference.Ranges, outcome.Ranges);
+            Assert.Equal(reference.Reads, outcome.Reads);
+        }
+
         return reference;
     }
 

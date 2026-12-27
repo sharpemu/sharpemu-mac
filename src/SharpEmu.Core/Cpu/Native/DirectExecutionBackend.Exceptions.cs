@@ -302,6 +302,10 @@ public sealed partial class DirectExecutionBackend
 				{
 					Console.Error.WriteLine($"[LOADER][INFO]   AV target region: base=0x{mbi.BaseAddress:X16} size=0x{mbi.RegionSize:X16} state=0x{mbi.State:X08} protect=0x{mbi.Protect:X08}");
 				}
+				foreach (var line in SharpEmu.Libs.Ampr.AmprExports.DescribeAmmFault(target))
+				{
+					Console.Error.WriteLine("[LOADER][INFO]   " + line);
+				}
 
 			}
 

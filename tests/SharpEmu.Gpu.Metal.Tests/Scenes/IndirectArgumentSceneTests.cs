@@ -372,6 +372,41 @@ public sealed class IndirectArgumentSceneTests(ITestOutputHelper output) : Scene
         Assert.All(rig.ReadImage<uint>(target, 8, 8), pixel => Assert.Equal(0xFF0000FFu, pixel));
     }
 
+    /// <summary>
+    /// Draws whose programs store nothing cannot write over their own record: once the programs are known (the first submission
+    /// teaches them), a later packet over the same record is not held until they are recorded. The write of a dispatch in
+    /// between is still found: the draws behind it take the record as it is when they execute.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DrawsThatStoreNothingShareARecordWithoutWaitingForEachOther(bool written)
+    {
+        const int draws = 24;
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var arguments = rig.Memory.Upload<uint>([6u, 1u, 0u, 0u], 256);
+        var target = rig.ColorTarget(8, 8);
+        ScenePm4 Draw(ScenePm4 pm4, float red) => rig.DrawMeshIndirect(pm4, new SceneState(8, 8).ColorTarget(0, target, 8, 8),
+            SceneDraws.Quad(0.5f, red, 0, 0), arguments);
+        rig.Submit(Draw(new ScenePm4(), 0.25f));
+
+        var pm4 = new ScenePm4();
+        for (var index = 0; index < draws; index++) Draw(pm4, index == draws - 1 ? 1f : 0.5f);
+        if (written)
+        {
+            // No vertices from here on.
+            Producer(rig, pm4, arguments, 0, 1, 0).DispatchDirect(1, 1, 1);
+            for (var index = 0; index < draws; index++) Draw(pm4, 0.5f);
+        }
+
+        _ = rig.Host.TakeIndirectSettleWaits();
+        rig.Submit(pm4);
+        Assert.Empty(rig.Fatals);
+        Assert.All(rig.ReadImage<uint>(target, 8, 8), pixel => Assert.Equal(0xFF0000FFu, pixel));
+        Assert.Equal(0, rig.Host.TakeIndirectSettleWaits());
+    }
+
     /// <summary>The same two dispatches with a synchronisation between them: the second reads the new record, in both.</summary>
     [Fact]
     public void AnIndirectDispatchAfterASynchronisationReadsTheRecordTheFirstOverwroteItselfWith()

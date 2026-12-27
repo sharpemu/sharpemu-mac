@@ -189,15 +189,16 @@ internal sealed class AcmSpectrumCache
 
     /// <summary>
     /// Makes the entry hold the guest bytes at its address: a compare when it is valid, else a read and a rebuild.
-    /// False when the range cannot be read. The caller holds the entry.
+    /// False when the range cannot be read. The caller holds the entry. With <paramref name="spread"/> above 1 the
+    /// compare is spread over that many calls (<see cref="StillHolds"/>).
     /// </summary>
-    internal bool Refresh(ICpuMemory memory, Entry entry, ReadOnlySpan<int> partitionBytes, out bool hit)
+    internal bool Refresh(ICpuMemory memory, Entry entry, ReadOnlySpan<int> partitionBytes, out bool hit, int spread = 1)
     {
         hit = false;
         if (entry.Valid && partitionBytes.SequenceEqual(entry.PartitionBytes))
         {
-            AcmReverbStats.Compared(entry.Raw.Length);
-            if (memory.TryCompare(entry.Key.Address, entry.Raw, out var equal) && equal)
+            var turn = NextTurn(entry, ref spread);
+            if (StillHolds(memory, entry, 0, entry.Raw.Length, turn, spread))
             {
                 hit = true;
                 return true;
@@ -221,9 +222,11 @@ internal sealed class AcmSpectrumCache
     /// checked; the others may be stale, which is harmless because they are checked before any later job mixes them.
     /// False when the range cannot be read. The caller holds the entry.
     /// </summary>
-    internal bool RefreshRing(ICpuMemory memory, Entry entry, ReadOnlySpan<int> layout, int first, int count, out bool hit)
+    internal bool RefreshRing(
+        ICpuMemory memory, Entry entry, ReadOnlySpan<int> layout, int first, int count, out bool hit, int spread = 1)
     {
         hit = true;
+        var turn = NextTurn(entry, ref spread);
         Account(entry, entry.Allocate(layout, keepValues: true));
         var partitions = layout.Length;
         var partitionBytes = layout[0];
@@ -233,8 +236,13 @@ internal sealed class AcmSpectrumCache
             var offset = first * partitionBytes;
             var raw = entry.Raw.AsSpan(offset, run * partitionBytes);
             var address = entry.Key.Address + (ulong)offset;
-            AcmReverbStats.Compared(raw.Length);
-            if (!memory.TryCompare(address, raw, out var equal) || !equal)
+            // A partition nobody has compared, read or written since the entry was laid out may hold anything.
+            var known = entry.Known.AsSpan(first, run);
+            if (StillHolds(memory, entry, offset, raw.Length, turn, known.Contains(false) ? 1 : spread))
+            {
+                known.Fill(true);
+            }
+            else
             {
                 hit = false;
                 if (!memory.TryRead(address, raw))
@@ -257,7 +265,86 @@ internal sealed class AcmSpectrumCache
         return true;
     }
 
-    /// <summary>The footprints of the entries in the table summed (for tests: it must equal <see cref="Bytes"/>).</summary>
+    // The run a spread check compares in full on this call, and whether it may be spread at all.
+    private static int NextTurn(Entry entry, ref int spread)
+    {
+        if (entry.Suspect)
+        {
+            // A ring's job compares only the partitions it mixes: the others stay unknown until a job uses them.
+            entry.Suspect = false;
+            Array.Clear(entry.Known);
+            spread = 1;
+        }
+
+        return entry.Turn++ & int.MaxValue;
+    }
+
+    /// <summary>Places a spread check looks at on every call, besides the run whose turn it is.</summary>
+    private const int SpreadSamples = 8;
+
+    /// <summary>The bytes compared at each of those places.</summary>
+    private const int SpreadSampleBytes = 64;
+
+    /// <summary>
+    /// Whether the guest still holds the bytes [offset, offset + length) of an entry. With a spread of 1 all of them are
+    /// compared. With a larger one a call compares one of that many equal parts of the entry, the next one on each call,
+    /// and a line at a few places across the range: a range that was filled anew differs there at once, and any other
+    /// change is found when its part comes round, at most spread calls later. Until then the job uses the old values,
+    /// so this is exact only while the title leaves filters and rings in use alone (the job's own writes and
+    /// sceAcm_FFT's are known).
+    /// </summary>
+    internal static bool StillHolds(ICpuMemory memory, Entry entry, int offset, int length, int turn, int spread)
+    {
+        if (spread <= 1 || length < spread * SpreadSamples * SpreadSampleBytes)
+        {
+            return Holds(memory, entry, offset, length);
+        }
+
+        var part = turn % spread;
+        var from = (int)((long)entry.Raw.Length * part / spread) & ~(SpreadSampleBytes - 1);
+        var to = part == spread - 1
+            ? entry.Raw.Length
+            : (int)((long)entry.Raw.Length * (part + 1) / spread) & ~(SpreadSampleBytes - 1);
+        from = Math.Max(from, offset);
+        to = Math.Min(to, offset + length);
+        if (from < to && !Holds(memory, entry, from, to - from))
+        {
+            return false;
+        }
+
+        for (var sample = 0; sample < SpreadSamples; sample++)
+        {
+            var at = offset + (int)((long)(length - SpreadSampleBytes) * sample / (SpreadSamples - 1));
+            if (!Holds(memory, entry, at, SpreadSampleBytes))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool Holds(ICpuMemory memory, Entry entry, int offset, int length)
+    {
+        AcmReverbStats.Compared(length);
+        return memory.TryCompare(entry.Key.Address + (ulong)offset, entry.Raw.AsSpan(offset, length), out var equal) && equal;
+    }
+
+    /// <summary>Says that an emulated job wrote guest bytes: entries built from them are compared in full next.</summary>
+    internal void Rewritten(ulong address, int length)
+    {
+        lock (_tableLock)
+        {
+            foreach (var entry in _entries.Values)
+            {
+                if (AcmExports.Overlaps(address, (ulong)length, entry.Key.Address, (ulong)entry.Key.Length))
+                {
+                    entry.Suspect = true;
+                }
+            }
+        }
+    }
+
     /// <summary>
     /// The footprints of the entries in the table summed; it must equal <see cref="Bytes"/>. For tests, when no job
     /// runs (a holder may be resizing an entry otherwise).
@@ -372,8 +459,17 @@ internal sealed class AcmSpectrumCache
         // Under the cache's table lock; set once, when the entry leaves the table.
         internal bool Evicted;
 
+        // Set by any thread: the guest's bytes were written since; the next check compares all of them.
+        internal volatile bool Suspect;
+
         // The rest belongs to the holder of Gate.
         internal bool Valid;
+
+        /// <summary>Checks of the entry so far: whose turn it is in a spread check.</summary>
+        internal int Turn;
+
+        /// <summary>Whether each partition has matched the guest's bytes since the entry was laid out (rings).</summary>
+        internal bool[] Known = [];
 
         /// <summary>The guest bytes the entry was built from.</summary>
         internal byte[] Raw = [];
@@ -437,6 +533,7 @@ internal sealed class AcmSpectrumCache
                 }
 
                 PartitionBytes = partitionBytes.ToArray();
+                Known = new bool[partitionBytes.Length];
                 Finite = new bool[partitionBytes.Length];
                 Zero = new bool[partitionBytes.Length];
                 MaxMagnitude = new float[partitionBytes.Length];
@@ -483,10 +580,14 @@ internal sealed class AcmSpectrumCache
             var raw = Raw.AsSpan(byteOffset, PartitionBytes[partition]);
             var wide = Wide.AsSpan(byteOffset / ValueBytes, raw.Length / ValueBytes);
             AcmConvolution.Deinterleave(raw, Key.Format, wide);
+            Known[partition] = true;
 
-            Finite[partition] = AcmConvolution.IsFiniteSpectrum(raw, Key.Format);
-            Zero[partition] = AcmConvolution.IsZero(wide);
-            MaxMagnitude[partition] = Finite[partition] ? AcmConvolution.MaxMagnitude(wide) : float.PositiveInfinity;
+            // The largest magnitude orders as an integer, infinities and NaNs above every finite value, so it holds
+            // the other two facts.
+            var largest = AcmConvolution.MaxMagnitude(wide);
+            Finite[partition] = float.IsFinite(largest);
+            Zero[partition] = BitConverter.SingleToUInt32Bits(largest) == 0;
+            MaxMagnitude[partition] = Finite[partition] ? largest : float.PositiveInfinity;
         }
 
     }

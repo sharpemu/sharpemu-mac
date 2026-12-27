@@ -343,6 +343,43 @@ public static partial class ResourceMaterializer
 
     private const int SpecializationMemoEntries = 64;
 
+    // A program's memos differ in one or two of the descriptors their images have, and seldom in what those specialize. So a new one
+    // takes over what is equal: the specialization of one of the last few, which also spares its users the compare, and the words of
+    // the last one. Neither is ever written once a memo holds it: a hit hands both out. An open-world title's 9,300 memos held
+    // half a million arrays of eight words.
+    private const int SpecializationsCompared = 8;
+
+    private static ResourceSpecialization ShareWithEarlier(SpecializationMemoTable memos, int slot, ResourceSpecialization built,
+        uint[][] images, uint[][] samplers, uint[][] keyImages, uint[][] keySamplers)
+    {
+        if (EarlierMemo(memos, slot, 1) is { } last)
+        {
+            ShareWords(images, last.Images);
+            ShareWords(samplers, last.Samplers);
+        }
+
+        // The key was copied because building may clear a descriptor. What it left alone is the same.
+        ShareWords(keyImages, images);
+        ShareWords(keySamplers, samplers);
+        for (var back = 1; back <= SpecializationsCompared && EarlierMemo(memos, slot, back) is { } earlier; back++)
+        {
+            if (earlier.Specialization.Equals(built)) return earlier.Specialization;
+        }
+
+        return built;
+    }
+
+    private static SpecializationMemo? EarlierMemo(SpecializationMemoTable memos, int slot, int back) =>
+        Volatile.Read(ref memos.Entries[(slot + SpecializationMemoEntries - back) % SpecializationMemoEntries]);
+
+    private static void ShareWords(uint[][] words, uint[][] earlier)
+    {
+        for (var index = 0; index < Math.Min(words.Length, earlier.Length); index++)
+        {
+            if (words[index].AsSpan().SequenceEqual(earlier[index])) words[index] = earlier[index];
+        }
+    }
+
     private static ulong MixKey(ulong hash, uint word) => (hash ^ word) * 0x100000001B3UL;
 
     // The key words as MatchesOutput and MatchesMemo compare them: of each buffer the stride and the last word, of
@@ -703,6 +740,12 @@ public static partial class ResourceMaterializer
         inputs.UserData = origin.UserData;
         inputs.ShaderBase = origin.ShaderBase;
         inputs.ComputeState = origin.ComputeState;
+        // As MaterializeFast, and before anything here reads the words (and waits for them).
+        if (plan.HeapRecordSources.Count != 0)
+        {
+            RuntimeValueEvaluator.LearnPendingDataOfProgram(plan, inputs);
+        }
+
         var output = TakeOutput();
         try
         {
@@ -1221,7 +1264,8 @@ public static partial class ResourceMaterializer
     {
         var info = plan.Info;
         if (snapshot.Buffers.Length != info.Buffers.Count || snapshot.Images.Length != info.Images.Count || snapshot.Samplers.Length < info.Samplers.Count ||
-            !snapshot.FlattenedResourceTable.AsSpan().SequenceEqual(output.TableWords) || !snapshot.DeviceAddressRanges.AsSpan().SequenceEqual(output.RangeValues))
+            !snapshot.FlattenedResourceTable.AsSpan().SequenceEqual(output.TableWords) || !snapshot.DeviceAddressRanges.AsSpan().SequenceEqual(output.RangeValues) ||
+            !SameHeaps(plan, snapshot.Heaps, output))
         {
             return Fail();
         }
@@ -1302,6 +1346,11 @@ public static partial class ResourceMaterializer
             return "ranges";
         }
 
+        if (!SameHeaps(plan, snapshot.Heaps, output))
+        {
+            return "heaps";
+        }
+
         for (var index = 0; index < info.Buffers.Count; index++)
         {
             var words = output.Source(index);
@@ -1348,16 +1397,25 @@ public static partial class ResourceMaterializer
         return true;
     }
 
-    // The fast path assembles no bindless heap descriptors and evaluates only the planned ranges, so a program that reads
-    // heap records, or whose ranges the planner extends, takes the full path.
+    // The fast path evaluates only the planned ranges, so a program whose ranges the planner extends takes the full path.
+    // One that reads heap records takes it where its materialization program evaluates the heap V#s with the rest.
     public static bool CanMaterializeFast(ShaderResourcePlan plan) =>
-        plan.IndirectImages.Count == 0 && plan.BufferCandidateTables.Count == 0 && plan.HeapRecordSources.Count == 0 &&
-        !ExtendsPlannedRanges(plan) && plan.MaterializationProgram is not null;
+        plan.IndirectImages.Count == 0 && plan.BufferCandidateTables.Count == 0 &&
+        !ExtendsPlannedRanges(plan) && plan.MaterializationProgram is { } program &&
+        (plan.HeapRecordSources.Count == 0 || (program.EvaluatesHeaps && LiveSwitches.FastHeapPrograms.Value != 0));
 
-    // DeviceAddressRangePlanner.Evaluate adds the ranges of the shader function buffers and of the device record counts
-    // after the planned ones; a materialization program evaluates the planned ranges only.
+    // Whether a plan that is not fast is materialized from its program all the same, in MaterializeSnapshot: the ranges the
+    // planner adds are walked for the draw, everything else is the program's. Such a materialization reads the plan, the
+    // draw's inputs and this thread's scratch, so it needs no lock, where a cached one needs the cache's.
+    public static bool CanMaterializeUncached(ShaderResourcePlan plan) =>
+        plan.IndirectImages.Count == 0 && plan.BufferCandidateTables.Count == 0 && plan.MaterializationProgram is not null &&
+        (plan.HeapRecordSources.Count == 0 || LiveSwitches.FastHeapPrograms.Value != 0);
+
+    // DeviceAddressRangePlanner.Evaluate adds the ranges of the shader function buffers, of the descriptor tables the shader
+    // walks, of the device record counts and of the V#s left to the shader after the planned ones; a materialization program
+    // evaluates the planned ranges only (DeviceAddressRangePlanner.Extend adds the rest).
     private static bool ExtendsPlannedRanges(ShaderResourcePlan plan) =>
-        plan.Graph.Program.FunctionBufferAccesses.Count != 0 || plan.DeviceRecordCounts is not null;
+        DeviceAddressRangePlanner.AddsInterpretedRanges(plan) || plan.DeviceRecordCounts is not null || plan.DeviceBindings is not null;
 
     // Materializes every draw from the plan's program: no cached snapshot to prove. The
     // specialization is a function of descriptor words only, so equal words reuse it.
@@ -1416,6 +1474,11 @@ public static partial class ResourceMaterializer
         if (inputs.TablePhase is not null)
         {
             return MaterializeFastFromSnapshot(plan, inputs, ref snapshot, ref specialization, out failure);
+        }
+
+        if (plan.HeapRecordSources.Count != 0)
+        {
+            RuntimeValueEvaluator.LearnPendingDataOfProgram(plan, inputs);
         }
 
         var output = TakeOutput();
@@ -1538,6 +1601,7 @@ public static partial class ResourceMaterializer
         }
         var ranges = output.RangeValues.ToArray();
         var userData = inputs.UserData is uint[] array ? array : inputs.UserData.ToArray();
+        var heaps = HeapsOf(plan, output, previous);
         if (memo is not null)
         {
             _fastSpecializationHits.Increment();
@@ -1563,6 +1627,7 @@ public static partial class ResourceMaterializer
                 UserData = userData,
                 DeviceAddressRanges = ranges,
                 MipStatistics = statistics,
+                Heaps = heaps,
                 Origin = new FastOrigin(plan, inputs, memo.Specialization),
             };
             specialization = memo.Specialization;
@@ -1582,7 +1647,7 @@ public static partial class ResourceMaterializer
             samplers[index] = output.Source(bufferCount + imageCount + index).ToArray();
         }
 
-        var materialized = new MaterializedSnapshot { Buffers = buffers, Images = images, Samplers = samplers, FlattenedTable = table, UserData = userData };
+        var materialized = new MaterializedSnapshot { Buffers = buffers, Images = images, Samplers = samplers, FlattenedTable = table, UserData = userData, Heaps = heaps };
         return SpecializeAndRemember(plan, inputs, materialized, ranges, memos, ref snapshot, ref specialization, out failure);
     }
 
@@ -1728,6 +1793,7 @@ public static partial class ResourceMaterializer
                 UserData = materialized.UserData,
                 DeviceAddressRanges = ranges,
                 MipStatistics = statistics,
+                Heaps = materialized.Heaps,
                 Origin = new FastOrigin(plan, inputs, memo.Specialization),
             };
             specialization = memo.Specialization;
@@ -1780,6 +1846,7 @@ public static partial class ResourceMaterializer
                 (SpecializationMemoTable)plan.SpecializationMemos!;
             var hash = SpecializationKeyHash(keyImages, keySamplers, keyBuffers);
             var slot = (int)((uint)Interlocked.Increment(ref plan.NextSpecializationMemo) % SpecializationMemoEntries);
+            nextSpecialization = ShareWithEarlier(memos, slot, nextSpecialization, nextSnapshot.Images, nextSnapshot.Samplers, keyImages, keySamplers);
             Volatile.Write(ref memos.Entries[slot], new SpecializationMemo
             {
                 Hash = hash,
@@ -1803,6 +1870,7 @@ public static partial class ResourceMaterializer
             FlattenedResourceTable = nextSnapshot.FlattenedTable,
             UserData = nextSnapshot.UserData,
             DeviceAddressRanges = ranges,
+            Heaps = materialized.Heaps,
             Origin = new FastOrigin(plan, inputs, nextSpecialization),
         };
         specialization = nextSpecialization;
@@ -1925,10 +1993,15 @@ public static partial class ResourceMaterializer
         bool[] activeSources = [];
         var program = inputs.TablePhase is null && !captureSelectorDiagnostic ? plan.MaterializationProgram : null;
         var spareValues = program is not null ? TakeSourceList() : null;
+        if (program is not null && (ExtendsPlannedRanges(plan) || plan.HeapRecordSources.Count != 0))
+        {
+            RuntimeValueEvaluator.LearnPendingDataOfProgram(plan, inputs);
+        }
+
         if (program is not null && program.TryRun(plan, inputs, additionalTableWords, out values, out table, out var programRanges, out activeSources, spareValues))
         {
             _programRuns.Increment();
-            ranges = ExtendsPlannedRanges(plan) ? DeviceAddressRangePlanner.Evaluate(plan, inputs) : programRanges;
+            ranges = ExtendsPlannedRanges(plan) ? DeviceAddressRangePlanner.Extend(plan, inputs, programRanges) : programRanges;
             ProgramCheck?.Invoke(plan, inputs, values, table, ranges);
         }
         else
@@ -2681,12 +2754,65 @@ public static partial class ResourceMaterializer
                 return Fail();
             }
 
-            var view = plan.HeapRecordSources[index];
-            heaps[index] = BindlessHeapDescriptor.FromWords(view.Sampler, words[index].Dwords, view.Immediate, view.R128) with
+            heaps[index] = HeapOf(plan, index, words[index].Dwords);
+        }
+
+        return true;
+    }
+
+    private static BindlessHeapDescriptor HeapOf(ShaderResourcePlan plan, int index, ReadOnlySpan<uint> words)
+    {
+        var view = plan.HeapRecordSources[index];
+        return BindlessHeapDescriptor.FromWords(view.Sampler, words, view.Immediate, view.R128) with
+        {
+            Demand = HeapViewDemand(plan.Hash, index),
+            PointeeOffset = view.PointeeOffset,
+        };
+    }
+
+    // TryEvaluateHeaps from the words the materialization program evaluated. The draws of a frame mostly read the same heaps,
+    // so they share the array the plan's last one made (or the snapshot's a rebuild replaces); a published array is never
+    // written.
+    private static BindlessHeapDescriptor[] HeapsOf(ShaderResourcePlan plan, MaterializationProgram.Output output, ResourceSnapshot? previous)
+    {
+        if (plan.HeapRecordSources.Count == 0)
+        {
+            return [];
+        }
+
+        if (previous is not null && SameHeaps(plan, previous.Heaps, output))
+        {
+            return previous.Heaps;
+        }
+
+        if (Volatile.Read(ref plan.LastHeaps) is { } last && SameHeaps(plan, last, output))
+        {
+            return last;
+        }
+
+        var heaps = new BindlessHeapDescriptor[plan.HeapRecordSources.Count];
+        for (var index = 0; index < heaps.Length; index++)
+        {
+            heaps[index] = HeapOf(plan, index, output.HeapWords(index));
+        }
+
+        Volatile.Write(ref plan.LastHeaps, heaps);
+        return heaps;
+    }
+
+    private static bool SameHeaps(ShaderResourcePlan plan, BindlessHeapDescriptor[] heaps, MaterializationProgram.Output output)
+    {
+        if (heaps.Length != plan.HeapRecordSources.Count || heaps.Length != output.HeapCount)
+        {
+            return false;
+        }
+
+        for (var index = 0; index < heaps.Length; index++)
+        {
+            if (heaps[index] != HeapOf(plan, index, output.HeapWords(index)))
             {
-                Demand = HeapViewDemand(plan.Hash, index),
-                PointeeOffset = view.PointeeOffset,
-            };
+                return false;
+            }
         }
 
         return true;
@@ -3952,28 +4078,15 @@ public static partial class ResourceMaterializer
                 Array.Clear(words);
             }
 
-            var stride = (words[1] >> 16) & 0x3FFF;
-            var swizzleEnabled = (words[1] >> 31) != 0;
-            var indexStride = (words[3] >> 21) & 0x3;
-            var addThreadId = (words[3] >> 23) & 0x1;
-            var packedStride = stride | ((swizzleEnabled ? 1u : 0u) << 14) | (indexStride << 16) | (addThreadId << 20);
-            var swizzle = stride != 0 && ((packedStride >> 14) & 1) != 0;
-            if (stride == 0)
-            {
-                packedStride &= ~((1u << 14) | (3u << 16));
-            }
-            else if (!swizzle)
-            {
-                packedStride &= ~(3u << 16);
-            }
-
             // A buffer whose format the shader reads at run time keeps the invalid format, whatever the dispatch binds.
             var formatted = info.Buffers[index].Formatted && !HasRuntimeFormat(info.Buffers[index], (words[3] >> 12) & 0x7F);
             var specialized = new BufferSpecialization(
-                packedStride,
+                PortableBufferWord.PackedStride(words[1], words[3]),
                 formatted ? (words[3] >> 12) & 0x7F : DescriptorConstants.InvalidFormat,
                 formatted ? words[3] & 0xFFF : DescriptorConstants.IdentityDestinationSelect);
-            buffers.Add(PortableBufferWord.Enabled ? PortableBufferWord.Normalize(specialized, info.Buffers[index]) : specialized);
+            buffers.Add(PortableBufferWord.Enabled
+                ? PortableBufferWord.Normalize(specialized, info.Buffers[index], plan.RuntimeBufferFlags)
+                : specialized);
         }
 
         if (PredictNullBufferFormats && plan.Stage != ShaderStage.Mesh)
@@ -4386,22 +4499,8 @@ public static partial class ResourceMaterializer
                 }
 
                 snapshot.Buffers[bufferCursor + candidate] = words;
-                var stride = (words[1] >> 16) & 0x3FFF;
-                var swizzleEnabled = (words[1] >> 31) != 0;
-                var indexStride = (words[3] >> 21) & 0x3;
-                var addThreadId = (words[3] >> 23) & 0x1;
-                var packedStride = stride | ((swizzleEnabled ? 1u : 0u) << 14) | (indexStride << 16) | (addThreadId << 20);
-                var swizzle = stride != 0 && ((packedStride >> 14) & 1) != 0;
-                if (stride == 0)
-                {
-                    packedStride &= ~((1u << 14) | (3u << 16));
-                }
-                else if (!swizzle)
-                {
-                    packedStride &= ~(3u << 16);
-                }
-
-                var specialized = new BufferSpecialization(packedStride, (words[3] >> 12) & 0x7F, words[3] & 0xFFF);
+                var specialized = new BufferSpecialization(
+                    PortableBufferWord.PackedStride(words[1], words[3]), (words[3] >> 12) & 0x7F, words[3] & 0xFFF);
                 buffers.Add(PortableBufferWord.Enabled ? PortableBufferWord.Normalize(specialized, null) : specialized);
             }
 
@@ -4438,7 +4537,7 @@ public static partial class ResourceMaterializer
             ImageDescriptorGroups = plan.StableImageBindings || plan.FixedDenseStorageTables
                 ? []
                 : DescriptorBindingAliases.Group(snapshot.Images, snapshot.Images.Length, images, info.Images),
-            SamplerDescriptorGroups = plan.FixedDenseStorageTables
+            SamplerDescriptorGroups = plan.FixedDenseStorageTables || plan.ImageLimits.SeparatesSamplers(plan)
                 ? []
                 : DescriptorBindingAliases.Group(snapshot.Samplers, Math.Min(info.Samplers.Count, snapshot.Samplers.Length)),
             Samplers = samplers,
@@ -4795,6 +4894,12 @@ public static partial class ResourceMaterializer
         {
             canonical = canonical.Clone();
             UseIndependentBindings(plan, canonical);
+        }
+        // A record of a session that still keyed the program by its equal samplers.
+        if (canonical.SamplerDescriptorGroups.Count != 0 && plan.ImageLimits.SeparatesSamplers(plan))
+        {
+            if (ReferenceEquals(canonical, specialization)) canonical = canonical.Clone();
+            canonical.SamplerDescriptorGroups.Clear();
         }
         if (canonical.Images.Count > plan.Info.Images.Count &&
             !canonical.Images.Any(image => (image.IndirectMappingOffset & DescriptorConstants.IndirectMapPointer) != 0))

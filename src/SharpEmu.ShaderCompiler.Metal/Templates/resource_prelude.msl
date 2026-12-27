@@ -1,3 +1,47 @@
+// The bits mask names of one dword, merged by an atomic access: for bits narrower than a byte, and for a GLC
+// store, whose value goes to the device-coherent level (coherent_load_prelude.msl).
+static inline void sharpemu_merge_word_coherent(device uint* word, uint value, uint mask)
+{
+    device atomic_uint* shared = (device atomic_uint*)word;
+    if (mask == 0xFFFFFFFFu)
+    {
+        atomic_store_explicit(shared, value, memory_order_relaxed);
+        return;
+    }
+    uint observed = atomic_load_explicit(shared, memory_order_relaxed);
+    while (!atomic_compare_exchange_weak_explicit(shared, &observed, (observed & ~mask) | (value & mask), memory_order_relaxed, memory_order_relaxed))
+    {
+    }
+}
+
+// The bits mask names of one dword, merged in place: the other bits survive stores from neighbouring
+// invocations. Metal stores a byte without touching the bytes beside it, so whole bytes are stored as
+// they are. Only bits that share a byte with bits the store leaves alone (a 10-bit component of a dword)
+// need the compare-exchange, which costs several times a store, more when many lanes store one dword.
+static inline void sharpemu_merge_word(device uint* word, uint value, uint mask)
+{
+    if (mask == 0xFFFFFFFFu)
+    {
+        *word = value;
+        return;
+    }
+    uint whole = ((mask & 0x7F7F7F7Fu) + 0x01010101u) & mask & 0x80808080u;
+    uint named = (((mask & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | mask) & 0x80808080u;
+    if (whole == named)
+    {
+        device uchar* p = (device uchar*)word;
+        for (uint i = 0u; i < 4u; i++)
+        {
+            if ((mask >> (i * 8u) & 0xFFu) != 0u)
+            {
+                p[i] = (uchar)(value >> (i * 8u));
+            }
+        }
+        return;
+    }
+    sharpemu_merge_word_coherent(word, value, mask);
+}
+
 struct Gen5AddressRange
 {
     ulong first_page;
@@ -152,7 +196,7 @@ static inline uint sharpemu_load_device_unaligned(device const Gen5AddressRange*
     }
 }
 
-{{device_fallbacks}}static inline void sharpemu_store_device_masked_word(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache, ulong address, uint value, uint mask)
+{{device_fallbacks}}static inline void sharpemu_store_device_masked_word(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache, ulong address, uint value, uint mask, bool glc)
 {
     if (mask == 0u)
     {
@@ -164,20 +208,18 @@ static inline uint sharpemu_load_device_unaligned(device const Gen5AddressRange*
     {
         return;
     }
-    if (mask == 0xFFFFFFFFu)
+    if (glc)
     {
-        *word = value;
-        return;
+        sharpemu_merge_word_coherent(word, value, mask);
     }
-    device atomic_uint* atomic_word = (device atomic_uint*)word;
-    uint observed = atomic_load_explicit(atomic_word, memory_order_relaxed);
-    while (!atomic_compare_exchange_weak_explicit(atomic_word, &observed, (observed & ~mask) | value, memory_order_relaxed, memory_order_relaxed))
+    else
     {
+        sharpemu_merge_word(word, value, mask);
     }
 }
 
 // A sub-dword store merges into the dwords it touches.
-static inline void sharpemu_store_device_bytes(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache, ulong address, uint value, uint count)
+static inline void sharpemu_store_device_bytes(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache, ulong address, uint value, uint count, bool glc)
 {
     uint element_mask = count == 1u ? 0xFFu : 0xFFFFu;
     uint alignment = (uint)(address & 3ul);
@@ -186,8 +228,8 @@ static inline void sharpemu_store_device_bytes(device const Gen5AddressRange* ra
     uint carry_shift = 32u - shift;
     bool crosses = alignment + count > 4u;
     uint masked = value & element_mask;
-    sharpemu_store_device_masked_word(ranges, range_count, faults, fault_words, cache, aligned, masked << shift, element_mask << shift);
-    sharpemu_store_device_masked_word(ranges, range_count, faults, fault_words, cache, aligned + 4ul, crosses ? (masked >> carry_shift) : 0u, crosses ? (element_mask >> carry_shift) : 0u);
+    sharpemu_store_device_masked_word(ranges, range_count, faults, fault_words, cache, aligned, masked << shift, element_mask << shift, glc);
+    sharpemu_store_device_masked_word(ranges, range_count, faults, fault_words, cache, aligned + 4ul, crosses ? (masked >> carry_shift) : 0u, crosses ? (element_mask >> carry_shift) : 0u, glc);
 }
 
 // BUFFER/GLOBAL/GDS ATOMIC_INC_U32 and ATOMIC_DEC_U32 wrap against DATA (RDNA2 ISA MUBUF/FLAT atomics):

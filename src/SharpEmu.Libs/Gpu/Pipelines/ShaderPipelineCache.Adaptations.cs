@@ -17,9 +17,10 @@ internal sealed partial class ShaderPipelineCache
     private const int WorkGroupRegisterOfCopyKernel = 12;
     private const uint MaxCopyKernelSourceBytes = 16 * 1024 * 1024;
 
-    // The program is the masked-copy kernel TrySubmitMaskedDwordCopyKernel may replace.
+    // The program is the masked-copy kernel TrySubmitMaskedDwordCopyKernel may replace. Asked at every full resolution:
+    // the count comes first, for reading the instructions decodes a program that had let go of them again.
     private static bool IsMaskedDwordCopyKernel(Gen5ShaderProgram program) =>
-        program.Instructions.Count == MaskedDwordCopyOpcodes.Length &&
+        program.InstructionCount == MaskedDwordCopyOpcodes.Length &&
         HasOpcodes(program.Instructions, MaskedDwordCopyOpcodes);
 
     // Replaces only the exact masked-copy kernel shape; its writes land in command order over the guest range.
@@ -31,13 +32,17 @@ internal sealed partial class ShaderPipelineCache
         out string description)
     {
         description = string.Empty;
+        if (program.InstructionCount != MaskedDwordCopyOpcodes.Length)
+        {
+            return false;
+        }
+
         var instructions = program.Instructions;
         var expectedOpcodes = MaskedDwordCopyOpcodes;
         var groupsX = input.DispatchThreadDimensions ? RenderExecutor.GroupsFromThreads(input.DispatchThreadsX, input.ThreadsX) : input.DispatchThreadsX;
         var groupsY = input.DispatchThreadDimensions ? RenderExecutor.GroupsFromThreads(input.DispatchThreadsY, input.ThreadsY) : input.DispatchThreadsY;
         var groupsZ = input.DispatchThreadDimensions ? RenderExecutor.GroupsFromThreads(input.DispatchThreadsZ, input.ThreadsZ) : input.DispatchThreadsZ;
-        if (instructions.Count != expectedOpcodes.Length ||
-            !HasOpcodes(instructions, expectedOpcodes) ||
+        if (!HasOpcodes(instructions, expectedOpcodes) ||
             !IsExactMaskedDwordCopyInstructionShape(instructions) ||
             groupsY != 1 || groupsZ != 1 ||
             input.ThreadsX != 64 || input.ThreadsY != 1 || input.ThreadsZ != 1 ||

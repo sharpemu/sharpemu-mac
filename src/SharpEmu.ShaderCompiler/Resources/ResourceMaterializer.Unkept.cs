@@ -7,8 +7,9 @@ namespace SharpEmu.ShaderCompiler.Resources;
 
 // What the materializations of a frame that repeats programs with ever new user data do again, or make and drop.
 //
-// A program that reads the bindless heap cannot take the fast path (CanMaterializeFast), so it goes through the cache; and
-// when its user data names another record for every draw, the cache keeps none of its results (MaterializeUnrecorded). Each
+// A program that reads the bindless heap and whose heap V#s its materialization program does not evaluate cannot take the fast
+// path (CanMaterializeFast; none could before MaterializationProgram.EvaluatesHeaps), so it goes through the cache; and when its
+// user data names another record for every draw, the cache keeps none of its results (MaterializeUnrecorded). Each
 // of those built the specialization from the descriptor words again, although only the buffers' addresses had changed: a
 // tenth of the resolving thread's time where most programs are of that kind. The specialization reads no heap, so for a plan
 // without image or buffer candidate tables it is the function of the descriptor words the fast path's memo already takes it
@@ -104,6 +105,7 @@ public static partial class ResourceMaterializer
         memos ??= (SpecializationMemoTable?)Interlocked.CompareExchange(ref plan.SpecializationMemos, new SpecializationMemoTable(), null) ??
             (SpecializationMemoTable)plan.SpecializationMemos!;
         var slot = (int)((uint)Interlocked.Increment(ref plan.NextSpecializationMemo) % SpecializationMemoEntries);
+        specialization = ShareWithEarlier(memos, slot, specialization, materialized.Images, materialized.Samplers, keyImages, keySamplers);
         Volatile.Write(ref memos.Entries[slot], new SpecializationMemo
         {
             Hash = hash,

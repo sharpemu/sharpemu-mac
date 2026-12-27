@@ -64,6 +64,61 @@ if (args.Length == 2 && string.Equals(args[0], "--corpus-disasm", StringComparis
     return;
 }
 
+// --corpus-plan <file.corpus>: where the words of each memory access's descriptor or address come from, and how it is reached
+// (a binding, or through the device page table), for one record a game run wrote.
+if (args.Length == 2 && string.Equals(args[0], "--corpus-plan", StringComparison.Ordinal))
+{
+    var record = SharpEmu.Libs.Gpu.Pipelines.ShaderCorpus.Load(args[1]);
+    var memory = new FakeMemory();
+    foreach (var range in record.Code.Ranges)
+        memory.AddRegion(range.Address, System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(range.Bytes).ToArray());
+    if (!Gen5ShaderTranslator.TryDecodeProgram(new CpuContext(memory, Generation.Gen5), record.Code.Address, out var program, out var error))
+    {
+        Console.Error.WriteLine($"Decode failed: {error}");
+        Environment.ExitCode = 1;
+        return;
+    }
+
+    var plan = ShaderResourcePlan.Extract(program!, ShaderStage.Compute, record.Hash, record.UserDataBase, (uint)record.UserData.Length);
+    if (plan.DeviceBindingCandidates is { } candidates)
+    {
+        Console.WriteLine($"buffer words the shader could read itself: {string.Join(" ", candidates.Words.Select(static word => $"+0x{word.Offset:X}[{string.Join(",", word.MemoryIndices)}]"))}, learned below");
+        DeviceDataLoads.Learn(plan.Hash, [.. candidates.Words.SelectMany(static word => word.MemoryIndices)]);
+        plan = ShaderResourcePlan.Extract(program!, ShaderStage.Compute, record.Hash, record.UserDataBase, (uint)record.UserData.Length);
+    }
+
+    string Describe(ScalarValue? value, int depth) => value is null ? "-" : value.IsConstant ? $"0x{value.ConstantU32:X}" : value.Kind switch
+    {
+        ScalarValueKind.UserData => $"ud{value}",
+        _ when depth > 5 => "..",
+        ScalarValueKind.Operation => $"{value.Operation}({string.Join(", ", value.Operands.Select(operand => Describe(operand, depth + 1)))})",
+        ScalarValueKind.ScalarAddressWord or ScalarValueKind.ScalarBufferWord =>
+            $"{value.Kind}[pc=0x{plan.Memory[value.MemoryIndex].Pc:X}+0x{plan.Memory[value.MemoryIndex].Offset:X}]({string.Join(", ", value.Operands.Select(operand => Describe(operand, depth + 1)))})",
+        _ => $"{value.Kind}({string.Join(", ", value.Operands.Select(operand => Describe(operand, depth + 1)))})",
+    };
+    Console.WriteLine($"hash=0x{plan.Hash:X16} device={plan.Info.UsesDeviceAddresses} writes={plan.Info.WritesDeviceAddresses} table_reads={plan.TableReads.Count} data_from={plan.DataSlotStart} ranges={plan.DeviceAddressRanges.Count} tables={plan.DeviceDescriptorTables.Count} unplanned_writes={plan.UnplannedDeviceDescriptorWrites}");
+    var fixedStores = FixedBufferStores.Find(plan);
+    for (var buffer = 0; buffer < plan.Info.Buffers.Count; buffer++)
+    {
+        if (plan.Info.Buffers[buffer].Written)
+        {
+            var runs = fixedStores?[buffer] is { } found ? string.Join(' ', found.Select(static run => $"0x{run.Offset:X}+0x{run.Size:X}")) : "anywhere";
+            Console.WriteLine($"  written buffer {buffer}: first_pc=0x{plan.Info.Buffers[buffer].FirstUsePc:X} stores={runs}");
+        }
+    }
+
+    foreach (var read in plan.TableReads) Console.WriteLine($"  host word {read.FlatOffset}: {Describe(read.Value, 0)}");
+    for (var index = 0; index < plan.Memory.Count; index++)
+    {
+        var access = plan.Memory[index];
+        Console.WriteLine($"{index} pc=0x{access.Pc:X} {access.Opcode} {access.Access} {(access.DeviceDescriptor ? "device" : access.BufferDescriptor?.Provenance.ToString() ?? "-")}" +
+            (access.PlanningOnly ? " planning" : string.Empty));
+        foreach (var word in plan.Accesses[index]?.Handle?.Operands ?? []) Console.WriteLine($"      {Describe(word, 0)}");
+    }
+
+    return;
+}
+
 if (args.Length >= 1 && string.Equals(args[0], "--inspect", StringComparison.Ordinal))
 {
     if (args.Length is < 2 or > 3)

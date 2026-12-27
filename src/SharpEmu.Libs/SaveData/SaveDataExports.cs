@@ -101,6 +101,7 @@ public static class SaveDataExports
             WaitForSlotOperationsLocked();
             _mounts.Clear();
             _memorySlots.Clear();
+            _reportedOpenUndos.Clear();
         }
     }
 
@@ -153,6 +154,10 @@ public static class SaveDataExports
     {
         // sceSaveDataPrepare opened the mount for the writes of its transaction.
         public bool Prepared { get; init; }
+
+        // The save's state before its prepared update is kept (SaveDataStorage.KeepForUndo), for an unmount that
+        // discards the update.
+        public bool CanUndo { get; init; }
 
         public bool ReadOnly => !Prepared && IsReadOnlyMode(MountMode);
     }
@@ -1268,6 +1273,15 @@ public static class SaveDataExports
                 // Creating a save that exists is EXISTS even while it is mounted: the existence check comes before
                 // the BUSY check (upstream 3b5896ee4).
                 existed = Directory.Exists(savePath);
+
+                // The save exists, but it could not be put back (FinishInterruptedUndos reported it). A new one in its place
+                // would hide it.
+                if (!existed && SaveDataStorage.HasOpenUndo(savePath))
+                {
+                    TraceSaveData($"{operation}.open_undo user={userId} title={titleId} dir={dirName}");
+                    return SetReturn(ctx, OrbisSaveDataErrorInternal);
+                }
+
                 if (existed && create)
                 {
                     return SetReturn(ctx, OrbisSaveDataErrorExists);
@@ -1512,6 +1526,51 @@ public static class SaveDataExports
         }
     }
 
+    // All mounts of a save share the one state kept for it (another user can mount a save that is already mounted). The
+    // first prepared update keeps the state, and it stays until the last mount that can still undo lets go of it: an update
+    // prepared meanwhile keeps no newer state, a commit or a plain unmount does not delete it for the others, and a discard
+    // keeps what it put back for them. So a discard also drops what another mount committed since then.
+    private static bool CanUndoLocked(string slotDir) =>
+        _mounts.Values.Any(mount => mount.CanUndo && SlotPathComparer.Equals(mount.SlotDir, slotDir));
+
+    // For a mount that no longer needs the kept state. A copy that cannot be deleted does no harm: the next update of this
+    // save deletes it or moves it aside.
+    private static void DropUndoLocked(MountEntry entry)
+    {
+        if (CanUndoLocked(entry.SlotDir))
+        {
+            return;
+        }
+
+        try
+        {
+            SaveDataStorage.DropUndo(entry.SlotDir);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"[SAVEDATA][WARN] Cannot delete the earlier state of '{entry.DirName}': {exception.Message}");
+        }
+    }
+
+    // The undo used up the kept state. This save is back in it, so another mount that can undo gets a copy of the save.
+    private static void KeepForOtherMountsLocked(MountEntry entry)
+    {
+        if (!CanUndoLocked(entry.SlotDir))
+        {
+            return;
+        }
+
+        try
+        {
+            SaveDataStorage.KeepForUndo(entry.SlotDir);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // The discard of the other mount finds no state then, and fails.
+            Console.Error.WriteLine($"[SAVEDATA][ERROR] Cannot keep the state of '{entry.DirName}' for its other mount: {exception.Message}");
+        }
+    }
+
     private static int UmountSaveData(CpuContext ctx, ulong mountPointAddress, uint mode)
     {
         if (mountPointAddress == 0)
@@ -1536,12 +1595,35 @@ public static class SaveDataExports
                 // An update cannot outlive its mount, whatever the mode. A resource that stayed prepared here could
                 // never be deleted again (busy), and after 16 of them no new one could be created.
                 EndPreparedUpdates(mountPoint);
+
+                if (entry.CanUndo && (mode & UmountModeDiscard) != 0)
+                {
+                    try
+                    {
+                        SaveDataStorage.Undo(entry.SlotDir);
+                    }
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                    {
+                        Console.Error.WriteLine($"[SAVEDATA][ERROR] Cannot discard what the game wrote to '{entry.DirName}': {exception.Message}");
+                        return SetReturn(ctx, OrbisSaveDataErrorInternal);
+                    }
+                    finally
+                    {
+                        KernelMemoryCompatExports.ForgetHostTree(entry.SlotDir);
+                    }
+
+                    KeepForOtherMountsLocked(entry);
+                }
+                else if (entry.CanUndo)
+                {
+                    DropUndoLocked(entry);
+                }
             }
 
-            // Writes go straight to the save's folder, so there is no earlier state to go back to.
-            if ((mode & UmountModeDiscard) != 0 && Interlocked.Increment(ref _discardWarnings) is var warnings && warnings <= MaxDiscardWarnings)
+            // Only sceSaveDataPrepare keeps an earlier state. Without it, or after a commit, there is none to go back to.
+            if (!entry.CanUndo && (mode & UmountModeDiscard) != 0 && Interlocked.Increment(ref _discardWarnings) is var warnings && warnings <= MaxDiscardWarnings)
             {
-                Console.Error.WriteLine($"[SAVEDATA][WARN] The game unmounts '{entry.DirName}' and asks to discard what it wrote (mode 0x{mode:X}). SharpEmu keeps the writes.");
+                Console.Error.WriteLine($"[SAVEDATA][WARN] The game unmounts '{entry.DirName}' and asks to discard what it wrote (mode 0x{mode:X}), but no update is prepared. SharpEmu keeps the writes.");
             }
 
             if ((mode & UmountModeBackup) != 0)
@@ -1804,8 +1886,47 @@ public static class SaveDataExports
     // Saves are keyed by title id only (single-user emulation) under
     // user/savedata/<titleId>/; userId is accepted for API fidelity but not
     // part of the host path.
-    private static string ResolveTitleSaveRoot(int userId, string titleId) =>
-        SaveDataStorage.TitleRoot(ResolveSaveDataRoot(), titleId);
+    private static string ResolveTitleSaveRoot(int userId, string titleId)
+    {
+        var titleRoot = SaveDataStorage.TitleRoot(ResolveSaveDataRoot(), titleId);
+        FinishInterruptedUndos(titleRoot);
+        return titleRoot;
+    }
+
+    // Slots and title folders whose undo could not be finished, each reported once. Under the mount gate.
+    private static readonly HashSet<string> _reportedOpenUndos = new(StringComparer.Ordinal);
+
+    // An earlier run may have died inside an undo. Every look for a title's saves comes here, so what failed is tried again.
+    // This run's own undos hold the mount gate too, so none of them is taken for one that was cut short.
+    private static void FinishInterruptedUndos(string titleRoot)
+    {
+        lock (_mountGate)
+        {
+            try
+            {
+                foreach (var (slotDir, error) in SaveDataStorage.FinishInterruptedUndos(titleRoot))
+                {
+                    if (error is null)
+                    {
+                        _reportedOpenUndos.Remove(slotDir);
+                        KernelMemoryCompatExports.ForgetHostTree(slotDir);
+                        Console.Error.WriteLine($"[SAVEDATA][WARN] The undo of an update of '{Path.GetFileName(slotDir)}' was cut short. The save is now back to its earlier state.");
+                    }
+                    else if (_reportedOpenUndos.Add(slotDir))
+                    {
+                        Console.Error.WriteLine($"[SAVEDATA][WARN] Cannot put '{slotDir}' back to its earlier state, so the game cannot mount this save. SharpEmu tries again at the next save data call: {error.Message}");
+                    }
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                if (_reportedOpenUndos.Add(titleRoot))
+                {
+                    Console.Error.WriteLine($"[SAVEDATA][ERROR] Cannot look for interrupted undos in '{Path.Combine(titleRoot, SaveDataStorage.UndoFolder)}': {exception.Message}");
+                }
+            }
+        }
+    }
 
     private static string ResolveSaveDataMemoryPath(int userId, uint slotId = 0) =>
         SaveDataStorage.MemoryPath(ResolveTitleSaveRoot(userId, ResolveConfiguredTitleId()), slotId);
@@ -1830,6 +1951,15 @@ public static class SaveDataExports
         {
             try
             {
+                // The undos first: a save whose undo was cut short has no folder, and is not to be taken for a missing one.
+                if (Directory.Exists(root))
+                {
+                    foreach (var titleRoot in Directory.EnumerateDirectories(root).ToArray())
+                    {
+                        FinishInterruptedUndos(titleRoot);
+                    }
+                }
+
                 SaveDataStorage.MigrateLegacyLayout(root);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -2096,7 +2226,15 @@ public static class SaveDataExports
         {
             if ((File.GetAttributes(slotDir) & FileAttributes.Directory) == 0) return missingResult;
 
-            Directory.Delete(slotDir, recursive: true);
+            try
+            {
+                Directory.Delete(slotDir, recursive: true);
+            }
+            finally
+            {
+                KernelMemoryCompatExports.ForgetHostTree(operation.SlotDir);
+            }
+
             return 0;
         }
         catch (IOException exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
@@ -2168,7 +2306,30 @@ public static class SaveDataExports
                 {
                     return ctx.SetReturn(OrbisSaveDataErrorResourceInvalid);
                 }
+            }
 
+            // The game's writes go straight to the save's folder. An unmount may ask to discard them.
+            if (!entry.CanUndo)
+            {
+                try
+                {
+                    if (!CanUndoLocked(entry.SlotDir))
+                    {
+                        SaveDataStorage.KeepForUndo(entry.SlotDir);
+                    }
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    Console.Error.WriteLine($"[SAVEDATA][ERROR] Cannot keep the state of '{entry.DirName}' before its update, so the update is refused: {exception.Message}");
+                    return ctx.SetReturn(OrbisSaveDataErrorInternal);
+                }
+
+                entry = entry with { CanUndo = true };
+                _mounts[mountPoint] = entry;
+            }
+
+            lock (_stateGate)
+            {
                 _preparedTransactionResources[resource] = mountPoint;
             }
 
@@ -2207,14 +2368,27 @@ public static class SaveDataExports
             return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
-        lock (_stateGate)
+        lock (_mountGate)
         {
-            if (!_transactionResources.Contains(resource))
+            string? mountPoint;
+            bool lastUpdate;
+            lock (_stateGate)
             {
-                return ctx.SetReturn(OrbisSaveDataErrorResourceInvalid);
+                if (!_transactionResources.Contains(resource))
+                {
+                    return ctx.SetReturn(OrbisSaveDataErrorResourceInvalid);
+                }
+
+                _preparedTransactionResources.Remove(resource, out mountPoint);
+                lastUpdate = !_preparedTransactionResources.ContainsValue(mountPoint!);
             }
 
-            _preparedTransactionResources.Remove(resource);
+            // What is committed can no longer be discarded.
+            if (mountPoint != null && lastUpdate && _mounts.TryGetValue(mountPoint, out var entry) && entry.CanUndo)
+            {
+                _mounts[mountPoint] = entry with { CanUndo = false };
+                DropUndoLocked(entry);
+            }
         }
 
         TraceSaveData($"commit resource={resource} mode=0x{commitMode:X}");
@@ -2362,7 +2536,7 @@ public static class SaveDataExports
             return ctx.SetReturn(OrbisSaveDataErrorParameter);
         }
 
-        if (!File.Exists(ResolveSaveDataMemoryPath(userId, slotId)))
+        if (!IsSaveDataMemoryReady(ResolveSaveDataMemoryPath(userId, slotId)))
         {
             return ctx.SetReturn(OrbisSaveDataErrorMemoryNotReady);
         }
@@ -2377,6 +2551,22 @@ public static class SaveDataExports
             ResolveConfiguredTitleId(),
             SaveDataStorage.MemorySlotName(slotId));
         return ctx.SetReturn(0);
+    }
+
+    // The memory is usable from the setup call of this session on. A file of an earlier session does not count: a title asks,
+    // is told "not ready", sets the memory up, and learns from that call how much an earlier session left.
+    private static bool IsSaveDataMemoryReady(string path)
+    {
+        var slotDir = SlotIdentity(Path.GetDirectoryName(path)!);
+        lock (_mountGate)
+        {
+            if (!_memorySlots.Contains(slotDir))
+            {
+                return false;
+            }
+        }
+
+        return File.Exists(path);
     }
 
     private static int TransferSaveDataMemoryDirect(CpuContext ctx, bool write)
@@ -2444,8 +2634,9 @@ public static class SaveDataExports
             var path = ResolveSaveDataMemoryPath(userId, slotId);
             using (var operation = BeginSlotOperation(Path.GetDirectoryName(path)!))
             {
-                if (!File.Exists(path))
+                if (!IsSaveDataMemoryReady(path))
                 {
+                    TraceSaveData($"{traceOp} user={userId} slot={slotId} not_ready");
                     return ctx.SetReturn(OrbisSaveDataErrorMemoryNotReady);
                 }
 
@@ -2487,7 +2678,8 @@ public static class SaveDataExports
                 }
 
                 TraceSaveData(
-                    $"{traceOp} user={userId} slot={slotId} entries={data.Count} param={paramAddress != 0} icon={iconAddress != 0}");
+                    $"{traceOp} user={userId} slot={slotId} entries={data.Count} param={paramAddress != 0} icon={iconAddress != 0}" +
+                    (data.Count > 0 ? $" first=0x{data[0].Offset:X}+0x{data[0].Size:X}" : string.Empty));
                 return ctx.SetReturn(0);
             }
         }

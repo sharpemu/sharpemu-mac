@@ -331,6 +331,40 @@ public sealed unsafe class SplitInProcessTests
         }
     }
 
+    // Several ranges are forgotten in one stop of the worker, more of them than one call holds.
+    [MacOSFact]
+    public void AListOfUnmappedRangesIsUnregisteredOnTheParkedWorkerInOrder()
+    {
+        using var split = new InProcessSplit();
+        using var worker = new ThreadRelay();
+        var address = split.Guest.Address;
+        const ulong Part = 0x1000;
+        const int Count = SpanListRequest.MaxRanges + 1;
+        Assert.True(2 * Count * Part <= SharedGuestMemory.ViewBytes);
+        split.GuestMemory.Register(address, SharedGuestMemory.ViewBytes, ReadWrite);
+        split.GpuMemory.AttachGpuQueue(worker, null);
+        try
+        {
+            var ranges = Enumerable.Range(0, Count).Select(index => new GuestSpan(address + (ulong)(2 * index) * Part, Part)).ToArray();
+            split.GuestMemory.Unregister(ranges);
+
+            var unregistered = split.GpuStore.Calls.Where(call => call.Call == "unregister").ToArray();
+            Assert.Equal(ranges, unregistered.Select(call => new GuestSpan(call.Address, call.Size)));
+            Assert.All(unregistered, call => Assert.Equal(worker.ThreadId, call.ThreadId));
+            foreach (var range in ranges)
+            {
+                Assert.False(split.GpuMemory.Covers(range.Address, 8) || split.GuestMemory.Covers(range.Address, 8));
+                Assert.True(split.GpuMemory.Covers(range.Address + Part, 8) && split.GuestMemory.Covers(range.Address + Part, 8));
+            }
+
+            Assert.True(split.GuestMemory.GpuSideHasItsOwnViews);
+        }
+        finally
+        {
+            split.GpuMemory.AttachGpuQueue(null, null);
+        }
+    }
+
     // The GPU process's image cache tells a level the guest unmapped from memory that was never mapped by these notes.
     [MacOSFact]
     public void MapsAndUnmapsReachTheGpuSidesImageStoreInOrder()
@@ -743,6 +777,27 @@ public sealed unsafe class SplitInProcessTests
         split.Session.SendFusedProgram(0xF00D_8000, 0, 0, 0, null);
         Assert.Equal(IdleOutcome.Completed, backend.SubmitDone(null!));
         Assert.False(Gen5ShaderTranslator.TryGetFusedProgramDescriptor(space, 0xF00D_8000, out _));
+    }
+
+    // Protocol 27: the GPU process's shader precompile hears of the programs the guest creates. A record whose header is
+    // not as long as it says ends the reader loudly instead of naming another program.
+    [MacOSFact]
+    public void ACreatedShaderCrossesWithItsHeader()
+    {
+        using var split = new InProcessSplit();
+        split.GuestMemory.Register(split.Guest.Address, SharedGuestMemory.ViewBytes, ReadWrite);
+        var code = split.Guest.Address + 0x1000;
+        // The smallest AGC header (its fixed part) of a compute program of one instruction, s_endpgm.
+        var header = new byte[96];
+        new byte[] { 0x31, 0x32, 0x33, 0x34, 0x18 }.CopyTo(header, 0);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(64), (uint)header.Length);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(68), sizeof(uint));
+        *(uint*)code = 0xBF810000;
+
+        var before = AgcBackendServices.CreatedShadersCaptured;
+        split.Session.SendCreatedShader(code, split.Guest.Address + 0x2000, header, thread: 3);
+        Assert.Equal(IdleOutcome.Completed, split.Session.Backend.SubmitDone(null!));
+        Assert.Equal(before + 1, AgcBackendServices.CreatedShadersCaptured);
     }
 
     // The flip state crosses the split (protocol 17), so the split backend takes the native AGC flip packet like

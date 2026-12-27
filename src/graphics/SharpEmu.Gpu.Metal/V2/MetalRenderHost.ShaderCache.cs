@@ -172,8 +172,17 @@ internal sealed partial class MetalRenderHost
 
     private static long SecondsToTicks(double seconds) => (long)(seconds * Stopwatch.Frequency);
 
+    // A title with thousands of programs walked them all once a second to find that nothing was over a limit.
+    private static bool NothingToTrim(long resident, int limit, double idleSeconds) =>
+        idleSeconds <= 0 && (limit <= 0 || resident <= limit);
+
     private int TrimPipelineStates(ulong completed, long now, MetalShaderCacheLimits limits)
     {
+        if (NothingToTrim(Interlocked.Read(ref _residentPipelines), limits.Pipelines, limits.PipelineIdleSeconds))
+        {
+            return 0;
+        }
+
         var recent = now - SecondsToTicks(limits.MinimumIdleSeconds);
         var idle = limits.PipelineIdleSeconds > 0 ? now - SecondsToTicks(limits.PipelineIdleSeconds) : long.MinValue;
         var released = 0;
@@ -215,6 +224,11 @@ internal sealed partial class MetalRenderHost
 
     private int TrimModules(long now, MetalShaderCacheLimits limits)
     {
+        if (NothingToTrim(Interlocked.Read(ref _residentModules), limits.Modules, limits.ModuleIdleSeconds))
+        {
+            return 0;
+        }
+
         var recent = now - SecondsToTicks(limits.MinimumIdleSeconds);
         var idle = limits.ModuleIdleSeconds > 0 ? now - SecondsToTicks(limits.ModuleIdleSeconds) : long.MinValue;
         List<MetalShaderModule>? expired = null;

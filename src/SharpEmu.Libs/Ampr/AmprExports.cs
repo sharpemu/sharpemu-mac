@@ -90,8 +90,11 @@ public static partial class AmprExports
         public uint GatherScatterFileId;
         public ulong GatherScatterDestination;
         public ulong GatherScatterFileOffset;
-        // A header the guest copied with records written through another header: their commands are unknown.
+        // A header that names records written through another header, or by the title itself: their commands are unknown.
         public bool Copied;
+        // The records as they were written into the buffer, in order: WriteOffset bytes unless Copied.
+        public readonly List<byte[]> Records = [];
+        public bool HeaderReported;
     }
 
     private sealed class ReadFileCommand
@@ -326,6 +329,10 @@ public static partial class AmprExports
     private static readonly Dictionary<string, LinkedListNode<CachedHostFileEntry>> _hostFileByPath =
         new(HostFsPath.Comparer);
     private static readonly LinkedList<CachedHostFileEntry> _hostFileLru = new();
+    // Counts the calls of ForgetHostFilesBelow. A file opened before such a call must not enter the cache after it.
+    private static int _hostFileGeneration;
+
+    internal static Action<string>? AfterHostFileOpenForTests { get; set; }
 
     [SysAbiExport(
         Nid = "8aI7R7WaOlc",
@@ -1167,7 +1174,10 @@ public static partial class AmprExports
         public uint Priority { get; set; }
     }
 
-    private static int TryCaptureCommands(CpuContext ctx, ulong commandBuffer, out CapturedCommands? captured)
+    // recordBytes: the bytes of records the submit itself names, from the buffer's start (sceAmprAmmSubmitCommandBuffer). The
+    // engine then reads that many bytes there and never looks at the header.
+    private static int TryCaptureCommands(
+        CpuContext ctx, ulong commandBuffer, out CapturedCommands? captured, ulong? recordBytes = null)
     {
         captured = null;
         if (commandBuffer == 0)
@@ -1181,14 +1191,8 @@ public static partial class AmprExports
         }
 
         // Running a copy without its commands would drop them silently, and its records alone do not tell every command.
-        // A populated header copied over one that has a state names records other than those recorded through it.
         bool copied;
-        lock (state)
-        {
-            copied = state.Copied || _commandBuffers.TryGetValue(commandBuffer, out var own) && ReferenceEquals(own, state) &&
-                !ShowsState(ctx, commandBuffer, state);
-        }
-
+        lock (state) copied = state.Copied;
         if (copied)
         {
             if (Interlocked.Increment(ref _copiedBufferWarnings) <= 16)
@@ -1210,13 +1214,25 @@ public static partial class AmprExports
         AmmCommand[] ammCommands;
         lock (state)
         {
-            writeOffset = state.WriteOffset;
-            readCommands = state.ReadFileCommands.ToArray();
-            kernelEventCommands = state.KernelEventCommands.ToArray();
-            writeAddressCommands = state.WriteAddressCommands.ToArray();
-            waitAddressCommands = state.WaitAddressCommands.ToArray();
-            counterCommands = state.CounterCommands.ToArray();
-            ammCommands = state.AmmCommands.ToArray();
+            writeOffset = recordBytes ?? state.WriteOffset;
+            var named = 0u;
+            if (recordBytes is not null && !TryCountRecordsLocked(ctx, state, writeOffset, out named))
+            {
+                ReportUnknownRecords(commandBuffer, state, writeOffset);
+                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_IMPLEMENTED;
+            }
+
+            if (writeOffset != state.WriteOffset)
+            {
+                ReportHeaderChangeLocked(commandBuffer, state, "the submit", state.Buffer, writeOffset, named);
+            }
+
+            readCommands = [.. state.ReadFileCommands.Where(command => command.RecordOffset < writeOffset)];
+            kernelEventCommands = [.. state.KernelEventCommands.Where(command => command.RecordOffset < writeOffset)];
+            writeAddressCommands = [.. state.WriteAddressCommands.Where(command => command.RecordOffset < writeOffset)];
+            waitAddressCommands = [.. state.WaitAddressCommands.Where(command => command.RecordOffset < writeOffset)];
+            counterCommands = [.. state.CounterCommands.Where(command => command.RecordOffset < writeOffset)];
+            ammCommands = [.. state.AmmCommands.Where(command => command.RecordOffset < writeOffset)];
         }
 
         var commands = new List<(ulong Offset, int Kind, int Index)>(
@@ -1445,9 +1461,15 @@ public static partial class AmprExports
                             }
 
                             var parked = AprStatistics.Enabled ? Stopwatch.GetTimestamp() : 0;
+                            bool met;
                             using (SubmissionOrder.Park(captured.Ordered, SubmissionOrder.WaitOn(counterCommand)))
-                                WaitForCounter(counterCommand);
+                                met = WaitForCounter(counterCommand);
                             if (parked != 0) AprStatistics.Parked(Stopwatch.GetTimestamp() - parked);
+                            if (!met)
+                            {
+                                executionResult = AprStoppedResult;
+                                return true;
+                            }
                         }
                     }
                     else
@@ -1507,11 +1529,13 @@ public static partial class AmprExports
             return false;
         }
 
-        var started = _traceAmpr ? Stopwatch.GetTimestamp() : 0;
+        var started = Stopwatch.GetTimestamp();
         SubmissionOrder.WaitUntilClear(captured.Ordered, record, address, size, unmap);
+        var held = Stopwatch.GetTimestamp() - started;
+        AprStatistics.Held(unmap, held);
         if (_traceAmpr)
         {
-            AmprActivity.Held(Stopwatch.GetTimestamp() - started);
+            AmprActivity.Held(held);
         }
 
         return true;
@@ -1593,6 +1617,7 @@ public static partial class AmprExports
             return result;
         }
 
+        TraceMovieRead(ctx, hostPath, fileOffset, bytesRead, destination, started);
         PakDirectoryTracker.OnReadCompleted(ctx, fileId, destination, fileOffset, bytesRead);
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
@@ -1657,24 +1682,132 @@ public static partial class AmprExports
         var state = _commandBuffers.GetOrAdd(commandBuffer, static _ => new CommandBufferState());
         lock (state)
         {
-            state.Buffer = buffer;
-            state.Size = size;
-            state.WriteOffset = writeOffset;
-            state.CommandCount = 0;
-            state.ReadFileCommands.Clear();
-            state.KernelEventCommands.Clear();
-            state.WriteAddressCommands.Clear();
-            state.WaitAddressCommands.Clear();
-            state.CounterCommands.Clear();
-            state.AmmCommands.Clear();
-            state.GatherScatterValid = false;
-            state.GatherScatterFileId = 0;
-            state.GatherScatterDestination = 0;
-            state.GatherScatterFileOffset = 0;
-            state.Copied = false;
+            SetEmptyLocked(state, buffer, size, writeOffset, commandCount: 0);
         }
 
         RegisterCommandBufferAlias(commandBuffer, buffer);
+    }
+
+    private static void SetEmptyLocked(CommandBufferState state, ulong buffer, ulong size, ulong writeOffset, ulong commandCount)
+    {
+        state.Buffer = buffer;
+        state.Size = size;
+        state.WriteOffset = writeOffset;
+        state.CommandCount = commandCount;
+        state.ReadFileCommands.Clear();
+        state.KernelEventCommands.Clear();
+        state.WriteAddressCommands.Clear();
+        state.WaitAddressCommands.Clear();
+        state.CounterCommands.Clear();
+        state.AmmCommands.Clear();
+        state.Records.Clear();
+        state.GatherScatterValid = false;
+        state.GatherScatterFileId = 0;
+        state.GatherScatterDestination = 0;
+        state.GatherScatterFileOffset = 0;
+        // Bytes of records without a count are as unknown as a count.
+        state.Copied = commandCount != 0 || writeOffset != 0;
+    }
+
+    // The header is guest memory, and the command processor reads the header: a title that empties it, shortens it or copies
+    // another one over it without a call here changes what the next submit runs. The commands recorded through it follow it, so
+    // none runs that it no longer names. A header that names records nothing here wrote keeps none (Copied).
+    private static void FollowHeader(CpuContext ctx, ulong commandBuffer, CommandBufferState state)
+    {
+        Span<byte> header = stackalloc byte[CommandBufferHeaderSize];
+        ulong buffer;
+        // Under the lock of the appends, which write the header too.
+        lock (state)
+        {
+            if (!ctx.Memory.TryRead(commandBuffer, header)) return;
+            var offset = BinaryPrimitives.ReadUInt32LittleEndian(header[(int)CommandBufferOffsetOffset..]);
+            var count = BinaryPrimitives.ReadUInt32LittleEndian(header[(int)CommandBufferNumOffset..]);
+            var size = BinaryPrimitives.ReadUInt32LittleEndian(header[(int)CommandBufferSizeOffset..]);
+            buffer = BinaryPrimitives.ReadUInt64LittleEndian(header[(int)CommandBufferDataOffset..]);
+            if (offset == state.WriteOffset && count == state.CommandCount && buffer == state.Buffer)
+            {
+                state.Size = size;
+                return;
+            }
+
+            ReportHeaderChangeLocked(commandBuffer, state, "the header", buffer, offset, count);
+            if (count != 0 && buffer == state.Buffer && TryCountRecordsLocked(ctx, state, offset, out var records) && records == count)
+            {
+                state.Size = size;
+                KeepRecordsLocked(state, records, offset);
+                return;
+            }
+
+            var attached = state.Buffer;
+            SetEmptyLocked(state, buffer, size, offset, count);
+            if (state.Copied || buffer == 0 || buffer == attached) return;
+        }
+
+        // An empty header with another buffer: what SetBuffer leaves.
+        RegisterCommandBufferAlias(commandBuffer, buffer);
+    }
+
+    // How many of the recorded commands the first bytes of the buffer hold: false when they end inside a record or past the
+    // last one, or when the memory no longer holds what was recorded there.
+    private static bool TryCountRecordsLocked(CpuContext ctx, CommandBufferState state, ulong bytes, out uint count)
+    {
+        count = 0;
+        if (state.Copied) return false;
+        var end = 0UL;
+        while (end < bytes && count < state.Records.Count) end += (ulong)state.Records[(int)count++].Length;
+        if (end != bytes) return false;
+        if (bytes == 0) return true;
+        var memory = new byte[bytes];
+        if (!ctx.Memory.TryRead(state.Buffer, memory)) return false;
+        var rest = memory.AsSpan();
+        for (var i = 0; i < count; i++)
+        {
+            if (!rest.StartsWith(state.Records[i])) return false;
+            rest = rest[state.Records[i].Length..];
+        }
+
+        return true;
+    }
+
+    private static void KeepRecordsLocked(CommandBufferState state, uint count, ulong writeOffset)
+    {
+        state.Records.RemoveRange((int)count, state.Records.Count - (int)count);
+        state.ReadFileCommands.RemoveAll(command => command.RecordOffset >= writeOffset);
+        state.KernelEventCommands.RemoveAll(command => command.RecordOffset >= writeOffset);
+        state.WriteAddressCommands.RemoveAll(command => command.RecordOffset >= writeOffset);
+        state.WaitAddressCommands.RemoveAll(command => command.RecordOffset >= writeOffset);
+        state.CounterCommands.RemoveAll(command => command.RecordOffset >= writeOffset);
+        state.AmmCommands.RemoveAll(command => command.RecordOffset >= writeOffset);
+        // What a gather or scatter goes on from may have been a read that is gone.
+        state.GatherScatterValid = false;
+        (state.WriteOffset, state.CommandCount) = (writeOffset, count);
+    }
+
+    private static long _headerChanges;
+    private static int _headerChangeReports;
+    private static long _unknownRecords;
+
+    // Once for each command buffer.
+    private static void ReportHeaderChangeLocked(
+        ulong commandBuffer, CommandBufferState state, string what, ulong buffer, ulong offset, uint count)
+    {
+        Interlocked.Increment(ref _headerChanges);
+        if (state.HeaderReported) return;
+        state.HeaderReported = true;
+        if (Interlocked.Increment(ref _headerChangeReports) > 64) return;
+        Console.Error.WriteLine(
+            $"[LOADER][WARN] ampr.header_changed cmd=0x{commandBuffer:X16}: {what} names other records than the title's calls wrote; only " +
+            $"what it names runs: buffer=0x{state.Buffer:X}->0x{buffer:X} offset=0x{state.WriteOffset:X}->0x{offset:X} " +
+            $"commands={state.CommandCount}->{count}");
+    }
+
+    private static void ReportUnknownRecords(ulong commandBuffer, CommandBufferState state, ulong bytes)
+    {
+        var count = Interlocked.Increment(ref _unknownRecords);
+        if (count > 64 && (count & 0x3FF) != 0) return;
+        Console.Error.WriteLine(
+            $"[LOADER][ERROR] ampr.unknown_records buffer=0x{commandBuffer:X16}: {bytes} bytes were submitted, and the {state.WriteOffset} bytes " +
+            $"of {state.CommandCount} commands recorded for it are not what they hold; refused count={count}");
     }
 
     private static bool TryGetCommandBufferState(
@@ -1684,7 +1817,12 @@ public static partial class AmprExports
         out ulong size,
         out CommandBufferState? state)
     {
-        if (_commandBuffers.TryGetValue(commandBuffer, out state) && HasQueuedCommands(state))
+        if (_commandBuffers.TryGetValue(commandBuffer, out state))
+        {
+            FollowHeader(ctx, commandBuffer, state);
+        }
+
+        if (state is not null && HasQueuedCommands(state))
         {
             lock (state)
             {
@@ -1728,21 +1866,7 @@ public static partial class AmprExports
             state = _commandBuffers.GetOrAdd(commandBuffer, static _ => new CommandBufferState());
             lock (state)
             {
-                state.Buffer = buffer;
-                state.Size = size;
-                state.WriteOffset = offset32;
-                state.CommandCount = count32;
-                state.ReadFileCommands.Clear();
-                state.KernelEventCommands.Clear();
-                state.WriteAddressCommands.Clear();
-                state.WaitAddressCommands.Clear();
-                state.CounterCommands.Clear();
-                state.AmmCommands.Clear();
-                state.GatherScatterValid = false;
-                state.GatherScatterFileId = 0;
-                state.GatherScatterDestination = 0;
-                state.GatherScatterFileOffset = 0;
-                state.Copied = count32 != 0;
+                SetEmptyLocked(state, buffer, size, offset32, count32);
             }
 
             return true;
@@ -1768,13 +1892,6 @@ public static partial class AmprExports
             return read;
         }
     }
-
-    // Whether the header in memory is empty or names the buffer, offset and count recorded through it.
-    private static bool ShowsState(CpuContext ctx, ulong commandBuffer, CommandBufferState state) =>
-        !TryReadUInt32(ctx, commandBuffer + CommandBufferNumOffset, out var count) || count == 0 ||
-        count == state.CommandCount && ctx.TryReadUInt64(commandBuffer + CommandBufferDataOffset, out var buffer) &&
-        buffer == state.Buffer && TryReadUInt32(ctx, commandBuffer + CommandBufferOffsetOffset, out var offset) &&
-        offset == state.WriteOffset;
 
     private static bool HasQueuedCommands(CommandBufferState state)
     {
@@ -2031,8 +2148,10 @@ public static partial class AmprExports
             }
         }
 
+        int generation;
         lock (_hostFileCacheGate)
         {
+            generation = _hostFileGeneration;
             if (_hostFileByPath.TryGetValue(cachePath, out var existing))
             {
                 _hostFileLru.Remove(existing);
@@ -2076,6 +2195,7 @@ public static partial class AmprExports
             }
         }
 
+        AfterHostFileOpenForTests?.Invoke(cachePath);
         lock (_hostFileCacheGate)
         {
             if (_hostFileByPath.TryGetValue(cachePath, out var raced))
@@ -2084,6 +2204,14 @@ public static partial class AmprExports
                 _hostFileLru.Remove(raced);
                 _hostFileLru.AddFirst(raced);
                 file = raced.Value.File.Retain();
+                return true;
+            }
+
+            if (generation != _hostFileGeneration)
+            {
+                // The path may name another file by now. This read overlaps the exchange, so it may still use the old one;
+                // its lease is the only reference, and closes it.
+                file = opened;
                 return true;
             }
 
@@ -2120,19 +2248,44 @@ public static partial class AmprExports
         }
     }
 
+    /// <summary>
+    /// Closes the cached files below a host directory that SharpEmu itself deleted or exchanged, so that the next read
+    /// opens what its path names now. A read that runs meanwhile holds a reference and ends with the file it began with.
+    /// </summary>
+    internal static void ForgetHostFilesBelow(string hostDirectory)
+    {
+        var prefix = hostDirectory + Path.DirectorySeparatorChar;
+        lock (_hostFileCacheGate)
+        {
+            _hostFileGeneration++;
+            for (var node = _hostFileLru.First; node is not null;)
+            {
+                var next = node.Next;
+                if (node.Value.Path.StartsWith(prefix, HostFsPath.Comparison))
+                {
+                    EvictHostFileLocked(node);
+                }
+
+                node = next;
+            }
+        }
+    }
+
     private static void EvictLeastRecentlyUsedHostFileLocked()
     {
-        var last = _hostFileLru.Last;
-        if (last is null)
+        if (_hostFileLru.Last is { } last)
         {
-            return;
+            EvictHostFileLocked(last);
         }
+    }
 
-        _hostFileLru.RemoveLast();
-        _hostFileByPath.Remove(last.Value.Path);
-        last.Value.File.Cached = false;
-        _cachedHandleCount -= last.Value.File.HandleCount;
-        last.Value.File.Dispose();
+    private static void EvictHostFileLocked(LinkedListNode<CachedHostFileEntry> node)
+    {
+        _hostFileLru.Remove(node);
+        _hostFileByPath.Remove(node.Value.Path);
+        node.Value.File.Cached = false;
+        _cachedHandleCount -= node.Value.File.HandleCount;
+        node.Value.File.Dispose();
     }
 
     private static bool AppendReadFileRecord(
@@ -2175,16 +2328,8 @@ public static partial class AmprExports
 
         lock (state)
         {
-            if (state.Buffer == 0 ||
-                state.WriteOffset > state.Size ||
-                recordSize > state.Size - state.WriteOffset)
-            {
-                ReportRefusedCommandBufferRecord(commandBuffer, state, recordSize);
-                return false;
-            }
-
             var recordOffset = state.WriteOffset;
-            if (!ctx.Memory.TryWrite(state.Buffer + recordOffset, record))
+            if (AppendRecordLocked(ctx, commandBuffer, state, record) != OrbisGen2Result.ORBIS_GEN2_OK)
             {
                 return false;
             }
@@ -2198,15 +2343,6 @@ public static partial class AmprExports
                 Size = size,
                 FileOffset = fileOffset,
             });
-            state.WriteOffset += recordSize;
-            state.CommandCount++;
-            if (!WriteCommandBufferProgress(ctx, commandBuffer, state))
-            {
-                state.ReadFileCommands.RemoveAt(state.ReadFileCommands.Count - 1);
-                state.WriteOffset -= recordSize;
-                state.CommandCount--;
-                return false;
-            }
 
             state.GatherScatterFileId = fileId;
             if (destination > ulong.MaxValue - size)
@@ -2339,19 +2475,14 @@ public static partial class AmprExports
             return false;
         }
 
-        ulong recordOffset;
         lock (state)
         {
-            recordOffset = state.WriteOffset;
-        }
+            var recordOffset = state.WriteOffset;
+            if (AppendRecordLocked(ctx, commandBuffer, state, record) != OrbisGen2Result.ORBIS_GEN2_OK)
+            {
+                return false;
+            }
 
-        if (!AppendCommandBufferRecord(ctx, commandBuffer, record))
-        {
-            return false;
-        }
-
-        lock (state)
-        {
             state.WriteAddressCommands.Add(new WriteAddressCommand
             {
                 RecordOffset = recordOffset,
@@ -2399,15 +2530,12 @@ public static partial class AmprExports
 
         lock (state)
         {
-            if (state.Buffer == 0 ||
-                state.WriteOffset > state.Size ||
-                recordSize > state.Size - state.WriteOffset ||
-                !ctx.Memory.TryWrite(state.Buffer + state.WriteOffset, record))
+            var recordOffset = state.WriteOffset;
+            if (AppendRecordLocked(ctx, commandBuffer, state, record) != OrbisGen2Result.ORBIS_GEN2_OK)
             {
                 return false;
             }
 
-            var recordOffset = state.WriteOffset;
             state.WaitAddressCommands.Add(new WaitAddressCommand
             {
                 RecordOffset = recordOffset,
@@ -2416,15 +2544,6 @@ public static partial class AmprExports
                 Compare = compare,
                 Flush = flush,
             });
-            state.WriteOffset += recordSize;
-            state.CommandCount++;
-            if (!WriteCommandBufferProgress(ctx, commandBuffer, state))
-            {
-                state.WaitAddressCommands.RemoveAt(state.WaitAddressCommands.Count - 1);
-                state.WriteOffset -= recordSize;
-                state.CommandCount--;
-                return false;
-            }
         }
 
         return true;
@@ -2533,7 +2652,10 @@ public static partial class AmprExports
     {
         var length = (ulong)record.Length;
         if (state.Buffer == 0)
+        {
+            ReportRefusedCommandBufferRecord(commandBuffer, state, length);
             return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
         if (state.WriteOffset > state.Size || length > state.Size - state.WriteOffset)
         {
             ReportRefusedCommandBufferRecord(commandBuffer, state, length);
@@ -2545,9 +2667,14 @@ public static partial class AmprExports
         state.WriteOffset += length;
         state.CommandCount++;
         if (WriteCommandBufferProgress(ctx, commandBuffer, state))
+        {
+            state.Records.Add(record.ToArray());
             return OrbisGen2Result.ORBIS_GEN2_OK;
+        }
         state.WriteOffset -= length;
         state.CommandCount--;
+        // One of its two fields may have been written: a header that does not name this record keeps the earlier ones.
+        _ = WriteCommandBufferProgress(ctx, commandBuffer, state);
         return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
     }
 

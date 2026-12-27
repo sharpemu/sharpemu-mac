@@ -3,6 +3,7 @@
 
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 
@@ -100,6 +101,86 @@ internal sealed partial class MetalRenderHost : MaterializationProgram.ILevelRea
 
         _levelReads++;
         _levelReadRuns += runs.Length;
+        return true;
+    }
+
+    // The runs a level's left mask can name.
+    internal const int MaxGroupedRuns = 64;
+
+    // A resolution's level, off the worker. Each run takes the ownership test its resident read takes
+    // (TryReadResidentGuestBytesConcurrent), with the same answers and reads recorded for the check at the take, and only
+    // after every test are the bytes read, as each run's own read comes after its test. What is saved is a call through the
+    // cache and the host, a copy and an alias access for each run. A single word reads the whole line it lies in
+    // (TryReadGuestWordConcurrent), so it is left to its own read, like a run the GPU may own.
+    unsafe bool MaterializationProgram.ILevelReader.TryRuns(MaterializationProgram.WordRun[] runs, ulong[] addresses, int[] targets,
+        int[] offsets, ulong[] values, bool[] valid, out ulong left)
+    {
+        left = 0;
+        if (_concurrentAssumptions is not { } assumptions || runs.Length > MaxGroupedRuns || TracedReadRange.High != 0 ||
+            LiveSwitches.ResolveRunReads.Value == 0 || _backing.SingleCopy is { ReleasedChunks: > 0 })
+        {
+            return false;
+        }
+
+        for (var index = 0; index < runs.Length; index++)
+        {
+            ref readonly var run = ref runs[index];
+            if (run.Bytes == sizeof(uint) ||
+                IsOwnedRecorded(ConcurrentQuery.Resident, addresses[run.Start], (uint)run.Bytes, assumptions))
+            {
+                left |= 1UL << index;
+            }
+        }
+
+        var entered = _backing.TryEnterBackingAliasAccess(out var lease);
+        try
+        {
+            // Read again under the access, as TryLevel does: a space with a released chunk is read through its own reader.
+            var aliased = entered && _backing.SingleCopy is not { ReleasedChunks: > 0 };
+            for (var index = 0; index < runs.Length; index++)
+            {
+                if (((left >> index) & 1) != 0)
+                {
+                    continue;
+                }
+
+                ref readonly var run = ref runs[index];
+                var address = addresses[run.Start];
+                if (aliased && _backing.TryResolveBackingAlias(address, (uint)run.Bytes, out var source))
+                {
+                    MaterializationProgram.StoreRun(in run, new ReadOnlySpan<byte>((void*)source, run.Bytes), targets, offsets, values, valid);
+                }
+                else if (!TryReadRunCopied(in run, address, targets, offsets, values, valid))
+                {
+                    left |= 1UL << index;
+                }
+            }
+        }
+        finally
+        {
+            if (entered)
+            {
+                _backing.ExitBackingAliasAccess(lease);
+            }
+        }
+
+        var remaining = System.Numerics.BitOperations.PopCount(left);
+        assumptions.Counters[(int)OwnerTestCounter.GroupedRun] += runs.Length - remaining;
+        assumptions.Counters[(int)OwnerTestCounter.GroupedRunLeft] += remaining;
+        return true;
+    }
+
+    // A run over the edge between two mappings, or in a space without an alias.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryReadRunCopied(in MaterializationProgram.WordRun run, ulong address, int[] targets, int[] offsets, ulong[] values, bool[] valid)
+    {
+        Span<byte> bytes = run.Bytes <= ConcurrentWordLineBytes ? stackalloc byte[run.Bytes] : new byte[run.Bytes];
+        if (!_backing.TryReadBacking(address, bytes))
+        {
+            return false;
+        }
+
+        MaterializationProgram.StoreRun(in run, bytes, targets, offsets, values, valid);
         return true;
     }
 

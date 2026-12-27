@@ -3,6 +3,7 @@
 
 using System.Text;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
@@ -247,10 +248,6 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     /// <summary>The staged guest ranges whose page watches and invalidations share this cache's hooks.</summary>
     public MetalStagedRangeCache? StagedRanges { get; set; }
-
-    /// <summary>The bindless heap's record pages, told of every write the staged ranges are told of
-    /// (MetalHeapRecordWatch).</summary>
-    public MetalHeapRecordWatch? HeapRecords { get; set; }
     private readonly SortedDictionary<ulong, SurfaceMetadata> _surfaceMetadata = new();
     private readonly Dictionary<(GpuFormat Format, bool Volume, bool Storage), ResourceSlotIdentifier> _nullImages = new();
 
@@ -930,6 +927,17 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                     continue;
                 }
 
+                if (!takesGpuOwnership && ReloadedRunsEnabled && other.OwesNothingOver(otherStart, otherEnd))
+                {
+                    // As above, and the other has reloaded the run from guest memory since. That did not make it the
+                    // run's owner again: the image that took it still holds the newest bytes, and gives them on its own
+                    // turn. Settling the run once more would mark this image or the other stale again, whose next bind
+                    // does the same to the next one, with nothing written in between (MetalImageCache.ReloadedRuns.cs).
+                    _reloadedRunsKept++;
+                    ClassifyAlias("reloaded-run", image, other, sharedSize);
+                    continue;
+                }
+
                 if (NewerWriterWins && image.IsGpuModified && image.GpuWriteSequence > other.GpuWriteSequence)
                 {
                     // This image wrote the shared bytes after the other did - typically a DCC
@@ -1256,6 +1264,21 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         image.SyncedVersion = SyncVersion(image, others);
         image.SyncedContent = image.ContentVersion;
         image.SyncedKind = kind;
+    }
+
+    // The reload that ends a read's sync. It is that sync's outcome, not a change since: with nothing else moved, the next
+    // sync would publish what is published and have the same bytes loaded again. A record that did not hold before the
+    // reload does not hold after it.
+    private void RefreshAfterSync(MetalCachedImage image)
+    {
+        var binding = image.BindingVersion;
+        var content = image.ContentVersion;
+        RefreshFromGuest(image, reads: true);
+        image.SyncedVersion += image.BindingVersion - binding;
+        if (image.SyncedContent == content)
+        {
+            image.SyncedContent = image.ContentVersion;
+        }
     }
 
     private static bool SameImages(MetalCachedImage[] others, List<MetalCachedImage> current)
@@ -1819,16 +1842,18 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// binding the caller memoises: in the same hold, the stamp that says when the view it returns is
     /// still what an acquire of the same binding would return (<see cref="TryReacquireTextureView"/>).
     /// <paramref name="requestPagesBefore"/> is <see cref="RequestPageVersions"/> read before the lookup
-    /// that found the image; no stamp when an image came or went over the request since.
+    /// that found the image; no stamp when an image came or went over the request since. With
+    /// <paramref name="scansDcc"/> a request or image with DCC metadata gets one too: the caller scans that metadata itself
+    /// before each use of the stamp (<see cref="ScanMemoisedDcc"/>).
     /// </summary>
     public nint AcquireTextureViewForMemo(
         ResourceSlotIdentifier imageIdentifier, in ImageRequest request, long requestPagesBefore,
-        out ulong resourceId, out TextureMemoStamp? stamp)
+        out ulong resourceId, out TextureMemoStamp? stamp, bool scansDcc = false)
     {
         LandCompletionStoresUnder(imageIdentifier, in request.Description);
         using var held = _lock.Hold();
         var view = AcquireTextureViewLocked(imageIdentifier, in request, out resourceId);
-        stamp = TryStampTextureLocked(imageIdentifier, in request, requestPagesBefore);
+        stamp = TryStampTextureLocked(imageIdentifier, in request, requestPagesBefore, scansDcc);
         return view;
     }
 
@@ -1848,14 +1873,41 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         MetalCachedImage[]? Others = null, long OthersVersion = 0, long DepthClears = -1);
 
     // The images over the same bytes a memoised binding can stand beside: past this many the
-    // binding takes the full acquire every time. One title's bindless heap textures sit over more than eight
-    // others (its pooled targets), and at eight nearly every one of their stale heap entries (~42k of ~43k a window) was
-    // refused a stamp and looked up in full each submission; checking a few dozen versions costs far less than that.
-    // SHARPEMU_METAL_V2_MEMO_MAX_ALIASES=<n> sets it (8 as before).
-    private static readonly int MaxMemoAliases =
-        int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_MEMO_MAX_ALIASES"), out var maxAliases) && maxAliases >= 0
-            ? maxAliases
-            : 64;
+    // binding takes the full acquire every time (LiveSwitches.MemoMaxAliases,
+    // SHARPEMU_METAL_V2_MEMO_MAX_ALIASES=<n>). A title that streams its textures through one arena leaves the
+    // images of what lay there before under a large new texture: at eight nearly every one of its stale heap entries (~42k
+    // of ~43k a window) was refused a stamp and looked up in full each submission, and at 64 still up to 50k a window while
+    // it loaded, for as long as 40 seconds. Checking the versions of even a few hundred costs far less than a lookup.
+
+    // Report counters (under the lock): the stamps asked for over more than ManyAliases images, those images, how many of them
+    // the guest had written over (CPU-dirty and not GPU-modified), how many of these no recent frame used, and the most over one.
+    private const int ManyAliases = 64;
+    private long _manyAliasStamps, _manyAliases, _manyAliasesStale, _manyAliasesStaleIdle, _mostAliases;
+
+    private void NoteManyAliases(List<MetalCachedImage> others)
+    {
+        _manyAliasStamps++;
+        _manyAliases += others.Count;
+        _mostAliases = Math.Max(_mostAliases, others.Count);
+        foreach (var other in others)
+        {
+            if (other.IsCpuDirty && !other.IsGpuModified)
+            {
+                _manyAliasesStale++;
+                _manyAliasesStaleIdle += IsUnusedForOverlap(other) ? 1 : 0;
+            }
+        }
+    }
+
+    /// <summary>What was counted of bindings that stand beside many images since the last report.</summary>
+    internal string TakeManyAliases()
+    {
+        using var held = _lock.Hold();
+        var text = string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"stamps:{_manyAliasStamps},images:{_manyAliases},stale:{_manyAliasesStale},stale_idle:{_manyAliasesStaleIdle},most:{_mostAliases}");
+        _manyAliasStamps = _manyAliases = _manyAliasesStale = _manyAliasesStaleIdle = _mostAliases = 0;
+        return text;
+    }
 
     // SHARPEMU_METAL_V2_ALIAS_MEMO=0 memoises only an image alone over its bytes, as before.
     private static readonly bool AliasMemoEnabled =
@@ -1885,21 +1937,24 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// whose acquire reads guest DCC metadata (a DCC request or image), which changes without the
     /// cache counting it. The stamp then holds while the image's own
     /// <see cref="MetalCachedImage.BindingVersion"/>, the owner lists over those bytes and the stencil
-    /// owners stay as they are and no deferred refresh waits. Up to MaxMemoAliases other images may
+    /// owners stay as they are and no deferred refresh waits. Up to LiveSwitches.MemoMaxAliases other images may
     /// lie over the bytes too (Black Myth: Wukong's pooled transients: about two thirds of its
     /// unmemoised bindings): the acquire just made left them and the image agreeing, the lookup
     /// picks among the same images by their descriptions, and while none of them nor the image's
     /// contents change (AliasVersion) the next acquire would publish nothing and pick the same image.
+    /// With <paramref name="scansDcc"/> the caller reads the DCC metadata of the request before each use, as a lookup does;
+    /// an acquire itself reads it only where the image knows its address and not its size (MaterializeSampledDccClear).
     /// Caller holds the lock.
     /// </summary>
-    private TextureMemoStamp? TryStampTextureLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, long requestPagesBefore)
+    private TextureMemoStamp? TryStampTextureLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, long requestPagesBefore,
+        bool scansDcc = false)
     {
         ref readonly var data = ref request.Description.Data;
         LastStampRefusal = _deferredRefreshes.Count != 0 ? MemoRefusal.Deferred
             : ImageDescription.IsEmptyRange(data) ? MemoRefusal.EmptyRange
-            : request.Description.Metadata.Kind == MetadataKind.Dcc ? MemoRefusal.DccRequest
+            : ReadsDccUnseen(in request.Description.Metadata, scansDcc) ? MemoRefusal.DccRequest
             : _slots.TryGet(imageIdentifier) is not { } found || found.Texture == 0 ? MemoRefusal.NoTexture
-            : found.Description.Metadata.Kind == MetadataKind.Dcc ? MemoRefusal.DccImage
+            : ReadsDccUnseen(in found.Description.Metadata, scansDcc) ? MemoRefusal.DccImage
             : ImageDescription.IsEmptyRange(found.Description.Data) ? MemoRefusal.EmptyRange
             : _pageOwners.StampVersionSum(data.Address, data.Size) != requestPagesBefore ? MemoRefusal.PageVersions
             : MemoRefusal.None;
@@ -1919,13 +1974,18 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             }
 
             if (!AliasMemoEnabled || _slots.TryGet(other) is not { } otherImage ||
-                (others ??= new List<MetalCachedImage>(2)).Count == MaxMemoAliases)
+                (others ??= new List<MetalCachedImage>(2)).Count >= LiveSwitches.MemoMaxAliases.Value)
             {
                 LastStampRefusal = MemoRefusal.Aliases;
                 return null;
             }
 
             others.Add(otherImage);
+        }
+
+        if (others is { Count: > ManyAliases })
+        {
+            NoteManyAliases(others);
         }
 
         if (StencilPlaneOver(start, end - start))
@@ -1938,6 +1998,40 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         return new TextureMemoStamp(image, image.BindingVersion, start, end - start,
             _pageOwners.StampVersionSum(start, end - start), _stencilOwnersVersion,
             aliases, aliases is null ? 0 : AliasVersion(image, aliases), SampledDepthClearStamp(image));
+    }
+
+    private static bool ReadsDccUnseen(in MetadataDescription metadata, bool scansDcc) =>
+        metadata.Kind == MetadataKind.Dcc && (!scansDcc || metadata.Range.Size == 0);
+
+    /// <summary>
+    /// What <see cref="FindImage"/> does with the DCC metadata of a request, for one whose image <paramref name="stamp"/> names:
+    /// a deferred clear the guest or the GPU has written into it since is applied, which moves the image's version and ends the
+    /// stamp. False when the image is no longer the one the request finds. The request is the one a lookup gave back.
+    /// </summary>
+    internal bool ScanMemoisedDcc(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, in TextureMemoStamp stamp)
+    {
+        bool scanDcc;
+        long imageWriteSequence;
+        Span<long> layerWrites = stackalloc long[DccLayerWriteStackSlices];
+        using (var held = _lock.Hold())
+        {
+            if (stamp.Image.BindingVersion != stamp.ImageVersion || !ReferenceEquals(_slots.TryGet(imageIdentifier), stamp.Image))
+            {
+                return false;
+            }
+
+            scanDcc = AdoptDccMetadataLocked(imageIdentifier, in request, out imageWriteSequence, ref layerWrites);
+        }
+
+        if (scanDcc)
+        {
+            // The layer the view starts at in the request's own description, as FindImage has it before it places the view.
+            MaterializeDccClear(
+                imageIdentifier, in request, request.View.BaseLayer - Math.Min(request.View.BaseLayer, request.PlacedLayer),
+                imageWriteSequence, layerWrites);
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -1955,14 +2049,16 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     /// <summary>
     /// Whether a stamp still holds, read without the lock: a hint for skipping the lookup, which
-    /// <see cref="TryReacquireTextureView"/> confirms under the lock.
+    /// <see cref="TryReacquireTextureView"/> confirms under the lock. <paramref name="ownersAt"/> is where the owner index
+    /// (<see cref="MetalImagePageOwners.Changes"/>) stood when a reacquire last found the stamp's page versions unmoved: while
+    /// no image came or went anywhere since, they are not summed again.
     /// </summary>
-    public bool TextureStampMayHold(in TextureMemoStamp stamp) =>
+    public bool TextureStampMayHold(in TextureMemoStamp stamp, long ownersAt = -1) =>
         !HasDeferredRefreshes &&
         Volatile.Read(ref stamp.Image.BindingVersion) == stamp.ImageVersion &&
         (stamp.Others is null || AliasVersion(stamp.Image, stamp.Others) == stamp.OthersVersion) &&
         SampledDepthClearStampHolds(stamp.DepthClears) &&
-        _pageOwners.StampVersionSum(stamp.RangeStart, stamp.RangeSize) == stamp.PageVersions;
+        (ownersAt == _pageOwners.Changes || _pageOwners.StampVersionSum(stamp.RangeStart, stamp.RangeSize) == stamp.PageVersions);
 
     /// <summary>
     /// A window view reads (or a storage binding of one writes) guest memory in place, so guest memory is never newer
@@ -2104,7 +2200,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             WatchImage(imageIdentifier);
             SynchronizeAliases(imageIdentifier, takesGpuOwnership: false, role: "texture");
             OrderWindowViewAfterHeldWrites(image);
-            RefreshFromGuest(image, reads: true);
+            RefreshAfterSync(image);
             NoteRefusedSampled(image, request.View.BaseLayer, request.View.LayerCount);
             image.Uses.Texture = true;
             image.NoteUse(_owner.CurrentSerial);
@@ -2224,20 +2320,73 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         image.NoteUse(_owner.CurrentSerial);
     }
 
+    /// <summary>
+    /// <see cref="NoteTextureUseHeld"/> for all the images that joined <paramref name="shared"/>, in one step. The first use of a
+    /// frame is noted in each of them, which keeps the tick of the use before it (<see cref="TouchImage"/>); after that a use
+    /// moves nothing but the two values the images share. The caller holds the lock.
+    /// </summary>
+    internal void NoteSharedUseHeld(MetalImageSharedUse shared, Dictionary<MetalCachedImage, int>.KeyCollection images)
+    {
+        if (shared.Tick < _frameStartTick)
+        {
+            foreach (var image in images)
+            {
+                NoteTextureUseHeld(image);
+            }
+        }
+
+        shared.Tick = _collectionTick;
+        shared.Serial = _owner.CurrentSerial;
+        if (SharpEmu.Logging.MemoryTelemetry.Enabled)
+        {
+            shared.Timestamp = Volatile.Read(ref MetalCachedImage.AccessClock);
+        }
+    }
+
+    /// <summary>The image is one of those whose uses are noted in <paramref name="shared"/>, from now on.</summary>
+    internal void JoinSharedUse(MetalCachedImage image, MetalImageSharedUse shared)
+    {
+        using var held = _lock.Hold();
+        // What was noted this frame counts for the image as well now: its last use before the frame is kept first.
+        if (shared.Tick >= _frameStartTick)
+        {
+            TouchImage(image);
+        }
+
+        image.JoinSharedUse(shared);
+    }
+
+    /// <summary>The image's uses are its own again.</summary>
+    internal void LeaveSharedUse(MetalCachedImage image, MetalImageSharedUse shared)
+    {
+        using var held = _lock.Hold();
+        image.LeaveSharedUse(shared);
+    }
+
     /// <summary><see cref="TryReacquireTextureView"/> for a caller that already holds the lock (<see cref="HoldForReacquire"/>).</summary>
     /// <param name="deferredApart">The caller has seen that no waiting attachment is one of the stamp's images
     /// (<see cref="DefersRefreshOfAny"/>).</param>
     internal bool TryReacquireTextureViewHeld(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, in TextureMemoStamp stamp,
         bool deferredApart = false)
     {
+        var ownersAt = -1L;
+        return TryReacquireTextureViewHeld(imageIdentifier, in request, in stamp, ref ownersAt, deferredApart);
+    }
+
+    /// <summary>The same for a holder that keeps where the owner index stood when its stamp was last confirmed
+    /// (<see cref="TextureStampMayHold"/>); -1 for a new stamp.</summary>
+    internal bool TryReacquireTextureViewHeld(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, in TextureMemoStamp stamp,
+        ref long ownersAt, bool deferredApart = false)
+    {
         var image = stamp.Image;
+        var owners = _pageOwners.Changes;
         LastReacquireRefusal = _deferredRefreshes.Count != 0 && !deferredApart ? MemoRefusal.Deferred
             : !ReferenceEquals(_slots.TryGet(imageIdentifier), image) ? MemoRefusal.NoTexture
             : image.BindingVersion != stamp.ImageVersion ? MemoRefusal.BindingVersion
             : _stencilOwnersVersion != stamp.StencilOwners ? MemoRefusal.Stencil
             : stamp.Others is not null && AliasVersion(image, stamp.Others) != stamp.OthersVersion ? MemoRefusal.AliasVersion
             : !SampledDepthClearStampHolds(stamp.DepthClears) ? MemoRefusal.DepthClears
-            : _pageOwners.StampVersionSum(stamp.RangeStart, stamp.RangeSize) != stamp.PageVersions ? MemoRefusal.PageVersions
+            : ownersAt != owners && _pageOwners.StampVersionSum(stamp.RangeStart, stamp.RangeSize) != stamp.PageVersions ? MemoRefusal.PageVersions
             : WindowViewOwesHeldWrites(image) ? MemoRefusal.Deferred
             : MemoRefusal.None;
         if (LastReacquireRefusal != MemoRefusal.None)
@@ -2245,6 +2394,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return false;
         }
 
+        ownersAt = owners;
         TouchImage(image);
         FitResidentLevelsLocked(image, in request.View);
         if (image.BindingVersion != stamp.ImageVersion)
@@ -2764,7 +2914,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         {
             WatchImage(imageIdentifier);
             SynchronizeAliases(imageIdentifier, takesGpuOwnership: false);
-            RefreshFromGuest(image, reads: true);
+            RefreshAfterSync(image);
             if (readRole is not null)
             {
                 NoteRefusedRead(image, RefusedRead.Transfer, readRole);
@@ -3306,6 +3456,10 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     private readonly record struct OverlapResolution(ResourceSlotIdentifier Image, int Mip = -1, int Layer = -1);
 
+    // Whether an overlapping cached image may go: neither this frame nor a recurring use, nor the last few ticks, needs it.
+    private bool IsUnusedForOverlap(MetalCachedImage cached) => !UsedThisFrameForOverlap(cached) &&
+        _collectionTick - Math.Min(_collectionTick, cached.LastAccessTick) > TicksBeforeRemoval;
+
     // Resolves a cached image that shares guest bytes with the request. Guest memory
     // is authoritative, so anything the cached image cannot serve is written back and
     // dropped instead of being copied image-to-image.
@@ -3323,8 +3477,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
         ref var cachedInfo = ref cached.Description;
         var role = request.Role;
-        var safeToDelete = !UsedThisFrameForOverlap(cached) &&
-            _collectionTick - Math.Min(_collectionTick, cached.LastAccessTick) > TicksBeforeRemoval;
+        var safeToDelete = IsUnusedForOverlap(cached);
         var requestedBlock = requested.BytesPerBlock * requested.Samples;
         var cachedBlock = cachedInfo.BytesPerBlock * cachedInfo.Samples;
         var requestedExtent = requested.BlockExtent;
@@ -4128,6 +4281,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         if (image.FirstLevel == 0)
         {
             image.RefreshComplete(start, end);
+            image.NoteReloadedRun(start, end);
         }
 
         NoteRefusedReloadedRun(image, start, end);

@@ -31,6 +31,9 @@ internal sealed unsafe class SceneRig : IDisposable
     private readonly nint _queue;
     private readonly SceneAddressSpace _space = new();
     private readonly PageGuard _pages;
+
+    /// <summary>How often a watch change waited for its protections so far (<see cref="SceneAddressSpace"/>).</summary>
+    public int ProtectionConfirmations => _space.Confirmations;
     // One registry for every live rig: a scene may hold two rigs at once, the hook takes
     // one manager, and every rig's memory sits at the same guest span.
     private static readonly object RegistryGate = new();
@@ -132,9 +135,6 @@ internal sealed unsafe class SceneRig : IDisposable
             }
         }
         Host = new MetalRenderHost(device, _queue, Memory, Memory, _pages, _relay);
-        // Whatever the environment says: Memory.Write changes the scene's bytes without a page fault or a notice, so a scene
-        // that watches its heap's records turns this on and tells of its writes itself.
-        Host.HeapWatchEnabled = false;
         // Each rig learns its device-address reach from nothing: a profile left by earlier scenes or runs would
         // name granules a scene expects to be reached only through what it binds.
         _reachDirectory = Path.Combine(Path.GetTempPath(), $"sharpemu-scene-reach-{Guid.NewGuid():N}");
@@ -318,6 +318,21 @@ internal sealed unsafe class SceneRig : IDisposable
 
             Thread.Yield();
         } while (Volatile.Read(ref recorded) != 1 || Host.CommandThreadHasWork || _relay.HasPendingCommands);
+    }
+
+    /// <summary>
+    /// Waits until the command thread has read every queued packet, with the worker standing still. Packets are read from
+    /// guest memory, so behind a store nobody evaluated the range of that read waits as any other does, and whether the
+    /// worker has recorded the store by then is a race. For a scene that counts waits; the first pass starts the thread.
+    /// </summary>
+    public void ReadPackets()
+    {
+        if (!Host.UsesCommandThread) return;
+        var read = 0;
+        if (!Host.CommandStream.TryEnqueueControlBarrier(() => Volatile.Write(ref read, 1), () => Volatile.Write(ref read, -1)))
+            throw new InvalidOperationException("The scene could not enqueue its packet barrier.");
+        if (!SpinWait.SpinUntil(() => Volatile.Read(ref read) != 0, TimeSpan.FromSeconds(30)) || Volatile.Read(ref read) < 0)
+            throw new TimeoutException($"The scene's packets were not read without the worker: {DescribeStream()}.");
     }
 
     /// <summary>Runs the worker loop until no submission is runnable, then waits for the GPU.</summary>

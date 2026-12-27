@@ -231,6 +231,8 @@ internal sealed unsafe class RemoteGuestAddressSpace :
     public bool TryCollectMappingChanges(long since, List<(ulong Address, ulong Size)> changes, out long now) =>
         _translator.TryCollectMappingChanges(since, changes, out now);
 
+    public long MappingGeneration => unchecked((long)_translator.MappingGeneration);
+
     public bool TryHoldRange(ulong address, ulong size) => false;
 
     public bool TryHoldRangeAtOrAbove(ulong searchStart, ulong size, ulong alignment, out ulong address)

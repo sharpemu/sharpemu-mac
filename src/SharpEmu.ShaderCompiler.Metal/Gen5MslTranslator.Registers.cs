@@ -22,9 +22,9 @@ namespace SharpEmu.ShaderCompiler.Metal;
 // ("uint s14, v3;"), which the compiler keeps in a register with no aliasing
 // question to answer.
 //
-// Dynamic indexing (V_MOVREL* and friends address the register file through M0)
-// is the exception: that file stays an array, since any element may be the one
-// addressed. The other file is still scalarized.
+// Dynamic indexing the emitters do not mark (V_MOVREL* with BoundedRelativeMoves off,
+// S_MOVREL*) is the exception: that file stays an array, since any element may be the
+// one addressed. The other file is still scalarized.
 //
 // Initialization follows liveness: a register is zero-filled only when some path
 // from entry reads it before writing it. Registers the program defines before
@@ -46,6 +46,10 @@ public static partial class Gen5MslTranslator
             public bool ScalarArray { get; init; }
 
             public bool VectorArray { get; init; }
+
+            /// <summary>A run-time write can land on a register the program never names, and a run-time
+            /// read can ask for it back: those registers live in <see cref="FarVectorFile"/>.</summary>
+            public bool FarVectors { get; init; }
 
             public SortedSet<uint> Scalars { get; } = [];
 
@@ -204,10 +208,9 @@ public static partial class Gen5MslTranslator
             /// guest reads undefined data, so any value answers it. That is what makes
             /// the expansion possible: only the registers this program uses have to be
             /// reachable, and for the Octopath vertex shader that is v0..v31 rather than
-            /// all 256. A read becomes a switch over them and a write becomes one masked
-            /// assignment each, which is more instructions at the relative moves and in
-            /// exchange keeps the whole register file in hardware registers instead of
-            /// thread-private memory.</summary>
+            /// all 256. A read and a write become a switch over them, which is more
+            /// instructions at the relative moves and in exchange keeps the whole register
+            /// file in hardware registers instead of thread-private memory.</summary>
             private string ExpandDynamicVectorAccess(string text)
             {
                 if (!text.Contains(DynamicVectorRead, StringComparison.Ordinal) &&
@@ -261,6 +264,17 @@ public static partial class Gen5MslTranslator
                     return $"{target} = v[{index}];";
                 }
 
+                if (FarVectors)
+                {
+                    var arms = new StringBuilder($"switch ({index}) {{");
+                    foreach (var register in Vectors)
+                    {
+                        arms.Append($" case {register}u: {target} = v{register}; break;");
+                    }
+
+                    return arms.Append($" default: {target} = {FarVectorsUsed} ? {FarVectorFile}[{index}] : 0u; break; }}").ToString();
+                }
+
                 if (Vectors.Count == 0)
                 {
                     return $"{target} = 0u;";
@@ -287,13 +301,18 @@ public static partial class Gen5MslTranslator
                     return $"v[{index}] = {value};";
                 }
 
-                var statements = new StringBuilder("{");
+                // M0 is an SGPR, so the switch is a uniform branch here too. The registers without a name are
+                // zeroed by the first write to one of them: they are almost never reached, and zeroing the
+                // file at entry costs more than everything a small program does.
+                var arms = new StringBuilder($"switch ({index}) {{");
                 foreach (var register in Vectors)
                 {
-                    statements.Append($" v{register} = {index} == {register}u ? {value} : v{register};");
+                    arms.Append($" case {register}u: v{register} = {value}; break;");
                 }
 
-                return statements.Append(" }").ToString();
+                return arms.Append(
+                    $" default: if (!{FarVectorsUsed}) {{ for (uint sharpemu_far = 0u; sharpemu_far < {VectorRegisterFileCount}u; sharpemu_far++) " +
+                    $"{{ {FarVectorFile}[sharpemu_far] = 0u; }} {FarVectorsUsed} = true; }} {FarVectorFile}[{index}] = {value}; break; }}").ToString();
             }
 
             /// <summary>Splits a marker's parenthesised argument list, respecting nesting.</summary>
@@ -349,6 +368,12 @@ public static partial class Gen5MslTranslator
 
         /// <summary>Marks the matching write; takes the register number and the value.</summary>
         private const string DynamicVectorWrite = "SHARPEMU_VWRITE";
+
+        /// <summary>The vector registers a run-time write reached without the program naming them, by number.</summary>
+        private const string FarVectorFile = "sharpemu_far_registers";
+
+        /// <summary>Whether this thread wrote one of them; until then they are 0 and the array holds nothing.</summary>
+        private const string FarVectorsUsed = "sharpemu_far_registers_used";
 
         /// <summary>One s[...] or v[...] occurrence. <see cref="Index"/> is -1 when the
         /// subscript is not a decimal literal, which is how dynamic indexing shows up.</summary>
@@ -488,18 +513,17 @@ public static partial class Gen5MslTranslator
             // past 64 registers the array stayed — which put all 124 registers of Silent
             // Hill's 4096-point FFT in memory for the 8 reads at its very end.)
             //
-            // A run-time *write* keeps the array. Resolving a read over the
-            // program's own registers is sound because a register it never writes holds
-            // undefined data, so any answer will do; a write breaks that, since the
-            // register it lands on is one the program does mean to write and may read
-            // back through the same number later. Only a write whose register the offset
-            // analysis pinned down is resolved, and that one never reaches here.
-            if (markedVectorWrite)
+            // A run-time *write* is resolved the same way over the registers the program names, but the
+            // rest cannot be dropped: a program that fills registers only through M0 may read them back
+            // only through M0. Those land in an array of their own (FarVectorFile), so one V_MOVRELD does
+            // not put every register of the program in thread-private memory. A light mask of eight
+            // registers written that way made whole culling loops load and store each operand.
+            var plan = new RegisterPlan
             {
-                dynamicVector = true;
-            }
-
-            var plan = new RegisterPlan { ScalarArray = dynamicScalar, VectorArray = dynamicVector };
+                ScalarArray = dynamicScalar,
+                VectorArray = dynamicVector,
+                FarVectors = markedVectorWrite && !dynamicVector,
+            };
             plan.Scalars.UnionWith(scalars);
             plan.Vectors.UnionWith(vectors);
 
@@ -767,6 +791,12 @@ public static partial class Gen5MslTranslator
             else
             {
                 AppendRegisterDeclarations(source, 'v', plan.Vectors, plan.VectorNeedsInitialValue);
+            }
+
+            if (plan.FarVectors)
+            {
+                source.AppendLine($"    uint {FarVectorFile}[{VectorRegisterFileCount}];");
+                source.AppendLine($"    bool {FarVectorsUsed} = false;");
             }
 
             source.AppendLine("    bool exec = true;");

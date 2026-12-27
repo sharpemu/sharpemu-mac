@@ -58,7 +58,7 @@ public sealed class MetalCommandBlocksTests
     private void Wait(ulong writer, Action? lands = null)
     {
         var serial = Note(writer);
-        Assert.Equal(serial, _ranges.PendingSerial(Table, 64, _completed));
+        Assert.Equal(serial, _ranges.PendingSerial(Table, 64, _completed, MetalHostRead.Commands));
         List<(ulong Writer, ulong Bytes, ulong Serial)> listed = [];
         Assert.True(_ranges.TryListWholeBindings(Table, 64, _completed, listed));
         foreach (var write in listed) Assert.True(_blocks.Watch(Table, Table + 64, write.Writer, write.Serial, _completed));
@@ -75,20 +75,32 @@ public sealed class MetalCommandBlocksTests
         Assert.True(_blocks.IsTrusted(writer));
     }
 
-    // Every query, on both kinds of thread.
+    // Every query, on both kinds of thread: for the reads that wait, and for whoever asks for another reason, who hears of every write.
     private void AssertPending(ulong expected, ulong address, ulong size)
     {
         // First: it lets go of what has completed.
-        Assert.Equal(expected, _ranges.PendingSerial(address, size, _completed));
-        Assert.True(_ranges.TryPendingSerialSnapshot(address, size, _completed, out var snapshot));
+        AssertPending(_ranges, _ranges.PendingKnownWrite(address, size, _completed).Serial, address, size, MetalHostRead.None);
+        AssertPending(_ranges, expected, address, size, MetalHostRead.Commands);
+        AssertPending(_ranges, expected, address, size, MetalHostRead.Program);
+        // Again, past what the last ones have left in the memo.
+        AssertPending(_ranges, _ranges.PendingKnownWrite(address, size, _completed).Serial, address, size, MetalHostRead.None);
+    }
+
+    private void AssertPending(MetalGpuWriteRanges ranges, ulong expected, ulong address, ulong size, MetalHostRead read)
+    {
+        Assert.Equal(expected, ranges.PendingSerial(address, size, _completed, read));
+        Assert.True(ranges.TryPendingSerialSnapshot(address, size, _completed, out var snapshot, read: read));
         Assert.Equal(expected, snapshot);
-        Assert.True(_ranges.TryPendingWordMask(address & ~255ul, _completed, out var mask, out _));
+        Assert.True(ranges.TryPendingWordMask(address & ~255ul, _completed, out var mask, out _, read));
         Assert.Equal(expected != 0, mask != 0);
-        Assert.True(_ranges.TryLatestSequenceSnapshot(address, size, out var latest));
+        Assert.True(ranges.TryLatestSequenceSnapshot(address, size, out var latest, read));
         Assert.Equal(expected != 0, latest != 0);
-        Assert.Equal(expected != 0, _ranges.LatestSequence(address, size) != 0);
-        var slices = new bool[2];
-        Assert.Equal(expected != 0, _ranges.MarkPending(address, size / 2, _completed, slices));
+        Assert.Equal(expected != 0, ranges.LatestSequence(address, size, read) != 0);
+        if (read == MetalHostRead.None)
+        {
+            var slices = new bool[2];
+            Assert.Equal(expected != 0, ranges.MarkPending(address, size / 2, _completed, slices));
+        }
     }
 
     [Fact]
@@ -100,7 +112,7 @@ public sealed class MetalCommandBlocksTests
         AssertPending(serial, Elsewhere, 64);
         // A range that leaves the commands on either side.
         var edge = (Commands & ~(MetalCommandBlocks.BlockBytes - 1ul)) + MetalCommandBlocks.BlockBytes;
-        Assert.Equal(serial, _ranges.PendingSerial(edge - 32, 64, _completed));
+        Assert.Equal(serial, _ranges.PendingSerial(edge - 32, 64, _completed, MetalHostRead.Commands));
         // The record itself is there for whoever has to know all of it.
         Assert.Equal(serial, _ranges.PendingKnownWrite(Table, 64, _completed).Serial);
         Assert.True(_ranges.WrittenSince(Table, 64, serial));
@@ -155,6 +167,63 @@ public sealed class MetalCommandBlocksTests
         At(Table + 0x9000) = 3;
         Complete(serial);
         Assert.Equal((5L, 1L, 0L, 0L), _blocks.Checked);
+        Assert.False(_blocks.IsTrusted(Writer));
+    }
+
+    // The guest writes its next command buffer right behind the one that was read, into the same line.
+    [Fact]
+    public void AChangeInTheLineOfAWordThatWasReadTakesNoTrust()
+    {
+        Trust(Writer);
+        var serial = Note(Writer);
+        Assert.True(_ranges.TryPendingSerialSnapshot(Table, 64, _completed, out var pending, read: MetalHostRead.Commands));
+        Assert.Equal(0ul, pending);
+        At(Table - 1) = 1;
+        At(Table + 64) = 1;
+        Complete(serial);
+        Assert.Equal((3L, 0L, 0L, 0L), _blocks.Checked);
+        Assert.Equal(0, _blocks.ChangedAround);
+        Assert.True(_blocks.IsTrusted(Writer));
+        // The last byte of what was read, with others changed in front of it that were not.
+        serial = Note(Writer);
+        Assert.True(_ranges.TryPendingSerialSnapshot(Table, 64, _completed, out _, read: MetalHostRead.Commands));
+        At(Table - 1) = 2;
+        At(Table + 63) = 2;
+        Complete(serial);
+        Assert.Equal((3L, 1L, 0L, 0L), _blocks.Checked);
+        Assert.False(_blocks.IsTrusted(Writer));
+    }
+
+    // An answer for a whole line does not say which of its words are read: the writer proves itself again, by twice the waits.
+    [Fact]
+    public void AChangeInALineAskedAboutWholeTakesTheTrustUntilItIsProvenByMoreWaits()
+    {
+        Trust(Writer);
+        for (var (needed, times) = (4, 1); times <= 3; needed *= 2, times++)
+        {
+            var serial = Note(Writer);
+            Assert.True(_ranges.TryPendingWordMask(Table & ~255ul, _completed, out var mask, out _, MetalHostRead.Commands));
+            Assert.Equal(0ul, mask);
+            At(Table + 0x40)++;
+            Complete(serial);
+            Assert.Equal(times, _blocks.ChangedAround);
+            Assert.Equal(0, _blocks.Checked.Changed);
+            for (var wait = 0; wait < needed; wait++)
+            {
+                Assert.False(_blocks.IsTrusted(Writer));
+                Wait(Writer);
+            }
+
+            Assert.True(_blocks.IsTrusted(Writer));
+        }
+
+        // A word that was read is still another matter, whatever else was asked about its line.
+        var last = Note(Writer);
+        AssertPending(0, Table, 64);
+        At(Table + 4)++;
+        Complete(last);
+        Assert.Equal(1, _blocks.Checked.Changed);
+        for (var wait = 0; wait < 64; wait++) Wait(Writer);
         Assert.False(_blocks.IsTrusted(Writer));
     }
 
@@ -230,7 +299,7 @@ public sealed class MetalCommandBlocksTests
         Note(Writer, serial);
         AssertPending(0, Table, 64);
         // The line the other write is in, and not that write.
-        Assert.Equal(0ul, _ranges.PendingSerial(Table + 0x108, 64, _completed));
+        Assert.Equal(0ul, _ranges.PendingSerial(Table + 0x108, 64, _completed, MetalHostRead.Commands));
         At(Table + 0x100) = 1;
         Complete(serial);
         Assert.Equal((3L, 0L, 0L, 0L), _blocks.Checked);
@@ -250,15 +319,19 @@ public sealed class MetalCommandBlocksTests
         Assert.Equal((2L, 0L, 0L, 1L), _blocks.Checked);
         Assert.False(_blocks.IsTrusted(Writer));
         _blocks.Enter(0, 2, Commands, 0x4000);
-        Wait(Writer);
-        Wait(Writer);
-        Assert.True(_blocks.IsTrusted(Writer));
+        // By twice the waits.
+        for (var wait = 1; wait <= 4; wait++)
+        {
+            Wait(Writer);
+            Assert.Equal(wait == 4, _blocks.IsTrusted(Writer));
+        }
+
         // Unchanged after its end proves nothing, and takes nothing.
         serial = Note(Writer);
         AssertPending(0, Table, 64);
         _ = _blocks.Leave(0, 2, serial);
         Complete(serial);
-        Assert.Equal((4L, 0L, 1L, 1L), _blocks.Checked);
+        Assert.Equal((6L, 0L, 1L, 1L), _blocks.Checked);
         Assert.True(_blocks.IsTrusted(Writer));
     }
 
@@ -323,14 +396,14 @@ public sealed class MetalCommandBlocksTests
             while (!stop.IsCancellationRequested)
             {
                 GcSafePoint.Poll();
-                if (_ranges.TryPendingSerialSnapshot(Table, 64, Volatile.Read(ref _completed), out var pending) && pending == 0)
+                if (_ranges.TryPendingSerialSnapshot(Table, 64, Volatile.Read(ref _completed), out var pending, read: MetalHostRead.Commands) && pending == 0)
                     Interlocked.Increment(ref left);
             }
         })).ToArray();
         for (var pass = 0; pass < 2000; pass++)
         {
             var serial = Note(Writer);
-            Assert.Equal(0ul, _ranges.PendingSerial(Table, 64, _completed));
+            Assert.Equal(0ul, _ranges.PendingSerial(Table, 64, _completed, MetalHostRead.Commands));
             Complete(serial);
         }
 
@@ -341,5 +414,489 @@ public sealed class MetalCommandBlocksTests
         Assert.Equal(0, _blocks.Checked.Changed);
         Assert.InRange(_blocks.Checked.Same, 2002, long.MaxValue);
         Assert.True(_blocks.IsTrusted(Writer));
+    }
+
+    // Two of them over one arena, as the host has them: each with its own memory, and with trust of its own.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TrustOverOneMemoryIsNoneOverTheOther(bool constants)
+    {
+        var other = new MetalCommandBlocks((address, bytes) => { bytes.AsSpan().Clear(); return true; }) { ProofsNeeded = 1 };
+        var ranges = new MetalGpuWriteRanges
+        {
+            CommandBlocks = constants ? other : _blocks, ConstantBlocks = constants ? _blocks : other,
+            KeepsWholeBindingsApart = true, KeepsCommandsApart = true, KeepsConstantsApart = true,
+        };
+        other.Enter(0, 1, Elsewhere, 0x4000);
+        _blocks.Enter(0, 1, Commands, 0x4000);
+        // The program proves itself over the second memory alone.
+        Assert.True(other.Watch(Elsewhere, Elsewhere + 64, Writer, 1, 0));
+        _ = other.Check(() => 1);
+        Assert.Equal((true, false), (other.IsTrusted(Writer), _blocks.IsTrusted(Writer)));
+
+        ranges.Writer = Writer;
+        ranges.Note(Arena, ArenaBytes, 5);
+        ranges.Writer = 0;
+        var (itsReads, others) = constants ? (MetalHostRead.Commands, MetalHostRead.Constants) : (MetalHostRead.Constants, MetalHostRead.Commands);
+        Assert.Equal(0ul, ranges.PendingSerial(Elsewhere, 64, 1, itsReads));
+        Assert.Equal(5ul, ranges.PendingSerial(Elsewhere, 64, 1, others));
+        Assert.Equal(5ul, ranges.PendingSerial(Elsewhere, 64, 1));
+        Assert.Equal(5ul, ranges.PendingSerial(Table, 64, 1, MetalHostRead.Program));
+
+        // What is taken back over one memory leaves the other as it is.
+        ranges.ForgetApart([Writer], constants: constants);
+        Assert.Equal(0ul, ranges.PendingSerial(Elsewhere, 64, 1, itsReads));
+        ranges.ForgetApart([Writer], constants: !constants);
+        Assert.Equal(5ul, ranges.PendingSerial(Elsewhere, 64, 1, itsReads));
+    }
+
+    // As constants are read: every block for itself. The program leaves the first and the third alone and stores into the second
+    // each time, where no read has waited. Nobody has waited for the fourth.
+    [Fact]
+    public void ATrustedWriterIsLeftOutOverComparedBlocksAlone()
+    {
+        const ulong block = MetalCommandBlocks.BlockBytes;
+        var blocks = Constants(pages: false);
+        var ranges = new MetalGpuWriteRanges { ConstantBlocks = blocks, KeepsWholeBindingsApart = true, KeepsConstantsApart = true };
+        blocks.Enter(0, 1, Elsewhere, 4 * block);
+        ulong Write()
+        {
+            ranges.Writer = Writer;
+            ranges.Note(Arena, ArenaBytes, ++_serial);
+            ranges.Writer = 0;
+            return _serial;
+        }
+
+        void Done(ulong serial)
+        {
+            _completed = serial;
+            if (blocks.Check(() => _completed) is { } refused) ranges.ForgetApart(refused, constants: true);
+        }
+
+        for (var wait = 0; wait < 2; wait++)
+        {
+            var waited = Write();
+            Assert.Equal(waited, ranges.PendingSerial(Elsewhere, 64, _completed, MetalHostRead.Program));
+            Assert.True(blocks.Watch(Elsewhere, Elsewhere + 64, Writer, waited, _completed, waits: true));
+            blocks.WatchAhead(Elsewhere + block, Writer, waited, _completed);
+            blocks.WatchAhead(Elsewhere + (2 * block), Writer, waited, _completed);
+            At(Elsewhere + block + 0x100)++;
+            Done(waited);
+        }
+
+        Assert.True(blocks.IsTrusted(Writer));
+        // A block nobody read is no proof, and a store there no reason to doubt the program over the others.
+        Assert.Equal((2L, 0L, 0L, 0L), blocks.Checked);
+        Assert.Equal((4L, 0L), blocks.CheckedApart);
+        var serial = Write();
+        AssertPending(ranges, 0, Elsewhere, 64, MetalHostRead.Program);
+        AssertPending(ranges, serial, Elsewhere + block, 64, MetalHostRead.Program);
+        AssertPending(ranges, 0, Elsewhere + (2 * block), 64, MetalHostRead.Program);
+        AssertPending(ranges, serial, Elsewhere + (3 * block), 64, MetalHostRead.Program);
+        AssertPending(ranges, serial, Elsewhere, 64, MetalHostRead.Commands);
+        AssertPending(ranges, serial, Elsewhere, 64, MetalHostRead.None);
+
+        // It stores into the first beside what was read, with another write behind it already asked about: trusted as before, and
+        // the block has to be compared again.
+        At(Elsewhere + 0x8000)++;
+        var next = Write();
+        Assert.Equal(0ul, ranges.PendingSerial(Elsewhere, 64, _completed, MetalHostRead.Program));
+        Done(serial);
+        Assert.Equal(0ul, ranges.PendingSerial(Elsewhere, 64, _completed, MetalHostRead.Program));
+        Done(next);
+        Assert.True(blocks.IsTrusted(Writer));
+        var last = Write();
+        Assert.Equal(last, ranges.PendingSerial(Elsewhere, 64, _completed, MetalHostRead.Program));
+        Assert.Equal(0ul, ranges.PendingSerial(Elsewhere + (2 * block), 64, _completed, MetalHostRead.Program));
+    }
+
+    private MetalCommandBlocks Constants(bool pages = true) => new((address, bytes) =>
+    {
+        _memory.AsSpan((int)(address - Arena), bytes.Length).CopyTo(bytes);
+        return true;
+    }) { ProofsNeeded = 2, ComparedBlocksOnly = true, CountsPages = () => pages };
+
+    private const ulong Page = 4096;
+
+    // Constants at the start of the block, records the program fills in elsewhere in it.
+    private sealed class ConstantArena
+    {
+        private readonly MetalCommandBlocksTests _test;
+
+        public ConstantArena(MetalCommandBlocksTests test, bool pages = true)
+        {
+            _test = test;
+            Blocks = test.Constants(pages);
+            Ranges = new MetalGpuWriteRanges { ConstantBlocks = Blocks, KeepsWholeBindingsApart = true, KeepsConstantsApart = true };
+            Blocks.Enter(0, 1, Elsewhere, MetalCommandBlocks.BlockBytes);
+        }
+
+        public MetalCommandBlocks Blocks { get; }
+
+        public MetalGpuWriteRanges Ranges { get; }
+
+        // The programs whose write each wait is for, all in one submission.
+        public ulong[] Writers { get; init; } = [Writer];
+
+        public ulong Write()
+        {
+            _test._serial++;
+            foreach (var writer in Writers)
+            {
+                Ranges.Writer = writer;
+                Ranges.Note(Arena, ArenaBytes, _test._serial);
+            }
+
+            Ranges.Writer = 0;
+            return _test._serial;
+        }
+
+        public void Done(ulong serial)
+        {
+            _test._completed = serial;
+            if (Blocks.Check(() => _test._completed) is { } refused) Ranges.ForgetApart(refused, constants: true);
+        }
+
+        public ulong Pending(ulong at, ulong size = 16, MetalHostRead read = MetalHostRead.Program) =>
+            Ranges.PendingSerial(Elsewhere + at, size, _test._completed, read);
+
+        // A wait for the word at `read`, while the program stores where it is told.
+        public void Wait(ulong read, params ulong[] stores)
+        {
+            var serial = Write();
+            Assert.Equal(serial, Pending(read));
+            foreach (var writer in Writers)
+            {
+                Assert.True(Blocks.Watch(Elsewhere + read, Elsewhere + read + 16, writer, serial, _test._completed, waits: true));
+            }
+
+            foreach (var at in stores) _test.At(Elsewhere + at)++;
+            Done(serial);
+        }
+    }
+
+    // Every wait sees records made in two pages of the block, each time in another place. The page the constants are in counts, those
+    // do not, and neither does any page before it was compared.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ARecordMadeInAnotherPageLeavesTheConstantsOfTheBlock(bool pages)
+    {
+        var arena = new ConstantArena(this, pages);
+        arena.Wait(0x40, 5 * Page, 6 * Page);
+        Assert.False(arena.Blocks.IsTrusted(Writer));
+        arena.Wait(0x40, (5 * Page) + 0x40, (6 * Page) + 0x20);
+        Assert.Equal(pages, arena.Blocks.IsTrusted(Writer));
+        Assert.Equal((2L, 0L, 0L, 0L), arena.Blocks.Checked);
+        if (!pages)
+        {
+            for (var wait = 0ul; wait < 8; wait++) arena.Wait(0x40, (5 * Page) + (wait * 0x40));
+            return;
+        }
+
+        var serial = arena.Write();
+        AssertPending(arena.Ranges, 0, Elsewhere, 64, MetalHostRead.Program);
+        AssertPending(arena.Ranges, 0, Elsewhere + (31 * Page), 64, MetalHostRead.Program);
+        AssertPending(arena.Ranges, serial, Elsewhere + (5 * Page), 64, MetalHostRead.Program);
+        AssertPending(arena.Ranges, serial, Elsewhere + (6 * Page) + 0x800, 64, MetalHostRead.Program);
+        // Over the end of one that counts into one that does not, and the other way round.
+        Assert.Equal((serial, serial), (arena.Pending((5 * Page) - 64, 128), arena.Pending((7 * Page) - 64, 128)));
+        AssertPending(arena.Ranges, 0, Elsewhere + (7 * Page), 64, MetalHostRead.Program);
+        // Whoever reads for another reason hears of it everywhere.
+        AssertPending(arena.Ranges, serial, Elsewhere, 64, MetalHostRead.Commands);
+        AssertPending(arena.Ranges, serial, Elsewhere, 64, MetalHostRead.None);
+    }
+
+    // The record of a later frame is made in a page that counted, where nobody had read: from then on it is waited for, until it
+    // was compared again. The other pages go on counting.
+    [Fact]
+    public void APageThatChangedIsWaitedForUntilItWasComparedAgain()
+    {
+        var arena = new ConstantArena(this);
+        arena.Wait(0x40);
+        arena.Wait(0x40);
+        var serial = arena.Write();
+        Assert.Equal((0ul, 0ul), (arena.Pending(0x40), arena.Pending(9 * Page)));
+        arena.Done(serial);
+        serial = arena.Write();
+        Assert.Equal(0ul, arena.Pending(0x40));
+        At(Elsewhere + (9 * Page) + 0x100)++;
+        var next = arena.Write();
+        arena.Done(serial);
+        Assert.Equal((0ul, next), (arena.Pending(0x40), arena.Pending(9 * Page)));
+        arena.Done(next);
+        Assert.True(arena.Blocks.IsTrusted(Writer));
+        _ = arena.Write();
+        Assert.Equal(0ul, arena.Pending(9 * Page));
+        Assert.Equal(0L, arena.Blocks.Checked.Changed);
+    }
+
+    // The page of the constants itself: no proof, and no page that counts, however often the words that were read stay the same.
+    [Fact]
+    public void ARecordMadeInThePageOfTheConstantsIsNoProof()
+    {
+        var arena = new ConstantArena(this);
+        for (var wait = 0ul; wait < 6; wait++)
+        {
+            arena.Wait(0x40, 0x400 + (wait * 0x40));
+            Assert.False(arena.Blocks.IsTrusted(Writer));
+        }
+
+        // Once in between starts the proofs again.
+        arena.Wait(0x40);
+        arena.Wait(0x40, 0x800);
+        arena.Wait(0x40);
+        Assert.False(arena.Blocks.IsTrusted(Writer));
+        arena.Wait(0x40);
+        Assert.True(arena.Blocks.IsTrusted(Writer));
+    }
+
+    // It is trusted, the page counts, and then it stores into a word that was read without a wait.
+    [Theory]
+    [InlineData(16)]
+    [InlineData(256)]
+    public void AChangedConstantRefusesTheProgramInEveryPage(int size)
+    {
+        var arena = new ConstantArena(this);
+        arena.Wait(0x40, 5 * Page);
+        arena.Wait(0x40, 5 * Page);
+        var serial = arena.Write();
+        Assert.Equal(0ul, arena.Pending(0x100, (ulong)size));
+        At(Elsewhere + 0x10C)++;
+        arena.Done(serial);
+        Assert.Equal(1L, arena.Blocks.Checked.Changed);
+        Assert.False(arena.Blocks.IsTrusted(Writer));
+        serial = arena.Write();
+        Assert.Equal((serial, serial), (arena.Pending(0x100), arena.Pending(20 * Page)));
+        arena.Done(serial);
+        for (var wait = 0; wait < 6; wait++) arena.Wait(0x40);
+    }
+
+    private static readonly ulong[] Seven = [0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7];
+
+    // A guest starts another scene: constants that were read without a wait change behind seven programs that are always there
+    // together, in one serial. None can be told from the others. Each is waited for twice as long as before, and then no more; the
+    // page counts again after as many comparisons, and the others of its block with the programs.
+    [Fact]
+    public void AChangeOfManySuspectsHasThemProvenAgainAndRefusesNoneForGood()
+    {
+        var arena = new ConstantArena(this) { Writers = Seven };
+        arena.Blocks.Enter(0, 1, Elsewhere + (4 * (ulong)MetalCommandBlocks.BlockBytes), 64);
+        arena.Wait(0x40);
+        arena.Wait(0x40);
+        Assert.All(Seven, writer => Assert.True(arena.Blocks.IsTrusted(writer)));
+        var serial = arena.Write();
+        Assert.Equal(0ul, arena.Pending(0x40));
+        At(Elsewhere + 0x44)++;
+        arena.Done(serial);
+        Assert.All(Seven, writer => Assert.Equal($"{writer:X16}:proving0/4*1", arena.Blocks.Describe(writer)));
+        for (var wait = 0; wait < 4; wait++)
+        {
+            Assert.All(Seven, writer => Assert.False(arena.Blocks.IsTrusted(writer)));
+            arena.Wait(0x40);
+        }
+
+        Assert.All(Seven, writer => Assert.Equal($"{writer:X16}:trusted*1", arena.Blocks.Describe(writer)));
+        _ = arena.Write();
+        Assert.Equal((0ul, 0ul), (arena.Pending(0x40), arena.Pending(20 * Page)));
+        Assert.Equal((1L, 0L), (arena.Blocks.Checked.Changed, arena.Blocks.ChangedAround));
+    }
+
+    // They come to be trusted over other pages first: the one that changed is still waited for, until it was the same as often.
+    [Fact]
+    public void ThePageThatChangedNeedsAsManyComparisonsAsThePrograms()
+    {
+        var arena = new ConstantArena(this) { Writers = Seven };
+        const ulong other = Elsewhere + (4 * (ulong)MetalCommandBlocks.BlockBytes);
+        arena.Blocks.Enter(0, 1, other, 64);
+        arena.Wait(0x40);
+        arena.Wait(0x40);
+        var serial = arena.Write();
+        Assert.Equal(0ul, arena.Pending(0x40));
+        At(Elsewhere + 0x44)++;
+        arena.Done(serial);
+        for (var wait = 0; wait < 4; wait++) arena.Wait(other - Elsewhere + 0x40);
+        Assert.All(Seven, writer => Assert.True(arena.Blocks.IsTrusted(writer)));
+        for (var wait = 0; wait < 4; wait++)
+        {
+            Assert.Equal("page", arena.Blocks.WhyWaited(Seven[0], Elsewhere + 0x40, Elsewhere + 0x50));
+            arena.Wait(0x40);
+        }
+
+        _ = arena.Write();
+        Assert.Equal((0ul, 0ul), (arena.Pending(0x40), arena.Pending(other - Elsewhere + 0x40)));
+    }
+
+    // Constants in two blocks change behind the same serial: that is one reason to doubt the programs, not two.
+    [Fact]
+    public void TwoBlocksThatChangeAtOnceAreOneStrike()
+    {
+        var arena = new ConstantArena(this) { Writers = Seven };
+        const ulong other = 4 * (ulong)MetalCommandBlocks.BlockBytes;
+        arena.Blocks.Enter(0, 1, Elsewhere + other, 64);
+        arena.Wait(0x40);
+        arena.Wait(other);
+        var serial = arena.Write();
+        Assert.Equal((0ul, 0ul), (arena.Pending(0x40), arena.Pending(other)));
+        At(Elsewhere + 0x44)++;
+        At(Elsewhere + other)++;
+        arena.Done(serial);
+        Assert.Equal(2L, arena.Blocks.Checked.Changed);
+        Assert.All(Seven, writer => Assert.Equal($"{writer:X16}:proving0/4*1", arena.Blocks.Describe(writer)));
+    }
+
+    // One of them does make the constants: it is a suspect every time, waited for in between, and refused for good at last. So are
+    // those that are always there with it.
+    [Fact]
+    public void AProgramThatIsASuspectTooOftenIsRefusedForGood()
+    {
+        var arena = new ConstantArena(this) { Writers = Seven };
+        for (var strike = 1; strike <= MetalCommandBlocks.MaxStrikes; strike++)
+        {
+            Assert.DoesNotContain("refused", arena.Blocks.Describe(Writer));
+            arena.Wait(0x40, 0x44);
+        }
+
+        Assert.All(Seven, writer => Assert.Equal($"{writer:X16}:refused*8", arena.Blocks.Describe(writer)));
+        for (var wait = 0; wait < 1200; wait++) arena.Wait(0x40);
+        Assert.All(Seven, writer => Assert.False(arena.Blocks.IsTrusted(writer)));
+        Assert.Equal("refused", arena.Blocks.WhyWaited(Writer, Elsewhere + 0x40, Elsewhere + 0x50));
+    }
+
+    // Nobody else can have done it: once is enough. And with the switch off all are refused at once, as before.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ASingleSuspectIsRefusedAtOnceAndAllAreWithoutPages(bool pages)
+    {
+        ulong[] writers = pages ? [Writer] : Seven;
+        var arena = new ConstantArena(this, pages) { Writers = writers };
+        arena.Wait(0x40, 0x44);
+        Assert.All(writers, writer => Assert.Contains(":refused", arena.Blocks.Describe(writer)));
+        for (var wait = 0; wait < 40; wait++) arena.Wait(0x40);
+        Assert.All(writers, writer => Assert.False(arena.Blocks.IsTrusted(writer)));
+    }
+
+    // Only the words of a read are the read's: a record the program makes beside them, in their line, where nobody read, takes the
+    // page until it was compared again, and no trust.
+    [Fact]
+    public void AStoreBesideTheWordsThatWereReadTakesThePageAlone()
+    {
+        var arena = new ConstantArena(this);
+        arena.Wait(0x40);
+        arena.Wait(0x40);
+        var serial = arena.Write();
+        Assert.Equal(0ul, arena.Pending(0x100, 4));
+        At(Elsewhere + 0x120)++;
+        arena.Done(serial);
+        Assert.Equal(0L, arena.Blocks.Checked.Changed);
+        Assert.True(arena.Blocks.IsTrusted(Writer));
+        serial = arena.Write();
+        Assert.Equal((serial, 0ul), (arena.Pending(0x100, 4), arena.Pending(9 * Page, 4)));
+    }
+
+    // Resolvers ask while the worker compares. The page is compared, and has changed, between a resolver's look at whether it
+    // counts and its copy of the block: the next write is not left out over it.
+    [Fact]
+    public void APageThatChangesWhileItIsAskedAboutIsWaitedFor()
+    {
+        Action? between = null;
+        var blocks = new MetalCommandBlocks((address, bytes) =>
+        {
+            _memory.AsSpan((int)(address - Arena), bytes.Length).CopyTo(bytes);
+            return true;
+        })
+        {
+            ProofsNeeded = 2,
+            ComparedBlocksOnly = true,
+            CountsPages = () =>
+            {
+                Interlocked.Exchange(ref between, null)?.Invoke();
+                return true;
+            },
+        };
+        blocks.Enter(0, 1, Elsewhere, MetalCommandBlocks.BlockBytes);
+        bool Watch(ulong at, ulong serial, ulong completed, bool waits = false) =>
+            blocks.Watch(Elsewhere + at, Elsewhere + at + 16, Writer, serial, completed, waits);
+
+        // One page of the block does not count, so whether pages do is asked for the others.
+        Assert.True(Watch(0x40, 1, 0, waits: true));
+        At(Elsewhere + (5 * Page))++;
+        _ = blocks.Check(static () => 1);
+        Assert.False(Watch(5 * Page, 2, 1));
+        Assert.True(Watch(9 * Page, 2, 1));
+
+        At(Elsewhere + (9 * Page) + 0x100)++;
+        HashSet<ulong>? lost = null;
+        between = () => lost = blocks.Check(static () => 2);
+        Assert.False(Watch(9 * Page, 3, 1));
+        Assert.NotNull(lost);
+        Assert.False(Watch(9 * Page, 3, 2));
+    }
+
+    // The memory was gone for one comparison: nothing counts there until it was compared again.
+    [Fact]
+    public void ABlockThatCouldNotBeReadLosesItsPages()
+    {
+        var readable = true;
+        var blocks = new MetalCommandBlocks((_, bytes) => { bytes.AsSpan().Clear(); return readable; }) { ProofsNeeded = 1, ComparedBlocksOnly = true };
+        blocks.Enter(0, 1, Elsewhere, 64);
+        Assert.True(blocks.Watch(Elsewhere, Elsewhere + 64, Writer, 1, 0, waits: true));
+        Assert.Null(blocks.Check(() => 1));
+        Assert.True(blocks.Watch(Elsewhere, Elsewhere + 64, Writer, 2, 1));
+        readable = false;
+        Assert.NotNull(blocks.Check(() => 2));
+        readable = true;
+        Assert.False(blocks.Watch(Elsewhere, Elsewhere + 64, Writer, 3, 2));
+    }
+
+    // A difference, and each time the submission has ended when it is seen: nothing tells the program from the guest. It is
+    // waited for twice as long each time, and refused as soon as one of those waits sees it store there.
+    [Fact]
+    public void AnUnclearWriterIsProvenByTwiceTheWaitsEachTime()
+    {
+        Trust(Writer);
+        var submission = 1ul;
+        for (var round = 1; round <= 3; round++)
+        {
+            var serial = Note(Writer);
+            Assert.Equal(0ul, _ranges.PendingSerial(Table, 64, _completed, MetalHostRead.Commands));
+            _ = _blocks.Leave(0, submission, serial);
+            At(Table + 4)++;
+            Complete(serial);
+            Assert.Equal((0L, (long)round), (_blocks.Checked.Changed, _blocks.Checked.Unclear));
+            Assert.False(_blocks.IsTrusted(Writer));
+            _blocks.Enter(0, ++submission, Commands, 0x4000);
+            for (var wait = 1; round < 3 && wait <= 2 << round; wait++)
+            {
+                Wait(Writer);
+                Assert.Equal(wait == 2 << round, _blocks.IsTrusted(Writer));
+            }
+        }
+
+        Wait(Writer, () => At(Table + 4)++);
+        Assert.Equal(1, _blocks.Checked.Changed);
+        for (var wait = 0; wait < 40; wait++) Wait(Writer);
+        Assert.False(_blocks.IsTrusted(Writer));
+    }
+
+    // The guest has taken the memory away when the block is to be compared.
+    [Fact]
+    public void ABlockThatCannotBeReadIsNoProof()
+    {
+        var readable = true;
+        var blocks = new MetalCommandBlocks((_, bytes) => { bytes.AsSpan().Clear(); return readable; }) { ProofsNeeded = 1 };
+        blocks.Enter(0, 1, Commands, 0x4000);
+        Assert.True(blocks.Watch(Table, Table + 64, Writer, 1, 0));
+        readable = false;
+        Assert.Null(blocks.Check(() => 1));
+        Assert.False(blocks.IsTrusted(Writer));
+        Assert.Equal((0L, 0L, 0L, 0L), blocks.Checked);
+        Assert.Equal((0L, 1L), blocks.CheckedApart);
+        readable = true;
+        Assert.True(blocks.Watch(Table, Table + 64, Writer, 2, 1));
+        Assert.Null(blocks.Check(() => 2));
+        Assert.True(blocks.IsTrusted(Writer));
     }
 }

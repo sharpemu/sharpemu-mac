@@ -44,6 +44,8 @@ internal sealed unsafe class MetalPassRig : IDisposable
 
     public MetalRenderHost Host { get; }
 
+    public nint Queue => _queue;
+
     public readonly record struct Target(ColorTargetState State, GpuFormat Format, uint Width, uint Height, ulong Address, ulong Bytes);
 
     public static ulong BytesPerPixel(GpuFormat format) => format switch

@@ -1,0 +1,65 @@
+// DS_BVH_STACK_PUSH8_POP1_RTN_B32 (upstream 3b5896ee4 EmitBvhStack): which of the eight children the lane pushes, and what
+// its stack word is afterwards. The children are walked from the last to the first, from where the walk left off.
+
+// A marker is one of the values 0xFFFFFFF8 to 0xFFFFFFFF. It is never pushed; one with bit 1 clear also keeps the children
+// before it among the lower four from being pushed, one with bit 2 clear among the upper four those of the upper four.
+// Child by child, for a node that holds such a marker; an empty child is 0xFFFFFFFF, which clears neither.
+__attribute__((noinline)) static uint sharpemu_bvh_marked_pushes(uint4 low, uint4 high)
+{
+    uint nodes[8] = { low.x, low.y, low.z, low.w, high.x, high.y, high.z, high.w };
+    bool skip_low = false;
+    bool skip_high = false;
+    uint pushes = 0u;
+    for (int child = 7; child >= 0; child--)
+    {
+        uint node = nodes[child];
+        bool upper = child >= 4;
+        bool sentinel = (node >> 3u) == 0x1FFFFFFFu;
+        bool marker = sentinel && !(upper ? skip_high : skip_low);
+        skip_low = skip_low || (marker && (node & 2u) == 0u);
+        skip_high = skip_high || (upper && marker && (node & 4u) == 0u);
+        pushes |= (sentinel || (upper ? skip_high : skip_low)) ? 0u : 1u << (uint)child;
+    }
+    return pushes;
+}
+
+static inline uint sharpemu_bvh_child_mask(bool4 low, bool4 high)
+{
+    uint4 bits = select(uint4(0u), uint4(1u, 2u, 4u, 8u), low) | select(uint4(0u), uint4(16u, 32u, 64u, 128u), high);
+    return bits.x | bits.y | bits.z | bits.w;
+}
+
+// One bit a child. A previous node that is no marker is where the lane came from: only the children behind it are left, and
+// none when it is not among them.
+static inline uint sharpemu_bvh_pushes(uint4 low, uint4 high, uint previous)
+{
+    bool4 empty_low = low >= 0xFFFFFFF8u;
+    bool4 empty_high = high >= 0xFFFFFFF8u;
+    uint pushes = sharpemu_bvh_child_mask(!empty_low, !empty_high);
+    if (any(empty_low && (low & 6u) != 6u) || any(empty_high && (high & 6u) != 6u))
+    {
+        pushes = sharpemu_bvh_marked_pushes(low, high);
+    }
+    if (previous < 0xFFFFFFF8u)
+    {
+        uint came = sharpemu_bvh_child_mask(low == previous, high == previous);
+        pushes = came == 0u ? 0u : pushes & (0xFFFFFFFEu << (31u - clz(came)));
+    }
+    return pushes;
+}
+
+// The stack word after count pushes: entries [4:0] and entries above the instance parent [9:5], neither more than the ring
+// holds; cursor [14:10]; instance return [29], dropped when the parent is overwritten; overflow [30].
+static inline uint sharpemu_bvh_pushed(uint stack, uint count, uint cursor, uint capacity)
+{
+    uint entries = extract_bits(stack, 0u, 5u);
+    uint parent = extract_bits(stack, 5u, 5u);
+    // A field past the capacity, which no push leaves, is brought to it by the first.
+    bool overflows = entries > capacity ? count > 1u : entries + count > capacity;
+    bool overwrites = parent > capacity ? count > 1u : parent + count > capacity;
+    stack |= overflows ? 0x40000000u : 0u;
+    stack &= overwrites ? ~0x20000000u : 0xFFFFFFFFu;
+    stack = insert_bits(stack, min(entries + count, capacity), 0u, 5u);
+    stack = insert_bits(stack, min(parent + count, capacity), 5u, 5u);
+    return insert_bits(stack, cursor, 10u, 5u);
+}

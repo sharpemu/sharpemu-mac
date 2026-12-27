@@ -179,6 +179,31 @@ public sealed class SaveDataMemoryExportsTests : IDisposable
         Assert.Equal(0, Sync());
     }
 
+    // A title that is told "ready" for memory it has not set up in this session skips its setup, and the first load fails.
+    [Fact]
+    public void MemoryOfAnEarlierSession_IsNotReadyUntilItIsSetUpAgain()
+    {
+        Assert.Equal(0, Setup());
+        Assert.True(_ctx.Memory.TryWrite(PayloadAddress, new byte[] { 1, 2, 3, 4 }));
+        WriteRequest(PayloadAddress, 4, offset: 0x10);
+        Assert.Equal(0, SaveDataExports.SaveDataSetSaveDataMemory2(Invoke()));
+
+        Assert.Equal(0, SaveDataExports.SaveDataTerminate(_ctx));
+        WriteRequest(ReadbackAddress, 4, offset: 0x10);
+        Assert.Equal(MemoryNotReady, SaveDataExports.SaveDataGetSaveDataMemory2(Invoke()));
+        Assert.Equal(MemoryNotReady, SaveDataExports.SaveDataSetSaveDataMemory2(Invoke()));
+        Assert.Equal(MemoryNotReady, Sync());
+
+        Assert.Equal(0, Setup());
+        Assert.True(_ctx.TryReadUInt64(SetupResultAddress, out var existedSize));
+        Assert.Equal(MemorySize, existedSize);
+        WriteRequest(ReadbackAddress, 4, offset: 0x10);
+        Assert.Equal(0, SaveDataExports.SaveDataGetSaveDataMemory2(Invoke()));
+        var readback = new byte[4];
+        Assert.True(_ctx.Memory.TryRead(ReadbackAddress, readback));
+        Assert.Equal([1, 2, 3, 4], readback);
+    }
+
     [Fact]
     public void Get_BackingFileRemovedAfterSetup_ReturnsMemoryNotReady()
     {

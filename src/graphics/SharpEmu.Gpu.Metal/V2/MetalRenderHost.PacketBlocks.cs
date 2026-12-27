@@ -36,7 +36,7 @@ internal sealed partial class MetalRenderHost
         {
             // The hinted pending query is the worker's; off it, the ownership test that only reads.
             return PacketBlockReads.Enabled && !block.IsEmpty &&
-                !IsOwnedConcurrent(ConcurrentQuery.Word, address, (ulong)block.Length) &&
+                !IsOwnedConcurrent(ConcurrentQuery.Word, address, (ulong)block.Length, MetalHostRead.Commands) &&
                 _memory.TryRead(address, block);
         }
 
@@ -65,7 +65,7 @@ internal sealed partial class MetalRenderHost
         var mayCover = _gpuWrites.MayCover(address, size);
         return !((mayCover || _imageCache.MayOwn(address, size)) &&
             (_imageCache.HasGpuModifiedImageBytes(address, size) ||
-             (mayCover && PendingSerialHinted(address, size) != 0)));
+             (mayCover && PendingSerialHinted(address, size, HostRead) != 0)));
     }
 
     // SHARPEMU_METAL_V2_SERIAL_HINT=0 asks the GPU for the completed serial at every query, as before.
@@ -84,15 +84,15 @@ internal sealed partial class MetalRenderHost
 
     // PendingSerial as it would answer for the real completed serial: the hint can only say
     // zero when the real serial does too, so only a non-zero answer is confirmed with it.
-    private ulong PendingSerialHinted(ulong address, ulong size)
+    private ulong PendingSerialHinted(ulong address, ulong size, MetalHostRead read = MetalHostRead.None)
     {
         if (!SerialHintEnabled)
         {
-            return _gpuWrites.PendingSerial(address, size, CompletedSerial);
+            return _gpuWrites.PendingSerial(address, size, CompletedSerial, read);
         }
 
-        var pending = _gpuWrites.PendingSerial(address, size, CompletedSerialHint);
-        return pending == 0 ? 0 : _gpuWrites.PendingSerial(address, size, CompletedSerial);
+        var pending = _gpuWrites.PendingSerial(address, size, CompletedSerialHint, read);
+        return pending == 0 ? 0 : _gpuWrites.PendingSerial(address, size, CompletedSerial, read);
     }
 
     // The same for the overlay's coverage: entries the hint has not retired can only add coverage.

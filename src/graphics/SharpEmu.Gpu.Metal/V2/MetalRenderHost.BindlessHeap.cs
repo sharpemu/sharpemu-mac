@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Numerics;
+using System.Runtime.InteropServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
@@ -290,6 +291,8 @@ internal sealed partial class MetalRenderHost
         public readonly Dictionary<MetalCachedImage, List<HeapEntry>> ByImage = new();
         // The images the entries' own textures are of, with how many entries each has.
         public readonly Dictionary<MetalCachedImage, int> Named = new();
+        // Where the uses of the images above are noted, for all of them at once.
+        public readonly MetalImageSharedUse Uses = new();
         public readonly HashSet<HeapEntry> EachPass = [];
         // The entries without a texture that may get one while their record stays as it is (NoteHeapEntryResolution).
         public readonly HashSet<HeapEntry> Unresolved = [];
@@ -297,6 +300,17 @@ internal sealed partial class MetalRenderHost
         // entry's stamp (StampReach); empty for an entry without one. Kept beside each other: a pass after such a change
         // reads these of every entry, and no entry.
         public readonly List<(ulong Start, ulong End)> StampRanges = [];
+    }
+
+    /// <summary>Tests: how many images the held views name, and the oldest of their last submissions.</summary>
+    internal (int Images, ulong OldestUse) HeapUsesForTest
+    {
+        get
+        {
+            var images = _heapRegionEntries.Values.SelectMany(static entries => entries.Arrays).OfType<HeapArrayEntries>()
+                .SelectMany(static array => array.Named.Keys).Distinct().ToArray();
+            return (images.Length, images.Length == 0 ? 0 : images.Min(static image => image.LastUseSerial));
+        }
     }
 
     private nint _heapElements;
@@ -319,6 +333,16 @@ internal sealed partial class MetalRenderHost
     private ulong _heapRevalidatedSerial;
     private bool _heapPrepared;
     private readonly List<HeapEntry> _heapStaleEntries = [];
+
+    // The textures of those that are looked up again, whose memory is watched together first.
+    private readonly List<ResourceSlotIdentifier> _heapWatchTogether = [];
+
+    // SHARPEMU_METAL_V2_HEAP_WATCH_TOGETHER=0 watches each by itself where it is looked up, as before.
+    private static readonly bool HeapWatchTogetherConfigured =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_HEAP_WATCH_TOGETHER") != "0";
+
+    // Tests set it.
+    internal bool HeapWatchTogether { get; set; } = HeapWatchTogetherConfigured;
     // The heap's textures as one bindless device table: Textures names every one for the residency prune, Declared
     // those declared to the encoders.
     private readonly BindlessDeviceTable _heapTextures = new();
@@ -406,11 +430,6 @@ internal sealed partial class MetalRenderHost
         _callRecordTextures.Order.Clear();
         Array.Clear(_callRecordTextures.Arrays);
         _heapRegionEntries.Clear();
-        foreach (var scan in _heapRecordScans.Values)
-        {
-            DropHeapWatch(scan);
-        }
-
         _heapRecordScans.Clear();
         _heapImageViews.ReleaseIdle(ulong.MaxValue, ulong.MaxValue, static _ => { });
         _heapSamplerViews.ReleaseIdle(ulong.MaxValue, ulong.MaxValue, static _ => { });
@@ -801,9 +820,8 @@ internal sealed partial class MetalRenderHost
     {
         HeapReleasedRegions++;
         var sampler = region.Heap.Sampler;
-        if (_heapRecordScans.Remove(region, out var scan))
+        if (_heapRecordScans.Remove(region))
         {
-            DropHeapWatch(scan);
             _heapSpansDirty = true;
         }
 
@@ -998,7 +1016,7 @@ internal sealed partial class MetalRenderHost
         array.StampRanges.Add(default);
     }
 
-    private static void RemoveFromHeapArray(HeapEntry entry)
+    private void RemoveFromHeapArray(HeapEntry entry)
     {
         if (entry.Owner is not { } array)
         {
@@ -1032,6 +1050,7 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
+        var begun = System.Diagnostics.Stopwatch.GetTimestamp();
         HeapPassStartsForTest?.Invoke();
         long changes, stencilOwners;
         var frame = Interlocked.Read(ref _flips);
@@ -1063,10 +1082,7 @@ internal sealed partial class MetalRenderHost
             if (partial && entries.CurrentSerial != serial)
             {
                 // Every image the view names is in use by this submission; the entries visited note theirs again.
-                foreach (var image in entries.Named.Keys)
-                {
-                    _imageCache.NoteTextureUseHeld(image);
-                }
+                _imageCache.NoteSharedUseHeld(entries.Uses, entries.Named.Keys);
             }
 
             foreach (var entry in visited)
@@ -1105,8 +1121,11 @@ internal sealed partial class MetalRenderHost
         }
 
         HeapStale += _heapStaleEntries.Count;
-        foreach (var entry in _heapStaleEntries)
+        _heapWatchTogether.Clear();
+        var kept = 0;
+        for (var index = 0; index < _heapStaleEntries.Count; index++)
         {
+            var entry = _heapStaleEntries[index];
             // An element only the record scan made is good while its texture stays as it was found. No shader has asked for
             // it, and its record may name memory the guest gave to other textures since: looked up again and again, such
             // records replaced each other's images (one title: 13,000 of them, 0.5 fps). A shader that reads the
@@ -1124,6 +1143,20 @@ internal sealed partial class MetalRenderHost
                 continue;
             }
 
+            _heapStaleEntries[kept++] = entry;
+            _heapWatchTogether.Add(entry.Image);
+        }
+
+        _heapStaleEntries.RemoveRange(kept, _heapStaleEntries.Count - kept);
+        if (kept > 1 && HeapWatchTogether)
+        {
+            // Textures the guest wrote are read from its memory again below, each behind a watch on its pages. Guests write
+            // many at once: watched one by one, half of the worker's time went to waiting for the guest process.
+            _imageCache.WatchTogether(CollectionsMarshal.AsSpan(_heapWatchTogether));
+        }
+
+        foreach (var entry in _heapStaleEntries)
+        {
             ResolveHeapEntry(entry);
         }
 
@@ -1147,6 +1180,7 @@ internal sealed partial class MetalRenderHost
         entries.CurrentStencilOwners = stencilOwners;
         entries.CurrentFrame = frame;
         entries.CurrentChanges = changes;
+        HeapPassTicks += System.Diagnostics.Stopwatch.GetTimestamp() - begun;
     }
 
     // SHARPEMU_METAL_V2_HEAP_PARTIAL=0 looks at every entry of a view on every pass, as before.
@@ -1353,8 +1387,11 @@ internal sealed partial class MetalRenderHost
             $"restamped={Interlocked.Exchange(ref HeapRestamped, 0)} scan_dropped={Interlocked.Exchange(ref HeapScanStaleDropped, 0)} " +
             $"unread_dropped={Interlocked.Exchange(ref HeapUnreadDropped, 0)} changed={Interlocked.Exchange(ref HeapRecordsChanged, 0)} " +
             $"retried={Interlocked.Exchange(ref HeapRecordsRetried, 0)} deferred={Interlocked.Exchange(ref HeapPublishesDeferred, 0)} pending={_heapPendingPublish.Count} " +
-            $"{FormatHeapCompareCounters()} {FormatHeapWatchCounters()} " +
-            $"stale_by=({Reasons(HeapStaleBy, "EachPass")}) no_stamp_by=({Reasons(HeapNoStampBy, "Dcc")})");
+            $"pass_us={TakeMicroseconds(ref HeapPassTicks)} declare_us={TakeMicroseconds(ref HeapDeclareTicks)} " +
+            $"named={Interlocked.Exchange(ref HeapTexturesNamed, 0)} fenced={Interlocked.Exchange(ref HeapEncodersFenced, 0)} " +
+            $"{FormatHeapCompareCounters()} " +
+            $"stale_by=({Reasons(HeapStaleBy, "EachPass")}) no_stamp_by=({Reasons(HeapNoStampBy, "Dcc")}) " +
+            $"many_aliases=({_imageCache.TakeManyAliases()})");
         Array.Clear(HeapStaleBy);
         Array.Clear(HeapNoStampBy);
         Array.Clear(HeapFullBy);
@@ -1472,7 +1509,7 @@ internal sealed partial class MetalRenderHost
     }
 
     // Files a resolved entry in its view's index under every image its stamp depends on.
-    private static void IndexHeapEntry(HeapEntry entry)
+    private void IndexHeapEntry(HeapEntry entry)
     {
         UnindexHeapEntry(entry);
         if (entry.Owner is not { } owner)
@@ -1491,7 +1528,13 @@ internal sealed partial class MetalRenderHost
         {
             entry.IndexedStamp = dependent;
             owner.StampRanges[entry.OwnerPosition] = StampReach(dependent.RangeStart, dependent.RangeSize);
-            owner.Named[dependent.Image] = owner.Named.GetValueOrDefault(dependent.Image) + 1;
+            var names = owner.Named.GetValueOrDefault(dependent.Image);
+            owner.Named[dependent.Image] = names + 1;
+            if (names == 0)
+            {
+                _imageCache.JoinSharedUse(dependent.Image, owner.Uses);
+            }
+
             Add(owner, dependent.Image, entry);
             foreach (var other in dependent.Others ?? [])
             {
@@ -1510,7 +1553,7 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    private static void UnindexHeapEntry(HeapEntry entry)
+    private void UnindexHeapEntry(HeapEntry entry)
     {
         if (entry.Owner is not { } owner)
         {
@@ -1532,6 +1575,7 @@ internal sealed partial class MetalRenderHost
                 if (names <= 1)
                 {
                     owner.Named.Remove(stamp.Image);
+                    _imageCache.LeaveSharedUse(stamp.Image, owner.Uses);
                 }
                 else
                 {
@@ -1998,7 +2042,7 @@ internal sealed partial class MetalRenderHost
                 BindlessResidency?.Add(texture);
             }
 
-            MetalNative.Send(texture, SelRetain);
+            HoldHeapTexture(texture);
             _heapDeclaredSetChanged = true;
             _heapTextureSetChanged = true;
             _heapTexturesChanged = true;
@@ -2208,7 +2252,52 @@ internal sealed partial class MetalRenderHost
     // Textures the declared list no longer names, with the submission whose encoders may still have been told of them.
     private readonly Queue<(ulong Serial, nint Texture)> _heapLetGo = new();
 
-    private void LetGoOfHeapTexture(nint texture) => _heapLetGo.Enqueue((SubmissionSerial, texture));
+    private void LetGoOfHeapTexture(nint texture)
+    {
+        _heapLetGo.Enqueue((SubmissionSerial, texture));
+        _heapSparseDeclared.Remove(texture);
+    }
+
+    // A texture joins the declared list.
+    private void HoldHeapTexture(nint texture)
+    {
+        MetalNative.Send(texture, SelRetain);
+        if (MetalNative.SendBool(texture, SelIsSparse))
+        {
+            _heapSparseDeclared.Add(texture);
+        }
+    }
+
+    // The heap textures some pass writes need not be named to an encoder while a fence orders every encoder behind the ones
+    // before it. The residency set makes them resident (HeapDeclaredResident); what naming them again adds is Metal's own
+    // hazard tracking, which orders the encoder behind each earlier one that wrote one of them. The encoder fence does that for
+    // all of them: every encoder of this backend that can write a texture updates it as it ends, and every one waits for it as
+    // it begins (WaitForPreviousEncoder), in command buffer order. One open-world title named some thousand textures to
+    // each of 190 compute encoders a frame. Inside an encoder nothing changes: naming a texture orders no two dispatches of a
+    // concurrent one, or draws of a pass; the barriers do (OrderGuestDispatch, RecordMemoryBarrier).
+    // Named as before:
+    //  * the sparse ones (_heapSparseDeclared): their memory is mapped by a resource state encoder, which has no fence;
+    //  * all of them to a serial compute encoder, which orders its dispatches by what they name and records no barrier, to an
+    //    encoder of the hoist queue (_openOnHoist), which is no part of the fence's order, and without the fence or the set.
+    // Tests set it: the live switch otherwise (SHARPEMU_METAL_V2_HEAP_FENCE_ORDERED).
+    internal bool? HeapFenceOrderedForTest { get; set; }
+
+    private readonly HashSet<nint> _heapSparseDeclared = [];
+    private static readonly nint SelIsSparse = MetalNative.Selector("isSparse");
+
+    // Report counters (worker): heap textures named to encoders, and encoders that were named the sparse ones only.
+    internal long HeapTexturesNamed, HeapEncodersFenced;
+
+    // The worker's time in the passes over a view's entries, with what they looked up again, and in naming the heap's textures.
+    internal long HeapPassTicks, HeapDeclareTicks;
+
+    private static long TakeMicroseconds(ref long ticks) =>
+        Interlocked.Exchange(ref ticks, 0) * 1_000_000 / System.Diagnostics.Stopwatch.Frequency;
+
+    private bool HeapOrderedByFence(bool graphics) =>
+        (HeapFenceOrderedForTest ?? SharpEmu.HLE.Diagnostics.LiveSwitches.HeapFenceOrdered.Value != 0) && HeapDeclaredResident &&
+        BindlessResidency is not null && EncoderOrdering == EncoderOrderingMode.Fence && !_openOnHoist &&
+        (graphics || _computeEncoderConcurrent);
 
     private void ReleaseLetGoHeapTextures()
     {
@@ -2281,7 +2370,7 @@ internal sealed partial class MetalRenderHost
             {
                 // Held while the list names it: a texture of an array the stages at hand do not read is not noted as used,
                 // so the cache may free its image before the entry is looked at again.
-                MetalNative.Send(texture, SelRetain);
+                HoldHeapTexture(texture);
                 _heapDeclaredSetChanged = true;
             }
 

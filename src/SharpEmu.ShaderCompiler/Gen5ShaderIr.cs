@@ -552,6 +552,30 @@ public sealed record Gen5ShaderProgram(
     ulong Address,
     IReadOnlyList<Gen5ShaderInstruction> Instructions)
 {
+    private readonly Gen5InstructionStore _instructions = new(Instructions);
+
+    /// <summary>
+    /// The instructions; a program that can be decoded again (<see cref="DecodeAgainWith"/>) may do that here. Readers of
+    /// many take the list once.
+    /// </summary>
+    public IReadOnlyList<Gen5ShaderInstruction> Instructions
+    {
+        get => _instructions.List;
+        init => _instructions = new(value);
+    }
+
+    /// <summary>How many instructions there are, whether they are held or not.</summary>
+    public int InstructionCount => _instructions.Count;
+
+    /// <summary>
+    /// Lets the program drop its instructions while nobody reads them: <paramref name="decode"/> decodes them again, from
+    /// a copy of the code.
+    /// </summary>
+    public void DecodeAgainWith(Func<IReadOnlyList<Gen5ShaderInstruction>> decode) => _instructions.DecodeAgainWith(decode);
+
+    /// <summary>The store behind <see cref="Instructions"/>; copies made with other properties share it.</summary>
+    internal Gen5InstructionStore InstructionStore => _instructions;
+
     public uint VertexIndexRegister { get; init; } = 5;
     public IReadOnlyList<uint> InstanceIndexRegisters { get; init; } = [8];
     public IReadOnlySet<uint> FunctionBufferAccesses { get; init; } = new HashSet<uint>();

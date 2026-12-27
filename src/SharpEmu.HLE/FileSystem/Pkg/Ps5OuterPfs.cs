@@ -186,7 +186,7 @@ internal sealed class Ps5OuterPfs
 
         var blockSize = Superblock.BlockSize;
         var count = (node.Size + blockSize - 1) / blockSize;
-        return new Ps5OuterFile(_source, _base, blockSize, BlockList(node, count), node.Size);
+        return new Ps5OuterFile(_source, _base, blockSize, Extents(node, count), node.Size);
     }
 
     // Finds a regular file by name anywhere in the outer tree.
@@ -232,43 +232,55 @@ internal sealed class Ps5OuterPfs
         return null;
     }
 
-    private long[] BlockList(Inode node, long count)
+    // The file's blocks as runs of consecutive ones. A finished image stores its file in one piece, millions of blocks long.
+    private Ps5OuterFile.Extent[] Extents(Inode node, long count)
     {
-        var blocks = new List<long>((int)Math.Min(count, 1 << 20));
-        for (var i = 0; i < DirectBlocks && blocks.Count < count; i++)
+        var extents = new List<Ps5OuterFile.Extent>();
+        long found = 0;
+        for (var i = 0; i < DirectBlocks && found < count; i++)
         {
-            blocks.Add(node.Direct[i]);
+            AddBlock(extents, node.Direct[i], ref found);
         }
 
         var perBlock = (int)(Superblock.BlockSize / _layout.Stride);
         var level = 0;
-        while (blocks.Count < count)
+        while (found < count)
         {
             if (level >= 3)
             {
                 throw new InvalidDataException("An outer PFS file needs more than triple-indirect blocks.");
             }
 
-            WalkIndirect(node.Indirect[level], level, count, perBlock, blocks);
+            WalkIndirect(node.Indirect[level], level, count, perBlock, extents, ref found);
             level++;
         }
 
-        return [.. blocks];
+        return [.. extents];
     }
 
-    private void WalkIndirect(long block, int depth, long count, int perBlock, List<long> output)
+    private static void AddBlock(List<Ps5OuterFile.Extent> extents, long block, ref long found)
+    {
+        if (extents.Count == 0 || block != extents[^1].Block + (found - extents[^1].Index))
+        {
+            extents.Add(new Ps5OuterFile.Extent(found, block));
+        }
+
+        found++;
+    }
+
+    private void WalkIndirect(long block, int depth, long count, int perBlock, List<Ps5OuterFile.Extent> extents, ref long found)
     {
         var buffer = _source.ReadBytes(Superblock.BlockSize, BlockOffset(_base, block, Superblock.BlockSize));
-        for (var i = 0; i < perBlock && output.Count < count; i++)
+        for (var i = 0; i < perBlock && found < count; i++)
         {
             var pointer = _layout.Pointer(buffer, i);
             if (depth == 0)
             {
-                output.Add(pointer);
+                AddBlock(extents, pointer, ref found);
             }
             else
             {
-                WalkIndirect(pointer, depth - 1, count, perBlock, output);
+                WalkIndirect(pointer, depth - 1, count, perBlock, extents, ref found);
             }
         }
     }
@@ -287,10 +299,15 @@ internal sealed class Ps5OuterPfs
     }
 }
 
-// A file of the outer PFS, read through its block list.
-internal sealed class Ps5OuterFile(PackageSource source, long baseOffset, long blockSize, long[] blocks, long size)
+// A file of the outer PFS, read through its extents.
+internal sealed class Ps5OuterFile(PackageSource source, long baseOffset, long blockSize, Ps5OuterFile.Extent[] extents, long size)
 {
+    // Blocks of the file from Index up to the next extent's, stored one after another from PFS block Block.
+    internal readonly record struct Extent(long Index, long Block);
+
     public long Size { get; } = size;
+
+    internal int ExtentCount => extents.Length;
 
     public void ReadExactAt(Span<byte> buffer, long offset)
     {
@@ -299,23 +316,17 @@ internal sealed class Ps5OuterFile(PackageSource source, long baseOffset, long b
             throw new InvalidDataException($"Read of {buffer.Length:N0} bytes at 0x{offset:X} is past the end of a {Size:N0}-byte outer file.");
         }
 
+        if (buffer.IsEmpty)
+        {
+            return;
+        }
+
         var done = 0;
-        while (done < buffer.Length)
+        for (var i = ExtentOf(offset); done < buffer.Length; i++)
         {
             var position = offset + done;
-            var index = (int)(position / blockSize);
-            var within = position % blockSize;
-            // Coalesce a run of consecutive blocks into one read.
-            var run = 1;
-            while (index + run < blocks.Length && blocks[index + run] == blocks[index] + run)
-            {
-                run++;
-            }
-
-            var available = run * blockSize - within;
-            var n = (int)Math.Min(available, buffer.Length - done);
-            var at = Ps5OuterPfs.BlockOffset(baseOffset, blocks[index], blockSize) + within;
-            source.ReadExactAt(buffer.Slice(done, n), at);
+            var n = (int)Math.Min(EndOf(i) - position, buffer.Length - done);
+            source.ReadExactAt(buffer.Slice(done, n), StoredAt(i, position));
             done += n;
         }
     }
@@ -334,14 +345,45 @@ internal sealed class Ps5OuterFile(PackageSource source, long baseOffset, long b
         }
 
         long end = 0;
-        var last = (offset + count - 1) / blockSize;
-        for (var index = offset / blockSize; index <= last; index++)
+        var stop = offset + count;
+        for (var i = ExtentOf(offset); offset < stop; i++)
         {
-            var within = Math.Min(offset + count, (index + 1) * blockSize) - index * blockSize;
-            end = Math.Max(end, Ps5OuterPfs.BlockOffset(baseOffset, blocks[index], blockSize) + within);
+            offset = Math.Min(EndOf(i), stop);
+            end = Math.Max(end, StoredAt(i, offset - 1) + 1);
         }
 
         return end;
+    }
+
+    // The extent that holds a byte of the file.
+    private int ExtentOf(long offset)
+    {
+        var block = offset / blockSize;
+        int low = 0, high = extents.Length;
+        while (low < high)
+        {
+            var middle = low + (high - low) / 2;
+            if (extents[middle].Index <= block)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+
+        return low - 1;
+    }
+
+    // Byte offset in the file where the extent ends.
+    private long EndOf(int extent) => extent + 1 < extents.Length ? extents[extent + 1].Index * blockSize : long.MaxValue;
+
+    // Package offset of a byte of the file in the extent.
+    private long StoredAt(int extent, long offset)
+    {
+        var (index, first) = extents[extent];
+        return Ps5OuterPfs.BlockOffset(baseOffset, first + (offset / blockSize - index), blockSize) + offset % blockSize;
     }
 
     public byte[] ReadAll()

@@ -17,8 +17,7 @@ namespace SharpEmu.Gpu.Metal.V2;
 // resolve when a shader marks them, as before, so a table of thousands of textures does not create an image for each.
 // Cost: one read and one compare of the view's descriptor bytes (at most Records * DescriptorBytes, the view table
 // capping Records) per view, frame and epoch; a record is resolved only when its words changed. Once the view holds
-// entries, that compare is theirs too (MetalRenderHost.HeapCompare.cs), and a large view that stays where it is makes it
-// only over the pages something wrote (MetalRenderHost.HeapWatch.cs). All of it runs on the worker, which owns every heap
+// entries, that compare is theirs too (MetalRenderHost.HeapCompare.cs). All of it runs on the worker, which owns every heap
 // field.
 internal sealed partial class MetalRenderHost
 {
@@ -42,10 +41,6 @@ internal sealed partial class MetalRenderHost
         // The view's entries hold the words above, but for the listed ones (MetalRenderHost.HeapCompare.cs).
         public bool EntriesSynced;
         public readonly List<HeapEntry> Unsynced = [];
-        // The page watch of the records, once they have stayed where they are for a while (MetalRenderHost.HeapWatch.cs).
-        public MetalHeapRecordWatch.View? Watch;
-        public int SettledCompares;
-        public readonly List<HeapWatchSuspect> Suspects = [];
     }
 
     private readonly Dictionary<BindlessHeapViewTable.Region, HeapRecordScan> _heapRecordScans =

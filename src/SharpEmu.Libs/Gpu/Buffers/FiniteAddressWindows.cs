@@ -50,10 +50,10 @@ internal static class FiniteAddressWindows
         var memory = plan.Memory[index];
         return memory.Kind switch
         {
-            MemoryResourceKind.ScalarAddress when range.AlignScalarReads && plan.Accesses[index]?.Read is { Operands.Length: 2 } read
+            MemoryResourceKind.ScalarAddress when range.AlignScalarReads && plan.RuntimeAccess(index)?.Read is { Operands.Length: 2 } read
                 => read.Operands[1],
             MemoryResourceKind.Global when steadyExec && !memory.AddressIsFull && plan.Graph.Program.Instructions.FirstOrDefault(i => i.Pc == memory.Pc)?.Control
-                is Gen5GlobalMemoryControl { ScalarAddress: < 125, UsesFlatAddress: false } => plan.Accesses[index]?.Offset,
+                is Gen5GlobalMemoryControl { ScalarAddress: < 125, UsesFlatAddress: false } => plan.RuntimeAccess(index)?.Offset,
             _ => null,
         };
     }
@@ -65,7 +65,7 @@ internal static class FiniteAddressWindows
         var steadyExec = HasSteadyExec(plan);
         foreach (var range in plan.DeviceAddressRanges)
         {
-            if (range.Bounded || range.Written || !range.Plannable) continue;
+            if (!ShaderResourcePlan.IsBoundedByTheDraw(range)) continue;
             var spans = new List<GuestSpan>();
             foreach (var index in range.MemoryIndices)
             {

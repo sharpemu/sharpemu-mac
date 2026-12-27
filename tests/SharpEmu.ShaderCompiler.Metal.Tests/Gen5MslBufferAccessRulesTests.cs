@@ -332,6 +332,60 @@ public sealed class Gen5MslBufferAccessRulesTests(ITestOutputHelper output)
         }
     }
 
+    // The same access of four dwords: none of them is in range, though the later ones lie a few bytes further on, where a
+    // 32-bit address is back at the buffer's start. Lanes 0-15 are at index 0xFFFFFFFF, lanes 16-31 at index 0.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EveryDwordOfAStructuredAccessPastTwoToTheThirtyTwoBytesIsOutOfRange(bool store)
+    {
+        var request = StructuredRequest(new Gen5ComputeFixture("buffer-index-wrap-x4-" + (store ? "store" : "load"),
+        [
+            0x2C020084,                     // v_lshrrev_b32 v1, 4, v0
+            0x4A0202C1,                     // v_add_nc_u32 v1, -1, v1
+            0x36040083,                     // v_and_b32 v2, 3, v0
+            0x34040484,                     // v_lshlrev_b32 v2, 4, v2
+            0x34060084,                     // v_lshlrev_b32 v3, 4, v0
+            .. Enumerable.Range(4, 4).SelectMany(static register =>
+                new[] { 0x380000FFu | (uint)register << 17, 0xC0DE0000 + ((uint)register << 8) }), // v_or_b32 v[4:7], literal, v0
+            .. store
+                ? new uint[] { 0xE0783040, 0x80020401 }     // buffer_store_dwordx4 v[4:7], v[1:2], s[8:11], 0 idxen offen offset:64
+                : [0xE0383040, 0x80020401,                  // buffer_load_dwordx4 v[4:7], v[1:2], s[8:11], 0 idxen offen offset:64
+                   0xBF8C3F70,                              // s_waitcnt vmcnt(0)
+                   0xE0781200, 0x80020403],                 // buffer_store_dwordx4 v[4:7], v3, s[8:11], 0 offen offset:512
+            0xBF810000,                     // s_endpgm
+        ], 8, BufferBytes));
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        var input = Input();
+        var result = Execute(shader!, input, tables: null);
+        if (store)
+        {
+            for (var word = 0; word < 16; word++)
+            {
+                Assert.True(Word(input, word) == Word(result, word),
+                    $"dword {word} of record 0 became 0x{Word(result, word):X8}: a store at index 0xFFFFFFFF wrapped");
+            }
+
+            Assert.Equal(0xC0DE_0400u, Word(result, 16) & 0xFFFF_FF00u);
+            return;
+        }
+
+        for (var lane = 0; lane < Lanes; lane++)
+        {
+            for (var dword = 0; dword < 4; dword++)
+            {
+                var expected = lane < 16 ? 0u : Word(input, 16 + lane % 4 * 4 + dword);
+                Assert.True(expected == Word(result, 128 + lane * 4 + dword),
+                    $"lane {lane} read 0x{Word(result, 128 + lane * 4 + dword):X8} for dword {dword}, expected 0x{expected:X8}");
+            }
+        }
+    }
+
     // The bound V# at s[8:11] with stride 64 (BufferBytes / 64 records), OOB_SELECT 1 (index checked against num_records).
     private static ShaderCompileRequest StructuredRequest(Gen5ComputeFixture fixture)
     {

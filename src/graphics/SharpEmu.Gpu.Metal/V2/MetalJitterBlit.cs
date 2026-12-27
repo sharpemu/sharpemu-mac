@@ -153,7 +153,7 @@ internal sealed unsafe class MetalSuperResolutionKernels : IDisposable
         var options = MetalNative.Send(MetalNative.Send(MetalNative.Class("MTLCompileOptions"), MetalNative.Selector("alloc")), MetalNative.Selector("init"));
         MetalNative.ApplyMslCompileOptions(options);
         nint error = 0;
-        var library = MetalNative.Send(device, MetalNative.Selector("newLibraryWithSource:options:error:"),
+        var library = MetalCompilerService.Send(device, MetalNative.Selector("newLibraryWithSource:options:error:"),
             MetalNative.NsString(Source), options, ref error);
         MetalNative.SendVoid(options, SelRelease);
         if (library == 0)
@@ -185,7 +185,7 @@ internal sealed unsafe class MetalSuperResolutionKernels : IDisposable
         }
 
         nint error = 0;
-        var pipeline = MetalNative.Send(device, MetalNative.Selector("newComputePipelineStateWithFunction:error:"), function, ref error);
+        var pipeline = MetalCompilerService.Send(device, MetalNative.Selector("newComputePipelineStateWithFunction:error:"), function, ref error);
         MetalNative.SendVoid(function, SelRelease);
         return pipeline != 0
             ? pipeline

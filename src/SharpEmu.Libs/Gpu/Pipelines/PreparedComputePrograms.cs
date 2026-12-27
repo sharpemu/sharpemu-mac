@@ -77,7 +77,7 @@ public sealed class PreparedComputePrograms(long retainedByteLimit)
                 return;
             }
 
-            plan.Graph.ReleasePlanningTables();
+            plan.ReleasePlanningTables();
             var added = new PreparedComputeProgram(program, plan);
             prepared = _programs.GetOrAdd(identity, added);
             if (!ReferenceEquals(prepared, added))
@@ -101,5 +101,5 @@ public sealed class PreparedComputePrograms(long retainedByteLimit)
     }
 
     private static long EstimateBytes(Gen5ShaderProgram program, ShaderResourcePlan plan) =>
-        RetainedBytesPerNode * (program.Instructions.Count + (long)plan.Graph.ValueCount);
+        RetainedBytesPerNode * (program.InstructionCount + (long)plan.Graph.ValueCount);
 }

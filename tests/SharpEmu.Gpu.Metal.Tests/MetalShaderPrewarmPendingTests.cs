@@ -77,6 +77,55 @@ public sealed class MetalShaderPrewarmPendingTests : IDisposable
         Assert.Equal(0x2000UL, Assert.Single(pending).Record.Address);
     }
 
+    // A program whose image tables were found to need heap records is planned so by every later session, so the module its
+    // first record describes is never asked for again; another program's record of that kind stays.
+    [Fact]
+    public void ARecordOfThePlanAProgramNoLongerHasIsNotCompiled()
+    {
+        using (var list = Open())
+        {
+            Record(list, 0x1000);
+            Record(list, 0x1000, preferHeapRecords: true);
+            Record(list, 0x2000);
+        }
+
+        using var reopened = Open();
+        Assert.Equal(3, reopened.LoadedComputeCount);
+        var pending = MetalShaderPrewarm.PendingComputes(reopened, "build-a", out _);
+        Assert.Equal(
+            MetalRenderHost.BindlessHeapEnabled ? [(0x1000UL, true), (0x2000UL, false)] : [(0x1000UL, false), (0x1000UL, true), (0x2000UL, false)],
+            pending.Select(item => (item.Record.Address, item.Record.PreferHeapRecords)).Order());
+    }
+
+    // The same for a program that now reads its buffers' placement flags at run time.
+    [Fact]
+    public void ARecordFromBeforeAProgramReadItsBufferFlagsIsNotCompiled()
+    {
+        var portable = PortableBufferWord.Enabled;
+        PortableBufferWord.Enabled = true;
+        try
+        {
+            using (var list = Open())
+            {
+                Record(list, 0x1000, packedStride: 1u << PortableBufferWord.SwizzleEnableBit);
+                Record(list, 0x1000, packedStride: 0);
+                Record(list, 0x1000, packedStride: PortableBufferWord.RuntimeFlags);
+                Record(list, 0x2000, packedStride: 0);
+            }
+
+            using var reopened = Open();
+            Assert.Equal(4, reopened.LoadedComputeCount);
+            var pending = MetalShaderPrewarm.PendingComputes(reopened, "build-a", out _);
+            Assert.Equal(
+                [(0x1000UL, PortableBufferWord.RuntimeFlagsEnabled ? PortableBufferWord.RuntimeFlags : 0u), (0x2000UL, 0u)],
+                pending.Select(item => (item.Record.Address, item.Record.Specialization.Buffers[0].PackedStride)).Order());
+        }
+        finally
+        {
+            PortableBufferWord.Enabled = portable;
+        }
+    }
+
     [Fact]
     public void WithNoFirstFrameListTheGuestIsHeldForEveryCompute()
     {
@@ -216,7 +265,7 @@ public sealed class MetalShaderPrewarmPendingTests : IDisposable
     private ShaderPrewarmList Open() =>
         ShaderPrewarmList.Open(_directory) ?? throw new InvalidOperationException("The list did not open.");
 
-    private static void Record(ShaderPrewarmList list, ulong address)
+    private static void Record(ShaderPrewarmList list, ulong address, bool preferHeapRecords = false, uint? packedStride = null)
     {
         var code = new ShaderCodeCapture
         {
@@ -235,7 +284,10 @@ public sealed class MetalShaderPrewarmPendingTests : IDisposable
             UserDataCount = 0,
             PushDataCursor = 0,
             Info = new ComputeInputInfo { ThreadsX = 64, ThreadsY = 1, ThreadsZ = 1 },
-            Specialization = new ResourceSpecialization(),
+            Specialization = packedStride is { } packed
+                ? new ResourceSpecialization { BaseBufferCount = 1, Buffers = [new BufferSpecialization(packed, 0, DescriptorConstants.IdentityDestinationSelect)] }
+                : new ResourceSpecialization(),
+            PreferHeapRecords = preferHeapRecords,
         });
     }
 }

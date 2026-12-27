@@ -70,6 +70,92 @@ public sealed class AcmConvReverbEquivalenceTests
     }
 
     /// <summary>
+    /// Single to half against the scalar conversion: every half's own value, the values around the middle between it and
+    /// the next one (where the rounding turns), and a sweep over all singles, infinities and NaNs included.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SingleToHalf_IsTheScalarConversion(bool guestControl)
+    {
+        if (guestControl && !GuestFloatingPointControl.IsSupported)
+        {
+            return;
+        }
+
+        var singles = new List<uint>();
+        for (var bits = 0; bits <= ushort.MaxValue; bits++)
+        {
+            var value = BitConverter.SingleToUInt32Bits((float)BitConverter.UInt16BitsToHalf((ushort)bits));
+            var next = BitConverter.SingleToUInt32Bits((float)BitConverter.UInt16BitsToHalf((ushort)Math.Min(bits + 1, ushort.MaxValue)));
+            var middle = value + ((next - value) / 2);
+            singles.AddRange([value, middle - 1, middle, middle + 1]);
+        }
+
+        for (var bits = 0UL; bits <= uint.MaxValue; bits += 4099)
+        {
+            singles.Add((uint)bits);
+        }
+
+        while (singles.Count % 4 != 0)
+        {
+            singles.Add(0);
+        }
+
+        var source = singles.ToArray();
+        var expected = new uint[source.Length];
+        var actual = new uint[source.Length];
+        using (guestControl ? GuestFloatingPointControl.Enter() : null)
+        {
+            for (var i = 0; i < source.Length; i++)
+            {
+                expected[i] = BitConverter.HalfToUInt16Bits((Half)BitConverter.UInt32BitsToSingle(source[i]));
+            }
+
+            for (var i = 0; i < source.Length; i += 4)
+            {
+                AcmConvolution.SingleToHalf(Vector128.Create(source.AsSpan(i, 4)).AsSingle()).CopyTo(actual.AsSpan(i));
+            }
+        }
+
+        for (var i = 0; i < source.Length; i++)
+        {
+            if (expected[i] != actual[i])
+            {
+                Assert.Fail($"single 0x{source[i]:X8}: expected 0x{expected[i]:X4}, got 0x{actual[i]:X4}");
+            }
+        }
+    }
+
+    /// <summary>Split and interleaved spectra: each bin's two values, for counts with and without a scalar tail.</summary>
+    [Theory]
+    [InlineData(AcmConvolution.FormatHalf, 256)]
+    [InlineData(AcmConvolution.FormatHalf, 7)]
+    [InlineData(AcmConvolution.FormatFloat, 256)]
+    [InlineData(AcmConvolution.FormatFloat, 7)]
+    public void DeinterleaveAndWriteBins_KeepEveryValue(uint format, int bins)
+    {
+        var spectrum = RandomSpectrum(new System.Random(bins), bins, format);
+        var split = new float[bins * 2];
+        AcmConvolution.Deinterleave(spectrum, format, split);
+        for (var bin = 0; bin < bins; bin++)
+        {
+            for (var part = 0; part < 2; part++)
+            {
+                var index = (2 * bin) + part;
+                var value = format == AcmConvolution.FormatFloat
+                    ? BinaryPrimitives.ReadSingleLittleEndian(spectrum.AsSpan(index * 4))
+                    : (float)BinaryPrimitives.ReadHalfLittleEndian(spectrum.AsSpan(index * 2));
+                AssertSameValue(value, split[(part * bins) + bin], $"bin {bin}, part {part}");
+            }
+        }
+
+        var written = new byte[spectrum.Length];
+        AcmConvolution.WriteBins(split.AsSpan(0, bins), split.AsSpan(bins), format, written);
+        Assert.Equal(spectrum, written);
+    }
+
+    /// <summary>
     /// The conversion under the control an export runs with (see <see cref="GuestFloatingPointControl"/>): a subnormal
     /// half must not be read as zero, and rounding down must not turn a positive zero negative.
     /// </summary>
@@ -183,6 +269,10 @@ public sealed class AcmConvReverbEquivalenceTests
         AcmConvReverbReference.InverseBlock(expectedReal, expectedImaginary, expectedSamples);
         AcmConvolution.InverseBlock(interleaved, samples);
         Assert.Equal(Bits(expectedSamples), Bits(samples));
+
+        var planar = new float[n * 2];
+        AcmConvolution.InverseBlockPlanar(expectedReal, expectedImaginary, planar);
+        Assert.Equal(Bits(expectedSamples), Bits(planar));
     }
 
     [Fact]
@@ -474,6 +564,55 @@ public sealed class AcmConvReverbEquivalenceTests
         Assert.Equal(cache.FootprintOfEntries(), cache.Bytes);
     }
 
+    /// <summary>
+    /// Partitions of silence in an impulse response are not mixed, and the output stays the reference's; with a history
+    /// that is not finite they are, as a zero times an infinity is not zero.
+    /// </summary>
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    public void SharedInput_SkipsFilterPartitionsOfZeros(int filters, bool nonFinite)
+    {
+        const int N = 64;
+        const int Partitions = 6;
+        var outputs = new[] { new AcmReverbOutputSpec(filters, Partitions, AcmConvolution.FormatHalf) };
+        var reference = new AcmReverbJob(17, N, Partitions, 1, AcmConvolution.FormatHalf, outputs);
+        var cached = new AcmReverbJob(17, N, Partitions, 1, AcmConvolution.FormatHalf, outputs);
+        var spectrumBytes = N * AcmConvolution.BinBytes(AcmConvolution.FormatHalf);
+        foreach (var job in new[] { reference, cached })
+        {
+            foreach (var filter in job.Outputs[0].FilterBases)
+            {
+                // The last two of six: the silence that fills up an impulse response.
+                Assert.True(job.Memory.TryWrite(filter + (ulong)(4 * spectrumBytes), new byte[2 * spectrumBytes]));
+            }
+        }
+
+        var cache = new AcmSpectrumCache(AcmSpectrumCache.DefaultBudgetBytes);
+        for (var block = 0; block < Partitions + 2; block++)
+        {
+            reference.NextInput();
+            cached.NextInput();
+            if (nonFinite)
+            {
+                foreach (var job in new[] { reference, cached })
+                {
+                    Assert.True(job.Memory.TryWrite(
+                        job.InputBlock(0) + 40, BitConverter.GetBytes(float.PositiveInfinity)));
+                }
+            }
+
+            Assert.Equal(0, reference.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: false)));
+            Assert.Equal(0, cached.Run(ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true, cache)));
+            AssertSameMemory(reference.Memory, cached.Memory, $"block {block}");
+        }
+
+        // Blocks 4 and later mix the fifth partition, blocks 5 and later the sixth.
+        Assert.Equal(nonFinite ? 0 : 7 * filters, cache.ZeroPartitionsSkipped);
+    }
+
     [Fact]
     public void CanSkipZeroHistory_RefusesANegativeZeroAccumulatorAndAnOverflowingScale()
     {
@@ -539,7 +678,8 @@ public sealed class AcmConvReverbEquivalenceTests
     /// Milliseconds per call of the reference and the optimised job at the job shapes Demon's Souls runs. Skipped
     /// (passes) unless SHARPEMU_ACM_BENCH=1; run it in the x64 process to measure what the game pays under Rosetta 2.
     /// SHARPEMU_ACM_BENCH_JOBS=N rotates the calls over N jobs (one shared cache, budget large enough for all), so
-    /// their data comes from memory rather than the core's caches, as in a game; SHARPEMU_ACM_BENCH_SILENT=1 feeds
+    /// their data comes from memory rather than the core's caches, as in a game; SHARPEMU_ACM_BENCH_SHAPE=text runs only
+    /// the shapes whose name contains it; SHARPEMU_ACM_BENCH_SILENT=1 feeds
     /// stretches of silence (loud 150 blocks, silent 100), so rings hold zero partitions as they do in a game.
     /// SHARPEMU_ACM_STATS=1 adds the per-phase split of the cached arms. The cached job is timed with the exact
     /// shortcuts off and on (<see cref="AcmExports.ReverbPaths"/>), in the order off, on, on, off.
@@ -558,14 +698,20 @@ public sealed class AcmConvReverbEquivalenceTests
             $"arch={RuntimeInformation.ProcessArchitecture} vector128={Vector128.IsHardwareAccelerated} " +
             $"vector256={Vector256.IsHardwareAccelerated} jobs={jobs} silent={silent}");
         var off = new AcmExports.ReverbPaths(SharedMix: false, ZeroFft: false);
+        var only = Environment.GetEnvironmentVariable("SHARPEMU_ACM_BENCH_SHAPE");
         foreach (var shape in AcmReverbBenchShapes.All)
         {
+            if (only is not null && !shape.Name.Contains(only, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             if (jobs == 1)
             {
                 var reference = Measure(shape, 1, silent, ctx => AcmExports.ConvReverbSharedInput(ctx, fast: false), out _);
                 var optimised = Measure(
                     shape, 1, silent, ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true, cache: null), out _);
-                _output.WriteLine($"{shape.Name}: reference {reference:F3} ms/call, optimised {optimised:F3} ms/call");
+                _output.WriteLine($"{shape.Name}: reference {reference:F4} ms/call, optimised {optimised:F4} ms/call");
             }
 
             var budget = jobs == 1 ? AcmSpectrumCache.DefaultBudgetBytes : 1L << 30;
@@ -578,7 +724,7 @@ public sealed class AcmConvReverbEquivalenceTests
                 ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true, offCache, off),
                 ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true, onCache, AcmExports.DefaultReverbPaths));
             _output.WriteLine(
-                $"{shape.Name}: cached median ms/call, calls alternated: off {offMs:F3}, on {onMs:F3} ({offMs / onMs:F2}x)");
+                $"{shape.Name}: cached median ms/call, calls alternated: off {offMs:F4}, on {onMs:F4} ({offMs / onMs:F2}x)");
             if (offSplit is not null)
             {
                 _output.WriteLine($"  off split (mean): {offSplit}");
@@ -598,7 +744,7 @@ public sealed class AcmConvReverbEquivalenceTests
                     ctx => AcmExports.ConvReverbSharedInput(ctx, fast: true, xorCache),
                     (job, arm) => job.Memory.XorCompare = arm == 1);
                 _output.WriteLine(
-                    $"{shape.Name}: compare kernel median ms/call: SequenceEqual {plainMs:F3}, xor-or {xorMs:F3} " +
+                    $"{shape.Name}: compare kernel median ms/call: SequenceEqual {plainMs:F4}, xor-or {xorMs:F4} " +
                     $"({plainMs / xorMs:F2}x)");
                 if (plainSplit is not null)
                 {
@@ -701,8 +847,8 @@ public sealed class AcmConvReverbEquivalenceTests
 
             double calls = times[arm].Count;
             return string.Join(' ', Enum.GetValues<AcmReverbStats.Phase>().Where(phase => phase != AcmReverbStats.Phase.Count)
-                       .Select(phase => $"{phase}={phaseSums[arm][(int)phase] / calls:F3}")) +
-                   $" untimed={(times[arm].Sum() - phaseSums[arm].Sum()) / calls:F3} " +
+                       .Select(phase => $"{phase}={phaseSums[arm][(int)phase] / calls:F4}")) +
+                   $" untimed={(times[arm].Sum() - phaseSums[arm].Sum()) / calls:F4} " +
                    $"compared_kb={counts[arm][0] / 1024.0 / calls:F0} mixed={counts[arm][1] / calls:F0} " +
                    $"zero_skipped={counts[arm][2] / calls:F0} zero_transforms={counts[arm][3] / calls:F2} calls={calls}";
         }
@@ -810,5 +956,12 @@ internal static class AcmReverbBenchShapes
         new("float spectra: block 1024, 248 partitions, mono input, stereo filter", 1024, 248, 1,
             AcmConvolution.FormatFloat,
             [new AcmReverbOutputSpec(2, 248, AcmConvolution.FormatFloat, 0.5f, GainTable: true)]),
+        // An open-world title's: one mono room per job, blocks of the audio output's 256-sample grain, whole partitions.
+        new("room: block 256, 68 partitions, mono half", 256, 68, 1, AcmConvolution.FormatHalf,
+            [new AcmReverbOutputSpec(1, 68, AcmConvolution.FormatHalf, GainTable: true)]),
+        new("room: block 256, 400 partitions, mono half", 256, 400, 1, AcmConvolution.FormatHalf,
+            [new AcmReverbOutputSpec(1, 400, AcmConvolution.FormatHalf, GainTable: true)]),
+        new("room: block 256, 68 partitions, mono float", 256, 68, 1, AcmConvolution.FormatFloat,
+            [new AcmReverbOutputSpec(1, 68, AcmConvolution.FormatFloat, GainTable: true)]),
     ];
 }

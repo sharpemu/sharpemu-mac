@@ -47,6 +47,26 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         Assert.Equal(0u, ShaderPipelineCache.ReadVertexOutputCount([], new PixelInputInfo()));
     }
 
+    // A pixel program a targetless draw left bound is asked whether it stores without being compiled: its input registers
+    // may belong to another program by then.
+    [Fact]
+    public void WhetherAPixelProgramStoresIsReadFromItsCodeAlone()
+    {
+        var guest = new PipelineTestGuest();
+        var reads = PipelineTestGuest.MemoryBase + 0x1000;
+        var stores = PipelineTestGuest.MemoryBase + 0x2000;
+        guest.RegisterProgram(reads, PipelineTestGuest.MemoryBase + 0x8000, PipelineTestGuest.FormatLoadProgram);
+        guest.RegisterProgram(stores, PipelineTestGuest.MemoryBase + 0x8100, PipelineTestGuest.FormatStoreProgram);
+        IShaderPipelineProvider cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry);
+        var banks = Banks();
+
+        banks.Shader.Pixel.Address = reads;
+        Assert.False(cache.PixelProgramMayStore(banks));
+        banks.Shader.Pixel.Address = stores;
+        Assert.True(cache.PixelProgramMayStore(banks));
+        Assert.Empty(guest.Host.CompiledShaders);
+    }
+
     [Theory]
     [InlineData(0x342u, false)]
     [InlineData(0x343u, true)]

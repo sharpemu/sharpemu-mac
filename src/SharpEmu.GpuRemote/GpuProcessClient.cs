@@ -35,6 +35,7 @@ public sealed class GpuProcessClient : IDisposable
 
     private readonly int _parentProcessId;
     private readonly ManualResetEventSlim _parentExited = new(false);
+    private Action? _parentGone;
     private readonly List<Func<TimeSpan, bool>> _syncThreads = new();
     private volatile bool _stopRequested;
     private int _disposed;
@@ -72,6 +73,23 @@ public sealed class GpuProcessClient : IDisposable
     /// assembly cannot reach.
     /// </summary>
     public Func<string, int, Action, Func<TimeSpan, bool>>? StartThread { get; set; }
+
+    /// <summary>
+    /// Called once when the parent watch sees process A exit, on its thread, while <see cref="Run"/> may still be inside a
+    /// record: whatever the service makes the guest wait for has to let that record go, or the loop never learns that A is
+    /// gone. Set after A has exited, it runs at once.
+    /// </summary>
+    public Action? ParentGone
+    {
+        set
+        {
+            Interlocked.Exchange(ref _parentGone, value);
+            if (ParentExited)
+            {
+                TellParentGone();
+            }
+        }
+    }
 
     /// <summary>Taken around every write to the B → A ring (see the type remarks).</summary>
     public object OutboundLock { get; } = new();
@@ -372,7 +390,10 @@ public sealed class GpuProcessClient : IDisposable
         _parentExited.Set();
         Console.Error.WriteLine($"[GPUHOST][INFO] Host process {_parentProcessId} is gone; exiting.");
         Channel.MarkPeerExited();
+        TellParentGone();
     }
+
+    private void TellParentGone() => Interlocked.Exchange(ref _parentGone, null)?.Invoke();
 }
 
 /// <summary>

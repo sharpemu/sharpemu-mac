@@ -124,6 +124,11 @@ internal sealed class DispatchChain : IGuardedArguments
     private bool _recordUnprovenReads;
     // IHeapTextures.Removals when the group began.
     private long _groupHeapSince;
+    // The first _groupInPlaceApart spans of _groupWritten share no bytes with a texture these arrays read in place, as of
+    // IHeapTextures.InPlaceChanges (HeapCause).
+    private int _groupInPlaceApart;
+    private uint _groupInPlaceArrays;
+    private long _groupInPlaceChanges;
     // What the dispatch writes, as one number, when it reads nothing it writes and either writes an image
     // (LiveSwitches.OverlapSameOutputs) or is one of an indirect step (LiveSwitches.OverlapIndirectStep), else 0; and that of
     // the group's dispatches that write buffers, read the heap, or read unproven places.
@@ -378,11 +383,30 @@ internal sealed class DispatchChain : IGuardedArguments
                 }
             }
 
-            for (var index = 0; inPlace && index < _groupWritten.Count; index++)
+            if (inPlace)
             {
-                if (heap.MeetsInPlace(_recordHeapArrays, _groupWritten[index], _groupHeapSince))
+                // A group only gains spans: those found apart from the arrays stay so until a texture in place comes or goes.
+                var changes = heap.InPlaceChanges;
+                if (changes != _groupInPlaceChanges || (_recordHeapArrays & ~_groupInPlaceArrays) != 0)
                 {
-                    return OverlapCause.HeapReadAfterWrite;
+                    (_groupInPlaceApart, _groupInPlaceArrays, _groupInPlaceChanges) = (0, _recordHeapArrays, changes);
+                }
+
+                for (; _groupInPlaceApart < _groupWritten.Count; _groupInPlaceApart++)
+                {
+                    var written = _groupWritten[_groupInPlaceApart];
+                    if (!heap.MeetsInPlace(_groupInPlaceArrays, written, _groupHeapSince))
+                    {
+                        continue;
+                    }
+
+                    if (_groupInPlaceArrays == _recordHeapArrays || heap.MeetsInPlace(_recordHeapArrays, written, _groupHeapSince))
+                    {
+                        return OverlapCause.HeapReadAfterWrite;
+                    }
+
+                    // Only an array this dispatch does not read lies over it.
+                    _groupInPlaceArrays = _recordHeapArrays;
                 }
             }
 
@@ -471,9 +495,16 @@ internal sealed class DispatchChain : IGuardedArguments
     private bool StepOutputIsInTheHeap()
     {
         var arrays = _recordHeapArrays | _groupHeapArrays;
-        for (var index = 0; arrays != 0 && HeapTextures is not null && index < _groupImageWritten.Count; index++)
+        if (arrays == 0 || HeapTextures is null || !_groupImageWritten.HoldsTag(_recordOutputs))
         {
-            if (_groupImageWritten.TagAt(index) == _recordOutputs && HeapTextures.Meets(arrays, _groupImageWritten[index], _groupHeapSince))
+            return false;
+        }
+
+        // The programs of a step write the same images, so this one's stand for those of all before it: the group has them once
+        // for each of its programs.
+        foreach (var span in _recordImageWritten)
+        {
+            if (HeapTextures.Meets(arrays, span, _groupHeapSince))
             {
                 return true;
             }
@@ -678,6 +709,8 @@ internal sealed class DispatchChain : IGuardedArguments
         _groupProgram = 0;
         _groupEmpty = true;
         _groupHeapArrays = 0;
+        _groupInPlaceApart = 0;
+        _groupInPlaceArrays = 0;
         _groupBufferWriters = default;
         _groupHeapReaders = default;
         _groupUnprovenReaders = default;

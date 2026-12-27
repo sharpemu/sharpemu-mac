@@ -171,6 +171,50 @@ public sealed class MetalShaderPrecompileTests(ITestOutputHelper output)
             $"end={endFootprint >> 20} MB process_peak={lifetimePeak >> 20} MB");
     }
 
+    // The prewarm's compile of a listed source stands behind one the game tries again: a module that comes to the source then
+    // compiles it itself, and does not stand there with it.
+    [Fact]
+    public void AModuleDoesNotWaitForALibraryHeldBackBehindTheGame()
+    {
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
+        {
+            output.WriteLine("The library precompile runs on the device only behind the exclusive device gate.");
+            return;
+        }
+
+        var device = MetalNative.MTLCreateSystemDefaultDevice();
+        Assert.NotEqual(0, device);
+        var directory = Path.Combine(Path.GetTempPath(), "sharpemu-precompile-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        var stamp = "precompile-test|" + Guid.NewGuid().ToString("N");
+        var source = $"#include <metal_stdlib>\nusing namespace metal;\nkernel void k_{Guid.NewGuid():N}(device uint* o [[buffer(0)]]) {{ o[0] = 1u; }}\n";
+        WriteList(Path.Combine(directory, MetalLibraryPrewarm.FileName(stamp)), [source]);
+
+        Task? prewarm = null;
+        MetalCompilerService.Gate.AskAlone(background: false);
+        try
+        {
+            MetalLibraryPrewarm.Open(directory, device, stamp);
+            var inFlight = MetalCompileScheduler.Shared.PrewarmInFlight;
+            prewarm = Task.Run(() => MetalLibraryPrewarm.Precompile(null));
+            Assert.True(SpinWait.SpinUntil(() => MetalCompileScheduler.Shared.PrewarmInFlight > inFlight, TimeSpan.FromSeconds(10)));
+            // From its slot to the gate.
+            Thread.Sleep(200);
+            Assert.False(prewarm.IsCompleted);
+            var asked = Task.Run(() => MetalLibraryPrewarm.TryTake(MetalLibraryPrewarm.Key(source, false), out _));
+            Assert.True(asked.Wait(TimeSpan.FromSeconds(10)), "the module waits for the prewarm's compile");
+            Assert.False(asked.Result);
+        }
+        finally
+        {
+            MetalCompilerService.Gate.EnterAlone(background: false);
+            MetalCompilerService.Gate.Exit(alone: true, background: false);
+            prewarm?.Wait(TimeSpan.FromSeconds(30));
+            MetalLibraryPrewarm.Stop();
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     private static void WriteList(string path, IReadOnlyList<string> sources)
     {
         using var file = new FileStream(path, FileMode.Create, FileAccess.Write);

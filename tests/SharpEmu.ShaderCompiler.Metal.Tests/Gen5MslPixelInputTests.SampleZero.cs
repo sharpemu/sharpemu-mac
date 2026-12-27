@@ -191,11 +191,12 @@ public sealed partial class Gen5MslPixelInputTests
     // A state of zero (no sample input moves) and the inputs a state does not touch keep the source of a build without
     // the sample-zero translation, so shader and binary-archive caches keyed on the source stay valid.
     [Theory]
-    // Digests of the source the translator emitted before the sample-zero translation (210a92fa1).
-    [InlineData("persp-sample", "91732485B06F8C2DF5600E39DBE1AD5106AC093B2B966F38D2C76927D7E725BA")]
-    [InlineData("linear-sample", "CAE752331B072E365425815F8852B1B3F5A1FEA15A9AEEF54EA6E548881E11E1")]
-    [InlineData("per-vertex", "41A5D4C1BACF133BCF031A0B099576705319046C7565C3B2378F744030CAEAD7")]
-    [InlineData("position", "7EEEE5A9E0509ACB513A60E0FE5432BD92933B094C524D9DB15A0A31B31397B9")]
+    // Digests of the source the translator emitted before the sample-zero translation (210a92fa1), renewed when the
+    // shared prelude changes.
+    [InlineData("persp-sample", "DF56237DB5C8CB0744AD4B69EE12EAE46B8EED5B5B368825FB898FAE975CF5FA")]
+    [InlineData("linear-sample", "B2897A6DBEB4C2C10F56C5E37E0167E363ADC36002E8737CC562D3956D3A1E8D")]
+    [InlineData("per-vertex", "0CA15A0674259F0E699E27D36A8995F273595BC0E4C29F5FB7A03258618D76B6")]
+    [InlineData("position", "0FF68EA9CBA5F76D318F408BD9FBA479C484B1094515F59EACA0CB1A3EB15D41")]
     public void WithoutState_SourceIsByteIdentical(string program, string expectedDigest)
     {
         var shader = program switch

@@ -58,21 +58,28 @@ internal sealed partial class MetalRenderHost
     // The stream has walked all of the submission. The worker may still be recording it.
     void SharpEmu.Libs.Gpu.GpuCommands.ICommandStreamHost.EndSubmission(int queueId, ulong submissionId)
     {
-        if (queueId != GraphicsQueue || _commandBlocks.Count == 0 || PostOrderingToWorker(() => LeaveSubmission(submissionId)))
+        if ((queueId != GraphicsQueue || _commandBlocks.Count == 0) && !Volatile.Read(ref _constantBlocksEntered) ||
+            PostOrderingToWorker(() => LeaveSubmission(queueId, submissionId)))
         {
             return;
         }
 
         DrainDraws();
-        LeaveSubmission(submissionId);
+        LeaveSubmission(queueId, submissionId);
     }
 
-    private void LeaveSubmission(ulong submissionId)
+    private void LeaveSubmission(int queueId, ulong submissionId)
     {
         CheckCommandBlocks();
-        if (_commandBlocks.Leave(GraphicsQueue, submissionId, _commandBuffer != 0 ? _submissionSerial : _previousSerial))
+        var serial = _commandBuffer != 0 ? _submissionSerial : _previousSerial;
+        if (queueId == GraphicsQueue && _commandBlocks.Leave(queueId, submissionId, serial))
         {
             _gpuWrites.ForgetApart();
+        }
+
+        if (_constantBlocks.Leave(queueId, submissionId, serial))
+        {
+            _gpuWrites.ForgetApart(constants: true);
         }
     }
 
@@ -82,6 +89,11 @@ internal sealed partial class MetalRenderHost
         if (_commandBlocks.Check(_commandBlocksSerial ??= () => CompletedSerial) is { } refused)
         {
             _gpuWrites.ForgetApart(refused);
+        }
+
+        if (_constantBlocks.Check(_commandBlocksSerial ??= () => CompletedSerial) is { } refusedConstants)
+        {
+            _gpuWrites.ForgetApart(refusedConstants, constants: true);
         }
     }
 
@@ -123,8 +135,10 @@ internal sealed partial class MetalRenderHost
 
         var end = address + (ulong)bytes.Length;
         _commandBlocks.NoteWrite(address, end, 0);
+        _constantBlocks.NoteWrite(address, end, 0);
         var stored = _memory.TryWrite(address, bytes);
         _commandBlocks.NoteWrite(address, end, 0);
+        _constantBlocks.NoteWrite(address, end, 0);
         return stored;
     }
 

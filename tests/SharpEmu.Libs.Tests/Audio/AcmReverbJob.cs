@@ -23,6 +23,9 @@ internal sealed class AcmArrayMemory : ICpuMemory
 
     public byte[] Storage { get; }
 
+    /// <summary>The guest address of the first byte of <see cref="Storage"/>.</summary>
+    public ulong Base => _base;
+
     private readonly List<(long Start, long End)> _halfRegions = [];
 
     /// <summary>Records that a range holds half-precision values (a spectrum in the half format).</summary>
@@ -71,6 +74,8 @@ internal sealed class AcmArrayMemory : ICpuMemory
 
     public int Compares { get; private set; }
 
+    public long ComparedBytes { get; private set; }
+
     public bool TryCompare(ulong virtualAddress, ReadOnlySpan<byte> expected, out bool equal)
     {
         equal = false;
@@ -80,6 +85,7 @@ internal sealed class AcmArrayMemory : ICpuMemory
         }
 
         Compares++;
+        ComparedBytes += expected.Length;
         equal = XorCompare
             ? SharpEmu.Core.Memory.GuestBytesCompare.Equal(Storage.AsSpan(offset, expected.Length), expected)
             : Storage.AsSpan(offset, expected.Length).SequenceEqual(expected);
@@ -389,6 +395,9 @@ internal sealed class AcmReverbJob
     }
 
     public CpuContext Context { get; }
+
+    /// <summary>Where an input channel's next block is read from.</summary>
+    public ulong InputBlock(int channel) => _inputBlocks[channel];
 
     public int BlockSize { get; }
 

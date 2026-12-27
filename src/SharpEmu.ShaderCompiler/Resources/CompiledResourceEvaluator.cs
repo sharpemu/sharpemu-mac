@@ -47,6 +47,26 @@ internal sealed class CompiledResourceEvaluator
     private static readonly SemaphoreSlim PendingSignal = new(0);
     private static int _compilerStarted;
 
+    /// <summary>
+    /// How often a plan asks for its evaluator before that is compiled; until then the plan is interpreted. Most of a
+    /// materialization runs the plan's lowered program (<see cref="MaterializationProgram"/>) either way, so a compile saves
+    /// little: over the programs of a large game that ask at all, 64 to 163 ms of compiling per program paid for itself after
+    /// 23,000 uses for vertex programs, 69,000 for pixel programs, and not at all for compute programs. A materialization asks
+    /// 2 to 11 times. SHARPEMU_SRT_COMPILE_USES sets another number.
+    /// </summary>
+    internal const int DefaultUsesBeforeCompile = 16_384;
+
+    internal static readonly int UsesBeforeCompile = ParseUses(Environment.GetEnvironmentVariable("SHARPEMU_SRT_COMPILE_USES"));
+
+    internal static int ParseUses(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return DefaultUsesBeforeCompile;
+        if (int.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var uses) && uses > 0)
+            return uses;
+        Console.Error.WriteLine($"[SHADER][WARN] SHARPEMU_SRT_COMPILE_USES={text} is not a number above 0; {DefaultUsesBeforeCompile} it is.");
+        return DefaultUsesBeforeCompile;
+    }
+
     internal static void Enqueue(ShaderResourcePlan plan)
     {
         Pending.Enqueue(plan);
@@ -60,13 +80,10 @@ internal sealed class CompiledResourceEvaluator
 
     private static void CompilePending()
     {
-        // A guest waiting on its first draw is waiting on this queue, so the
-        // thread is not background work — but it has no frame deadline and must
-        // not compete with the presenter, hence UserInitiated rather than
-        // UserInteractive. (The BelowNormal Thread.Priority set at construction
-        // is a no-op on Unix hosts; this is what actually classifies the thread.)
+        // Nobody waits for it: a plan is interpreted until its evaluator is there. (The BelowNormal Thread.Priority set at
+        // construction is a no-op on Unix hosts; this is what classifies the thread.)
         SharpEmu.HLE.Host.HostThreadQualityOfService.TryApplyToCurrentThread(
-            SharpEmu.HLE.Host.HostThreadQos.UserInitiated);
+            SharpEmu.HLE.Host.HostThreadQos.Utility);
         while (true)
         {
             PendingSignal.Wait();
@@ -371,6 +388,7 @@ internal sealed class CompiledResourceEvaluator
         il.Emit(OpCodes.Ret);
         var function = method.CreateDelegate<EvaluateFunction>();
         RuntimeHelpers.PrepareDelegate(function);
+        GeneratedMethodMemory.Release(method);
         return function;
     }
 

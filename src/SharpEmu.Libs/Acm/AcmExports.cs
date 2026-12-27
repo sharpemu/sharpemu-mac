@@ -38,16 +38,32 @@ public static class AcmExports
         ZeroFft: !string.Equals(
             Environment.GetEnvironmentVariable("SHARPEMU_ACM_REVERB_ZERO_FFT"), "0", StringComparison.Ordinal));
 
-    /// <summary>The optional exact shortcuts of the optimised reverb (each has an off-switch).</summary>
-    internal readonly record struct ReverbPaths(bool SharedMix, bool ZeroFft);
+    /// <summary>
+    /// The optional exact shortcuts of the optimised reverb (each has an off-switch), and over how many jobs the check of
+    /// its cached spectra is spread (<see cref="AcmSpectrumCache.StillHolds"/>; 1 is exact).
+    /// </summary>
+    internal readonly record struct ReverbPaths(bool SharedMix, bool ZeroFft, int CheckBlocks = 1);
+
+    private static ReverbPaths CurrentReverbPaths =>
+        DefaultReverbPaths with { CheckBlocks = LiveSwitches.AcmReverbCheckBlocks.Value };
 
     private static readonly bool TraceEnabled = string.Equals(
         Environment.GetEnvironmentVariable("SHARPEMU_LOG_ACM"), "1", StringComparison.Ordinal);
 
     private static readonly ConcurrentDictionary<string, byte> TracedReverbShapes = new();
 
+    // SHARPEMU_ACM_FFT=0 leaves the output of sceAcm_FFT unwritten, as before it was implemented: a title that builds its
+    // reverb filters with it then convolves whatever the memory held.
+    private static readonly bool ForwardFft = !string.Equals(
+        Environment.GetEnvironmentVariable("SHARPEMU_ACM_FFT"), "0", StringComparison.Ordinal);
+
+    // More blocks than any known call builds into one job (10), few enough for the stack.
+    private const uint MaxFftBlocks = 256;
+
+    private static readonly ConcurrentDictionary<(uint Points, uint Input, uint Output, uint Flag), byte> ReportedFftForms = new();
+
     private static readonly AcmReverbBatches ReverbBatches = new(static (ctx, request) =>
-        RunReverb(ctx, request, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null, DefaultReverbPaths));
+        RunReverb(ctx, request, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null, CurrentReverbPaths));
 
     [SysAbiExport(
         Nid = "ZIXln2K3XMk",
@@ -133,6 +149,13 @@ public static class AcmExports
             return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
         }
 
+        // One title starts every batch it builds with a count of 0 and the address of its one info, and mixes what the
+        // batch wrote: such a call starts that batch. Taken as none, its staged jobs would never run.
+        if (infoCount == 0 && infoArrayAddress != 0)
+        {
+            infoCount = 1;
+        }
+
         // rdx: pointers to batch infos, each a command buffer, the bytes built into it and its size.
         var commands = new List<(ulong Start, ulong End)>();
         for (var index = 0u; index < infoCount && ReverbBatches.HasStaged; index++)
@@ -152,7 +175,7 @@ public static class AcmExports
     }
 
     // DSP batch submission and synchronization. Of the ACM jobs only the shared-input
-    // reverb runs (FFT and panner output stays silent), but Scream's workers trap
+    // reverb and the forward FFT run (inverse FFT and panner output stays silent), but Scream's workers trap
     // with int 0x41/0x42 asserts whenever a submission call reports failure,
     // so the whole batch surface must report success.
     [SysAbiExport(
@@ -248,7 +271,7 @@ public static class AcmExports
     {
         if (LiveSwitches.AcmReverbThread.Value == 0 || !HostFloatingPointControl.IsSupported ||
             !TryReadBatchInfo(ctx, ctx[CpuRegister.Rdi], out var buffer, out var built, out var size) ||
-            built > size || size - built < AcmReverbBatches.PacketBytes)
+            built >= size)
         {
             // No packet a start call could name the job by: it runs here, after the ones before it whose memory it shares.
             return ConvReverbSharedInput(ctx, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null);
@@ -259,10 +282,11 @@ public static class AcmExports
         var result = request is null
             ? OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT
             : CheckReverb(ctx.Memory, request);
-        if (result == OrbisGen2Result.ORBIS_GEN2_OK && !ReverbBatches.TryStage(buffer + built, request!))
+        if (result == OrbisGen2Result.ORBIS_GEN2_OK &&
+            !ReverbBatches.TryStage(buffer + built, request!, Math.Min(AcmReverbBatches.PacketBytes, size - built)))
         {
             ReverbBatches.CompleteBefore(ctx, request!);
-            result = RunReverb(ctx, request!, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null, DefaultReverbPaths);
+            result = RunReverb(ctx, request!, FastReverb, ReverbCache ? AcmSpectrumCache.Shared : null, CurrentReverbPaths);
         }
 
         return result != OrbisGen2Result.ORBIS_GEN2_OK
@@ -279,7 +303,7 @@ public static class AcmExports
     /// or the reference.
     /// </summary>
     internal static int ConvReverbSharedInput(CpuContext ctx, bool fast, AcmSpectrumCache? cache) =>
-        ConvReverbSharedInput(ctx, fast, cache, DefaultReverbPaths);
+        ConvReverbSharedInput(ctx, fast, cache, CurrentReverbPaths);
 
     internal static int ConvReverbSharedInput(CpuContext ctx, bool fast, AcmSpectrumCache? cache, ReverbPaths paths)
     {
@@ -346,8 +370,131 @@ public static class AcmExports
         ExportName = "sceAcm_FFT",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceAcm")]
-    public static int AcmFft(CpuContext ctx) =>
-        AdvanceBatchInfo(ctx, 256);
+    public static int AcmFft(CpuContext ctx)
+    {
+        if (ForwardFft)
+        {
+            RunForwardFft(ctx);
+        }
+
+        return AdvanceBatchInfo(ctx, 256);
+    }
+
+    /// <summary>
+    /// The forward FFT in the one form a title is known to build: the spectra of an impulse response for the reverb.
+    /// rdi: batch info, esi: points (2N), edx: blocks, ecx: input format, r8: input pointers, r9d: output format,
+    /// stack: output pointers, then a flag. The title passes 2N points for blocks that lie N samples apart, asks for N
+    /// bins of output and hands them to the reverb as they are, so a block is N samples, zero-padded, and the output is
+    /// the reverb's own: N bins, unscaled, e^(-i) (<see cref="AcmConvolution.ForwardBlock"/>). The flag is 1 there;
+    /// another flag or an input that is not single precision has a meaning nobody has seen, and is refused. The call
+    /// succeeds and takes its packet either way (see the note at the batch exports), and also when a block lies in memory
+    /// that is not there: the other blocks run, and what was left out is said and counted.
+    /// </summary>
+    /// <remarks>
+    /// It runs in the call: the title starts the batch right after, its input is ready, and there are only a few blocks,
+    /// once for each impulse response loaded.
+    /// </remarks>
+    private static void RunForwardFft(CpuContext ctx)
+    {
+        var points = unchecked((uint)ctx[CpuRegister.Rsi]);
+        var blocks = unchecked((uint)ctx[CpuRegister.Rdx]);
+        var inputFormat = unchecked((uint)ctx[CpuRegister.Rcx]);
+        var inputs = ctx[CpuRegister.R8];
+        var outputFormat = unchecked((uint)ctx[CpuRegister.R9]);
+        var outputs = ReadStackArg64(ctx, 0);
+        var flag = unchecked((uint)ReadStackArg64(ctx, 1));
+        if (points is < 32 or > 8192 || !System.Numerics.BitOperations.IsPow2(points) || blocks is 0 or > MaxFftBlocks ||
+            inputFormat != AcmConvolution.FormatFloat || !AcmConvolution.IsSupportedFormat(outputFormat) || flag != 1)
+        {
+            ReportFftRefused(points, blocks, inputFormat, outputFormat, flag);
+            return;
+        }
+
+        Span<ulong> pointers = stackalloc ulong[(int)blocks * 2];
+        var from = pointers[..(int)blocks];
+        var to = pointers[(int)blocks..];
+        if (inputs == 0 || outputs == 0 ||
+            !ctx.Memory.TryRead(inputs, MemoryMarshal.AsBytes(from)) ||
+            !ctx.Memory.TryRead(outputs, MemoryMarshal.AsBytes(to)))
+        {
+            ReportFftUnreachable("the pointers of its blocks", inputs, outputs, blocks);
+            return;
+        }
+
+        var n = (int)points / 2;
+        var spectrumBytes = n * AcmConvolution.BinBytes(outputFormat);
+        if (!ReverbBatches.IsIdle)
+        {
+            // An earlier reverb may still have to read what this writes, or write what this reads.
+            var ranges = new List<AcmReverbRange>((int)blocks * 2);
+            for (var block = 0; block < (int)blocks; block++)
+            {
+                ranges.Add(new AcmReverbRange(from[block], SaturatingEnd(from[block], (ulong)n * sizeof(float)), Written: false));
+                ranges.Add(new AcmReverbRange(to[block], SaturatingEnd(to[block], (ulong)spectrumBytes), Written: true));
+            }
+
+            ReverbBatches.CompleteBefore(ctx, ranges);
+        }
+
+        var scratch = t_convScratch ??= new ConvolutionScratch();
+        var samples = ConvolutionScratch.Fit(ref scratch.Block, n).AsSpan(0, n);
+        var real = ConvolutionScratch.Fit(ref scratch.Real, n).AsSpan(0, n);
+        var imaginary = ConvolutionScratch.Fit(ref scratch.Imaginary, n).AsSpan(0, n);
+        var spectrum = ConvolutionScratch.Fit(ref scratch.Impulse, spectrumBytes).AsSpan(0, spectrumBytes);
+        var transformed = 0;
+        for (var block = 0; block < (int)blocks; block++)
+        {
+            if (from[block] == 0 || to[block] == 0 || !ctx.Memory.TryRead(from[block], MemoryMarshal.AsBytes(samples)))
+            {
+                ReportFftUnreachable($"block {block}", from[block], to[block], blocks);
+                continue;
+            }
+
+            AcmConvolution.ForwardBlock(samples, real, imaginary);
+            AcmConvolution.WriteBins(real, imaginary, outputFormat, spectrum);
+            if (!ctx.Memory.TryWrite(to[block], spectrum))
+            {
+                ReportFftUnreachable($"block {block}", from[block], to[block], blocks);
+                continue;
+            }
+
+            AcmSpectrumCache.Shared.Rewritten(to[block], spectrumBytes);
+            transformed++;
+        }
+
+        AcmReverbStats.TransformedFilter(transformed);
+        if (TraceEnabled)
+        {
+            Trace($"fft points={points} blocks={blocks} output_format={outputFormat} input=0x{from[0]:X} output=0x{to[0]:X}");
+        }
+    }
+
+    // The job still succeeds, as it did when every FFT was left out (see the note at the batch exports), but the output
+    // stays as it was, so it is said once for each form and counted (fft_refused in acm.reverb_stats).
+    private static void ReportFftRefused(uint points, uint blocks, uint inputFormat, uint outputFormat, uint flag)
+    {
+        AcmReverbStats.RefusedTransform();
+        if (ReportedFftForms.Count < 16 && ReportedFftForms.TryAdd((points, inputFormat, outputFormat, flag), 0))
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] acm.fft: a form that is not known was not run: points={points} blocks={blocks} " +
+                $"input_format={inputFormat} output_format={outputFormat} flag={flag}; its output is left as it was.");
+        }
+    }
+
+    private static int _unreachableFftReports;
+
+    // Counted with the forms that are not known (fft_refused in acm.reverb_stats).
+    private static void ReportFftUnreachable(string what, ulong input, ulong output, uint blocks)
+    {
+        AcmReverbStats.RefusedTransform();
+        if (Interlocked.Increment(ref _unreachableFftReports) <= 16)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] acm.fft: {what} of {blocks} cannot be read or written: input=0x{input:X} output=0x{output:X}; " +
+                "its output is left as it was.");
+        }
+    }
 
     [SysAbiExport(
         Nid = "DR-ZCmvVR9Q",
@@ -482,7 +629,8 @@ public static class AcmExports
                 scratch.HistoryEntries[channel] = entry;
                 // Only the partitions some filter mixes are read, and not the newest, which this job writes.
                 if (!cache!.RefreshRing(
-                        ctx.Memory, entry, historyLayout, (int)((newestBlock + 1) % partitions), mixedBlocks - 1, out var hit))
+                        ctx.Memory, entry, historyLayout, (int)((newestBlock + 1) % partitions), mixedBlocks - 1, out var hit,
+                        paths.CheckBlocks))
                 {
                     return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
                 }
@@ -497,6 +645,7 @@ public static class AcmExports
                 if (!ctx.Memory.TryWrite(historyBase + (ulong)newestOffset, newest))
                 {
                     // The next job's compare finds the guest bytes differ and reads them again.
+                    entry.Known[(int)newestBlock] = false;
                     return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
                 }
 
@@ -517,7 +666,11 @@ public static class AcmExports
 
             var newestSpectrum = history.Slice((int)newestBlock * spectrumBytes, spectrumBytes);
             AcmConvolution.WriteBins(real, imaginary, format, newestSpectrum);
-            if (!ctx.Memory.TryWrite(historyBase + (newestBlock * (ulong)spectrumBytes), newestSpectrum))
+            var newestAddress = historyBase + (newestBlock * (ulong)spectrumBytes);
+            var written = ctx.Memory.TryWrite(newestAddress, newestSpectrum);
+            // The ring's cache entry, which this job could not use, still holds the partition of the lap before.
+            cache?.Rewritten(newestAddress, spectrumBytes);
+            if (!written)
             {
                 return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
             }
@@ -569,7 +722,7 @@ public static class AcmExports
                 .AsSpan(0, partitionsToMix * sizeof(uint));
             var job = new OutputJob(
                 impulseAddress, impulsePartitions, impulseChannels, impulseFormat, impulseEntries, tails, outputs,
-                outputChannels, partitionsToMix, gain);
+                outputChannels, partitionsToMix, gain, paths.CheckBlocks);
             if (paths.SharedMix && cache is not null && channels == 1 && outputChannels > 1 &&
                 scratch.HistoryEntries[0] is { } sharedRing)
             {
@@ -675,8 +828,7 @@ public static class AcmExports
                     var slot = (int)((newestBlock + (uint)partition) % partitions);
                     if (planar)
                     {
-                        if (historyEntry!.Zero[slot] &&
-                            CanSkipZeroHistory(partitionGain, filterEntry!.MaxMagnitude[partition], accumulator,
+                        if (CanSkipPartition(historyEntry!, slot, filterEntry!, partition, partitionGain, accumulator,
                                 ref accumulatorHasNegativeZero))
                         {
                             cache!.CountZeroPartitionSkipped();
@@ -822,7 +974,8 @@ public static class AcmExports
         ulong Outputs,
         uint OutputChannels,
         int PartitionsToMix,
-        float Gain);
+        float Gain,
+        int CheckBlocks);
 
     /// <summary>What <see cref="ReadChannel"/> read for one output channel.</summary>
     private struct ChannelPlan
@@ -918,7 +1071,7 @@ public static class AcmExports
         if (filterEntry is not null)
         {
             scratch.Held.Add(filterEntry);
-            if (!cache!.Refresh(ctx.Memory, filterEntry, partitionBytes, out var filterHit))
+            if (!cache!.Refresh(ctx.Memory, filterEntry, partitionBytes, out var filterHit, job.CheckBlocks))
             {
                 return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
             }
@@ -1098,8 +1251,7 @@ public static class AcmExports
                 }
 
                 var accumulator = accumulators.Slice(channel * n * 2, n * 2);
-                if (ring.Zero[slot] &&
-                    CanSkipZeroHistory(partitionGain, plans[channel].FilterEntry!.MaxMagnitude[partition], accumulator,
+                if (CanSkipPartition(ring, slot, plans[channel].FilterEntry!, partition, partitionGain, accumulator,
                         ref negativeZero[channel]))
                 {
                     cache.CountZeroPartitionSkipped();
@@ -1285,6 +1437,14 @@ public static class AcmExports
 
         return (int)mixed;
     }
+
+    // A partition of zeros on either side, silence in the ring or in the impulse response: every product is a zero then,
+    // as long as the other side is finite.
+    private static bool CanSkipPartition(
+        AcmSpectrumCache.Entry ring, int slot, AcmSpectrumCache.Entry filter, int partition, float gain,
+        ReadOnlySpan<float> accumulator, ref bool? hasNegativeZero) =>
+        (ring.Zero[slot] && CanSkipZeroHistory(gain, filter.MaxMagnitude[partition], accumulator, ref hasNegativeZero)) ||
+        (filter.Zero[partition] && CanSkipZeroHistory(gain, ring.MaxMagnitude[slot], accumulator, ref hasNegativeZero));
 
     /// <summary>
     /// Whether mixing a history partition of zeros would leave the accumulator bit for bit as it is, so the mix can be

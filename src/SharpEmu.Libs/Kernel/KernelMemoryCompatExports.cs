@@ -3133,6 +3133,7 @@ public static partial class KernelMemoryCompatExports
         // every large read on the LOH. The Bink shim patches the bytes before the guest sees
         // them, so it always stages.
         byte[]? buffer = null;
+        var asked = Media.MoviePlaybackTrace.Shared is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
         int read;
         try
         {
@@ -3188,6 +3189,11 @@ public static partial class KernelMemoryCompatExports
             if (read > 0 && buffer is not null && !ctx.Memory.TryWrite(bufferAddress, buffer.AsSpan(0, read)))
             {
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+            }
+
+            if (read > 0 && positionBefore >= 0)
+            {
+                Media.MoviePlaybackTrace.Shared?.Read("read", OpenFileName(stream), (ulong)positionBefore, (ulong)read, bufferAddress, 0, asked, ctx.Memory.TryRead);
             }
 
             if (_logIo)
@@ -9389,6 +9395,34 @@ public static partial class KernelMemoryCompatExports
         // both stale, as does the component having been verified.
         _verifiedMountComponents.TryRemove(hostPath, out _);
         HostDirectoryIndex.Invalidate(hostPath);
+    }
+
+    /// <summary>
+    /// Forgets what is known about a host directory and everything below it, for a directory that SharpEmu itself
+    /// deleted or exchanged. A guest call that changes one file forgets that file on its own.
+    /// </summary>
+    internal static void ForgetHostTree(string hostDirectory)
+    {
+        hostDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(hostDirectory));
+        ForgetTree(_aprFileSizeCache, hostDirectory);
+        ForgetTree(_aprMissingImagePaths, hostDirectory);
+        ForgetTree(_verifiedMountComponents, hostDirectory);
+        HostDirectoryIndex.InvalidateTree(hostDirectory);
+        // Last: a file opened with a size from above must not stay open.
+        AmprExports.ForgetHostFilesBelow(hostDirectory);
+    }
+
+    private static void ForgetTree<T>(ConcurrentDictionary<string, T> cache, string hostDirectory)
+    {
+        var prefix = hostDirectory + Path.DirectorySeparatorChar;
+        cache.TryRemove(hostDirectory, out _);
+        foreach (var (path, _) in cache)
+        {
+            if (path.StartsWith(prefix, HostFsPath.Comparison))
+            {
+                cache.TryRemove(path, out _);
+            }
+        }
     }
 
     private static string PreviewIoBytes(byte[] buffer, int count, int maxBytes)

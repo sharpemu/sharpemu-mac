@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Reflection;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
@@ -58,6 +59,35 @@ public sealed partial class ComputeProgramReuseTests
 
         Assert.NotSame(first, second);
         Assert.Equal(64u, second.Input.ThreadsX);
+    }
+
+    public static TheoryData<string> ComputeRegisters =>
+        [.. typeof(ComputeStageRegisters).GetFields(BindingFlags.Instance | BindingFlags.Public).Select(static register => register.Name)];
+
+    // A kept dispatch answers for one whose registers are the same, so a register added to the stage has to be compared as
+    // well, or be named here with why the resolution does not depend on it.
+    [Theory]
+    [MemberData(nameof(ComputeRegisters))]
+    public void EveryComputeRegisterIsInTheKeptShape(string name)
+    {
+        // The user scalars are compared beside the shape; the ring's size is read for raw programs only, which are not kept.
+        var beside = name is nameof(ComputeStageRegisters.UserScalars) or nameof(ComputeStageRegisters.ScratchRingSize);
+        var kept = Banks().Shader.Compute;
+        var current = kept.Copy();
+        Assert.True(ShaderPipelineCache.SameComputeShape(kept, current));
+        var register = typeof(ComputeStageRegisters).GetField(name)!;
+        switch (register.GetValue(current))
+        {
+            case bool value: register.SetValue(current, !value); break;
+            case byte value: register.SetValue(current, (byte)(value ^ 1)); break;
+            case ushort value: register.SetValue(current, (ushort)(value ^ 1)); break;
+            case uint value: register.SetValue(current, value ^ 1); break;
+            case ulong value: register.SetValue(current, value ^ 0x100); break;
+            case UserScalarRegisters value: value.Set(0, 0x1234, UserScalarKind.Unknown); break;
+            default: Assert.Fail($"{register.FieldType} is not known to this test."); break;
+        }
+
+        Assert.Equal(beside, ShaderPipelineCache.SameComputeShape(kept, current));
     }
 
     [Fact]

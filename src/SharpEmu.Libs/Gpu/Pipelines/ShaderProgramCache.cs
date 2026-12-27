@@ -3,6 +3,7 @@
 
 using System.Runtime.InteropServices;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Rendering;
@@ -556,9 +557,9 @@ internal sealed partial class ShaderProgramCache
         _spirvDumpEnabled || ReadLog is not null || Diagnostics.GpuReadTrace.Enabled || SharpEmu.Libs.Gpu.Images.ImageClearTrace.Enabled ||
         RenderTrace.Enabled;
 
-    // With resolver shards (ShaderPipelineCache.ResolveShardCount above 1), the shared tier's gate: a memo hit revalidates
+    // The shared tier's gate (ShaderPipelineCache): a memo hit with resolver shards, and a kept dispatch, revalidate
     // outside it, and a snapshot of the materialization cache (not single-threaded: lookups fill and refresh its entries)
-    // is revalidated under it. Null with one shard, where every caller already holds that gate.
+    // is revalidated under it. Null for a cache without that tier.
     internal object? MaterializationGate { get; set; }
 
     private static long _materializationGateTakes;
@@ -567,7 +568,8 @@ internal sealed partial class ShaderProgramCache
 
     private bool RevalidateMaterialization(ResourceSnapshot snapshot)
     {
-        if (Materializations is not { } materializations)
+        // A snapshot no cache keeps has no entry to compare: asking for one is not worth the shared tier.
+        if (Materializations is not { } materializations || snapshot.Origin is null)
         {
             return false;
         }
@@ -584,6 +586,9 @@ internal sealed partial class ShaderProgramCache
         }
     }
 
+    // As MaterializingShader names them. Made once: this runs for every kept draw.
+    private static readonly string[] StageNames = Enum.GetNames<ShaderStageKind>();
+
     public bool Revalidate(in ShaderStageResources stage)
     {
         if (stage.Program is null)
@@ -591,6 +596,7 @@ internal sealed partial class ShaderProgramCache
             return false;
         }
 
+        using var kept = HLE.GuestMemory.GuestReadContext.EnterKeptStage(StageNames[(int)stage.Program.Stage]);
         var started = MaterializationTally.StartTiming();
         bool? fast;
         try
@@ -635,6 +641,7 @@ internal sealed partial class ShaderProgramCache
             return Revalidate(stage) ? ResourceMaterializer.FastRevalidation.Current : ResourceMaterializer.FastRevalidation.Stale;
         }
 
+        using var kept = HLE.GuestMemory.GuestReadContext.EnterKeptStage(StageNames[(int)stage.Program.Stage]);
         var started = MaterializationTally.StartTiming();
         ResourceMaterializer.FastRevalidation fast;
         ResourceSnapshot? snapshot;
@@ -681,7 +688,7 @@ internal sealed partial class ShaderProgramCache
     private readonly bool _spirvDumpEnabled = string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_DUMP_SPIRV"), "1", StringComparison.Ordinal);
 
     private readonly GuestWordReader _readGuestWord;
-    private readonly GuestWordReadsPreparer _prepareGuestWordReads;
+    private readonly GuestWordReadsPreparer? _prepareGuestWordReads;
     private readonly GuestWordReader _readCleanGuestWord;
     private readonly ResidentGuestBytesReader _readResidentGuestBytes;
     private readonly ResidentGuestBytesReader? _prefetchResidentGuestBytes;
@@ -717,7 +724,7 @@ internal sealed partial class ShaderProgramCache
         _compiler = compiler;
         _host = host;
         _readGuestWord = ReadGuestWord;
-        _prepareGuestWordReads = PrepareGuestWordReads;
+        _prepareGuestWordReads = host.PreparesGuestWordReads ? PrepareGuestWordReads : null;
         _levelReader = host as MaterializationProgram.ILevelReader;
         _readCleanGuestWord = ReadCleanGuestWord;
         _readResidentGuestBytes = ReadResidentGuestBytes;
@@ -726,6 +733,7 @@ internal sealed partial class ShaderProgramCache
         _compareGuestWords = host.ComparesGuestWords ? CompareGuestWords : null;
         _readsSuperseded = host.ComparesGuestWords ? host.ConcurrentReadsSuperseded : null;
         _dataWritePending = host.DataWritePending;
+        _bindingWritePending = host.BindingWritePending;
         _functions = new ShaderFunctionCache(_readResidentGuestBytes);
     }
 
@@ -780,6 +788,7 @@ internal sealed partial class ShaderProgramCache
         !TracesLookups && _host.TryCompareGuestWords(addresses, lengths, recorded);
 
     private readonly Func<ulong, bool>? _dataWritePending;
+    private readonly Func<ulong, bool>? _bindingWritePending;
     private ResourceRuntimeInputs? _inputs;
     // The shader the reused inputs' image-candidate trace attributes candidates to.
     private ulong _materializingHash;
@@ -865,10 +874,27 @@ internal sealed partial class ShaderProgramCache
 
         if (recording is not null)
         {
-            _codeCaptures[key] = CaptureCode(source, recording);
+            var capture = CaptureCode(source, recording);
+            _codeCaptures[key] = capture;
+            if (source.Registered.Frontend is null)
+            {
+                ReleaseUnusedInstructions(program, capture);
+            }
         }
 
         return program;
+    }
+
+    // A program whose code is captured drops its instructions while nobody reads them (Gen5InstructionStore). One with shader
+    // calls keeps them: its link plans are kept by the instruction list (ShaderCallLibrary.SitePlans, ShaderCallLibraryMemo).
+    internal static void ReleaseUnusedInstructions(Gen5ShaderProgram program, ShaderCodeCapture code)
+    {
+        if (!program.Instructions.Any(static instruction => instruction.Opcode == "SSwappcB64"))
+        {
+            program.DecodeAgainWith(() => Gen5ShaderTranslator.TryDecodeProgram(code.CreateContext(), code.Address, out var again, out var error)
+                ? again.Instructions
+                : throw new InvalidOperationException($"The captured shader program cannot be decoded again: hash=0x{code.Hash:X16} error={error}."));
+        }
     }
 
     private ShaderCodeCapture CaptureCode(ShaderSource source, RecordingCpuMemory recording)
@@ -1029,10 +1055,11 @@ internal sealed partial class ShaderProgramCache
         Permutation,  // no permutation of this specialization yet: translation
         Recheck,      // the periodic identity recheck of a rebound program (ShaderPipelineCache.IdentityRecheckPeriod)
         RecordCounts, // device record counts that cannot be proven for the descriptors: replanned (CompleteProgram)
+        HeapRecords,  // the snapshot binds enough images for the plan to be made again with heap records (CompleteProgram)
         Count,
     }
 
-    internal static readonly string[] UnsharedRefusalNames = ["device_data", "linked", "traced", "not_fast", "failed", "permutation", "recheck", "record_counts"];
+    internal static readonly string[] UnsharedRefusalNames = ["device_data", "linked", "traced", "not_fast", "failed", "permutation", "recheck", "record_counts", "heap_records"];
 
     // This thread's runtime inputs for unshared lookups, with the cache whose readers they hold. A fast snapshot keeps the
     // inputs object and copies the draw values it was evaluated with (ResourceMaterializer.FastOrigin), as for _inputs.
@@ -1046,9 +1073,20 @@ internal sealed partial class ShaderProgramCache
     internal bool ReadsCallTables(ProgramSourceEntry entry) =>
         (entry.HasShaderCalls && _compiler.LinkedShaderCallsSupported) || entry.RuntimeCallRecords;
 
+    // Whether TryCompleteProgramUnshared can complete the entry's program at all, whatever the user data.
+    internal bool CompletesUnshared(ProgramSourceEntry entry) =>
+        !ReadsCallTables(entry) &&
+        (ResourceMaterializer.CanMaterializeFast(entry.Plan) || ResourceMaterializer.CanMaterializeUncached(entry.Plan));
+
+    // Whether a materialization of the plan binds enough named images for the program to be planned again with heap records.
+    private bool WantsHeapRecords(ProgramSourceEntry entry, ShaderResourcePlan plan, ResourceSnapshot snapshot) =>
+        HeapRecordTableImages > 0 && snapshot.Images.Length >= HeapRecordTableImages && _host.SupportsBindlessHeap &&
+        !plan.PreferredHeapRecords && !entry.HeapRecordReplanDeclined && NamedImages(plan, snapshot) >= HeapRecordTableImages;
+
     // CompleteProgram for a cached entry, off the shared tier: only where it reads nothing that tier owns and fills
-    // nothing in it, that is a fast plan with no shader calls, nothing traced, no replan pending and a permutation of
-    // the specialization already made. Anything else is refused (refusal), and the caller makes the lookup under the
+    // nothing in it, that is a plan its program materializes, with no shader calls, nothing traced, no replan pending and a
+    // permutation of the specialization already made. A plan that is not fast goes around the materialization cache, which
+    // is the shared tier's: a materialization of its own is what the cache compares its answers with. Anything else is refused (refusal), and the caller makes the lookup under the
     // shared tier, where CompleteProgram does all of it as before. The same inputs, readers, tally and permutation choice
     // as CompleteProgram; the inputs object is this thread's own instead of the shared one.
     internal bool TryCompleteProgramUnshared(ProgramSourceEntry entry, ShaderSource source, StageCompileOptions options, ref uint pushDataCursor,
@@ -1078,7 +1116,8 @@ internal sealed partial class ShaderProgramCache
         // One read of the plan: a concurrent heap-record replan replaces entry.Plan, and the permutation must come from
         // the plan that materialized this snapshot.
         var plan = entry.Plan;
-        if (!ResourceMaterializer.CanMaterializeFast(plan))
+        var fast = ResourceMaterializer.CanMaterializeFast(plan);
+        if (!fast && !ResourceMaterializer.CanMaterializeUncached(plan))
         {
             refusal = UnsharedRefusal.NotFast;
             return false;
@@ -1090,6 +1129,7 @@ internal sealed partial class ShaderProgramCache
             t_unsharedInputs = new ResourceRuntimeInputs
             {
                 ReadMemory = _readGuestWord,
+                PrepareWordReads = _prepareGuestWordReads,
                 ReadCleanMemory = _readCleanGuestWord,
                 TraceImageCandidate = null,
                 ReadResidentMemory = _prefetchResidentGuestBytes,
@@ -1125,8 +1165,23 @@ internal sealed partial class ShaderProgramCache
             _host.BeginGuestWordReads();
             try
             {
-                materialized = ResourceMaterializer.MaterializeFast(plan, inputs, ref snapshot, ref specialization, out _);
-                outcome = ResourceMaterializer.LastFastOutcome;
+                if (_bindingWritePending is not null) DeviceBindingPlan.LearnPending(plan, inputs, _bindingWritePending);
+                if (fast)
+                {
+                    materialized = ResourceMaterializer.MaterializeFast(plan, inputs, ref snapshot, ref specialization, out _);
+                    outcome = ResourceMaterializer.LastFastOutcome;
+                }
+                else
+                {
+                    materialized = ResourceMaterializer.MaterializeUnkept(plan, inputs, ref snapshot, ref specialization, out _);
+                    outcome = MaterializationTally.Outcome.Full;
+                }
+            }
+            catch (ResourcePlanException) when (!fast)
+            {
+                // The shared tier makes the lookup again and reports it as it always has.
+                materialized = false;
+                outcome = MaterializationTally.Outcome.Failed;
             }
             finally
             {
@@ -1138,6 +1193,12 @@ internal sealed partial class ShaderProgramCache
         if (!materialized)
         {
             refusal = UnsharedRefusal.Failed;
+            return false;
+        }
+
+        if (WantsHeapRecords(entry, plan, snapshot))
+        {
+            refusal = UnsharedRefusal.HeapRecords;
             return false;
         }
 
@@ -1532,6 +1593,7 @@ internal sealed partial class ShaderProgramCache
                 _host.BeginGuestWordReads();
                 try
                 {
+                    if (_bindingWritePending is not null) DeviceBindingPlan.LearnPending(materializedPlan, inputs, _bindingWritePending);
                     if (captureIndirectImageFailure is null && ResourceMaterializer.CanMaterializeFast(materializedPlan))
                     {
                         materialized = ResourceMaterializer.MaterializeFast(materializedPlan, inputs, ref snapshot, ref specialization, out materializationFailure);
@@ -1586,10 +1648,7 @@ internal sealed partial class ShaderProgramCache
                             captureIndirectImageFailure);
                     }
 
-                    if (materialized && HeapRecordTableImages > 0 && snapshot.Images.Length >= HeapRecordTableImages &&
-                        _host.SupportsBindlessHeap &&
-                        !entry.Plan.PreferredHeapRecords && !entry.HeapRecordReplanDeclined &&
-                        NamedImages(entry.Plan, snapshot) >= HeapRecordTableImages &&
+                    if (materialized && WantsHeapRecords(entry, entry.Plan, snapshot) &&
                         PreferHeapRecords(source, options, entry, $"its image tables bind {snapshot.Images.Length} images at every use"))
                     {
                         Interlocked.Increment(ref HeapRecordTableReplans);
@@ -1869,7 +1928,7 @@ internal sealed partial class ShaderProgramCache
                 // Layout, translation and module of a new permutation: the guest clock stands still while the stream waits.
                 using var clockHold = GuestClockHold.Scope.Begin();
                 permutation = MakePermutation(source, options, entry, materializedPlan, specialization, pushDataCursor, key, sourceWasCached,
-                    snapshot, deferTranslation: hasShaderCalls && deferLinking);
+                    snapshot, deferTranslation: hasShaderCalls && deferLinking, mayReplan: canRetryReplan);
             }
             catch (ShaderProgramPendingException) when (entry.RuntimeCallRecords)
             {
@@ -1930,8 +1989,13 @@ internal sealed partial class ShaderProgramCache
     // program with shader calls leaves the program pending until its worker is done.
     private ProgramPermutation? MakePermutation(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry,
         ShaderResourcePlan materializedPlan, ResourceSpecialization specialization, uint pushDataCursor, ProgramKey? key, bool sourceWasCached,
-        ResourceSnapshot snapshot, bool deferTranslation)
+        ResourceSnapshot snapshot, bool deferTranslation, bool mayReplan)
     {
+        if (ShaderPipelineCache.t_resolveWork == ShaderPipelineCache.ResolveWork.None)
+        {
+            ShaderPipelineCache.t_resolveWork = ShaderPipelineCache.ResolveWork.Permutation;
+        }
+
         lock (_gate)
         {
             // The specialization belongs to the snapshot's plan. Rematerialize it before compiling against the new plan.
@@ -1943,6 +2007,12 @@ internal sealed partial class ShaderProgramCache
             if (FindPermutation(entry, materializedPlan, specialization, pushDataCursor, snapshot) is { } found)
             {
                 return found;
+            }
+
+            // The caller materializes again with the new plan.
+            if (mayReplan && ReadBufferFlags(source, options.Detached(), entry, specialization))
+            {
+                return null;
             }
 
             var programKey = key ?? KeyFor(source, options);
@@ -2261,7 +2331,9 @@ internal sealed partial class ShaderProgramCache
                     imageNormalizationVersion: frontend?.ImageNormalizationVersion,
                     runtimeImageSwizzles: RuntimeImageSwizzles(_host),
                     preferHeapRecords: heapRecords));
-                linked.Graph.ReleasePlanningTables();
+                // Whoever asked for the plan here writes evidence of a library that cannot be linked, and reads every binding.
+                if (beforeTracking is null) linked.ReleasePlanningTables();
+                else linked.Graph.ReleasePlanningTables();
                 return linked;
             }
 
@@ -2748,7 +2820,7 @@ internal sealed partial class ShaderProgramCache
             preferHeapRecords: preferHeapRecords));
         // An image table too large to enumerate is replanned with heap records (see PreferHeapRecords) before it reads as null.
         plan.ReplanOversizedImageTables = _host.SupportsBindlessHeap;
-        plan.Graph.ReleasePlanningTables();
+        plan.ReleasePlanningTables();
         return plan;
     }
 
@@ -2779,7 +2851,7 @@ internal sealed partial class ShaderProgramCache
     // instead of table candidates. Only a program that gains a heap record changes; the permutations compiled from the old
     // plan belong to a layout no draw can use again. Returns whether the plan was replaced, by this thread or another.
     private bool PreferHeapRecords(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry,
-        string reason = "its image table selects more images than a draw can bind")
+        string? reason = "its image table selects more images than a draw can bind")
     {
         if (!_host.SupportsBindlessHeap)
         {
@@ -2817,13 +2889,67 @@ internal sealed partial class ShaderProgramCache
                 return false;
             }
 
-            Console.Error.WriteLine(
-                $"[GPU][INFO] Shader reads its image descriptors from the bindless heap at run time: stage={source.Label} hash=0x{source.Hash:X16} " +
-                $"shader=0x{source.Address:X16} ({reason}).");
+            // No reason: a prediction, not a draw's or dispatch's program (TryPredictSpecialization).
+            if (reason is not null)
+            {
+                Console.Error.WriteLine(
+                    $"[GPU][INFO] Shader reads its image descriptors from the bindless heap at run time: stage={source.Label} hash=0x{source.Hash:X16} " +
+                    $"shader=0x{source.Address:X16} ({reason}).");
+            }
+
             entry.Plan = plan;
             entry.ClearPermutations();
             return true;
         }
+    }
+
+    // So many patterns of a program's flags are compiled each for itself, before it reads them.
+    internal const int BufferFlagPatterns = 2;
+
+    // The programs this session found to need it; an earlier session's are in the prewarm list.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Hash, uint CodeSize, ulong ContinuationAddressOffset), byte> _bufferFlagPrograms = new();
+    private static long _bufferFlagReplans;
+
+    internal static long BufferFlagReplans => Interlocked.Read(ref _bufferFlagReplans);
+
+    private bool ReadsBufferFlags(ShaderSource source) =>
+        source.Stage == ShaderStage.Compute && PortableBufferWord.RuntimeFlagsEnabled &&
+        (_bufferFlagPrograms.ContainsKey((source.Hash, source.CodeSize, source.ContinuationAddressOffset)) ||
+         _host.ShaderPrewarm?.ReadsBufferFlags(source.Hash, source.CodeSize, source.ContinuationAddressOffset) == true);
+
+    // A compute program a title runs over buffers of every layout it has (one skins meshes from up to eight streams, each
+    // swizzled or not, with or without the thread id) was compiled again for each pattern of their flags: 87 modules of one
+    // program, 534 of 48, each a wait the first time a mesh needs it. From the third pattern on the program reads the flags
+    // from its shader data, as it does the strides. Plans it again so; whether the plan was replaced. Called under _gate.
+    private bool ReadBufferFlags(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry, ResourceSpecialization specialization)
+    {
+        if (!PortableBufferWord.RuntimeFlagsEnabled || source.Stage != ShaderStage.Compute || entry.Plan.RuntimeBufferFlags || entry.HasShaderCalls ||
+            entry.RuntimeCallRecords ||
+            entry.PermutationArray.Count(known => known.Specialization.DiffersOnlyInBufferPlacement(specialization)) < BufferFlagPatterns)
+        {
+            return false;
+        }
+
+        ShaderResourcePlan plan;
+        try
+        {
+            plan = ExtractPlan(source, options, entry.Program, fetch: null, entry.Plan.PreferredHeapRecords, dumpPlanning: false);
+        }
+        catch (ResourcePlanException)
+        {
+            return false;
+        }
+
+        plan.RuntimeBufferFlags = true;
+        plan.NullIncompatibleImageCandidates = entry.Plan.NullIncompatibleImageCandidates;
+        _bufferFlagPrograms.TryAdd((source.Hash, source.CodeSize, source.ContinuationAddressOffset), 0);
+        Interlocked.Increment(ref _bufferFlagReplans);
+        Console.Error.WriteLine(
+            $"[GPU][INFO] Shader reads at run time how its buffers place their records: stage={source.Label} hash=0x{source.Hash:X16} " +
+            $"shader=0x{source.Address:X16} buffers={plan.Info.Buffers.Count}.");
+        entry.Plan = plan;
+        entry.ClearPermutations();
+        return true;
     }
 
     private static void AddTessellationState(Gen5TessellationLaunch? tessellation, List<uint> state)
@@ -2849,7 +2975,29 @@ internal sealed partial class ShaderProgramCache
             ? prewarm.Prepared.Take(KeyFor(source, options), source.UserDataBase, preferHeapRecords)
             : null;
 
+    // Programs decoded and planned, and how long that took on the threads that needed them (programs_planned=n/ms).
+    private static readonly ThreadCounter _plannedPrograms = new();
+    private static readonly ThreadCounter _planningTicks = new();
+
+    internal static string TakePlanningReport() => string.Create(System.Globalization.CultureInfo.InvariantCulture,
+        $"programs_planned={_plannedPrograms.Take()}/{_planningTicks.Take() * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1}");
+
     private ProgramSourceEntry CreateEntry(ShaderSource source, StageCompileOptions options)
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        ShaderPipelineCache.t_resolveWork = ShaderPipelineCache.ResolveWork.Program;
+        try
+        {
+            return PlanEntry(source, options);
+        }
+        finally
+        {
+            _plannedPrograms.Increment();
+            _planningTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - started);
+        }
+    }
+
+    private ProgramSourceEntry PlanEntry(ShaderSource source, StageCompileOptions options)
     {
         using var planningScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPlanning);
         var program = Decode(source);
@@ -2908,6 +3056,7 @@ internal sealed partial class ShaderProgramCache
             throw new ShaderProgramRejectedException($"The shader resource plan is invalid: stage={source.Label} hash=0x{source.Hash:X16} shader=0x{source.Address:X16} error={exception.Message}.");
         }
 
+        plan.RuntimeBufferFlags = ReadsBufferFlags(source);
         if (plan.NullBindlessDescriptorPcs.Count != 0)
         {
             Console.Error.WriteLine(
@@ -3266,6 +3415,25 @@ internal sealed partial class ShaderProgramCache
         plan.Memory.Entries.All(static memory => memory.Access is MemoryAccess.None or MemoryAccess.Read ||
             memory.Kind is MemoryResourceKind.LocalDataShare or MemoryResourceKind.Scratch) &&
         !plan.Graph.Program.Instructions.Any(static instruction => instruction.Control is SharpEmu.ShaderCompiler.ShaderCallFaultControl);
+
+    // ShaderProgramInfo.FixedStores, for a permutation whose buffers are the plan's, one for one.
+    internal static FixedBufferStores.Run[]?[]? FindFixedStores(ShaderResourcePlan plan, ShaderResourceInfo permutation)
+    {
+        if (permutation.Buffers.Count != plan.Info.Buffers.Count)
+        {
+            return null;
+        }
+
+        for (var index = 0; index < permutation.Buffers.Count; index++)
+        {
+            if (permutation.Buffers[index].Source != plan.Info.Buffers[index].Source)
+            {
+                return null;
+            }
+        }
+
+        return FixedBufferStores.Find(plan);
+    }
 
     // Table blocks are for graphics stages: compute programs that read their buffers through them gave wrong results
     // or stalled, so compute programs keep descriptor buffer bindings.
@@ -3975,16 +4143,43 @@ internal sealed partial class ShaderProgramCache
     /// The specialization the record's plan has before any draw binds its resources: what a
     /// precompile of a program the game has not used yet compiles against.
     /// </summary>
-    internal static bool TryPredictSpecialization(ShaderCorpusRecord record, out ResourceSpecialization? specialization, out string error)
+    internal static bool TryPredictSpecialization(ShaderCorpusRecord record, out ResourceSpecialization? specialization, out string error) =>
+        TryPredictSpecialization(record, out specialization, out _, out error);
+
+    /// <summary>As above, with the options the plan was made under, which a compute record keeps beside its specialization
+    /// (ComputePrewarmRecord): a prewarm that plans the program without them translates another one.</summary>
+    internal static bool TryPredictSpecialization(ShaderCorpusRecord record, out ResourceSpecialization? specialization,
+        out (bool DeviceRecordCounts, bool PreferHeapRecords) planned, out string error)
     {
         specialization = null;
-        if (!TryPlan(record, out var plan, out error))
+        planned = default;
+        // A graphics record has no place for the heap plan, so its program is predicted under the plan it is translated with.
+        if (!TryPlan(record, out var plan, out error, asDispatched: record.Stage == ShaderStage.Compute))
         {
             return false;
         }
 
         // The plan's image binding policy (StableImageBindings): ApplyTo refuses a specialization of the other one.
-        specialization = ResourceSpecialization.Default(plan!.Info, plan.StableImageBindings);
+        specialization = ResourceSpecialization.Predict(plan!);
+        planned = (plan!.DeviceRecordCounts is not null, plan.PreferredHeapRecords);
+        return true;
+    }
+
+    /// <summary>
+    /// The record as a run would plan it after a wait for one of its buffer words (DeviceBindingPlan), with what was learned in
+    /// <paramref name="words"/>; null words when the program has none to learn.
+    /// </summary>
+    internal static bool TryLearnBindings(ShaderCorpusRecord record, out ShaderCorpusRecord learned, out string? words, out string error)
+    {
+        learned = record;
+        words = null;
+        if (!TryPlan(record, out var plan, out error)) return false;
+        if (plan!.DeviceBindingCandidates is not { } candidates) return true;
+        DeviceDataLoads.Learn(plan.Hash, [.. candidates.Words.SelectMany(static word => word.MemoryIndices)]);
+        if (!TryPlan(record, out var replanned, out error)) return false;
+        learned = record with { Specialization = ResourceSpecialization.Default(replanned!.Info, replanned.StableImageBindings) };
+        words = $"{string.Join(" ", candidates.Words.Select(static word => $"+0x{word.Offset:X}"))}: {replanned.DeviceBindings?.Count ?? 0} accesses left to the shader, " +
+            $"{plan.TableReads.Count} -> {replanned.TableReads.Count} words with the host, {replanned.DeviceBindingCandidates?.Words.Count ?? 0} still to learn";
         return true;
     }
 
@@ -3995,7 +4190,8 @@ internal sealed partial class ShaderProgramCache
         return info is not null;
     }
 
-    private static bool TryPlan(ShaderCorpusRecord record, out ShaderResourcePlan? plan, out string error)
+    // asDispatched: the plan the program's first dispatch ends with, where the program alone decides that it is planned again.
+    private static bool TryPlan(ShaderCorpusRecord record, out ShaderResourcePlan? plan, out string error, bool asDispatched = false)
     {
         plan = null;
         error = string.Empty;
@@ -4010,7 +4206,18 @@ internal sealed partial class ShaderProgramCache
             }
 
             var cache = new ShaderProgramCache(record.Code.CreateContext(), null!, new CorpusReplayHost(record.Host));
-            plan = cache.CreateEntry(record.CreateSource(), options).Plan;
+            var source = record.CreateSource();
+            var entry = cache.CreateEntry(source, options);
+            // Every use of a program binds its own images and what its tables select besides, so one that has enough of its own
+            // reaches HeapRecordTableImages at its first. A table that selects few would keep the program below it; which it
+            // selects is not known here, and a table is there because it selects many.
+            if (asDispatched && cache.HeapRecordTableImages > 0 && !entry.Plan.PreferredHeapRecords &&
+                (entry.Plan.IndirectImages.Count != 0 || entry.Plan.Info.Images.Count >= cache.HeapRecordTableImages))
+            {
+                _ = cache.PreferHeapRecords(source, options, entry, reason: null);
+            }
+
+            plan = entry.Plan;
             return true;
         }
         catch (Exception exception) when (exception is ShaderProgramRejectedException or GpuFatal.AbandonedWorkException or
@@ -4116,6 +4323,11 @@ internal sealed partial class ShaderProgramCache
                     throw new InvalidOperationException("The linked prewarm binding policy differs from the host.");
                 program = linked.Link(program);
             }
+            else if (frontend is null)
+            {
+                ReleaseUnusedInstructions(program, code);
+            }
+
             if (program.Instructions.Any(instruction => instruction.Opcode == "SSwappcB64"))
                 throw new InvalidOperationException("The prewarm program has unresolved shader calls.");
             var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, record.Hash, record.UserDataBase, record.UserDataCount,
@@ -4192,7 +4404,13 @@ internal sealed partial class ShaderProgramCache
         frontend = null;
         if (code.FrontendDomain == 0)
         {
-            return Gen5ShaderTranslator.TryDecodeProgram(code.CreateContext(), code.Address, out program, out error);
+            if (!Gen5ShaderTranslator.TryDecodeProgram(code.CreateContext(), code.Address, out program, out error))
+            {
+                return false;
+            }
+
+            ReleaseUnusedInstructions(program, code);
+            return true;
         }
 
         frontend = frontendOf?.Invoke(code.FrontendDomain);
@@ -4548,6 +4766,7 @@ internal sealed partial class ShaderProgramCache
             DeviceAddressHandleCount = entry.Plan.DeviceAddressRanges.Count,
             DeviceWritesOnlyThroughTables = DeviceWritesOnlyThroughTables(entry.Plan),
             StoresNoGuestMemory = StoresNoGuestMemory(entry.Plan),
+            FixedStores = FindFixedStores(entry.Plan, info),
             ConstantStoreValue = FindConstantStoreValue(entry.Program),
             HasBitwiseExclusiveOr = entry.HasBitwiseExclusiveOr,
             ConstantFill = entry.ConstantFill,

@@ -18,7 +18,7 @@ namespace SharpEmu.Libs.Tests.Gpu.Rendering;
 // race those stores: Demon's Souls' character-creation face bake samples the face and stores the
 // blended layer back, draw after draw, and lost most layers while they shared one pass.
 [Collection(SchedulingStateCollection.Name)]
-public sealed class RenderExecutorFragmentImageReadTests : IDisposable
+public sealed partial class RenderExecutorFragmentImageReadTests : IDisposable
 {
     private const ulong FaceAddress = 0x1_7000_0000;
     private const ulong OtherAddress = 0x1_7800_0000;

@@ -20,16 +20,23 @@ public sealed partial class ScalarValueGraph
     private readonly record struct InternedValue(ScalarValue Value, ulong Payload, ulong Identity, int Next);
 
     // What building the graph and planning from it use; ReleasePlanningTables frees them.
-    private sealed class PlanningTables
+    private sealed class PlanningTables(IrControlFlowGraph controlFlow)
     {
+        public readonly IrControlFlowGraph ControlFlow = controlFlow;
         public readonly Dictionary<int, int> Interned = [];
         public readonly List<InternedValue> InternedValues = [];
         public readonly List<ScalarValue> Values = [];
         public readonly Dictionary<ScalarValue, (uint Pc, string Opcode)> UndefinedOrigins = [];
         public readonly Dictionary<ScalarValue, uint> BitScanInstructions = [];
+        // As the program computes them; the plan keeps bindings of its own, rewritten to the flattened reads.
+        public MemoryAccessBinding?[] Accesses = [];
+        public readonly Dictionary<uint, ScalarValue> BranchConditions = [];
+        public readonly Dictionary<uint, (ScalarValue Low, ScalarValue High)> CallRecordArguments = [];
+        public readonly Dictionary<uint, ScalarValue> ConditionalMaskResults = [];
+        public readonly Dictionary<uint, ScalarValue[]> UnsignedMedianSources = [];
     }
 
-    private PlanningTables? _planning = new();
+    private PlanningTables? _planning;
     private ScalarValue[] _userDataLoads = [];
     private int _releasedValueCount;
 
@@ -41,7 +48,7 @@ public sealed partial class ScalarValueGraph
     {
         Program = program;
         WaveSize = waveSize;
-        ControlFlow = controlFlow;
+        _planning = new PlanningTables(controlFlow);
         Memory = memory;
         UserDataBase = userDataBase;
         UserDataCount = userDataCount;
@@ -69,7 +76,8 @@ public sealed partial class ScalarValueGraph
         register >= CallArgumentRegisterBase && register - CallArgumentRegisterBase < CallArgumentRegisters;
 
     public Gen5ShaderProgram Program { get; }
-    public IrControlFlowGraph ControlFlow { get; }
+    /// <summary>The program's blocks, while the planning tables are held.</summary>
+    public IrControlFlowGraph ControlFlow => Planning.ControlFlow;
     public MemoryAccessTable Memory { get; }
     public uint UserDataBase { get; }
     public uint UserDataCount { get; }
@@ -78,8 +86,11 @@ public sealed partial class ScalarValueGraph
     // A wave32 lane mask fills one SGPR; wave64 fills an aligned pair.
     public uint WaveSize { get; }
 
-    // Index-aligned with Memory.Entries; null when the access has no descriptor value.
-    public MemoryAccessBinding?[] Accesses { get; private set; } = [];
+    /// <summary>
+    /// Index-aligned with Memory.Entries; null when the access has no descriptor value. Held while the planning tables are:
+    /// afterwards <see cref="ShaderResourcePlan.RuntimeAccess"/> has what is still read of the plan's own bindings.
+    /// </summary>
+    public MemoryAccessBinding?[] Accesses { get => Planning.Accesses; private set => Planning.Accesses = value; }
 
     /// <summary>Every value of the graph, while its planning tables are held.</summary>
     public IReadOnlyList<ScalarValue> Values => Planning.Values;
@@ -99,9 +110,11 @@ public sealed partial class ScalarValueGraph
         value.Operands.Length >= 2 && value.Operands[0].Operands.Length >= 2 && value.Operands[0].Operands[0].Kind == ScalarValueKind.UserData;
 
     /// <summary>
-    /// Frees the intern table, the list of all values and the origins of undefined values and bit scans, once the plan
-    /// made from the graph is finished. A title keeps the plan of every program it has used, and the values a plan goes on
-    /// with are reachable from the plan itself. No value can be added to the graph afterwards: that throws.
+    /// Frees the intern table, the list of all values, the origins of undefined values and bit scans, the bindings the
+    /// graph found, the values kept by instruction (branch conditions, masks, medians, call arguments), the control flow and
+    /// the phis resolved so far, once the plan made from the graph is finished. A title keeps the plan of every program it
+    /// has used, and the values a plan goes on with are reachable from the plan itself: 25 minutes into a large game the rest
+    /// held 508 of the heap's 3,464 MB and 11 of its 47 million objects. No value can be added to the graph afterwards, and none of these read: that throws.
     /// </summary>
     public void ReleasePlanningTables()
     {
@@ -109,15 +122,17 @@ public sealed partial class ScalarValueGraph
         _userDataLoads = CollectUserDataLoads(planning);
         _releasedValueCount = planning.Values.Count;
         _planning = null;
+        // Its keys hold every phi planning met, with all they are made of; the few an evaluation asks for come back.
+        _invariantPhis = new();
     }
 
-    internal Dictionary<uint, ScalarValue> BranchConditions { get; } = [];
+    internal Dictionary<uint, ScalarValue> BranchConditions => Planning.BranchConditions;
 
     // The argument pair each call entry with a run-time argument keeps (ShaderCallEntryControl.RuntimeArgument), by the
     // entry's pc.
-    internal Dictionary<uint, (ScalarValue Low, ScalarValue High)> CallRecordArguments { get; } = [];
-    internal Dictionary<uint, ScalarValue> ConditionalMaskResults { get; } = [];
-    internal Dictionary<uint, ScalarValue[]> UnsignedMedianSources { get; } = [];
+    internal Dictionary<uint, (ScalarValue Low, ScalarValue High)> CallRecordArguments => Planning.CallRecordArguments;
+    internal Dictionary<uint, ScalarValue> ConditionalMaskResults => Planning.ConditionalMaskResults;
+    internal Dictionary<uint, ScalarValue[]> UnsignedMedianSources => Planning.UnsignedMedianSources;
 
     public bool Equivalent(ScalarValue left, ScalarValue right) => ScalarValueEquivalence.Equivalent(Memory, left, right);
 
@@ -126,7 +141,7 @@ public sealed partial class ScalarValueGraph
 
     // The graph is complete once built, so a phi's invariant value never changes; the
     // resource evaluator asks for it on every draw.
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<ScalarValue, ScalarValue?> _invariantPhis = new();
+    private volatile System.Collections.Concurrent.ConcurrentDictionary<ScalarValue, ScalarValue?> _invariantPhis = new();
 
     public ScalarValue? ResolveInvariantPhi(ScalarValue value) =>
         value.Kind != ScalarValueKind.Phi

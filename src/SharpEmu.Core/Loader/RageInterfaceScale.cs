@@ -199,7 +199,7 @@ internal static class RageInterfaceScale
     }
 
     // The address a 32-bit displacement at the end of an instruction reaches.
-    private static ulong? Target(IReadOnlyList<EngineResolution.Segment> segments, ulong displacement) =>
+    internal static ulong? Target(IReadOnlyList<EngineResolution.Segment> segments, ulong displacement) =>
         Read(segments, displacement, 4) is { } bytes
             ? displacement + 4 + (ulong)(long)BinaryPrimitives.ReadInt32LittleEndian(bytes)
             : null;
@@ -243,7 +243,7 @@ internal static class RageInterfaceScale
         return found;
     }
 
-    private static byte[]? Read(IReadOnlyList<EngineResolution.Segment> segments, ulong address, int length)
+    internal static byte[]? Read(IReadOnlyList<EngineResolution.Segment> segments, ulong address, int length)
     {
         foreach (var segment in segments)
         {

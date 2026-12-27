@@ -88,8 +88,13 @@ public static partial class AmprExports
         TraceAmprRead(ctx, commandBuffer, command.FileId, command.Destination, command.Size,
             read.Offset, read.Copied, read.Path, read.Result, ticks);
         if (read.Result == 0)
+            TraceMovieRead(ctx, read.Path, read.Offset, read.Copied, command.Destination, read.Started);
+        if (read.Result == 0)
             PakDirectoryTracker.OnReadCompleted(ctx, command.FileId, command.Destination, read.Offset, read.Copied);
     }
+
+    private static void TraceMovieRead(CpuContext ctx, string? path, ulong offset, ulong bytes, ulong destination, long started) =>
+        Media.MoviePlaybackTrace.Shared?.Read("apr", path, offset, bytes, destination, _executingSubmitted, started, ctx.Memory.TryRead);
 
     private sealed class ReadPiece(PendingRead record, CachedHostFile? file, ulong offset, int size, bool last)
     {

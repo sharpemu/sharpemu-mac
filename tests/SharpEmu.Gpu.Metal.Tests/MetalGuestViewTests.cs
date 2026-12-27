@@ -360,6 +360,37 @@ public sealed unsafe partial class MetalGuestViewTests(ITestOutputHelper output)
         Assert.Equal(1L, memory.GuestViewCounts.Released);
     }
 
+    // The host unmaps of a streamed range follow while the GPU worker runs on: a bind behind the notice of the unmap and
+    // ahead of the unmap itself makes a view over the old pages. The mapping that follows has to drop it.
+    [Fact]
+    public void AViewMadeBetweenTheNoticeOfAnUnmapAndTheUnmapGoesWhenTheRangeIsMappedAgain()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var backing = new ShmScatteredBacking(BackingBytes, ViewBytes);
+        backing.FillAliasPattern(0x9E3779B1u);
+        using var harness = new MetalTransferHarness(Device.Value);
+        using var memory = Memory(backing);
+        const ulong size = 2 * Mib;
+        var piece = backing.Base + ShmScatteredBacking.Piece;
+
+        memory.BeginSubmission(1, 0);
+        memory.OnGuestUnmap(piece, ShmScatteredBacking.Piece);
+        Assert.True(memory.TryResolveGuestView(backing.Base, size, out var early), $"Guest-view counters: {memory.GuestViewCounts}");
+        backing.Remap(1, BackingBytes - ShmScatteredBacking.Piece);
+        memory.OnGuestMapped(piece, ShmScatteredBacking.Piece);
+        Assert.Equal(1L, memory.GuestViewCounts.Invalidated);
+
+        Assert.True(memory.TryResolveGuestView(backing.Base, size, out var behind), $"Guest-view counters: {memory.GuestViewCounts}");
+        Assert.NotEqual(early.Buffer, behind.Buffer);
+        var expected = new byte[size];
+        Assert.True(backing.TryRead(backing.Base, expected));
+        Assert.Equal(expected, CopyOut(harness, behind.Buffer, behind.Offset, size));
+    }
+
     // The staged-range cache holds at most its budget, which is a quarter of what it was.
     [Fact]
     public void TheStagedRangeCacheStaysWithinItsBudget()

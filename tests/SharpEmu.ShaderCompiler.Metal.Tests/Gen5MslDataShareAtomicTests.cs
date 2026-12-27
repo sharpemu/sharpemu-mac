@@ -286,6 +286,57 @@ public sealed class Gen5MslDataShareAtomicTests(ITestOutputHelper output)
         Assert.Equal(expected, BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(0)));
     }
 
+    // Every lane stores a byte or a short three bytes after its neighbour's, so lanes share dwords, shorts start at odd
+    // bytes and one in four lies across two dwords. Stored whole, they leave what merging each into its dword leaves.
+    [Theory]
+    [InlineData("DsWriteB8", 0x1Eu, 1)]
+    [InlineData("DsWriteB16", 0x1Fu, 2)]
+    public void SubwordWritesOfNeighbouringLanesKeepEachOthersBytes(string name, uint opcode, int bytes)
+    {
+        const int lanes = 32;
+        const uint seed = 0xEEDDCCBB;
+        var fixture = new Gen5ComputeFixture($"ds-neighbours-{name}",
+        [
+            0x34020081,                           // v_lshlrev_b32 v1, 1, v0
+            0x4A020300,                           // v_add_nc_u32 v1, v0, v1: lane * 3
+            0x34080082,                           // v_lshlrev_b32 v4, 2, v0
+            MovLiteral(2), seed,                  // v_mov_b32 v2, seed
+            DsWord0(0x0D), DsWord1(4, 2, 0, 0),   // ds_write_b32 v4, v2
+            0x4A0A00FF, 0xC3A51280,               // v_add_nc_u32 v5, 0xC3A51280, v0
+            0xBF8A0000,                           // s_barrier
+            DsWord0(opcode), DsWord1(1, 5, 0, 0), // the write under test
+            0xBF8A0000,                           // s_barrier
+            DsWord0(0x36), DsWord1(4, 0, 0, 3),   // ds_read_b32 v3, v4
+            0xE0701000, 0x80020304,               // buffer_store_dword v3, v4, s[8:11], 0 offen
+            DsWord0(bytes == 1 ? 0x3Au : 0x3Cu), DsWord1(1, 0, 0, 3), // ds_read_u8 or ds_read_u16 v3, v1
+            0xE0701000 | (lanes * 4), 0x80020304, // buffer_store_dword v3, v4, s[8:11], 0 offen offset:128
+            0xBF810000,                           // s_endpgm
+        ], 8, lanes * 8);
+        var whole = Gen5ComputeFixtures.CompileRequestOrThrow(fixture);
+        var merged = Gen5ComputeFixtures.CompileRequestOrThrow(fixture, options: new Gen5MslCodegenOptions { NativeSubwordLds = false });
+        Assert.DoesNotContain("atomic_compare_exchange_weak_explicit(t", whole.Source, StringComparison.Ordinal);
+        Assert.Contains("atomic_compare_exchange_weak_explicit(t", merged.Source, StringComparison.Ordinal);
+        if (!RequireDevice()) return;
+
+        var expected = new byte[lanes * 8];
+        for (var lane = 0; lane < lanes; lane++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(expected.AsSpan(lane * 4), seed);
+        }
+
+        for (var lane = 0; lane < lanes; lane++)
+        {
+            for (var at = 0; at < bytes; at++)
+            {
+                expected[(lane * 3) + at] = (byte)((0x1280 + lane) >> (8 * at));
+                expected[(lanes * 4) + (lane * 4) + at] = expected[(lane * 3) + at];
+            }
+        }
+
+        Assert.Equal(expected, Execute(fixture, merged, lanes * 8, lanes));
+        Assert.Equal(expected, Execute(fixture, whole, lanes * 8, lanes));
+    }
+
     [Theory]
     // The seeded word is 0x3412FF81; VDST starts as the sentinel 0xA5A5A5A5.
     [InlineData("DsReadU8", 0x3Au, 0u, 0x00000081u)]
@@ -462,12 +513,12 @@ public sealed class Gen5MslDataShareAtomicTests(ITestOutputHelper output)
             0xBF810000,                              // s_endpgm
         ], 8, 16);
 
-    private static byte[] Execute(Gen5ComputeFixture fixture, Gen5MslShader shader, int bytes)
+    private static byte[] Execute(Gen5ComputeFixture fixture, Gen5MslShader shader, int bytes, uint threads = 1)
     {
         Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var compileError),
             $"[{fixture.Name}] {compileError}\n{shader.Source}");
         Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, new byte[bytes],
-            new byte[PushData.ByteSize], shader.ArgumentLayout!, 1, out var result, out var runError),
+            new byte[PushData.ByteSize], shader.ArgumentLayout!, threads, out var result, out var runError),
             $"[{fixture.Name}] {runError}");
         return result;
     }

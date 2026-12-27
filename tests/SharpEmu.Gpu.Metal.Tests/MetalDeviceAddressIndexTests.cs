@@ -49,6 +49,25 @@ public sealed class MetalDeviceAddressIndexTests
         }
     }
 
+    // The table keeps the words of its last index for the next one, of the same length nearly always.
+    [Fact]
+    public void AnIndexWrittenOverAnEarlierOneIsTheOneBuiltAnew()
+    {
+        const ulong span = 60_000_000UL;
+        uint[] held = [];
+        for (var round = 0; round < 4; round++)
+        {
+            // The first and last page stay, so the length does.
+            var entries = Table(new Random(round), 3000 + (round * 500), span).Prepend((0UL, 1UL, 0UL)).Append((span, 1UL, 0UL)).ToArray();
+            var words = MetalDeviceAddressIndex.Build(entries, MetalDeviceAddressIndex.MaxGranules, held);
+            Assert.Equal(MetalDeviceAddressIndex.Build(entries), words);
+            Assert.Equal(round != 0, ReferenceEquals(held, words));
+            held = words;
+        }
+
+        Assert.Empty(MetalDeviceAddressIndex.Build([], MetalDeviceAddressIndex.MaxGranules, held));
+    }
+
     // SHARPEMU_METAL_V2_DA_INDEX_GRANULES: a finer index names the same entry for every page and leaves less to search.
     [Theory]
     [InlineData(1 << 16)]

@@ -319,7 +319,7 @@ internal sealed partial class RenderRecorder
     }
 
     // Whether the stage samples, loads or atomically updates an image the deferred stores may have written.
-    private bool ReadsFragmentWrites(in ShaderStageResources stage)
+    private bool ReadsFragmentWrites(in ShaderStageResources stage, bool count = true)
     {
         if (stage.Program is not { } program || program.Images.Length == 0)
         {
@@ -359,7 +359,11 @@ internal sealed partial class RenderRecorder
                 if (start < readEnd && readStart < stop && ownPixel is not null && ownPixel == readLayout)
                 {
                     // Ordered per pixel by the host: only this fragment's pixel stored these bytes.
-                    _ownPixelReads.Increment();
+                    if (count)
+                    {
+                        _ownPixelReads.Increment();
+                    }
+
                     continue;
                 }
 

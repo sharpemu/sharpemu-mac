@@ -32,6 +32,7 @@ internal sealed partial class MetalRenderHost
     {
         LiveSwitches.EncoderBarrier.Subscribe(this, static (host, value) => host.EncoderOrdering = (EncoderOrderingMode)value);
         LiveSwitches.CommitWhenGpuDry.Subscribe(this, static (host, value) => host.CommitWhenGpuDry = value != 0);
+        LiveSwitches.CommitWantedWhenGpuDry.Subscribe(this, static (host, value) => host.CommitWantedWhenGpuDry = value);
         LiveSwitches.GpuDryMinCommands.Subscribe(this, static (host, value) => host.GpuDryMinCommands = value);
         LiveSwitches.GpuDryMinMicroseconds.Subscribe(this, static (host, value) => host.GpuDryMinTicks = GpuDryTicks(value));
         if (LiveAb.Enabled)

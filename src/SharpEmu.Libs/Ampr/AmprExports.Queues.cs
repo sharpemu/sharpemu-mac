@@ -6,6 +6,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Text;
 using System.Threading;
 
 namespace SharpEmu.Libs.Ampr;
@@ -37,11 +38,12 @@ public static partial class AmprExports
         uint priority,
         Action<CpuContext, int, uint>? onQueuedCompletion,
         out AmprSubmission? submission,
-        ulong completionResult = 0)
+        ulong completionResult = 0,
+        ulong? recordBytes = null)
     {
         submission = null;
         var started = _traceAmpr ? Stopwatch.GetTimestamp() : 0;
-        var status = TryCaptureCommands(ctx, commandBuffer, out var captured);
+        var status = TryCaptureCommands(ctx, commandBuffer, out var captured, recordBytes);
         if (status != (int)OrbisGen2Result.ORBIS_GEN2_OK)
         {
             return status;
@@ -55,7 +57,7 @@ public static partial class AmprExports
             completionResult);
         if (submission.CompletedInline && engine == AmprEngine.Apr)
         {
-            ReportAprFailure(commandBuffer, submission.ExecutionResult, submission.ErrorOffset);
+            ReportAprFailure(captured, submission.ExecutionResult, submission.ErrorOffset);
         }
 
         if (_traceAmpr)
@@ -68,20 +70,46 @@ public static partial class AmprExports
 
     // A failed read stops its buffer before the address writes that report completion, so the title waits for the
     // request forever; say so once in a while.
-    private static void ReportAprFailure(ulong commandBuffer, int executionResult, uint errorOffset)
+    private static void ReportAprFailure(CapturedCommands commands, int executionResult, uint errorOffset)
     {
         if (executionResult == (int)OrbisGen2Result.ORBIS_GEN2_OK)
         {
             return;
         }
 
+        AprStatistics.Failed();
         var count = Interlocked.Increment(ref _aprFailureReports);
         if (count <= 32 || (count & 0x3FF) == 0)
         {
             Console.Error.WriteLine(
-                $"[LOADER][ERROR] ampr.apr command failed: buffer=0x{commandBuffer:X16} offset=0x{errorOffset:X} " +
-                $"result=0x{executionResult:X8} count={count}");
+                $"[LOADER][ERROR] ampr.apr command failed: buffer=0x{commands.CommandBuffer:X16} offset=0x{errorOffset:X} " +
+                $"result=0x{executionResult:X8} count={count}{FailedCommand(commands, errorOffset)}");
         }
+    }
+
+    /// <summary>The APR buffers that ended at a failed command so far.</summary>
+    internal static int AprFailures => Volatile.Read(ref _aprFailureReports);
+
+    // Which command failed, and how many after it never ran: what the title waits for.
+    private static string FailedCommand(CapturedCommands commands, uint errorOffset)
+    {
+        for (var i = 0; i < commands.Order.Length; i++)
+        {
+            var (offset, kind, index) = commands.Order[i];
+            if (unchecked((uint)offset) != errorOffset) continue;
+            var left = $" kind={kind} dropped_after={commands.Order.Length - 1 - i}";
+            if (kind != 0) return left;
+            var read = commands.ReadCommands[index];
+            left += $" read file=0x{read.FileId:X8} at=0x{read.FileOffset:X} to=0x{read.Destination:X}+0x{read.Size:X}";
+            if (commands.Ordered is { } work)
+            {
+                left += $" submitted={(Stopwatch.GetTimestamp() - work.Admitted) * 1000 / Stopwatch.Frequency}ms#{work.Sequence} let_past={work.LetPast}";
+            }
+
+            return left + AmmHistory.Describe(read.Destination, read.Size);
+        }
+
+        return "";
     }
 
     // With SHARPEMU_LOG_AMPR=1, once a second: the buffers submitted and how many ran on the submitting thread, the
@@ -355,7 +383,7 @@ public static partial class AmprExports
 
                 if (engine == AmprEngine.Apr)
                 {
-                    ReportAprFailure(run.Commands.CommandBuffer, executionResult, errorOffset);
+                    ReportAprFailure(run.Commands, executionResult, errorOffset);
                 }
 
                 // The completion's result is a pending write of the buffer until it is written.
@@ -381,7 +409,7 @@ public static partial class AmprExports
     private readonly record struct ParkedWait(ICpuMemory? Memory, WaitAddressCommand? Address, CounterCommand? Counter);
 
     private sealed class OrderedWork(
-        object space, long sequence, QueueOrder queue, OrderedRange[] ranges, OrderedWrite[] writes, ulong low, ulong high)
+        object space, long sequence, QueueOrder queue, OrderedRange[] ranges, OrderedWrite[] writes, ulong low, ulong high, bool waits)
     {
         public object Space { get; } = space;
         public long Sequence { get; } = sequence;
@@ -393,6 +421,12 @@ public static partial class AmprExports
         public int NextRecord;
         public ulong Low { get; } = low;
         public ulong High { get; } = high;
+        // Whether its commands wait for earlier work. One that does not still shows what its queue is stopped on.
+        public bool Waits { get; } = waits;
+        public long Admitted { get; } = Stopwatch.GetTimestamp();
+        // The last earlier buffer one of its commands went past although it holds the command's memory: that buffer could not
+        // finish while the command waited, or nothing showed that it would (the floor).
+        public long LetPast;
     }
 
     // A queue's state in the submission order, kept under its lock: its unfinished buffers that write, and what its
@@ -427,7 +461,10 @@ public static partial class AmprExports
         private static readonly List<QueueOrder> _queues = [];
         private static readonly long FloorTicks = Stopwatch.Frequency;
         private static long _sequence;
-        private static int _floorReports;
+        private static long _floorPasses;
+
+        // The commands that went past earlier work after the floor, since the start.
+        public static long FloorPasses => Interlocked.Read(ref _floorPasses);
 
         // Visible: held by earlier work that pending work shows can finish. Presumed: only by earlier work that can
         // finish if a writer no pending work shows comes.
@@ -443,8 +480,70 @@ public static partial class AmprExports
             }
         }
 
+        /// <summary>The queue ended with its session: nothing of it is waited for any more.</summary>
+        public static void Unregister(QueueOrder? queue)
+        {
+            if (queue is null) return;
+            lock (_gate)
+            {
+                _queues.Remove(queue);
+                Monitor.PulseAll(_gate);
+            }
+        }
+
+        /// <summary>Held commands look again now, not only at the end of their floor period.</summary>
+        public static void LookAgain()
+        {
+            lock (_gate) Monitor.PulseAll(_gate);
+        }
+
+        /// <summary>Tests: the unfinished buffers in the order, and the queues it knows.</summary>
+        public static (int Pending, int Queues) Counts
+        {
+            get
+            {
+                lock (_gate) return (_pending.Count, _queues.Count);
+            }
+        }
+
+        /// <summary>For a report: the submitted reads and mapping changes of the range that have not run, the oldest first, and
+        /// what their queue waits on.</summary>
+        public static string DescribePending(ulong address, ulong end, int limit, int lockLimitMs)
+        {
+            if (!Monitor.TryEnter(_gate, lockLimitMs)) return " pending=?";
+            try
+            {
+                var text = new StringBuilder(" pending=[");
+                var shown = 0;
+                foreach (var work in _pending)
+                {
+                    for (var i = work.FirstPending; i < work.Ranges.Length && shown < limit; i++)
+                    {
+                        var range = work.Ranges[i];
+                        if (range.Start >= end || address >= range.End) continue;
+                        text.Append(CultureInfo.InvariantCulture,
+                            $"{(shown++ == 0 ? "" : " ")}{(range.Mapping ? "map" : "read")}:0x{range.Start:X}+0x{range.End - range.Start:X}#{work.Sequence}" +
+                            $"@-{(Stopwatch.GetTimestamp() - work.Admitted) * 1000 / Stopwatch.Frequency}ms/{work.Queue.Name}");
+                        if (work.Queue.Parked is { } wait)
+                            text.Append(CultureInfo.InvariantCulture, $"(parked:{(wait.Counter is { } counter ? $"counter{counter.Counter}" : $"0x{wait.Address!.Address:X}")})");
+                        else if (work.Queue.Held is not null)
+                            text.Append("(held)");
+                    }
+                }
+
+                return text.Append(']').ToString();
+            }
+            finally
+            {
+                Monitor.Exit(_gate);
+            }
+        }
+
         // completionResult: where the submission writes its result when the buffer ends, after its last record.
-        public static OrderedWork Admit(ICpuMemory space, CapturedCommands commands, QueueOrder queue, ulong completionResult)
+        // With waits false the buffer neither waits nor is waited for: only its writes and its queue's waits are known, which
+        // decide whether a buffer behind it in the queue can finish.
+        public static OrderedWork Admit(
+            ICpuMemory space, CapturedCommands commands, QueueOrder queue, ulong completionResult, bool waits = true)
         {
             var ranges = new List<OrderedRange>(commands.ReadCommands.Length + commands.AmmCommands.Length);
             var writes = new List<OrderedWrite>(commands.WriteAddressCommands.Length + commands.CounterCommands.Length);
@@ -478,6 +577,7 @@ public static partial class AmprExports
             if (completionResult != 0)
                 writes.Add(new(ResultRecord, completionResult, 0, null, true));
 
+            if (!waits) ranges.Clear();
             space = Inner(space);
             var low = ulong.MaxValue;
             ulong high = 0;
@@ -489,7 +589,7 @@ public static partial class AmprExports
 
             lock (_gate)
             {
-                var work = new OrderedWork(space, ++_sequence, queue, ranges.ToArray(), writes.ToArray(), low, high);
+                var work = new OrderedWork(space, ++_sequence, queue, ranges.ToArray(), writes.ToArray(), low, high, waits);
                 if (ranges.Count != 0)
                     _pending.Add(work);
                 if (writes.Count != 0)
@@ -512,13 +612,13 @@ public static partial class AmprExports
         // command waits does not hold it.
         public static bool IsClear(OrderedWork? work, int record, ulong address, ulong size, bool unmap, bool waive)
         {
-            if (work is null || size == 0) return true;
+            if (work is not { Waits: true } || size == 0) return true;
             lock (_gate) return HoldOf(work, record, address, End(address, size), unmap, waive) == Hold.None;
         }
 
         public static void WaitUntilClear(OrderedWork? work, int record, ulong address, ulong size, bool unmap)
         {
-            if (work is null || size == 0) return;
+            if (work is not { Waits: true } || size == 0) return;
             var end = End(address, size);
             lock (_gate)
             {
@@ -533,17 +633,21 @@ public static partial class AmprExports
                     var presumedSince = 0L;
                     while (hold != Hold.None)
                     {
+                        // The session of this queue ends: its thread is joined before the guest's memory goes away.
+                        if (AprExecutionStopping) return;
                         var now = Stopwatch.GetTimestamp();
                         presumedSince = hold == Hold.Visible ? 0 : presumedSince == 0 ? now : presumedSince;
                         var left = hold == Hold.Visible ? FloorTicks : FloorTicks - (now - presumedSince);
                         if (left <= 0)
                         {
-                            if (Interlocked.Increment(ref _floorReports) <= 64)
+                            work.LetPast = LastHolder(work, address, end, unmap);
+                            var count = Interlocked.Increment(ref _floorPasses);
+                            if (count <= 64 || (count & 0x3FF) == 0)
                             {
                                 Console.Error.WriteLine(
                                     $"[LOADER][WARN] ampr.order_floor queue='{queue.Name}' record={record} {(unmap ? "unmap" : "read")}=0x{address:X}+0x{size:X} " +
                                     $"held_ms={(now - presumedSince) * 1000 / Stopwatch.Frequency}: the earlier work it waits for is parked on a wait " +
-                                    "no pending work meets; it goes on");
+                                    $"no pending work meets; it goes on past #{work.LetPast} count={count}");
                             }
 
                             return;
@@ -624,6 +728,7 @@ public static partial class AmprExports
         {
             HashSet<QueueOrder>? visible = null, presumed = null;
             var hold = Hold.None;
+            var passed = 0L;
             foreach (var earlier in _pending)
             {
                 if (earlier.Sequence >= work.Sequence) break;
@@ -633,9 +738,24 @@ public static partial class AmprExports
                 if (visible.Contains(earlier.Queue)) return Hold.Visible;
                 presumed ??= Progressing(work, record, presume: true, visible);
                 if (presumed.Contains(earlier.Queue)) hold = Hold.Presumed;
+                else passed = earlier.Sequence;
             }
 
+            if (hold == Hold.None && passed != 0) work.LetPast = passed;
             return hold;
+        }
+
+        // The last earlier buffer that holds the range.
+        private static long LastHolder(OrderedWork work, ulong start, ulong end, bool unmap)
+        {
+            var last = 0L;
+            foreach (var earlier in _pending)
+            {
+                if (earlier.Sequence >= work.Sequence) break;
+                if (Holds(earlier, work, start, end, unmap, 0)) last = earlier.Sequence;
+            }
+
+            return last;
         }
 
         // The queues that can go on while the command at record of blocked waits (a least fixed point; its own queue
@@ -784,6 +904,12 @@ public static partial class AmprExports
 
         public static ulong End(ulong address, ulong size) => size > ulong.MaxValue - address ? ulong.MaxValue : address + size;
     }
+
+    internal static (int Pending, int Queues) SubmissionOrderCountsForTests => SubmissionOrder.Counts;
+
+    // How often what the capped warnings of these names report has happened, since the start.
+    internal static (long OrderFloor, long HeaderChanged, long UnknownRecords) AmprWarningTotals =>
+        (SubmissionOrder.FloorPasses, Interlocked.Read(ref _headerChanges), Interlocked.Read(ref _unknownRecords));
 
     // The record of the result a submission writes when its buffer ends: after every command.
     private const int ResultRecord = int.MaxValue;

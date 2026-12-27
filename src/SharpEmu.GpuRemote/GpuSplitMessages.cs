@@ -379,6 +379,20 @@ public enum ShaderHeaderFlags : uint
     HasDirectOffsets = 1 << 2,
 }
 
+/// <summary>
+/// One program the guest gave sceAgcCreateShader (<see cref="GpuRemoteMessage.CreatedShader"/>), followed by its AGC header
+/// (the rest of the record). <see cref="Thread"/> tells the guest's threads apart: a geometry program followed by a pixel
+/// program on one thread is a pair.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct CreatedShaderMessage
+{
+    public ulong CodeAddress;
+    public ulong HeaderAddress;
+    public int Thread;
+    public uint HeaderLength;
+}
+
 /// <summary>What sceAgcDriverSetTFRing and sceAgcDriverSetHsOffchipParam set (TessellationRings).</summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct TessellationRingsMessage
@@ -837,6 +851,27 @@ public struct SpanRequest
 
     /// <summary>The bracket the calling thread is inside, or 0.</summary>
     public ulong BracketId;
+}
+
+/// <summary><see cref="GpuRemoteSyncOpcode.SpanUnregisterList"/>: <see cref="Count"/> <see cref="SpanListRange"/> follow.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct SpanListRequest
+{
+    /// <summary>A request, ranges and all, fits a call slot (<c>GpuRemoteLayout.SyncSlotPayloadBytes</c>).</summary>
+    public const int MaxBytes = 512;
+    public const int MaxRanges = (MaxBytes - 16) / 16;
+
+    /// <summary>The bracket the calling thread is inside, or 0.</summary>
+    public ulong BracketId;
+    public uint Count;
+    public uint Reserved;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct SpanListRange
+{
+    public ulong Address;
+    public ulong Size;
 }
 
 /// <summary>

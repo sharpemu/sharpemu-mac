@@ -788,6 +788,83 @@ public sealed class MetalGpuWriteRangesTests
         Assert.Equal(0UL, ranges.PendingSerial(0x30_0000, 0x10, completed: 0));
     }
 
+    // A wide write forgets every granule by moving the stamp they are kept under. When the stamps start over, a granule found
+    // clean under the first one must not hold again.
+    [Fact]
+    public void AGranuleKeptUnderTheFirstStampIsGoneWhenTheStampsStartOver()
+    {
+        var ranges = new MetalGpuWriteRanges { CleanStampForTest = 1 };
+        Assert.Equal(0UL, ranges.PendingSerial(0x10_0000, 0x10, completed: 0));
+
+        ranges.CleanStampForTest = MetalGpuWriteRanges.MaxCleanStamp;
+        ranges.Note(0x10_0000, 0x20_0000, serial: 9);
+
+        Assert.Equal(1UL, ranges.CleanStampForTest);
+        Assert.Equal(9UL, ranges.PendingSerial(0x10_0000, 0x10, completed: 0));
+    }
+
+    // Granules of addresses whose number does not fit beside the stamp are not kept: one 2^48 bytes apart from another is not it.
+    [Fact]
+    public void AGranulePastTheKeptAddressesIsNotTakenForAnother()
+    {
+        var ranges = new MetalGpuWriteRanges();
+        ranges.Note(0x1_0000_0010_0000, 0x40, serial: 4);
+        Assert.Equal(0UL, ranges.PendingSerial(0x10_0000, 0x10, completed: 0));
+        Assert.Equal(4UL, ranges.PendingSerial(0x1_0000_0010_0000, 0x10, completed: 0));
+        Assert.Equal(0UL, ranges.PendingSerial(0x1_0000_0020_0000, 0x10, completed: 0));
+        ranges.Note(0x1_0000_0020_0000, 0x40, serial: 5);
+        Assert.Equal(5UL, ranges.PendingSerial(0x1_0000_0020_0000, 0x10, completed: 0));
+    }
+
+    // The log is a ring looked at from any version on: around its end, to its last slot, and past what it still has.
+    [Fact]
+    public void TheWriteLogAnswersAsAListOfEveryWriteDoes()
+    {
+        var random = new Random(11);
+        var ranges = new MetalGpuWriteRanges();
+        MetalWriteReach[] reaches = [new([(0x1000, 0x2000), (0x9000, 0x9800)]), new([(0x4000, 0x4100)]), new([])];
+        var log = new List<(ulong Start, ulong End, MetalWriteReach? Reach)>();
+        for (var step = 0; step < 3 * MetalGpuWriteRanges.WriteLogLength; step++)
+        {
+            var start = (ulong)random.Next(1, 0x1000) * 0x10;
+            switch (random.Next(40))
+            {
+                case 0:
+                    // Logged on both sides of the change.
+                    var reach = reaches[random.Next(reaches.Length)];
+                    ranges.NoteReachUnbounded(1 + (ulong)step, reach);
+                    log.Add((0, ulong.MaxValue, reach));
+                    log.Add((0, ulong.MaxValue, reach));
+                    break;
+                default:
+                    var size = (ulong)random.Next(1, 0x40);
+                    ranges.LogHostWrite(start, size);
+                    log.Add((start, start + size, null));
+                    break;
+            }
+
+            Assert.Equal((ulong)log.Count, ranges.WriteLogVersion);
+            if (step % 7 != 0)
+            {
+                continue;
+            }
+
+            var age = random.Next(3) switch
+            {
+                0 => random.Next(0, 9),
+                1 => random.Next(MetalGpuWriteRanges.WriteLogLength - 3, MetalGpuWriteRanges.WriteLogLength + 3),
+                _ => random.Next(0, MetalGpuWriteRanges.WriteLogLength + 1),
+            };
+            var version = Math.Max(0, log.Count - age);
+            var address = (ulong)random.Next(1, 0x1000) * 0x10;
+            var bytes = (ulong)random.Next(1, 0x20);
+            var expected = log.Count - version > MetalGpuWriteRanges.WriteLogLength || log.Skip(version).Any(write =>
+                write.Start < address + bytes && address < write.End && write.Reach?.Overlaps(address, address + bytes) != false);
+            Assert.Equal(expected, ranges.LoggedWriteSince((ulong)version, address, bytes));
+            Assert.Equal(expected, ranges.TryLoggedWriteSinceSnapshot((ulong)version, address, bytes));
+        }
+    }
+
     // The unbounded serial is read for every query, not remembered with the granules.
     [Fact]
     public void ACleanGranuleStillWaitsForAnUnboundedWrite()

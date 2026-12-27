@@ -241,6 +241,33 @@ internal sealed partial class MetalImageCache
 
     private void WatchImage(ResourceSlotIdentifier imageIdentifier) => WatchImageLocked(_slots[imageIdentifier]);
 
+    /// <summary>
+    /// Watches the guest memory of images that are about to be looked up again, which reads it. In the two-process mode
+    /// each image watched by itself waits for the guest process to protect its pages; together they wait once. The images
+    /// that are watched already, and those gone meanwhile, are left as they are.
+    /// </summary>
+    internal void WatchTogether(ReadOnlySpan<ResourceSlotIdentifier> images)
+    {
+        // The lock is held until the pages are protected, as where one image is watched: another thread that finds an
+        // image watched reads its memory at once.
+        using var held = _lock.Hold();
+        _pages.BeginWatches();
+        try
+        {
+            foreach (var identifier in images)
+            {
+                if (_slots.TryGet(identifier) is { } image)
+                {
+                    WatchImageLocked(image);
+                }
+            }
+        }
+        finally
+        {
+            _pages.EndWatches();
+        }
+    }
+
     private void WatchImageLocked(MetalCachedImage image)
     {
         // A window view reads guest memory in place: a store to it needs no notice.
@@ -396,12 +423,6 @@ internal sealed partial class MetalImageCache
 
         // A cached staged copy over the page is stale from here; the store may land once its watch is gone.
         var stagedHit = StagedRanges?.OnCpuWrite(address, size) ?? false;
-        // So is what the bindless heap compared of its records there. A write that has landed did so past the watch.
-        if (HeapRecords is { } records)
-        {
-            stagedHit |= publish ? records.OnGuestStore(address, size) : records.OnWritten(address, size);
-        }
-
         var mayOwn = _pageOwners.MayHaveOwners(address, size);
         // A depth image's stencil plane is not in the page index (MetalImageCache.StencilPlaneWrites.cs).
         var planes = MayHaveStencilPlane(address, size);
@@ -483,11 +504,6 @@ internal sealed partial class MetalImageCache
             stagedHit = staged.OnPreciseCpuWrite(address, size, _guestMemory.IsBacked(address, size));
         }
 
-        if (HeapRecords is { ViewCount: > 0 } records)
-        {
-            stagedHit |= _guestMemory.IsBacked(address, size) ? records.OnWritten(address, size) : records.OnGuestStore(address, size);
-        }
-
         var mayOwn = _pageOwners.MayHaveOwners(address, size);
         var planes = MayHaveStencilPlane(address, size);
         if (!mayOwn && !planes && !MetadataWatchOverlaps(address, size) && !_dccKeyFills.MayTouchPages(address, size))
@@ -560,7 +576,6 @@ internal sealed partial class MetalImageCache
         }
 
         StagedRanges?.OnHostWrite(address, size);
-        HeapRecords?.OnWritten(address, size);
         var backed = _guestMemory.IsBacked(address, size);
         var planes = MayHaveStencilPlane(address, size);
         using var held = _lock.Hold();
@@ -589,7 +604,6 @@ internal sealed partial class MetalImageCache
         }
 
         StagedRanges?.OnHostWrite(address, size);
-        HeapRecords?.OnWritten(address, size);
         var planes = MayHaveStencilPlane(address, size);
         using var held = _lock.Hold();
         ForgetHtileWordsLocked(address, size);
@@ -672,7 +686,6 @@ internal sealed partial class MetalImageCache
 
         _owner.BeforeGuestUnmap(address, size);
         StagedRanges?.OnUnmap(address, size);
-        HeapRecords?.OnGuestStore(address, size);
         _guestMemory.OnGuestUnmap(address, size);
         SingleCopy?.OnGuestUnmap(address, size);
         using var held = _lock.Hold();
@@ -730,7 +743,6 @@ internal sealed partial class MetalImageCache
     public void StopWatching()
     {
         StagedRanges?.StopWatching();
-        HeapRecords?.StopWatching();
         SingleCopy?.StopWatching();
         using var held = _lock.Hold();
         _watchingStopped = true;
@@ -875,9 +887,14 @@ internal sealed partial class MetalImageCache
     private const int DccClaimPageShift = 12;
     private const ulong DccClaimIndexMaxPages = 64;
 
+    // The same starts by 2 MiB block, asked first: a store over more pages than are looked up one by one (an arena a shader
+    // writes, bound by hundreds of dispatches a frame) walked every claim each time.
+    private readonly MetalStartBlocks _dccClaimBlocks = new();
+
     // Caller holds the lock.
     private void IndexDccClaim(ulong address)
     {
+        _dccClaimBlocks.Add(address);
         System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(
             _dccClaimPages, address >> DccClaimPageShift, out _)++;
     }
@@ -892,6 +909,7 @@ internal sealed partial class MetalImageCache
             return;
         }
 
+        _dccClaimBlocks.Remove(address);
         if (--count <= 0)
         {
             _dccClaimPages.Remove(page);
@@ -911,9 +929,19 @@ internal sealed partial class MetalImageCache
             return false;
         }
 
+        if (address + (size - 1) < address)
+        {
+            return true;
+        }
+
+        if (!_dccClaimBlocks.MayHold(address, address + (size - 1)))
+        {
+            return false;
+        }
+
         var first = address >> DccClaimPageShift;
         var last = (address + (size - 1)) >> DccClaimPageShift;
-        if (address + (size - 1) < address || last - first >= DccClaimIndexMaxPages)
+        if (last - first >= DccClaimIndexMaxPages)
         {
             return true;
         }
@@ -1602,6 +1630,7 @@ internal sealed partial class MetalImageCache
     // fill that each GPU store and each slice lookup made (a frame leaves hundreds). The sizes only grow,
     // so the bound only loosens. SHARPEMU_METAL_V2_DCC_CLAIM_INDEX=0 walks them all, as before.
     private readonly Dictionary<ulong, int> _recordedDccFillPages = new();
+    private readonly MetalStartBlocks _recordedDccFillBlocks = new();
     private ulong _recordedDccFillMaxSize;
 
     // Caller holds the lock.
@@ -1613,6 +1642,7 @@ internal sealed partial class MetalImageCache
         }
 
         _recordedDccFills[address] = fill;
+        _recordedDccFillBlocks.Add(address);
         System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(
             _recordedDccFillPages, address >> DccClaimPageShift, out _)++;
         _recordedDccFillMaxSize = Math.Max(_recordedDccFillMaxSize, fill.Size);
@@ -1631,6 +1661,7 @@ internal sealed partial class MetalImageCache
     {
         var page = address >> DccClaimPageShift;
         ref var count = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef(_recordedDccFillPages, page);
+        _recordedDccFillBlocks.Remove(address);
         if (!System.Runtime.CompilerServices.Unsafe.IsNullRef(ref count) && --count <= 0)
         {
             _recordedDccFillPages.Remove(page);
@@ -1651,6 +1682,11 @@ internal sealed partial class MetalImageCache
         }
 
         var lowestStart = address >= _recordedDccFillMaxSize ? address - (_recordedDccFillMaxSize - 1) : 0;
+        if (!_recordedDccFillBlocks.MayHold(lowestStart, address + (size - 1)))
+        {
+            return false;
+        }
+
         var first = lowestStart >> DccClaimPageShift;
         var last = (address + (size - 1)) >> DccClaimPageShift;
         if (last - first >= DccClaimIndexMaxPages)

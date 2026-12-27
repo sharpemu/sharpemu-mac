@@ -218,12 +218,30 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_CHEAP_FLOAT_WRAPPERS=0 keeps the previous forms.</summary>
     public bool CheapFloatWrappers { get; init; } = true;
 
+    /// <summary>Values that choose between two results compute both and select (sharpemu_pick, sharpemu_fmax_f32 and
+    /// sharpemu_element_in_range in Templates/prelude.msl): V_MIN/MAX/SQRT/RSQ/FRACT/CVT_F32, the first set bit of a mask
+    /// and the range check of a V# in scalar registers. With ?: and &amp;&amp; in place Metal keeps each as branches. The results
+    /// are the same; 14 large compute programs (most of 4 to 5 million characters) compile with a sixth less work, to 28 % fewer
+    /// instructions (compiler service instructions retired, pipeline statistics on an M4).
+    /// SHARPEMU_MSL_BRANCHLESS_VALUES=0 keeps the previous forms.</summary>
+    public bool BranchlessValues { get; init; } = true;
+
     /// <summary>In a one-wave wave64 compute group, an S_CBRANCH_EXECZ over a forward body that
     /// holds only lane-local work, narrows EXEC only and leaves no live scalar value behind tests
     /// each half's own lanes, so the S_AND_SAVEEXEC before it needs no exchange between the two
     /// simdgroups (Gen5MslTranslator.HalfBranches.cs). SHARPEMU_MSL_HALF_BRANCHES=0 tests the
     /// whole wave's EXEC, as before.</summary>
     public bool HalfLocalExecBranches { get; init; } = true;
+
+    /// <summary><see cref="HalfLocalExecBranches"/> in a compute group of several bridged waves too, whose
+    /// halves otherwise poll each other at a pair barrier for every such branch.
+    /// SHARPEMU_MSL_GROUP_HALF_BRANCHES=0 keeps it to one-wave groups.</summary>
+    public bool HalfLocalGroupBranches { get; init; } = true;
+
+    /// <summary>DS_WRITE_B8/B16 and DS_READ_U8/I8/U16/I16 on a group's LDS as byte and short accesses. Before, a store
+    /// merged its bits into the dword with a compare-exchange loop, which lanes storing the two halves of one dword
+    /// retry, and a short load read two dwords. SHARPEMU_MSL_SUBWORD_LDS=0 emits those.</summary>
+    public bool NativeSubwordLds { get; init; } = true;
 
     /// <summary>Lane-local ALU writes that no masked-off lane reads back run without their
     /// EXEC guard, outside EXEC runs (<see cref="Ir.Gen5LaneObservationAnalysis"/>), in compute,
@@ -296,9 +314,23 @@ public sealed record Gen5MslCodegenOptions(
     /// the inline decoder and the DecodedFormatLoadThreshold helper.</summary>
     public bool FormatFetch { get; init; } = true;
 
+    /// <summary>The same for a BUFFER_LOAD_FORMAT_* or TBUFFER_LOAD_FORMAT_* through a V# the program loads itself,
+    /// which has no host binding: sharpemu_device_format_fetch (device_format_fetch_prelude.msl) places, checks and
+    /// looks up the element once instead of once per component, and converts only the selected ones. Not a GLC or a
+    /// split (GCN) access.
+    /// SHARPEMU_MSL_DEVICE_FORMAT_FETCH=0 emits every component at the load, as before.</summary>
+    public bool DeviceFormatFetch { get; init; } = true;
+
     /// <summary>Make each run-time buffer word of a portable program a function constant
     /// (PortableBufferWord.ConstantsEnabled); null follows that process-wide switch. Set by tests.</summary>
     public bool? BufferWordConstants { get; init; }
+
+    /// <summary>A program with more guest instructions than this reads its buffer words at run time only and declares
+    /// no function constants (<see cref="BufferWordConstants"/>), so it has one pipeline and no variants.
+    /// Undefined constants cost large compute programs a seventh of their compile, and each variant the whole compile again,
+    /// for up to 9 % fewer instructions once built.
+    /// SHARPEMU_MSL_BUFFER_WORD_CONSTANT_LIMIT=N sets it; 0 is no limit.</summary>
+    public int BufferWordConstantInstructionLimit { get; init; } = Gen5MslTranslator.BufferWordConstantInstructionLimit;
 
     /// <summary>A program with more BUFFER_LOAD_FORMAT_* than this keeps the run-time decode alone at
     /// every site whose word 3 is a function constant (<see cref="BufferWordConstants"/>): each such site
@@ -503,8 +535,14 @@ public sealed record Gen5MslCodegenOptions(
         ExecRuns = Environment.GetEnvironmentVariable("SHARPEMU_MSL_EXEC_RUNS") != "0",
         ExecLaneSpills = Environment.GetEnvironmentVariable("SHARPEMU_MSL_EXEC_LANE_SPILLS") != "0",
         ExecWholeWave = Environment.GetEnvironmentVariable("SHARPEMU_MSL_EXEC_WWM") != "0",
+        BranchlessValues = Environment.GetEnvironmentVariable("SHARPEMU_MSL_BRANCHLESS_VALUES") != "0",
+        BufferWordConstantInstructionLimit = int.TryParse(
+            Environment.GetEnvironmentVariable("SHARPEMU_MSL_BUFFER_WORD_CONSTANT_LIMIT"), out var constantLimit)
+                ? Math.Max(constantLimit, 0) : Gen5MslTranslator.BufferWordConstantInstructionLimit,
         CheapFloatWrappers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_CHEAP_FLOAT_WRAPPERS") != "0",
         HalfLocalExecBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCHES") != "0",
+        NativeSubwordLds = Environment.GetEnvironmentVariable("SHARPEMU_MSL_SUBWORD_LDS") != "0",
+        HalfLocalGroupBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GROUP_HALF_BRANCHES") != "0",
         LaneExactUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_LANES") != "0",
         NestedMaskUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_NESTED") != "0",
         ExactLaneUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_EXACT") != "0",
@@ -514,6 +552,7 @@ public sealed record Gen5MslCodegenOptions(
         PackedFormatLoads = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PACKED_FORMAT_LOADS") != "0",
         FormatLoadComponentBounds = Environment.GetEnvironmentVariable("SHARPEMU_METAL_FORMAT_LOAD_COMPONENT_BOUNDS") != "0",
         FormatFetch = Environment.GetEnvironmentVariable("SHARPEMU_MSL_FORMAT_FETCH") != "0",
+        DeviceFormatFetch = Environment.GetEnvironmentVariable("SHARPEMU_MSL_DEVICE_FORMAT_FETCH") != "0",
         DecodedFormatLoadThreshold = int.TryParse(
             Environment.GetEnvironmentVariable("SHARPEMU_MSL_DECODED_FORMAT_LOADS"), out var decodedLoads)
                 ? Math.Max(decodedLoads, 0) : 16,

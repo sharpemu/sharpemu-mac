@@ -336,8 +336,8 @@ internal sealed partial class MetalRenderHost
         }
 
         var awaited = Volatile.Read(ref _constantsAwaitedSequence);
-        return worker ? _gpuWrites.LatestSequence(address, sizeof(uint)) <= awaited
-            : _gpuWrites.TryLatestSequenceSnapshot(address, sizeof(uint), out var latest) && latest <= awaited;
+        return worker ? _gpuWrites.LatestSequence(address, sizeof(uint), HostRead) <= awaited
+            : _gpuWrites.TryLatestSequenceSnapshot(address, sizeof(uint), out var latest, HostRead) && latest <= awaited;
     }
 
     // The constants as they are in memory, for the check in front of the dispatch being resolved. False: wait for them.
@@ -422,7 +422,7 @@ internal sealed partial class MetalRenderHost
     private bool TryEnterConstantRegion(ulong address, ulong size)
     {
         _constantRegion = default;
-        if (PendingSerialHinted(address, size) == 0)
+        if (PendingSerialHinted(address, size, HostRead) == 0)
         {
             return false;
         }
@@ -619,6 +619,8 @@ internal sealed partial class MetalRenderHost
     // The last wait of a reader that is no program's resolution, for the report: on the way of a dispatch that was read ahead
     // for, it waits for what that did not.
     private (ulong Address, ulong Size, ulong Reader, string? Stage, bool LineFill, bool InDispatch, int Queue) _constantNotMeant;
+    // The last read about to wait, for SHARPEMU_METAL_V2_WAIT_ORIGINS.
+    private string _constantRefusal = "off";
     private readonly long[] _constantRefusals = new long[(int)ConstantRefusal.Count];
     private readonly Dictionary<int, (long Reads, long Changed)> _constantsBySize = [];
     private readonly Dictionary<(ulong Writer, ulong Reader), (long Reads, long Changed)> _constantsByPair = [];
@@ -651,10 +653,12 @@ internal sealed partial class MetalRenderHost
             ? (commands.Address, commands.Address + ((ulong)commands.DwordCount * sizeof(uint)))
             : default;
         _constantRegion = default;
-        _gpuWrites.KeepsWholeBindingsApart = LiveSwitches.ConstantReads.Value != 0 || LiveSwitches.CommandsApart.Value != 0;
+        _gpuWrites.KeepsWholeBindingsApart = LiveSwitches.ConstantReads.Value != 0 || LiveSwitches.CommandsApart.Value != 0 ||
+            LiveSwitches.ConstantsApart.Value != 0;
+        _gpuWrites.KeepsConstantsApart = LiveSwitches.ConstantsApart.Value is ConstantsApartOfDraws or ConstantsApartOfAll;
         _gpuWrites.KeepsCommandsApart = LiveSwitches.CommandsApart.Value == 1;
         if (queueId != 0 && _sliceCommands.End != 0 && LiveSwitches.ConstantReads.Value == ConstantReadsAheadMode &&
-            PendingSerialHinted(_sliceCommands.Start, _sliceCommands.End - _sliceCommands.Start) is var pending and not 0)
+            PendingSerialHinted(_sliceCommands.Start, _sliceCommands.End - _sliceCommands.Start, MetalHostRead.Commands) is var pending and not 0)
         {
             // A compute submission's packets come from their copy (SubmitCapture.CopiesCompute). Reading them from memory
             // waited here, and what that left for the planner's question about pending words is kept (IsAwaitedWrite).
@@ -683,6 +687,7 @@ internal sealed partial class MetalRenderHost
 
         if (_cpOverlay.Count != 0 && OverlayCoverageHinted(address, size) != MetalOverlayCoverage.None)
         {
+            _gpuWrites.ListRefusedBy = "Owed";
             return ConstantRefusal.OtherWrite;
         }
 
@@ -701,6 +706,7 @@ internal sealed partial class MetalRenderHost
         // The writers are listed for this read now.
         _constantRegion = default;
         // With =1 the waits that are left: those behind a writer not trusted yet are what it comes to be trusted by.
+        _constantRefusal = "off";
         if (LiveSwitches.ConstantReads.Value == 0)
         {
             return false;
@@ -708,6 +714,7 @@ internal sealed partial class MetalRenderHost
 
         var refusal = ClassifyConstantRead(address, size);
         _constantRefusals[(int)refusal]++;
+        _constantRefusal = refusal == ConstantRefusal.OtherWrite ? $"behind:{_gpuWrites.ListRefusedBy}" : refusal.ToString();
         if (refusal is ConstantRefusal.Reader or ConstantRefusal.NoCommands)
         {
             _constantNotMeant = (address, size, SharpEmu.ShaderCompiler.Resources.MaterializingShader.Hash, GuestReadContext.ShaderStage, GuestReadContext.LineFill,

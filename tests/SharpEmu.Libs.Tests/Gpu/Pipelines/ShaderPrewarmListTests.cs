@@ -201,6 +201,40 @@ public sealed class ShaderPrewarmListTests : IDisposable
         Assert.Equal([BufferDescriptorWords.Format32x4UInt, BufferDescriptorWords.Format32UInt], Formats(reloaded));
     }
 
+    // Nothing reads the loaded records once the prewarm has taken them, and they held a large title's code twice.
+    [Fact]
+    public void ReleasedRecordsAreFreedAndTheSessionStillRecords()
+    {
+        using (var list = Open())
+        {
+            CompileAtRuntime(list, BufferDescriptorWords.Format32UInt);
+        }
+
+        using (var list = Open())
+        {
+            Assert.Equal(1, list.LoadedComputeCount);
+            var code = CodeOfTheOnlyRecord(list);
+            GC.Collect();
+            Assert.True(code.IsAlive);
+
+            list.ReleaseLoaded();
+            GC.Collect();
+            Assert.False(code.IsAlive);
+            Assert.Throws<InvalidOperationException>(() => list.LoadedComputes());
+            Assert.Throws<InvalidOperationException>(() => list.LoadedGraphicsPrewarm());
+
+            // One it had, which is not written again, and a new one.
+            CompileAtRuntime(list, BufferDescriptorWords.Format32UInt);
+            CompileAtRuntime(list, BufferDescriptorWords.Format32x4UInt);
+        }
+
+        using var reloaded = Open();
+        Assert.Equal([BufferDescriptorWords.Format32UInt, BufferDescriptorWords.Format32x4UInt], Formats(reloaded));
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static WeakReference CodeOfTheOnlyRecord(ShaderPrewarmList list) => new(Assert.Single(list.LoadedComputes()).Code.Ranges[0].Bytes);
+
     // A main list without first uses keeps list order.
     [Fact]
     public void ComputeRecordsWithoutFirstUsesKeepListOrder()
@@ -794,6 +828,45 @@ public sealed class ShaderPrewarmListTests : IDisposable
         Assert.True(replay.TryRead(PipelineTestGuest.MemoryBase + 0x102, word));
         Assert.Equal(new byte[] { 3, 4, 5, 6 }, word.ToArray());
         Assert.False(replay.TryRead(PipelineTestGuest.MemoryBase + 0x106, word));
+    }
+
+    // A program is decoded dword by dword: that must stay one run, however long the program is, and code read out of order
+    // (a jump table, a header) is put in its place when the ranges are taken.
+    [Fact]
+    public void ReadsInOrderExtendOneRun()
+    {
+        var memory = new FakeCpuMemory(PipelineTestGuest.MemoryBase, 0x1000);
+        var code = Enumerable.Range(0, 0x200).Select(static value => (byte)(value * 7)).ToArray();
+        Assert.True(memory.TryWrite(PipelineTestGuest.MemoryBase + 0x100, code));
+        var recording = new RecordingCpuMemory(memory);
+        Span<byte> word = stackalloc byte[4];
+        for (var offset = 0; offset < 0x100; offset += word.Length)
+        {
+            Assert.True(recording.TryRead(PipelineTestGuest.MemoryBase + 0x100 + (ulong)offset, word));
+            // Looked at again, as an instruction's literal is.
+            Assert.True(recording.TryRead(PipelineTestGuest.MemoryBase + 0x100 + (ulong)offset, word));
+        }
+
+        Assert.Equal(1, recording.RunCount);
+        // Nothing read is no range.
+        Assert.True(recording.TryRead(PipelineTestGuest.MemoryBase + 0x20, []));
+        Assert.True(recording.TryRead(PipelineTestGuest.MemoryBase + 0x280, word));
+        Assert.True(recording.TryRead(PipelineTestGuest.MemoryBase + 0x1FE, word));
+        Assert.Equal(3, recording.RunCount);
+
+        var ranges = recording.TakeRanges();
+        Assert.Equal(0, recording.RunCount);
+        Assert.Collection(ranges,
+            range =>
+            {
+                Assert.Equal(PipelineTestGuest.MemoryBase + 0x100, range.Address);
+                Assert.Equal(code[..0x102], range.Bytes);
+            },
+            range =>
+            {
+                Assert.Equal(PipelineTestGuest.MemoryBase + 0x280, range.Address);
+                Assert.Equal(code[0x180..0x184], range.Bytes);
+            });
     }
 
     [Fact]

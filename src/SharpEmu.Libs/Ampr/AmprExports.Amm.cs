@@ -246,7 +246,8 @@ public static partial class AmprExports
     public static int AmmSubmitCommandBuffer(CpuContext ctx) =>
         SetAmmResult(ctx, SubmitAmmBuffer(ctx, out _));
 
-    // The entry takes the buffer the commands were written to, the bytes written and the priority.
+    // The entry takes the buffer the commands were written to, the bytes written (a title passes what
+    // sceAmprCommandBufferGetCurrentOffset gives it) and the priority.
     private static int SubmitAmmBuffer(CpuContext ctx, out AmprSubmission? submission)
     {
         submission = null;
@@ -263,7 +264,8 @@ public static partial class AmprExports
             AmprEngine.Amm,
             priority,
             (_, executionResult, errorOffset) => ReportAmmFailure(commandBuffer, executionResult, errorOffset),
-            out submission);
+            out submission,
+            recordBytes: unchecked((uint)ctx[CpuRegister.Rsi]));
         if (result != (int)OrbisGen2Result.ORBIS_GEN2_OK)
         {
             return result;
@@ -341,17 +343,17 @@ public static partial class AmprExports
             (hasProtection && !IsValidAmmProtection(command.Protection)) ||
             (hasMask && !IsValidAmmProtection(command.Mask)))
         {
-            return SetAmmResult(ctx, KernelEinval);
+            return RefuseAmmCommand(ctx, command, KernelEinval);
         }
 
         if (!TryGetCommandBufferState(ctx, commandBuffer, out var buffer, out _, out var state) || state is null)
         {
-            return SetAmmResult(ctx, KernelEfault);
+            return RefuseAmmCommand(ctx, command, KernelEfault);
         }
 
         if (buffer == 0)
         {
-            return SetAmmResult(ctx, KernelEperm);
+            return RefuseAmmCommand(ctx, command, KernelEperm);
         }
 
         Span<byte> record = stackalloc byte[(int)AmmCommandRecordSize(command.Kind, command.DirectOffset.HasValue)];
@@ -397,8 +399,8 @@ public static partial class AmprExports
         lock (state)
         {
             command.RecordOffset = state.WriteOffset;
-            if (!AppendCommandBufferRecord(ctx, commandBuffer, record))
-                return SetAmmResult(ctx, KernelEbusy);
+            if (AppendRecordLocked(ctx, commandBuffer, state, record) != OrbisGen2Result.ORBIS_GEN2_OK)
+                return RefuseAmmCommand(ctx, command, KernelEbusy);
             state.AmmCommands.Add(command);
         }
 
@@ -477,7 +479,14 @@ public static partial class AmprExports
         if (firstMapping < 0)
             result = Apply();
         else if (TryReserveAmmArea(ctx))
-            result = RunAmmMappingTransaction(Apply, OnlyAdds, OnlyUncachedUnmaps);
+        {
+            // The pages the release below frees are the prefix's own: no other queue's commands run before it has taken them.
+            lock (_ammPrefixGate)
+            {
+                ReleaseTakenPagesFirst(ctx, captured, start, end);
+                result = RunAmmMappingTransaction(Apply, OnlyAdds, OnlyUncachedUnmaps);
+            }
+        }
         else
         {
             // Leading counter writes precede the first mapping failure.
@@ -504,6 +513,7 @@ public static partial class AmprExports
                 }
                 var command = captured.AmmCommands[entry.Index];
                 var status = ApplyAmmCommandLocked(ctx, command);
+                AmmHistory.NoteLocked(command, captured.Ordered, cursor, status);
                 if (status != 0) return status;
                 applied = cursor;
             }
@@ -526,21 +536,127 @@ public static partial class AmprExports
 
         bool OnlyAdds()
         {
-            // A later command over an earlier commitment can replace it or change its protection.
+            // A later command over an earlier commitment can replace it or change its protection. An unmap of a range that
+            // holds no pages, as ReleaseTakenPagesFirst leaves it, takes nothing from the GPU.
             AvlSpanSet? committed = null;
             for (var i = start; i < end; i++)
             {
                 var entry = captured.Order[i];
                 if (entry.Kind != 4) continue;
                 var command = captured.AmmCommands[entry.Index];
-                if (command.Kind is not (AmmCommandKind.Map or AmmCommandKind.AllocatePaForPrt or AmmCommandKind.MapAsPrt) ||
+                var commits = command.Kind is AmmCommandKind.Map or AmmCommandKind.AllocatePaForPrt;
+                if (!commits && command.Kind is not (AmmCommandKind.MapAsPrt or AmmCommandKind.Unmap or AmmCommandKind.UnmapToPrt) ||
                     committed?.Overlaps(command.Address, command.Size) == true ||
                     !KernelMemoryCompatExports.IsUntouchedByGpu(command.Address, command.Size))
                     return false;
-                if (i + 1 < end && command.Kind != AmmCommandKind.MapAsPrt)
+                if (i + 1 < end && commits)
                     (committed ??= new()).Add(command.Address, command.Size);
             }
             return true;
+        }
+    }
+
+    // SHARPEMU_AMM_RELEASE_FIRST=0 applies a prefix that both takes pages and maps some in one change on the GPU worker.
+    internal static bool AmmReleasesFirst { get; set; } = Environment.GetEnvironmentVariable("SHARPEMU_AMM_RELEASE_FIRST") != "0";
+
+    // SHARPEMU_AMM_RELEASE_BESIDE_WORKER=0 releases them with the GPU worker parked for all of it.
+    internal static bool AmmReleasesBesideWorker { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_AMM_RELEASE_BESIDE_WORKER") != "0";
+
+    private static readonly object _ammPrefixGate = new();
+
+    // Only a command that takes pages away needs the GPU worker to stand still; one that maps free pages does not (OnlyAdds).
+    // A prefix with both kept the worker parked while it mapped, which is most of its work: a title that streams its world
+    // sends a few dozen commands at once, and the worker stood for 30 to 80 ms. So the pages the prefix takes are released
+    // first, in a change of their own, and the commands then run over ranges the GPU knows nothing of. No command of a prefix
+    // takes pages an earlier one maps (OverlapsPrefix), and each still releases what it finds, so the outcome of a prefix that
+    // runs to its end is the same. A prefix that moves pages or changes their protection needs them where they are and stays whole.
+    //
+    // A command that fails ends its buffer, and the pages of the commands behind it are then gone although those never ran. No
+    // title can depend on them: the console ends the application on a failed command (ReportAmmFailure). An UnmapToPrt of a
+    // range that is not PRT is looked at first; what is left is a map or a commit the pool has no pages for, and this
+    // release makes that rarer, since the pages of the whole prefix are back in the pool before the first one asks.
+    private static void ReleaseTakenPagesFirst(CpuContext ctx, CapturedCommands captured, int start, int end)
+    {
+        if (!AmmReleasesFirst) return;
+        var ranges = new List<(ulong Address, ulong Size)>();
+        var maps = false;
+        for (var i = start; i < end; i++)
+        {
+            if (captured.Order[i].Kind != 4) continue;
+            var command = captured.AmmCommands[captured.Order[i].Index];
+            switch (command.Kind)
+            {
+                case AmmCommandKind.AllocatePaForPrt:
+                    maps = true;
+                    continue;
+                case AmmCommandKind.Map:
+                    maps = true;
+                    break;
+                case AmmCommandKind.Unmap or AmmCommandKind.MapAsPrt:
+                    break;
+                case AmmCommandKind.UnmapToPrt:
+                    // Refused on a range that is not PRT, which then keeps its pages.
+                    lock (_ammGate)
+                    {
+                        if (!IsAmmPrtLocked(command.Address, command.Address + command.Size)) return;
+                    }
+                    break;
+                default:
+                    return;
+            }
+
+            if (TakenPagesOf(command).Count != 0) ranges.Add((command.Address, command.Size));
+        }
+
+        if (ranges.Count == 0) return;
+        if (AmmReleasesBesideWorker && GuestGpuMemoryHook.Current?.GpuSideHasItsOwnViews == true)
+        {
+            ReleaseBesideTheWorker(ctx, ranges, captured.Ordered);
+            return;
+        }
+
+        if (!maps) return;
+        _ = RunAmmMappingTransaction(
+            () =>
+            {
+                foreach (var (address, size) in ranges)
+                {
+                    // A failure is the command's own to report: it releases the range again.
+                    if (ReleaseAmmRangeLocked(ctx, address, size) is not 0 and var status) return status;
+                    AmmHistory.NoteReleasedAheadLocked(address, size, captured.Ordered);
+                }
+
+                return 0;
+            },
+            static () => false,
+            memory => ranges.TrueForAll(range => memory.IsRangeUncached(range.Address, range.Size)));
+    }
+
+    // A GPU side in another process reads the pages through views of its own, so its worker has to stand still only while it
+    // forgets them: one call for all of them. The host unmaps and the pages' way back to the pool took most of the 35 ms a
+    // streaming game's change kept the worker parked; they follow while it runs on. The prefix's commands then find nothing
+    // to release and run beside the worker as well (OnlyAdds).
+    private static void ReleaseBesideTheWorker(CpuContext ctx, List<(ulong Address, ulong Size)> ranges, OrderedWork? work)
+    {
+        var forgotten = ranges.ConvertAll(range => new GuestSpan(range.Address, range.Size));
+        _ = RunAmmMappingTransaction(
+            () =>
+            {
+                GuestGpuMemoryHook.NoteUnmapped(forgotten);
+                return 0;
+            },
+            static () => false,
+            memory => forgotten.TrueForAll(range => memory.IsRangeUncached(range.Address, range.Size)));
+        foreach (var (address, size) in ranges)
+        {
+            // One range at a time: the GPU worker asks the mapping table questions meanwhile (GpuWriteReachSince).
+            lock (_ammGate)
+            {
+                // A failure is the command's own to report: it releases the range again.
+                if (KernelMemoryCompatExports.TryReleaseForgottenRange(address, size, () => ReleaseAmmRangeLocked(ctx, address, size)))
+                    AmmHistory.NoteReleasedAheadLocked(address, size, work);
+            }
         }
     }
 
@@ -677,9 +793,6 @@ public static partial class AmprExports
             _ => KernelEinval,
         };
     }
-
-    // SHARPEMU_LOG_AMM=1 logs every AMM command as it runs (diagnostic).
-    private static readonly bool TraceAmm = Environment.GetEnvironmentVariable("SHARPEMU_LOG_AMM") == "1";
 
     private static int ExecuteAmmMapLocked(CpuContext ctx, AmmCommand command)
     {
@@ -989,8 +1102,8 @@ public static partial class AmprExports
         }
 
         var end = address + size;
-        var first = _ammMappings.FindIndex(mapping => mapping.Address + mapping.Length > address);
-        if (first < 0 || _ammMappings[first].Address >= end)
+        var first = FirstAmmRunEndingAfterLocked(address);
+        if (first == _ammMappings.Count || _ammMappings[first].Address >= end)
         {
             return 0;
         }
@@ -1021,15 +1134,15 @@ public static partial class AmprExports
 
     private static int FirstAmmMappingAtOrAfterLocked(ulong address)
     {
-        var index = _ammMappings.FindIndex(mapping => mapping.Address >= address);
-        return index < 0 ? _ammMappings.Count : index;
+        var index = FirstAmmRunEndingAfterLocked(address);
+        return index < _ammMappings.Count && _ammMappings[index].Address < address ? index + 1 : index;
     }
 
     // Splits the mapping that spans the address in two there.
     private static void SplitAmmMappingAtLocked(ulong address)
     {
-        var index = _ammMappings.FindIndex(mapping => mapping.Address < address && address < mapping.Address + mapping.Length);
-        if (index < 0)
+        var index = FirstAmmRunEndingAfterLocked(address);
+        if (index == _ammMappings.Count || _ammMappings[index].Address >= address)
         {
             return;
         }
@@ -1179,6 +1292,7 @@ public static partial class AmprExports
             _ammMappings.Clear();
             _ammPrt.Clear();
             _ammPageHolders.Clear();
+            AmmHistory.ResetLocked();
             _ammAreaReserved = false;
             _ammAddressSlot = 0;
         }

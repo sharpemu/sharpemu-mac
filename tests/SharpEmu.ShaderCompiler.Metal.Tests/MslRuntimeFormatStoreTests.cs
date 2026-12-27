@@ -85,6 +85,20 @@ public sealed class MslRuntimeFormatStoreTests(ITestOutputHelper output)
                     $"format {format} at {places[place].Offset}, value {places[place].Value}: {Differences(expected[place], actual[place])}");
                 written += expected[place].AsSpan().SequenceEqual(data) ? 0 : 1;
             }
+
+            // An element at an odd address is the aligned one's bytes moved: nothing beside them changes, however the format's
+            // components lie in their bytes. Components of a dword are dword aligned, so theirs do not move.
+            Assert.True(Gfx10UnifiedFormat.TryDecodeBuffer(format, out var dataFormat, out _));
+            for (var place = 0; !swizzled && place < places.Length; place++)
+            {
+                var distance = places[place].Offset - 32;
+                if (distance is 0 or > 3) continue;
+                var aligned = expected[Array.FindIndex(places, other => other == (32u, places[place].Value))];
+                var moved = data.ToArray();
+                aligned.AsSpan(32, 16).CopyTo(moved.AsSpan(Gfx10UnifiedFormat.HasWholeDwordComponents(dataFormat) ? 32 : 32 + (int)distance));
+                Assert.True(moved.AsSpan().SequenceEqual(expected[place]),
+                    $"format {format} at {places[place].Offset}, value {places[place].Value}: {Differences(moved, expected[place])}");
+            }
         }
 
         // A descriptor without a format stores nothing.

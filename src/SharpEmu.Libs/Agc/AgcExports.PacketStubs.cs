@@ -248,6 +248,27 @@ public static partial class AgcExports
     /// </summary>
     public static bool TryGetPayloadAddressStub(string nid) => nid == GetDataPacketPayloadAddressNid;
 
+    private const string CbReleaseMemNid = "wr23dPKyWc0";
+
+    /// <summary>
+    /// Whether <paramref name="nid"/> is sceAgcCbReleaseMem, whose native stub (EmitGuestAgcReleaseMemStub) reads its
+    /// last six arguments from the guest stack, which an <see cref="AgcPacketStubSpec"/> cannot name.
+    /// </summary>
+    public static bool TryGetReleaseMemStub(string nid) => nid == CbReleaseMemNid;
+
+    /// <summary>The packet CbReleaseMem emits: its size, its header and the bits of the interrupt context it keeps.</summary>
+    internal const int ReleaseMemPacketDwords = 8;
+    internal static readonly uint ReleaseMemPacketHeader = Pm4(ReleaseMemPacketDwords, ItNop, RReleaseMem);
+    internal const uint ReleaseMemInterruptContextMask = 0x07FF_FFFFu;
+
+    /// <summary>
+    /// Up to these the packet carries the arguments as they are. The stub leaves the rest to the export: data selection
+    /// 5 (GDS), interrupts 4 to 6 (no address, or an address the export checks) and what the export refuses.
+    /// </summary>
+    internal const int ReleaseMemStubMaxDestination = 1;
+    internal const int ReleaseMemStubMaxDataSelection = 3;
+    internal const int ReleaseMemStubMaxInterrupt = 3;
+
     /// <summary>The variable-length packet stub for a builder import, when it has one.</summary>
     public static bool TryGetVariablePacketStub(string nid, out AgcVariablePacketStub kind)
     {

@@ -579,7 +579,7 @@ internal sealed partial class MetalRenderHost
                 return ReplayRefusal.StorageImage;
             }
 
-            if (stage.MemoHits[index] is null && (stamped & (1UL << index)) == 0)
+            if (stage.MemoHits[index] is not { ScansDcc: false } && (stamped & (1UL << index)) == 0)
             {
                 return ReplayRefusal.Unstamped;
             }

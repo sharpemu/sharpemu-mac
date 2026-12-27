@@ -28,6 +28,10 @@ namespace SharpEmu.ShaderCompiler.Ir;
 // EXEC inside a loop, an access whose image is not one of the program's images) leaves no image own-pixel: that only
 // costs the pass end the host would otherwise make, never an unordered read. SHARPEMU_RASTER_ORDERED_IMAGES=0 marks
 // none.
+//
+// A long material program passes the atom limit or compares in a loop, and still converts its position once at the top
+// and never writes the registers again. Those registers need no lanes: a second, coarser rule (SolveFixedRegisters)
+// takes over when the first gives up, for registers set in every lane before the first branch and left alone after it.
 public static class Gen5OwnPixelImageAnalysis
 {
     public static bool Enabled { get; set; } =
@@ -202,7 +206,8 @@ public static class Gen5OwnPixelImageAnalysis
         }
 
         var program = request.Program;
-        var states = new Solver(program, request.PixelGuestWave32).Solve(seeds);
+        var states = new Solver(program, request.PixelGuestWave32).Solve(seeds) ??
+            new Solver(program, request.PixelGuestWave32).SolveFixedRegisters(seeds);
         if (states is null)
         {
             return result;
@@ -278,15 +283,16 @@ public static class Gen5OwnPixelImageAnalysis
 
     private static bool IsOwnPixel(Gen5ShaderInstruction instruction, MemoryAccessInfo access, State? state)
     {
-        // An access the analysis never reached says no rather than reason about dead code.
-        if (state is null || !IsLoadOrStore(access) || instruction.Control is not Gen5ImageControl { A16: false } control)
+        // An access the analysis never reached says no rather than reason about dead code. A texel of a one-dimensional
+        // image is no pixel's own: every pixel of a column of the target addresses it.
+        if (state is null || !IsLoadOrStore(access) || instruction.Control is not Gen5ImageControl { A16: false } control ||
+            access.ImageDimension is ImageDimension.Dim1D or ImageDimension.Dim1DArray)
         {
             return false;
         }
 
-        var oneDimensional = access.ImageDimension is ImageDimension.Dim1D or ImageDimension.Dim1DArray;
         return Holds(state, control.GetAddressRegister(0), Value.PixelX) &&
-            (oneDimensional || Holds(state, control.GetAddressRegister(1), Value.PixelY));
+            Holds(state, control.GetAddressRegister(1), Value.PixelY);
     }
 
     // Whether the register holds the value in every lane of EXEC.
@@ -417,6 +423,113 @@ public static class Gen5OwnPixelImageAnalysis
             }
 
             return states;
+        }
+
+        /// <summary>
+        /// The answer for a program Solve cannot follow (more compares than atoms, a compare in a loop): the registers that
+        /// hold the pixel for good. Every wave runs the straight-line start of the program, up to the first branch or branch
+        /// target, exactly once. A register that holds the pixel in every lane at its end, and that no later instruction
+        /// writes, holds it at every later access, whatever EXEC is there and however often the access runs. Null when an
+        /// instruction whose writes cannot be named could write such a register.
+        /// </summary>
+        public State?[]? SolveFixedRegisters(Dictionary<uint, Value> seeds)
+        {
+            if (_instructions.Count == 0 || Gen5VectorObservationAnalysis.BuildSuccessors(_instructions) is not { } successors)
+            {
+                return null;
+            }
+
+            _cyclic = CyclicPcs(successors);
+            var predecessors = new int[_instructions.Count];
+            foreach (var targets in successors)
+            {
+                foreach (var target in targets)
+                {
+                    predecessors[target]++;
+                }
+            }
+
+            var states = new State?[_instructions.Count];
+            var state = new State { Exec = Mask.All };
+            foreach (var (register, value) in seeds)
+            {
+                state.Vectors[register] = [new Holding(Mask.All, value)];
+            }
+
+            // The start: each instruction has the one before it as its only predecessor. The first instruction is in it only
+            // when nothing branches back to it.
+            var end = 0;
+            while (end < _instructions.Count && predecessors[end] == (end == 0 ? 0 : 1) &&
+                (end == 0 || successors[end - 1] is [var only] && only == end))
+            {
+                var output = Transfer(_instructions[end], state);
+                if (output is null || _refused)
+                {
+                    break;
+                }
+
+                states[end] = state;
+                state = output;
+                end++;
+            }
+
+            var written = default(VectorRegisterSet);
+            for (var index = end; index < _instructions.Count; index++)
+            {
+                if (VectorWrites(_instructions[index]) is not { } writes)
+                {
+                    return null;
+                }
+
+                written = written.Union(writes);
+            }
+
+            var after = new State { Exec = Mask.All };
+            foreach (var (register, holdings) in state.Vectors)
+            {
+                var everywhere = holdings.Where(static holding => holding.Lanes == Mask.All).ToArray();
+                if (everywhere.Length != 0 && !written.Contains(register))
+                {
+                    after.Vectors[register] = everywhere;
+                }
+            }
+
+            Array.Fill(states, after, end, _instructions.Count - end);
+            return states;
+        }
+
+        // The vector registers the instruction may write; null when they cannot be named.
+        private static VectorRegisterSet? VectorWrites(Gen5ShaderInstruction instruction)
+        {
+            if (instruction.Opcode == "VSwapB32" || !Gen5VectorObservationAnalysis.TryDescribe(instruction, out var effect))
+            {
+                return null;
+            }
+
+            return NamedWrites(instruction, effect);
+        }
+
+        private static VectorRegisterSet NamedWrites(Gen5ShaderInstruction instruction, in Gen5VectorObservationAnalysis.Effect effect)
+        {
+            if (instruction.Encoding != Gen5ShaderEncoding.Mimg || instruction.Control is not Gen5ImageControl image)
+            {
+                return effect.Writes;
+            }
+
+            // TryDescribe keeps five data registers of any image access; the access writes its result dwords and
+            // the TFE/LWE status dword after them, and a store writes none.
+            var writes = default(VectorRegisterSet);
+            if (!instruction.Opcode.StartsWith("ImageStore", StringComparison.Ordinal))
+            {
+                var count = Math.Max(Gen5ImageOpcodes.ResultDwords(instruction.Opcode, image.Dmask, image.D16), 1u) +
+                    (image.Tfe || image.Lwe ? 1u : 0u);
+                for (var offset = 0u; offset < count; offset++)
+                {
+                    writes = writes.With(image.VectorData + offset);
+                }
+            }
+
+            return writes;
         }
 
         private Mask Atom(uint pc, int kind)
@@ -630,23 +743,7 @@ public static class Gen5OwnPixelImageAnalysis
 
             var output = input.Clone();
             TransferScalar(instruction, input, output);
-            var writes = effect.Writes;
-            if (instruction.Encoding == Gen5ShaderEncoding.Mimg && instruction.Control is Gen5ImageControl image)
-            {
-                // TryDescribe keeps five data registers of any image access; the access writes its result dwords and
-                // the TFE/LWE status dword after them, and a store writes none.
-                writes = default;
-                if (!instruction.Opcode.StartsWith("ImageStore", StringComparison.Ordinal))
-                {
-                    var count = Math.Max(Gen5ImageOpcodes.ResultDwords(instruction.Opcode, image.Dmask, image.D16), 1u) +
-                        (image.Tfe || image.Lwe ? 1u : 0u);
-                    for (var offset = 0u; offset < count; offset++)
-                    {
-                        writes = writes.With(image.VectorData + offset);
-                    }
-                }
-            }
-
+            var writes = NamedWrites(instruction, effect);
             if (writes.IsEmpty)
             {
                 return output;
@@ -941,6 +1038,21 @@ public static class Gen5OwnPixelImageAnalysis
                     Write(destination, width, exec);
                     // A 32-bit form in wave64 writes EXEC_LO alone.
                     output.Exec = next is { } whole && (wave32 || width >= 2) ? whole : Atom(instruction.Pc, 1);
+                    return;
+                }
+
+                if (opcode.Contains("Wrexec", StringComparison.Ordinal))
+                {
+                    // The new mask goes to EXEC and to the destination.
+                    var exec = input.Exec;
+                    Mask? next = !wave32 && width < 2 || Read(0) is not { } source ? null : opcode switch
+                    {
+                        "SAndn1WrexecB64" or "SAndn1WrexecB32" => ~source & exec,
+                        "SAndn2WrexecB64" or "SAndn2WrexecB32" => source & ~exec,
+                        _ => null,
+                    };
+                    Write(destination, width, next);
+                    output.Exec = next ?? Atom(instruction.Pc, 1);
                     return;
                 }
             }

@@ -104,8 +104,10 @@ public sealed partial class DirectExecutionBackend
 				// The blocked mark splits time spent in host pacing (audio) off as a wait.
 				var blockedMark = SharpEmu.Libs.VideoOut.Overlay.OverlayTelemetry.HleBlockedMark;
 				var started = System.Diagnostics.Stopwatch.GetTimestamp();
+				var outerCall = SharpEmu.Libs.VideoOut.Overlay.OverlayTelemetry.EnterHleCall(importIndex, started);
 				var timedResult = directExecutionBackend.DispatchImport(importIndex, argPackPtr);
 				directExecutionBackend.ClearActiveImportIndex();
+				SharpEmu.Libs.VideoOut.Overlay.OverlayTelemetry.LeaveHleCall(outerCall);
 				SharpEmu.Libs.VideoOut.Overlay.OverlayTelemetry.RecordHleCall(
 					importIndex, started, System.Diagnostics.Stopwatch.GetTimestamp(), blockedMark);
 				CompleteImportContextTransfer(threadState, transferStubAddress);
@@ -120,6 +122,7 @@ public sealed partial class DirectExecutionBackend
 		catch (Exception ex)
 		{
             GuestThreadExecution.CompleteCurrentContextTransfer(false);
+			SharpEmu.Libs.VideoOut.Overlay.OverlayTelemetry.LeaveHleCall(default);
 			Console.Error.WriteLine(
 				$"[LOADER][ERROR] ImportDispatchGatewayManaged exception: {ex.GetType().Name}: {ex.Message}");
 			return 18446744071562199298uL;

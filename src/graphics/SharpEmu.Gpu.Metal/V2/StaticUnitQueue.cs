@@ -1,14 +1,15 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Collections.Concurrent;
 using SharpEmu.Libs.Gpu.ShaderCache;
 
 namespace SharpEmu.Gpu.Metal.V2;
 
 /// <summary>
-/// The units <see cref="MetalStaticPrecompile"/>'s workers take: the programs the game has just created, then the plan in
-/// its order. Only the plan can be told to wait: a program just created is likely to be drawn soon.
+/// The units <see cref="MetalStaticPrecompile"/>'s workers take: the programs the game has created this session, the largest
+/// first, then the plan in its order. A game creates the programs of an area while it loads it, more of them than can be
+/// compiled in that time, and what a program costs at its first use grows with its size: the ones that would freeze a frame
+/// for seconds go first. Only the plan can be told to wait: a program just created is likely to be used soon.
 /// </summary>
 internal sealed class StaticUnitQueue
 {
@@ -27,7 +28,10 @@ internal sealed class StaticUnitQueue
         PlanWaits,
     }
 
-    private readonly ConcurrentQueue<StaticShaderJob> _created = new();
+    // Under itself; by code size, then in the order of creation.
+    private readonly PriorityQueue<StaticShaderJob, (long Size, long Order)> _created = new();
+    // What was ever added: a game creates its programs again whenever it loads an area again.
+    private readonly HashSet<ulong> _createdIds = [];
     private List<StaticShaderJob> _plan = [];
     private int _last = -1;
     private int _createdCount;
@@ -42,10 +46,36 @@ internal sealed class StaticUnitQueue
 
     public int PlanLeft => Math.Max(0, Volatile.Read(ref _plan).Count - (Volatile.Read(ref _last) + 1));
 
+    /// <summary>Created units not taken yet.</summary>
+    public int CreatedLeft
+    {
+        get
+        {
+            lock (_created)
+            {
+                return _created.Count;
+            }
+        }
+    }
+
     public void AddCreated(in StaticShaderJob job)
     {
-        _created.Enqueue(job);
-        Interlocked.Increment(ref _createdCount);
+        lock (_created)
+        {
+            if (_createdIds.Add(job.Id))
+            {
+                _created.Enqueue(job, (-(long)job.CodeSize, _createdCount));
+                Interlocked.Increment(ref _createdCount);
+            }
+        }
+    }
+
+    private bool TryTakeCreated(out StaticShaderJob job)
+    {
+        lock (_created)
+        {
+            return _created.TryDequeue(out job, out _);
+        }
     }
 
     public void SetPlan(List<StaticShaderJob> plan)
@@ -59,7 +89,7 @@ internal sealed class StaticUnitQueue
     {
         while (true)
         {
-            if (_created.TryDequeue(out job))
+            if (TryTakeCreated(out job))
             {
                 return Taken.Unit;
             }

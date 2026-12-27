@@ -36,9 +36,10 @@ public static class ShaderPrewarmCompiler
         TryCompileGraphicsPrewarm(item, compiler, null, out compiled, out error, out _);
 
     // How a storage image table may be indexed is not part of the budget a graphics record is planned under: it only
-    // picks the translator's form, so a record made before the host answered it is current and is translated with it.
+    // picks the translator's form, so a record made before the host answered it is current and is translated with it. How
+    // compute samplers bind does not touch a graphics program.
     private static StableImageDescriptorLimits Budget(StableImageDescriptorLimits limits) =>
-        limits with { DynamicStorageImageIndexing = false, NonUniformStorageImageIndexing = false };
+        limits with { DynamicStorageImageIndexing = false, NonUniformStorageImageIndexing = false, IndependentComputeSamplers = false };
 
     /// <summary>
     /// As above; with <paramref name="imageLimits"/> (the stable image budget the host answers now), a record whose

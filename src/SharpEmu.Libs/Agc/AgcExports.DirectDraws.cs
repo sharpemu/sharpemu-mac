@@ -247,7 +247,7 @@ public static partial class AgcExports
             private bool IndicesMapped(ulong address, ulong size)
             {
                 if (address == 0) return false;
-                var version = GuestGpuMemoryHook.Current?.SpanVersion ?? 0;
+                var version = GuestGpuMemoryHook.Current?.MappedVersion ?? 0;
                 ref var range = ref _indexRanges[(int)(((address >> 1) * 0x9E37_79B9_7F4A_7C15ul ^ size * 0xC2B2_AE3D_27D4_EB4Ful) >> 52)];
                 if (range.Address == address && range.Size == size && range.Version == version) return true;
                 if (_owner._host.RenderHost!.ClampMappedIndexSize(address, size) != size) return false;

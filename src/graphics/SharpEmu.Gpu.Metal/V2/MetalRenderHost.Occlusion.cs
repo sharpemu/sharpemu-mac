@@ -97,14 +97,14 @@ internal sealed partial class MetalRenderHost
         var options = MetalNative.Send(MetalNative.Send(MetalNative.Class("MTLCompileOptions"), MetalNative.Selector("alloc")), MetalNative.Selector("init"));
         MetalNative.ApplyMslCompileOptions(options);
         nint error = 0;
-        var library = MetalNative.Send(_device, MetalNative.Selector("newLibraryWithSource:options:error:"),
+        var library = MetalCompilerService.Send(_device, MetalNative.Selector("newLibraryWithSource:options:error:"),
             MetalNative.NsString(OcclusionPrefixSource), options, ref error);
         MetalNative.SendVoid(options, SelRelease);
         if (library == 0) throw Fatal($"The occlusion prefix kernel did not compile: {MetalNative.DescribeError(error)}.");
         var function = MetalNative.Send(library, MetalNative.Selector("newFunctionWithName:"), MetalNative.NsString("sharpemu_occlusion_prefix"));
         MetalNative.SendVoid(library, SelRelease);
         if (function == 0) throw Fatal("The occlusion prefix function is missing.");
-        _oqPipeline = MetalNative.Send(_device, MetalNative.Selector("newComputePipelineStateWithFunction:error:"), function, ref error);
+        _oqPipeline = MetalCompilerService.Send(_device, MetalNative.Selector("newComputePipelineStateWithFunction:error:"), function, ref error);
         MetalNative.SendVoid(function, SelRelease);
         if (_oqPipeline == 0) throw Fatal($"The occlusion prefix pipeline did not build: {MetalNative.DescribeError(error)}.");
     }

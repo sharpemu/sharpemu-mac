@@ -317,7 +317,8 @@ internal sealed partial class MetalRenderHost
             var known = false;
             for (var attempt = 0; attempt < 4 && !known; attempt++)
             {
-                known = _gpuWrites.TryLatestSequenceSnapshot(start, length, out latest);
+                // The whole destination is more than what is read.
+                known = _gpuWrites.TryLatestSequenceSnapshot(start, length, out latest, pass == 0 ? MetalHostRead.Commands : HostRead);
                 if (!known)
                 {
                     Thread.SpinWait(8);
@@ -527,7 +528,7 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
-        if (!_gpuWrites.MayCover(address, size) || PendingSerialHinted(address, size) == 0)
+        if (!_gpuWrites.MayCover(address, size) || PendingSerialHinted(address, size, HostRead) == 0)
         {
             return false;
         }
@@ -543,7 +544,7 @@ internal sealed partial class MetalRenderHost
         }
 
         var copy = _pendingCopies[index];
-        if (copy.Sequence != _gpuWrites.LatestSequence(address, size))
+        if (copy.Sequence != _gpuWrites.LatestSequence(address, size, HostRead))
         {
             Interlocked.Increment(ref _copyReadOrder);
             return false;
@@ -616,7 +617,7 @@ internal sealed partial class MetalRenderHost
             var sourceAddress = copy.Source + sourceIndex * sizeof(uint);
             var runBytes = (int)(run * sizeof(uint));
             var slice = words.Slice(offset, runBytes);
-            if (IsCopySourceFinal(sourceAddress, (ulong)runBytes, completed))
+            if (IsCopySourceFinal(sourceAddress, (ulong)runBytes, completed, HostRead))
             {
                 if (!_memory.TryRead(sourceAddress, slice))
                 {
@@ -667,7 +668,7 @@ internal sealed partial class MetalRenderHost
 
         var earlier = _pendingCopies[index];
         if (earlier.Sequence >= _pendingCopies[copyIndex].Sequence ||
-            earlier.Sequence != _gpuWrites.LatestSequence(address, sizeof(uint)))
+            earlier.Sequence != _gpuWrites.LatestSequence(address, sizeof(uint), HostRead))
         {
             return false;
         }
@@ -678,7 +679,7 @@ internal sealed partial class MetalRenderHost
         }
 
         var source = earlier.Source + ((address - earlier.Destination) / sizeof(uint) % earlier.Period) * sizeof(uint);
-        return IsCopySourceFinal(source, sizeof(uint), completed) && _memory.TryRead(source, destination);
+        return IsCopySourceFinal(source, sizeof(uint), completed, HostRead) && _memory.TryRead(source, destination);
     }
 
     /// <summary>
@@ -822,15 +823,15 @@ internal sealed partial class MetalRenderHost
     {
         var index = _pendingCopies.Count == 0 ? -1 : FindPendingCopy(address, sizeof(uint), -1);
         return index >= 0 && _pendingCopies[index].Captured is not null &&
-            _pendingCopies[index].Sequence == _gpuWrites.LatestSequence(address, sizeof(uint));
+            _pendingCopies[index].Sequence == _gpuWrites.LatestSequence(address, sizeof(uint), HostRead);
     }
 
     private bool IsCapturedCopyWordConcurrent(ulong address) =>
         MetalV2Diagnostics.CopyReadThrough && ConcurrentCopyReads && PendingCopiesShared &&
         TryFindVerifiedCopyConcurrent(address, address + sizeof(uint), out var copy) && copy.Captured is not null;
 
-    private bool IsCopySourceFinal(ulong address, ulong size, ulong completed) =>
-        !(_gpuWrites.MayCover(address, size) && _gpuWrites.PendingSerial(address, size, completed) != 0) &&
+    private bool IsCopySourceFinal(ulong address, ulong size, ulong completed, MetalHostRead read = MetalHostRead.None) =>
+        !(_gpuWrites.MayCover(address, size) && _gpuWrites.PendingSerial(address, size, completed, read) != 0) &&
         !(_imageCache.MayOwn(address, size) && _imageCache.HasGpuModifiedImageBytes(address, size)) &&
         !(_cpOverlay.Count != 0 &&
           OverlayCoverageHinted(address, size) != MetalOverlayCoverage.None);
@@ -931,7 +932,7 @@ internal sealed partial class MetalRenderHost
         if ((stamp & 1) != 0 || PendingCommandWriteHolds(line, size) ||
             (_imageCache.MayOwn(line, size) && _imageCache.HasGpuModifiedImageBytes(line, size)) ||
             (_labelOverlay.Count != 0 && _labelOverlay.Coverage(line, size, assumptions.Serial) != MetalOverlayCoverage.None) ||
-            !_gpuWrites.TryPendingWordMask(line, assumptions.Serial(), out var pending, out var maskStamp) || maskStamp != stamp)
+            !_gpuWrites.TryPendingWordMask(line, assumptions.Serial(), out var pending, out var maskStamp, MetalHostRead.Commands) || maskStamp != stamp)
         {
             return;
         }

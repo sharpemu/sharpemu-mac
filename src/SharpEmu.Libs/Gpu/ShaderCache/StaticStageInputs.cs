@@ -104,7 +104,7 @@ internal static class StaticStageInputs
             Options = new StageCompileOptions { ComputeInfo = info, ComputeSystemRegisters = systemRegisters },
             Host = host,
         };
-        if (!ShaderProgramCache.TryPredictSpecialization(plan, out var specialization, out reason) || specialization is null)
+        if (!ShaderProgramCache.TryPredictSpecialization(plan, out var specialization, out var planned, out reason) || specialization is null)
         {
             return false;
         }
@@ -120,6 +120,8 @@ internal static class StaticStageInputs
             Info = info,
             SystemRegisters = systemRegisters,
             Specialization = specialization,
+            DeviceRecordCounts = planned.DeviceRecordCounts,
+            PreferHeapRecords = planned.PreferHeapRecords,
         };
         reason = string.Empty;
         return true;
@@ -459,7 +461,7 @@ internal static class StaticStageInputs
         var mode = ShaderPipelineCache.PerVertexMode;
         if (mode == ShaderPipelineCache.PerVertexInputMode.Hybrid)
         {
-            manual = Gen5ManualInterpolation.Analyze(program, controls, info.CustomInterpolationMask, pixelInputAddress,
+            manual = ManualInterpolationCache.Analyze(program, controls, info.CustomInterpolationMask, pixelInputAddress,
                 info.GuestWave32, out _);
             if (manual is not null && manual.Interpolants.Count + (int)attributeCount > MaxPixelInputVectors)
             {

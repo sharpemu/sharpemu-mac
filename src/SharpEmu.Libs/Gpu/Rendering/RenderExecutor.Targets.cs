@@ -435,12 +435,23 @@ public sealed partial class RenderExecutor
     }
 
     // Whether the pixel program of an attachment-less draw stores to memory. The pixel stage
-    // only decodes once it is active, so the program is compiled to find out; the answer is
-    // remembered per pixel program address because such draws arrive by the thousand. On a
+    // only decodes once it is active, so a program with store instructions is compiled to find out;
+    // the answer is remembered per pixel program address because such draws arrive by the thousand. On a
     // positive answer the pixel stage stays active; otherwise the state is left as it was.
+    // Only what holds for the program is remembered, and only while the address holds that program: a title that streams
+    // its shaders puts another one there. A draw whose program was not available, or whose written buffers were empty,
+    // answers for itself alone - remembered, it would drop every later draw of a program whose stores are its only output.
     private bool PixelStageWritesMemory(RegisterBanks banks, ref DrawState state)
     {
         var address = banks.Shader.Pixel.Address;
+        var programState = _pipelines.ProgramState;
+        var stamp = (programState.ContentEpoch, programState.Registrations);
+        if (stamp != _pixelStoreDecisionsStamp)
+        {
+            _pixelStoreDecisions.Clear();
+            _pixelStoreDecisionsStamp = stamp;
+        }
+
         if (_pixelStoreDecisions.TryGetValue(address, out var known))
         {
             state.PixelActive = known;
@@ -454,10 +465,20 @@ public sealed partial class RenderExecutor
             return known;
         }
 
+        // Most of these programs have no store at all, and the registers that say which inputs a pixel program gets
+        // belong to whatever was drawn since it was bound: compiling it with them can fail where the program is fine.
+        if (!_pipelines.PixelProgramMayStore(banks))
+        {
+            _pixelStoreDecisions[address] = false;
+            return false;
+        }
+
         state.PixelActive = true;
         state.Programs = null!;
         ResolveShaderPrograms(banks, ref state);
-        var writes = state.Programs.Available && DrawWritesMemory(state.Programs.PixelInput.Stage);
+        var available = state.Programs.Available;
+        var stage = state.Programs.PixelInput.Stage;
+        var writes = available && DrawWritesMemory(stage);
         state.PixelActive = writes;
         // The programs were resolved with the pixel stage on; a draw that does not store resolves them again.
         if (!writes)
@@ -465,7 +486,11 @@ public sealed partial class RenderExecutor
             state.Programs = null!;
         }
 
-        _pixelStoreDecisions[address] = writes;
+        if (writes || (available && stage.Program is { WritesAnyBuffer: false }))
+        {
+            _pixelStoreDecisions[address] = writes;
+        }
+
         return writes;
     }
 

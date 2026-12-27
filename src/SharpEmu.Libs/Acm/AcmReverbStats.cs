@@ -43,6 +43,8 @@ internal static class AcmReverbStats
     private static long _sharedMixes;
     private static long _ranOnWorker;
     private static long _waitTicks;
+    private static long _transformedFilters;
+    private static long _refusedTransforms;
     private static readonly long[] SharedMixRefusals = new long[(int)SharedMixRefusal.Count];
 
     /// <summary>Why a shared mix (one pass over a mono ring for every filter channel) was not taken.</summary>
@@ -219,6 +221,14 @@ internal static class AcmReverbStats
         }
     }
 
+    /// <summary>Filter partitions sceAcm_FFT transformed since the process started (they come in bursts, at a load).</summary>
+    internal static void TransformedFilter(int partitions) => Interlocked.Add(ref _transformedFilters, partitions);
+
+    /// <summary>sceAcm_FFT jobs since the process started whose form is not known; always counted.</summary>
+    internal static long RefusedTransforms => Interlocked.Read(ref _refusedTransforms);
+
+    internal static void RefusedTransform() => Interlocked.Increment(ref _refusedTransforms);
+
     internal static void HistoryLookup(bool hit) => Count(ref hit ? ref _historyHits : ref _historyMisses);
 
     internal static void FilterLookup(bool hit) => Count(ref hit ? ref _filterHits : ref _filterMisses);
@@ -284,6 +294,7 @@ internal static class AcmReverbStats
             $"cache_peak_mb={AcmSpectrumCache.Shared.PeakBytes / 1048576.0:F1} mxcsr={Mxcsr()} " +
             $"phase_ms_per_call: {split} untimed={(wallMs - phases.Sum()) / calls:F3} " +
             $"compared_kb_per_call={compared / 1024.0 / calls:F0} " +
+            $"fft_blocks_total={Interlocked.Read(ref _transformedFilters)} fft_refused_total={RefusedTransforms} " +
             $"zero_transforms_skipped={Interlocked.Exchange(ref _zeroTransformsSkipped, 0)} " +
             $"shared_mix={Interlocked.Exchange(ref _sharedMixes, 0)} shared_mix_refused=" +
             string.Join(',', Enumerable.Range(0, (int)SharedMixRefusal.Count).Select(reason =>

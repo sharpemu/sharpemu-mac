@@ -3,6 +3,7 @@
 
 using SharpEmu.Gpu.Metal.V2;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Scheduling;
 using Xunit;
 
 namespace SharpEmu.Gpu.Metal.Tests;
@@ -40,6 +41,28 @@ public sealed class MetalImagePageOwnersTests
         Assert.True(owners.FindFine((address >> MetalImagePageOwners.FinePageBits) + 2) is null or { Count: 0 });
         Assert.True(owners.MayHaveOwners(address, 1));
         Assert.NotEqual(versionBefore, owners.VersionSum(address, 1));
+    }
+
+    // A holder of a version sum that reads the change count before it checked the sum may skip the sum while the count
+    // stands, so every image that comes or goes has to move it, on fine pages and on whole ones.
+    [Theory]
+    [InlineData(FinePage)]
+    [InlineData(2 * OwnerPage)]
+    public void EveryImageThatComesOrGoesMovesTheChangeCount(ulong size)
+    {
+        var owners = new MetalImagePageOwners();
+        var image = new ResourceSlotIdentifier(9, 1);
+        var before = owners.Changes;
+        Assert.True(before >= 0, "-1 stands for a sum never checked");
+
+        owners.Add(Base, size, image);
+        var added = owners.Changes;
+        Assert.NotEqual(before, added);
+        _ = owners.StampVersionSum(Base, size);
+        Assert.Equal(added, owners.Changes);
+
+        owners.Remove(Base, size, image);
+        Assert.NotEqual(added, owners.Changes);
     }
 
     [Fact]
@@ -169,5 +192,90 @@ public sealed class MetalImagePageOwnersTests
         var wide = owners.StampVersionSum(Base, 2 * OwnerPage);
         owners.Add(Base + OwnerPage + 7 * FinePage, FinePage, new ResourceSlotIdentifier(13, 1));
         Assert.NotEqual(wide, owners.StampVersionSum(Base, 2 * OwnerPage));
+    }
+
+    // The counts are looked at whole vectors at a time, a leaf of 256 MiB after the other: the first and last page of a range, a
+    // leaf no image was ever in, and one whose images all left.
+    [Fact]
+    public void ARangeOfAnySizeHasOwnersExactlyWhereItSharesAFinePageWithAnImage()
+    {
+        const ulong Leaf = 1UL << 28;
+        var random = new Random(5);
+        var owners = new MetalImagePageOwners();
+        var images = new List<(ulong First, ulong Last, ulong Address, ulong Size, ResourceSlotIdentifier Id)>();
+        for (var step = 0; step < 4_000; step++)
+        {
+            if (images.Count > 12 || (images.Count != 0 && random.Next(4) == 0))
+            {
+                var gone = random.Next(images.Count);
+                owners.Remove(images[gone].Address, images[gone].Size, images[gone].Id);
+                images.RemoveAt(gone);
+            }
+            else
+            {
+                // Often at the end of a leaf.
+                var at = Base + (ulong)random.Next(4) * 2 * Leaf + (random.Next(2) == 0 ? Leaf - (ulong)random.Next(1, 4) * FinePage : (ulong)random.Next(4096) * FinePage);
+                var bytes = (ulong)random.Next(1, 6) * FinePage / 2;
+                var id = new ResourceSlotIdentifier((uint)step + 1, 1);
+                owners.Add(at, bytes, id);
+                images.Add((at / FinePage, (at + bytes - 1) / FinePage, at, bytes, id));
+            }
+
+            var address = Base + (ulong)random.Next(8 * 4096) * FinePage + (ulong)random.Next((int)FinePage);
+            var size = random.Next(3) == 0 ? (ulong)random.Next(1, 0x2000) : (ulong)random.Next(1, 3 * 4096) * FinePage;
+            var (first, last) = (address / FinePage, (address + size - 1) / FinePage);
+            Assert.Equal(images.Any(image => image.First <= last && first <= image.Last), owners.MayHaveOwners(address, size));
+        }
+    }
+}
+
+/// <summary>Which blocks of guest memory hold one of a set of addresses (MetalStartBlocks).</summary>
+public sealed class MetalStartBlocksTests
+{
+    [Fact]
+    public void ARangeMayHoldAnAddressExactlyWhileOneIsInItsBlocks()
+    {
+        const ulong Block = 1UL << MetalStartBlocks.BlockBits;
+        var blocks = new MetalStartBlocks();
+        Assert.False(blocks.MayHold(0, ulong.MaxValue));
+
+        blocks.Add(5 * Block + 7);
+        blocks.Add(6 * Block - 1);
+        Assert.True(blocks.MayHold(5 * Block + 100, 5 * Block + 200));
+        Assert.True(blocks.MayHold(0, 5 * Block));
+        Assert.True(blocks.MayHold(6 * Block - 1, 900 * Block));
+        Assert.False(blocks.MayHold(0, 5 * Block - 1));
+        Assert.False(blocks.MayHold(6 * Block, 900 * Block));
+
+        blocks.Remove(5 * Block + 7);
+        Assert.True(blocks.MayHold(5 * Block, 5 * Block));
+        blocks.Remove(6 * Block - 1);
+        Assert.False(blocks.MayHold(0, ulong.MaxValue));
+    }
+
+    // Nothing past the tracked address space is lost: it shares the last block.
+    [Fact]
+    public void AnAddressPastTheTrackedSpaceIsStillFound()
+    {
+        var blocks = new MetalStartBlocks();
+        blocks.Add(ulong.MaxValue - 5);
+        Assert.True(blocks.MayHold(1UL << 60, ulong.MaxValue));
+        Assert.True(blocks.MayHold(0, MetalImagePageOwners.AddressSpaceSize - 1));
+        Assert.False(blocks.MayHold(0, MetalImagePageOwners.AddressSpaceSize / 2));
+    }
+
+    // Refused, not counted below zero; a speculative thread's fatal is an exception instead of the end of the process.
+    [Fact]
+    public void AnAddressThatWasNeverAddedCannotLeave()
+    {
+        var blocks = new MetalStartBlocks();
+        blocks.Add(0x1000);
+        blocks.Remove(0x1000);
+
+        Assert.Throws<GpuFatal.AbandonedWorkException>(() => GpuFatal.Speculatively(() =>
+        {
+            blocks.Remove(0x1000);
+            return 0;
+        }));
     }
 }

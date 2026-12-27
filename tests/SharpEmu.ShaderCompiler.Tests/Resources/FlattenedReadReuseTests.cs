@@ -49,6 +49,7 @@ public sealed class FlattenedReadReuseTests
         Assert.False(plan.Info.UsesDeviceAddresses);
         Assert.Empty(plan.DeviceAddressRanges);
         Assert.Equal((int)(components * 2), request.FlattenedSlotByMemoryIndex.Count);
+        Assert.Same(plan.FlattenedSlotByMemoryIndex, request.FlattenedSlotByMemoryIndex);
         var memory = new TestWordMemory { Words = [11, 22, 33, 44] };
         Assert.True(RuntimeValueEvaluator.FlattenResourceTable(plan, Inputs([0x1000, 0], memory.Read), out var table));
         Assert.Equal(memory.Words.Take((int)components), table);

@@ -96,9 +96,29 @@ public sealed class GraphicsPrewarmList : IDisposable
         }
     }
 
+    private volatile bool _loadedReleased;
+
+    /// <summary>
+    /// Lets go of the loaded programs once everything that reads them has them (<see cref="Loaded"/> hands out references):
+    /// the list itself needs only their identities from then on. Asking for them afterwards throws.
+    /// </summary>
+    public void ReleaseLoaded()
+    {
+        _loadedReleased = true;
+        _loadedCodes.Clear();
+        _loadedCodes.TrimExcess();
+        _loaded.Clear();
+        _loaded.TrimExcess();
+    }
+
     /// <summary>The recorded programs whose guest code is on the list, in the order they were first recorded.</summary>
     public IReadOnlyList<Item> Loaded()
     {
+        if (_loadedReleased)
+        {
+            throw new InvalidOperationException("The graphics prewarm list's loaded programs were released; nothing may read them any more.");
+        }
+
         var result = new List<Item>(_loaded.Count);
         foreach (var (identity, codeKey, body) in _loaded)
         {
@@ -224,7 +244,16 @@ public sealed class GraphicsPrewarmList : IDisposable
         ulong identity;
         // The start that replays the list says whether it has the bindless heap (ShaderPrewarmCompiler). In the record it
         // would change every identity, and each title would record all its programs a second time.
-        record = record with { Host = record.Host with { BindlessHeap = null } };
+        // How compute samplers bind (IndependentComputeSamplers) is no part of a graphics program either.
+        record = record with
+        {
+            Host = record.Host with
+            {
+                BindlessHeap = null,
+                ComputeImageLimits = record.Host.ComputeImageLimits with { IndependentComputeSamplers = false },
+                GraphicsImageLimits = record.Host.GraphicsImageLimits with { IndependentComputeSamplers = false },
+            },
+        };
         try
         {
             // The values of the user data are the draw's; the translation reads their count.
@@ -448,7 +477,8 @@ public sealed class GraphicsPrewarmList : IDisposable
         // Dense storage tables are for compute programs; this list holds graphics.
         (type == typeof(StableImageDescriptorLimits) &&
             property is nameof(StableImageDescriptorLimits.DynamicStorageImageIndexing)
-                or nameof(StableImageDescriptorLimits.NonUniformStorageImageIndexing)) ||
+                or nameof(StableImageDescriptorLimits.NonUniformStorageImageIndexing)
+                or nameof(StableImageDescriptorLimits.IndependentComputeSamplers)) ||
         (type == typeof(BindlessHeapDescriptor) &&
             property is nameof(BindlessHeapDescriptor.PointeeOffset) or nameof(BindlessHeapDescriptor.FieldBytes)) ||
         // Never written here (Record).
@@ -467,7 +497,8 @@ public sealed class GraphicsPrewarmList : IDisposable
         // Found from the program again when it is made (ShaderProgramCache); the defaults say that nothing is known.
         (type == typeof(ShaderProgramInfo) &&
             property is nameof(ShaderProgramInfo.HeapImageArrays) or nameof(ShaderProgramInfo.RecordTableSources)
-                or nameof(ShaderProgramInfo.DeviceAddressHandleCount) or nameof(ShaderProgramInfo.DeviceWritesOnlyThroughTables)) ||
+                or nameof(ShaderProgramInfo.DeviceAddressHandleCount) or nameof(ShaderProgramInfo.DeviceWritesOnlyThroughTables)
+                or nameof(ShaderProgramInfo.FixedStores)) ||
         // A frontend's own counter of the textures it prepared; no translation reads it.
         (type == typeof(IShaderFrontend) && property == nameof(IShaderFrontend.PreparedTextureVersion));
 

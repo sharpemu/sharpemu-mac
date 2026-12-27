@@ -7,6 +7,7 @@ using System.Reflection;
 using SharpEmu.Core.Cpu.Native;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.VideoOut.Overlay;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Cpu;
@@ -114,6 +115,62 @@ public sealed class GuestSchedulerWakeStressTests
 
         harness.RunToCompletion();
         Assert.Equal(pairs * rounds * 2, completed);
+    }
+
+    // The wait's import call is over at once and the guest thread parks: the overlay must see the time until the scheduler
+    // runs it again as one call that waited, or it shows the thread as busy with guest code.
+    [NativeX64Fact]
+    public void AParkedGuestThreadIsOneWaitingCallInTheOverlay()
+    {
+        const int waitImport = 77;
+        OverlayTelemetry.ManualBuildForTests = true;
+        OverlayTelemetry.ResetForTests();
+        OverlayTelemetry.DataSource.SetCaptureDemand(OverlayCaptureDemand.Timeline);
+        try
+        {
+            using var harness = new Harness();
+            var sema = harness.CreateSema();
+            var parked = new ManualResetEventSlim();
+            var calls = new List<(long Start, long End, int Import, OverlayLane Lane)>();
+            var entered = 0L;
+            var signalled = 0L;
+            harness.AddThread(2, (ctx, _, _, step) =>
+            {
+                if (step == 1)
+                {
+                    var open = OverlayTelemetry.RoundTripForTests(OverlayTelemetry.CurrentThreadIdForTests, (_, _) => { }, calls);
+                    Assert.Equal(0, open.StartTicks);
+                    return Ok;
+                }
+
+                // As the import gateway times a call.
+                entered = Stopwatch.GetTimestamp();
+                var outer = OverlayTelemetry.EnterHleCall(waitImport, entered);
+                var result = harness.WaitSema(ctx, sema);
+                OverlayTelemetry.LeaveHleCall(outer);
+                parked.Set();
+                return result;
+            }, result => result == Ok);
+            harness.AddThread(1, (ctx, _, _) =>
+            {
+                Assert.True(parked.Wait(Deadline));
+                Harness.Spin(20_000);
+                signalled = Stopwatch.GetTimestamp();
+                return KernelSemaphoreCompatExports.KernelSignalSema(ctx, sema, 1);
+            }, result => result == Ok);
+            harness.RunToCompletion();
+
+            var wait = Assert.Single(calls);
+            Assert.Equal(waitImport | OverlayTelemetry.MostlyBlockedCall, wait.Import);
+            var tolerance = Stopwatch.Frequency / 10_000;
+            Assert.InRange(wait.Start, entered - tolerance, entered + tolerance);
+            Assert.True(wait.End >= signalled - tolerance, "the wait ended before the signal");
+        }
+        finally
+        {
+            OverlayTelemetry.DataSource.SetCaptureDemand(OverlayCaptureDemand.None);
+            OverlayTelemetry.ResetForTests();
+        }
     }
 
     [NativeX64Fact]

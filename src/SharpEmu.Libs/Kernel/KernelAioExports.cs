@@ -386,6 +386,11 @@ public static partial class KernelMemoryCompatExports
                     return done == 0 ? SceAioEfault : (long)done;
                 }
 
+                if (read > 0)
+                {
+                    Media.MoviePlaybackTrace.Shared?.Read("aio", OpenFileName(stream), (ulong)position, (ulong)read, transfer.Buffer + done, 0, 0, memory.TryRead);
+                }
+
                 done += (ulong)Math.Max(read, 0);
                 if (read < chunk)
                 {

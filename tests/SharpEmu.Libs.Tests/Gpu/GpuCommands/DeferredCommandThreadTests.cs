@@ -125,7 +125,9 @@ public sealed class DeferredCommandThreadTests
         var moved = new List<(string Item, DeferredCommandThread.StoreSource Source)>();
         var held = new List<(string Item, bool Over, bool Beside)>();
         using var done = new ManualResetEventSlim();
-        producer = new DeferredCommandThread(queue, host.Memory, _ => { }, null, () => { }, false);
+        // Holds the first item, so that none has run while the ranges of the queued ones are asked for.
+        using var asked = new ManualResetEventSlim();
+        producer = new DeferredCommandThread(queue, host.Memory, work => ((Draw)work).Run(), null, () => { }, false);
         void Queue(string name, Action enqueue)
         {
             var position = producer.StorePosition;
@@ -142,7 +144,7 @@ public sealed class DeferredCommandThreadTests
 
         Assert.True(queue.TryEnqueueControlBarrier(() =>
         {
-            Queue("storeless draw", () => producer.EnqueueDeferred(new Draw(() => { }, Storeless: true), isDraw: true));
+            Queue("storeless draw", () => producer.EnqueueDeferred(new Draw(() => asked.Wait(TimeSpan.FromSeconds(10)), Storeless: true), isDraw: true));
             Queue("draw", () => producer.EnqueueDeferred(new Draw(() => { }, Storeless: false), isDraw: true));
             Queue("dispatch", () => producer.EnqueueDeferredDispatch(new Draw(() => { }, Storeless: false), hasJob: false));
             Queue("call", () => producer.Post(() => { }));
@@ -153,6 +155,7 @@ public sealed class DeferredCommandThreadTests
             Named("label", At + 0x20000, address => producer.PostLabel(() => { }, address, 8));
             Named("write", At + 0x30000, address => producer.PostWrite(() => { }, address, new byte[8]));
             Named("store", At + 0x40000, address => producer.PostOwnedWrite(address, new byte[8]));
+            asked.Set();
             producer.RunQueued();
             held.Add(("after", producer.HoldsNamedStore(At - 0x1000, 0x50000), false));
             done.Set();

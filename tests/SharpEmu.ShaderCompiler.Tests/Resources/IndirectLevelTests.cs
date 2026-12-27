@@ -16,6 +16,9 @@ public sealed class IndirectLevelTests
         internal uint Pointer = 0x4000;
         internal int Guards, Prepared, Reads;
         internal bool Decline;
+        // The runs a call for a level leaves to their words, or null to refuse the call.
+        internal ulong? Left;
+        internal int RunCalls;
         public bool CanSkipFullGuard { get; set; }
         private uint At(ulong a) => a switch { 0x1000 => Pointer, 0x2000 => 0x5000, 0x1008 or 0x2008 => 256, _ => 0 };
 
@@ -26,6 +29,18 @@ public sealed class IndirectLevelTests
             foreach (var run in runs)
                 for (var i = run.Start; i < run.End; i++)
                     (values[targets[i]], valid[targets[i]]) = (At(addresses[run.Start] + (uint)offsets[i]), true);
+            return true;
+        }
+
+        public bool TryRuns(MaterializationProgram.WordRun[] runs, ulong[] addresses, int[] targets, int[] offsets,
+            ulong[] values, bool[] valid, out ulong left)
+        {
+            left = Left ?? 0;
+            if (Left is null) return false;
+            RunCalls++;
+            for (var run = 0; run < runs.Length; run++)
+                for (var i = runs[run].Start; ((left >> run) & 1) == 0 && i < runs[run].End; i++)
+                    (values[targets[i]], valid[targets[i]]) = (At(addresses[runs[run].Start] + (uint)offsets[i]), true);
             return true;
         }
 
@@ -45,12 +60,13 @@ public sealed class IndirectLevelTests
             return true;
         }
 
-        internal ResourceSnapshot Read(ShaderResourcePlan plan, uint[] user, GuestWordsComparer? compare = null)
+        internal ResourceSnapshot Read(ShaderResourcePlan plan, uint[] user, GuestWordsComparer? compare = null, bool indirect = true,
+            bool prepares = true)
         {
             var inputs = new ResourceRuntimeInputs { UserData = user, ReadMemory = Word, ReadCleanMemory = Word,
-                ReadResidentMemory = Resident, PrepareWordReads = Prepare, CompareGuestWords = compare };
+                ReadResidentMemory = Resident, PrepareWordReads = prepares ? Prepare : null, CompareGuestWords = compare };
             var previous = MaterializationProgram.IndirectRebind;
-            MaterializationProgram.IndirectRebind = true;
+            MaterializationProgram.IndirectRebind = indirect;
             try
             {
                 var snapshot = new ResourceSnapshot();
@@ -83,6 +99,54 @@ public sealed class IndirectLevelTests
         Assert.Equal(2 * calls, reader.Reads);
     }
 
+    // Outside an indirect rebind, the runs of a level in one call, with those it leaves read word by word; a host that
+    // prepares nothing is asked the same.
+    [Theory]
+    [InlineData(0UL, 0)]
+    [InlineData(1UL, 4)]
+    [InlineData(2UL, 4)]
+    [InlineData(3UL, 8)]
+    public void RunsLeftByACallForTheirLevelAreReadWordByWord(ulong left, int words)
+    {
+        var plan = Extract(Program(ScalarLoad(0, 0, 8, 4), ScalarLoad(8, 2, 12, 4), BufferLoad(16, 8),
+            BufferLoad(24, 12), EndProgram(32)), userDataCount: 4);
+        var plain = new Reader();
+        var expected = plain.Read(plan, [0x1000, 0, 0x2000, 0], indirect: false).Buffers.Select(words => words.ToArray()).ToArray();
+        Assert.True(plain.Reads > 0);
+        foreach (var prepares in new[] { true, false })
+        {
+            var reader = new Reader { Left = left };
+            var snapshot = reader.Read(plan, [0x1000, 0, 0x2000, 0], indirect: false, prepares: prepares);
+            Assert.Equal(expected, snapshot.Buffers.Select(buffer => buffer.ToArray()));
+            Assert.Equal((1, words, 0), (reader.RunCalls, reader.Reads, reader.Prepared));
+        }
+    }
+
+    // Four words at a time and the rest one by one, into registers that follow each other; the ones around them stay.
+    [Theory]
+    [InlineData(4)]
+    [InlineData(7)]
+    [InlineData(8)]
+    [InlineData(17)]
+    public void ARunIsStoredIntoItsRegistersAlone(int words)
+    {
+        var bytes = MemoryMarshal.AsBytes(Enumerable.Range(0, words).Select(word => 0xF0000001u + (uint)word).ToArray().AsSpan()).ToArray();
+        int[] offsets = [.. Enumerable.Range(0, words).Select(word => word * 4)];
+        foreach (var linear in new[] { true, false })
+        {
+            int[] targets = [.. Enumerable.Range(0, words).Select(word => linear ? 3 + word : 3 + words - 1 - word)];
+            var values = Enumerable.Repeat(ulong.MaxValue, words + 6).ToArray();
+            var valid = new bool[words + 6];
+            MaterializationProgram.StoreRun(new(0, words, words * 4, linear ? 3 : -1), bytes, targets, offsets, values, valid);
+            for (var register = 0; register < values.Length; register++)
+            {
+                var word = Array.IndexOf(targets, register);
+                Assert.Equal(word >= 0 ? 0xF0000001ul + (ulong)word : ulong.MaxValue, values[register]);
+                Assert.Equal(word >= 0, valid[register]);
+            }
+        }
+    }
+
     // A host that compares recorded words (ResourceMaterializer.ReadProofs) records every evaluation. The words a level
     // reader read are in the proof as they are without one, so a revalidation still sees any of them change.
     [Fact]
@@ -104,10 +168,10 @@ public sealed class IndirectLevelTests
     {
         var plan = Extract(Program(ScalarLoad(0, 0, 8, 4), ScalarLoad(8, 2, 12, 4), BufferLoad(16, 8),
             BufferLoad(24, 12), EndProgram(32)), userDataCount: 4);
-        MaterializationProgram.ReadProof Record(Reader reader)
+        MaterializationProgram.ReadProof Record(Reader reader, bool indirect = true)
         {
             var proof = ResourceMaterializer.ReadProofOf(reader.Read(plan, [0x1000, 0, 0x2000, 0],
-                (addresses, lengths, recorded) => true));
+                (addresses, lengths, recorded) => true, indirect));
             Assert.NotNull(proof);
             return proof;
         }
@@ -123,6 +187,14 @@ public sealed class IndirectLevelTests
         Assert.Equal(fromWords.Lengths, fromGroup.Lengths);
         Assert.Equal(fromWords.Bytes, fromGroup.Bytes);
         Assert.Equal(fromWords.Unreadable, fromGroup.Unreadable);
+        foreach (var left in new ulong[] { 0, 1, 2 })
+        {
+            var fromRuns = Record(new Reader { Left = left }, indirect: false);
+            Assert.Equal(fromWords.Addresses, fromRuns.Addresses);
+            Assert.Equal(fromWords.Lengths, fromRuns.Lengths);
+            Assert.Equal(fromWords.Bytes, fromRuns.Bytes);
+            Assert.Equal(fromWords.Unreadable, fromRuns.Unreadable);
+        }
     }
 
     [Fact]

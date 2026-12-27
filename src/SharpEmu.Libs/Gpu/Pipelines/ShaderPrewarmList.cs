@@ -17,9 +17,14 @@ namespace SharpEmu.Libs.Gpu.Pipelines;
 
 internal sealed class RecordingCpuMemory(ICpuMemory inner) : ICpuMemory, ICpuMemoryWrapper
 {
-    private readonly List<(ulong Address, byte[] Bytes)> _reads = [];
+    // The bytes read, as runs. Decoding reads a program dword by dword in order, so a read that starts in the last run or
+    // right behind it only extends that run: a program of 100,000 dwords is one buffer, not 100,000 arrays to sort.
+    private readonly List<(ulong Address, List<byte> Bytes)> _runs = [];
 
     public ICpuMemory Inner => inner;
+
+    /// <summary>The runs held now (tests).</summary>
+    internal int RunCount => _runs.Count;
 
     public bool TryRead(ulong virtualAddress, Span<byte> destination)
     {
@@ -28,48 +33,66 @@ internal sealed class RecordingCpuMemory(ICpuMemory inner) : ICpuMemory, ICpuMem
             return false;
         }
 
-        _reads.Add((virtualAddress, destination.ToArray()));
+        if (destination.IsEmpty)
+        {
+            return true;
+        }
+
+        if (_runs.Count == 0 || !TryExtend(_runs[^1], virtualAddress, destination))
+        {
+            var bytes = new List<byte>(Math.Max(destination.Length, 256));
+            bytes.AddRange(destination);
+            _runs.Add((virtualAddress, bytes));
+        }
+
         return true;
     }
 
     public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source) => false;
 
+    // Adds what the run does not hold yet; false for a read that starts before the run or past its end.
+    private static bool TryExtend((ulong Address, List<byte> Bytes) run, ulong address, ReadOnlySpan<byte> data)
+    {
+        if (address < run.Address || address - run.Address > (ulong)run.Bytes.Count)
+        {
+            return false;
+        }
+
+        var known = run.Bytes.Count - (int)(address - run.Address);
+        if (known < data.Length)
+        {
+            run.Bytes.AddRange(data[known..]);
+        }
+
+        return true;
+    }
+
     public CodeRange[] TakeRanges()
     {
-        _reads.Sort(static (left, right) => left.Address.CompareTo(right.Address));
+        _runs.Sort(static (left, right) => left.Address.CompareTo(right.Address));
         var ranges = new List<CodeRange>();
-        ulong start = 0;
-        var bytes = new List<byte>();
-        foreach (var (address, data) in _reads)
+        (ulong Address, List<byte> Bytes)? merged = null;
+        foreach (var run in _runs)
         {
-            var end = start + (ulong)bytes.Count;
-            if (bytes.Count != 0 && address <= end)
+            if (merged is { } last)
             {
-                var overlap = (int)(end - address);
-                if (overlap < data.Length)
+                if (TryExtend(last, run.Address, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(run.Bytes)))
                 {
-                    bytes.AddRange(data.AsSpan(overlap).ToArray());
+                    continue;
                 }
 
-                continue;
+                ranges.Add(new CodeRange(last.Address, last.Bytes.ToArray()));
             }
 
-            if (bytes.Count != 0)
-            {
-                ranges.Add(new CodeRange(start, bytes.ToArray()));
-            }
-
-            start = address;
-            bytes.Clear();
-            bytes.AddRange(data);
+            merged = run;
         }
 
-        if (bytes.Count != 0)
+        if (merged is { } final)
         {
-            ranges.Add(new CodeRange(start, bytes.ToArray()));
+            ranges.Add(new CodeRange(final.Address, final.Bytes.ToArray()));
         }
 
-        _reads.Clear();
+        _runs.Clear();
         return ranges.ToArray();
     }
 }
@@ -162,6 +185,8 @@ public sealed class ComputePrewarmRecord
     // The program's image table selects more images than a draw can bind, so its plan reads them from the bindless heap
     // (ShaderProgramCache.PreferHeapRecords). The prewarm plans it the same way, or its compile would never be reused.
     public bool PreferHeapRecords { get; init; }
+    // The program reads from its shader data how its buffers place their records (ShaderResourcePlan.RuntimeBufferFlags).
+    public bool ReadsBufferFlags() => Specialization.Buffers.Exists(static buffer => buffer.PackedStride == PortableBufferWord.RuntimeFlags);
 
     public (ulong Hash, uint CodeSize, ulong Address, ulong ContinuationAddressOffset) CodeKey =>
         (Hash, CodeSize, Address, ContinuationAddressOffset);
@@ -441,7 +466,9 @@ public sealed partial class ShaderPrewarmList : IDisposable
     private readonly ConcurrentDictionary<ulong, bool> _linkedCompiles = new();
     // The programs a record says plan their image tables as heap records, by hash, code size and continuation offset.
     private readonly ConcurrentDictionary<(ulong Hash, uint CodeSize, ulong ContinuationAddressOffset), byte> _heapRecordPrograms = new();
+    private readonly ConcurrentDictionary<(ulong Hash, uint CodeSize, ulong ContinuationAddressOffset), byte> _bufferFlagPrograms = new();
     private readonly HashSet<ulong> _computes = [];
+    private readonly ConcurrentDictionary<(ulong Hash, uint CodeSize), byte> _computePrograms = new();
     private readonly Dictionary<ulong, float> _computeFirstUses = new();
     private readonly Dictionary<ulong, float> _computeCosts = new();
     private readonly Dictionary<(ulong Hash, uint CodeSize, ulong Address, ulong ContinuationAddressOffset), ShaderCodeCapture> _loadedCodes = new();
@@ -623,6 +650,42 @@ public sealed partial class ShaderPrewarmList : IDisposable
         }
     }
 
+    private volatile bool _loadedReleased;
+
+    // Lets go of the records and the code the file held, once whoever prewarms them has taken them: nothing else reads them,
+    // and a large title's took some 60 MB for the rest of the session. Asking for them afterwards throws; what this session
+    // records is not touched.
+    public void ReleaseLoaded()
+    {
+        _loadedReleased = true;
+        _loadedCodes.Clear();
+        _loadedCodes.TrimExcess();
+        _loadedComputes.Clear();
+        _loadedComputes.TrimExcess();
+        _loadedPixels.Clear();
+        _loadedPixels.TrimExcess();
+        _loadedVertices.Clear();
+        _loadedVertices.TrimExcess();
+        _loadedPreRasterizations.Clear();
+        _loadedPreRasterizations.TrimExcess();
+        _graphicsOrder.Clear();
+        _graphicsOrder.TrimExcess();
+        _loadedGraphicsCodes.Clear();
+        _loadedGraphicsCodes.TrimExcess();
+        _loadedStages.Clear();
+        _loadedStages.TrimExcess();
+        _loadedGraphics.Clear();
+        _loadedGraphics.TrimExcess();
+    }
+
+    private void RequireLoaded()
+    {
+        if (_loadedReleased)
+        {
+            throw new InvalidOperationException("The prewarm list's loaded records were released; nothing may read them any more.");
+        }
+    }
+
     // The recorded compute programs in prewarm order (LoadedComputeStarts).
     public IReadOnlyList<(ComputePrewarmRecord Record, ShaderCodeCapture Code)> LoadedComputes() =>
         [.. LoadedComputeStarts().Select(static item => (item.Record, item.Code))];
@@ -633,6 +696,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
     // under the gate; the loaded records and codes are written only while the file loads.
     public IReadOnlyList<(ComputePrewarmRecord Record, ShaderCodeCapture Code, float StartBy)> LoadedComputeStarts()
     {
+        RequireLoaded();
         var identities = _loadedComputes.Select(static record => Identity(record)).ToArray();
         var startBy = new float[identities.Length];
         lock (_gate)
@@ -664,6 +728,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
     // The recorded whole pipelines whose stage programs and code loaded, in the order sessions created them.
     internal IReadOnlyList<PipelinePrewarmItem> LoadedPipelines()
     {
+        RequireLoaded();
         var stages = new Dictionary<ulong, PrewarmStage?>();
         PrewarmStage? Stage(ulong identity)
         {
@@ -722,7 +787,14 @@ public sealed partial class ShaderPrewarmList : IDisposable
     }
 
     // The global cache stamp cannot certify a separate caller cache or pipeline binary file.
-    public bool HasLinkedComputes => _loadedComputes.Any(record => record.Linked is not null);
+    public bool HasLinkedComputes
+    {
+        get
+        {
+            RequireLoaded();
+            return _loadedComputes.Any(record => record.Linked is not null);
+        }
+    }
 
     public static ulong Identity(ComputePrewarmRecord record) => XxHash3.HashToUInt64(SerializeCompute(record, address: 0));
 
@@ -844,6 +916,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
                 }
             }
 
+            RequireLoaded();
             // The loaded records and their order are written only while the file loads.
             var recorded = new Dictionary<ulong, int>(_loadedComputes.Count);
             for (var index = 0; index < _loadedComputes.Count; index++)
@@ -899,6 +972,22 @@ public sealed partial class ShaderPrewarmList : IDisposable
     public bool PrefersHeapRecords(ulong hash, uint codeSize, ulong continuationAddressOffset) =>
         _heapRecordPrograms.ContainsKey((hash, codeSize, continuationAddressOffset));
 
+    // Whether a session found that the compute program's buffers place their records in too many ways to compile it for each
+    // (ShaderResourcePlan.RuntimeBufferFlags), so a later session has it read the flags from the start.
+    public bool ReadsBufferFlags(ulong hash, uint codeSize, ulong continuationAddressOffset) =>
+        _bufferFlagPrograms.ContainsKey((hash, codeSize, continuationAddressOffset));
+
+    private void NoteBufferFlags(ComputePrewarmRecord record)
+    {
+        if (record.ReadsBufferFlags())
+        {
+            _bufferFlagPrograms[(record.Hash, record.CodeSize, record.ContinuationAddressOffset)] = 0;
+        }
+    }
+
+    /// <summary>Whether a session dispatched the compute program: the prewarm compiles it as that dispatch asked for it.</summary>
+    public bool HasCompute(ulong hash, uint codeSize) => _computePrograms.ContainsKey((hash, codeSize));
+
     private void NoteHeapRecords(bool preferHeapRecords, ulong hash, uint codeSize, ulong continuationAddressOffset)
     {
         if (preferHeapRecords)
@@ -910,6 +999,8 @@ public sealed partial class ShaderPrewarmList : IDisposable
     public void RecordCompute(ShaderCodeCapture code, ComputePrewarmRecord record)
     {
         NoteHeapRecords(record.PreferHeapRecords, record.Hash, record.CodeSize, record.ContinuationAddressOffset);
+        NoteBufferFlags(record);
+        _computePrograms.TryAdd((record.Hash, record.CodeSize), 0);
         var payload = SerializeCompute(record);
         var identity = Identity(record);
         var seconds = SessionSeconds();
@@ -1231,6 +1322,8 @@ public sealed partial class ShaderPrewarmList : IDisposable
                     // as one.
                     var record = DeserializeCompute(payload);
                     NoteHeapRecords(record.PreferHeapRecords, record.Hash, record.CodeSize, record.ContinuationAddressOffset);
+                    NoteBufferFlags(record);
+                    _computePrograms.TryAdd((record.Hash, record.CodeSize), 0);
                     if (_computes.Add(Identity(record)))
                     {
                         _loadedComputes.Add(record);

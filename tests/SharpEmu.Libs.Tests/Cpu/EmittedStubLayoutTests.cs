@@ -50,7 +50,7 @@ public sealed class EmittedStubLayoutTests
 
             AgcNativeWriterRecord?[] records = [null, new AgcNativeWriterRecord(unchecked((nint)0x1111_2222_0000L), 40, load)];
             var agc = AgcPacketStubTests.Nids().Concat(AgcPacketStubTests.VariableNids()).Concat(AgcPacketStubTests.PatchNids()).Select(row => (string)row[0])
-                .Append("D9sr1xGUriE").Append("V++UgBtQhn0");
+                .Append("D9sr1xGUriE").Append("V++UgBtQhn0").Append("wr23dPKyWc0");
             foreach (var nid in agc)
             {
                 foreach (var record in records)

@@ -19,6 +19,17 @@ public sealed class MacOSFactAttribute : FactAttribute
     }
 }
 
+public sealed class MacOSTheoryAttribute : TheoryAttribute
+{
+    public MacOSTheoryAttribute()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            Skip = "The GPU process transport exists only on macOS.";
+        }
+    }
+}
+
 /// <summary>Needs the osx-x64 smoke tool and Rosetta, i.e. an Apple-silicon Mac.</summary>
 public sealed class CrossArchitectureFactAttribute : FactAttribute
 {

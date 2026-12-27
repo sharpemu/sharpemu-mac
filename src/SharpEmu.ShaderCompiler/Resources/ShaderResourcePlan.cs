@@ -59,7 +59,7 @@ public sealed partial class ShaderResourcePlan
     public bool ResourceBranchesWithWrites { get; private set; }
     public IReadOnlyList<uint> ResourceBranchWrites { get; private set; } = [];
     public IReadOnlyList<ResourceTableRead> TableReads { get; private set; } = [];
-    public IReadOnlyDictionary<int, uint> FlattenedSlotByMemoryIndex { get; private set; } = new Dictionary<int, uint>();
+    public IReadOnlyDictionary<int, uint> FlattenedSlotByMemoryIndex { get; private set; } = FlattenedSlotMap.Empty;
     public IReadOnlyList<ScalarValue> DynamicReads { get; private set; } = [];
     public IReadOnlyList<byte> CleanFlatSlots { get; private set; } = [];
     public IReadOnlyList<IndirectImageAccess> IndirectImages { get; private set; } = [];
@@ -114,6 +114,12 @@ public sealed partial class ShaderResourcePlan
     // ResourceMaterializer.SpecializationMemoTable.
     internal object? SpecializationMemos;
     internal int NextSpecializationMemo;
+
+    // The heap views the last fast materialization made, for draws that read the same heaps (ResourceMaterializer.HeapsOf).
+    internal BindlessHeapDescriptor[]? LastHeaps;
+
+    // How often the materialization program evaluated this plan (RuntimeValueEvaluator.LearnPendingDataOfProgram); it may wrap.
+    internal int ProgramEvaluations;
     // ResourceMaterializer.Unkept.cs: the key hashes seen once, by their low bits; a key is remembered the second time.
     internal ulong[]? SeenSpecializationKeys;
     // How many of the plan's next materializations record a read proof (ResourceMaterializer.WantsReadProof).
@@ -124,10 +130,21 @@ public sealed partial class ShaderResourcePlan
         get
         {
             if (Volatile.Read(ref _compiledEvaluatorState) == 2) return _compiledEvaluator;
-            if (Interlocked.CompareExchange(ref _compiledEvaluatorState, 1, 0) == 0) CompiledResourceEvaluator.Enqueue(this);
+            // Counted without a lock: a use lost to another thread's only puts the compile off by one.
+            if (Volatile.Read(ref _compiledEvaluatorState) == 0 && ++_evaluatorUses >= CompiledResourceEvaluator.UsesBeforeCompile &&
+                Interlocked.CompareExchange(ref _compiledEvaluatorState, 1, 0) == 0)
+            {
+                CompiledResourceEvaluator.Enqueue(this);
+            }
+
             return null;
         }
     }
+
+    private int _evaluatorUses;
+
+    /// <summary>Whether the compile was asked for, or is done.</summary>
+    internal bool EvaluatorCompileStarted => Volatile.Read(ref _compiledEvaluatorState) != 0;
 
     internal CompiledResourceEvaluator? CompileEvaluatorNow()
     {
@@ -207,8 +224,84 @@ public sealed partial class ShaderResourcePlan
         }
     }
 
-    // The handles each memory access reads, after flattened reads were replaced.
-    public MemoryAccessBinding?[] Accesses { get; private set; } = [];
+    /// <summary>
+    /// The handles each memory access reads, after flattened reads were replaced. Held until <see cref="ReleasePlanningTables"/>;
+    /// what a draw or dispatch asks for afterwards is <see cref="RuntimeAccess"/>.
+    /// </summary>
+    public MemoryAccessBinding?[] Accesses
+    {
+        get => _accesses ?? throw new InvalidOperationException("The access bindings of this plan were released when it was finished.");
+        private set => _accesses = value;
+    }
+
+    private volatile MemoryAccessBinding?[]? _accesses = [];
+    private Dictionary<int, MemoryAccessBinding> _runtimeAccesses = [];
+
+    /// <summary>
+    /// The values of an access that are read after planning: the V# of a shader function's buffer (<see cref="IsFunctionBuffer"/>)
+    /// and the offset of an access in a range only the draw can bound (<see cref="IsBoundedByTheDraw"/>). Any other access
+    /// throws once the bindings are released.
+    /// </summary>
+    public MemoryAccessBinding? RuntimeAccess(int memoryIndex)
+    {
+        if (_accesses is { } accesses)
+        {
+            return accesses[memoryIndex];
+        }
+
+        return _runtimeAccesses.TryGetValue(memoryIndex, out var kept)
+            ? kept
+            : throw new InvalidOperationException($"The binding of memory access {memoryIndex} of program 0x{Hash:X16} was released with its finished plan.");
+    }
+
+    /// <summary>Whether the host evaluates the V# of this access for a shader function's buffer.</summary>
+    internal bool IsFunctionBuffer(MemoryAccessInfo memory) => memory.DeviceDescriptor && Graph.Program.FunctionBufferAccesses.Contains(memory.Pc);
+
+    /// <summary>Whether a host may narrow the range to what the offsets of its accesses reach in one draw.</summary>
+    public static bool IsBoundedByTheDraw(DeviceAddressRangePlan range) => !range.Bounded && !range.Written && range.Plannable;
+
+    /// <summary>
+    /// Frees what only planning reads (<see cref="ScalarValueGraph.ReleasePlanningTables"/>) and the bindings of the accesses,
+    /// but for those of <see cref="RuntimeAccess"/>. A title keeps the plan of every program it has used, and most values of a
+    /// graph are reachable from these bindings alone.
+    /// </summary>
+    public void ReleasePlanningTables()
+    {
+        if (_accesses is { } accesses)
+        {
+            var kept = new Dictionary<int, MemoryAccessBinding>();
+            if (Graph.Program.FunctionBufferAccesses.Count != 0)
+            {
+                foreach (var memory in Memory.Entries)
+                {
+                    if (IsFunctionBuffer(memory) && Memory.TryGetIndex(memory.Pc, memory.ComponentIndex, out var index))
+                    {
+                        kept[index] = new(accesses[index]?.Handle, null, null);
+                    }
+                }
+            }
+
+            foreach (var range in DeviceAddressRanges)
+            {
+                if (!IsBoundedByTheDraw(range))
+                {
+                    continue;
+                }
+
+                foreach (var index in range.MemoryIndices)
+                {
+                    var scalar = Memory[index].Kind == MemoryResourceKind.ScalarAddress;
+                    kept[index] = new(kept.GetValueOrDefault(index)?.Handle, null, scalar ? accesses[index]?.Read : null,
+                        scalar ? null : accesses[index]?.Offset);
+                }
+            }
+
+            _runtimeAccesses = kept;
+            _accesses = null;
+        }
+
+        Graph.ReleasePlanningTables();
+    }
 
     // The image accesses whose image or sampler is a bindless heap record, and the heap V#s they read.
     public IReadOnlyList<HeapRecordAccess> HeapRecords { get; private set; } = [];
@@ -270,6 +363,11 @@ public sealed partial class ShaderResourcePlan
     // Set by the cache for a host with a bindless heap; NullIncompatibleImageCandidates then restores the null read.
     public bool ReplanOversizedImageTables { get; set; }
 
+    // With portable buffers, the program also reads what else places a buffer's records (SWIZZLE_ENABLE, INDEX_STRIDE,
+    // ADD_TID_ENABLE) from its shader data, so its specialization no longer names them (PortableBufferWord.RuntimeFlags).
+    // Set by the program cache on the plan of a compute program it saw with several patterns of them.
+    public bool RuntimeBufferFlags { get; set; }
+
     public static ShaderResourcePlan Extract(Gen5ShaderProgram program, ShaderStage stage, ulong hash, uint userDataBase, uint userDataCount,
         IReadOnlySet<uint>? fixedFunctionVertexLoads = null, Action<ShaderResourcePlan>? beforeResourceTracking = null, uint waveSize = 64,
         ulong excludedUserDataRegisters = 0, bool bindlessNullDescriptors = false, bool bindlessHeap = false,
@@ -290,7 +388,9 @@ public sealed partial class ShaderResourcePlan
             ImageNormalizationVersion = imageNormalizationVersion,
         };
         plan.DeviceRecordCounts = (deviceRecordCounts ?? DeviceRecordCountPlan.Enabled) ? DeviceRecordCountPlan.Create(graph, stage) : null;
-        var reads = ResourceTableReadPlanner.Plan(graph, stage, hash, scalarDataOnDevice ?? ScalarDataReadPolicy.Enabled, plan.DeviceRecordCounts);
+        plan.DeviceBindings = DeviceBindingPlan.Create(graph, stage, hash, plan.DeviceRecordCounts);
+        var reads = ResourceTableReadPlanner.Plan(graph, stage, hash, scalarDataOnDevice ?? ScalarDataReadPolicy.Enabled, plan.DeviceRecordCounts,
+            plan.DeviceBindings);
         var memo = new Dictionary<ScalarValue, ScalarValue>();
         ScalarValue Rewrite(ScalarValue value) => graph.Substitute(value, reads.Replacements, memo);
         ScalarValue RewriteRead(ScalarValue read)
@@ -460,6 +560,7 @@ public sealed partial class ShaderResourcePlan
 
         plan.WrittenRangeSlotByHandle = writtenSlots;
         plan.DeviceDataSlots = plan.FindDeviceDataSlots();
+        plan.DeviceBindingCandidates = DeviceBindingPlan.FindCandidates(plan);
         plan.StableImageBindings = stableImageLimits.Fits(plan);
         plan.ImageLimits = stableImageLimits;
         plan.FixedDenseStorageTables = stableImageLimits.FitsDenseStorageTables(plan);
@@ -565,6 +666,10 @@ public sealed partial class ShaderResourcePlan
     /// </summary>
     public const int RuntimeStoreFormatInstructions = 4096;
     public DeviceRecordCountPlan? DeviceRecordCounts { get; private set; }
+
+    // The buffers the shader reads through V#s whose words another GPU program writes, and those it could.
+    public DeviceBindingPlan? DeviceBindings { get; private set; }
+    public DeviceBindingPlan.Candidates? DeviceBindingCandidates { get; private set; }
 
     // Planned after tracking; optional, and never a reason for the plan to fail.
     public IReadOnlyList<DeviceAddressRangePlan> DeviceAddressRanges { get; private set; } = [];

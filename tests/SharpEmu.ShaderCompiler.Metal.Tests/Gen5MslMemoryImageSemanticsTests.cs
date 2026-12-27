@@ -215,6 +215,127 @@ public sealed class Gen5MslMemoryImageSemanticsTests(ITestOutputHelper output)
         }
     }
 
+    // A program that reads its buffers' placement flags from the shader data (PortableBufferWord.RuntimeFlags) does for each
+    // pattern of them what the program compiled for that pattern does: indexed and not, with an index whose record lies past
+    // 4 GB, and with a voffset past the buffer.
+    [Theory]
+    [InlineData("store", false)]
+    [InlineData("store", true)]
+    [InlineData("load", false)]
+    [InlineData("load", true)]
+    [InlineData("load-unindexed", false)]
+    [InlineData("load-far-index", false)]
+    [InlineData("load-far-offset", false)]
+    [InlineData("load-format", false)]
+    public void AProgramThatReadsItsBufferFlagsPlacesRecordsAsTheOneCompiledForThem(string kind, bool constants)
+    {
+        const uint writeBack = 0x800;
+        uint[] load =
+        [
+            0xD7650000, 0x000100C1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+            .. kind switch
+            {
+                // v_lshlrev_b32 v2, 27, v0: from lane 1 on, index * stride is a multiple of 4 GB
+                "load-far-index" => new uint[] { 0x3404009B },
+                // v_add_nc_u32 v2, 3, v0
+                _ => [0x4A040083],
+            },
+            .. kind == "load-far-offset" ? new uint[] { 0x7E0602FF, 0xFFFFFFF0 } : [0x7E060288], // v_mov_b32 v3, 8 or -16
+            0xBE9003FF, writeBack,  // s_mov_b32 s16, 0x800
+            .. kind switch
+            {
+                "load-unindexed" => new uint[] { 0xE03C1004, 0x90020403 }, // buffer_load_dwordx3 v[4:6], v3, s[8:11], 16 offen offset:4
+                "load-format" => [0xE0083004, 0x90020402],                 // buffer_load_format_xyz v[4:6], v[2:3], s[8:11], 16 idxen offen offset:4
+                _ => [0xE03C3004, 0x90020402],                             // buffer_load_dwordx3 v[4:6], v[2:3], s[8:11], 16 idxen offen offset:4
+            },
+            0xE07C2000, 0x10030400, // buffer_store_dwordx3 v[4:6], v0, s[12:15], s16 idxen
+            SEndpgm,
+        ];
+        uint[] store =
+        [
+            0xD7650000, 0x000100C1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+            0x4A040083,             // v_add_nc_u32 v2, 3, v0
+            0x7E060288,             // v_mov_b32 v3, 8
+            0x380800FF, 0xA0000000, // v_or_b32 v4, 0xA0000000, v0
+            0x380A00FF, 0xB0000000, // v_or_b32 v5, 0xB0000000, v0
+            0x380C00FF, 0xC0000000, // v_or_b32 v6, 0xC0000000, v0
+            0x380E00FF, 0xD0000000, // v_or_b32 v7, 0xD0000000, v0
+            0xE0783004, 0x90020402, // buffer_store_dwordx4 v[4:7], v[2:3], s[8:11], 16 idxen offen offset:4
+            SEndpgm,
+        ];
+        var words = kind == "store" ? store : load;
+        var program = Gen5ComputeFixtures.DecodeOrThrow(new Gen5ComputeFixture("runtime-flags-" + kind, words, 8, SwizzleBufferBytes));
+        var options = new Gen5MslCodegenOptions(ForceRegisterInitialization: true) { BufferWordConstants = constants };
+        var (atRunTime, layout) = CompilePlaced(program, [.. Enumerable.Repeat(PortableBufferWord.RuntimeFlags, 2)], options);
+        var deviceTest = RequireDevice();
+        nint runtimeLibrary = 0;
+        if (deviceTest)
+        {
+            Assert.True(MetalNative.TryCompileLibrary(atRunTime.Source, out runtimeLibrary, out var error), error);
+        }
+
+        var initial = new byte[SwizzleBufferBytes];
+        for (var word = 0; word < writeBack / 4; word++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(initial.AsSpan(word * 4), (uint)word * 0x01010101u ^ 0x5A000000u);
+        }
+
+        // A source with function constants has to be specialized before it can build a pipeline, if with none.
+        (uint, uint)[]? noValues = constants ? [] : null;
+        var results = new HashSet<string>();
+        for (var pattern = 0; pattern < 16; pattern++)
+        {
+            var userData = SwizzleUserData((pattern & 1) != 0, (uint)pattern >> 2, (pattern & 2) != 0);
+            userData[11] |= 74u << 12; // 32_32_32_FLOAT, for the formatted load
+            uint[][] descriptors = [userData[8..12], userData[12..16]];
+            var packed = descriptors.Select(static descriptor => PortableBufferWord.Pack(descriptor)).ToArray();
+            var (specialized, specializedLayout) = CompilePlaced(program,
+                [.. packed.Select(static words => words.PackedStride & ~PortableBufferWord.StrideMask)], options);
+            Assert.Equal(layout.ShaderDataDwordCount, specializedLayout.ShaderDataDwordCount);
+            if (!deviceTest) continue;
+
+            var push = new byte[PushData.ByteSize];
+            for (var buffer = 0; buffer < layout.MemoryOffsetCount; buffer++)
+            {
+                var at = (int)(layout.FirstBufferWordDword() + (uint)buffer * PortableBufferWord.DwordCount) * 4;
+                BinaryPrimitives.WriteUInt32LittleEndian(push.AsSpan(at), packed[buffer].PackedStride);
+                BinaryPrimitives.WriteUInt32LittleEndian(push.AsSpan(at + 4), packed[buffer].DescriptorWord3);
+            }
+
+            Assert.True(MetalNative.TryCompileLibrary(specialized.Source, out var library, out var error), error);
+            Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, specialized.EntryPoint, initial, push,
+                specialized.ArgumentLayout!, 32, out var expected, out _, out error, constants: noValues), error);
+            Assert.True(MetalNative.TryExecuteWithArgumentBuffer(runtimeLibrary, atRunTime.EntryPoint, initial, push,
+                atRunTime.ArgumentLayout!, 32, out var actual, out _, out error, constants: noValues), error);
+            Assert.Equal(expected, actual);
+            results.Add(Convert.ToHexString(actual));
+        }
+
+        if (!deviceTest) return;
+
+        // Plain and with the thread id, and each index stride with and without it; the far ones read zero whatever the pattern.
+        // Records past 4 GB are read by the lanes above the first, whose own record does move with the pattern.
+        Assert.InRange(results.Count, kind == "load-far-offset" ? 1 : 2, 10);
+    }
+
+    private static (Gen5MslShader Shader, BindingLayout Layout) CompilePlaced(
+        Gen5ShaderProgram program, uint[] packedStrides, Gen5MslCodegenOptions options)
+    {
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0x1234, 0, 16);
+        var specialization = ResourceSpecialization.Default(plan.Info);
+        for (var buffer = 0; buffer < specialization.Buffers.Count; buffer++)
+        {
+            specialization.Buffers[buffer] = specialization.Buffers[buffer] with { PackedStride = packedStrides[buffer] };
+        }
+
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 16),
+            false, false, false, portableBuffers: true);
+        var request = new ShaderCompileRequest(plan, resources, layout) { WaveSize = 32, LocalSizeX = 32 };
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, options), error);
+        return (shader!, layout);
+    }
+
     // ADD_TID_ENABLE adds the lane in the wave; a stage that models a single lane has none
     // to add, so the access fails translation instead of addressing lane 0 for every lane.
     [Fact]

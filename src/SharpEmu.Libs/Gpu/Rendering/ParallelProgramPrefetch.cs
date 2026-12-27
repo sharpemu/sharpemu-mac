@@ -36,6 +36,8 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         internal int Shard;
         // 0 queued, 1 resolved, 2 abandoned, 3 nothing resolved because the draw draws nothing (DrawsNothing).
         internal volatile int State;
+        // How it was answered (ShaderPipelineCache.JobKindNames), for a wait on it; written before State.
+        internal int Kind;
         // A non-indexed indirect draw's record, or 0.
         internal ulong CountsAddress;
         // The resolving thread (or the caller) has taken it from the queue; it found its gate still closed when it got to it.
@@ -725,7 +727,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
                 // Stopped: no resolver is left to take it. It is returned finished and abandoned (State 2), as a job
                 // whose resolution threw, so its take refuses it and the draw or dispatch resolves its own programs.
                 Submitted++;
-                job.State = 2;
+                Settle(job, 2);
                 Volatile.Write(ref _finished, FinishedPrefix());
                 return job;
             }
@@ -884,6 +886,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
                 WaitFor(job);
                 var waited = System.Diagnostics.Stopwatch.GetTimestamp() - waitStarted;
                 Interlocked.Add(ref _waitTicks, waited);
+                NoteWait(job, waited);
                 Interlocked.Add(ref _unresolvedWaitTicksByGate[(int)gateKind], waited);
                 Interlocked.Add(ref behind ? ref _unresolvedBehindWaitTicks : ref _unresolvedFrontierWaitTicks, waited);
             }
@@ -1198,7 +1201,9 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
                 !TryResolveOnCaller(job))
             {
                 WaitFor(job);
-                Interlocked.Add(ref _computeWaitTicks, System.Diagnostics.Stopwatch.GetTimestamp() - waitStarted);
+                var waited = System.Diagnostics.Stopwatch.GetTimestamp() - waitStarted;
+                Interlocked.Add(ref _computeWaitTicks, waited);
+                NoteWait(job, waited);
             }
         }
 
@@ -1458,6 +1463,38 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         return text.ToString();
     }
 
+    // The GPU worker's waits, for draws and dispatches, by how the job it waited for was answered: name=ms/waits.
+    private readonly long[] _waitTicksByKind = new long[SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.JobKindNames.Length];
+    private readonly long[] _waitsByKind = new long[SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.JobKindNames.Length];
+
+    private void NoteWait(Job job, long ticks)
+    {
+        // Stopped with the job unresolved (WaitFor): it has no answer.
+        var kind = job.State == 0 ? SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.AbandonedJob : job.Kind;
+        Interlocked.Add(ref _waitTicksByKind[kind], ticks);
+        Interlocked.Increment(ref _waitsByKind[kind]);
+    }
+
+    private string TakeWaitsByKind()
+    {
+        var text = new System.Text.StringBuilder();
+        for (var kind = 0; kind < _waitsByKind.Length; kind++)
+        {
+            var milliseconds = Interlocked.Exchange(ref _waitTicksByKind[kind], 0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            text.Append(kind == 0 ? "" : ",").Append(SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.JobKindNames[kind]).Append('=')
+                .Append(milliseconds.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)).Append('/')
+                .Append(Interlocked.Exchange(ref _waitsByKind[kind], 0));
+        }
+
+        return text.ToString();
+    }
+
+    private static void Settle(Job job, int state)
+    {
+        job.Kind = state == 2 ? SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.AbandonedJob : SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.JobKind;
+        job.State = state;
+    }
+
     private string TakeAllocationByPath()
     {
         var text = new System.Text.StringBuilder();
@@ -1512,6 +1549,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             $"idle_spin_takes={Interlocked.Exchange(ref _idleSpinTakes, 0)} " +
             $"alloc_b_per_job={(sampledJobs == 0 ? 0 : sampledBytes / (double)sampledJobs).ToString("F0", culture)} " +
             $"alloc_by_path=({TakeAllocationByPath()}) alloc_by_step=({TakeAllocationByStep(sampledJobs)}) " +
+            $"wait_by=({TakeWaitsByKind()}) {SharpEmu.Libs.Gpu.Pipelines.ShaderProgramCache.TakePlanningReport()} " +
             $"resolver_cpu_ms={cpuMs.ToString("F1", culture)} {TakeShardReport(shardCpu)} " +
             SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.TakeGraphicsResolveReport();
     }
@@ -1814,7 +1852,6 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
             var sampled = (Interlocked.Increment(ref shard.ResolverJobs) & (AllocationSamplePeriod - 1)) == 0;
             var allocatedBefore = sampled ? GC.GetAllocatedBytesForCurrentThread() : 0;
-            if (sampled) SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.t_resolvePath = default;
             t_allocationSampled = sampled;
             try
             {
@@ -1873,14 +1910,22 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
     public static long ResolvingJob => _resolvingJob - 1;
 
+    // A power of two (ResolveCore). Counted per thread, apart from the materialization timings' own sample, which a job of one
+    // of each would otherwise always give to the same one.
+    private const uint DispatchTimingSample = 16;
+
+    [ThreadStatic]
+    private static uint _timedDispatches;
+
     private void ResolveCore(Job job)
     {
         // Read before the host's state: the items counted had run before anything the resolution reads.
         job.ExecutedAtStart = Volatile.Read(ref _executedGate);
+        SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.BeginJobKind();
         if (job.CountsAddress != 0 && DrawsNothing(job))
         {
             Interlocked.Increment(ref _emptyJobs);
-            job.State = 3;
+            Settle(job, 3);
             return;
         }
 
@@ -1891,8 +1936,10 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         {
             if (job.Compute is { } compute)
             {
-                // Only a dispatch's job keeps its resolving time (dispatch_saved_ms); a draw's read the clock for nothing.
-                var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                // Only a dispatch's job keeps its resolving time (dispatch_saved_ms); a draw's read the clock for nothing. One job
+                // in DispatchTimingSample is timed and counts that many times: two clock reads at each of a few thousand
+                // dispatches a frame were most of a millisecond.
+                var started = (++_timedDispatches & (DispatchTimingSample - 1)) == 0 ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 // Before the lookup, as for a draw: a take under another stamp is refused (ComputeRefusal.Replanned).
                 job.ProgramState = _executor.ProgramState;
                 var mark = MarkAllocation(AllocationStep.Begin, 0);
@@ -1921,10 +1968,10 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
                 MarkAllocation(AllocationStep.Bindings, mark);
 
-                job.ResolveTicks = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+                job.ResolveTicks = started == 0 ? 0 : (System.Diagnostics.Stopwatch.GetTimestamp() - started) * DispatchTimingSample;
                 Interlocked.Increment(ref _resolvedCount);
                 Interlocked.Increment(ref _shards[job.Shard].Resolved);
-                job.State = 1;
+                Settle(job, 1);
                 return;
             }
 
@@ -1954,7 +2001,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
             Interlocked.Increment(ref _resolvedCount);
             Interlocked.Increment(ref _shards[job.Shard].Resolved);
-            job.State = 1;
+            Settle(job, 1);
         }
         catch (Exception exception)
         {
@@ -1966,7 +2013,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
                 Console.Error.WriteLine($"[GPU][PREFETCH] abandoned: {exception.GetType().Name}: {exception.Message}");
             }
 
-            job.State = 2;
+            Settle(job, 2);
         }
         finally
         {
@@ -2039,7 +2086,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             {
                 while (shard.Queue.TryDequeue(out var queued))
                 {
-                    queued.State = 2;
+                    Settle(queued, 2);
                     _outstanding--;
                 }
             }

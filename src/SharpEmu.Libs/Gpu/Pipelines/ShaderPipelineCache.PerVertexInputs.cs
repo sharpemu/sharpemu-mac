@@ -105,7 +105,7 @@ internal sealed partial class ShaderPipelineCache
                 controlsHash.ToHashCode());
             if (!_manualInterpolationPlans.TryGetValue(key, out var entry))
             {
-                var plan = Gen5ManualInterpolation.Analyze(pixelProgram, controls, pixelInfo.CustomInterpolationMask, pixelInputAddress,
+                var plan = ManualInterpolationCache.Analyze(pixelProgram, controls, pixelInfo.CustomInterpolationMask, pixelInputAddress,
                     pixelInfo.GuestWave32, out var analysisReason);
                 if (plan is not null && plan.Interpolants.Count + (int)attributeCount > MaxPixelInputVectors)
                 {

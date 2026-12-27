@@ -106,7 +106,7 @@ public sealed class GraphicsPrewarmReplayTests : IDisposable
 
     // The draw: translates with the switch as the Metal host sets it, and records the program.
     private string RecordDraw(bool mipStatistics, uint[]? program = null, bool pixelSubgroupArithmetic = false, bool bindlessHeap = false,
-        uint[]? userData = null, Action<PipelineTestGuest>? prepare = null)
+        uint[]? userData = null, Action<PipelineTestGuest>? prepare = null, Action<GraphicsPrewarmList>? beforeDraw = null)
     {
         ResourceMaterializer.RecordMipStatistics = mipStatistics;
         var drawn = new List<string>();
@@ -119,6 +119,7 @@ public sealed class GraphicsPrewarmReplayTests : IDisposable
         using (var list = GraphicsPrewarmList.Open(_directory))
         {
             Assert.NotNull(list);
+            beforeDraw?.Invoke(list);
             guest.Host.GraphicsPrewarm = list;
             guest.Host.PixelSubgroupArithmetic = pixelSubgroupArithmetic;
             guest.Host.SupportsBindlessHeap = bindlessHeap;
@@ -150,6 +151,28 @@ public sealed class GraphicsPrewarmReplayTests : IDisposable
         Assert.NotNull(compiled);
         return Encoding.UTF8.GetString(((FakeCompiledShader)compiled).Spirv);
     }
+
+    // What was loaded goes once the prewarm has taken it; the list still knows which programs it has.
+    [Fact]
+    public void ReleasedProgramsAreFreedAndNotRecordedAgain()
+    {
+        RecordDraw(mipStatistics: true);
+        RecordDraw(mipStatistics: true, beforeDraw: static list =>
+        {
+            var body = BodyOfTheOnlyProgram(list);
+            list.ReleaseLoaded();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+            Assert.False(body.IsAlive);
+            Assert.Throws<InvalidOperationException>(() => list.Loaded());
+        });
+
+        using var again = GraphicsPrewarmList.Open(_directory);
+        Assert.NotNull(again);
+        Assert.Single(again.Loaded());
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static WeakReference BodyOfTheOnlyProgram(GraphicsPrewarmList list) => new(Assert.Single(list.Loaded()).Body);
 
     [Theory]
     [InlineData(true)]

@@ -129,6 +129,9 @@ public static class GpuHostMain
                 QueryHdrOutputSupport = probe ? null : static () => HostVideoHost.IsHdrOutputSupported,
             });
             client.Service = service;
+            // A guest process that is killed or crashes closes nothing: without this the ring thread stays in the shader
+            // precompile's hold (MetalShaderPrewarmGate), and this process compiled on for minutes with no game.
+            client.ParentGone = static () => SharpEmu.HLE.HostSessionControl.RequestShutdown("the guest process is gone");
             // Calls that wait for the GPU (a frame boundary, a fault's writeback, a bracket) each
             // hold a thread; enough of them that a write fault never queues behind those.
             client.SyncThreadCount = 8;

@@ -119,6 +119,62 @@ public sealed class AprSessionLifetimeTests
         }
     }
 
+    // A counter nobody writes any more must not keep the stopped session's thread, which Dispose joins.
+    [Fact]
+    public void StopCancelsAnUnsatisfiedCounterWait()
+    {
+        const byte counter = 121;
+        var memory = new ObservedMemory();
+        var ctx = new CpuContext(memory, Generation.Gen5);
+        using var session = AmprExports.BeginRuntimeSession(memory);
+        var buffer = BuildBuffer(ctx, 0x100);
+        AppendWrite(ctx, buffer, Done, 1);
+        ctx[CpuRegister.Rsp] = Base + 0x700;
+        ctx[CpuRegister.Rdi] = buffer;
+        ctx[CpuRegister.Rsi] = counter;
+        ctx[CpuRegister.Rdx] = 1;
+        ctx[CpuRegister.Rcx] = (uint)AmprExports.ReadCounter(counter, 1) + 1;
+        ctx[CpuRegister.R8] = 0;
+        ctx[CpuRegister.R9] = 0;
+        Assert.Equal(0, AmprExports.CommandBufferWaitOnCounter0400(ctx));
+        AppendWrite(ctx, buffer, Done, 2);
+        Assert.Equal(0, Submit(ctx, buffer));
+        Assert.True(SpinWait.SpinUntil(() => Read(ctx, Done) == 1, TimeSpan.FromSeconds(5)));
+
+        Assert.True(Task.Run(session.Dispose).Wait(TimeSpan.FromSeconds(5)), "the stopped session waited for the counter");
+        Assert.Equal(1UL, Read(ctx, Done));
+    }
+
+    // The reads a stopped session never ran must not hold a later mapping change of their pages, nor its queues stay known.
+    [Fact]
+    public void StopTakesTheReadsItNeverRanOutOfTheMappingOrder()
+    {
+        var before = AmprExports.SubmissionOrderCountsForTests;
+        var memory = new ObservedMemory();
+        var ctx = new CpuContext(memory, Generation.Gen5);
+        using (var session = AmprExports.BeginRuntimeSession(memory))
+        {
+            var manager = new ModuleManager();
+            manager.RegisterExports(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5));
+            var waiting = BuildBuffer(ctx, 0x400);
+            ctx[CpuRegister.Rdi] = waiting;
+            ctx[CpuRegister.Rsi] = Gate;
+            ctx[CpuRegister.Rdx] = 7;
+            ctx[CpuRegister.Rcx] = 0;
+            ctx[CpuRegister.R8] = 0;
+            Assert.Equal(OrbisGen2Result.ORBIS_GEN2_OK, manager.Dispatch("V7GQTEeUfhw", ctx));
+            Assert.Equal(0, Submit(ctx, waiting));
+            Assert.True(memory.Entered.Wait(TimeSpan.FromSeconds(5)));
+            var read = BuildReadBuffer(ctx, "never-opened.bin", 0x100);
+            Assert.Equal(0, Submit(ctx, read));
+            Assert.Equal((before.Pending + 1, before.Queues + 1), AmprExports.SubmissionOrderCountsForTests);
+
+            Assert.True(Task.Run(session.Dispose).Wait(TimeSpan.FromSeconds(5)));
+        }
+
+        Assert.Equal(before, AmprExports.SubmissionOrderCountsForTests);
+    }
+
     [Fact]
     public void CacheEvictionDoesNotCloseAFileWithAnActiveReadLease()
     {

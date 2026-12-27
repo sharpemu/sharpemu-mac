@@ -194,6 +194,10 @@ public static class ShaderCorpus
     public static bool TryBuildRequest(ShaderCorpusRecord record, out ShaderCompileRequest? request, out string error) =>
         ShaderProgramCache.TryBuildCorpusRequest(record, out request, out error);
 
+    /// <summary>The record as a run plans it once it has learned the program's buffer words; null words when it has none.</summary>
+    public static bool TryLearnBindings(ShaderCorpusRecord record, out ShaderCorpusRecord learned, out string? words, out string error) =>
+        ShaderProgramCache.TryLearnBindings(record, out learned, out words, out error);
+
     internal static ShaderCorpusRecord Create(ShaderSource source, StageCompileOptions options, ShaderCodeCapture code,
         ShaderCorpusHostFlags host, ResourceSpecialization? specialization, uint pushDataCursor) =>
         new()

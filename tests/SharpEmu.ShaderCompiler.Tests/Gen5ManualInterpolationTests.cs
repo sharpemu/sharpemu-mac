@@ -844,7 +844,7 @@ public sealed class Gen5ManualInterpolationTests
         Assert.True(expectPlan == plan is not null, reason);
         if (!expectPlan)
         {
-            Assert.StartsWith("vertex value combined with an unknown at 0x40", reason);
+            Assert.StartsWith("lane mixture of a vertex value at 0x40", reason);
         }
     }
 
@@ -1530,6 +1530,37 @@ public sealed class Gen5ManualInterpolationTests
 
         Assert.True(plan is not null, reason);
         Assert.Equal(unread, plan!.UnreadAttributes);
+    }
+
+    [Fact]
+    public void AJoinWaitsForTheWaysIntoIt()
+    {
+        // Of n registers that hold 1.0 each: if (scc) { n empty blocks; v[n] = 0 }. A join taken with the short way into it,
+        // and again with the long one, takes everything after it again as well, once per join before it: for this many that
+        // is more than the analysis has turns.
+        const uint count = 210, first = 40;
+        List<Gen5ShaderInstruction> instructions = [];
+        uint Pc() => 4 * (uint)instructions.Count;
+        for (var index = 0u; index < count; index++)
+        {
+            instructions.Add(Vop1(Pc(), "VMovB32", first + index, Inline(242)));
+        }
+
+        for (var index = 0u; index < count; index++)
+        {
+            instructions.Add(Branch(Pc(), "SCbranchScc0", Pc() + 4 * (index + 2)));
+            for (var block = 0u; block < index; block++)
+            {
+                instructions.Add(Branch(Pc(), "SCbranchScc0", Pc() + 4));
+            }
+
+            instructions.Add(Vop1(Pc(), "VMovB32", first + index, Inline(128)));
+        }
+
+        var plan = Analyze([.. instructions, .. HalfInterpolation(false, result: 20, pc: Pc()), Export(20)], out var reason);
+
+        Assert.True(plan is not null, reason);
+        Assert.Single(plan!.Rewrites);
     }
 
     [Fact]

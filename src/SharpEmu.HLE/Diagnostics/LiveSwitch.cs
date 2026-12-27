@@ -222,6 +222,18 @@ public static class LiveSwitches
         },
         static value => value switch { 1 => "1", 2 => "verify", 3 => "census", _ => "0" }));
 
+    // A guest flush behind own-pixel image stores leaves the render pass open (RenderRecorder.HeldReleases). Read when a
+    // pass gets its first deferred store: a pass that is open at the change keeps what it began with.
+    public static readonly LiveSwitch HoldOwnPixelReleases = Add(Flag("SHARPEMU_HOLD_OWN_PIXEL_RELEASES"));
+
+    // An indirect draw ends a pass with deferred image stores only when its record may lie in the bytes they went to
+    // (RenderRecorder.FragmentWritesMayCover). Read when a draw's stores are deferred.
+    public static readonly LiveSwitch ArgumentsBesideImageStores = Add(Flag("SHARPEMU_ARGUMENTS_BESIDE_IMAGE_STORES"));
+
+    // A guest flush or invalidate orders the shader stores of the open render pass: it ends a pass with deferred fragment
+    // stores (unless HoldOwnPixelReleases holds it) and records a barrier for vertex stores. Read at each flush.
+    public static readonly LiveSwitch FlushOrdersStores = Add(Flag("SHARPEMU_FLUSH_ORDERS_STORES"));
+
     // The command thread submits no resolution for a draw it expects to repeat (AgcExports.DeferWholeDraw).
     public static readonly LiveSwitch DrawRepeatWithoutJobs = Add(Flag("SHARPEMU_DRAW_REPEAT_WITHOUT_JOBS"));
 
@@ -239,9 +251,22 @@ public static class LiveSwitches
     // and by the resolving threads: either may still see the old value for a draw the other one treats by the new one.
     public static readonly LiveSwitch SkipEmptyDraws = Add(Verified("SHARPEMU_SKIP_EMPTY_DRAWS"));
 
+    // A dispatch whose kept program holds or only needs new user data is answered without the pipeline cache's shared
+    // lock (ShaderPipelineCache.TryGetComputeProgramUnshared). Read by the GPU worker and by the resolving threads; both
+    // ways stand beside each other, so either may see the old value for a job.
+    public static readonly LiveSwitch ResolveUnsharedCompute = Add(Flag("SHARPEMU_RESOLVE_UNSHARED_COMPUTE"));
+
+    // A draw the resolve memo has not seen takes the programs of an earlier draw with its registers and materializes them for
+    // its own user data (ShaderPipelineCache.ResolveShapes). Read by the GPU worker and by the resolving threads at each draw;
+    // what is kept stays valid either way.
+    public static readonly LiveSwitch ResolveShapes = Add(Verified("SHARPEMU_RESOLVE_SHAPES"));
+
     // A read-only binding answered from an earlier one does not ask again whether an image owns its pages while no image was
     // added (MetalRenderHost.ReadBindingMemoRanges.cs).
     public static readonly LiveSwitch ReadBindingOwnerStamp = Add(Flag("SHARPEMU_METAL_V2_READ_BINDING_OWNER_STAMP"));
+
+    // Under memory pressure a full collection runs in the background earlier than the runtime's own (ManagedHeapRelief.WantsSweep).
+    public static readonly LiveSwitch HeapSweep = Add(Flag("SHARPEMU_HEAP_SWEEP"));
 
     // A materialization no cache keeps takes its specialization from an earlier one of the same descriptor words
     // (ResourceMaterializer.MaterializeUnkept). This switch and the next two are read by the resolving threads too; each
@@ -255,6 +280,15 @@ public static class LiveSwitches
     // The objects a materialization is done with when it returns are used again by the next one of its thread.
     public static readonly LiveSwitch MaterializationScratch = Add(Flag("SHARPEMU_MATERIALIZATION_SCRATCH"));
 
+    // A program that reads the bindless heap evaluates its heap V#s with its other descriptors and takes the fast path
+    // (ResourceMaterializer.CanMaterializeFast). Read by the resolving threads at each materialization; a snapshot made
+    // either way stays valid.
+    public static readonly LiveSwitch FastHeapPrograms = Add(Flag("SHARPEMU_RESOURCE_FAST_HEAP_PROGRAMS"));
+
+    // A resolving thread reads the descriptor runs of a level in one call (MetalRenderHost.LevelReads.cs, TryRuns). Read
+    // there at each level: what a resolution notes about its reads is the same either way.
+    public static readonly LiveSwitch ResolveRunReads = Add(Flag("SHARPEMU_METAL_V2_RESOLVE_RUN_READS"));
+
     // The binding packet pool holds what a full command queue has in flight, not 512 (MetalRenderHost.BindingPackets.cs).
     public static readonly LiveSwitch DeepPacketPool = Add(Flag("SHARPEMU_METAL_V2_PACKET_POOL_DEEP"));
 
@@ -263,6 +297,11 @@ public static class LiveSwitches
     // saves is not measured yet (call_reads on the PERF line tells it with the switch off).
     public static readonly LiveSwitch CallReadPosition = Add(Verified("SHARPEMU_METAL_V2_CALL_READ_POSITION", unset: 0));
 
+    // Which calls the stream reads behind the work before them (GpuCommandInterpreter.CallReads.cs). Read by the command thread.
+    public static readonly LiveSwitch CallReadBehind = Add(new LiveSwitch("SHARPEMU_CALL_READ_BEHIND", LiveOwner.Worker, "any|parser|verify|all",
+        ParseCallReadBehindEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_CALL_READ_BEHIND")), ParseCallReadBehind,
+        static value => value switch { 0 => "any", 1 => "parser", 2 => "verify", _ => "all" }));
+
     // A program resolved ahead is taken when the GPU writes recorded since touch only parts of a page (or line) it did not
     // read (MetalRenderHost.TakeReads.cs). What was read is noted whatever the switch says.
     public static readonly LiveSwitch TakeExactReads = Add(Verified("SHARPEMU_TAKE_EXACT_READS"));
@@ -270,6 +309,18 @@ public static class LiveSwitches
     // A program that binds a whole arena as writable is not waited for where the running submission's commands are, once it was
     // seen to leave them alone (MetalCommandBlocks). Read by the command thread as it enters a buffer and by the worker.
     public static readonly LiveSwitch CommandsApart = Add(Verified("SHARPEMU_METAL_V2_COMMANDS_APART"));
+
+    // The same for the constants a program's resources are resolved from, elsewhere in the arena (MetalRenderHost.ConstantBlocks.cs):
+    // 0 off, 1 those of draws, 2 those of dispatches too, 3 wait for all of them and compare. Read by the worker.
+    public static readonly LiveSwitch ConstantsApart = Add(Count("SHARPEMU_METAL_V2_CONSTANTS_APART", unset: 1, most: 3));
+
+    // Where such a block changes, only the page that did is waited for (MetalCommandBlocks.CountsPages); off, the whole block, and
+    // the program has to be proven from the start. Read by the worker and the look-ahead.
+    public static readonly LiveSwitch ConstantsApartPages = Add(Flag("SHARPEMU_METAL_V2_CONSTANTS_APART_PAGES"));
+
+    // A storage buffer a program only stores into at constant offsets is recorded as written there, not whole
+    // (MetalRenderHost.FixedStores.cs). Read by the worker as it binds the buffer.
+    public static readonly LiveSwitch FixedStoreRecords = Add(Flag("SHARPEMU_METAL_V2_FIXED_STORE_RECORDS"));
 
     // Reports which programs were resolved again after a refused take, and what refused it (MetalRenderHost.TakeReads.cs).
     public static readonly LiveSwitch TakeRefusals = Add(Flag("SHARPEMU_METAL_V2_TAKE_REFUSALS", unset: 0));
@@ -281,6 +332,30 @@ public static class LiveSwitches
     // (MetalRenderHost.GpuDryVerdictFor).
     public static readonly LiveSwitch GpuDryMinCommands = Add(Bar("SHARPEMU_METAL_V2_GPU_DRY_MIN_COMMANDS", unset: 64));
     public static readonly LiveSwitch GpuDryMinMicroseconds = Add(Bar("SHARPEMU_METAL_V2_GPU_DRY_MIN_US", unset: 500));
+
+    // A buffer the guest has flushed goes to a GPU that has run dry without waiting out the coalescing time limit
+    // (MetalRenderHost.WantedCommitGoesToDryGpu): 0 off, 1 with a draw or dispatch in it, 2 always.
+    public static readonly LiveSwitch CommitWantedWhenGpuDry = Add(Count("SHARPEMU_METAL_V2_COMMIT_WANTED_WHEN_GPU_DRY", unset: 1, most: 2));
+
+    // How many images over the same bytes a memoised texture binding may stand beside before it is looked up in full each time
+    // (MetalImageCache.TryStampTextureLocked).
+    public static readonly LiveSwitch MemoMaxAliases = Add(Count("SHARPEMU_METAL_V2_MEMO_MAX_ALIASES", unset: 1024, most: 65536));
+
+    // A sampled binding whose T# names no memory takes the one-texel image of its shape from a table
+    // (MetalRenderHost.NullTextures.cs).
+    public static readonly LiveSwitch NullTextures = Add(Verified("SHARPEMU_METAL_V2_NULL_TEXTURES"));
+
+    // A sampled binding with DCC metadata is memoised like any other, its metadata scanned at each use
+    // (MetalImageCache.ScanMemoisedDcc); off looks it up in full each time.
+    public static readonly LiveSwitch DccTextureMemo = Add(Flag("SHARPEMU_METAL_V2_DCC_TEXTURE_MEMO"));
+
+    // How many threads help the worker compare a large texture heap with what it last saw of it (MetalRenderHost.HeapCompare.cs);
+    // 0: none.
+    public static readonly LiveSwitch HeapCompareThreads = Add(Count("SHARPEMU_METAL_V2_HEAP_COMPARE_THREADS", unset: 2, most: 4));
+
+    // The heap textures some pass writes are not named to each encoder again while the encoder fence orders them
+    // (MetalRenderHost.HeapOrderedByFence).
+    public static readonly LiveSwitch HeapFenceOrdered = Add(Flag("SHARPEMU_METAL_V2_HEAP_FENCE_ORDERED"));
 
     // A GPU-written image publishes only what the loss of part of it needs (MetalImageCache.ReplacedRuns.cs).
     public static readonly LiveSwitch ReplacedRuns = Add(Flag("SHARPEMU_METAL_V2_REPLACED_RUNS"));
@@ -303,6 +378,13 @@ public static class LiveSwitches
     // A compute shader that stores one depth in every texel of a depth texture's colour twin is a clear of the depth
     // texture (MetalImageCache.ImageFills).
     public static readonly LiveSwitch ImageFills = Add(Flag("SHARPEMU_METAL_V2_IMAGE_FILLS"));
+
+    // A run a GPU-written image gave up and reloaded is not its own to settle again (MetalImageCache.ReloadedRuns).
+    public static readonly LiveSwitch AliasReloadedRuns = Add(Flag("SHARPEMU_METAL_V2_ALIAS_RELOADED_RUNS"));
+
+    // Built buffer-word variants are drawn and dispatched with, or left aside for the generic pipeline: the same result
+    // either way, so what the variants save can be measured within one run (MetalRenderHost.BufferWordVariants).
+    public static readonly LiveSwitch BufferWordVariants = Add(Flag("SHARPEMU_METAL_V2_BUFFER_WORD_VARIANTS"));
 
     // Scheduling of the threads a frame waits on (HostFrameThreads; FrameThreadPolicy order).
     public static readonly LiveSwitch FrameThreadPolicy = Add(new LiveSwitch("SHARPEMU_FRAME_THREAD_POLICY", LiveOwner.Immediate,
@@ -405,6 +487,11 @@ public static class LiveSwitches
     // GPU time of every encoder, one line each (MetalRenderHost.PassProfile.cs): on for a few seconds of a long run.
     public static readonly LiveSwitch ProfilePasses = Add(Flag("SHARPEMU_METAL_V2_PROFILE_PASSES", unset: 0));
 
+    // Each new value other than 0 searches guest memory once for people drawn upside down (GuestPoseScan).
+    public static readonly LiveSwitch PoseScan = Add(new LiveSwitch("SHARPEMU_POSE_SCAN", LiveOwner.Immediate, "0..99",
+        ParsePoseScanEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_POSE_SCAN")),
+        static text => ParseCount(text, 99), static value => value.ToString(CultureInfo.InvariantCulture)));
+
     // How often the performance overlay redraws its live values (OverlayHost.TargetHz).
     public static readonly LiveSwitch OverlayHz = Add(new LiveSwitch("SHARPEMU_OVERLAY_HZ", LiveOwner.Immediate, "1..60",
         ParseOverlayHzEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_OVERLAY_HZ")),
@@ -414,6 +501,22 @@ public static class LiveSwitches
     public static readonly LiveSwitch AcmReverbThread = Add(new LiveSwitch("SHARPEMU_ACM_REVERB_THREAD", LiveOwner.Immediate, "0|1",
         ParseFlagEnvironment("SHARPEMU_ACM_REVERB_THREAD", Environment.GetEnvironmentVariable("SHARPEMU_ACM_REVERB_THREAD")),
         ParseFlag, static value => value != 0 ? "1" : "0"));
+
+    // A read that ends in the first half of a package block loads and decodes only that half (Ps5PackageSource).
+    public static readonly LiveSwitch PackageHalfBlocks = Add(new LiveSwitch("SHARPEMU_PKG_HALF_BLOCKS", LiveOwner.Immediate, "0|1",
+        ParseFlagEnvironment("SHARPEMU_PKG_HALF_BLOCKS", Environment.GetEnvironmentVariable("SHARPEMU_PKG_HALF_BLOCKS")),
+        ParseFlag, static value => value != 0 ? "1" : "0"));
+
+    // The kernel APR queues take their place in the order of the mapping engine's buffers (AmprExports.SubmissionOrder).
+    public static readonly LiveSwitch AprMappingOrder = Add(new LiveSwitch("SHARPEMU_APR_MAPPING_ORDER", LiveOwner.Immediate, "0|1",
+        ParseFlagEnvironment("SHARPEMU_APR_MAPPING_ORDER", Environment.GetEnvironmentVariable("SHARPEMU_APR_MAPPING_ORDER")),
+        ParseFlag, static value => value != 0 ? "1" : "0"));
+
+    // Over how many reverb jobs the check of a cached filter or history ring against the guest's bytes is spread
+    // (AcmSpectrumCache.StillHolds); 1 compares every byte the job uses, each time.
+    public static readonly LiveSwitch AcmReverbCheckBlocks = Add(new LiveSwitch("SHARPEMU_ACM_REVERB_CHECK_BLOCKS", LiveOwner.Immediate, "1..32",
+        ParseAcmCheckBlocksEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_ACM_REVERB_CHECK_BLOCKS")),
+        ParseAcmCheckBlocks, static value => value.ToString(CultureInfo.InvariantCulture)));
 
     /// <summary>The delay probe's sites (<see cref="DiagDelay"/>), named delay.&lt;site&gt;; values in microseconds.</summary>
     public static readonly LiveSwitch[] Delays = CreateDelays();
@@ -474,6 +577,13 @@ public static class LiveSwitches
     private static int? ParseOverlayHz(string text) =>
         int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value is >= 1 and <= 60 ? value : null;
 
+    internal static int ParseAcmCheckBlocksEnvironment(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? 1
+        : ParseAcmCheckBlocks(value.Trim()) ?? throw new InvalidOperationException($"SHARPEMU_ACM_REVERB_CHECK_BLOCKS={value} is not 1 to 32.");
+
+    private static int? ParseAcmCheckBlocks(string text) =>
+        int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value is >= 1 and <= 32 ? value : null;
+
     /// <summary>The start value of a limit in whole numbers: <paramref name="unset"/> when unset or not 1 to 100000.</summary>
     internal static int ParseBarEnvironment(string? value, int unset) => ParseBar(value?.Trim() ?? string.Empty) ?? unset;
 
@@ -483,6 +593,24 @@ public static class LiveSwitches
     private static LiveSwitch Bar(string name, int unset) => new(name, LiveOwner.Worker, "1..100000",
         ParseBarEnvironment(Environment.GetEnvironmentVariable(name), unset),
         ParseBar, static value => value.ToString(CultureInfo.InvariantCulture));
+
+    private static LiveSwitch Count(string name, int unset, int most) => new(name, LiveOwner.Worker, $"0..{most}",
+        ParseCountEnvironment(name, Environment.GetEnvironmentVariable(name), unset, most),
+        text => ParseCount(text, most), static value => value.ToString(CultureInfo.InvariantCulture));
+
+    /// <summary>The start value of a count from 0 to <paramref name="most"/>: refused when it is none.</summary>
+    internal static int ParseCountEnvironment(string name, string? value, int unset, int most) =>
+        string.IsNullOrWhiteSpace(value) ? unset
+        : ParseCount(value, most) ?? throw new InvalidOperationException($"{name}={value} is not a number from 0 to {most}.");
+
+    /// <summary>The start value of the pose scan is always 0: a scan at launch would find nothing, so asking for one is refused.</summary>
+    internal static int ParsePoseScanEnvironment(string? value) =>
+        string.IsNullOrWhiteSpace(value) || value.Trim() == "0" ? 0
+        : throw new InvalidOperationException(
+            $"SHARPEMU_POSE_SCAN={value} does nothing at start: give it while the game runs, through SHARPEMU_LIVE_CONTROL.");
+
+    private static int? ParseCount(string text, int most) =>
+        int.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value <= most ? value : null;
 
     /// <summary>The start value of a switch that is on unless turned off, or off unless turned on: refused when neither.</summary>
     internal static int ParseFlagEnvironment(string name, string? value, int unset = 1) =>
@@ -514,6 +642,20 @@ public static class LiveSwitches
         "0" => 0,
         "1" => 1,
         "audit" => 2,
+        _ => null,
+    };
+
+    /// <summary>The start value of SHARPEMU_CALL_READ_BEHIND: any when unset; refused when it is none of them.</summary>
+    internal static int ParseCallReadBehindEnvironment(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? 0
+        : ParseCallReadBehind(value.Trim()) ?? throw new InvalidOperationException($"SHARPEMU_CALL_READ_BEHIND={value} is not any, parser, verify or all.");
+
+    private static int? ParseCallReadBehind(string text) => text.ToLowerInvariant() switch
+    {
+        "any" => 0,
+        "parser" => 1,
+        "verify" => 2,
+        "all" => 3,
         _ => null,
     };
 
