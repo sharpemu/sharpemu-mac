@@ -314,6 +314,13 @@ public sealed record Gen5MslCodegenOptions(
     /// the inline decoder and the DecodedFormatLoadThreshold helper.</summary>
     public bool FormatFetch { get; init; } = true;
 
+    /// <summary>The same for a BUFFER_LOAD_FORMAT_* or TBUFFER_LOAD_FORMAT_* through a V# the program loads itself,
+    /// which has no host binding: sharpemu_device_format_fetch (device_format_fetch_prelude.msl) places, checks and
+    /// looks up the element once instead of once per component, and converts only the selected ones. Not a GLC or a
+    /// split (GCN) access.
+    /// SHARPEMU_MSL_DEVICE_FORMAT_FETCH=0 emits every component at the load, as before.</summary>
+    public bool DeviceFormatFetch { get; init; } = true;
+
     /// <summary>Make each run-time buffer word of a portable program a function constant
     /// (PortableBufferWord.ConstantsEnabled); null follows that process-wide switch. Set by tests.</summary>
     public bool? BufferWordConstants { get; init; }
@@ -545,6 +552,7 @@ public sealed record Gen5MslCodegenOptions(
         PackedFormatLoads = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PACKED_FORMAT_LOADS") != "0",
         FormatLoadComponentBounds = Environment.GetEnvironmentVariable("SHARPEMU_METAL_FORMAT_LOAD_COMPONENT_BOUNDS") != "0",
         FormatFetch = Environment.GetEnvironmentVariable("SHARPEMU_MSL_FORMAT_FETCH") != "0",
+        DeviceFormatFetch = Environment.GetEnvironmentVariable("SHARPEMU_MSL_DEVICE_FORMAT_FETCH") != "0",
         DecodedFormatLoadThreshold = int.TryParse(
             Environment.GetEnvironmentVariable("SHARPEMU_MSL_DECODED_FORMAT_LOADS"), out var decodedLoads)
                 ? Math.Max(decodedLoads, 0) : 16,

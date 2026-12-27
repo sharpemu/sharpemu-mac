@@ -30,7 +30,9 @@ internal enum Gen5MslPreludes
     IndexOffset = 1 << 12,
     // The children a DS_BVH_STACK_PUSH8_POP1_RTN_B32 pushes (bvh_stack_prelude.msl).
     BvhStack = 1 << 13,
-    All = (1 << 14) - 1,
+    // Formatted loads through a V# in scalar registers (device_format_fetch_prelude.msl); always carries BufferOffset.
+    DeviceFormatFetch = 1 << 14,
+    All = (1 << 15) - 1,
 }
 
 // Compiles shader requests into Metal source with argument-buffer bindings.
@@ -47,16 +49,16 @@ public static partial class Gen5MslTranslator
     internal static string RenderModulePreludes(Gen5MslPreludes preludes) =>
         RenderModulePreludes(preludes, Gen5MslCodegenOptions.FromEnvironment);
 
-    internal static string RenderModulePreludes(Gen5MslPreludes preludes, Gen5MslCodegenOptions options)
+    internal static string RenderModulePreludes(Gen5MslPreludes preludes, Gen5MslCodegenOptions options, bool outOfLineDeviceAddresses = false)
     {
         var source = new StringBuilder();
         source.AppendLine("#include <metal_stdlib>");
         source.AppendLine();
         source.AppendLine("using namespace metal;");
         source.AppendLine();
-        CompilationContext.AppendLeadingPreludes(source, preludes, deviceFallbackCalls: options.DeviceFallbackCalls);
+        CompilationContext.AppendLeadingPreludes(source, preludes, outOfLineDeviceAddresses, options.DeviceFallbackCalls);
         CompilationContext.AppendTrailingPreludes(source, preludes, options.BranchlessDwordLoads, options.CheapFloatWrappers,
-            options.DeviceFallbackCalls, options.FloatBvhBoxes);
+            options.DeviceFallbackCalls, options.FloatBvhBoxes, outOfLineDeviceAddresses);
         return source.ToString();
     }
 
@@ -451,6 +453,7 @@ public static partial class Gen5MslTranslator
         private int _formatBufferLoads;
         private bool _usesDecodedFormatLoads;
         private bool _usesFormatFetch;
+        private bool _usesDeviceFormatFetch;
         // A formatted store that finds its format when it runs: the program carries sharpemu_format_pack.
         private bool _usesRuntimeFormatStore;
         // A formatted access through a split (GCN) runtime V#: the program carries sharpemu_gcn_split_formats.
@@ -1194,7 +1197,7 @@ public static partial class Gen5MslTranslator
             EmitShaderCallPrelude(source);
 
             AppendTrailingPreludes(source, preludes, _options.BranchlessDwordLoads, _options.CheapFloatWrappers,
-                _usesCoherentDeviceFallbackCalls, _options.FloatBvhBoxes);
+                _usesCoherentDeviceFallbackCalls, _options.FloatBvhBoxes, _outOfLineDeviceAddresses);
             if (UsesMipStatisticsConstant)
             {
                 source.AppendLine(
@@ -1860,6 +1863,11 @@ public static partial class Gen5MslTranslator
                 preludes |= Gen5MslPreludes.FormatFetch;
             }
 
+            if (_usesDeviceFormatFetch)
+            {
+                preludes |= Gen5MslPreludes.DeviceFormatFetch;
+            }
+
             if (_usesCoherentLoads)
             {
                 preludes |= Gen5MslPreludes.CoherentLoads;
@@ -1902,7 +1910,7 @@ public static partial class Gen5MslTranslator
             bool deviceFallbackCalls = false, bool addressRegions = false)
         {
             // The decoder (format_load_prelude.msl) reads the format tables.
-            if ((preludes & (Gen5MslPreludes.FormatLoads | Gen5MslPreludes.DecodedFormatLoads | Gen5MslPreludes.FormatFetch)) != 0)
+            if ((preludes & (Gen5MslPreludes.FormatLoads | Gen5MslPreludes.DecodedFormatLoads | Gen5MslPreludes.FormatFetch | Gen5MslPreludes.DeviceFormatFetch)) != 0)
             {
                 EmitFormatLoadPrelude(source);
             }
@@ -1924,7 +1932,7 @@ public static partial class Gen5MslTranslator
             AppendTrailingPreludes(source, preludes, branchlessDwordLoads, exponentDenormalFlush: false);
 
         internal static void AppendTrailingPreludes(StringBuilder source, Gen5MslPreludes preludes, bool branchlessDwordLoads,
-            bool exponentDenormalFlush, bool deviceFallbackCalls = false, bool floatBvhBoxes = true)
+            bool exponentDenormalFlush, bool deviceFallbackCalls = false, bool floatBvhBoxes = true, bool outOfLineDeviceAddresses = false)
         {
             var dwordLoads = branchlessDwordLoads ? "dword_loads_branchless" : "dword_loads_checked";
             source.Append(MslTemplates.Render(
@@ -1948,12 +1956,12 @@ public static partial class Gen5MslTranslator
                     ("dword_loads_constant", MslTemplates.Render(dwordLoads, ("space", "constant")))));
             }
 
-            if ((preludes & (Gen5MslPreludes.IndexOffset | Gen5MslPreludes.BufferOffset)) != 0)
+            if ((preludes & (Gen5MslPreludes.IndexOffset | Gen5MslPreludes.BufferOffset | Gen5MslPreludes.DeviceFormatFetch)) != 0)
             {
                 source.Append(MslTemplates.Render("index_offset_prelude"));
             }
 
-            if ((preludes & Gen5MslPreludes.BufferOffset) != 0)
+            if ((preludes & (Gen5MslPreludes.BufferOffset | Gen5MslPreludes.DeviceFormatFetch)) != 0)
             {
                 source.Append(MslTemplates.Render("buffer_offset_prelude"));
             }
@@ -1966,6 +1974,14 @@ public static partial class Gen5MslTranslator
             if ((preludes & Gen5MslPreludes.FormatFetch) != 0)
             {
                 source.Append(MslTemplates.Render("format_fetch_prelude"));
+            }
+
+            if ((preludes & Gen5MslPreludes.DeviceFormatFetch) != 0)
+            {
+                source.Append(MslTemplates.Render(
+                    "device_format_fetch_prelude",
+                    ("device_address_linkage", DeviceAddressLinkage(outOfLineDeviceAddresses)),
+                    ("address_mask", FormatULong(DeviceAddressPaging.AddressMask))));
             }
 
             if ((preludes & (Gen5MslPreludes.CoherentLoads | Gen5MslPreludes.PairLocks)) != 0)
@@ -3687,11 +3703,16 @@ public static partial class Gen5MslTranslator
                 Line("{");
                 _indent++;
             }
-            // The element-at-once decoder (format_fetch_prelude.msl), called at any count.
-            if (_options.FormatFetch && memory.Fetch is not null && byteAddress.Contiguous)
+            // The element-at-once decoder (format_fetch_prelude.msl), called at any count; for a V# in scalar
+            // registers, whose placement is only known when it runs, device_format_fetch_prelude.msl.
+            var boundFetch = _options.FormatFetch && memory.Fetch is not null && byteAddress.Contiguous;
+            if (boundFetch || memory.DeviceFetch is not null)
             {
-                _usesFormatFetch = true;
-                var fetched = Temp("uint4", memory.Fetch(byteAddress.Base, word3, componentCount));
+                _usesFormatFetch |= boundFetch;
+                _usesDeviceFormatFetch |= !boundFetch;
+                var fetched = Temp("uint4", boundFetch
+                    ? memory.Fetch!(byteAddress.Base, word3, componentCount)
+                    : memory.DeviceFetch!(word3, componentCount));
                 var fetchedValues = new string[componentCount];
                 for (var destination = 0; destination < fetchedValues.Length; destination++)
                 {
@@ -3935,6 +3956,26 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
+            // Through a V# in scalar registers the element is read by one call here too: the same decoder with the
+            // instruction's format and every destination on its own component. Only the V#'s OOB_SELECT (word 3 bits
+            // 28-29) still counts, and whether it is bound; a component the format lacks reads zero.
+            if (memory.DeviceFetch is not null)
+            {
+                _usesDeviceFormatFetch = true;
+                var bound = Temp("bool", $"(({descriptorWord3} >> 12) & 0x7Fu) != 0u");
+                var fetched = Temp("uint4", memory.DeviceFetch(
+                    $"(({descriptorWord3} & 0x30000000u) | 0x{(control.TypedFormat << 12) | DescriptorConstants.IdentityDestinationSelect:X}u)",
+                    transferred));
+                var components = new string[transferred];
+                for (uint destination = 0; destination < transferred; destination++)
+                {
+                    components[destination] = destination < componentCount ? $"{bound} ? {fetched}[{destination}] : 0u" : "0u";
+                }
+
+                StoreFormatLoadComponents(control.VectorData, components, d16, $"{numberFormat}u");
+                return true;
+            }
+
             // All transferred components must be bound and inside the binding.
             var accessBytes = Gfx10UnifiedFormat.GetAccessByteSize(dataFormat, transferred);
             var inBounds = AccessInBounds(memory, byteAddress, accessBytes);
@@ -4139,14 +4180,16 @@ public static partial class Gen5MslTranslator
         // the unaligned word holding those bytes; LoadWords, when present, loads a run of
         // whole dwords. ZeroInvalidFormat reads a format the table cannot decode as zero.
         // Decode, when present, is the whole general decoder of a contiguous element as one
-        // call (address, word 3, components): the destination values as a uint4.
+        // call (address, word 3, components): the destination values as a uint4. DeviceFetch is
+        // that call for a V# in scalar registers (word 3, components), which places the element itself.
         private readonly record struct FormatMemory(
             Func<string, string, string> ElementInBounds,
             Func<string, string, string, string> LoadWord,
             Func<uint, string, string>? LoadWords,
             bool ZeroInvalidFormat,
             Func<string, string, uint, string>? Decode = null,
-            Func<string, string, uint, string>? Fetch = null);
+            Func<string, string, uint, string>? Fetch = null,
+            Func<string, uint, string>? DeviceFetch = null);
 
         // A GLC load reads its words through the coherent helpers (coherent_load_prelude).
         private FormatMemory BindingFormatMemory(int bindingIndex, bool glc = false)

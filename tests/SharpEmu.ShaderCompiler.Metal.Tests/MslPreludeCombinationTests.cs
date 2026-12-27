@@ -38,6 +38,13 @@ public sealed class MslPreludeCombinationTests(ITestOutputHelper output)
                 continue;
             }
 
+            // The fetch through a device V# always carries both offset helpers.
+            if ((preludes & Gen5MslPreludes.DeviceFormatFetch) != 0 &&
+                (preludes & (Gen5MslPreludes.BufferOffset | Gen5MslPreludes.IndexOffset)) != 0)
+            {
+                continue;
+            }
+
             yield return [bits];
         }
     }

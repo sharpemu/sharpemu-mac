@@ -213,10 +213,12 @@ public sealed class Gen5MslDeviceBufferTests
             End(32));
 
         // Format and dst_sel come from the V#'s own word 3 in s11, decoded by the prelude
-        // table, and each component's bytes are read through the page table.
+        // table, and the element's bytes are read through the page table, by one lookup
+        // (MslDeviceFormatFetchTests).
         Assert.Matches(@"uint t\d+ = s11;", source);
         Assert.Contains("sharpemu_gfx10_formats[(", source, StringComparison.Ordinal);
-        Assert.Equal(4, CountOccurrences(source, "sharpemu_load_device_unaligned(sharpemu_ranges"));
+        Assert.Equal(1, CountOccurrences(source, "= exec ? sharpemu_device_format_fetch(") +
+            CountOccurrences(source, "= sharpemu_device_format_fetch("));
     }
 
     [Theory]
@@ -234,8 +236,9 @@ public sealed class Gen5MslDeviceBufferTests
             BufferAccess(24, opcode, resourceRegister: 8, dwords: dwords, typedFormat: format),
             End(32));
 
-        Assert.Contains("sharpemu_format_convert(", source, StringComparison.Ordinal);
-        Assert.Contains("sharpemu_load_device_unaligned(sharpemu_ranges", source, StringComparison.Ordinal);
+        // One lookup reads the element, with the instruction's format in place of the V#'s.
+        Assert.Contains($"& 0x30000000u) | 0x{(format << 12) | 0xFAC:X}u), {dwords}u,", source, StringComparison.Ordinal);
+        Assert.Equal(1, CountOccurrences(source, "sharpemu_device_format_fetch(sharpemu_ranges"));
     }
 
     [Theory]
@@ -302,8 +305,9 @@ public sealed class Gen5MslDeviceBufferTests
             End(32));
 
         // The V#'s dst_sel picks among the four decoded channels; each transferred component
-        // narrows to 16 bits and lands in its register half.
-        Assert.Equal(4, CountOccurrences(source, "sharpemu_load_device_unaligned(sharpemu_ranges"));
+        // narrows to 16 bits and lands in its register half. One lookup reads them all.
+        Assert.Equal(0, CountOccurrences(source, "sharpemu_load_device_unaligned(sharpemu_ranges"));
+        Assert.Equal(1, CountOccurrences(source, "sharpemu_device_format_fetch(sharpemu_ranges"));
         Assert.Equal(components, CountOccurrences(source, "= sharpemu_format_d16("));
     }
 

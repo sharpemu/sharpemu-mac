@@ -1,0 +1,124 @@
+// BUFFER_LOAD_FORMAT_* and TBUFFER_LOAD_FORMAT_* through a V# held in scalar registers, with the results of the decoder that emits every
+// component at the load (EmitDecodedBufferFormatLoad, TryEmitTypedBufferFormatLoad): there each of the four components is placed, checked against
+// the V#, looked up in the page table and converted on its own, selected or not. Here the bytes the destinations
+// select are placed and checked once, their dwords read through one lookup, and only selected components converted.
+//
+// One read stands for all components where the element is contiguous: a linear V#, no step of the placement near 2^32
+// (past the two limits below neither the offset wraps nor sharpemu_offset_add saturates), and 16 bytes from the
+// dword the element starts in that hold it and lie in one mapped page. No unified format has a component
+// that crosses a dword of its element. Everything else, a swizzled V#, an unmapped page (whose fault is recorded
+// there again) or an element across two pages, takes each component on its own, out of line.
+__attribute__((noinline)) static uint4 sharpemu_device_format_fetch_apart(
+    device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words,
+    ulong base, uint word3, uint count, uint index, uint records, uint soffset, uint stride, uint index_stride, uint offset)
+{
+    Gen5RangeCache cache = { 0ul, 0ul, nullptr };
+    uint entry = sharpemu_gfx10_formats[(word3 >> 12) & 0x7Fu];
+    uint dfmt = entry & 0xFFu;
+    uint nfmt = (entry >> 8) & 0xFFu;
+    uint one = sharpemu_format_one(nfmt);
+    uint4 result = uint4(0u);
+    uint4 constants = uint4(0u);
+    bool inBounds = true;
+    for (uint destination = 0u; destination < count; destination++)
+    {
+        uint selector = (word3 >> (destination * 3u)) & 7u;
+        constants[destination] = selector == 1u ? one : 0u;
+        result[destination] = constants[destination];
+        if (selector < 4u)
+        {
+            continue;
+        }
+        uint byteOff = 0u;
+        uint bitOff = 0u;
+        uint bits = 0u;
+        sharpemu_format_layout(dfmt, selector - 4u, byteOff, bitOff, bits);
+        if (bits == 0u)
+        {
+            result[destination] = selector == 7u ? one : 0u;
+            continue;
+        }
+        uint bytes = (bitOff + bits + 7u) >> 3u;
+        if (!sharpemu_element_in_range(word3, index, records, soffset, stride, index_stride != 0u, offset + byteOff, bytes, true))
+        {
+            inBounds = false;
+            continue;
+        }
+        uint placed = sharpemu_offset_add(soffset, sharpemu_buffer_offset(index, offset + byteOff, stride, index_stride));
+        uint packed = sharpemu_load_device_unaligned(ranges, range_count, faults, fault_words, cache, (base + (ulong)placed) & {{address_mask}}, bytes);
+        result[destination] = sharpemu_format_convert(extract_bits(packed, bitOff, bits), bits, nfmt, dfmt);
+    }
+    return dfmt == 0u ? uint4(0u) : (inBounds ? result : constants);
+}
+
+{{device_address_linkage}} uint4 sharpemu_device_format_fetch(
+    device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache,
+    ulong base, uint word3, uint count, uint index, uint records, uint soffset, uint stride, uint index_stride, uint offset)
+{
+    uint entry = sharpemu_gfx10_formats[(word3 >> 12) & 0x7Fu];
+    uint dfmt = entry & 0xFFu;
+    uint nfmt = (entry >> 8) & 0xFFu;
+    uint one = sharpemu_format_one(nfmt);
+    // The bytes from the element's start to the end of the last component a destination selects.
+    uint extent = 0u;
+    for (uint destination = 0u; destination < count; destination++)
+    {
+        uint selector = (word3 >> (destination * 3u)) & 7u;
+        uint byteOff = 0u;
+        uint bitOff = 0u;
+        uint bits = 0u;
+        sharpemu_format_layout(dfmt, selector & 3u, byteOff, bitOff, bits);
+        uint end = byteOff + ((bitOff + bits + 7u) >> 3u);
+        extent = max(extent, ((selector >= 4u) & (bits != 0u)) ? end : 0u);
+    }
+    uint placed = sharpemu_offset_add(soffset, sharpemu_index_offset(offset, index, stride));
+    bool contiguous = (index_stride == 0u) & (offset < 0xFFFFFFF0u) & (placed < 0xFFFFFE00u);
+    bool reads = extent != 0u;
+    bool inRange = !reads | sharpemu_element_in_range(word3, index, records, soffset, stride, false, offset, extent, true);
+    uint4 words = uint4(0u);
+    if (contiguous & inRange & reads)
+    {
+        ulong address = (base + (ulong)placed) & {{address_mask}};
+        uint skew = (uint)address & 3u;
+        bool valid = false;
+        device uint* span = sharpemu_resolve_device_span(ranges, range_count, faults, fault_words, cache, address & ~3ul, 16u, valid);
+        if (valid & (skew + extent <= 16u))
+        {
+            words = uint4(*(device const packed_uint4*)span);
+            if (skew != 0u)
+            {
+                uint shift = skew * 8u;
+                words = (words >> shift) | (uint4(words.yzw, 0u) << (32u - shift));
+            }
+        }
+        else
+        {
+            contiguous = false;
+        }
+    }
+    if (!contiguous)
+    {
+        return sharpemu_device_format_fetch_apart(ranges, range_count, faults, fault_words, base, word3, count, index, records, soffset, stride, index_stride, offset);
+    }
+    // Whole dwords of an integer or float format are their own registers (sharpemu_format_convert returns them as they are).
+    bool plain = ((1u << (dfmt & 31u)) & 0x6810u) != 0u && ((1u << (nfmt & 31u)) & 0xB0u) != 0u;
+    uint4 result = uint4(0u);
+    for (uint destination = 0u; destination < count; destination++)
+    {
+        uint selector = (word3 >> (destination * 3u)) & 7u;
+        uint component = selector & 3u;
+        uint byteOff = 0u;
+        uint bitOff = 0u;
+        uint bits = 0u;
+        sharpemu_format_layout(dfmt, component, byteOff, bitOff, bits);
+        uint value = words[(byteOff >> 2u) & 3u];
+        if (!plain)
+        {
+            value = sharpemu_format_convert(extract_bits(value, ((byteOff & 3u) << 3u) + bitOff, bits), bits, nfmt, dfmt);
+        }
+        value = bits == 0u ? (component == 3u ? one : 0u) : value;
+        result[destination] = (selector >= 4u) & inRange ? value : (selector == 1u ? one : 0u);
+    }
+    return dfmt == 0u ? uint4(0u) : result;
+}
+

@@ -535,13 +535,16 @@ public static partial class Gen5MslTranslator
             bool deviceFallbackCalls = false) =>
             source.Append(MslTemplates.Render(
                 "resource_prelude",
-                ("device_address_linkage", outOfLineDeviceAddresses ? "__attribute__((noinline)) static" : "static inline"),
+                ("device_address_linkage", DeviceAddressLinkage(outOfLineDeviceAddresses)),
                 ("device_fallbacks", deviceFallbackCalls ? DeviceFallbackHelpers : string.Empty),
                 ("missing_device_word", MissingDeviceWord(walksBvh)),
                 ("address_mask", FormatULong(DeviceAddressPaging.AddressMask)),
                 ("page_bits", DeviceAddressPaging.PageBits.ToString(CultureInfo.InvariantCulture)),
                 ("page_offset_mask", FormatULong(DeviceAddressPaging.PageOffsetMask)),
                 ("search_steps", AddressRangeSearchSteps.ToString(CultureInfo.InvariantCulture))));
+
+        private static string DeviceAddressLinkage(bool outOfLine) =>
+            outOfLine ? "__attribute__((noinline)) static" : "static inline";
 
         // The per-dword path of a multi-dword device-address access whose span did not resolve whole
         // (Gen5MslCodegenOptions.DeviceFallbackCalls): out of line, so each dword of the rare path is a call
@@ -933,6 +936,9 @@ public static partial class Gen5MslTranslator
         // in a temporary is read before it. A lane that is off holds an address the program never uses, and the page
         // table reports what it is asked for: a miss, a granule no submission named, a released page.
         private string LaneDeviceLoad(string load) => _execKnownFull ? load : $"exec ? {load} : 0u";
+
+        // The same for a load of an element's registers at once.
+        private string LaneDeviceFetch(string load) => _execKnownFull ? load : $"exec ? {load} : uint4(0u)";
 
         // The reach of a V# held in scalar registers: its base address, byte size and stride.
         private (string Base, string Size, string Stride) DeviceDescriptorBounds(uint descriptorRegister)
@@ -1358,6 +1364,16 @@ public static partial class Gen5MslTranslator
                 // Word 3 carries the unified format and dst_sel, the same layout the bound
                 // path's specialized word takes; it is read before any destination is written.
                 var memory = DeviceFormatMemory(descriptor, control.Glc);
+                if (_options.DeviceFormatFetch && !control.Glc && !control.SplitDescriptorFormat)
+                {
+                    memory = memory with
+                    {
+                        DeviceFetch = (word, count) => LaneDeviceFetch(
+                            $"sharpemu_device_format_fetch({DeviceArguments}, {descriptor.Base}, {word}, {count}u, {recordIndex}, {records}, " +
+                            $"{soffset}, {descriptor.Stride}, {indexStride}, {placedAddress.Base})"),
+                    };
+                }
+
                 var word3 = control.SplitDescriptorFormat
                     ? descriptorWord3
                     : Temp("uint", ScalarExpression(instruction.Sources[1].Value + 3));
