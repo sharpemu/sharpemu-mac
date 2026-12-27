@@ -141,7 +141,141 @@ public sealed partial class ComputeProgramReuseTests
         }
     }
 
-    // Every full resolution, one in 64 dispatches of a kept program, asks whether the program is one of a few short kernels.
+    // One in 64 dispatches of a kept program asks whether its address still holds it, off the shared lock.
+    [Fact]
+    public void TheIdentityRecheckOfAnUnchangedProgramTakesNoSharedLock()
+    {
+        using var fatal = new FatalScope();
+        var (cache, _) = CreateCache();
+        cache.ResolveShardCount = 2;
+        var banks = Banks();
+        ShaderPipelineCache.TakeShardReport();
+        for (var use = 0u; use <= 130; use++)
+        {
+            Assert.Equal(use, Ahead(cache, banks, use).Input.Stage.Resources.UserData[0]);
+        }
+
+        var report = ShaderPipelineCache.TakeShardReport();
+        Assert.Contains("shared_takes=1 ", report);
+        Assert.Contains("unshared_compute=(kept=0,rebound=130)", report);
+        Assert.Contains("recheck=0", report);
+        Assert.EndsWith("unshared_recheck=2", report);
+    }
+
+    // Other code at the address of a kept program, with nothing registered: the recheck finds it, and the shared tier
+    // resolves the program that is there now.
+    [Fact]
+    public void TheIdentityRecheckFindsOtherCodeAtTheAddress()
+    {
+        using var fatal = new FatalScope();
+        var guest = new PipelineTestGuest();
+        guest.RegisterProgram(CodeAddress, HeaderAddress, [0xBF800013u, 0xBF810000u]);
+        var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry) { ResolveShardCount = 2 };
+        var banks = Banks();
+        var first = Ahead(cache, banks, 0);
+        guest.WriteWords(CodeAddress, 0xBF800014u, 0xBF810000u);
+        ShaderPipelineCache.TakeShardReport();
+        for (var use = 1u; use < 64; use++)
+        {
+            Assert.Equal(first.Program, Ahead(cache, banks, use).Program);
+        }
+
+        Assert.NotEqual(first.Program, Ahead(cache, banks, 64).Program);
+        Assert.Equal(2, guest.Host.Modules.Select(static module => module.Hash).Distinct().Count());
+        var report = ShaderPipelineCache.TakeShardReport();
+        Assert.Contains("shared_takes=1 ", report);
+        Assert.Contains(",recheck=1", report);
+        Assert.EndsWith("unshared_recheck=0", report);
+    }
+
+    // A store through a V# of a table the shader walks: the plan is not fast, as the ranges the walk reaches are added for
+    // each draw, and still each dispatch is materialized off the shared lock, with what the shared tier makes of it.
+    [Fact]
+    public void AProgramThatWalksADescriptorTableIsReboundOffTheSharedLock()
+    {
+        using var fatal = new FatalScope();
+        var saved = ShaderPipelineCache.UnsharedCompute;
+        try
+        {
+            // Tables of 2, 0, 3 and again 2 buffers, the last with other addresses.
+            uint[] counts = [2, 0, 3, 2];
+            var expected = Resolve(unshared: false, out var shared);
+            var actual = Resolve(unshared: true, out var unshared);
+            Assert.Contains("shared_takes=4 ", shared);
+            Assert.Contains("shared_takes=1 ", unshared);
+            Assert.Contains("unshared_compute=(kept=0,rebound=3)", unshared);
+            for (var index = 0; index < counts.Length; index++)
+            {
+                var (wanted, got) = (expected[index].Input.Stage.Resources, actual[index].Input.Stage.Resources);
+                Assert.Equal((int)counts[index], got.DeviceAddressRanges.Count(static range => range.Written));
+                Assert.Equal(wanted.DeviceAddressRanges, got.DeviceAddressRanges);
+                Assert.Equal(wanted.FlattenedResourceTable, got.FlattenedResourceTable);
+                Assert.Equal(wanted.UserData.ToArray(), got.UserData.ToArray());
+                Assert.Equal(actual[0].Program, actual[index].Program);
+            }
+
+            List<ComputeProgram> Resolve(bool unshared, out string report)
+            {
+                ShaderPipelineCache.UnsharedCompute = unshared;
+                var guest = new PipelineTestGuest();
+                guest.RegisterProgram(CodeAddress, HeaderAddress, TableWalk);
+                var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry) { ResolveShardCount = 2 };
+                var banks = Banks();
+                var programs = new List<ComputeProgram>();
+                ShaderPipelineCache.TakeShardReport();
+                for (var index = 0; index < counts.Length; index++)
+                {
+                    var table = ResolverTable + ((ulong)index * 0x1000);
+                    guest.WriteWords(table + 136, counts[index]);
+                    for (var entry = 0u; entry < counts[index]; entry++)
+                    {
+                        guest.WriteWords(table + 16 + (entry * 16),
+                            unchecked((uint)WorkerTable) + ((uint)index * 0x4000) + (entry * 0x1000), (uint)(WorkerTable >> 32) | (4u << 16), 64, 0);
+                    }
+
+                    SetTable(banks, table);
+                    var program = cache.ResolveComputeProgramAhead(banks, 0x8001, 1, 1, 1, indirect: false, out _);
+                    Assert.True(program!.Available);
+                    programs.Add(program);
+                }
+
+                var plan = ShaderProgramCache.LastEntry!.Plan;
+                Assert.NotEmpty(plan.DeviceDescriptorTables);
+                Assert.False(SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(plan));
+                report = ShaderPipelineCache.TakeShardReport();
+                return programs;
+            }
+        }
+        finally
+        {
+            ShaderPipelineCache.UnsharedCompute = saved;
+        }
+    }
+
+    // s3 = 0; s10 = the count at [s0:s1 + 136]; while (s3 < s10) { s[4:7] = [s0:s1 + (s3 << 4) + 16]; store v0 there; s3++; }
+    private static readonly uint[] TableWalk =
+    [
+        0xBE830380,             // s_mov_b32 s3, 0
+        0xF4000280, 0xFA000088, // s_load_dword s10, s[0:1], 136
+        0xBF0A0A03,             // s_cmp_lt_u32 s3, s10
+        0xBF840007,             // s_cbranch_scc0 to the end
+        0x988C9003,             // s_lshl4_add_u32 s12, s3, 16
+        0xF4080100, 0x18000000, // s_load_dwordx4 s[4:7], s[0:1], s12
+        0xE0700000, 0x80010000, // buffer_store_dword v0, off, s[4:7], 0
+        0x80038103,             // s_add_u32 s3, s3, 1
+        0xBF82FFF5,             // s_branch to the load of the count
+        0xBF810000,             // s_endpgm
+    ];
+
+    private static ComputeProgram Ahead(ShaderPipelineCache cache, RegisterBanks banks, uint word)
+    {
+        banks.Shader.Compute.UserScalars.Set(0, word, UserScalarKind.Unknown);
+        var program = cache.ResolveComputeProgramAhead(banks, 0x8001, 1, 1, 1, indirect: false, out var refusal);
+        Assert.Equal(ComputePrefetchRefusal.None, refusal);
+        return program!;
+    }
+
+    // Every full resolution, one in 64 rebindings under the shared lock, asks whether the program is one of a few short kernels.
     // That needs its length only: a program that let go of its instructions is not decoded again for it.
     [Theory]
     [InlineData(true)]
@@ -149,6 +283,9 @@ public sealed partial class ComputeProgramReuseTests
     public void AFullResolutionOfAKnownProgramLeavesItsInstructionsLetGo(bool ahead)
     {
         using var fatal = new FatalScope();
+        var saved = ShaderPipelineCache.UnsharedCompute;
+        ShaderPipelineCache.UnsharedCompute = false;
+        using var restore = new Restore(() => ShaderPipelineCache.UnsharedCompute = saved);
         var (cache, _) = CreateCache();
         var banks = Banks();
         Dispatch(0);
@@ -173,6 +310,11 @@ public sealed partial class ComputeProgramReuseTests
                 : cache.GetComputeProgram(banks, 0x8001, 1, 1, 1);
             Assert.True(resolved!.Available);
         }
+    }
+
+    private sealed class Restore(Action action) : IDisposable
+    {
+        public void Dispose() => action();
     }
 
     private static RegisterBanks TableBanks(ulong table)

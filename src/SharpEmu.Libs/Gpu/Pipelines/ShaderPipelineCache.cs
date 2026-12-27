@@ -484,6 +484,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     // Dispatches answered off the shared tier (kept, rebound), and the rebindings it had to make, by why.
     private static readonly ThreadCounter _unsharedComputeKept = new();
     private static readonly ThreadCounter _unsharedComputeRebound = new();
+    private static readonly ThreadCounter _unsharedRechecks = new();
     private static readonly ThreadCounter[] _rebindSharedBy =
         Enumerable.Range(0, (int)ShaderProgramCache.UnsharedRefusal.Count).Select(_ => new ThreadCounter()).ToArray();
 
@@ -510,7 +511,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             FormattableString.Invariant($"shard_wait_ms={Milliseconds(_shardWaitTicks.Take())} sharded_draws={_shardedDraws.Take()} ") +
             FormattableString.Invariant($"nested_shared={_nestedShared.Take()} materialization_shared={ShaderProgramCache.TakeMaterializationGateTakes()} ") +
             FormattableString.Invariant($"shared_by=({by}) shared_wait_by=({waitBy}) ") +
-            FormattableString.Invariant($"unshared_compute=(kept={_unsharedComputeKept.Take()},rebound={_unsharedComputeRebound.Take()}) rebind_shared_by=({rebind})");
+            FormattableString.Invariant($"unshared_compute=(kept={_unsharedComputeKept.Take()},rebound={_unsharedComputeRebound.Take()}) rebind_shared_by=({rebind}) ") +
+            FormattableString.Invariant($"unshared_recheck={_unsharedRechecks.Take()}");
     }
 
     // The shared tier's gate, counted by reason, and timed when another thread holds it: with one resolver that is the
@@ -2816,8 +2818,18 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         reason = SharedReason.ComputeRebind;
         if (kept.RecheckDue || (kept.Rebinds + 1) % IdentityRecheckPeriod == 0)
         {
-            _rebindSharedBy[(int)ShaderProgramCache.UnsharedRefusal.Recheck].Increment();
-            return false;
+            // The recheck asks whether the address still holds the program: its header and its code's identity, which a memo
+            // hit asks at every draw off the shared tier (ShaderHeaderRegistry and ShaderIdentityMemo lock their own state).
+            // With both unchanged a full resolution finds the entry again, as the rest of its key is the kept shape's. Any
+            // other answer is the shared tier's, and so is every recheck where an entry planned again does not follow (Newest).
+            if (!ShaderProgramCache.KeepsReplannedPrograms || !SameProgram(kept.Source!, "compute"))
+            {
+                _rebindSharedBy[(int)ShaderProgramCache.UnsharedRefusal.Recheck].Increment();
+                return false;
+            }
+
+            kept.RecheckDue = false;
+            _unsharedRechecks.Increment();
         }
 
         var userData = UserData(compute.UserScalars, compute.UserScalarCount, probeWrittenRegisters: false, compute.Address, "compute", ref t_computeUserData);

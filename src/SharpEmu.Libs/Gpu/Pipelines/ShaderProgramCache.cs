@@ -568,7 +568,8 @@ internal sealed partial class ShaderProgramCache
 
     private bool RevalidateMaterialization(ResourceSnapshot snapshot)
     {
-        if (Materializations is not { } materializations)
+        // A snapshot no cache keeps has no entry to compare: asking for one is not worth the shared tier.
+        if (Materializations is not { } materializations || snapshot.Origin is null)
         {
             return false;
         }
@@ -1074,7 +1075,8 @@ internal sealed partial class ShaderProgramCache
 
     // Whether TryCompleteProgramUnshared can complete the entry's program at all, whatever the user data.
     internal bool CompletesUnshared(ProgramSourceEntry entry) =>
-        !ReadsCallTables(entry) && ResourceMaterializer.CanMaterializeFast(entry.Plan);
+        !ReadsCallTables(entry) &&
+        (ResourceMaterializer.CanMaterializeFast(entry.Plan) || ResourceMaterializer.CanMaterializeUncached(entry.Plan));
 
     // Whether a materialization of the plan binds enough named images for the program to be planned again with heap records.
     private bool WantsHeapRecords(ProgramSourceEntry entry, ShaderResourcePlan plan, ResourceSnapshot snapshot) =>
@@ -1082,8 +1084,9 @@ internal sealed partial class ShaderProgramCache
         !plan.PreferredHeapRecords && !entry.HeapRecordReplanDeclined && NamedImages(plan, snapshot) >= HeapRecordTableImages;
 
     // CompleteProgram for a cached entry, off the shared tier: only where it reads nothing that tier owns and fills
-    // nothing in it, that is a fast plan with no shader calls, nothing traced, no replan pending and a permutation of
-    // the specialization already made. Anything else is refused (refusal), and the caller makes the lookup under the
+    // nothing in it, that is a plan its program materializes, with no shader calls, nothing traced, no replan pending and a
+    // permutation of the specialization already made. A plan that is not fast goes around the materialization cache, which
+    // is the shared tier's: a materialization of its own is what the cache compares its answers with. Anything else is refused (refusal), and the caller makes the lookup under the
     // shared tier, where CompleteProgram does all of it as before. The same inputs, readers, tally and permutation choice
     // as CompleteProgram; the inputs object is this thread's own instead of the shared one.
     internal bool TryCompleteProgramUnshared(ProgramSourceEntry entry, ShaderSource source, StageCompileOptions options, ref uint pushDataCursor,
@@ -1113,7 +1116,8 @@ internal sealed partial class ShaderProgramCache
         // One read of the plan: a concurrent heap-record replan replaces entry.Plan, and the permutation must come from
         // the plan that materialized this snapshot.
         var plan = entry.Plan;
-        if (!ResourceMaterializer.CanMaterializeFast(plan))
+        var fast = ResourceMaterializer.CanMaterializeFast(plan);
+        if (!fast && !ResourceMaterializer.CanMaterializeUncached(plan))
         {
             refusal = UnsharedRefusal.NotFast;
             return false;
@@ -1162,8 +1166,22 @@ internal sealed partial class ShaderProgramCache
             try
             {
                 if (_bindingWritePending is not null) DeviceBindingPlan.LearnPending(plan, inputs, _bindingWritePending);
-                materialized = ResourceMaterializer.MaterializeFast(plan, inputs, ref snapshot, ref specialization, out _);
-                outcome = ResourceMaterializer.LastFastOutcome;
+                if (fast)
+                {
+                    materialized = ResourceMaterializer.MaterializeFast(plan, inputs, ref snapshot, ref specialization, out _);
+                    outcome = ResourceMaterializer.LastFastOutcome;
+                }
+                else
+                {
+                    materialized = ResourceMaterializer.MaterializeUnkept(plan, inputs, ref snapshot, ref specialization, out _);
+                    outcome = MaterializationTally.Outcome.Full;
+                }
+            }
+            catch (ResourcePlanException) when (!fast)
+            {
+                // The shared tier makes the lookup again and reports it as it always has.
+                materialized = false;
+                outcome = MaterializationTally.Outcome.Failed;
             }
             finally
             {

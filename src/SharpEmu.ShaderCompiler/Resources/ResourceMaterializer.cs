@@ -1361,6 +1361,13 @@ public static partial class ResourceMaterializer
         !ExtendsPlannedRanges(plan) && plan.MaterializationProgram is { } program &&
         (plan.HeapRecordSources.Count == 0 || (program.EvaluatesHeaps && LiveSwitches.FastHeapPrograms.Value != 0));
 
+    // Whether a plan that is not fast is materialized from its program all the same, in MaterializeSnapshot: the ranges the
+    // planner adds are walked for the draw, everything else is the program's. Such a materialization reads the plan, the
+    // draw's inputs and this thread's scratch, so it needs no lock, where a cached one needs the cache's.
+    public static bool CanMaterializeUncached(ShaderResourcePlan plan) =>
+        plan.IndirectImages.Count == 0 && plan.BufferCandidateTables.Count == 0 && plan.MaterializationProgram is not null &&
+        (plan.HeapRecordSources.Count == 0 || LiveSwitches.FastHeapPrograms.Value != 0);
+
     // DeviceAddressRangePlanner.Evaluate adds the ranges of the shader function buffers, of the descriptor tables the shader
     // walks, of the device record counts and of the V#s left to the shader after the planned ones; a materialization program
     // evaluates the planned ranges only (DeviceAddressRangePlanner.Extend adds the rest).
