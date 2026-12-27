@@ -63,22 +63,34 @@ internal static class RageSceneScale
 
     /// <summary>Caps the scene; true when the engine is recognised, so the setting was looked at.</summary>
     internal static bool Apply(
-        ICpuMemory memory, IReadOnlyList<EngineResolution.Segment> segments, uint width, uint height, (uint Width, uint Height) limit)
+        ICpuMemory memory, IReadOnlyList<EngineResolution.Segment> segments, uint width, uint height, (uint Width, uint Height) limit,
+        Action<string>? warn = null)
     {
-        var recognised = false;
-        foreach (var plan in new[] { PlanUpscaler(segments, width, height, limit), PlanPssr(segments, width, height, limit) })
+        warn ??= static message => EngineResolution.Warn("RAGE", message);
+        var plans = new[]
+        {
+            (Mode: "the console's upscaler", Plan: PlanUpscaler(segments, width, height, limit)),
+            (Mode: "PSSR", Plan: PlanPssr(segments, width, height, limit)),
+        };
+        if (plans.All(static entry => entry.Plan is null))
+        {
+            return false;
+        }
+
+        foreach (var (mode, plan) in plans)
         {
             if (plan is null)
             {
+                warn($"the scene cap was not applied to {mode}: its scale was not found once in this build, " +
+                    "so the title keeps its own scene size whenever it uses it.");
                 continue;
             }
 
-            recognised = true;
             foreach (var write in plan.Writes)
             {
                 if (!memory.TryWrite(write.Address, write.Bytes))
                 {
-                    EngineResolution.Warn("RAGE", $"the scene cap was refused at 0x{write.Address:X}; the title may keep its own scene size.");
+                    warn($"the scene cap was refused at 0x{write.Address:X}; the title may keep its own scene size.");
                     return true;
                 }
             }
@@ -86,7 +98,7 @@ internal static class RageSceneScale
             EngineResolution.Report("RAGE", "scene size", plan.SceneWidth, plan.SceneHeight, plan.Description);
         }
 
-        return recognised;
+        return true;
     }
 
     /// <summary>The console's own upscaler, or null when it is not recognised.</summary>

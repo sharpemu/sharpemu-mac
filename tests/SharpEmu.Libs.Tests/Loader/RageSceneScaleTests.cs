@@ -228,6 +228,15 @@ public sealed class RageSceneScaleTests
             [CodeBase + Upscaler + 19, CodeBase + Upscaler + 5, DataBase + Table],
             memory.Writes.Select(write => write.Address));
 
+        // Without the upscaler's code the other path is capped all the same, and the user is told which one is not.
+        var half = new WriteLog();
+        Array.Clear(image.Code, (int)Upscaler, 32);
+        var warnings = new List<string>();
+        Assert.True(RageSceneScale.Apply(half, Segments(image), 1920, 1080, (960, 540), warnings.Add));
+
+        Assert.Equal([DataBase + Table], half.Writes.Select(write => write.Address));
+        Assert.StartsWith("the scene cap was not applied to the console's upscaler", Assert.Single(warnings));
+
         var unknown = new WriteLog();
         Assert.False(RageSceneScale.Apply(unknown, [new(CodeBase, new byte[0x100], Executable: true)], 1920, 1080, (960, 540)));
         Assert.Empty(unknown.Writes);

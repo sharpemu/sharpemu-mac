@@ -49,12 +49,14 @@ internal static class EngineResolution
     {
         if (!IsEnabled)
         {
+            WarnSceneCapUnused(sceneCapTaken, $"{EnvironmentVariable}=0 turns the scene size adapters off");
             return;
         }
 
         var (width, height) = SharpEmu.Libs.VideoOut.HostVideoHost.CurrentOptions.GuestDisplaySize;
         if (width == 0 || height == 0)
         {
+            WarnSceneCapUnused(sceneCapTaken, "the display size is not known");
             return;
         }
 
@@ -69,13 +71,19 @@ internal static class EngineResolution
         if (TitleDisplayPatches.SelectedSceneLimit is { } limit && !sceneCapTaken)
         {
             Run("RAGE", () => sceneCapTaken = RageSceneScale.Apply(memory, segments, width, height, limit));
-            if (!sceneCapTaken)
-            {
-                Warn("scene cap", $"{TitleDisplayPatches.SceneEnvironmentVariable} has no effect: no adapter knows this title's scene size.");
-            }
+            WarnSceneCapUnused(sceneCapTaken, "no adapter knows this title's scene size");
         }
 
         Run("small engine", () => PackedDisplaySizeScanner.Apply(memory, segments, width, height));
+    }
+
+    // The user asked for a scene cap and nothing took it.
+    private static void WarnSceneCapUnused(bool taken, string reason)
+    {
+        if (!taken && TitleDisplayPatches.SelectedSceneLimit is not null)
+        {
+            Warn("scene cap", $"{TitleDisplayPatches.SceneEnvironmentVariable} has no effect: {reason}.");
+        }
     }
 
     private static void Run(string engine, Action adapter)
