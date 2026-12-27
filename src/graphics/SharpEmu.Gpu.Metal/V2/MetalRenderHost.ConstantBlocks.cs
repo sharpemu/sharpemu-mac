@@ -47,6 +47,10 @@ internal sealed partial class MetalRenderHost
     private bool _constantBlocksEntered;
     private long _constantReadsApart, _constantReadsProving;
 
+    // The programs the waits since the last report were for, and why each of them was not left out.
+    private readonly HashSet<ulong> _constantWaitedFor = [];
+    private readonly SortedDictionary<string, long> _constantWaitCauses = new(StringComparer.Ordinal);
+
     /// <summary>Tests: how the blocks compared, and the proofs a program needs.</summary>
     internal MetalCommandBlocks ConstantBlocks => _constantBlocks;
 
@@ -73,6 +77,11 @@ internal sealed partial class MetalRenderHost
         if (mode == 0 || size is 0 or > MaxConstantReadBytes || stage is null || !_relay.IsGpuQueueThread || _streamQueue < 0 ||
             (mode == ConstantsApartOfDraws && stage == "Compute"))
         {
+            if (mode != 0)
+            {
+                CountRefusal(stage is null ? "Stream" : size > MaxConstantReadBytes ? "Wide" : mode == ConstantsApartOfDraws ? "Dispatch" : "Elsewhere");
+            }
+
             return false;
         }
 
@@ -113,6 +122,9 @@ internal sealed partial class MetalRenderHost
         var completed = CompletedSerial;
         foreach (var write in _constantBlockWriters)
         {
+            _ = _constantWaitedFor.Add(write.Writer);
+            var why = _constantBlocks.WhyWaited(write.Writer, address, address + size);
+            _constantWaitCauses[why] = _constantWaitCauses.GetValueOrDefault(why) + 1;
             watched |= _constantBlocks.Watch(address, address + size, write.Writer, write.Serial, completed, waits: true);
         }
 
@@ -140,11 +152,17 @@ internal sealed partial class MetalRenderHost
             Console.Error.WriteLine(DescribeConstantBlocks());
             _constantReadsApart = _constantReadsProving = 0;
             _constantBlockRefusals.Clear();
+            _constantWaitedFor.Clear();
+            _constantWaitCauses.Clear();
         }
     }
 
     // read_apart: waits that were not made. waited: those made to judge a program, and those behind something else, by what.
+    // behind: why the writes of those waits were not left out (WhyWaited), one for each write. writers: whose they were, with the
+    // proofs of each so far and those it needs, and how often it was a suspect of a changed word (*n).
     internal string DescribeConstantBlocks() =>
         $"[METAL-V2][CONSTANTS-APART] mode={LiveSwitches.ConstantsApart.Text} {_constantBlocks.TakeCounters()} read_apart={_constantReadsApart} " +
-        $"waited=[proving:{_constantReadsProving}{string.Concat(_constantBlockRefusals.Select(static pair => $",{pair.Key}:{pair.Value}"))}]";
+        $"waited=[proving:{_constantReadsProving}{string.Concat(_constantBlockRefusals.Select(static pair => $",{pair.Key}:{pair.Value}"))}] " +
+        $"behind=[{string.Join(',', _constantWaitCauses.Select(static pair => $"{pair.Key}:{pair.Value}"))}] " +
+        $"writers=[{string.Join(',', _constantWaitedFor.Order().Take(16).Select(_constantBlocks.Describe))}]";
 }

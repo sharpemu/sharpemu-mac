@@ -39,6 +39,11 @@ namespace SharpEmu.Gpu.Metal.V2;
 // A second one of these stands for the memory programs read their constants from, elsewhere in the arena, with proofs and
 // refusals of its own (MetalRenderHost.ConstantBlocks.cs). There the worker enters a block, and what was not compared page by
 // page is not left out (ComparedBlocksOnly).
+//
+// All programs that bind the arena are suspects of a difference there, in every frame the same ones, and one of them made it or
+// the guest did. Refusing them all for good for it would end this for the rest of the run at the first scene change. So the
+// proofs of each start again and it needs twice as many, and so does the page. For good is refused who was the only suspect, and
+// who was one MaxStrikes times: a program that does make constants is one every time.
 internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 {
     // Constants and tables lie in the naturally aligned block their packets are in (MetalRenderHost.ConstantReads.cs).
@@ -51,6 +56,9 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     private const int MaxOtherWrites = 1024;
     private const int MaxReports = 32;
     private const int MaxProofsNeeded = 1 << 20;
+
+    /// <summary>The comparisons with a changed word somebody had read that a program may be a suspect of (ComparedBlocksOnly).</summary>
+    internal const int MaxStrikes = 8;
 
     // Pairs of a program and a block it was seen to leave alone. All are forgotten beyond this, and compared again.
     private const int MaxCompared = 1 << 16;
@@ -117,10 +125,18 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     private sealed class ComparedPages
     {
         public uint Same;
+
+        // The comparisons a page has to be the same in before it counts again, null when none has more than one to go. The worker's.
+        public int[]? Left;
     }
 
     private readonly ConcurrentDictionary<(ulong Writer, ulong Block), ComparedPages> _compared = new();
     private long _changedPages;
+
+    // How often a program was a suspect of a changed word that somebody had read, and those that are in this pass of Check
+    // (ComparedBlocksOnly): a guest that starts another scene changes several blocks at once.
+    private readonly Dictionary<ulong, int> _strikes = [];
+    private readonly HashSet<ulong> _struck = [];
 
     // The programs whose whole bindings were recorded last: a difference may be the store of one recorded behind the copy.
     private readonly ulong[] _arenaWriters = new ulong[64];
@@ -445,6 +461,7 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
         }
 
         var completed = completedSerial();
+        _struck.Clear();
         _checking.Clear();
         lock (_watched)
         {
@@ -516,7 +533,14 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
                 else
                 {
                     _changed++;
-                    Refuse(block, before, different, lost ??= []);
+                    if (ComparedBlocksOnly && CountsPages())
+                    {
+                        Strike(block, before, different, changed & AskedPages(block), lost ??= []);
+                    }
+                    else
+                    {
+                        Refuse(block, before, different, lost ??= []);
+                    }
                 }
 
                 block.Before = null;
@@ -703,7 +727,17 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
         foreach (var writer in block.Writers)
         {
             var pages = _compared.GetOrAdd((writer, block.Index), static _ => new ComparedPages());
-            Volatile.Write(ref pages.Same, pages.Same | ~changed);
+            var same = ~changed;
+            for (var waits = pages.Left is null ? 0 : same & ~pages.Same; waits != 0; waits &= waits - 1)
+            {
+                var page = BitOperations.TrailingZeroCount(waits);
+                if (pages.Left![page] > 0 && --pages.Left[page] > 0)
+                {
+                    same &= ~(1u << page);
+                }
+            }
+
+            Volatile.Write(ref pages.Same, pages.Same | same);
         }
     }
 
@@ -787,6 +821,75 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
             Report("changed next to what was read", block, before, at, writers,
                 $"each is waited for until it has been proven again, by up to {writers.Max(writer => _needed[writer])} waits.");
         }
+    }
+
+    // A word somebody had read did change, in one of these pages. (See the type's remarks.)
+    private void Strike(Block block, byte[] before, int at, uint pages, HashSet<ulong> lost)
+    {
+        var writers = Suspects(block);
+        foreach (var writer in writers)
+        {
+            if (_struck.Add(writer))
+            {
+                _needed[writer] = Math.Min(_needed.GetValueOrDefault(writer, ProofsNeeded) * 2, MaxProofsNeeded);
+                _strikes[writer] = _strikes.GetValueOrDefault(writer) + 1;
+            }
+
+            if (writers.Count == 1 || _strikes[writer] >= MaxStrikes)
+            {
+                _ = _refused.Add(writer);
+            }
+
+            var compared = _compared.GetOrAdd((writer, block.Index), static _ => new ComparedPages());
+            compared.Left ??= new int[PageCount];
+            for (var left = pages; left != 0; left &= left - 1)
+            {
+                compared.Left[BitOperations.TrailingZeroCount(left)] = _needed[writer];
+            }
+        }
+
+        Doubt(block, lost);
+        if (_reports++ < MaxReports)
+        {
+            Report("changed", block, before, at, writers, (lost.Count == 0 ? string.Empty : "what was recorded since a trusted one may have used the old words; ") +
+                $"each is waited for until it has been proven again, by up to {writers.Max(writer => _needed[writer])} waits, " +
+                $"{writers.Count(_refused.Contains)} of {writers.Count} for good.");
+        }
+    }
+
+    /// <summary>For the report, of a program that is waited for over [address, end) all the same: why. The worker's.</summary>
+    public string WhyWaited(ulong writer, ulong address, ulong end)
+    {
+        if (_refused.Contains(writer))
+        {
+            return "refused";
+        }
+
+        if (!_trusted.Contains(writer))
+        {
+            return "proving";
+        }
+
+        for (var index = address >> Shift; index <= end - 1 >> Shift; index++)
+        {
+            var start = index << Shift;
+            if (_blocks.TryGetValue(index, out var block) &&
+                !IsCompared(block, writer, address > start ? (int)(address - start) : 0, (int)Math.Min(end - start, BlockBytes)))
+            {
+                return "page";
+            }
+        }
+
+        // The write was recorded before the program was trusted, or no copy could be kept.
+        return "earlier";
+    }
+
+    /// <summary>For the report: what is thought of the program. The worker's.</summary>
+    public string Describe(ulong writer)
+    {
+        var strikes = _strikes.GetValueOrDefault(writer);
+        return $"{writer:X16}:" + (_refused.Contains(writer) ? "refused" : _trusted.Contains(writer) ? "trusted"
+            : $"proving{_proofs.GetValueOrDefault(writer)}/{_needed.GetValueOrDefault(writer, ProofsNeeded)}") + (strikes == 0 ? string.Empty : $"*{strikes}");
     }
 
     private void Refuse(Block block, byte[] before, int at, HashSet<ulong> lost)

@@ -536,10 +536,18 @@ public sealed class MetalCommandBlocksTests
 
         public MetalGpuWriteRanges Ranges { get; }
 
+        // The programs whose write each wait is for, all in one submission.
+        public ulong[] Writers { get; init; } = [Writer];
+
         public ulong Write()
         {
-            Ranges.Writer = Writer;
-            Ranges.Note(Arena, ArenaBytes, ++_test._serial);
+            _test._serial++;
+            foreach (var writer in Writers)
+            {
+                Ranges.Writer = writer;
+                Ranges.Note(Arena, ArenaBytes, _test._serial);
+            }
+
             Ranges.Writer = 0;
             return _test._serial;
         }
@@ -558,7 +566,11 @@ public sealed class MetalCommandBlocksTests
         {
             var serial = Write();
             Assert.Equal(serial, Pending(read));
-            Assert.True(Blocks.Watch(Elsewhere + read, Elsewhere + read + 16, Writer, serial, _test._completed, waits: true));
+            foreach (var writer in Writers)
+            {
+                Assert.True(Blocks.Watch(Elsewhere + read, Elsewhere + read + 16, writer, serial, _test._completed, waits: true));
+            }
+
             foreach (var at in stores) _test.At(Elsewhere + at)++;
             Done(serial);
         }
@@ -659,6 +671,111 @@ public sealed class MetalCommandBlocksTests
         Assert.Equal((serial, serial), (arena.Pending(0x100), arena.Pending(20 * Page)));
         arena.Done(serial);
         for (var wait = 0; wait < 6; wait++) arena.Wait(0x40);
+    }
+
+    private static readonly ulong[] Seven = [0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7];
+
+    // A guest starts another scene: constants that were read without a wait change behind seven programs that are always there
+    // together, in one serial. None can be told from the others. Each is waited for twice as long as before, and then no more; the
+    // page counts again after as many comparisons, and the others of its block with the programs.
+    [Fact]
+    public void AChangeOfManySuspectsHasThemProvenAgainAndRefusesNoneForGood()
+    {
+        var arena = new ConstantArena(this) { Writers = Seven };
+        arena.Blocks.Enter(0, 1, Elsewhere + (4 * (ulong)MetalCommandBlocks.BlockBytes), 64);
+        arena.Wait(0x40);
+        arena.Wait(0x40);
+        Assert.All(Seven, writer => Assert.True(arena.Blocks.IsTrusted(writer)));
+        var serial = arena.Write();
+        Assert.Equal(0ul, arena.Pending(0x40));
+        At(Elsewhere + 0x44)++;
+        arena.Done(serial);
+        Assert.All(Seven, writer => Assert.Equal($"{writer:X16}:proving0/4*1", arena.Blocks.Describe(writer)));
+        for (var wait = 0; wait < 4; wait++)
+        {
+            Assert.All(Seven, writer => Assert.False(arena.Blocks.IsTrusted(writer)));
+            arena.Wait(0x40);
+        }
+
+        Assert.All(Seven, writer => Assert.Equal($"{writer:X16}:trusted*1", arena.Blocks.Describe(writer)));
+        _ = arena.Write();
+        Assert.Equal((0ul, 0ul), (arena.Pending(0x40), arena.Pending(20 * Page)));
+        Assert.Equal((1L, 0L), (arena.Blocks.Checked.Changed, arena.Blocks.ChangedAround));
+    }
+
+    // They come to be trusted over other pages first: the one that changed is still waited for, until it was the same as often.
+    [Fact]
+    public void ThePageThatChangedNeedsAsManyComparisonsAsThePrograms()
+    {
+        var arena = new ConstantArena(this) { Writers = Seven };
+        const ulong other = Elsewhere + (4 * (ulong)MetalCommandBlocks.BlockBytes);
+        arena.Blocks.Enter(0, 1, other, 64);
+        arena.Wait(0x40);
+        arena.Wait(0x40);
+        var serial = arena.Write();
+        Assert.Equal(0ul, arena.Pending(0x40));
+        At(Elsewhere + 0x44)++;
+        arena.Done(serial);
+        for (var wait = 0; wait < 4; wait++) arena.Wait(other - Elsewhere + 0x40);
+        Assert.All(Seven, writer => Assert.True(arena.Blocks.IsTrusted(writer)));
+        for (var wait = 0; wait < 4; wait++)
+        {
+            Assert.Equal("page", arena.Blocks.WhyWaited(Seven[0], Elsewhere + 0x40, Elsewhere + 0x50));
+            arena.Wait(0x40);
+        }
+
+        _ = arena.Write();
+        Assert.Equal((0ul, 0ul), (arena.Pending(0x40), arena.Pending(other - Elsewhere + 0x40)));
+    }
+
+    // Constants in two blocks change behind the same serial: that is one reason to doubt the programs, not two.
+    [Fact]
+    public void TwoBlocksThatChangeAtOnceAreOneStrike()
+    {
+        var arena = new ConstantArena(this) { Writers = Seven };
+        const ulong other = 4 * (ulong)MetalCommandBlocks.BlockBytes;
+        arena.Blocks.Enter(0, 1, Elsewhere + other, 64);
+        arena.Wait(0x40);
+        arena.Wait(other);
+        var serial = arena.Write();
+        Assert.Equal((0ul, 0ul), (arena.Pending(0x40), arena.Pending(other)));
+        At(Elsewhere + 0x44)++;
+        At(Elsewhere + other)++;
+        arena.Done(serial);
+        Assert.Equal(2L, arena.Blocks.Checked.Changed);
+        Assert.All(Seven, writer => Assert.Equal($"{writer:X16}:proving0/4*1", arena.Blocks.Describe(writer)));
+    }
+
+    // One of them does make the constants: it is a suspect every time, waited for in between, and refused for good at last. So are
+    // those that are always there with it.
+    [Fact]
+    public void AProgramThatIsASuspectTooOftenIsRefusedForGood()
+    {
+        var arena = new ConstantArena(this) { Writers = Seven };
+        for (var strike = 1; strike <= MetalCommandBlocks.MaxStrikes; strike++)
+        {
+            Assert.DoesNotContain("refused", arena.Blocks.Describe(Writer));
+            arena.Wait(0x40, 0x44);
+        }
+
+        Assert.All(Seven, writer => Assert.Equal($"{writer:X16}:refused*8", arena.Blocks.Describe(writer)));
+        for (var wait = 0; wait < 1200; wait++) arena.Wait(0x40);
+        Assert.All(Seven, writer => Assert.False(arena.Blocks.IsTrusted(writer)));
+        Assert.Equal("refused", arena.Blocks.WhyWaited(Writer, Elsewhere + 0x40, Elsewhere + 0x50));
+    }
+
+    // Nobody else can have done it: once is enough. And with the switch off all are refused at once, as before.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ASingleSuspectIsRefusedAtOnceAndAllAreWithoutPages(bool pages)
+    {
+        ulong[] writers = pages ? [Writer] : Seven;
+        var arena = new ConstantArena(this, pages) { Writers = writers };
+        arena.Wait(0x40, 0x44);
+        Assert.All(writers, writer => Assert.Contains(":refused", arena.Blocks.Describe(writer)));
+        for (var wait = 0; wait < 40; wait++) arena.Wait(0x40);
+        Assert.All(writers, writer => Assert.False(arena.Blocks.IsTrusted(writer)));
     }
 
     // The memory was gone for one comparison: nothing counts there until it was compared again.

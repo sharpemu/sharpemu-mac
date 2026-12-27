@@ -345,6 +345,64 @@ public sealed class ConstantsApartSceneTests(ITestOutputHelper output) : SceneTe
         Assert.Equal((3L, 1L), (rig.Host.ConstantBlocks.Checked.Changed, rig.Host.ConstantBlocks.Checked.Unclear));
     }
 
+    // Seven programs bind the arena as writable on the graphics queue, and a dispatch on a compute queue of its own finds its buffer
+    // through constants in there. Once the constants change behind all of them, and nothing tells which one did it: each needs
+    // twice the proofs, and then the dispatch does not wait any more. Counting whole blocks, all seven are refused for good.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ADispatchOnAnotherQueueStopsWaitingForSevenProgramsAfterAChangeBehindThem(bool pages)
+    {
+        using var rig = Begin(All);
+        if (rig is null) return;
+        LiveSwitches.ConstantsApartPages.SetNow(pages ? 1 : 0);
+        var scene = Make(rig);
+        Assert.Equal((5, true), RunBehindSeven(rig, scene, scene.Constants, (uint)scene.Sources[5], 0));
+        Assert.Equal((1L, 0L), (rig.Host.ConstantBlocks.Checked.Changed, rig.Host.ConstantBlocks.Checked.Unclear));
+        AssertWriters(rig, pages ? ":proving0/4*1" : ":refused");
+        for (var pass = 0; pass < (2 * Proofs) + 3; pass++)
+        {
+            Assert.Equal((pass % 5, !pages || pass < 2 * Proofs), RunBehindSeven(rig, scene, scene.Behind, (uint)pass + 7, pass % 5));
+        }
+
+        AssertWriters(rig, pages ? ":trusted*1" : ":refused");
+        Assert.Contains(pages ? "proving:" : "refused:", rig.Host.DescribeConstantBlocks());
+    }
+
+    private static void AssertWriters(SceneRig rig, string state)
+    {
+        var line = rig.Host.DescribeConstantBlocks();
+        Assert.Equal(7, line[line.IndexOf("writers=[", StringComparison.Ordinal)..].Split(state).Length - 1);
+    }
+
+    // The same program seven times, told apart by no-ops before its end.
+    private static uint[] Seventh(int index) => [.. StoreOneWord[..^1], .. Enumerable.Repeat(0xBF800000u, index), StoreOneWord[^1]];
+
+    // The last of them stores `word` at `from`, the others elsewhere. Returns the source the dispatch used, and whether it waited.
+    private (int Source, bool Waited) RunBehindSeven(SceneRig rig, Scene scene, ulong from, uint word, int source)
+    {
+        rig.Memory.Write<uint>(scene.Constants, Descriptors.Buffer(scene.Sources[source], 16, Words / 4));
+        var waits = rig.Host.ReadRangeWaits;
+        var pm4 = new ScenePm4();
+        for (var index = 0; index < 7; index++)
+        {
+            var start = index == 6 ? from : scene.Behind + 0x100 + ((ulong)index * 0x100);
+            rig.Dispatch(pm4, Seventh(index), [.. Descriptors.Buffer(start, 4, (uint)((scene.Arena + ArenaBytes - start) / 4)), word], 1);
+        }
+
+        rig.Enqueue(pm4.ToArray());
+        var reader = rig.Dispatch(new ScenePm4(), StoreThroughConstants, [Descriptors.Lo(scene.Constants), Descriptors.Hi(scene.Constants), 0xA000_0000], 1);
+        rig.Enqueue(reader.ToArray(), queue: 0x20);
+        rig.Drain();
+        var waited = waits != rig.Host.ReadRangeWaits;
+        rig.Host.CheckCommandBlocks();
+        Output.WriteLine(rig.Host.DescribeConstantBlocks());
+        Assert.Empty(rig.Fatals);
+        var used = Array.FindIndex(scene.Sources, at => rig.Read<uint>(at, 1)[0] == 0xA000_0000);
+        rig.Memory.Write<uint>(scene.Sources[used], [0u]);
+        return (used, waited);
+    }
+
     // The callers of a small read that waits, for a line that names each reader once: looked up once for a program, and for the
     // stream's own reads the first times and a few of the rest.
     [Fact]
