@@ -72,6 +72,70 @@ public sealed class MetalCompileSchedulerTests
         Assert.Equal(0, scheduler.PrewarmInFlight);
     }
 
+    // The one thread that stores the libraries the game used lost nearly every slot to the guesses' six threads.
+    [Theory]
+    [InlineData(MetalCompileScheduler.HeavySourceLength)]
+    [InlineData(1)]
+    public void ALibraryTheGameUsedIsStoredBeforeTheGuessesThatWaitForTheSameSlot(int length)
+    {
+        var scheduler = new MetalCompileScheduler(1, TimeSpan.Zero, Forever);
+        var running = scheduler.EnterGuess(length, static () => false);
+        var guesses = Enumerable.Range(0, 6).Select(_ => Task.Factory.StartNew(
+            () => scheduler.EnterGuess(length, static () => false), TaskCreationOptions.LongRunning)).ToArray();
+        var store = Task.Factory.StartNew(() => scheduler.EnterStore(length, static () => false), TaskCreationOptions.LongRunning);
+        Assert.False(store.Wait(Held));
+
+        running.Dispose();
+        Assert.True(store.Wait(Released));
+        Assert.DoesNotContain(guesses, static guess => guess.IsCompleted);
+        store.Result.Dispose();
+        foreach (var _ in guesses)
+        {
+            var next = Task.WaitAny(guesses, Released);
+            Assert.NotEqual(-1, next);
+            guesses[next].Result.Dispose();
+            guesses = [.. guesses.Where((_, index) => index != next)];
+        }
+
+        Assert.Equal(0, scheduler.PrewarmInFlight);
+    }
+
+    [Fact]
+    public void ALargeLibraryThatWaitsForAnotherLeavesTheOtherSlotsToTheSmallGuesses()
+    {
+        var scheduler = new MetalCompileScheduler(4, TimeSpan.Zero, Forever);
+        var running = scheduler.EnterGuess(MetalCompileScheduler.HeavySourceLength, static () => false);
+        var store = Task.Run(() => scheduler.EnterStore(MetalCompileScheduler.HeavySourceLength, static () => false));
+        Assert.False(store.Wait(Held));
+        using (scheduler.EnterGuess(1, static () => false))
+        using (scheduler.EnterPrewarm(static () => false))
+        {
+            Assert.Equal(3, scheduler.PrewarmInFlight);
+        }
+
+        running.Dispose();
+        Assert.True(store.Wait(Released));
+        store.Result.Dispose();
+    }
+
+    [Fact]
+    public void AStoreThatGivesUpWaitingNoLongerHoldsTheGuessesBack()
+    {
+        var scheduler = new MetalCompileScheduler(1, TimeSpan.Zero, Forever);
+        var running = scheduler.EnterPrewarm(static () => false);
+        var stopping = false;
+        var store = Task.Run(() => scheduler.EnterStore(1, () => Volatile.Read(ref stopping)));
+        Assert.False(store.Wait(Held));
+        Volatile.Write(ref stopping, true);
+        Assert.True(store.Wait(Released));
+        Assert.False(store.Result.Entered);
+
+        running.Dispose();
+        var guess = Task.Run(() => scheduler.EnterGuess(1, static () => false));
+        Assert.True(guess.Wait(Released));
+        guess.Result.Dispose();
+    }
+
     [Fact]
     public void ARuntimeScopeCountsAsPendingUntilItIsDisposed()
     {

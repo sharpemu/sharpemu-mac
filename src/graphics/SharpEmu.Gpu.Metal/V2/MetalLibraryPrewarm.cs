@@ -839,8 +839,10 @@ internal static class MetalLibraryPrewarm
     {
         using var output = new MemoryStream();
         using (var zlib = new ZLibStream(output, CompressionLevel.Fastest, leaveOpen: true))
+        // In pieces: a source of some MB as one array of bytes goes to the large object heap.
+        using (var text = new StreamWriter(zlib, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), 16 << 10))
         {
-            zlib.Write(Encoding.UTF8.GetBytes(source));
+            text.Write(source);
         }
 
         return output.ToArray();

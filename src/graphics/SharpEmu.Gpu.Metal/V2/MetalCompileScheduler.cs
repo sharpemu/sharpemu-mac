@@ -41,6 +41,11 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// A guess of a very large source (<see cref="HeavySourceLength"/>) has the driver to itself among the guesses: the
 /// driver takes seconds and gigabytes for one, and six of them side by side, on the threads a loading screen lends the
 /// static precompile, slow down whatever the game asks for next.
+///
+/// A library the game really used (<see cref="EnterStore"/>, MetalUnstoredLibraries) goes ahead of the guesses: while it
+/// waits, no guess starts that takes the slot it waits for. Its one thread met the static precompile's six at every slot
+/// and lost nearly always: an open-world title's sessions of twenty minutes stored a dozen of 300 libraries, and every
+/// start compiled the others from MSL again.
 /// </summary>
 internal sealed class MetalCompileScheduler
 {
@@ -54,6 +59,9 @@ internal sealed class MetalCompileScheduler
     private readonly int _variantSlots;
     private int _variantInFlight;
     private int _heavyInFlight;
+    // Known libraries waiting to be stored (EnterStore), all and the heavy ones.
+    private int _storesWaiting;
+    private int _heavyStoresWaiting;
     private int _waiters;
     private long _heldTicks;
     private long _trickled;
@@ -154,29 +162,58 @@ internal sealed class MetalCompileScheduler
     /// slot until the returned scope is disposed. A default scope when <paramref name="stopping"/>
     /// turned true while waiting; the caller then compiles nothing.
     /// </summary>
-    public PrewarmScope EnterPrewarm(Func<bool> stopping) => Enter(stopping, variant: false, heavy: false);
+    public PrewarmScope EnterPrewarm(Func<bool> stopping) => Enter(stopping, Lane.Prewarm, heavy: false);
 
     /// <summary>
     /// As <see cref="EnterPrewarm(Func{bool})"/>, for a guess of <paramref name="sourceLength"/> MSL characters, which also
     /// waits for the other one of <see cref="HeavySourceLength"/> or more, if it is one.
     /// </summary>
     public PrewarmScope EnterGuess(int sourceLength, Func<bool> stopping) =>
-        Enter(stopping, variant: false, heavy: sourceLength >= HeavySourceLength);
+        Enter(stopping, Lane.Guess, heavy: sourceLength >= HeavySourceLength);
+
+    /// <summary>
+    /// As <see cref="EnterGuess"/>, for a library the game used that is not on disk yet: no guess starts before it that
+    /// would take the slot it waits for.
+    /// </summary>
+    public PrewarmScope EnterStore(int sourceLength, Func<bool> stopping) =>
+        Enter(stopping, Lane.Store, heavy: sourceLength >= HeavySourceLength);
 
     /// <summary>
     /// As <see cref="EnterPrewarm"/>, a slot of the buffer-word variants' own lane: the same
     /// wait for the game's compiles, but none for the prewarm's.
     /// </summary>
-    public PrewarmScope EnterVariant(Func<bool> stopping) => Enter(stopping, variant: true, heavy: false);
+    public PrewarmScope EnterVariant(Func<bool> stopping) => Enter(stopping, Lane.Variant, heavy: false);
 
-    private PrewarmScope Enter(Func<bool> stopping, bool variant, bool heavy)
+    private enum Lane
     {
+        Prewarm,
+        Guess,
+        Store,
+        Variant,
+    }
+
+    // A store that waits only for the other heavy compile takes no slot from a small guess.
+    private bool StoreGoesFirst(bool heavy) => heavy ? _storesWaiting != 0 : _storesWaiting != _heavyStoresWaiting;
+
+    private void NoteStoreWaiting(Lane lane, bool heavy, int change)
+    {
+        if (lane == Lane.Store)
+        {
+            _storesWaiting += change;
+            _heavyStoresWaiting += heavy ? change : 0;
+        }
+    }
+
+    private PrewarmScope Enter(Func<bool> stopping, Lane lane, bool heavy)
+    {
+        var variant = lane == Lane.Variant;
         var started = Stopwatch.GetTimestamp();
         var waited = false;
         var slots = variant ? _variantSlots : _prewarmSlots;
         lock (_sync)
         {
             _waiters++;
+            NoteStoreWaiting(lane, heavy, 1);
             try
             {
                 while (true)
@@ -192,7 +229,7 @@ internal sealed class MetalCompileScheduler
                                 now - Volatile.Read(ref _lastRuntimeDoneTicks) >= _quietTicks;
                     var workerWaits = Volatile.Read(ref _workerWaits) != 0 ||
                                       now - Volatile.Read(ref _lastWorkerWaitTicks) < _quietTicks;
-                    var apart = !heavy || _heavyInFlight == 0;
+                    var apart = (!heavy || _heavyInFlight == 0) && (lane != Lane.Guess || !StoreGoesFirst(heavy));
                     if (quiet && !workerWaits && inFlight < slots && apart)
                     {
                         break;
@@ -223,6 +260,7 @@ internal sealed class MetalCompileScheduler
             finally
             {
                 _waiters--;
+                NoteStoreWaiting(lane, heavy, -1);
             }
         }
 
