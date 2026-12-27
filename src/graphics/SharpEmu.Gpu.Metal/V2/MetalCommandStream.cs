@@ -2854,6 +2854,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     internal bool RenderEncoderOpen => _renderEncoder != 0;
 
+    /// <summary>The open pass's encoder, for a test that encodes a draw of its own into it.</summary>
+    internal nint RenderEncoderForTest => _renderEncoder;
+
     internal bool ComputeEncoderOpen => _computeEncoder != 0;
 
     /// <summary>

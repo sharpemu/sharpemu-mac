@@ -12,7 +12,7 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 /// dispatch stored is what a pass and a dispatch behind it read through the heap, and a store behind them is not, whether
 /// each encoder is named the heap's textures or the encoder fence alone orders them.
 /// <para>It checks the pictures, not that the fence is what orders them: with the fence taken away it passed as well (Apple
-/// silicon, stores of some milliseconds), so a missing fence need not show here.</para>
+/// silicon, stores of some milliseconds), so a missing fence need not show here. MetalEncoderFenceTests fails without it.</para>
 /// </summary>
 public sealed partial class BindlessHeapSceneTests
 {
