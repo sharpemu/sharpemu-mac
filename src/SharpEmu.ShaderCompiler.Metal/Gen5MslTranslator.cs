@@ -4562,6 +4562,24 @@ public static partial class Gen5MslTranslator
             var inRange = _ldsGuestDwords == 0 ? null : LdsBytesInRange(byteAddress, bytes, _ldsGuestDwords);
             BeginExecGuard();
             BeginLdsGuard(inRange);
+            if (_options.NativeSubwordLds && HasSharedLds)
+            {
+                // A byte or short store leaves the bytes beside it alone, as the compare-exchange below does.
+                if (bytes == 1)
+                {
+                    Line($"{LdsSubword("uchar", byteAddress, 0)} = (uchar){value};");
+                }
+                else
+                {
+                    Line($"if (({byteAddress} & 1u) == 0u) {{ {LdsSubword("ushort", byteAddress, 0)} = (ushort){value}; }}");
+                    Line($"else {{ {LdsSubword("uchar", byteAddress, 0)} = (uchar){value}; {LdsSubword("uchar", byteAddress, 1)} = (uchar)({value} >> 8u); }}");
+                }
+
+                EndLdsGuard(inRange);
+                EndExecGuard();
+                return true;
+            }
+
             EmitLdsMaskedWrite(LdsIndex(byteAddress, 0), $"{value} << {shift}", $"0x{mask:X}u << {shift}");
             if (bytes == 2)
             {
@@ -4575,6 +4593,14 @@ public static partial class Gen5MslTranslator
             EndLdsGuard(inRange);
             EndExecGuard();
             return true;
+        }
+
+        // The byte (uchar) or aligned short (ushort) of LDS at a byte address, inside the word LdsIndex gives it.
+        private string LdsSubword(string type, string byteAddress, uint offsetBytes)
+        {
+            var at = offsetBytes == 0 ? byteAddress : $"({byteAddress} + {offsetBytes}u)";
+            var part = type == "uchar" ? $"{at} & 3u" : $"({at} >> 1u) & 1u";
+            return $"(({LdsAddressSpace} {type}*)&sharpemu_lds[{LdsIndex(byteAddress, offsetBytes)}])[{part}]";
         }
 
         // Merges the masked bits of one LDS word; a zero mask leaves the word alone.
@@ -4628,8 +4654,14 @@ public static partial class Gen5MslTranslator
             var byteAddress = Temp("uint", $"{address} + {control.SingleOffsetBytes}u");
             var shift = Temp("uint", $"({byteAddress} & 3u) << 3u");
             var inRange = _ldsGuestDwords == 0 ? null : LdsBytesInRange(byteAddress, bits / 8, _ldsGuestDwords);
-            var low = Temp("uint", LdsOrZero(inRange, $"sharpemu_lds[{LdsIndex(byteAddress, 0)}]"));
-            var raw = bits == 8
+            var native = _options.NativeSubwordLds && HasSharedLds;
+            var low = native ? string.Empty : Temp("uint", LdsOrZero(inRange, $"sharpemu_lds[{LdsIndex(byteAddress, 0)}]"));
+            var raw = native
+                ? Temp("uint", LdsOrZero(inRange, bits == 8
+                    ? $"(uint){LdsSubword("uchar", byteAddress, 0)}"
+                    : $"(({byteAddress} & 1u) == 0u ? (uint){LdsSubword("ushort", byteAddress, 0)} : " +
+                      $"((uint){LdsSubword("uchar", byteAddress, 0)} | ((uint){LdsSubword("uchar", byteAddress, 1)} << 8u)))"))
+                : bits == 8
                 ? Temp("uint", $"({low} >> {shift}) & 0xFFu")
                 : Temp(
                     "uint",

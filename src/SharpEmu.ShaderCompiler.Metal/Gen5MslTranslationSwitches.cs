@@ -102,6 +102,7 @@ public static class Gen5MslTranslationSwitches
         "SHARPEMU_MSL_STEPCAP_PROBE_HASH",
         "SHARPEMU_MSL_STEPCAP_PROBE_IF",
         "SHARPEMU_MSL_STRUCTURED",
+        "SHARPEMU_MSL_SUBWORD_LDS",
         "SHARPEMU_MSL_TABLEPAD",
         "SHARPEMU_MSL_TAIL_REGIONS",
         "SHARPEMU_MSL_TGHINT",

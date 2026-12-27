@@ -233,6 +233,11 @@ public sealed record Gen5MslCodegenOptions(
     /// whole wave's EXEC, as before.</summary>
     public bool HalfLocalExecBranches { get; init; } = true;
 
+    /// <summary>DS_WRITE_B8/B16 and DS_READ_U8/I8/U16/I16 on a group's LDS as byte and short accesses. Before, a store
+    /// merged its bits into the dword with a compare-exchange loop, which lanes storing the two halves of one dword
+    /// retry, and a short load read two dwords. SHARPEMU_MSL_SUBWORD_LDS=0 emits those.</summary>
+    public bool NativeSubwordLds { get; init; } = true;
+
     /// <summary>Lane-local ALU writes that no masked-off lane reads back run without their
     /// EXEC guard, outside EXEC runs (<see cref="Ir.Gen5LaneObservationAnalysis"/>), in compute,
     /// pixel, vertex and single-wave mesh programs. SHARPEMU_MSL_UNOBSERVED_LANES=0 guards them
@@ -524,6 +529,7 @@ public sealed record Gen5MslCodegenOptions(
                 ? Math.Max(constantLimit, 0) : Gen5MslTranslator.BufferWordConstantInstructionLimit,
         CheapFloatWrappers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_CHEAP_FLOAT_WRAPPERS") != "0",
         HalfLocalExecBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCHES") != "0",
+        NativeSubwordLds = Environment.GetEnvironmentVariable("SHARPEMU_MSL_SUBWORD_LDS") != "0",
         LaneExactUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_LANES") != "0",
         NestedMaskUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_NESTED") != "0",
         ExactLaneUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_EXACT") != "0",
