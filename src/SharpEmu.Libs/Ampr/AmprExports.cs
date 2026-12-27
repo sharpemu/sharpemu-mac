@@ -329,6 +329,10 @@ public static partial class AmprExports
     private static readonly Dictionary<string, LinkedListNode<CachedHostFileEntry>> _hostFileByPath =
         new(HostFsPath.Comparer);
     private static readonly LinkedList<CachedHostFileEntry> _hostFileLru = new();
+    // Counts the calls of ForgetHostFilesBelow. A file opened before such a call must not enter the cache after it.
+    private static int _hostFileGeneration;
+
+    internal static Action<string>? AfterHostFileOpenForTests { get; set; }
 
     [SysAbiExport(
         Nid = "8aI7R7WaOlc",
@@ -2144,8 +2148,10 @@ public static partial class AmprExports
             }
         }
 
+        int generation;
         lock (_hostFileCacheGate)
         {
+            generation = _hostFileGeneration;
             if (_hostFileByPath.TryGetValue(cachePath, out var existing))
             {
                 _hostFileLru.Remove(existing);
@@ -2189,6 +2195,7 @@ public static partial class AmprExports
             }
         }
 
+        AfterHostFileOpenForTests?.Invoke(cachePath);
         lock (_hostFileCacheGate)
         {
             if (_hostFileByPath.TryGetValue(cachePath, out var raced))
@@ -2197,6 +2204,14 @@ public static partial class AmprExports
                 _hostFileLru.Remove(raced);
                 _hostFileLru.AddFirst(raced);
                 file = raced.Value.File.Retain();
+                return true;
+            }
+
+            if (generation != _hostFileGeneration)
+            {
+                // The path may name another file by now. This read overlaps the exchange, so it may still use the old one;
+                // its lease is the only reference, and closes it.
+                file = opened;
                 return true;
             }
 
@@ -2233,19 +2248,44 @@ public static partial class AmprExports
         }
     }
 
+    /// <summary>
+    /// Closes the cached files below a host directory that SharpEmu itself deleted or exchanged, so that the next read
+    /// opens what its path names now. A read that runs meanwhile holds a reference and ends with the file it began with.
+    /// </summary>
+    internal static void ForgetHostFilesBelow(string hostDirectory)
+    {
+        var prefix = hostDirectory + Path.DirectorySeparatorChar;
+        lock (_hostFileCacheGate)
+        {
+            _hostFileGeneration++;
+            for (var node = _hostFileLru.First; node is not null;)
+            {
+                var next = node.Next;
+                if (node.Value.Path.StartsWith(prefix, HostFsPath.Comparison))
+                {
+                    EvictHostFileLocked(node);
+                }
+
+                node = next;
+            }
+        }
+    }
+
     private static void EvictLeastRecentlyUsedHostFileLocked()
     {
-        var last = _hostFileLru.Last;
-        if (last is null)
+        if (_hostFileLru.Last is { } last)
         {
-            return;
+            EvictHostFileLocked(last);
         }
+    }
 
-        _hostFileLru.RemoveLast();
-        _hostFileByPath.Remove(last.Value.Path);
-        last.Value.File.Cached = false;
-        _cachedHandleCount -= last.Value.File.HandleCount;
-        last.Value.File.Dispose();
+    private static void EvictHostFileLocked(LinkedListNode<CachedHostFileEntry> node)
+    {
+        _hostFileLru.Remove(node);
+        _hostFileByPath.Remove(node.Value.Path);
+        node.Value.File.Cached = false;
+        _cachedHandleCount -= node.Value.File.HandleCount;
+        node.Value.File.Dispose();
     }
 
     private static bool AppendReadFileRecord(

@@ -101,11 +101,7 @@ public static class SaveDataExports
             WaitForSlotOperationsLocked();
             _mounts.Clear();
             _memorySlots.Clear();
-        }
-
-        lock (_rootsWithoutOpenUndo)
-        {
-            _rootsWithoutOpenUndo.Clear();
+            _reportedOpenUndos.Clear();
         }
     }
 
@@ -1277,6 +1273,15 @@ public static class SaveDataExports
                 // Creating a save that exists is EXISTS even while it is mounted: the existence check comes before
                 // the BUSY check (upstream 3b5896ee4).
                 existed = Directory.Exists(savePath);
+
+                // The save exists, but it could not be put back (FinishInterruptedUndos reported it). A new one in its place
+                // would hide it.
+                if (!existed && SaveDataStorage.HasOpenUndo(savePath))
+                {
+                    TraceSaveData($"{operation}.open_undo user={userId} title={titleId} dir={dirName}");
+                    return SetReturn(ctx, OrbisSaveDataErrorInternal);
+                }
+
                 if (existed && create)
                 {
                     return SetReturn(ctx, OrbisSaveDataErrorExists);
@@ -1521,9 +1526,22 @@ public static class SaveDataExports
         }
     }
 
-    // A copy that cannot be deleted does no harm: the next update of this save replaces it.
-    private static void DropUndo(MountEntry entry)
+    // All mounts of a save share the one state kept for it (another user can mount a save that is already mounted). The
+    // first prepared update keeps the state, and it stays until the last mount that can still undo lets go of it: an update
+    // prepared meanwhile keeps no newer state, a commit or a plain unmount does not delete it for the others, and a discard
+    // keeps what it put back for them. So a discard also drops what another mount committed since then.
+    private static bool CanUndoLocked(string slotDir) =>
+        _mounts.Values.Any(mount => mount.CanUndo && SlotPathComparer.Equals(mount.SlotDir, slotDir));
+
+    // For a mount that no longer needs the kept state. A copy that cannot be deleted does no harm: the next update of this
+    // save deletes it or moves it aside.
+    private static void DropUndoLocked(MountEntry entry)
     {
+        if (CanUndoLocked(entry.SlotDir))
+        {
+            return;
+        }
+
         try
         {
             SaveDataStorage.DropUndo(entry.SlotDir);
@@ -1531,6 +1549,25 @@ public static class SaveDataExports
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             Console.Error.WriteLine($"[SAVEDATA][WARN] Cannot delete the earlier state of '{entry.DirName}': {exception.Message}");
+        }
+    }
+
+    // The undo used up the kept state. This save is back in it, so another mount that can undo gets a copy of the save.
+    private static void KeepForOtherMountsLocked(MountEntry entry)
+    {
+        if (!CanUndoLocked(entry.SlotDir))
+        {
+            return;
+        }
+
+        try
+        {
+            SaveDataStorage.KeepForUndo(entry.SlotDir);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // The discard of the other mount finds no state then, and fails.
+            Console.Error.WriteLine($"[SAVEDATA][ERROR] Cannot keep the state of '{entry.DirName}' for its other mount: {exception.Message}");
         }
     }
 
@@ -1574,10 +1611,12 @@ public static class SaveDataExports
                     {
                         KernelMemoryCompatExports.ForgetHostTree(entry.SlotDir);
                     }
+
+                    KeepForOtherMountsLocked(entry);
                 }
                 else if (entry.CanUndo)
                 {
-                    DropUndo(entry);
+                    DropUndoLocked(entry);
                 }
             }
 
@@ -1854,30 +1893,37 @@ public static class SaveDataExports
         return titleRoot;
     }
 
-    // The titles whose folders were looked at for an undo that an earlier run did not finish. This run's own undos come
-    // after that look: a save is mounted through its title's root.
-    private static readonly HashSet<string> _rootsWithoutOpenUndo = new(StringComparer.Ordinal);
+    // Slots and title folders whose undo could not be finished, each reported once. Under the mount gate.
+    private static readonly HashSet<string> _reportedOpenUndos = new(StringComparer.Ordinal);
 
+    // An earlier run may have died inside an undo. Every look for a title's saves comes here, so what failed is tried again.
+    // This run's own undos hold the mount gate too, so none of them is taken for one that was cut short.
     private static void FinishInterruptedUndos(string titleRoot)
     {
-        lock (_rootsWithoutOpenUndo)
+        lock (_mountGate)
         {
-            if (!_rootsWithoutOpenUndo.Add(titleRoot))
-            {
-                return;
-            }
-
             try
             {
-                foreach (var slotDir in SaveDataStorage.FinishInterruptedUndos(titleRoot))
+                foreach (var (slotDir, error) in SaveDataStorage.FinishInterruptedUndos(titleRoot))
                 {
-                    KernelMemoryCompatExports.ForgetHostTree(slotDir);
-                    Console.Error.WriteLine($"[SAVEDATA][WARN] SharpEmu ended while it put '{Path.GetFileName(slotDir)}' back to its earlier state. The save is restored.");
+                    if (error is null)
+                    {
+                        _reportedOpenUndos.Remove(slotDir);
+                        KernelMemoryCompatExports.ForgetHostTree(slotDir);
+                        Console.Error.WriteLine($"[SAVEDATA][WARN] The undo of an update of '{Path.GetFileName(slotDir)}' was cut short. The save is now back to its earlier state.");
+                    }
+                    else if (_reportedOpenUndos.Add(slotDir))
+                    {
+                        Console.Error.WriteLine($"[SAVEDATA][WARN] Cannot put '{slotDir}' back to its earlier state, so the game cannot mount this save. SharpEmu tries again at the next save data call: {error.Message}");
+                    }
                 }
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
-                Console.Error.WriteLine($"[SAVEDATA][ERROR] Cannot restore a save from '{Path.Combine(titleRoot, "sce_undo")}': {exception.Message}");
+                if (_reportedOpenUndos.Add(titleRoot))
+                {
+                    Console.Error.WriteLine($"[SAVEDATA][ERROR] Cannot look for interrupted undos in '{Path.Combine(titleRoot, SaveDataStorage.UndoFolder)}': {exception.Message}");
+                }
             }
         }
     }
@@ -1905,6 +1951,15 @@ public static class SaveDataExports
         {
             try
             {
+                // The undos first: a save whose undo was cut short has no folder, and is not to be taken for a missing one.
+                if (Directory.Exists(root))
+                {
+                    foreach (var titleRoot in Directory.EnumerateDirectories(root).ToArray())
+                    {
+                        FinishInterruptedUndos(titleRoot);
+                    }
+                }
+
                 SaveDataStorage.MigrateLegacyLayout(root);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -2258,7 +2313,10 @@ public static class SaveDataExports
             {
                 try
                 {
-                    SaveDataStorage.KeepForUndo(entry.SlotDir);
+                    if (!CanUndoLocked(entry.SlotDir))
+                    {
+                        SaveDataStorage.KeepForUndo(entry.SlotDir);
+                    }
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
@@ -2329,7 +2387,7 @@ public static class SaveDataExports
             if (mountPoint != null && lastUpdate && _mounts.TryGetValue(mountPoint, out var entry) && entry.CanUndo)
             {
                 _mounts[mountPoint] = entry with { CanUndo = false };
-                DropUndo(entry);
+                DropUndoLocked(entry);
             }
         }
 

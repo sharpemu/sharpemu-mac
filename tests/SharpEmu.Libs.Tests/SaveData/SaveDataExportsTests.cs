@@ -4,6 +4,7 @@
 using System.Buffers.Binary;
 using System.Text;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Ampr;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.SaveData;
 using Xunit;
@@ -52,6 +53,16 @@ public sealed class SaveDataExportsTests : IDisposable
     private const ulong GotSize = Base + 0x1400;
     private const ulong StatPath = Base + 0x3000;
     private const ulong StatResult = Base + 0x3200;
+    private const ulong AprPath = Base + 0x5000;
+    private const ulong AprList = Base + 0x5200;
+    private const ulong AprId = Base + 0x5210;
+    private const ulong AprSize = Base + 0x5220;
+    private const ulong AprErrorIndex = Base + 0x5230;
+    private const ulong AprSubmission = Base + 0x5240;
+    private const ulong AprOutcome = Base + 0x5250;
+    private const ulong AprBuffer = Base + 0x5300;
+    private const ulong AprStack = Base + 0x5800;
+    private const ulong AprDestination = Base + 0x5A00;
     private const ulong Unmapped = Base + 0x2_0000;
 
     private const int NotFound = unchecked((int)0x809F0008);
@@ -60,6 +71,7 @@ public sealed class SaveDataExportsTests : IDisposable
     private const int MemoryFault = (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
     private const int MountBusy = unchecked((int)0x809F0003);
     private const int ResourceBusy = unchecked((int)0x809F001B);
+    private const int InternalError = unchecked((int)0x809F000B);
     private const uint MountModeCreate = 1u << 2;
     private const string BackupTitle = "PPSA10067";
     private const string BackupDirectory = "SLOT_WITH_32_CHARACTERS_12345678";
@@ -89,6 +101,8 @@ public sealed class SaveDataExportsTests : IDisposable
     }
 
     private string SlotDir => Path.Combine(_root, TitleId, DirName);
+
+    private string UndoRoot => Path.Combine(_root, TitleId, SaveDataStorage.UndoFolder);
 
     private void WriteAscii(ulong address, string value)
     {
@@ -1086,7 +1100,7 @@ public sealed class SaveDataExportsTests : IDisposable
 
     private void AssertNothingKept() => Assert.Empty(
         Directory.EnumerateFiles(Path.Combine(_root, TitleId), "*", SearchOption.AllDirectories)
-            .Where(path => path.Contains("sce_undo", StringComparison.Ordinal)));
+            .Where(path => path.StartsWith(UndoRoot, StringComparison.Ordinal)));
 
     // A game may create a save, write a file, discard it and look whether the file is really gone.
     [Fact]
@@ -1251,7 +1265,7 @@ public sealed class SaveDataExportsTests : IDisposable
     public void ASaveWhoseUndoWasCutShort_IsPutBackAtTheNextStart()
     {
         WriteSave("changed", "old");
-        CutUndoShort(Path.Combine(_root, TitleId, "sce_undo"));
+        CutUndoShort(UndoRoot);
         SaveDataExports.ConfigureApplicationInfo(TitleId);
 
         Assert.Equal(0, Mount(MountReadOnly));
@@ -1265,7 +1279,7 @@ public sealed class SaveDataExportsTests : IDisposable
     public void ASaveWhoseUndoWasCutShort_IsNotReplacedByAnUpdate()
     {
         WriteSave("changed", "old");
-        CutUndoShort(Path.Combine(_root, TitleId, "sce_undo"));
+        CutUndoShort(UndoRoot);
         SaveDataExports.ConfigureApplicationInfo(TitleId);
 
         PreparedMount(MountCreateOrOpen);
@@ -1281,7 +1295,7 @@ public sealed class SaveDataExportsTests : IDisposable
     public void ADeletedSave_IsNotBroughtBackFromALeftOverCopy()
     {
         WriteSave("changed", "old");
-        var before = Path.Combine(_root, TitleId, "sce_undo", "before");
+        var before = Path.Combine(UndoRoot, "before");
         Directory.CreateDirectory(before);
         Directory.Move(SlotDir, Path.Combine(before, Path.GetFileName(SlotDir)));
         SaveDataExports.ConfigureApplicationInfo(TitleId);
@@ -1289,6 +1303,346 @@ public sealed class SaveDataExportsTests : IDisposable
         Assert.NotEqual(0, Mount(MountReadOnly));
 
         Assert.False(Directory.Exists(SlotDir));
+    }
+
+    // An old-layout copy of the save is still there: the migration never deletes what it imports.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AMigration_DoesNotReplaceASaveWhoseUndoWasCutShort(bool migrateFirst)
+    {
+        WriteSave("changed", "old");
+        CutUndoShort(UndoRoot);
+        var legacy = Path.Combine(_root, "1000", TitleId, DirName, "changed");
+        Directory.CreateDirectory(Path.GetDirectoryName(legacy)!);
+        File.WriteAllText(legacy, "years ago");
+        File.SetLastWriteTimeUtc(legacy, new DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc));
+
+        if (migrateFirst)
+        {
+            SaveDataStorage.MigrateLegacyLayout(_root, Path.Combine(_root, "no-profile"));
+        }
+
+        SaveDataStorage.FinishInterruptedUndos(Path.Combine(_root, TitleId));
+        SaveDataStorage.MigrateLegacyLayout(_root, Path.Combine(_root, "no-profile"));
+
+        Assert.Equal(["changed=old"], SaveFiles());
+    }
+
+    // The slot was created anew while its undo was open. The next update must not delete the old save's only good copy.
+    [Fact]
+    public void AnUpdate_KeepsTheEarlierStateThatWasNeverPutBack()
+    {
+        WriteSave("changed", "old");
+        CutUndoShort(UndoRoot);
+        WriteSave("changed", "started again");
+
+        SaveDataStorage.KeepForUndo(SlotDir);
+        WriteSave("changed", "new");
+        SaveDataStorage.Undo(SlotDir);
+
+        Assert.Equal(["changed=started again"], SaveFiles());
+        Assert.Equal(["old"], Directory.EnumerateFiles(UndoRoot, "changed", SearchOption.AllDirectories).Select(File.ReadAllText));
+    }
+
+    // S1 and S2 are in the way: their earlier state cannot be moved, or only their discarded copy cannot be deleted.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ASlotThatCannotBeRestored_DoesNotKeepTheOthersFromIt(bool stateCannotMove)
+    {
+        string[] names = ["S0", "S1", "S2", "S3"];
+        foreach (var name in names)
+        {
+            var before = Path.Combine(UndoRoot, "before", name);
+            Directory.CreateDirectory(before);
+            File.WriteAllText(Path.Combine(before, "changed"), "old");
+            var folder = Path.Combine(UndoRoot, "discarded", name, "folder");
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(Path.Combine(folder, "file"), "discarded");
+            if (name is "S1" or "S2")
+            {
+                MakeReadOnly(stateCannotMove ? before : folder);
+            }
+        }
+
+        try
+        {
+            var slots = SaveDataStorage.FinishInterruptedUndos(Path.Combine(_root, TitleId));
+
+            Assert.Equal(names, slots.Select(slot => Path.GetFileName(slot.SlotDir)).Order());
+            string[] restored = stateCannotMove ? ["S0", "S3"] : names;
+            Assert.Equal(restored, slots.Where(slot => slot.Error is null).Select(slot => Path.GetFileName(slot.SlotDir)).Order());
+            Assert.Equal(restored, names.Where(name => File.Exists(Path.Combine(_root, TitleId, name, "changed"))));
+        }
+        finally
+        {
+            MakeAllWritable();
+        }
+    }
+
+    // No restart is needed once the reason is gone, and until then the game cannot put a new save in the old one's place.
+    [Fact]
+    public void ASaveThatCannotBeRestored_IsNotMountedAndIsTriedAgainInTheSameRun()
+    {
+        WriteSave("changed", "old");
+        CutUndoShort(UndoRoot);
+        SaveDataExports.ConfigureApplicationInfo(TitleId);
+        MakeReadOnly(Path.Combine(UndoRoot, "before", DirName));
+        try
+        {
+            Assert.Equal(InternalError, Mount(MountCreateOrOpen));
+            Assert.Equal(InternalError, Mount(MountCreateOrOpen));
+            Assert.False(Directory.Exists(SlotDir));
+        }
+        finally
+        {
+            MakeAllWritable();
+        }
+
+        Assert.Equal(0, Mount(MountCreateOrOpen));
+
+        Assert.Equal(["changed=old"], SaveFiles());
+        AssertNothingKept();
+    }
+
+    // The save was put back, only the discarded copy could not be deleted.
+    [Fact]
+    public void ADiscardedCopyThatCannotBeDeleted_FailsNeitherTheUnmountNorTheNextUpdate()
+    {
+        WriteSave("changed", "old");
+        PreparedMount(MountCreateOrOpen);
+        WriteSave("changed", "new");
+        WriteSave("folder/file", "new");
+        MakeReadOnly(Path.Combine(SlotDir, "folder"));
+        try
+        {
+            Assert.Equal(0, Umount(UmountDiscard));
+            Assert.Equal(["changed=old"], SaveFiles());
+
+            PreparedMount(MountCreateOrOpen);
+            WriteSave("changed", "newer");
+            Assert.Equal(0, Umount(UmountDiscard));
+            Assert.Equal(["changed=old"], SaveFiles());
+        }
+        finally
+        {
+            MakeAllWritable();
+        }
+    }
+
+    // A game may give a save any name of up to 32 characters.
+    [Theory]
+    [InlineData("sce_undo")]
+    [InlineData("before")]
+    [InlineData("discarded")]
+    public void ASaveNamedLikeAFolderOfTheUndo_CanBeDiscarded(string name)
+    {
+        var file = Path.Combine(_root, TitleId, name, "changed");
+        Assert.Equal(0, Mount(MountCreateOrOpen, dirName: name));
+        File.WriteAllText(file, "old");
+        WriteAscii(MountPointStr, MountPoint);
+        Prepare(SaveDataExports.SaveDataCreateTransactionResource(Reg()));
+        File.WriteAllText(file, "new");
+
+        Assert.Equal(0, Umount(UmountDiscard));
+
+        Assert.Equal("old", File.ReadAllText(file));
+        AssertNothingKept();
+        Assert.True(SaveDataStorage.UndoFolder.Length > 32);
+    }
+
+    // Two users may mount one save, because host saves are not split by user. Both share its one kept state.
+    private void PrepareTwoMounts()
+    {
+        WriteSave("changed", "old");
+        PreparedMount(MountCreateOrOpen);
+        WriteSave("changed", "half written by the first");
+        Assert.Equal(0, Mount(MountCreateOrOpen, mountParam: SecondMountParam, mountResult: SecondMountResult, dirNamePointer: SecondDirNamePtr, userId: UserId + 1));
+        WriteAscii(MountPointStr, "/savedata1");
+    }
+
+    [Fact]
+    public void ASecondUsersUpdate_DoesNotReplaceTheStateTheFirstGoesBackTo()
+    {
+        PrepareTwoMounts();
+        Prepare(SaveDataExports.SaveDataCreateTransactionResource(Reg()));
+
+        WriteAscii(MountPointStr, MountPoint);
+        Assert.Equal(0, Umount(UmountDiscard));
+        Assert.Equal(["changed=old"], SaveFiles());
+
+        WriteSave("changed", "written by the second");
+        WriteAscii(MountPointStr, "/savedata1");
+        Assert.Equal(0, Umount(UmountDiscard));
+        Assert.Equal(["changed=old"], SaveFiles());
+        AssertNothingKept();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheEndOfOneUsersUpdate_LeavesTheStateToTheOther(bool commit)
+    {
+        PrepareTwoMounts();
+        var second = SaveDataExports.SaveDataCreateTransactionResource(Reg());
+        Prepare(second);
+        if (commit)
+        {
+            Commit(second);
+        }
+        else
+        {
+            Assert.Equal(0, Umount(0));
+        }
+
+        WriteAscii(MountPointStr, MountPoint);
+        Assert.Equal(0, Umount(UmountDiscard));
+
+        Assert.Equal(["changed=old"], SaveFiles());
+        AssertNothingKept();
+    }
+
+    // Resolve, read and wait, as a game reads a file through APR.
+    private string AprRead(string name)
+    {
+        WriteAscii(AprPath, $"{MountPoint}/{name}");
+        var ctx = new CpuContext(_memory, Generation.Gen5);
+        Assert.True(ctx.TryWriteUInt64(AprList, AprPath));
+        ctx[CpuRegister.Rdi] = AprList;
+        ctx[CpuRegister.Rsi] = 1;
+        ctx[CpuRegister.Rdx] = AprId;
+        ctx[CpuRegister.Rcx] = AprSize;
+        ctx[CpuRegister.R8] = AprErrorIndex;
+        Assert.Equal(0, KernelMemoryCompatExports.KernelAprResolveFilepathsToIdsAndFileSizes(ctx));
+        Assert.True(ctx.TryReadUInt32(AprId, out var id));
+        Assert.True(ctx.TryReadUInt64(AprSize, out var size));
+
+        ctx[CpuRegister.Rdi] = AprBuffer;
+        ctx[CpuRegister.Rsi] = AprBuffer + 0x100;
+        ctx[CpuRegister.Rdx] = 0x100;
+        Assert.Equal(0, AmprExports.CommandBufferConstructor(ctx));
+        Assert.Equal(0, AmprExports.CommandBufferSetBuffer(ctx));
+        ctx[CpuRegister.Rsp] = AprStack;
+        Assert.True(ctx.TryWriteUInt64(AprStack + 8, 0));
+        ctx[CpuRegister.Rcx] = id;
+        ctx[CpuRegister.R8] = AprDestination;
+        ctx[CpuRegister.R9] = size;
+        Assert.Equal(0, AmprExports.AprCommandBufferReadFile(ctx));
+        Assert.True(ctx.TryWriteUInt64(AprOutcome, ulong.MaxValue));
+        ctx[CpuRegister.Rsi] = 0;
+        ctx[CpuRegister.Rdx] = AprOutcome;
+        ctx[CpuRegister.Rcx] = AprSubmission;
+        Assert.Equal(0, KernelAprCompatExports.KernelAprSubmitCommandBufferAndGetResult(ctx));
+        Assert.True(ctx.TryReadUInt32(AprSubmission, out var submission));
+        ctx[CpuRegister.Rdi] = submission;
+        Assert.Equal(0, KernelAprCompatExports.KernelAprWaitCommandBuffer(ctx));
+        Assert.True(ctx.TryReadUInt64(AprOutcome, out var outcome));
+        Assert.Equal(0ul, outcome);
+        var bytes = new byte[size];
+        Assert.True(_memory.TryRead(AprDestination, bytes));
+        return Encoding.ASCII.GetString(bytes);
+    }
+
+    // AMPR keeps the files it read open. The one of the discarded save is no longer what the path names.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AprReadAfterADiscard_ReturnsTheRestoredSave(bool readBeforeTheUpdate)
+    {
+        WriteSave("changed", "old");
+        if (readBeforeTheUpdate)
+        {
+            Assert.Equal(0, Mount(MountReadOnly));
+            WriteAscii(MountPointStr, MountPoint);
+            Assert.Equal("old", AprRead("changed"));
+            Assert.Equal(0, Umount(0));
+        }
+
+        PreparedMount(MountCreateOrOpen);
+        WriteSave("changed", "new");
+        if (!readBeforeTheUpdate)
+        {
+            Assert.Equal("new", AprRead("changed"));
+        }
+
+        Assert.Equal(0, Umount(UmountDiscard));
+        Assert.Equal(0, Mount(MountReadOnly));
+
+        Assert.Equal("old", AprRead("changed"));
+    }
+
+    [Fact]
+    public void AprReadOfASaveThatWasDeletedAndCreatedAgain_ReturnsTheNewOne()
+    {
+        WriteSave("changed", "old");
+        Assert.Equal(0, Mount(MountReadOnly));
+        WriteAscii(MountPointStr, MountPoint);
+        Assert.Equal("old", AprRead("changed"));
+        Assert.Equal(0, Umount(0));
+        Assert.Equal(0, Delete(DirName));
+        WriteSave("changed", "new");
+        Assert.Equal(0, Mount(MountReadOnly));
+
+        Assert.Equal("new", AprRead("changed"));
+    }
+
+    // The folder is exchanged while another thread has just opened the file, or is about to read from it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AprReadDuringAnExchange_EndsWithItsFileAndLeavesNoneOpen(bool atTheOpen)
+    {
+        WriteSave("changed", "old");
+        Assert.Equal(0, Mount(MountReadOnly));
+        var path = Path.Combine(SlotDir, "changed");
+        var exchanged = 0;
+        void Exchange(string? hostPath)
+        {
+            if (hostPath == path && Interlocked.Exchange(ref exchanged, 1) == 0)
+            {
+                File.Delete(path);
+                File.WriteAllText(path, "new");
+                KernelMemoryCompatExports.ForgetHostTree(SlotDir);
+            }
+        }
+
+        var pieces = AmprExports.AprReadPiecesOverride;
+        if (atTheOpen)
+        {
+            AmprExports.AfterHostFileOpenForTests = Exchange;
+        }
+        else
+        {
+            AmprExports.AprReadPiecesOverride = true;
+            AmprExports.BeforeAprPieceReadForTests = (id, _) => Exchange(AmprFileRegistry.TryGetHostPath(id, out var hostPath) ? hostPath : null);
+        }
+
+        try
+        {
+            Assert.Equal("old", AprRead("changed"));
+        }
+        finally
+        {
+            AmprExports.AprReadPiecesOverride = pieces;
+            AmprExports.AfterHostFileOpenForTests = null;
+            AmprExports.BeforeAprPieceReadForTests = null;
+        }
+
+        Assert.Equal(1, exchanged);
+        Assert.Equal("new", AprRead("changed"));
+    }
+
+    private static void MakeReadOnly(string directory) =>
+        File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+
+    // The copies move about, so this looks for them. Without it the test's folder could not be deleted.
+    private void MakeAllWritable()
+    {
+        foreach (var directory in Directory.EnumerateDirectories(_root, "*", SearchOption.AllDirectories).ToArray())
+        {
+            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
     }
 
     private void CutUndoShort(string undo)

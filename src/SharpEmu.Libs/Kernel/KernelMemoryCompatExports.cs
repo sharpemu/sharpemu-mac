@@ -9408,6 +9408,8 @@ public static partial class KernelMemoryCompatExports
         ForgetTree(_aprMissingImagePaths, hostDirectory);
         ForgetTree(_verifiedMountComponents, hostDirectory);
         HostDirectoryIndex.InvalidateTree(hostDirectory);
+        // Last: a file opened with a size from above must not stay open.
+        AmprExports.ForgetHostFilesBelow(hostDirectory);
     }
 
     private static void ForgetTree<T>(ConcurrentDictionary<string, T> cache, string hostDirectory)
