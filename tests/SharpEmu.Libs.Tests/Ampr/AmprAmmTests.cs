@@ -2722,6 +2722,53 @@ public sealed partial class AmprAmmTests
         Assert.Matches($@"command failed: .* submitted=\d+ms#{passed.Groups[1].Value} .*UnmapToPrt:\S+#\d+>{passed.Groups[1].Value}\b", amm.Errors);
     }
 
+    // SHARPEMU_LOG_AMM=1: a line for each command as it runs and for each range released before its commands, up to a limit.
+    [AmmFact]
+    public void TheCommandLogHasALineForEachCommandUntilItsLimit()
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+        var limit = AmprExports.AmmTraceLimit;
+        AmprExports.TraceAmm = true;
+        try
+        {
+            amm.Give(0x40_0000, auto: true);
+            var prt = AreaStart + 0xD00_0000;
+            amm.Record(c => c.MapAsPrt(prt, 0x10 * Page));
+            amm.Record(c => c.AllocatePaForPrt(prt, 4 * Page, 0, CpuReadWrite));
+            amm.Submit();
+            amm.Record(c => c.UnmapToPrt(prt, 4 * Page));
+            amm.Record(c => c.AllocatePaForPrt(prt + 4 * Page, 4 * Page, 0, CpuReadWrite));
+            amm.Submit();
+            amm.Record(c => c.UnmapToPrt(prt + 0x10 * Page, Page));
+            amm.Submit(Einval);
+            var lines = amm.Errors.Split(Environment.NewLine).Where(line => line.StartsWith("[AMM]", StringComparison.Ordinal)).ToArray();
+            Assert.Collection(lines,
+                line => Assert.Matches($@"MapAsPrt 0x{prt:X}\+0x{0x10 * Page:X} result=0x0 buffer=#\d+ record=0 let_past=0$", line),
+                line => Assert.Matches($@"AllocatePaForPrt 0x{prt:X}\+0x{4 * Page:X} result=0x0 buffer=#\d+ record=1 let_past=0$", line),
+                line => Assert.Matches($@"released ahead 0x{prt:X}\+0x{4 * Page:X} buffer=#\d+ let_past=0$", line),
+                line => Assert.Matches($@"UnmapToPrt 0x{prt:X}\+0x{4 * Page:X} result=0x0 buffer=#\d+ record=0 let_past=0$", line),
+                line => Assert.Matches($@"AllocatePaForPrt 0x{prt + 4 * Page:X}\+0x{4 * Page:X} result=0x0 buffer=#\d+ record=1 let_past=0$", line),
+                line => Assert.Matches($@"UnmapToPrt 0x{prt + 0x10 * Page:X}\+0x{Page:X} result=0x{Einval:X} buffer=#\d+ record=0 let_past=0$", line));
+
+            AmprExports.AmmTraceLimit = (lines.Length + 1, limit.Bytes);
+            for (var i = 0; i < 3; i++)
+            {
+                amm.Record(c => c.MapAsPrt(prt, 0x10 * Page));
+                amm.Submit();
+            }
+
+            var limited = amm.Errors.Split(Environment.NewLine).Where(line => line.StartsWith("[AMM]", StringComparison.Ordinal)).ToArray();
+            Assert.Equal(lines.Length + 2, limited.Length);
+            Assert.Contains($"stops here after {lines.Length + 1} lines", limited[^1], StringComparison.Ordinal);
+        }
+        finally
+        {
+            AmprExports.TraceAmm = false;
+            AmprExports.AmmTraceLimit = limit;
+        }
+    }
+
     // A read in flight longer than the floor is work that goes on: an unmap of its pages waits for it however long it takes.
     [AmmFact]
     public void AnUnmapWaitsForAReadInFlightLongerThanTheFloor()

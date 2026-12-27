@@ -513,7 +513,7 @@ public static partial class AmprExports
                 }
                 var command = captured.AmmCommands[entry.Index];
                 var status = ApplyAmmCommandLocked(ctx, command);
-                AmmHistory.NoteLocked(command, captured.Ordered, status);
+                AmmHistory.NoteLocked(command, captured.Ordered, cursor, status);
                 if (status != 0) return status;
                 applied = cursor;
             }
@@ -788,9 +788,6 @@ public static partial class AmprExports
             _ => KernelEinval,
         };
     }
-
-    // SHARPEMU_LOG_AMM=1 logs every AMM command as it runs (diagnostic).
-    private static readonly bool TraceAmm = Environment.GetEnvironmentVariable("SHARPEMU_LOG_AMM") == "1";
 
     private static int ExecuteAmmMapLocked(CpuContext ctx, AmmCommand command)
     {

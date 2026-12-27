@@ -23,21 +23,48 @@ public static partial class AmprExports
         private readonly record struct Entry(
             long Ticks, AmmCommandKind Kind, ulong Address, ulong Source, ulong Size, int Result, long Sequence, long Passed, bool Ahead);
 
-        // Under _ammGate, as every change of the mappings.
-        public static void NoteLocked(AmmCommand command, OrderedWork? work, int result) =>
-            _entries[_count++ & (Length - 1)] = new(Stopwatch.GetTimestamp(), command.Kind, command.Address,
+        // Under _ammGate, as every change of the mappings. The record is the command's place in its buffer.
+        public static void NoteLocked(AmmCommand command, OrderedWork? work, int record, int result) =>
+            NoteLocked(new(Stopwatch.GetTimestamp(), command.Kind, command.Address,
                 command.Kind is AmmCommandKind.Remap or AmmCommandKind.MultiMap or AmmCommandKind.RemapIntoPrt ? command.Source : 0,
-                command.Size, result, work?.Sequence ?? 0, work?.LetPast ?? 0, false);
+                command.Size, result, work?.Sequence ?? 0, work?.LetPast ?? 0, false), record);
 
         public static void NoteReleasedAheadLocked(ulong address, ulong size, OrderedWork? work) =>
-            _entries[_count++ & (Length - 1)] = new(Stopwatch.GetTimestamp(), AmmCommandKind.Unmap, address, 0, size, 0,
-                work?.Sequence ?? 0, work?.LetPast ?? 0, true);
+            NoteLocked(new(Stopwatch.GetTimestamp(), AmmCommandKind.Unmap, address, 0, size, 0,
+                work?.Sequence ?? 0, work?.LetPast ?? 0, true), -1);
+
+        private static void NoteLocked(in Entry entry, int record)
+        {
+            _entries[_count++ & (Length - 1)] = entry;
+            if (TraceAmm && _traceLines <= AmmTraceLimit.Lines) TraceLocked(entry, record);
+        }
+
+        private static long _traceLines;
+        private static long _traceBytes;
+
+        private static void TraceLocked(in Entry entry, int record)
+        {
+            if (++_traceLines > AmmTraceLimit.Lines || _traceBytes >= AmmTraceLimit.Bytes)
+            {
+                Console.Error.WriteLine($"[AMM] the log of the commands stops here after {_traceLines - 1} lines, {_traceBytes} bytes");
+                _traceLines = long.MaxValue;
+                return;
+            }
+
+            var source = entry.Source == 0 ? "" : $" from=0x{entry.Source:X}";
+            var line = entry.Ahead
+                ? $"[AMM] released ahead 0x{entry.Address:X}+0x{entry.Size:X} buffer=#{entry.Sequence} let_past={entry.Passed}"
+                : $"[AMM] {entry.Kind} 0x{entry.Address:X}+0x{entry.Size:X}{source} result=0x{entry.Result:X} buffer=#{entry.Sequence} " +
+                  $"record={record} let_past={entry.Passed}";
+            _traceBytes += line.Length + 1;
+            Console.Error.WriteLine(line);
+        }
 
         // Under _ammGate.
         public static void ResetLocked()
         {
             Array.Clear(_entries);
-            _count = 0;
+            _count = _traceLines = _traceBytes = 0;
         }
 
         /// <summary>The mapped pages of the range now, the last commands that touched it, the newest first, and the submitted
@@ -90,6 +117,11 @@ public static partial class AmprExports
             return text.Append(SubmissionOrder.DescribePending(address, end, Shown, lockLimitMs)).ToString();
         }
     }
+
+    // SHARPEMU_LOG_AMM=1 logs every AMM command as it runs, and the ranges released ahead of the commands that take them
+    // (ReleaseTakenPagesFirst), until one of the limits is reached.
+    internal static bool TraceAmm { get; set; } = Environment.GetEnvironmentVariable("SHARPEMU_LOG_AMM") == "1";
+    internal static (long Lines, long Bytes) AmmTraceLimit { get; set; } = (2_000_000, 200L * 1024 * 1024);
 
     private const int FaultLockLimitMs = 200;
     private const ulong FaultBlockSize = 0x20_0000;
