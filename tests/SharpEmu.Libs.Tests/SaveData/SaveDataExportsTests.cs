@@ -1246,6 +1246,60 @@ public sealed class SaveDataExportsTests : IDisposable
         AssertNothingKept();
     }
 
+    // A run that died between the two renames of an undo left no save folder at all, only the two copies.
+    [Fact]
+    public void ASaveWhoseUndoWasCutShort_IsPutBackAtTheNextStart()
+    {
+        WriteSave("changed", "old");
+        CutUndoShort(Path.Combine(_root, TitleId, "sce_undo"));
+        SaveDataExports.ConfigureApplicationInfo(TitleId);
+
+        Assert.Equal(0, Mount(MountReadOnly));
+
+        Assert.Equal(["changed=old"], SaveFiles());
+        AssertNothingKept();
+    }
+
+    // The next start finds the save again even when its first call would write to it.
+    [Fact]
+    public void ASaveWhoseUndoWasCutShort_IsNotReplacedByAnUpdate()
+    {
+        WriteSave("changed", "old");
+        CutUndoShort(Path.Combine(_root, TitleId, "sce_undo"));
+        SaveDataExports.ConfigureApplicationInfo(TitleId);
+
+        PreparedMount(MountCreateOrOpen);
+        WriteSave("changed", "new");
+        Assert.Equal(0, Umount(UmountDiscard));
+
+        Assert.Equal(["changed=old"], SaveFiles());
+        AssertNothingKept();
+    }
+
+    // Without the discarded copy it was no undo: the save was deleted, and stays so.
+    [Fact]
+    public void ADeletedSave_IsNotBroughtBackFromALeftOverCopy()
+    {
+        WriteSave("changed", "old");
+        var before = Path.Combine(_root, TitleId, "sce_undo", "before");
+        Directory.CreateDirectory(before);
+        Directory.Move(SlotDir, Path.Combine(before, Path.GetFileName(SlotDir)));
+        SaveDataExports.ConfigureApplicationInfo(TitleId);
+
+        Assert.NotEqual(0, Mount(MountReadOnly));
+
+        Assert.False(Directory.Exists(SlotDir));
+    }
+
+    private void CutUndoShort(string undo)
+    {
+        var name = Path.GetFileName(SlotDir);
+        Directory.CreateDirectory(Path.Combine(undo, "before"));
+        Directory.CreateDirectory(Path.Combine(undo, "discarded", name));
+        File.WriteAllText(Path.Combine(undo, "discarded", name, "changed"), "discarded");
+        Directory.Move(SlotDir, Path.Combine(undo, "before", name));
+    }
+
     // Create, mount, prepare, unmount, delete is one save. A game that saves often must not run out of resources.
     [Fact]
     public void RepeatedSaves_NeverRunOutOfTransactionResources()

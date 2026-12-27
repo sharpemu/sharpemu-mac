@@ -102,6 +102,11 @@ public static class SaveDataExports
             _mounts.Clear();
             _memorySlots.Clear();
         }
+
+        lock (_rootsWithoutOpenUndo)
+        {
+            _rootsWithoutOpenUndo.Clear();
+        }
     }
 
     // Additional error codes and the async-event model (see sceSaveDataGetEventResult).
@@ -1842,8 +1847,40 @@ public static class SaveDataExports
     // Saves are keyed by title id only (single-user emulation) under
     // user/savedata/<titleId>/; userId is accepted for API fidelity but not
     // part of the host path.
-    private static string ResolveTitleSaveRoot(int userId, string titleId) =>
-        SaveDataStorage.TitleRoot(ResolveSaveDataRoot(), titleId);
+    private static string ResolveTitleSaveRoot(int userId, string titleId)
+    {
+        var titleRoot = SaveDataStorage.TitleRoot(ResolveSaveDataRoot(), titleId);
+        FinishInterruptedUndos(titleRoot);
+        return titleRoot;
+    }
+
+    // The titles whose folders were looked at for an undo that an earlier run did not finish. This run's own undos come
+    // after that look: a save is mounted through its title's root.
+    private static readonly HashSet<string> _rootsWithoutOpenUndo = new(StringComparer.Ordinal);
+
+    private static void FinishInterruptedUndos(string titleRoot)
+    {
+        lock (_rootsWithoutOpenUndo)
+        {
+            if (!_rootsWithoutOpenUndo.Add(titleRoot))
+            {
+                return;
+            }
+
+            try
+            {
+                foreach (var slotDir in SaveDataStorage.FinishInterruptedUndos(titleRoot))
+                {
+                    KernelMemoryCompatExports.ForgetHostTree(slotDir);
+                    Console.Error.WriteLine($"[SAVEDATA][WARN] SharpEmu ended while it put '{Path.GetFileName(slotDir)}' back to its earlier state. The save is restored.");
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"[SAVEDATA][ERROR] Cannot restore a save from '{Path.Combine(titleRoot, "sce_undo")}': {exception.Message}");
+            }
+        }
+    }
 
     private static string ResolveSaveDataMemoryPath(int userId, uint slotId = 0) =>
         SaveDataStorage.MemoryPath(ResolveTitleSaveRoot(userId, ResolveConfiguredTitleId()), slotId);

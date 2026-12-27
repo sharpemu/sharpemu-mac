@@ -151,6 +151,35 @@ public static class SaveDataStorage
         DropUndo(slotDir);
     }
 
+    /// <summary>
+    /// Finishes each <see cref="Undo"/> of a title that ended between its two renames, because the process died there: the
+    /// slot is gone and its earlier state is still kept. Without this the save would be lost with the next update. Returns
+    /// the slots put back. A kept state without a discarded one is no such case: the slot was deleted since.
+    /// </summary>
+    public static IReadOnlyList<string> FinishInterruptedUndos(string titleRoot)
+    {
+        var discardedRoot = Path.Combine(titleRoot, "sce_undo", "discarded");
+        if (!Directory.Exists(discardedRoot))
+        {
+            return [];
+        }
+
+        var finished = new List<string>();
+        foreach (var name in Directory.EnumerateDirectories(discardedRoot).Select(Path.GetFileName).ToArray())
+        {
+            var slotDir = Path.Combine(titleRoot, name!);
+            var before = UndoPath(slotDir, "before");
+            if (!Directory.Exists(slotDir) && Directory.Exists(before))
+            {
+                Directory.Move(before, slotDir);
+                DropUndo(slotDir);
+                finished.Add(slotDir);
+            }
+        }
+
+        return finished;
+    }
+
     /// <summary>Forgets the state <see cref="KeepForUndo"/> kept: the slot stays as it is.</summary>
     public static void DropUndo(string slotDir)
     {
