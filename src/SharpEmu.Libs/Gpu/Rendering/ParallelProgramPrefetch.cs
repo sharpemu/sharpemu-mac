@@ -50,6 +50,8 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         internal long ExecutedAtStart;
         // =verify, =census: when the resolution ended (Stopwatch ticks).
         internal long ResolvedAt;
+        // Under the frame trace: when it was submitted (Stopwatch ticks).
+        internal long TracedSubmit;
         // =census with SHARPEMU_PREFETCH_CENSUS_PS: the pixel stage's materialization reads, in order, as the
         // resolving thread read them right after its resolution.
         internal List<(ulong Address, uint Word, bool Clean, bool Refused)>? CensusReads;
@@ -722,6 +724,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         lock (_lock)
         {
             job.Index = Submitted;
+            job.TracedSubmit = FrameTrace.Begin();
             if (_stopping)
             {
                 // Stopped: no resolver is left to take it. It is returned finished and abandoned (State 2), as a job
@@ -766,6 +769,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         }
 
         using var profile = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPrefetchDrainWait);
+        var traced = FrameTrace.Begin();
         lock (_lock)
         {
             while (_outstanding != 0 && !_stopped)
@@ -775,6 +779,8 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
                 _waiters--;
             }
         }
+
+        FrameTrace.Wait(FrameTraceWait.JobsBefore, traced, (ulong)Submitted);
     }
 
     // The render thread ran this many non-draw items: jobs gated on them may resolve.
@@ -807,6 +813,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         }
 
         using var profile = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPrefetchOrderWait);
+        var traced = FrameTrace.Begin();
         lock (_lock)
         {
             while (_finished < count && !_stopped)
@@ -816,12 +823,15 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
                 _waiters--;
             }
         }
+
+        FrameTrace.Wait(FrameTraceWait.JobsBefore, traced, (ulong)count);
     }
 
     // Holds the worker between jobs, for host work that changes what a resolution reads.
     public void Pause()
     {
         using var profile = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPrefetchPauseWait);
+        var traced = FrameTrace.Begin();
         lock (_lock)
         {
             _paused = true;
@@ -833,6 +843,8 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
                 _waiters--;
             }
         }
+
+        FrameTrace.Wait(FrameTraceWait.ResolverPause, traced);
     }
 
     // Wakes the worker only when the pause holds it. The render thread pauses around every relay
@@ -871,6 +883,11 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         }
 
         Current = null;
+        if (FrameTrace.On)
+        {
+            FrameTrace.Worker.TookJob(job.Index);
+        }
+
         // A completed job waits for nothing, so it reads no clock: almost every take in a
         // well-prefetched burst is one, and two clock reads per draw were measurable.
         if (job.State == 0)
@@ -1193,6 +1210,11 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         }
 
         Current = null;
+        if (FrameTrace.On)
+        {
+            FrameTrace.Worker.TookJob(job.Index);
+        }
+
         if (job.State == 0)
         {
             var waitStarted = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -1616,6 +1638,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         }
 
         using var profile = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPrefetchWait);
+        var traced = FrameTrace.Begin();
         var spinner = new SpinWait();
         for (var spin = 0; spin < 64 && job.State == 0; spin++)
         {
@@ -1624,6 +1647,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
         if (job.State != 0)
         {
+            FrameTrace.Wait(FrameTraceWait.Job, traced, (ulong)job.Index);
             return;
         }
 
@@ -1637,6 +1661,8 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
                 _waiters--;
             }
         }
+
+        FrameTrace.Wait(FrameTraceWait.Job, traced, (ulong)job.Index);
     }
 
     // Claim only the FIFO head, never bypassing a dependency gate or resolving concurrently against
@@ -1673,7 +1699,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         GpuFatal.ThrowOnFatal = true;
         try
         {
-            ResolveCore(job);
+            ResolveCore(job, onWorker: 1);
         }
         finally
         {
@@ -1778,6 +1804,10 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
                     }
 
                     Interlocked.Add(ref _idleTicks, System.Diagnostics.Stopwatch.GetTimestamp() - idleStarted);
+                    if (FrameTrace.On)
+                    {
+                        FrameTrace.Wait(FrameTraceWait.ResolverIdle, idleStarted, queue.TryPeek(out var next) ? (ulong)next.Index : 0);
+                    }
                 }
 
                 if (_stopping)
@@ -1830,6 +1860,10 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
                 if (gateStarted != 0)
                 {
                     Interlocked.Add(ref _gateTicks, System.Diagnostics.Stopwatch.GetTimestamp() - gateStarted);
+                    if (FrameTrace.On)
+                    {
+                        FrameTrace.Wait(FrameTraceWait.ResolverGate, gateStarted, (ulong)job.Gate, (ulong)job.Index);
+                    }
                 }
 
                 if (_stopping)
@@ -1917,10 +1951,24 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     [ThreadStatic]
     private static uint _timedDispatches;
 
-    private void ResolveCore(Job job)
+    private void ResolveCore(Job job, ushort onWorker = 0)
     {
         // Read before the host's state: the items counted had run before anything the resolution reads.
         job.ExecutedAtStart = Volatile.Read(ref _executedGate);
+        var traced = FrameTrace.Begin();
+        try
+        {
+            ResolveCoreTraced(job);
+        }
+        finally
+        {
+            FrameTrace.Span(FrameTraceKind.Job, traced, (ulong)job.Index, (ulong)job.Gate, (ulong)job.TracedSubmit, (uint)job.Kind,
+                job.Compute is null ? (byte)2 : (byte)1, onWorker);
+        }
+    }
+
+    private void ResolveCoreTraced(Job job)
+    {
         SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.BeginJobKind();
         if (job.CountsAddress != 0 && DrawsNothing(job))
         {

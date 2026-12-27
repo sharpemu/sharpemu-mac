@@ -782,6 +782,7 @@ public sealed class CommandStreamQueue
     {
         lock (_gate)
         {
+            var traced = SharpEmu.HLE.Diagnostics.FrameTrace.Begin();
             var dsSuspend = DsTrace.Gpu && DsTrace.Armed;
             var dsPending = ticket - _boundariesRetired;
             var dsStarted = dsSuspend ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
@@ -801,6 +802,7 @@ public sealed class CommandStreamQueue
                 }
             }
 
+            SharpEmu.HLE.Diagnostics.FrameTrace.Wait(SharpEmu.HLE.Diagnostics.FrameTraceWait.SubmitDone, traced, (ulong)ticket);
             if (dsSuspend)
             {
                 // DSTRACE SUSP: how long the guest's frame boundary blocked on the
@@ -892,6 +894,7 @@ public sealed class CommandStreamQueue
     // second pulse and does not need it: it re-reads the state when it takes the gate.
     private void PulseWaitersLocked()
     {
+        SharpEmu.HLE.Diagnostics.FrameTrace.Signal(SharpEmu.HLE.Diagnostics.FrameTraceWait.StreamBlocked);
         if (!ElidePulses)
         {
             Monitor.PulseAll(_gate);
@@ -1846,6 +1849,7 @@ public sealed class CommandStreamQueue
         ControlBarrier? control = null;
         var sliceWakeGeneration = 0UL;
         var sliceStartTicks = 0L;
+        var traced = SharpEmu.HLE.Diagnostics.FrameTrace.Begin();
         // DSTRACE SLICE: entry and exit of a slice that ran a submission.
         var dsSlice = DsTrace.Gpu && DsTrace.Armed;
         var dsStarted = dsSlice ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
@@ -2136,6 +2140,12 @@ public sealed class CommandStreamQueue
             submission!.Kind != CommandSubmissionKind.FlipPreparation)
         {
             SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.OnSubmissionWalked(submission.Address, (ulong)submission.DwordCount * sizeof(uint));
+        }
+
+        if (traced != 0)
+        {
+            SharpEmu.HLE.Diagnostics.FrameTrace.Span(SharpEmu.HLE.Diagnostics.FrameTraceKind.Slice, traced, submission!.SubmissionId,
+                result == SliceResult.Completed ? 0 : submission.Wait.Address, (ulong)submission.QueueId, sub: (byte)result);
         }
 
         if (dsSlice)

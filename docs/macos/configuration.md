@@ -601,6 +601,7 @@ its subscribers reset what depends on it there:
 | `SHARPEMU_ACM_REVERB_CHECK_BLOCKS` | `1` to `32` | None needed: read at each job. Back at `1`, the next job compares everything it uses. |
 | `SHARPEMU_OVERLAY_HZ` | `1` to `60` | None needed: read at each tick of the overlay's thread and each check for a repeated present. |
 | `SHARPEMU_POSE_SCAN` | `0` to `99` | Changes nothing in the game. Each new value other than `0` searches the resident guest memory once, on a thread of its own, for what a person drawn upside down is drawn from: bone palettes most of whose bones point down, and matrices that turn an object over, each with its guest addresses and the 256 bytes around it. The result goes to `pose-scan-<pid>-<value>.txt` in the logs folder (at most 16 MiB a file, 8 scans a run) and a `[POSE-SCAN]` line says what was found and how long it took. Only through the live switches: a value other than `0` at start is refused. Not on Windows. |
+| `SHARPEMU_FRAME_TRACE` | `0` to `1000` | Changes nothing in the game. A new value other than `0` records that many frames once, in both processes, and then goes back to `0` by itself; `0` ends a capture early. See "Frame trace" below. Refused at launch. |
 | `delay.<site>` | microseconds | Applied at once (no state). |
 
 Never live (a schedule naming them is fatal): `SHARPEMU_METAL_V2_BUFFER_WORD_CONSTANTS` (the MSL and its cache keys),
@@ -609,3 +610,41 @@ Never live (a schedule naming them is fatal): `SHARPEMU_METAL_V2_BUFFER_WORD_CON
 With none of `SHARPEMU_LIVE_AB`, `SHARPEMU_LIVE_CONTROL` and `SHARPEMU_DIAG_DELAY` set, nothing runs: the frame hooks
 and delay sites are `static readonly bool` tests the JIT folds, and the converted switches are the same field loads
 as before.
+
+### Frame trace
+
+Shows which activity held up a frame when, across the guest process, the GPU process and the GPU: the critical path.
+Launch with `SHARPEMU_LIVE_CONTROL=<file>` (the file must exist) and, at the scene to look at, append one line to it:
+
+```sh
+echo 'set SHARPEMU_FRAME_TRACE=40' >> <file>
+```
+
+Both processes record from that moment. The GPU process stops after 40 frames and the guest process three flips later, or
+after 60 s without them. Then each writes
+`frame-trace/frametrace-<start of the run>-<capture>-<guest or gpuhost>.bin` in the logs folder and a line
+`[FRAME-TRACE] wrote ... records=<n> dropped=<n> path=<file>`. The same line in the control file starts the next capture.
+Read it with
+
+```sh
+scripts/macos/frametrace.py <run dir>          # the last capture; --capture N for another, --frames N, --json out.json
+```
+
+The report has:
+
+- the clock check: how close the two processes' and the GPU's times are, from records that cannot lie before their cause;
+- the critical path of each frame by class (guest CPU by thread, command stream, resolver, worker dispatch, draw, other and
+  commit, GPU, completion, wake-up, lock, transport), found by walking back from each flip along what ended last and let
+  this start, and the longest pieces of it with their ids. The classes of a frame add up to its frame time, and time that no
+  record explains is named as such;
+- what the guest threads that submit or flip were blocked for, and which thread made them ready;
+- what-if: the recorded work replayed with its dependencies and one class made faster. The replay with nothing changed is
+  compared with the measured frame time; more than 3 % apart is marked and the predictions are then worth nothing;
+- slack: how much of a class can go before another path takes over.
+
+What it cannot tell: a guest thread that polls a label in its own code makes no call, so its wait counts as guest CPU; the
+holder of a lock is not known; a GC pause is a total per frame, not a place on the path; the GPU counts as one server, so
+command buffers that overlap are taken one after the other.
+
+A record is 48 bytes in native memory, at most 192 MB in the GPU process and 64 MB in the guest process; what finds no room
+is counted, and a report on a cut trace says so. While no capture runs, a site costs one load.

@@ -3,6 +3,7 @@
 
 using System.Diagnostics;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -340,6 +341,19 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     /// </summary>
     public bool ParkConsumer(WaitHandle wake, int milliseconds)
     {
+        var traced = FrameTrace.Begin();
+        try
+        {
+            return ParkConsumerCore(wake, milliseconds);
+        }
+        finally
+        {
+            FrameTrace.Wait(FrameTraceWait.WorkerIdle, traced, (ulong)_ranPosition + 1);
+        }
+    }
+
+    private bool ParkConsumerCore(WaitHandle wake, int milliseconds)
+    {
         Interlocked.Increment(ref _parks);
         _consumerIdle = true;
         // The store above must be visible before the load in HasWork (see above).
@@ -487,6 +501,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         var previous = _producerState;
         _producerState = ProducerRunWait;
         var started = Stopwatch.GetTimestamp();
+        var traced = FrameTrace.On ? started : 0;
         try
         {
             if (_consumerIdle)
@@ -530,6 +545,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         {
             _producerState = previous;
             Interlocked.Add(ref _syncWaitTicks, Stopwatch.GetTimestamp() - started);
+            FrameTrace.Wait(FrameTraceWait.StreamPosition, traced, (ulong)position);
         }
 
         return true;
@@ -552,9 +568,12 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         try
         {
             Enqueue(item);
+            var position = Volatile.Read(ref _queuedPosition);
             var started = Stopwatch.GetTimestamp();
+            var traced = FrameTrace.On ? started : 0;
             WaitFor(item);
             Interlocked.Add(ref _syncWaitTicks, Stopwatch.GetTimestamp() - started);
+            FrameTrace.Wait(FrameTraceWait.StreamPosition, traced, (ulong)position);
         }
         finally
         {
@@ -1121,6 +1140,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
                 _producerState = ProducerSpaceWait;
             }
 
+            var traced = FrameTrace.On ? started : 0;
             try
             {
                 WaitForSpace();
@@ -1134,8 +1154,10 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             }
 
             Interlocked.Add(ref _spaceWaitTicks, Stopwatch.GetTimestamp() - started);
+            FrameTrace.Wait(FrameTraceWait.StreamSpace, traced, (ulong)Math.Max(_queuedPosition - _depth / 2 + 1, 0));
         }
 
+        long position;
         lock (_lock)
         {
             if (IsGuestWork(item))
@@ -1144,12 +1166,18 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             }
 
             _incoming.Add(item);
-            Volatile.Write(ref _queuedPosition, _queuedPosition + 1);
+            position = _queuedPosition + 1;
+            Volatile.Write(ref _queuedPosition, position);
             if (MayStoreAnywhere(item) is not StoreSource.None and var source)
             {
                 _storeSource = source;
                 Volatile.Write(ref _storePosition, _queuedPosition);
             }
+        }
+
+        if (FrameTrace.On && IsProducerThread)
+        {
+            FrameTrace.Stream.Queue(position, _prefetch?.Submitted ?? 0);
         }
 
         Interlocked.Increment(ref _outstanding);
@@ -1258,6 +1286,11 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             var item = _draining[_drainIndex];
             _draining[_drainIndex++] = null!;
             _executing = item;
+            if (FrameTrace.On)
+            {
+                FrameTrace.Worker.Begin(item.IsDispatch ? (byte)1 : item.IsDraw ? (byte)2 : (byte)3, _ranPosition + 1, _executedNonDraw);
+            }
+
             Execute(item);
             _executing = null;
             if (IsGuestWork(item))
@@ -1306,6 +1339,11 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             {
                 break;
             }
+        }
+
+        if (FrameTrace.On)
+        {
+            FrameTrace.Worker.End(_executedNonDraw);
         }
 
         return ran;
@@ -1516,12 +1554,19 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
                 }
 
                 var result = _queue.ProcessOne();
+                if (FrameTrace.On)
+                {
+                    FrameTrace.Stream.Flush();
+                }
+
                 switch (result)
                 {
                     case SliceResult.NoWork:
                         _producerState = ProducerIdleState;
                         ProducerIdle?.Invoke();
+                        var traced = FrameTrace.Begin();
                         _ = _queue.WaitForWork(8);
+                        FrameTrace.Wait(FrameTraceWait.StreamNoWork, traced);
                         break;
                     case SliceResult.AllBlocked:
                         _producerState = ProducerBlockedState;
@@ -1567,6 +1612,8 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
             return;
         }
 
+        var traced = FrameTrace.Begin();
         _ = _queue.WaitForRetryInterval((int)Math.Max(1, remaining * 1000 / Stopwatch.Frequency));
+        FrameTrace.Wait(FrameTraceWait.StreamBlocked, traced);
     }
 }

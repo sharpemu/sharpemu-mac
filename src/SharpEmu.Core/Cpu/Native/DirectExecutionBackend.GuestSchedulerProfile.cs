@@ -3,6 +3,7 @@
 
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.DsTrace;
 
 namespace SharpEmu.Core.Cpu.Native;
@@ -98,6 +99,11 @@ public sealed unsafe partial class DirectExecutionBackend
 
     private void RecordGuestThreadFlow(GuestThreadState thread, GuestThreadFlowProfile.EventKind kind, string? reason = null)
     {
+        if (FrameTrace.On)
+        {
+            TraceGuestThread(thread, kind);
+        }
+
         if (DsTrace.Sched && DsTrace.Armed)
         {
             DsSched.Gf(
@@ -111,6 +117,29 @@ public sealed unsafe partial class DirectExecutionBackend
             Stopwatch.GetTimestamp(), Environment.CurrentManagedThreadId, thread.ThreadHandle,
             thread.Name, kind, reason, thread.BlockWakeKey, Volatile.Read(ref thread.LastImportNid),
             Volatile.Read(ref thread.LastImportRdi), Volatile.Read(ref thread.LastImportRsi), thread.BlockDeadlineTimestamp));
+    }
+
+    // The frame trace: a guest thread's stay on a host thread, and which thread made it ready after what wait.
+    private static void TraceGuestThread(GuestThreadState thread, GuestThreadFlowProfile.EventKind kind)
+    {
+        switch (kind)
+        {
+            case GuestThreadFlowProfile.EventKind.RunStarted:
+                Volatile.Write(ref thread.TracedRun, System.Diagnostics.Stopwatch.GetTimestamp());
+                break;
+            case GuestThreadFlowProfile.EventKind.RunStopped:
+                FrameTrace.Span(FrameTraceKind.GuestRun, FrameTrace.Since(Interlocked.Exchange(ref thread.TracedRun, 0)),
+                    thread.ThreadHandle, d: FrameTrace.Text(thread.Name));
+                break;
+            case GuestThreadFlowProfile.EventKind.Blocked:
+                Volatile.Write(ref thread.TracedBlock, System.Diagnostics.Stopwatch.GetTimestamp());
+                break;
+            case GuestThreadFlowProfile.EventKind.Ready:
+                FrameTrace.Span(FrameTraceKind.GuestReady, FrameTrace.Since(Interlocked.Exchange(ref thread.TracedBlock, 0)),
+                    thread.ThreadHandle, FrameTrace.Text(thread.BlockWakeKey ?? thread.BlockReason),
+                    d: FrameTrace.Text(thread.Name));
+                break;
+        }
     }
 
     private GuestSchedulerThreadStats GetGuestSchedulerStats(GuestThreadState thread)

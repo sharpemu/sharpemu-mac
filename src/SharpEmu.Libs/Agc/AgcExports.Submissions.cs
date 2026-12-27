@@ -652,6 +652,7 @@ public static partial class AgcExports
             return false;
         }
 
+        var traced = SharpEmu.HLE.Diagnostics.FrameTrace.Begin();
         try
         {
             SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.BackendEntered,
@@ -669,6 +670,7 @@ public static partial class AgcExports
             else backend.SubmitCommandStream(memory, queue, address, dwordCount, submissionId, geometrySnapshots);
             SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.BackendReturned,
                 queue, submissionId, address, dwordCount);
+            SharpEmu.HLE.Diagnostics.FrameTrace.Span(SharpEmu.HLE.Diagnostics.FrameTraceKind.GuestSubmit, traced, submissionId, c: queue);
             return true;
         }
         catch (OperationCanceledException)

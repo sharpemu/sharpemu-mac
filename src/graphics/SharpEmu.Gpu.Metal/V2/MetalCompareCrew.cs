@@ -93,7 +93,9 @@ internal sealed class MetalCompareCrew : IDisposable
         }
 
         job.Work();
+        var traced = SharpEmu.HLE.Diagnostics.FrameTrace.Begin();
         job.WaitForOthers();
+        SharpEmu.HLE.Diagnostics.FrameTrace.Wait(SharpEmu.HLE.Diagnostics.FrameTraceWait.CompareCrew, traced);
         _job = null;
     }
 

@@ -98,6 +98,7 @@ public static class LiveAb
             var epochTicks = nowTicks - (nowUnixMs - epochUnixMs) * Stopwatch.Frequency / 1000;
             var controller = LiveAbController.FromEnvironment(process, epochTicks, Console.Error, Stopwatch.GetTimestamp);
             Controller = controller;
+            FrameTrace.Arm(process);
             controller.Log($"[LIVE-AB] start proc={process} epoch_unix_ms={epochUnixMs} {controller.Describe()}");
             controller.StartPolling();
         }
@@ -125,11 +126,16 @@ public static class LiveAb
             DiagDelay.NoteWorkerFrame();
         }
 
+        FrameTrace.WorkerFrame();
         Controller?.OnWorkerFrame();
     }
 
     /// <summary>A guest flip request (the frame SHARPEMU_FRAME_TIMES records). Callers test <see cref="Enabled"/> first.</summary>
-    public static void GuestFrame() => Controller?.OnGuestFrame();
+    public static void GuestFrame()
+    {
+        FrameTrace.GuestFrame();
+        Controller?.OnGuestFrame();
+    }
 }
 
 /// <summary>One assignment of a schedule: a switch and its value per slot.</summary>

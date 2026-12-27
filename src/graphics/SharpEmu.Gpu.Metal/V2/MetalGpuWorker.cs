@@ -284,6 +284,7 @@ internal sealed class MetalCompletionQueue : IDisposable
     private void OnGpuCompleted(nint commandBuffer)
     {
         Interlocked.Increment(ref _handlerWakeups);
+        var traced = SharpEmu.HLE.Diagnostics.FrameTrace.Begin();
         if (commandBuffer != 0 && TryFindPending(commandBuffer, out var serial))
         {
             var status = MetalV2Native.SendValue(commandBuffer, SelStatus);
@@ -299,6 +300,7 @@ internal sealed class MetalCompletionQueue : IDisposable
                 RecordFinished(serial, 0, null);
             }
 
+            MetalFrameTrace.Handler(commandBuffer, serial, traced);
             return;
         }
 
@@ -1219,6 +1221,7 @@ internal sealed class MetalCompletionQueue : IDisposable
                 }
             }
 
+            var traced = SharpEmu.HLE.Diagnostics.FrameTrace.Begin();
             try
             {
                 _runningReleasedWork = serial > eventValue;
@@ -1234,6 +1237,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             {
                 _runningReleasedWork = false;
                 Volatile.Write(ref _runningSerial, 0);
+                SharpEmu.HLE.Diagnostics.FrameTrace.Span(SharpEmu.HLE.Diagnostics.FrameTraceKind.Completion, traced, serial);
             }
 
             lock (_gate)

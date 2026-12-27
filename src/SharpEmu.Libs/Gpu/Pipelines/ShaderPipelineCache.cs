@@ -529,6 +529,11 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         Monitor.Enter(_resolveGate);
         var waited = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+        if (FrameTrace.On)
+        {
+            FrameTrace.Wait(FrameTraceWait.ResolveLock, started, d: (uint)reason);
+        }
+
         _sharedWaitTicks.Add(waited);
         _sharedWaitTicksBy[(int)reason].Add(waited);
     }
@@ -570,6 +575,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
             Monitor.Enter(shard.Gate);
             _shardWaitTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - started);
+            if (FrameTrace.On)
+            {
+                FrameTrace.Wait(FrameTraceWait.ShardLock, started);
+            }
         }
 
         t_shardedDepth++;

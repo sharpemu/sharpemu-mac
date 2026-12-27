@@ -832,6 +832,7 @@ internal sealed partial class MetalRenderHost :
             return _nextSerial;
         }
 
+        var traced = SharpEmu.HLE.Diagnostics.FrameTrace.Begin();
         _flushCauses[(int)why]++;
         _commitCause = why;
         NotePreparationCommit(why);
@@ -898,6 +899,7 @@ internal sealed partial class MetalRenderHost :
             MetalNative.SendVoid(_commandBuffer, SelCommit);
         }
 
+        MetalFrameTrace.Commit(serial, reason, traced == 0 ? string.Empty : LastWorkDescription, traced);
         if (GateHoistProbe)
         {
             AfterGateHoistCommit(serial, cause == PassEndCause.Present);
@@ -1518,6 +1520,7 @@ internal sealed partial class MetalRenderHost :
         _hostWaitEnded = CACurrentMediaTime();
         Interlocked.Increment(ref _gpuWaits);
         Interlocked.Add(ref _gpuWaitTicks, finished - started);
+        MetalFrameTrace.HostWait(serial, committedAt, in profile, reason, _lastReadAddress);
         _waitsByReason[(int)reason]++;
         _waitTicksByReason[(int)reason] += finished - started;
         if (reason == MetalWaitReason.ReadRange && _gpuWrites.LastMatch.Origin == MetalGpuWriteOrigin.Unbounded)

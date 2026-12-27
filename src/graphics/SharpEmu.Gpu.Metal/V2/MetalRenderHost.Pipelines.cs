@@ -988,6 +988,7 @@ internal sealed partial class MetalRenderHost
         }
 
         _pipelineWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - waited;
+        SharpEmu.HLE.Diagnostics.FrameTrace.Wait(SharpEmu.HLE.Diagnostics.FrameTraceWait.Pipeline, SharpEmu.HLE.Diagnostics.FrameTrace.On ? waited : 0);
         return RegisterGraphicsPipeline(description, built!);
     }
 
@@ -1064,6 +1065,7 @@ internal sealed partial class MetalRenderHost
         }
 
         _pipelineWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - started;
+        SharpEmu.HLE.Diagnostics.FrameTrace.Wait(SharpEmu.HLE.Diagnostics.FrameTraceWait.Pipeline, SharpEmu.HLE.Diagnostics.FrameTrace.On ? started : 0);
     }
 
     private long _graphicsWaitsOffCache;

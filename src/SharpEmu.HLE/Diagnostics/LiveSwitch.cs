@@ -488,6 +488,11 @@ public static class LiveSwitches
         ParsePoseScanEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_POSE_SCAN")),
         static text => ParseCount(text, 99), static value => value.ToString(CultureInfo.InvariantCulture)));
 
+    // Each higher value records what every thread did or waited for over that many frames, once (FrameTrace).
+    public static readonly LiveSwitch FrameTraceFrames = Add(new LiveSwitch(FrameTrace.Variable, LiveOwner.Immediate, "0..1000",
+        ParseFrameTraceEnvironment(Environment.GetEnvironmentVariable(FrameTrace.Variable)),
+        static text => ParseCount(text, 1000), static value => value.ToString(CultureInfo.InvariantCulture)));
+
     // How often the performance overlay redraws its live values (OverlayHost.TargetHz).
     public static readonly LiveSwitch OverlayHz = Add(new LiveSwitch("SHARPEMU_OVERLAY_HZ", LiveOwner.Immediate, "1..60",
         ParseOverlayHzEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_OVERLAY_HZ")),
@@ -604,6 +609,12 @@ public static class LiveSwitches
         string.IsNullOrWhiteSpace(value) || value.Trim() == "0" ? 0
         : throw new InvalidOperationException(
             $"SHARPEMU_POSE_SCAN={value} does nothing at start: give it while the game runs, through SHARPEMU_LIVE_CONTROL.");
+
+    /// <summary>The start value of the frame trace is always 0: at launch it would record the loading screen, so asking for it is refused.</summary>
+    internal static int ParseFrameTraceEnvironment(string? value) =>
+        string.IsNullOrWhiteSpace(value) || value.Trim() == "0" ? 0
+        : throw new InvalidOperationException(
+            $"{FrameTrace.Variable}={value} does nothing at start: give it while the game runs, through SHARPEMU_LIVE_CONTROL.");
 
     private static int? ParseCount(string text, int most) =>
         int.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value <= most ? value : null;

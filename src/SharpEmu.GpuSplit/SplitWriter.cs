@@ -98,10 +98,12 @@ internal sealed class SplitWriter
             return false;
         }
 
+        var traced = SharpEmu.HLE.Diagnostics.FrameTrace.Begin();
         if (_ring.Write((uint)type, payload, StallNanoseconds) ||
             (_channel.IsPeerAlive && ReportStall(type) && _ring.Write((uint)type, payload, TimeoutNanoseconds - StallNanoseconds)))
         {
             _written++;
+            SharpEmu.HLE.Diagnostics.FrameTrace.Span(SharpEmu.HLE.Diagnostics.FrameTraceKind.Send, traced, _written, sub: (byte)type);
             return true;
         }
 
@@ -147,8 +149,11 @@ internal sealed class SplitWriter
     /// <summary>Publishes the record <see cref="BeginWriteLocked"/> reserved.</summary>
     public void EndWriteLocked()
     {
+        // Before the other process can see the record. Its type is the receiver's to tell: it was named at the reservation.
+        var traced = SharpEmu.HLE.Diagnostics.FrameTrace.Begin();
         _ring.EndWrite();
         _written++;
+        SharpEmu.HLE.Diagnostics.FrameTrace.Span(SharpEmu.HLE.Diagnostics.FrameTraceKind.Send, traced, _written);
     }
 
     private bool ReportStall(GpuRemoteMessage type)

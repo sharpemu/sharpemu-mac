@@ -229,13 +229,15 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     public void HandleRecord(uint type, ReadOnlySpan<byte> payload)
     {
         t_onRingThread = true;
+        var traced = SharpEmu.HLE.Diagnostics.FrameTrace.Begin();
         try
         {
             Dispatch((GpuRemoteMessage)type, payload);
         }
         finally
         {
-            Interlocked.Increment(ref _handled);
+            var handled = Interlocked.Increment(ref _handled);
+            SharpEmu.HLE.Diagnostics.FrameTrace.Span(SharpEmu.HLE.Diagnostics.FrameTraceKind.Receive, traced, handled, sub: (byte)type);
             if (Volatile.Read(ref _barrierWaiters) != 0)
             {
                 lock (_barrierGate)
@@ -699,6 +701,14 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
     // ---- calls (call threads) ----
 
     public int HandleCall(uint opcode, ReadOnlySpan<byte> request, Span<byte> response, out int status)
+    {
+        var traced = SharpEmu.HLE.Diagnostics.FrameTrace.Begin();
+        var length = AnswerCall(opcode, request, response, out status);
+        SharpEmu.HLE.Diagnostics.FrameTrace.Span(SharpEmu.HLE.Diagnostics.FrameTraceKind.Serve, traced, opcode);
+        return length;
+    }
+
+    private int AnswerCall(uint opcode, ReadOnlySpan<byte> request, Span<byte> response, out int status)
     {
         status = GpuSplitStatus.Ok;
         if (!_ready)
@@ -1219,7 +1229,9 @@ public sealed class SplitGpuHost : IGpuHostService, IProtectionRequests, IDispos
             return false;
         }
 
+        var traced = SharpEmu.HLE.Diagnostics.FrameTrace.Begin();
         var result = _channel.ReverseSyncCalls.Call((uint)opcode, request, response, out length, out var code, ReverseTimeoutNanoseconds);
+        SharpEmu.HLE.Diagnostics.FrameTrace.Span(SharpEmu.HLE.Diagnostics.FrameTraceKind.Call, traced, (ulong)opcode);
         if (result != SyncCallStatus.Completed || code != GpuSplitStatus.Ok)
         {
             if (result != SyncCallStatus.PeerExited)

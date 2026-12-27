@@ -624,6 +624,11 @@ public sealed unsafe partial class DirectExecutionBackend :
 
 	private sealed class GuestThreadState
 	{
+		// Under the frame trace: since when it is blocked, and since when it runs on its host thread (Stopwatch ticks, 0: untraced).
+		public long TracedBlock;
+
+		public long TracedRun;
+
 		public ulong ThreadHandle { get; init; }
 
 		public ulong EntryPoint { get; set; }
