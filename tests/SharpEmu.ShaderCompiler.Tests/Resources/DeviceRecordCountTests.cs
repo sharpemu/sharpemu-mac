@@ -377,8 +377,29 @@ public sealed class DeviceRecordCountTests
             Sop1(12, "SMovB64", 126, Gen5Operand.Source(193)),
             BufferAccess(16, "BufferStoreDword", 0, indexEnabled: true, vectorAddress: 1), EndProgram(24));
         Assert.True(DispatchBufferFootprint.TryEvaluate(program, [0x1000, 4u << 16, 200, 0x16204], 0,
-            Dispatch with { GroupsX = 1 }, new HashSet<uint> { 16 }, out var spans));
+            Dispatch with { GroupsX = 1, ThreadsX = 64 }, new HashSet<uint> { 16 }, out var spans));
         Assert.Equal(404ul, spans[16].Size);
+        // With 8 threads the same mask turns on lanes that never started, whose registers nobody knows.
+        Assert.False(DispatchBufferFootprint.TryEvaluate(program, [0x1000, 4u << 16, 200, 0x16204], 0,
+            Dispatch with { GroupsX = 1 }, new HashSet<uint> { 16 }, out _));
+    }
+
+    // A group's last wave starts with the lanes it has threads for, and a program can go another way by that: only a wave whose
+    // EXEC is not all ones stores here. Taken for a full one, its store was left out of the footprint and lost.
+    [Theory]
+    [InlineData(64u, 64u, false)]
+    [InlineData(64u, 8u, true)]
+    [InlineData(64u, 72u, true)]
+    [InlineData(32u, 32u, false)]
+    [InlineData(32u, 72u, true)]
+    public void WhatOnlyAPartialWaveReachesIsInTheBound(uint waveSize, uint threads, bool stores)
+    {
+        var program = Program(Sopc(0, "SCmpEqU32", Gen5Operand.Scalar(126), Gen5Operand.Source(193)), Branch(4, "SCbranchScc1", 2),
+            BufferAccess(8, "BufferStoreDword", 0, indexEnabled: true, vectorAddress: 0), EndProgram(16));
+        Assert.True(DispatchBufferFootprint.TryEvaluate(program, [0x1000, 4u << 16, 200, 0x16204], 0,
+            Dispatch with { GroupsX = 1, ThreadsX = threads, WaveSize = waveSize }, new HashSet<uint> { 8 }, out var spans));
+        // Up to the last thread's dword.
+        Assert.Equal(stores ? threads * 4ul : 0, spans.GetValueOrDefault(8u).Size);
     }
 
     [Fact]

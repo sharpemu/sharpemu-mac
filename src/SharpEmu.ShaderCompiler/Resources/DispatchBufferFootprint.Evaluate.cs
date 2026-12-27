@@ -141,55 +141,19 @@ public static partial class DispatchBufferFootprint
             }
 
             var states = t_states ??= new States();
-            var fullHigh = dispatch.WaveSize == 64 ? uint.MaxValue : 0;
             var steps = 0;
             var groups = ReadsGroup(dispatch) ? dispatch.GroupsX : 1;
+            var inFullWaves = dispatch.ThreadsX - (dispatch.ThreadsX % dispatch.WaveSize);
             for (uint group = 0; group < groups; group++)
             {
-                states.Begin(_slotCount);
-                if (!TryBegin(states.Current, userData, dispatch, group, fullHigh))
+                // The full waves of a group start alike but for their threads, and stand for each other. The rest of its threads
+                // are a wave that starts with fewer lanes, which a program can tell by its EXEC.
+                if ((inFullWaves != 0 && !TryEvaluateWave(states, userData, dispatch, group, new Wave(dispatch, 0, inFullWaves), refinedReciprocal,
+                        maxSteps, ref steps, bounds, out exhausted)) ||
+                    (inFullWaves != dispatch.ThreadsX && !TryEvaluateWave(states, userData, dispatch, group,
+                        new Wave(dispatch, inFullWaves, dispatch.ThreadsX), refinedReciprocal, maxSteps, ref steps, bounds, out exhausted)))
                 {
                     return false;
-                }
-
-                states.Queue(0);
-                var groupSteps = 0;
-                while (states.TryTake(out var index))
-                {
-                    while (true)
-                    {
-                        // Groups have independent state. Bound each group and the entire job separately.
-                        if (++steps > maxSteps || ++groupSteps > MaxGroupSteps || states.Count > MaxStates)
-                        {
-                            exhausted = steps > maxSteps && maxSteps < MaxSteps;
-                            return false;
-                        }
-
-                        if (index < 0)
-                        {
-                            return false;
-                        }
-
-                        ref readonly var step = ref _steps[index];
-                        if (step.Kind == StepKind.End)
-                        {
-                            break;
-                        }
-
-                        if (step.Kind == StepKind.Branch)
-                        {
-                            // Both successors use the same deduplication: a loop whose paths have converged is followed once.
-                            QueueSuccessors(states, in step, fullHigh);
-                            break;
-                        }
-
-                        if (step.Kind != StepKind.Skip && !TryExecute(states, in step, fullHigh, refinedReciprocal, bounds))
-                        {
-                            return false;
-                        }
-
-                        index = step.Next;
-                    }
                 }
             }
 
@@ -197,7 +161,83 @@ public static partial class DispatchBufferFootprint
             return true;
         }
 
-        private bool TryBegin(Word[] registers, IReadOnlyList<uint> userData, Dispatch dispatch, uint group, uint fullHigh)
+        // The threads a wave may hold, from First to before End, and the lanes it starts with.
+        private readonly struct Wave
+        {
+            public readonly uint First, End, Low, High;
+            // Some lanes never started. Nothing is known of the registers they have.
+            public readonly bool Partial;
+            private readonly bool _narrow;
+
+            public Wave(Dispatch dispatch, uint first, uint end)
+            {
+                (First, End) = (first, end);
+                var lanes = Math.Min(end - first, dispatch.WaveSize);
+                Partial = lanes < dispatch.WaveSize;
+                _narrow = dispatch.WaveSize == 32;
+                Low = lanes >= 32 ? uint.MaxValue : (1u << (int)lanes) - 1;
+                High = lanes >= 64 ? uint.MaxValue : lanes > 32 ? (1u << (int)(lanes - 32)) - 1 : 0;
+            }
+
+            // Whether an EXEC may name a lane that never started. The lanes are the lowest bits, so a mask that names no other
+            // is no larger than theirs. In a wave32 EXEC_HI is a register like any other.
+            public bool MayExceed(Word low, Word high) => Partial && (low.Max > Low || (!_narrow && high.Max > High));
+        }
+
+        private bool TryEvaluateWave(States states, IReadOnlyList<uint> userData, Dispatch dispatch, uint group, Wave wave, bool refinedReciprocal,
+            int maxSteps, ref int steps, Dictionary<uint, Bound> bounds, out bool exhausted)
+        {
+            exhausted = false;
+            states.Begin(_slotCount);
+            if (!TryBegin(states.Current, userData, dispatch, group, wave))
+            {
+                return false;
+            }
+
+            states.Queue(0);
+            var waveSteps = 0;
+            while (states.TryTake(out var index))
+            {
+                while (true)
+                {
+                    // Groups have independent state. Bound each of their waves and the entire job separately.
+                    if (++steps > maxSteps || ++waveSteps > MaxGroupSteps || states.Count > MaxStates)
+                    {
+                        exhausted = steps > maxSteps && maxSteps < MaxSteps;
+                        return false;
+                    }
+
+                    if (index < 0)
+                    {
+                        return false;
+                    }
+
+                    ref readonly var step = ref _steps[index];
+                    if (step.Kind == StepKind.End)
+                    {
+                        break;
+                    }
+
+                    if (step.Kind == StepKind.Branch)
+                    {
+                        // Both successors use the same deduplication: a loop whose paths have converged is followed once.
+                        QueueSuccessors(states, in step, wave);
+                        break;
+                    }
+
+                    if (step.Kind != StepKind.Skip && !TryExecute(states, in step, wave, refinedReciprocal, bounds))
+                    {
+                        return false;
+                    }
+
+                    index = step.Next;
+                }
+            }
+
+            return true;
+        }
+
+        private bool TryBegin(Word[] registers, IReadOnlyList<uint> userData, Dispatch dispatch, uint group, Wave wave)
         {
             foreach (var word in KeyWords)
             {
@@ -215,11 +255,11 @@ public static partial class DispatchBufferFootprint
                 return false;
             }
 
-            registers[_slots[ExecLow]] = Word.Of(uint.MaxValue);
-            registers[_slots[ExecHigh]] = Word.Of(fullHigh);
+            registers[_slots[ExecLow]] = Word.Of(wave.Low);
+            registers[_slots[ExecHigh]] = Word.Of(wave.High);
             if (_slots[VectorBase] >= 0)
             {
-                registers[_slots[VectorBase]] = new(0, dispatch.ThreadsX - 1);
+                registers[_slots[VectorBase]] = new(wave.First, wave.End - 1);
             }
 
             if (_slots[SccRegister] >= 0)
@@ -242,22 +282,22 @@ public static partial class DispatchBufferFootprint
             }
         }
 
-        // 0: no lane is active, 1: all are, 2: not known.
-        private int Active(Word[] registers, uint fullHigh)
+        // 0: no lane is active, 1: all that started are, 2: not known.
+        private int Active(Word[] registers, Wave wave)
         {
             var low = registers[_slots[ExecLow]];
             var high = registers[_slots[ExecHigh]];
-            return low.Max == 0 && high.Max == 0 ? 0 : low == Word.Of(uint.MaxValue) && high == Word.Of(fullHigh) ? 1 : 2;
+            return low.Max == 0 && high.Max == 0 ? 0 : low == Word.Of(wave.Low) && high == Word.Of(wave.High) ? 1 : 2;
         }
 
-        private void QueueSuccessors(States states, in Step step, uint fullHigh)
+        private void QueueSuccessors(States states, in Step step, Wave wave)
         {
             var registers = states.Current;
             var condition = step.Branch switch
             {
                 BranchKind.Always => Word.Of(1),
                 BranchKind.Scc0 or BranchKind.Scc1 => registers[_slots[SccRegister]],
-                _ => Active(registers, fullHigh) switch { 0 => Word.Of(0), 1 => Word.Of(1), _ => new Word(0, 1) },
+                _ => Active(registers, wave) switch { 0 => Word.Of(0), 1 => Word.Of(1), _ => new Word(0, 1) },
             };
             var want = step.Branch is BranchKind.Scc0 or BranchKind.ExecZero ? 0u : 1u;
             if (condition.Min <= want && condition.Max >= want)
@@ -283,10 +323,15 @@ public static partial class DispatchBufferFootprint
             }
         }
 
-        private bool TryExecute(States states, in Step step, uint fullHigh, bool refinedReciprocal, Dictionary<uint, Bound> bounds)
+        private bool TryExecute(States states, in Step step, Wave wave, bool refinedReciprocal, Dictionary<uint, Bound> bounds)
         {
             var registers = states.Current;
-            var active = Active(registers, fullHigh);
+            if (wave.MayExceed(registers[_slots[ExecLow]], registers[_slots[ExecHigh]]))
+            {
+                return false;
+            }
+
+            var active = Active(registers, wave);
             var a = Read(registers, in step.A);
             var b = Read(registers, in step.B);
             Word result;
@@ -305,10 +350,9 @@ public static partial class DispatchBufferFootprint
                     registers[_slots[SccRegister]] = Word.Compare(step.Comparison, a, b);
                     return true;
                 case StepKind.UnknownExec:
-                    if (active != 0)
-                    {
-                        registers[step.Destination] = registers[step.DestinationHigh] = Word.Unknown;
-                    }
+                    // The lanes left are some of those there were.
+                    registers[step.Destination] = new(0, registers[step.Destination].Max);
+                    registers[step.DestinationHigh] = new(0, registers[step.DestinationHigh].Max);
 
                     return true;
                 case StepKind.Move or StepKind.Not or StepKind.Select or StepKind.SetBit or StepKind.ShiftOneAdd or StepKind.Scalar:
