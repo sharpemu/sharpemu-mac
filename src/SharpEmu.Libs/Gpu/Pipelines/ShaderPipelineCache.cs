@@ -149,10 +149,16 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             return source;
         }
 
-        var userData = new uint[VertexUserDataBase + source.UserData.Length];
+        return BehindGeometryPointer(source, source.UserData, geometryUserDataAddress);
+    }
+
+    // The source with these user data words behind the pointer in s[0:1].
+    private static ShaderSource BehindGeometryPointer(ShaderSource source, uint[] words, ulong geometryUserDataAddress)
+    {
+        var userData = new uint[VertexUserDataBase + words.Length];
         userData[0] = (uint)geometryUserDataAddress;
         userData[1] = (uint)(geometryUserDataAddress >> 32);
-        source.UserData.CopyTo(userData, (int)VertexUserDataBase);
+        words.CopyTo(userData, (int)VertexUserDataBase);
         return source with
         {
             UserData = userData,
@@ -413,13 +419,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         DrawHit,        // the shard memo's entry, revalidated
         DrawRebuilt,    // the entry rebuilt from its words revalidation
         DrawFull,       // a full graphics resolution (memo miss)
+        DrawShaped,     // the programs of an earlier draw with the same registers, for this draw's user data (ResolveShapes)
         ComputeKept,    // the kept compute program
         ComputeRebound, // the kept program rebound to new user data
         ComputeResolve, // a full compute resolution
         Count,
     }
 
-    internal static readonly string[] ResolvePathNames = ["other", "draw_hit", "draw_rebuilt", "draw_full", "compute_kept", "compute_rebound", "compute_resolve"];
+    internal static readonly string[] ResolvePathNames = ["other", "draw_hit", "draw_rebuilt", "draw_full", "draw_shaped", "compute_kept", "compute_rebound", "compute_resolve"];
 
     [ThreadStatic]
     internal static ResolvePath t_resolvePath;
@@ -796,6 +803,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         in KeptGraphicsFlags flags)
     {
         var cacheable = false;
+        var keepShape = false;
         var fillSerial = 0L;
         var sharedReason = SharedReason.DrawMiss;
         if (_registry.HasFrontend)
@@ -842,13 +850,25 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             {
                 GraphicsResolveMemo.NoteMiss(ResolveMemoMiss.New);
                 sharedReason = SharedReason.DrawNew;
-                GraphicsResolveMemo.NoteKeyMiss(memo.ClassifyMiss());
-                // GraphicsResolveMemo.DefaultAdmitSeen: a key's first miss resolves in full without being kept.
+                // GraphicsResolveMemo.DefaultAdmitSeen: a key's first miss is answered without being kept, from the shape of
+                // its registers when there is one.
                 if (memo.AdmitSeen && !memo.SeenBefore())
                 {
                     GraphicsResolveMemo.NoteNotAdmitted();
                     cacheable = false;
+                    var shapes = LiveSwitches.ResolveShapes.Value;
+                    if (shapes != 0 && TryTakeResolveShape(memo, banks, flags, out keepShape) is { } shaped)
+                    {
+                        GraphicsResolveMemo.NoteKeyMiss(ResolveMemoKeyMiss.UserDataOnly);
+                        _graphicsShaped.Increment();
+                        t_resolvePath = ResolvePath.DrawShaped;
+                        return shapes == 2 || memo.Mode == ResolveMemoMode.Verify
+                            ? VerifyResolveShape(memo, shaped, banks, targetExportMapping, flags)
+                            : shaped;
+                    }
                 }
+
+                GraphicsResolveMemo.NoteKeyMiss(memo.ClassifyMiss());
             }
         }
 
@@ -872,6 +892,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             else if (cacheable)
             {
                 StoreResolveMemo(memo, banks, programs, flags.PixelActive, deviceDataGeneration, contentEpoch, linkedLookups, tablesGeneration);
+            }
+            else if (keepShape && memo.FillSerial == fillSerial)
+            {
+                StoreResolveShape(memo, programs, flags.PixelActive, deviceDataGeneration, contentEpoch, linkedLookups, tablesGeneration);
             }
 
             return programs;
@@ -1387,8 +1411,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     /// prefetch report): by the draw's own kept programs, by a full resolution, and what the resolve memo did.
     /// </summary>
     public static string TakeGraphicsResolveReport() =>
-        FormattableString.Invariant($"graphics_kept={_graphicsKept.Take()} graphics_resolved={_graphicsResolved.Take()} ") +
-        GraphicsResolveMemo.TakeReport() + " " + ResourceMaterializer.TakeReadProofReport();
+        FormattableString.Invariant($"graphics_kept={_graphicsKept.Take()} graphics_resolved={_graphicsResolved.Take()} graphics_shaped={_graphicsShaped.Take()} ") +
+        GraphicsResolveMemo.TakeReport() + " " + GraphicsResolveShapes.TakeReport() + " " + ResourceMaterializer.TakeReadProofReport() +
+        " materialization=(" + ResourceMaterializer.TakeProgramReport() + ")";
 
     // Besides upstream's register stamps, the fork's resolution reads the host viewport transform (dynamic
     // viewport registers, compared resolved), the depth aspects and triangle-list assembly (per-vertex pixel
@@ -1910,6 +1935,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ShaderProgram pixelProgramHandle = default;
         ShaderStageResources vertexStage;
         ShaderStageResources pixelStage = default;
+        ProgramSourceEntry? pixelEntry = null;
+        ProgramSourceEntry? vertexEntry;
         TessellationDrawPrograms? tessellationPrograms = null;
         profileScope.SwitchPhase(RenderPhaseProfile.Phase.ProgramSharedGateWait);
         lock (_gate)
@@ -1937,6 +1964,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                     out pixelProgramHandle,
                     out pixelStage))
                     return new GraphicsPrograms { Available = false };
+                pixelEntry = ShaderProgramCache.LastEntry;
             }
 
             var vertexOptions = _vertexOptions;
@@ -1964,6 +1992,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 out vertexProgram,
                 out vertexStage))
                 return new GraphicsPrograms { Available = false };
+            vertexEntry = ShaderProgramCache.LastEntry;
 
             vertexInfo.Stage = vertexStage;
             if (tessellated)
@@ -1988,6 +2017,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             pixelInfo.Stage = pixelStage;
         }
 
+        _lastShape = new(vertexEntry, vertexSource, !ReferenceEquals(vertexCompileSource, vertexSource), pixelEntry, pixelSource,
+            OutputsFollowPixel: mesh is not null || primitiveShader is { AmplifiedVerticesOut: > 0 });
         return new GraphicsPrograms
         {
             Vertex = vertexProgram,

@@ -1054,10 +1054,11 @@ internal sealed partial class ShaderProgramCache
         Permutation,  // no permutation of this specialization yet: translation
         Recheck,      // the periodic identity recheck of a rebound program (ShaderPipelineCache.IdentityRecheckPeriod)
         RecordCounts, // device record counts that cannot be proven for the descriptors: replanned (CompleteProgram)
+        HeapRecords,  // the snapshot binds enough images for the plan to be made again with heap records (CompleteProgram)
         Count,
     }
 
-    internal static readonly string[] UnsharedRefusalNames = ["device_data", "linked", "traced", "not_fast", "failed", "permutation", "recheck", "record_counts"];
+    internal static readonly string[] UnsharedRefusalNames = ["device_data", "linked", "traced", "not_fast", "failed", "permutation", "recheck", "record_counts", "heap_records"];
 
     // This thread's runtime inputs for unshared lookups, with the cache whose readers they hold. A fast snapshot keeps the
     // inputs object and copies the draw values it was evaluated with (ResourceMaterializer.FastOrigin), as for _inputs.
@@ -1070,6 +1071,15 @@ internal sealed partial class ShaderProgramCache
     // (calls a backend without linking skips read none).
     internal bool ReadsCallTables(ProgramSourceEntry entry) =>
         (entry.HasShaderCalls && _compiler.LinkedShaderCallsSupported) || entry.RuntimeCallRecords;
+
+    // Whether TryCompleteProgramUnshared can complete the entry's program at all, whatever the user data.
+    internal bool CompletesUnshared(ProgramSourceEntry entry) =>
+        !ReadsCallTables(entry) && ResourceMaterializer.CanMaterializeFast(entry.Plan);
+
+    // Whether a materialization of the plan binds enough named images for the program to be planned again with heap records.
+    private bool WantsHeapRecords(ProgramSourceEntry entry, ShaderResourcePlan plan, ResourceSnapshot snapshot) =>
+        HeapRecordTableImages > 0 && snapshot.Images.Length >= HeapRecordTableImages && _host.SupportsBindlessHeap &&
+        !plan.PreferredHeapRecords && !entry.HeapRecordReplanDeclined && NamedImages(plan, snapshot) >= HeapRecordTableImages;
 
     // CompleteProgram for a cached entry, off the shared tier: only where it reads nothing that tier owns and fills
     // nothing in it, that is a fast plan with no shader calls, nothing traced, no replan pending and a permutation of
@@ -1165,6 +1175,12 @@ internal sealed partial class ShaderProgramCache
         if (!materialized)
         {
             refusal = UnsharedRefusal.Failed;
+            return false;
+        }
+
+        if (WantsHeapRecords(entry, plan, snapshot))
+        {
+            refusal = UnsharedRefusal.HeapRecords;
             return false;
         }
 
@@ -1614,10 +1630,7 @@ internal sealed partial class ShaderProgramCache
                             captureIndirectImageFailure);
                     }
 
-                    if (materialized && HeapRecordTableImages > 0 && snapshot.Images.Length >= HeapRecordTableImages &&
-                        _host.SupportsBindlessHeap &&
-                        !entry.Plan.PreferredHeapRecords && !entry.HeapRecordReplanDeclined &&
-                        NamedImages(entry.Plan, snapshot) >= HeapRecordTableImages &&
+                    if (materialized && WantsHeapRecords(entry, entry.Plan, snapshot) &&
                         PreferHeapRecords(source, options, entry, $"its image tables bind {snapshot.Images.Length} images at every use"))
                     {
                         Interlocked.Increment(ref HeapRecordTableReplans);

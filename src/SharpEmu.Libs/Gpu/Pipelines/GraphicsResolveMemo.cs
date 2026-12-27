@@ -230,6 +230,29 @@ internal sealed class GraphicsResolveMemo
 
     public ReadOnlySpan<byte> Key => _key.AsSpan(0, _keyLength);
 
+    // The filled key up to its user data: every register the resolution reads, and how many words each stage has.
+    public ReadOnlySpan<byte> RegisterKey => _key.AsSpan(0, _userDataStart);
+
+    private ulong _registerHash;
+    private long _registerHashSerial = -1;
+
+    public ulong RegisterHash
+    {
+        get
+        {
+            if (_registerHashSerial != FillSerial)
+            {
+                _registerHash = XxHash3.HashToUInt64(RegisterKey);
+                _registerHashSerial = FillSerial;
+            }
+
+            return _registerHash;
+        }
+    }
+
+    // What the draws with one set of registers share, for a key this memo does not hold (ShaderPipelineCache.ResolveShapes).
+    public GraphicsResolveShapes Shapes { get; } = new();
+
     // How many keys were filled: a store belongs to the key filled before its resolution only while this has not moved
     // (a guest read inside a resolution can resolve another draw on the same thread, which fills its own key).
     public long FillSerial { get; private set; }
@@ -416,9 +439,8 @@ internal sealed class GraphicsResolveMemo
     public ResolveMemoKeyMiss ClassifyMiss()
     {
         var key = Key;
-        var registers = XxHash3.HashToUInt64(key[.._userDataStart]);
         var userData = XxHash3.HashToUInt64(key[_userDataStart..]);
-        return _registerHalves.Contains(registers) ? ResolveMemoKeyMiss.UserDataOnly
+        return _registerHalves.Contains(RegisterHash) ? ResolveMemoKeyMiss.UserDataOnly
             : _userDataHalves.Contains(userData) ? ResolveMemoKeyMiss.RegistersOnly
             : ResolveMemoKeyMiss.New;
     }
@@ -468,7 +490,7 @@ internal sealed class GraphicsResolveMemo
             _userDataHalves.Clear();
         }
 
-        _registerHalves.Add(XxHash3.HashToUInt64(key[.._userDataStart]));
+        _registerHalves.Add(RegisterHash);
         _userDataHalves.Add(XxHash3.HashToUInt64(key[_userDataStart..]));
         var entry = new Entry { Key = key.ToArray(), Hash = Hash, Used = ++_clock };
         _ways[way] = entry;

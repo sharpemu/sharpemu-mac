@@ -256,6 +256,11 @@ public static class LiveSwitches
     // ways stand beside each other, so either may see the old value for a job.
     public static readonly LiveSwitch ResolveUnsharedCompute = Add(Flag("SHARPEMU_RESOLVE_UNSHARED_COMPUTE"));
 
+    // A draw the resolve memo has not seen takes the programs of an earlier draw with its registers and materializes them for
+    // its own user data (ShaderPipelineCache.ResolveShapes). Read by the GPU worker and by the resolving threads at each draw;
+    // what is kept stays valid either way.
+    public static readonly LiveSwitch ResolveShapes = Add(Verified("SHARPEMU_RESOLVE_SHAPES"));
+
     // A read-only binding answered from an earlier one does not ask again whether an image owns its pages while no image was
     // added (MetalRenderHost.ReadBindingMemoRanges.cs).
     public static readonly LiveSwitch ReadBindingOwnerStamp = Add(Flag("SHARPEMU_METAL_V2_READ_BINDING_OWNER_STAMP"));
