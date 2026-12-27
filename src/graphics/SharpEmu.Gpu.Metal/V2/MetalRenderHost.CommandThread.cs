@@ -462,7 +462,7 @@ internal sealed partial class MetalRenderHost
     {
         // Bytes the recorded work still owes are waited for either way, so only those it does not are compared.
         var early = GC.AllocateUninitializedArray<byte>(checked((int)bufferBytes));
-        var readable = !IsOwnedConcurrent(ConcurrentQuery.Word, address, bufferBytes) && _memory.TryRead(address, early);
+        var readable = !IsOwnedConcurrent(ConcurrentQuery.Word, address, bufferBytes, MetalHostRead.Commands) && _memory.TryRead(address, early);
         var result = ((SharpEmu.Libs.Gpu.GpuCommands.ICommandStreamHost)this).TryReadGuestOperand(address, destination);
         if (!readable)
         {
@@ -470,7 +470,7 @@ internal sealed partial class MetalRenderHost
         }
 
         _callReadVerified++;
-        var owned = IsOwnedConcurrent(ConcurrentQuery.Word, address, bufferBytes);
+        var owned = IsOwnedConcurrent(ConcurrentQuery.Word, address, bufferBytes, MetalHostRead.Commands);
         var late = GC.AllocateUninitializedArray<byte>(early.Length);
         var at = owned || !_memory.TryRead(address, late) ? -1 : early.AsSpan().CommonPrefixLength(late);
         if (!owned && at == early.Length)
@@ -589,7 +589,7 @@ internal sealed partial class MetalRenderHost
     private void NoteCommandThreadReadReason(ulong address, ulong size)
     {
         var image = _imageCache.MayOwn(address, size) && _imageCache.HasGpuModifiedImageBytes(address, size);
-        var store = IsGpuWritePendingConcurrent(address, size);
+        var store = IsGpuWritePendingConcurrent(address, size, read: MetalHostRead.Commands);
         var cp = _cpOverlay.Count != 0 &&
             _cpOverlay.Coverage(address, size, _signaledSerialReader ??= SignaledSerial) != MetalOverlayCoverage.None;
         var label = _labelOverlay.Count != 0 &&
@@ -617,7 +617,7 @@ internal sealed partial class MetalRenderHost
         // The items that wrote the range have run, so a command-processor store among them that lands at completion is
         // owed by now: the worker's read waits for it (TryReadGuest).
         var storeOwed = Volatile.Read(ref _imageCache.PendingCompletionStores) != 0 && CompletionStoresMayOverlap(address, size);
-        if (storeOwed || IsOwnedConcurrent(ConcurrentQuery.Word, address, size) || _imageCache.HasStaleHtile(address, size))
+        if (storeOwed || IsOwnedConcurrent(ConcurrentQuery.Word, address, size, MetalHostRead.Commands) || _imageCache.HasStaleHtile(address, size))
         {
             if (CommandThreadReadReasons)
             {

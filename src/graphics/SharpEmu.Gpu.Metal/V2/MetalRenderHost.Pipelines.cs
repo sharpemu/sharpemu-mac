@@ -2480,7 +2480,7 @@ internal sealed partial class MetalRenderHost
         // instead of waited for (GuardReadsRefusePending): its plan writes memory and kept every source before it had
         // blocks, so both paths of its predicate are what it materialized then.
         Span<byte> bytes = stackalloc byte[sizeof(uint)];
-        if (_gpuWrites.MayCover(address, sizeof(uint)) && _gpuWrites.PendingSerial(address, sizeof(uint), CompletedSerial) != 0)
+        if (_gpuWrites.MayCover(address, sizeof(uint)) && _gpuWrites.PendingSerial(address, sizeof(uint), CompletedSerial, HostRead) != 0)
         {
             if (!CleanReadsLanded)
             {
@@ -2544,7 +2544,7 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
-        if (_gpuWrites.MayCover(address, size) && _gpuWrites.PendingSerial(address, size, CompletedSerial) != 0 &&
+        if (_gpuWrites.MayCover(address, size) && _gpuWrites.PendingSerial(address, size, CompletedSerial, HostRead) != 0 &&
             !PendingGpuWriteBytesAnsweredByOverlays(address, size, clean))
         {
             // A run of a table a pending copy writes: its words read one by one (TryReadGuestWord, TryReadCleanGuestWord) are
@@ -2613,7 +2613,7 @@ internal sealed partial class MetalRenderHost
         {
             var next = Math.Min((chunk & ~3UL) + sizeof(uint), end);
             var length = next - chunk;
-            if (_gpuWrites.PendingSerial(chunk, length, CompletedSerial) != 0 &&
+            if (_gpuWrites.PendingSerial(chunk, length, CompletedSerial, HostRead) != 0 &&
                 _cpOverlay.Coverage(chunk, length, completed) != MetalOverlayCoverage.Full &&
                 (!labels || _labelOverlay.Coverage(chunk, length, completed) != MetalOverlayCoverage.Full))
             {
@@ -2724,7 +2724,7 @@ internal sealed partial class MetalRenderHost
                 _residentCompareLabelSafe++;
             }
             if (_imageCache.HasGpuModifiedImageBytes(low, size) ||
-                (_gpuWrites.MayCover(low, size) && _gpuWrites.PendingSerial(low, size, CompletedSerial) != 0) ||
+                (_gpuWrites.MayCover(low, size) && _gpuWrites.PendingSerial(low, size, CompletedSerial, HostRead) != 0) ||
                 (_cpOverlay.Count != 0 &&
                  _cpOverlay.Coverage(low, size, _completedSerialReader ??= () => CompletedSerial) != MetalOverlayCoverage.None))
             {
@@ -2833,12 +2833,12 @@ internal sealed partial class MetalRenderHost
         // Nor is a write a constant read ahead has stood for the wait on (IsAwaitedWrite).
         if (_relay.IsGpuQueueThread)
         {
-            var serial = _gpuWrites.PendingSerial(address, sizeof(uint), CompletedSerial);
+            var serial = _gpuWrites.PendingSerial(address, sizeof(uint), CompletedSerial, HostRead);
             return serial != 0 && (unbounded || _gpuWrites.LastMatch.Origin != MetalGpuWriteOrigin.Unbounded) &&
                 !IsAwaitedWrite(address, serial, worker: true) && !IsCapturedCopyWord(address);
         }
 
-        return _gpuWrites.TryPendingSerialSnapshot(address, sizeof(uint), SignaledSerial(), out var pending, includeUnbounded: unbounded) &&
+        return _gpuWrites.TryPendingSerialSnapshot(address, sizeof(uint), SignaledSerial(), out var pending, includeUnbounded: unbounded, HostRead) &&
             pending != 0 && !IsAwaitedWrite(address, pending, worker: false) && !IsCapturedCopyWordConcurrent(address);
     }
 

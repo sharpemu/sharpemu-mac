@@ -2692,7 +2692,7 @@ internal sealed partial class MetalRenderHost :
 
     // Whether WaitForGuestBytes would wait, by the tests it makes.
     private bool OwesGuestBytes(ulong address, ulong size) =>
-        _imageCache.HasGpuModifiedImageBytes(address, size) || _imageCache.HasStaleHtile(address, size) || PendingSerialHinted(address, size) != 0;
+        _imageCache.HasGpuModifiedImageBytes(address, size) || _imageCache.HasStaleHtile(address, size) || PendingSerialHinted(address, size, HostRead) != 0;
 
     public void SynchronizeShaderCode(ulong address, ulong size)
     {
@@ -2757,13 +2757,13 @@ internal sealed partial class MetalRenderHost :
 
         // The serial hint first: reading the completed serial is a message send, and almost every
         // read here (register tables, operands) finds nothing pending at all.
-        var pending = PendingSerialHinted(address, size);
+        var pending = PendingSerialHinted(address, size, wholeSubmission ? MetalHostRead.Commands : HostRead);
         if (pending != 0)
         {
             AbandonSpeculativeWait(address, size);
             // Constants of the program being resolved, in memory only programs known to leave it alone could have stored to.
             var constantBlock = !wholeSubmission && EnterConstantBlock(address, size);
-            if (constantBlock && (pending = PendingSerialHinted(address, size)) == 0)
+            if (constantBlock && (pending = PendingSerialHinted(address, size, MetalHostRead.Program)) == 0)
             {
                 _constantReadsApart++;
                 return;

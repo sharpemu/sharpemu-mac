@@ -19,21 +19,26 @@ namespace SharpEmu.Gpu.Metal.V2;
 // until the submission ends. No other read waits in it then, nor does the look-ahead give up on the draws behind, and it is
 // compared when the write has completed, as command memory is.
 //
-// A guest fills such memory from one end, so with trusted programs the blocks behind the one read are entered with it. Entering
-// one costs nothing: it is copied and compared only when a read of it leaves a write out.
+// Being trusted is not enough: a program may leave the constants of one block alone and make an indirect record in the next. So a
+// write is left out over blocks alone that a wait compared before, every byte of them (ComparedBlocksOnly). A guest fills such
+// memory from one end, so a wait compares the blocks behind the one read with it, and they are entered with it.
+//
+// And only the reads a resolution makes are answered so (MetalHostRead.Program): they are the ones that waited. Who asks for
+// another reason, whether an indirect record is final or an upload may be made now, is told of the write.
 internal sealed partial class MetalRenderHost
 {
     internal const int ConstantsApartOfDraws = 1;
     internal const int ConstantsApartOfAll = 2;
 
-    // Blocks entered with the one that is read, itself included: 512 KB.
-    private const ulong ConstantBlocksAhead = 4;
+    // Blocks entered with the one that is read, itself included, and compared with it by a wait: 1 MB.
+    private const ulong ConstantBlocksAhead = 8;
 
     // A wider read is a table's or a buffer's, not constants.
     private const ulong MaxConstantReadBytes = 4096;
 
     private readonly MetalCommandBlocks _constantBlocks;
     private readonly List<(ulong Writer, ulong Bytes, ulong Serial)> _constantBlockWriters = [];
+    private readonly List<(ulong Writer, ulong Bytes, ulong Serial)> _constantAheadWriters = [];
     private readonly SortedDictionary<string, long> _constantBlockRefusals = new(StringComparer.Ordinal);
 
     // Set by the worker with the first block, never cleared: from then on every submission's end is told to it. (One that had
@@ -47,8 +52,14 @@ internal sealed partial class MetalRenderHost
     private MetalCommandBlocks CreateConstantBlocks() => new((address, bytes) => _memory.TryRead(address, bytes))
     {
         Name = ("CONSTANTS-APART", "constant memory"),
+        ComparedBlocksOnly = true,
         LeftOut = serial => NoteAwaited(serial, _gpuWrites.LastSequence),
     };
+
+    // What this thread reads guest memory for, once it is to be read by the host: resolving a program's resources (or comparing
+    // those kept from before with memory), or anything else.
+    private static MetalHostRead HostRead =>
+        MaterializingShader.Hash != 0 || GuestReadContext.KeptStage is not null ? MetalHostRead.Program : MetalHostRead.Commands;
 
     // A read is about to wait. True when it is for constants in a block that counts as such from here on; whether it still has to
     // wait is asked again then.
@@ -69,15 +80,9 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
-        var trusted = _gpuWrites.KeepsConstantsApart;
-        foreach (var write in _constantBlockWriters)
-        {
-            trusted &= _constantBlocks.IsTrusted(write.Writer);
-        }
-
         var first = address >> MetalCommandBlocks.Shift;
         var last = (address + size - 1) >> MetalCommandBlocks.Shift;
-        for (var block = first; block <= (trusted ? Math.Max(last, first + ConstantBlocksAhead - 1) : last); block++)
+        for (var block = first; block <= Math.Max(last, first + ConstantBlocksAhead - 1); block++)
         {
             // Command memory has its own rule, and its own programs.
             var start = block << MetalCommandBlocks.Shift;
@@ -98,14 +103,28 @@ internal sealed partial class MetalRenderHost
         void CountRefusal(string by) => _constantBlockRefusals[by] = _constantBlockRefusals.GetValueOrDefault(by) + 1;
     }
 
-    // It has to: the programs waited for are judged by what the wait changes in the block.
+    // It has to: the programs waited for are judged by what the wait changes in the block, and the blocks behind it by whether
+    // it changes anything there. One a small write is pending over as well tells nothing.
     private bool WatchConstantWait(ulong address, ulong size)
     {
         var watched = false;
         var completed = CompletedSerial;
         foreach (var write in _constantBlockWriters)
         {
-            watched |= _constantBlocks.Watch(address, address + size, write.Writer, write.Serial, completed);
+            watched |= _constantBlocks.Watch(address, address + size, write.Writer, write.Serial, completed, waits: true);
+        }
+
+        var first = address >> MetalCommandBlocks.Shift;
+        for (var block = ((address + size - 1) >> MetalCommandBlocks.Shift) + 1; block < first + ConstantBlocksAhead; block++)
+        {
+            var start = block << MetalCommandBlocks.Shift;
+            if (_gpuWrites.TryListWholeBindings(start, MetalCommandBlocks.BlockBytes, completed, _constantAheadWriters))
+            {
+                foreach (var write in _constantAheadWriters)
+                {
+                    _constantBlocks.WatchAhead(start, write.Writer, write.Serial, completed);
+                }
+            }
         }
 
         _constantReadsProving += watched ? 1 : 0;

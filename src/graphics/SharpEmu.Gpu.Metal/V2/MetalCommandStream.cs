@@ -2889,7 +2889,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         OrderAfterCompletionStores(address, (ulong)source.Length);
         // So is a store or copy of these bytes still in a command buffer.
         if (source.Length != 0 && _gpuWrites.MayCover(address, (ulong)source.Length) &&
-            PendingSerialHinted(address, (ulong)source.Length) != 0)
+            PendingSerialHinted(address, (ulong)source.Length, MetalHostRead.Commands) != 0)
         {
             WaitForGuestBytes(address, (ulong)source.Length, wholeSubmission: true);
         }

@@ -177,7 +177,7 @@ internal sealed partial class MetalRenderHost
         while (NextRun(ref blocks, shift, address, out var start, out var length))
         {
             scope.Count(OwnerTestCounter.Recheck);
-            if (ConcurrentOwner(start, length, scope) != AbandonCause.None)
+            if (ConcurrentOwner(start, length, scope, MetalHostRead.Program) != AbandonCause.None)
             {
                 return false;
             }

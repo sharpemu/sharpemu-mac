@@ -66,6 +66,28 @@ internal static class MetalGpuWriteOrigins
 }
 
 /// <summary>
+/// What the asker about a pending write is about to do. A write of a program known to leave some memory alone (MetalCommandBlocks) is
+/// left out for the reads that would wait for it, and for nobody else: such waits are what the program has proven itself by, and
+/// what such a read got is compared once the write has landed. Everybody else takes another way when a write is pending (an
+/// indirect draw stays one, bytes are staged or uploaded in order, the host does not store itself) and has proven nothing.
+/// </summary>
+[Flags]
+internal enum MetalHostRead : byte
+{
+    /// <summary>None of these: every write counts.</summary>
+    None = 0,
+
+    /// <summary>The host reads (or stores) at the stream's position, and waits for what is pending: packets, tables, operands.</summary>
+    Commands = 1,
+
+    /// <summary>The words a program's resources are resolved from.</summary>
+    Constants = 2,
+
+    /// <summary>A resolution, whose constants may lie in either memory.</summary>
+    Program = Commands | Constants,
+}
+
+/// <summary>
 /// The guest byte ranges recorded work may still be writing, each with the
 /// submission serial that will finish it. The twin of the Vulkan
 /// <c>GuestBufferCache._gpuModifiedRanges</c>: a CPU or command-processor read only
@@ -145,11 +167,13 @@ internal sealed class MetalGpuWriteRanges
     /// <summary>As <see cref="KeepsCommandsApart"/>, for <see cref="ConstantBlocks"/>.</summary>
     public bool KeepsConstantsApart { get; set; }
 
-    // Whether a record that overlaps [address, end) counts as a write over it. Any thread: when it does not, the blocks it lies
-    // in are watched from before this returns, so the caller may read them.
-    private bool Counts(in Record record, ulong address, ulong end, ulong completed) =>
-        !(record.Apart && CommandBlocks is { } blocks && blocks.Watch(address, end, record.Writer, record.Serial, completed)) &&
-        !(record.ApartConstants && ConstantBlocks is { } constants && constants.Watch(address, end, record.Writer, record.Serial, completed));
+    // Whether a record that overlaps [address, end) counts as a write over it for this asker. Any thread: when it does not, the
+    // blocks it lies in are watched from before this returns, so the caller may read them.
+    private bool Counts(in Record record, ulong address, ulong end, ulong completed, MetalHostRead read) =>
+        !((read & MetalHostRead.Commands) != 0 && record.Apart && CommandBlocks is { } blocks &&
+          blocks.Watch(address, end, record.Writer, record.Serial, completed)) &&
+        !((read & MetalHostRead.Constants) != 0 && record.ApartConstants && ConstantBlocks is { } constants &&
+          constants.Watch(address, end, record.Writer, record.Serial, completed));
 
     /// <summary>Whether a write that is left out over command memory is pending. The worker's.</summary>
     public bool HasApart(ulong completed)
@@ -199,7 +223,7 @@ internal sealed class MetalGpuWriteRanges
                 (constants ? ref record.ApartConstants : ref record.Apart) &= !refused.Contains(record.Writer);
             }
 
-            Array.Clear(_cleanGranules);
+            ForgetCleanGranules();
             WatchStamp++;
         }
         finally
@@ -629,7 +653,7 @@ internal sealed class MetalGpuWriteRanges
                     // The memo may know command memory as clean that the record was left out over.
                     candidate.Apart &= apart;
                     candidate.ApartConstants &= apartConstants;
-                    Array.Clear(_cleanGranules);
+                    ForgetCleanGranules();
                 }
 
                 if (address < candidate.Start || end > candidate.End)
@@ -1122,7 +1146,8 @@ internal sealed class MetalGpuWriteRanges
     /// when the worker changed the records meanwhile, so the caller treats the bytes as pending.
     /// </summary>
     public bool TryPendingSerialSnapshot(
-        ulong address, ulong size, ulong completed, out ulong pending, bool includeUnbounded = true)
+        ulong address, ulong size, ulong completed, out ulong pending, bool includeUnbounded = true,
+        MetalHostRead read = MetalHostRead.None)
     {
         pending = 0;
         var before = Volatile.Read(ref _mutation);
@@ -1155,7 +1180,7 @@ internal sealed class MetalGpuWriteRanges
             {
                 var record = records[index];
                 if (record.Serial > completed && record.Serial > found && record.End > address && record.Start < end &&
-                    Counts(in record, address, end, completed))
+                    Counts(in record, address, end, completed, read))
                 {
                     found = record.Serial;
                 }
@@ -1194,7 +1219,7 @@ internal sealed class MetalGpuWriteRanges
     /// (even) <see cref="MutationStamp"/> the records were read at: while it stands, the records and so the mask are the
     /// same. False when the worker changed the records meanwhile.
     /// </summary>
-    public bool TryPendingWordMask(ulong line, ulong completed, out ulong mask, out int stamp)
+    public bool TryPendingWordMask(ulong line, ulong completed, out ulong mask, out int stamp, MetalHostRead read = MetalHostRead.None)
     {
         const ulong LineBytes = 256;
         mask = 0;
@@ -1222,7 +1247,7 @@ internal sealed class MetalGpuWriteRanges
                 for (var index = 0; index < count; index++)
                 {
                     var record = records[index];
-                    if (record.Serial > completed && record.End > line && record.Start < end && Counts(in record, line, end, completed))
+                    if (record.Serial > completed && record.End > line && record.Start < end && Counts(in record, line, end, completed, read))
                     {
                         mask |= LineWordBits(line, record.Start, record.End);
                     }
@@ -1264,7 +1289,7 @@ internal sealed class MetalGpuWriteRanges
     /// <see cref="LatestSequence"/> read from another thread, like <see cref="TryPendingSerialSnapshot"/>:
     /// false when the worker changed the records meanwhile (the answer is then unknown).
     /// </summary>
-    public bool TryLatestSequenceSnapshot(ulong address, ulong size, out ulong latest)
+    public bool TryLatestSequenceSnapshot(ulong address, ulong size, out ulong latest, MetalHostRead read = MetalHostRead.None)
     {
         latest = 0;
         var before = Volatile.Read(ref _mutation);
@@ -1285,7 +1310,7 @@ internal sealed class MetalGpuWriteRanges
             for (var index = 0; index < count; index++)
             {
                 var record = records[index];
-                if (record.Sequence > found && record.End > address && record.Start < end && Counts(in record, address, end, 0))
+                if (record.Sequence > found && record.End > address && record.Start < end && Counts(in record, address, end, 0, read))
                 {
                     found = record.Sequence;
                 }
@@ -1363,7 +1388,16 @@ internal sealed class MetalGpuWriteRanges
     private const int CleanSlotBits = 10;
     // A query wider than this many granules is not looked up.
     private const ulong MaxCleanGranules = 16;
-    private readonly ulong[] _cleanGranules = new ulong[1 << CleanSlotBits];
+    // By what the asker may leave out (MetalHostRead): what is clean for a reader of constants is not for an upload.
+    private readonly ulong[][] _cleanGranules = [.. Enumerable.Range(0, (int)MetalHostRead.Program + 1).Select(static _ => new ulong[1 << CleanSlotBits])];
+
+    private void ForgetCleanGranules()
+    {
+        foreach (var clean in _cleanGranules)
+        {
+            Array.Clear(clean);
+        }
+    }
 
     // The slot holds the granule plus one, so an empty one matches no granule.
     private static int CleanSlot(ulong granule) => (int)((granule * 0x9E3779B97F4A7C15UL) >> (64 - CleanSlotBits));
@@ -1374,24 +1408,28 @@ internal sealed class MetalGpuWriteRanges
         var last = (end - 1) >> CleanGranuleShift;
         if (last - first >= MaxCleanGranules)
         {
-            Array.Clear(_cleanGranules);
+            ForgetCleanGranules();
             return;
         }
 
-        for (var granule = first; granule <= last; granule++)
+        foreach (var clean in _cleanGranules)
         {
-            ref var slot = ref _cleanGranules[CleanSlot(granule)];
-            if (slot == granule + 1)
+            for (var granule = first; granule <= last; granule++)
             {
-                slot = 0;
+                ref var slot = ref clean[CleanSlot(granule)];
+                if (slot == granule + 1)
+                {
+                    slot = 0;
+                }
             }
         }
     }
 
     // True when no live record or label overlaps [address, end): every granule it touches is
     // known clean, or the one walk of the granule-aligned span finds nothing, which makes them so.
-    private bool TryAnswerCleanGranules(ulong address, ulong end)
+    private bool TryAnswerCleanGranules(ulong address, ulong end, MetalHostRead read)
     {
+        var clean = _cleanGranules[(int)read];
         var first = address >> CleanGranuleShift;
         var last = (end - 1) >> CleanGranuleShift;
         if (last - first >= MaxCleanGranules || last >= ulong.MaxValue >> CleanGranuleShift)
@@ -1402,7 +1440,7 @@ internal sealed class MetalGpuWriteRanges
         var known = true;
         for (var granule = first; granule <= last; granule++)
         {
-            if (_cleanGranules[CleanSlot(granule)] != granule + 1)
+            if (clean[CleanSlot(granule)] != granule + 1)
             {
                 known = false;
                 break;
@@ -1414,26 +1452,26 @@ internal sealed class MetalGpuWriteRanges
             return true;
         }
 
-        if (AnyLiveOverlap(first << CleanGranuleShift, (last + 1) << CleanGranuleShift))
+        if (AnyLiveOverlap(first << CleanGranuleShift, (last + 1) << CleanGranuleShift, read))
         {
             return false;
         }
 
         for (var granule = first; granule <= last; granule++)
         {
-            _cleanGranules[CleanSlot(granule)] = granule + 1;
+            clean[CleanSlot(granule)] = granule + 1;
         }
 
         return true;
     }
 
-    private bool AnyLiveOverlap(ulong address, ulong end)
+    private bool AnyLiveOverlap(ulong address, ulong end, MetalHostRead read)
     {
         var records = RecordsMayCover(address, end) ? _count : 0;
         for (var index = 0; index < records; index++)
         {
             ref var record = ref _records[index];
-            if (record.End > address && record.Start < end && Counts(in record, address, end, _retiredSerial))
+            if (record.End > address && record.Start < end && Counts(in record, address, end, _retiredSerial, read))
             {
                 return true;
             }
@@ -1457,7 +1495,7 @@ internal sealed class MetalGpuWriteRanges
         (_reaches.Length != 0 && size != 0 && address <= ulong.MaxValue - size && ReachCovers(_reaches, address, address + size)) ||
         ((_count != 0 || _labelCount != 0) && size != 0 && address < _boundsEnd && _boundsStart < address + size);
 
-    public ulong PendingSerial(ulong address, ulong size, ulong completed)
+    public ulong PendingSerial(ulong address, ulong size, ulong completed, MetalHostRead read = MetalHostRead.None)
     {
         Retire(completed);
         if (size == 0 || address > ulong.MaxValue - size)
@@ -1479,7 +1517,7 @@ internal sealed class MetalGpuWriteRanges
         {
             LastMatch = (0, ulong.MaxValue, pending, MetalGpuWriteOrigin.Unbounded);
         }
-        else if (!protectedRead && CleanMemoEnabled && TryAnswerCleanGranules(address, end))
+        else if (!protectedRead && CleanMemoEnabled && TryAnswerCleanGranules(address, end, read))
         {
             return 0;
         }
@@ -1489,7 +1527,7 @@ internal sealed class MetalGpuWriteRanges
         for (var index = 0; index < records; index++)
         {
             ref var record = ref _records[index];
-            if (record.Serial > pending && record.End > address && record.Start < end && Counts(in record, address, end, completed))
+            if (record.Serial > pending && record.End > address && record.Start < end && Counts(in record, address, end, completed, read))
             {
                 pending = record.Serial;
                 LastMatch = (record.Start, record.End, record.Serial, record.Origin);
@@ -1647,7 +1685,7 @@ internal sealed class MetalGpuWriteRanges
         for (var index = 0; index < records; index++)
         {
             ref var record = ref _records[index];
-            if (record.End > address && record.Start < end && Counts(in record, address, end, completed))
+            if (record.End > address && record.Start < end)
             {
                 MarkSlices(pending, address, sliceSize, record.Start, record.End);
                 any = true;
@@ -1683,7 +1721,7 @@ internal sealed class MetalGpuWriteRanges
     /// the last to land over a range only when its sequence is this value. Call after
     /// <see cref="PendingSerial"/>, which retires what has completed.
     /// </summary>
-    public ulong LatestSequence(ulong address, ulong size)
+    public ulong LatestSequence(ulong address, ulong size, MetalHostRead read = MetalHostRead.None)
     {
         if (size == 0 || address > ulong.MaxValue - size)
         {
@@ -1696,7 +1734,7 @@ internal sealed class MetalGpuWriteRanges
         for (var index = 0; index < records; index++)
         {
             ref var record = ref _records[index];
-            if (record.Sequence > latest && record.End > address && record.Start < end && Counts(in record, address, end, _retiredSerial))
+            if (record.Sequence > latest && record.End > address && record.Start < end && Counts(in record, address, end, _retiredSerial, read))
             {
                 latest = record.Sequence;
             }
@@ -2045,7 +2083,7 @@ internal sealed class MetalGpuWriteRanges
 
         _count = kept + tail;
         // A merged record spans the gaps between the ones it took in.
-        Array.Clear(_cleanGranules);
+        ForgetCleanGranules();
         _recordBuckets.Clear();
         _wideRecords.Clear();
         Array.Clear(_bucketHashCounts);

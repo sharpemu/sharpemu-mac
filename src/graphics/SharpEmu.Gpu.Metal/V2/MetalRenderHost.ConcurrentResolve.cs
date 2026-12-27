@@ -881,7 +881,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     {
         foreach (var (query, address, size, owned) in assumptions.Answers)
         {
-            var now = ConcurrentOwner(address, size, scope: null);
+            var now = ConcurrentOwner(address, size, scope: null, MetalHostRead.Program);
             if ((now != AbandonCause.None) != owned)
             {
                 return FormattableString.Invariant($"{query}@0x{address:X}+{size} owned={owned} now={now}");
@@ -960,7 +960,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
             foreach (var (query, address, size, owned) in assumptions.Answers)
             {
                 scope.Count(OwnerTestCounter.Recheck);
-                if ((ConcurrentOwner(address, size, scope) != AbandonCause.None) != owned)
+                if ((ConcurrentOwner(address, size, scope, MetalHostRead.Program) != AbandonCause.None) != owned)
                 {
                     if (!owned && OwnersMissReads(assumptions, query, address, size, scope))
                     {
@@ -1108,13 +1108,14 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     // A write the command thread queued ahead of the draw being resolved, still waiting for the worker,
     // is checked first: the worker records a write's ownership before it lets go of the queued range,
     // so the range found gone means the ownership below is already there.
-    private bool IsOwnedConcurrent(ConcurrentQuery query, ulong address, ulong size) =>
-        ConcurrentOwner(address, size, scope: null) != AbandonCause.None;
+    private bool IsOwnedConcurrent(ConcurrentQuery query, ulong address, ulong size, MetalHostRead read = MetalHostRead.None) =>
+        ConcurrentOwner(address, size, scope: null, read) != AbandonCause.None;
 
     // The first owner of the range, in the order the tests above are cheapest to fail. A scope gives the
     // completed serial (read once while it is scoped) and counts what the tests cost; without one, each test
-    // that needs the serial asks the GPU for it.
-    private AbandonCause ConcurrentOwner(ulong address, ulong size, ConcurrentOwnerScope? scope)
+    // that needs the serial asks the GPU for it. The recorded answers are all a resolution's (MetalHostRead.Program), when
+    // they are given and when they are tested again.
+    private AbandonCause ConcurrentOwner(ulong address, ulong size, ConcurrentOwnerScope? scope, MetalHostRead read = MetalHostRead.None)
     {
         if (PendingCommandWriteHolds(address, size))
         {
@@ -1131,7 +1132,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         }
 
         var serial = scope?.Serial ?? (_signaledSerialReader ??= SignaledSerial);
-        if (IsGpuWritePendingConcurrent(address, size, serial))
+        if (IsGpuWritePendingConcurrent(address, size, serial, read))
         {
             return AbandonCause.GpuWrite;
         }
@@ -1249,7 +1250,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
                 }
 
                 assumptions.Count(OwnerTestCounter.Page);
-                if (ConcurrentOwner(page, ConcurrentPageBytes, assumptions) == AbandonCause.None)
+                if (ConcurrentOwner(page, ConcurrentPageBytes, assumptions, MetalHostRead.Program) == AbandonCause.None)
                 {
                     assumptions.Record(query, page, ConcurrentPageBytes, false);
                     assumptions.NotePageRead(assumptions.NoteCleanPage(query, page), address, size);
@@ -1284,7 +1285,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
                     LineSummary summary = default;
                     lineOwned = ConcurrentLineMasks != LineMaskMode.Off && assumptions.Scoped
                         ? ConcurrentLineOwner(line, assumptions, out summary)
-                        : ConcurrentOwner(line, ConcurrentWordLineBytes, assumptions) != AbandonCause.None;
+                        : ConcurrentOwner(line, ConcurrentWordLineBytes, assumptions, MetalHostRead.Program) != AbandonCause.None;
                     slot = assumptions.NoteLine(query, line, lineOwned, summary);
                     if (!lineOwned)
                     {
@@ -1315,7 +1316,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
 
         assumptions.Count(OwnerTestCounter.Word);
         t_ownerUndecided = false;
-        _lastConcurrentOwner = ConcurrentOwner(address, size, assumptions);
+        _lastConcurrentOwner = ConcurrentOwner(address, size, assumptions, MetalHostRead.Program);
         var owned = _lastConcurrentOwner != AbandonCause.None;
         if (owned && (_lastConcurrentOwner != AbandonCause.GpuWrite || t_ownerUndecided))
         {
@@ -1359,7 +1360,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
             known = false;
             for (var attempt = 0; attempt < 4 && !known; attempt++)
             {
-                known = _gpuWrites.TryPendingWordMask(line, completed, out mask, out stamp);
+                known = _gpuWrites.TryPendingWordMask(line, completed, out mask, out stamp, MetalHostRead.Program);
                 if (!known)
                 {
                     Thread.SpinWait(8);
@@ -1433,7 +1434,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
     // stamp still stand is a wrong answer (one moved, both answers may be right at their times).
     private void VerifyLineMaskOwner(ConcurrentAssumptions assumptions, in LineSummary summary, ulong address, ulong size, AbandonCause maskOwner)
     {
-        var own = ConcurrentOwner(address, size, assumptions);
+        var own = ConcurrentOwner(address, size, assumptions, MetalHostRead.Program);
         if (_gpuWrites.MutationStamp != summary.Stamp || OwnershipVersions() != summary.Versions)
         {
             return;
@@ -1511,7 +1512,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
 
     // A recorded GPU write the GPU has not finished covers these bytes. The coarse bounds test first, then
     // the records themselves, read only while the worker leaves them alone (a few tries, else pending).
-    private bool IsGpuWritePendingConcurrent(ulong address, ulong size, Func<ulong>? completedSerial = null)
+    private bool IsGpuWritePendingConcurrent(ulong address, ulong size, Func<ulong>? completedSerial = null, MetalHostRead read = MetalHostRead.None)
     {
         if (!_gpuWrites.MayCover(address, size))
         {
@@ -1521,7 +1522,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         var completed = completedSerial is null ? SignaledSerial() : completedSerial();
         for (var attempt = 0; attempt < 4; attempt++)
         {
-            if (_gpuWrites.TryPendingSerialSnapshot(address, size, completed, out var pending))
+            if (_gpuWrites.TryPendingSerialSnapshot(address, size, completed, out var pending, read: read))
             {
                 return pending != 0;
             }

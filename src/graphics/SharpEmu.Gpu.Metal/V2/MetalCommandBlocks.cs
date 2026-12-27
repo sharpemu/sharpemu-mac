@@ -20,7 +20,7 @@ namespace SharpEmu.Gpu.Metal.V2;
 // as a write over command memory (MetalGpuWriteRanges, Record.Apart); everywhere else it counts as before.
 //
 // The first answer that leaves such a write out keeps a copy of the block, taken before the answer is given, and the block is
-// compared with it once the write has completed. Equal where anyone was answered: the bytes read since were the ones they would
+// compared with it once the write has completed. Only a read that would have waited is answered so (MetalHostRead). Equal where anyone was answered: the bytes read since were the ones they would
 // have waited for. Different in a word somebody was answered about by itself, and no other recorded write says why: what was
 // recorded in between may have used old words. It is reported, and the programs that may have done it are waited for from then on.
 //
@@ -28,8 +28,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 // the one the stream is in, often into the same line, so a difference there says neither that a word that was read changed nor
 // that a program changed it. It is reported too, and takes the trust away until the program is proven again, by twice the waits
 // each time. (An open-world title: refusing for good on the first of them, after ten minutes of play, cost a wait of 11 ms in
-// every later frame.) So does, by as many waits as before, a difference that may be the guest's own because the submission has
-// completed by the time of the comparison. A difference in the rest of the block changed nothing anyone read; it only is no proof.
+// every later frame.) So does a difference that may be the guest's own because the submission has completed by the time of the
+// comparison. A difference in the rest of the block changed nothing anyone read; it only is no proof.
 // (The packets of a submission are read from the copy made when it was submitted without asking any of this.)
 //
 // The packets of a submission's own buffer and of the ones it calls name the blocks, for as long as the submission runs:
@@ -51,6 +51,9 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     private const int MaxReports = 32;
     private const int MaxProofsNeeded = 1 << 20;
 
+    // Pairs of a program and a block it was seen to leave alone. All are forgotten beyond this, and compared again.
+    private const int MaxCompared = 1 << 16;
+
     // A line has as many words as an ulong has bits.
     private const int LineShift = 8;
     private const int LineBytes = 1 << LineShift;
@@ -63,7 +66,7 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
         // The submissions with packets in it that have not ended (under _gate).
         public int Users;
 
-        // The rest under the block's own lock. Before: its bytes when the first write still pending was left out.
+        // The rest under the block's own lock. Before: its bytes when the first write still pending was left out, or waited for.
         public byte[]? Before;
         public ulong Serial;
         public ulong LastWriter;
@@ -104,15 +107,24 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     // The waits a program needs that was near a difference before; ProofsNeeded for the others.
     private readonly Dictionary<ulong, int> _needed = [];
 
+    // The blocks a wait compared as a whole with nothing changed in them, by the program waited for (ComparedBlocksOnly).
+    private readonly ConcurrentDictionary<(ulong Writer, ulong Block), byte> _compared = new();
+
     // The programs whose whole bindings were recorded last: a difference may be the store of one recorded behind the copy.
     private readonly ulong[] _arenaWriters = new ulong[64];
     private ulong _arenaWrites;
 
-    private long _copied, _same, _changed, _late, _unclear, _around, _nearby, _full;
-    private int _reports, _aroundReports, _nearbyReports;
+    private long _copied, _same, _changed, _late, _unclear, _around, _nearby, _full, _ahead, _unread;
+    private int _reports, _aroundReports, _nearbyReports, _unclearReports;
 
     /// <summary>What the report calls itself and the memory.</summary>
     public (string Tag, string Memory) Name { get; init; } = ("COMMANDS-APART", "command memory");
+
+    /// <summary>
+    /// A write is left out only over a block that a wait has compared before, and that was the same in every byte then: being
+    /// trusted for one block says nothing about the next. Command memory is too short-lived for it.
+    /// </summary>
+    public bool ComparedBlocksOnly { get; init; }
 
     /// <summary>The compared waits that have to change nothing before a program is trusted. Tests set it.</summary>
     public int ProofsNeeded { get; set; } = 8;
@@ -128,6 +140,9 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 
     /// <summary>Compared blocks that changed in a line or page somebody was answered about as a whole.</summary>
     public long ChangedAround => _around;
+
+    /// <summary>Blocks compared ahead of any read of them, and blocks that could not be read again to be compared.</summary>
+    public (long Ahead, long Unread) CheckedApart => (_ahead, _unread);
 
     public bool IsTrusted(ulong writer) => _trusted.Contains(writer);
 
@@ -218,9 +233,10 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 
     /// <summary>
     /// Whether [address, end) is command memory, which is then compared once the write has completed: from here on the bytes may
-    /// be read. False when it is not, or no copy could be kept.
+    /// be read. False when it is not, or no copy could be kept. <paramref name="waits"/>: the write is waited for, to judge the
+    /// program by what it changes.
     /// </summary>
-    public bool Watch(ulong address, ulong end, ulong writer, ulong serial, ulong completed)
+    public bool Watch(ulong address, ulong end, ulong writer, ulong serial, ulong completed, bool waits = false)
     {
         if (Volatile.Read(ref _count) == 0 || (end - 1 >> Shift) - (address >> Shift) >= MaxAskedBlocks)
         {
@@ -229,7 +245,7 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 
         for (var index = address >> Shift; index <= end - 1 >> Shift; index++)
         {
-            if (!_blocks.TryGetValue(index, out var block) || !Watch(block, writer, serial, completed))
+            if (!_blocks.TryGetValue(index, out var block) || !Watch(block, writer, serial, completed, waits))
             {
                 return false;
             }
@@ -240,6 +256,15 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
         }
 
         return true;
+    }
+
+    /// <summary>A write that is waited for covers the block, which nobody has read yet: compared with it, it may be left out over it later.</summary>
+    public void WatchAhead(ulong address, ulong writer, ulong serial, ulong completed)
+    {
+        if (_blocks.TryGetValue(address >> Shift, out var block))
+        {
+            _ = Watch(block, writer, serial, completed, waits: true);
+        }
     }
 
     // The bytes [from, to) of the block.
@@ -259,12 +284,17 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
         }
     }
 
-    private bool Watch(Block block, ulong writer, ulong serial, ulong completed)
+    private bool Watch(Block block, ulong writer, ulong serial, ulong completed, bool waits)
     {
         // Nearly every question is about a write the block is already watched for. LastWriter is written behind the rest.
         if (Volatile.Read(ref block.LastWriter) == writer && Volatile.Read(ref block.Serial) >= serial)
         {
             return true;
+        }
+
+        if (ComparedBlocksOnly && !waits && !_compared.ContainsKey((writer, block.Index)))
+        {
+            return false;
         }
 
         lock (block)
@@ -305,7 +335,8 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 
             _ = block.Writers.Add(writer);
             Volatile.Write(ref block.Serial, Math.Max(block.Serial, serial));
-            Volatile.Write(ref block.LastWriter, writer);
+            // The shortcut above is for writes that may be left out: a wait's says nothing about that.
+            Volatile.Write(ref block.LastWriter, waits && ComparedBlocksOnly ? 0 : writer);
         }
 
         LeftOut?.Invoke(serial);
@@ -368,7 +399,8 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     }
 
     /// <summary>
-    /// Compares the blocks whose writes have completed. Returns the programs that are not trusted any more, null when none.
+    /// Compares the blocks whose writes have completed. Returns the programs that are not trusted any more, null when every
+    /// answer given before still holds.
     /// </summary>
     public HashSet<ulong>? Check(Func<ulong> completedSerial)
     {
@@ -396,10 +428,37 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 
                 var nearby = -1;
                 var around = -1;
-                var different = read(block.Index << Shift, _after) ? FirstUnexplained(block, before, out around, out nearby) : -1;
+                var readable = read(block.Index << Shift, _after);
+                var different = readable ? FirstUnexplained(block, before, out around, out nearby) : -1;
                 // Asked again behind the read: with its submission complete the guest may have stored there meanwhile.
                 var ended = Volatile.Read(ref block.EndSerial) <= completedSerial();
-                if (different < 0 && around < 0)
+                if (ComparedBlocksOnly && (!readable || different >= 0 || around >= 0 || nearby >= 0))
+                {
+                    foreach (var writer in Suspects(block))
+                    {
+                        if (_compared.TryRemove((writer, block.Index), out _))
+                        {
+                            // Trusted as before, but answers that left it out over this block do not hold any more.
+                            lost ??= [];
+                        }
+                    }
+                }
+
+                if (!readable)
+                {
+                    // The guest took the memory away: nothing is known of what the write did there.
+                    _unread++;
+                }
+                else if (block.AskedLines.AsSpan().IndexOfAnyExcept(0ul) < 0 && block.AskedWords.AsSpan().IndexOfAnyExcept(0ul) < 0)
+                {
+                    // Watched ahead of the reads: it says something about the block, and nothing about the program.
+                    _ahead++;
+                    if (nearby < 0 && !ended)
+                    {
+                        NoteCompared(block);
+                    }
+                }
+                else if (different < 0 && around < 0)
                 {
                     _ = ended ? _late++ : _same++;
                     if (nearby >= 0)
@@ -414,7 +473,7 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
                 else if (ended || block.LostSerial != 0)
                 {
                     _unclear++;
-                    Doubt(block, lost ??= []);
+                    DoubtUnclear(block, before, different >= 0 ? different : around, lost ??= []);
                 }
                 else if (different < 0)
                 {
@@ -524,8 +583,27 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
             $"writers=[{string.Join(',', writers.Select(static writer => $"0x{writer:X16}"))}]: {then}");
     }
 
+    private void NoteCompared(Block block)
+    {
+        if (!ComparedBlocksOnly)
+        {
+            return;
+        }
+
+        if (_compared.Count >= MaxCompared)
+        {
+            _compared.Clear();
+        }
+
+        foreach (var writer in block.Writers)
+        {
+            _ = _compared.TryAdd((writer, block.Index), 0);
+        }
+    }
+
     private void Prove(Block block)
     {
+        NoteCompared(block);
         foreach (var writer in block.Writers)
         {
             if (_refused.Contains(writer))
@@ -556,7 +634,30 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     }
 
     // One of them stored there, or something else did: the guest, once the submission was complete, or a write there was no
-    // room to keep. They have to be waited for and proven again, and a wait inside the submission can tell.
+    // room to keep. They have to be waited for and proven again, by twice the waits each time. A wait inside the submission can
+    // tell: a program that stores there now and then does it in one of them before long, and is refused; a guest does not.
+    private void DoubtUnclear(Block block, byte[] before, int at, HashSet<ulong> lost)
+    {
+        var writers = Suspects(block);
+        NeedTwice(writers);
+        Doubt(block, lost);
+        if (_unclearReports++ < MaxReports)
+        {
+            Report("changed, by the program or by what came after its submission,", block, before, at, writers,
+                "what was recorded since a trusted one may have used the old words; each is waited for until it has been proven again, " +
+                $"by up to {writers.Max(writer => _needed[writer])} waits.");
+        }
+    }
+
+    private void NeedTwice(HashSet<ulong> writers)
+    {
+        foreach (var writer in writers)
+        {
+            _needed[writer] = Math.Min(_needed.GetValueOrDefault(writer, ProofsNeeded) * 2, MaxProofsNeeded);
+        }
+    }
+
+    // They have to be waited for and proven again.
     private void Doubt(Block block, HashSet<ulong> lost)
     {
         foreach (var writer in Suspects(block))
@@ -573,11 +674,7 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     private void Doubt(Block block, byte[] before, int at, HashSet<ulong> lost)
     {
         var writers = Suspects(block);
-        foreach (var writer in writers)
-        {
-            _needed[writer] = Math.Min(_needed.GetValueOrDefault(writer, ProofsNeeded) * 2, MaxProofsNeeded);
-        }
-
+        NeedTwice(writers);
         Doubt(block, lost);
         if (_aroundReports++ < MaxReports)
         {
@@ -610,6 +707,6 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     public string TakeCounters()
     {
         return $"blocks={Count} watched={Volatile.Read(ref _watchedCount)} copied={Interlocked.Exchange(ref _copied, 0)} same_total={_same} changed_total={_changed} around_total={_around} " +
-            $"nearby_total={_nearby} late_total={_late} unclear_total={_unclear} full={Interlocked.Exchange(ref _full, 0)} trusted={_trusted.Count} refused={_refused.Count} proving={_proofs.Count - _trusted.Count}";
+            $"nearby_total={_nearby} late_total={_late} unclear_total={_unclear} ahead_total={_ahead} unread_total={_unread} full={Interlocked.Exchange(ref _full, 0)} trusted={_trusted.Count} refused={_refused.Count} proving={_proofs.Count - _trusted.Count}";
     }
 }

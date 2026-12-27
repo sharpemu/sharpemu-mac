@@ -4,6 +4,7 @@
 using System.Runtime.InteropServices;
 using SharpEmu.Gpu.Metal.V2;
 using SharpEmu.HLE.Diagnostics;
+using SharpEmu.Libs.Gpu.GpuCommands;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -30,6 +31,10 @@ public sealed class ConstantsApartSceneTests(ITestOutputHelper output) : SceneTe
     private static readonly uint[] StoreOneWord =
         [0xBEFE0481, 0x8F068605, 0x4A020006, 0x7E040204, 0xE0702000, 0x80000201, 0xBF810000];
 
+    // The same, s5 bytes further on.
+    private static readonly uint[] StoreOneWordAt =
+        [0xBEFE0481, 0x8F078606, 0x4A020007, 0x7E040204, 0xE0702000, 0x05000201, 0xBF810000];
+
     // The V# at s[0:1]; buffer[thread] = s2 + thread.
     private static readonly uint[] StoreThroughConstants =
         [0xF4080200, 0xFA000000, 0xBF8CC07F, 0x4A020002, 0xE0702000, 0x80020100, 0xBF810000];
@@ -55,6 +60,7 @@ public sealed class ConstantsApartSceneTests(ITestOutputHelper output) : SceneTe
     private readonly int _constantsApart = LiveSwitches.ConstantsApart.Value;
     private readonly int _commandsApart = LiveSwitches.CommandsApart.Value;
     private readonly int _constantReads = LiveSwitches.ConstantReads.Value;
+    private readonly int _finalRecords = LiveSwitches.DirectFinalRecords.Value;
     private ulong _submission = 2_000_000;
 
     public void Dispose()
@@ -62,6 +68,7 @@ public sealed class ConstantsApartSceneTests(ITestOutputHelper output) : SceneTe
         LiveSwitches.ConstantsApart.SetNow(_constantsApart);
         LiveSwitches.CommandsApart.SetNow(_commandsApart);
         LiveSwitches.ConstantReads.SetNow(_constantReads);
+        LiveSwitches.DirectFinalRecords.SetNow(_finalRecords);
     }
 
     private sealed record Scene(ulong Arena, ulong Constants, ulong[] Sources, ulong Colour, uint[] Mesh)
@@ -116,28 +123,14 @@ public sealed class ConstantsApartSceneTests(ITestOutputHelper output) : SceneTe
         pm4.Event(ScenePm4.EventCsPartialFlush, 4).Packet(OpIndirectBuffer, (uint)nothing, (uint)(nothing >> 32) & 0xFFFF, 3);
         if (draw)
         {
-            var state = new SceneState(Size, Size).ColorTarget(0, scene.Colour, Size, Size, format: 14, numberType: 7);
-            state.VertexShader(rig.Program(ScenePrograms.FetchVertex), scene.Mesh);
-            state.PixelShader(rig.Program(ColourThroughConstants),
-                [0, 0, 0, 0, Descriptors.Lo(scene.Constants), Descriptors.Hi(scene.Constants)]);
-            state.Emit(pm4);
-            pm4.NumInstances(1);
-            pm4.DrawAuto((uint)Quad.Length);
+            State(rig, scene, pm4).DrawAuto((uint)Quad.Length);
         }
         else
         {
             rig.Dispatch(pm4, StoreThroughConstants, [Descriptors.Lo(scene.Constants), Descriptors.Hi(scene.Constants), 0xA000_0000], 1);
         }
 
-        var words = pm4.ToArray();
-        rig.Memory.Write<uint>(scene.Commands, words);
-        rig.Host.CommandStream.EnqueueGraphics(scene.Commands, (uint)words.Length, _submission++, null);
-        rig.Drain();
-        // As the next command buffer does it. The guest of these tests stores into the same memory again at once.
-        rig.Host.CheckCommandBlocks();
-        Output.WriteLine(rig.Host.DescribeConstantBlocks());
-        Assert.Empty(rig.Fatals);
-        Assert.Equal(0, rig.Host.ConstantBlocks.Count);
+        Submit(rig, scene, pm4);
         if (!draw)
         {
             // buffer[thread] with a stride of 16: the first word of each record.
@@ -146,9 +139,88 @@ public sealed class ConstantsApartSceneTests(ITestOutputHelper output) : SceneTe
             return used;
         }
 
+        return DrawnSource(rig, scene);
+    }
+
+    private static ScenePm4 State(SceneRig rig, Scene scene, ScenePm4 pm4)
+    {
+        var state = new SceneState(Size, Size).ColorTarget(0, scene.Colour, Size, Size, format: 14, numberType: 7);
+        state.VertexShader(rig.Program(ScenePrograms.FetchVertex), scene.Mesh);
+        state.PixelShader(rig.Program(ColourThroughConstants),
+            [0, 0, 0, 0, Descriptors.Lo(scene.Constants), Descriptors.Hi(scene.Constants)]);
+        state.Emit(pm4);
+        return pm4.NumInstances(1);
+    }
+
+    private void Submit(SceneRig rig, Scene scene, ScenePm4 pm4)
+    {
+        var words = pm4.ToArray();
+        rig.Memory.Write<uint>(scene.Commands, words);
+        rig.Host.CommandStream.EnqueueGraphics(scene.Commands, (uint)words.Length, _submission++, null);
+        rig.Drain();
+        // As the next command buffer does it. The guest of these tests stores into the same memory again at once.
+        rig.Host.CheckCommandBlocks();
+        Output.WriteLine(rig.Host.DescribeConstantBlocks());
+        Output.WriteLine(rig.Host.DescribeCommandBlocks());
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(0, rig.Host.ConstantBlocks.Count);
+    }
+
+    // The source the picture was drawn from, -1 for none.
+    private static int DrawnSource(SceneRig rig, Scene scene)
+    {
         var pixels = MemoryMarshal.Cast<byte, float>(rig.ReadImage(scene.Colour, Size, Size, 16));
         var colour = pixels.Slice(((8 * (int)Size) + 8) * 4, 4).ToArray();
-        return Enumerable.Range(0, scene.Sources.Length).Single(index => Value(index).SequenceEqual(colour));
+        return Array.FindIndex(scene.Sources, at => Value(Array.IndexOf(scene.Sources, at)).SequenceEqual(colour));
+    }
+
+    // The program stores the index count of a draw's record, in a block that no read waited for: one behind the constants, or a
+    // called command buffer's behind a register table. The table or the draw's constants are read without a wait once the
+    // program is trusted. Then the draw asks whether its record is final, and has to hear that it is not.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ARecordTheProgramMakesIsNeverTakenForFinal(bool besideCommands)
+    {
+        using var rig = Begin(besideCommands ? 0 : Draws);
+        if (rig is null) return;
+        LiveSwitches.DirectFinalRecords.SetNow(1);
+        var scene = Make(rig);
+        if (besideCommands) scene = scene with { Constants = rig.Memory.Allocate(256, 256) };
+        var called = scene.Arena + (2 * BlockBytes);
+        // Far from anything that is read of the block.
+        var record = (besideCommands ? called : (scene.Constants & ~(BlockBytes - 1)) + BlockBytes) + 0x10000;
+        var table = scene.Commands + 0x1000;
+        var from = besideCommands ? scene.Arena : scene.Behind;
+        var indices = rig.Memory.Upload<ushort>([0, 1, 2, 3, 4, 5]);
+        var nothing = rig.Memory.Upload<uint>(new ScenePm4().Shader(Sh.ComputeUserData0 + 4, 0).ToArray(), 256);
+        rig.Memory.Write<uint>(called, new ScenePm4().Shader(Sh.ComputeUserData0 + 4, 0).ToArray());
+        rig.Memory.Write<uint>(table, [Sh.ComputeUserData0 + 4, 0]);
+        var trusted = 0;
+        for (var pass = 0; pass < 6; pass++)
+        {
+            rig.Memory.Write<uint>(scene.Constants, Descriptors.Buffer(scene.Sources[pass], 16, Words / 4));
+            rig.Memory.Write<uint>(record, [0, 1, 0, 0, 0]);
+            var pm4 = rig.Dispatch(new ScenePm4(), StoreOneWordAt,
+                [.. Descriptors.Buffer(from, 4, (uint)((scene.Arena + ArenaBytes - from) / 4)), (uint)Quad.Length, (uint)(record - from)], 1);
+            pm4.Event(ScenePm4.EventCsPartialFlush, 4).Packet(OpIndirectBuffer, (uint)nothing, (uint)(nothing >> 32) & 0xFFFF, 3);
+            if (besideCommands)
+            {
+                pm4.Packet(PacketOpcode.SetShaderRegisterIndirect, (uint)table, (uint)(table >> 32), 0, 1)
+                    .Packet(OpIndirectBuffer, (uint)called, (uint)(called >> 32) & 0xFFFF, 3);
+            }
+
+            State(rig, scene, pm4).IndexType(0).Packet(ScenePm4.OpIndexBase, (uint)indices, (uint)(indices >> 32))
+                .Packet(ScenePm4.OpIndexBufferSize, 6).SetIndirectBase(record, compute: false).Packet(ScenePm4.OpDrawIndexIndirect, 0u, 0u, 0u, 2u);
+            var waits = rig.Host.ReadRangeWaits;
+            Submit(rig, scene, pm4);
+            Assert.Equal((uint)Quad.Length, rig.Read<uint>(record, 1)[0]);
+            Assert.Equal(pass, DrawnSource(rig, scene));
+            trusted += waits == rig.Host.ReadRangeWaits ? 1 : 0;
+        }
+
+        // It was trusted where it leaves everything alone.
+        Assert.Equal(6 - Proofs, trusted);
     }
 
     [Theory]

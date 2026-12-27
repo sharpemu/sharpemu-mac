@@ -336,8 +336,8 @@ internal sealed partial class MetalRenderHost
         }
 
         var awaited = Volatile.Read(ref _constantsAwaitedSequence);
-        return worker ? _gpuWrites.LatestSequence(address, sizeof(uint)) <= awaited
-            : _gpuWrites.TryLatestSequenceSnapshot(address, sizeof(uint), out var latest) && latest <= awaited;
+        return worker ? _gpuWrites.LatestSequence(address, sizeof(uint), HostRead) <= awaited
+            : _gpuWrites.TryLatestSequenceSnapshot(address, sizeof(uint), out var latest, HostRead) && latest <= awaited;
     }
 
     // The constants as they are in memory, for the check in front of the dispatch being resolved. False: wait for them.
@@ -422,7 +422,7 @@ internal sealed partial class MetalRenderHost
     private bool TryEnterConstantRegion(ulong address, ulong size)
     {
         _constantRegion = default;
-        if (PendingSerialHinted(address, size) == 0)
+        if (PendingSerialHinted(address, size, HostRead) == 0)
         {
             return false;
         }
@@ -658,7 +658,7 @@ internal sealed partial class MetalRenderHost
         _gpuWrites.KeepsConstantsApart = LiveSwitches.ConstantsApart.Value is ConstantsApartOfDraws or ConstantsApartOfAll;
         _gpuWrites.KeepsCommandsApart = LiveSwitches.CommandsApart.Value == 1;
         if (queueId != 0 && _sliceCommands.End != 0 && LiveSwitches.ConstantReads.Value == ConstantReadsAheadMode &&
-            PendingSerialHinted(_sliceCommands.Start, _sliceCommands.End - _sliceCommands.Start) is var pending and not 0)
+            PendingSerialHinted(_sliceCommands.Start, _sliceCommands.End - _sliceCommands.Start, MetalHostRead.Commands) is var pending and not 0)
         {
             // A compute submission's packets come from their copy (SubmitCapture.CopiesCompute). Reading them from memory
             // waited here, and what that left for the planner's question about pending words is kept (IsAwaitedWrite).
