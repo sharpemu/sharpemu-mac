@@ -1,0 +1,129 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using SharpEmu.HLE.Diagnostics;
+using SharpEmu.HLE.GuestMemory;
+using SharpEmu.ShaderCompiler.Resources;
+
+namespace SharpEmu.Gpu.Metal.V2;
+
+// The constants a guest writes for its draws lie in the arena its programs store to, like its command buffers, but in blocks no
+// packet names. Once the stream does not wait for a program that binds the whole arena any more (MetalCommandBlocks), the first
+// draw behind it does: resolving its resources reads a word the write record covers, and that wait is for everything the GPU
+// was given. (An open-world title: 0.3 such waits a frame of 13 to 32 ms each.)
+//
+// So the same is done for that memory, with proofs and refusals of its own, since a program that leaves commands alone may
+// well make what a draw reads. A block is entered when a program's resource read is about to wait in it and nothing but whole
+// bindings is pending over the words. While one of their programs is not trusted the read waits, and the block is compared
+// before and after: that is what comes to trust it. Once all are trusted the block belongs to the running submission's constants
+// until the submission ends. No other read waits in it then, nor does the look-ahead give up on the draws behind, and it is
+// compared when the write has completed, as command memory is.
+//
+// A guest fills such memory from one end, so with trusted programs the blocks behind the one read are entered with it. Entering
+// one costs nothing: it is copied and compared only when a read of it leaves a write out.
+internal sealed partial class MetalRenderHost
+{
+    internal const int ConstantsApartOfDraws = 1;
+    internal const int ConstantsApartOfAll = 2;
+
+    // Blocks entered with the one that is read, itself included: 512 KB.
+    private const ulong ConstantBlocksAhead = 4;
+
+    // A wider read is a table's or a buffer's, not constants.
+    private const ulong MaxConstantReadBytes = 4096;
+
+    private readonly MetalCommandBlocks _constantBlocks;
+    private readonly List<(ulong Writer, ulong Bytes, ulong Serial)> _constantBlockWriters = [];
+    private readonly SortedDictionary<string, long> _constantBlockRefusals = new(StringComparer.Ordinal);
+
+    // Set by the worker with the first block, never cleared: from then on every submission's end is told to it. (One that had
+    // ended for the command thread by then leaves its blocks with the queue's next.)
+    private bool _constantBlocksEntered;
+    private long _constantReadsApart, _constantReadsProving;
+
+    /// <summary>Tests: how the blocks compared, and the proofs a program needs.</summary>
+    internal MetalCommandBlocks ConstantBlocks => _constantBlocks;
+
+    private MetalCommandBlocks CreateConstantBlocks() => new((address, bytes) => _memory.TryRead(address, bytes))
+    {
+        Name = ("CONSTANTS-APART", "constant memory"),
+        LeftOut = serial => NoteAwaited(serial, _gpuWrites.LastSequence),
+    };
+
+    // A read is about to wait. True when it is for constants in a block that counts as such from here on; whether it still has to
+    // wait is asked again then.
+    private bool EnterConstantBlock(ulong address, ulong size)
+    {
+        var mode = LiveSwitches.ConstantsApart.Value;
+        // Resolving a program's resources, or comparing those kept from before with memory: the same words.
+        var stage = MaterializingShader.Hash != 0 ? GuestReadContext.ShaderStage : GuestReadContext.KeptStage;
+        if (mode == 0 || size is 0 or > MaxConstantReadBytes || stage is null || !_relay.IsGpuQueueThread || _streamQueue < 0 ||
+            (mode == ConstantsApartOfDraws && stage == "Compute"))
+        {
+            return false;
+        }
+
+        if (!_gpuWrites.TryListWholeBindings(address, size, CompletedSerial, _constantBlockWriters))
+        {
+            CountRefusal(_gpuWrites.ListRefusedBy);
+            return false;
+        }
+
+        var trusted = _gpuWrites.KeepsConstantsApart;
+        foreach (var write in _constantBlockWriters)
+        {
+            trusted &= _constantBlocks.IsTrusted(write.Writer);
+        }
+
+        var first = address >> MetalCommandBlocks.Shift;
+        var last = (address + size - 1) >> MetalCommandBlocks.Shift;
+        for (var block = first; block <= (trusted ? Math.Max(last, first + ConstantBlocksAhead - 1) : last); block++)
+        {
+            // Command memory has its own rule, and its own programs.
+            var start = block << MetalCommandBlocks.Shift;
+            if (!_commandBlocks.Holds(start, start + MetalCommandBlocks.BlockBytes))
+            {
+                _constantBlocks.Enter(_streamQueue, _streamSubmission, start, MetalCommandBlocks.BlockBytes);
+            }
+            else if (block <= last)
+            {
+                CountRefusal("Commands");
+                return false;
+            }
+        }
+
+        Volatile.Write(ref _constantBlocksEntered, true);
+        return true;
+
+        void CountRefusal(string by) => _constantBlockRefusals[by] = _constantBlockRefusals.GetValueOrDefault(by) + 1;
+    }
+
+    // It has to: the programs waited for are judged by what the wait changes in the block.
+    private bool WatchConstantWait(ulong address, ulong size)
+    {
+        var watched = false;
+        var completed = CompletedSerial;
+        foreach (var write in _constantBlockWriters)
+        {
+            watched |= _constantBlocks.Watch(address, address + size, write.Writer, write.Serial, completed);
+        }
+
+        _constantReadsProving += watched ? 1 : 0;
+        return watched;
+    }
+
+    private void PrintConstantBlocks()
+    {
+        if (LiveSwitches.ConstantsApart.Value != 0 || _constantBlocks.Count != 0)
+        {
+            Console.Error.WriteLine(DescribeConstantBlocks());
+            _constantReadsApart = _constantReadsProving = 0;
+            _constantBlockRefusals.Clear();
+        }
+    }
+
+    // read_apart: waits that were not made. waited: those made to judge a program, and those behind something else, by what.
+    internal string DescribeConstantBlocks() =>
+        $"[METAL-V2][CONSTANTS-APART] mode={LiveSwitches.ConstantsApart.Text} {_constantBlocks.TakeCounters()} read_apart={_constantReadsApart} " +
+        $"waited=[proving:{_constantReadsProving}{string.Concat(_constantBlockRefusals.Select(static pair => $",{pair.Key}:{pair.Value}"))}]";
+}

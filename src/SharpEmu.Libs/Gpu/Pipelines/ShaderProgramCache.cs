@@ -584,6 +584,9 @@ internal sealed partial class ShaderProgramCache
         }
     }
 
+    // As MaterializingShader names them. Made once: this runs for every kept draw.
+    private static readonly string[] StageNames = Enum.GetNames<ShaderStageKind>();
+
     public bool Revalidate(in ShaderStageResources stage)
     {
         if (stage.Program is null)
@@ -591,6 +594,7 @@ internal sealed partial class ShaderProgramCache
             return false;
         }
 
+        using var kept = HLE.GuestMemory.GuestReadContext.EnterKeptStage(StageNames[(int)stage.Program.Stage]);
         var started = MaterializationTally.StartTiming();
         bool? fast;
         try
@@ -635,6 +639,7 @@ internal sealed partial class ShaderProgramCache
             return Revalidate(stage) ? ResourceMaterializer.FastRevalidation.Current : ResourceMaterializer.FastRevalidation.Stale;
         }
 
+        using var kept = HLE.GuestMemory.GuestReadContext.EnterKeptStage(StageNames[(int)stage.Program.Stage]);
         var started = MaterializationTally.StartTiming();
         ResourceMaterializer.FastRevalidation fast;
         ResourceSnapshot? snapshot;

@@ -279,6 +279,10 @@ public static class LiveSwitches
     // seen to leave them alone (MetalCommandBlocks). Read by the command thread as it enters a buffer and by the worker.
     public static readonly LiveSwitch CommandsApart = Add(Verified("SHARPEMU_METAL_V2_COMMANDS_APART"));
 
+    // The same for the constants a program's resources are resolved from, elsewhere in the arena (MetalRenderHost.ConstantBlocks.cs):
+    // 0 off, 1 those of draws, 2 those of dispatches too, 3 wait for all of them and compare. Read by the worker.
+    public static readonly LiveSwitch ConstantsApart = Add(Count("SHARPEMU_METAL_V2_CONSTANTS_APART", unset: 1, most: 3));
+
     // Reports which programs were resolved again after a refused take, and what refused it (MetalRenderHost.TakeReads.cs).
     public static readonly LiveSwitch TakeRefusals = Add(Flag("SHARPEMU_METAL_V2_TAKE_REFUSALS", unset: 0));
 

@@ -124,6 +124,10 @@ internal sealed class MetalGpuWriteRanges
         // Every write in it is a whole binding of a program that is known to leave command memory alone (MetalCommandBlocks):
         // over that memory the record stands for no write.
         public bool Apart;
+
+        // The same for the memory programs read their constants from (ConstantBlocks): what one of them is known to leave alone
+        // says nothing about the other.
+        public bool ApartConstants;
     }
 
     /// <summary>The command memory of the submissions that run, and the programs known to leave it alone.</summary>
@@ -135,10 +139,17 @@ internal sealed class MetalGpuWriteRanges
     /// </summary>
     public bool KeepsCommandsApart { get; set; }
 
+    /// <summary>The memory programs of the submissions that run read constants from, and the programs known to leave it alone.</summary>
+    public MetalCommandBlocks? ConstantBlocks { get; init; }
+
+    /// <summary>As <see cref="KeepsCommandsApart"/>, for <see cref="ConstantBlocks"/>.</summary>
+    public bool KeepsConstantsApart { get; set; }
+
     // Whether a record that overlaps [address, end) counts as a write over it. Any thread: when it does not, the blocks it lies
     // in are watched from before this returns, so the caller may read them.
     private bool Counts(in Record record, ulong address, ulong end, ulong completed) =>
-        !record.Apart || CommandBlocks is not { } blocks || !blocks.Watch(address, end, record.Writer, record.Serial, completed);
+        !(record.Apart && CommandBlocks is { } blocks && blocks.Watch(address, end, record.Writer, record.Serial, completed)) &&
+        !(record.ApartConstants && ConstantBlocks is { } constants && constants.Watch(address, end, record.Writer, record.Serial, completed));
 
     /// <summary>Whether a write that is left out over command memory is pending. The worker's.</summary>
     public bool HasApart(ulong completed)
@@ -154,13 +165,27 @@ internal sealed class MetalGpuWriteRanges
         return false;
     }
 
+    private bool HasApartConstants()
+    {
+        for (var index = 0; index < _count; index++)
+        {
+            if (_records[index].ApartConstants)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>
     /// Answers that left a write out may not hold any more: command memory became plain memory, or the programs in
     /// <paramref name="refused"/> are not trusted now. Everything kept from such an answer goes by the version or the stamp.
+    /// <paramref name="constants"/>: the memory constants are read from, and who was trusted there.
     /// </summary>
-    public void ForgetApart(HashSet<ulong>? refused = null)
+    public void ForgetApart(HashSet<ulong>? refused = null, bool constants = false)
     {
-        if (!HasApart(0))
+        if (constants ? !HasApartConstants() : !HasApart(0))
         {
             return;
         }
@@ -171,7 +196,7 @@ internal sealed class MetalGpuWriteRanges
             for (var index = 0; refused is not null && index < _count; index++)
             {
                 ref var record = ref _records[index];
-                record.Apart &= !refused.Contains(record.Writer);
+                (constants ? ref record.ApartConstants : ref record.Apart) &= !refused.Contains(record.Writer);
             }
 
             Array.Clear(_cleanGranules);
@@ -558,6 +583,20 @@ internal sealed class MetalGpuWriteRanges
                 }
             }
 
+            var apartConstants = false;
+            if (ConstantBlocks is { } constants)
+            {
+                if (whole && writer != 0)
+                {
+                    apartConstants = KeepsConstantsApart && constants.IsTrusted(writer);
+                    constants.NoteArenaWrite(writer);
+                }
+                else
+                {
+                    constants.NoteWrite(address, end, serial);
+                }
+            }
+
             if (origin == MetalGpuWriteOrigin.EndOfPipeLabel)
             {
                 NoteLabel(address, end, serial, sequence);
@@ -585,10 +624,11 @@ internal sealed class MetalGpuWriteRanges
                     candidate.WholeBinding = false;
                 }
 
-                if (candidate.Apart && !apart)
+                if ((candidate.Apart && !apart) || (candidate.ApartConstants && !apartConstants))
                 {
                     // The memo may know command memory as clean that the record was left out over.
-                    candidate.Apart = false;
+                    candidate.Apart &= apart;
+                    candidate.ApartConstants &= apartConstants;
                     Array.Clear(_cleanGranules);
                 }
 
@@ -623,6 +663,7 @@ internal sealed class MetalGpuWriteRanges
             _records[_count++] = new Record
             {
                 Start = address, End = end, Serial = serial, Sequence = sequence, Origin = origin, Exact = exact, Writer = writer, WholeBinding = whole, Apart = apart,
+                ApartConstants = apartConstants,
             };
             CountRecordBuckets(address, end, 1);
             _recordsByOrigin[(int)origin]++;
@@ -1983,6 +2024,7 @@ internal sealed class MetalGpuWriteRanges
                 last.Exact = false;
                 last.WholeBinding = false;
                 last.Apart = false;
+                last.ApartConstants = false;
 
                 last.End = Math.Max(last.End, current.End);
                 folded[^1] = last;

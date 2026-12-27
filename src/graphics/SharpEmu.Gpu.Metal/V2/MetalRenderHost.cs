@@ -167,7 +167,8 @@ internal sealed partial class MetalRenderHost :
         _queue = queue;
         _memory = memory;
         _commandBlocks = CreateCommandBlocks();
-        _gpuWrites = new MetalGpuWriteRanges { CommandBlocks = _commandBlocks };
+        _constantBlocks = CreateConstantBlocks();
+        _gpuWrites = new MetalGpuWriteRanges { CommandBlocks = _commandBlocks, ConstantBlocks = _constantBlocks };
         SharpEmu.HLE.GuestPeek.Start(memory);
         _labelBaselineReader = memory.TryRead;
         _backing = backing;
@@ -1541,7 +1542,8 @@ internal sealed partial class MetalRenderHost :
             var key = match.Origin == MetalGpuWriteOrigin.Unbounded
                 ? $"Unbounded(0x{_unboundedProducer:X16})"
                 : match.Origin.ToString();
-            key += $"<-{SharpEmu.HLE.GuestMemory.GuestReadContext.ShaderStage}:0x{SharpEmu.ShaderCompiler.Resources.MaterializingShader.Hash:X16}" +
+            // A stage with no program: its resources from before are compared with memory.
+            key += $"<-{SharpEmu.HLE.GuestMemory.GuestReadContext.ShaderStage ?? SharpEmu.HLE.GuestMemory.GuestReadContext.KeptStage}:0x{SharpEmu.ShaderCompiler.Resources.MaterializingShader.Hash:X16}" +
                 $"@{StreamRingName}{(_dispatchResolver != 0 ? "/dispatch" : string.Empty)}/{_constantRefusal}";
             var origin = _waitOrigins.GetValueOrDefault(key);
             _waitOrigins[key] = (origin.Count + 1, origin.Ticks + finished - started, origin.Changed);
@@ -2759,6 +2761,14 @@ internal sealed partial class MetalRenderHost :
         if (pending != 0)
         {
             AbandonSpeculativeWait(address, size);
+            // Constants of the program being resolved, in memory only programs known to leave it alone could have stored to.
+            var constantBlock = !wholeSubmission && EnterConstantBlock(address, size);
+            if (constantBlock && (pending = PendingSerialHinted(address, size)) == 0)
+            {
+                _constantReadsApart++;
+                return;
+            }
+
             if (size <= SmallReadWaitBytes || WaitOrigins)
             {
                 ReportSmallReadWaitSite(address, size);
@@ -2772,7 +2782,7 @@ internal sealed partial class MetalRenderHost :
             var haveBefore = !before.IsEmpty && _memory.TryRead(address, before);
             var match = _gpuWrites.LastMatch;
             var constants = !wholeSubmission && BeginConstantReadAudit(address, size);
-            var commands = WatchCommandWait(address, size);
+            var commands = WatchCommandWait(address, size) | (constantBlock && WatchConstantWait(address, size));
             var behindApart = _gpuWrites.HasApart(CompletedSerial) ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             if (wholeSubmission || !TryWaitForWriteFence(address, size, pending))
             {
@@ -3695,6 +3705,7 @@ internal sealed partial class MetalRenderHost :
         ResetSlowCompletionReports();
         PrintConstantReads();
         PrintCommandBlocks();
+        PrintConstantBlocks();
         if (WaitOrigins && _waitOrigins.Count != 0)
         {
             Console.Error.WriteLine("[METAL-V2][WAIT-ORIGINS] " + string.Join(' ',

@@ -35,6 +35,9 @@ namespace SharpEmu.Gpu.Metal.V2;
 // The packets of a submission's own buffer and of the ones it calls name the blocks, for as long as the submission runs:
 // afterwards the guest may use the memory for anything. Blocks are entered by the thread that walks the stream and left on the
 // worker, behind the last work of the submission. Any thread may ask.
+//
+// A second one of these stands for the memory programs read their constants from, elsewhere in the arena, with proofs and
+// refusals of its own (MetalRenderHost.ConstantBlocks.cs). There the worker enters a block.
 internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 {
     // Constants and tables lie in the naturally aligned block their packets are in (MetalRenderHost.ConstantReads.cs).
@@ -107,6 +110,9 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 
     private long _copied, _same, _changed, _late, _unclear, _around, _nearby, _full;
     private int _reports, _aroundReports, _nearbyReports;
+
+    /// <summary>What the report calls itself and the memory.</summary>
+    public (string Tag, string Memory) Name { get; init; } = ("COMMANDS-APART", "command memory");
 
     /// <summary>The compared waits that have to change nothing before a program is trusted. Tests set it.</summary>
     public int ProofsNeeded { get; set; } = 8;
@@ -513,7 +519,7 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     {
         var bytes = Math.Min(16, BlockBytes - at);
         Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"[METAL-V2][COMMANDS-APART] command memory {what} behind a write over all of its arena: address=0x{(block.Index << Shift) + (ulong)at:X16} ") +
+            $"[METAL-V2][{Name.Tag}] {Name.Memory} {what} behind a write over all of its arena: address=0x{(block.Index << Shift) + (ulong)at:X16} ") +
             $"before={Convert.ToHexString(before.AsSpan(at, bytes))} after={Convert.ToHexString(_after.AsSpan(at, bytes))} serial={block.Serial} " +
             $"writers=[{string.Join(',', writers.Select(static writer => $"0x{writer:X16}"))}]: {then}");
     }

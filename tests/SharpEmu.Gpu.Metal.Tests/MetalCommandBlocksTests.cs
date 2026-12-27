@@ -399,4 +399,36 @@ public sealed class MetalCommandBlocksTests
         Assert.InRange(_blocks.Checked.Same, 2002, long.MaxValue);
         Assert.True(_blocks.IsTrusted(Writer));
     }
+
+    // Two of them over one arena, as the host has them: each with its own memory, and with trust of its own.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TrustOverOneMemoryIsNoneOverTheOther(bool constants)
+    {
+        var other = new MetalCommandBlocks((address, bytes) => { bytes.AsSpan().Clear(); return true; }) { ProofsNeeded = 1 };
+        var ranges = new MetalGpuWriteRanges
+        {
+            CommandBlocks = constants ? other : _blocks, ConstantBlocks = constants ? _blocks : other,
+            KeepsWholeBindingsApart = true, KeepsCommandsApart = true, KeepsConstantsApart = true,
+        };
+        other.Enter(0, 1, Elsewhere, 0x4000);
+        _blocks.Enter(0, 1, Commands, 0x4000);
+        // The program proves itself over the second memory alone.
+        Assert.True(other.Watch(Elsewhere, Elsewhere + 64, Writer, 1, 0));
+        _ = other.Check(() => 1);
+        Assert.Equal((true, false), (other.IsTrusted(Writer), _blocks.IsTrusted(Writer)));
+
+        ranges.Writer = Writer;
+        ranges.Note(Arena, ArenaBytes, 5);
+        ranges.Writer = 0;
+        Assert.Equal(0ul, ranges.PendingSerial(Elsewhere, 64, 1));
+        Assert.Equal(5ul, ranges.PendingSerial(Table, 64, 1));
+
+        // What is taken back over one memory leaves the other as it is.
+        ranges.ForgetApart([Writer], constants: constants);
+        Assert.Equal(0ul, ranges.PendingSerial(Elsewhere, 64, 1));
+        ranges.ForgetApart([Writer], constants: !constants);
+        Assert.Equal(5ul, ranges.PendingSerial(Elsewhere, 64, 1));
+    }
 }
