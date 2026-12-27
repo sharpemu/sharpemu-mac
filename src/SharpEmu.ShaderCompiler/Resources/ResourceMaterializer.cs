@@ -740,6 +740,12 @@ public static partial class ResourceMaterializer
         inputs.UserData = origin.UserData;
         inputs.ShaderBase = origin.ShaderBase;
         inputs.ComputeState = origin.ComputeState;
+        // As MaterializeFast, and before anything here reads the words (and waits for them).
+        if (plan.HeapRecordSources.Count != 0)
+        {
+            RuntimeValueEvaluator.LearnPendingDataOfProgram(plan, inputs);
+        }
+
         var output = TakeOutput();
         try
         {

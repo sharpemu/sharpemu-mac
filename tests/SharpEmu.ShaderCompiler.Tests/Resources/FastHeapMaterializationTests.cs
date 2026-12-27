@@ -199,23 +199,7 @@ public sealed class FastHeapMaterializationTests : IDisposable
     public void PendingDataWord_IsLearnedOnTheFastPath(int evaluationsBefore)
     {
         var hash = 0xFEA5_7000_0000_0000UL + (ulong)evaluationsBefore;
-        // HeapPlan with s40 loaded from the table and only stored: a data word.
-        var program = Program(
-            ScalarLoad(0, 0, 16, 4),
-            MoveScalarRegister(8, 24, 4),
-            MoveScalarRegister(12, 25, 5),
-            MoveScalarRegister(16, 26, 6),
-            MoveScalarRegister(20, 27, 7),
-            ScalarLoad(24, 0, 32, 4, immediateOffset: 16),
-            ScalarLoad(32, 0, 40, immediateOffset: 64),
-            Vop1(40, "VMovB32", 4, Gen5Operand.Scalar(40)),
-            BufferStore(44, 32),
-            ReadFirstLane(52, 106, 7),
-            Sop2(56, "SMulI32", 106, Gen5Operand.Scalar(106), new Gen5Operand(Gen5OperandKind.LiteralConstant, 440)),
-            ScalarBufferLoad(64, 16, destination: 0, count: 8, dynamicOffsetRegister: 106),
-            Image(72, "ImageSample", 0, 24),
-            EndProgram(80));
-        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, hash, 0, 9, bindlessHeap: true, scalarDataOnDevice: false);
+        var plan = HeapAndDataPlan(hash);
         Assert.Single(plan.HeapRecordSources);
         Assert.NotEmpty(plan.DeviceDataSlots);
         Assert.True(ResourceMaterializer.CanMaterializeFast(plan));
@@ -243,5 +227,55 @@ public sealed class FastHeapMaterializationTests : IDisposable
         }
 
         Assert.NotEqual(0, DeviceDataLoads.CountFor(hash));
+    }
+
+    // A kept snapshot whose words moved is rebuilt without another materialization (RevalidateOrRebuildFast): a program whose
+    // heap or buffer moves at every draw takes no other path, so the data word is learned there too.
+    [Fact]
+    public void PendingDataWord_IsLearnedWhereASnapshotIsRebuilt()
+    {
+        const ulong hash = 0xFEA5_7100_0000_0000UL;
+        var plan = HeapAndDataPlan(hash);
+        var pending = false;
+        var inputs = new ResourceRuntimeInputs
+        {
+            UserData = new uint[] { Table, 0, 0, 0, 0, 0, 0, 0, 0 },
+            ReadMemory = _memory.Read,
+            DataWritePending = _ => pending,
+        };
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.MaterializeFast(plan, inputs, ref snapshot, ref specialization, out _));
+        pending = true;
+        for (var draw = 0; draw < 64 && DeviceDataLoads.CountFor(hash) == 0; draw++)
+        {
+            // The address of the buffer the program stores through.
+            TableWords(Table)[4] += 0x100;
+            Assert.Equal(ResourceMaterializer.FastRevalidation.Rebuilt, ResourceMaterializer.RevalidateOrRebuildFast(snapshot, out var rebuilt));
+            snapshot = rebuilt!;
+        }
+
+        Assert.NotEqual(0, DeviceDataLoads.CountFor(hash));
+    }
+
+    // HeapPlan with s40 loaded from the table and only stored: a data word.
+    private static ShaderResourcePlan HeapAndDataPlan(ulong hash)
+    {
+        var program = Program(
+            ScalarLoad(0, 0, 16, 4),
+            MoveScalarRegister(8, 24, 4),
+            MoveScalarRegister(12, 25, 5),
+            MoveScalarRegister(16, 26, 6),
+            MoveScalarRegister(20, 27, 7),
+            ScalarLoad(24, 0, 32, 4, immediateOffset: 16),
+            ScalarLoad(32, 0, 40, immediateOffset: 64),
+            Vop1(40, "VMovB32", 4, Gen5Operand.Scalar(40)),
+            BufferStore(44, 32),
+            ReadFirstLane(52, 106, 7),
+            Sop2(56, "SMulI32", 106, Gen5Operand.Scalar(106), new Gen5Operand(Gen5OperandKind.LiteralConstant, 440)),
+            ScalarBufferLoad(64, 16, destination: 0, count: 8, dynamicOffsetRegister: 106),
+            Image(72, "ImageSample", 0, 24),
+            EndProgram(80));
+        return ShaderResourcePlan.Extract(program, ShaderStage.Compute, hash, 0, 9, bindlessHeap: true, scalarDataOnDevice: false);
     }
 }
