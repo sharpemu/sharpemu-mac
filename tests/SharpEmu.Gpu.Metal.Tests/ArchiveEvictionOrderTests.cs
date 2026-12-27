@@ -15,6 +15,8 @@ public sealed class ArchiveEvictionOrderTests : IDisposable
     // This translator build first opened the archive ten days ago.
     private static readonly DateTime BuildSince = Now.AddDays(-10);
 
+    private static readonly HashSet<string> None = [];
+
     public void Dispose() => _directory.Delete(recursive: true);
 
     // written: days ago; used: days ago, or none when nothing loaded it since.
@@ -74,8 +76,22 @@ public sealed class ArchiveEvictionOrderTests : IDisposable
         files[^1].Delete();
         files[^1].Refresh();
 
-        Assert.Equal(2, MetalBinaryArchive.KeptBytes([.. files, new FileInfo(Path.Combine(_directory.FullName, "never there"))], BuildSince));
-        Assert.Equal(2, MetalBinaryArchive.KeptBytes(files, DateTime.MinValue) - 1);
+        Assert.Equal(2, MetalBinaryArchive.KeptBytes([.. files, new FileInfo(Path.Combine(_directory.FullName, "never there"))], BuildSince, None));
+        Assert.Equal(2, MetalBinaryArchive.KeptBytes(files, DateTime.MinValue, None) - 1);
+    }
+
+    // The precompile adds what it stored this session to what stays; a library of those the game has loaded stays as well.
+    [Fact]
+    public void AGuessOfThisSessionTheGameLoadedIsLeftToWhoeverCountsIt()
+    {
+        FileInfo[] files =
+        [
+            File("compiled here", written: 2),
+            File("stored and loaded", written: 0, used: 0),
+            File("stored", written: 0, guess: true),
+        ];
+        Assert.Equal(2, MetalBinaryArchive.KeptBytes(files, BuildSince, None));
+        Assert.Equal(1, MetalBinaryArchive.KeptBytes(files, BuildSince, new HashSet<string> { "stored and loaded", "stored" }));
     }
 
     // Setting a write time before the creation moves the creation on this file system; the order rests on it staying.

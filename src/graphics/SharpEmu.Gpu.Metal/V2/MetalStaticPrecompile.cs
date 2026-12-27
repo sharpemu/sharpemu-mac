@@ -150,6 +150,9 @@ internal static class MetalStaticPrecompile
     private static int _budget;
     private static int _stored;
     private static long _storedBytes;
+
+    // The libraries _storedBytes counts, which _keptBytes therefore leaves out.
+    private static readonly ConcurrentDictionary<UInt128, byte> _storedKeys = new();
     private static int _present;
     private static int _computesStored;
     private static int _translated;
@@ -529,7 +532,7 @@ internal static class MetalStaticPrecompile
     private static void MeasureKept(MetalBinaryArchive archive)
     {
         Volatile.Write(ref _keptTicks, Stopwatch.GetTimestamp());
-        Interlocked.Exchange(ref _keptBytes, archive.KeptDiskBytes());
+        Interlocked.Exchange(ref _keptBytes, archive.KeptDiskBytes(_storedKeys.Keys));
     }
 
     // Whether another guess has room, in the session's number of them and in the archive.
@@ -729,7 +732,11 @@ internal static class MetalStaticPrecompile
                 if (bytes > 0)
                 {
                     Interlocked.Increment(ref _stored);
-                    Interlocked.Add(ref _storedBytes, bytes);
+                    if (_storedKeys.TryAdd(key, 0))
+                    {
+                        Interlocked.Add(ref _storedBytes, bytes);
+                    }
+
                     if (compute)
                     {
                         Interlocked.Increment(ref _computesStored);

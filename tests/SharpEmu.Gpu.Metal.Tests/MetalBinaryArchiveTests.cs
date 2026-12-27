@@ -917,6 +917,26 @@ public sealed class MetalBinaryArchiveTests(ITestOutputHelper output) : IDisposa
         MetalNative.SendVoid(library, MetalNative.Selector("release"));
     }
 
+    // Loaded, a guess of this session is a file the archive keeps, and whoever stored it has counted it already.
+    [Fact]
+    public void AStoredLibraryTheGameLoadedIsCountedOnce()
+    {
+        if (!RequireDevice()) return;
+        var key = MetalBinaryArchive.LibraryKey(PixelSource, usesPerVertexInputs: false);
+        using var archive = MetalBinaryArchive.Open(_root, Device.Value, "translator-a", Budget);
+        Assert.True(archive.WaitLoaded(TimeSpan.FromSeconds(10)));
+        var bytes = Store(archive, PixelSource, "gen5_ps", Gen5MslStage.Pixel, key);
+        Assert.True(bytes > 0);
+        Assert.Equal(0, archive.KeptDiskBytes([]));
+
+        var library = archive.TryLoadLibrary(key);
+        Assert.NotEqual(0, library);
+        MetalNative.SendVoid(library, MetalNative.Selector("release"));
+        Assert.Equal(1, archive.StoredUsed);
+        Assert.Equal(bytes, archive.KeptDiskBytes([]));
+        Assert.Equal(0, archive.KeptDiskBytes([key]));
+    }
+
     // A library compiled from MSL that no pipeline is made from (a prewarm's, or a module the
     // game creates and never draws) is stored from its source once noted, after the delay a
     // pipeline has to store it first, and the next start loads it instead of compiling it.

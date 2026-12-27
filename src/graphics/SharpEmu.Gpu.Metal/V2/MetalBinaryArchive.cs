@@ -368,13 +368,15 @@ internal sealed partial class MetalBinaryArchive : IDisposable
 
     /// <summary>
     /// What takes disk space and has to stay when the archive makes room: the files this build wrote or used, but for guesses
-    /// (<see cref="StoreLibrary(UInt128, PipelineKind, nint)"/>) nothing has loaded.
+    /// (<see cref="StoreLibrary(UInt128, PipelineKind, nint)"/>) nothing has loaded. Without the library files of
+    /// <paramref name="apart"/>, which the caller counts itself: it stored them, and the game may have loaded some since.
     /// </summary>
-    public long KeptDiskBytes()
+    public long KeptDiskBytes(IEnumerable<UInt128> apart)
     {
         try
         {
-            return KeptBytes(new DirectoryInfo(_directory).EnumerateFiles("*" + Extension, SearchOption.AllDirectories), BuildSince);
+            return KeptBytes(new DirectoryInfo(_directory).EnumerateFiles("*" + Extension, SearchOption.AllDirectories), BuildSince,
+                apart.Select(LibraryName).ToHashSet(StringComparer.Ordinal));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -383,14 +385,14 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         }
     }
 
-    internal static long KeptBytes(IEnumerable<FileInfo> files, DateTime buildSince)
+    internal static long KeptBytes(IEnumerable<FileInfo> files, DateTime buildSince, IReadOnlySet<string> apart)
     {
         var total = 0L;
         foreach (var file in files)
         {
             try
             {
-                total += OfBuild(file, buildSince) && !IsUnusedGuess(file) ? file.Length : 0;
+                total += !apart.Contains(file.Name) && OfBuild(file, buildSince) && !IsUnusedGuess(file) ? file.Length : 0;
             }
             catch (FileNotFoundException)
             {
@@ -956,8 +958,9 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         }
     }
 
-    private string LibraryPath(UInt128 key) =>
-        Path.Combine(_libraries, key.ToString("x32", CultureInfo.InvariantCulture) + Extension);
+    private string LibraryPath(UInt128 key) => Path.Combine(_libraries, LibraryName(key));
+
+    internal static string LibraryName(UInt128 key) => key.ToString("x32", CultureInfo.InvariantCulture) + Extension;
 
     private string SegmentPath(int sequence) =>
         Path.Combine(_directory, $"{SegmentPrefix}{_translatorStamp}-{sequence.ToString("D5", CultureInfo.InvariantCulture)}{Extension}");
