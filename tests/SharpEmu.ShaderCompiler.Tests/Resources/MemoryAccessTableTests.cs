@@ -56,14 +56,14 @@ public sealed class MemoryAccessTableTests
 
     // A large game's programs have 1.3 million accesses, one per dword of a scalar load.
     [Fact]
-    public void AnAccessTakesAtMost80Bytes()
+    public void AnAccessTakesAtMost64Bytes()
     {
         Entry(0);
         var before = GC.GetAllocatedBytesForCurrentThread();
         var entry = Entry(4);
         var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
 
-        Assert.InRange(bytes, 1, 80);
+        Assert.InRange(bytes, 1, 64);
         GC.KeepAlive(entry);
     }
 
@@ -74,6 +74,27 @@ public sealed class MemoryAccessTableTests
         Assert.Throws<OverflowException>(() => new MemoryAccessInfo { DataDwords = 256 });
         Assert.Throws<OverflowException>(() => new MemoryAccessInfo { ComponentIndex = 256 });
         Assert.Throws<OverflowException>(() => new MemoryAccessInfo { DataFormat = 256 });
+    }
+
+    // They share one word.
+    [Fact]
+    public void EachFactOfAnAccessIsItsOwn()
+    {
+        var facts = typeof(MemoryAccessInfo).GetProperties().Where(property => property.SetMethod is not null &&
+            (property.PropertyType == typeof(bool) || property.PropertyType.IsEnum)).ToArray();
+        Assert.Equal(18, facts.Count(property => property.PropertyType == typeof(bool)));
+        foreach (var fact in facts)
+        {
+            object[] values = fact.PropertyType == typeof(bool) ? [true, false] : [.. Enum.GetValues(fact.PropertyType).Cast<object>().Reverse()];
+            var entry = new MemoryAccessInfo { ImageClass = ImageResourceClass.Sampled, AddressSpace = FlatAddressSpace.Shared };
+            var before = facts.ToDictionary(static other => other, other => other.GetValue(entry));
+            foreach (var value in values)
+            {
+                fact.SetValue(entry, value);
+                Assert.Equal(value, fact.GetValue(entry));
+                Assert.All(facts.Where(other => other != fact), other => Assert.Equal(before[other], other.GetValue(entry)));
+            }
+        }
     }
 
     [Fact]

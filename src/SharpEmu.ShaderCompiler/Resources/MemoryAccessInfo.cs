@@ -100,43 +100,82 @@ public sealed class MemoryAccessInfo
     public ImageSampleFlags ImageSampleFlags { get; init; }
     public ImageDimension ImageDimension { get; init; }
     // DIM_CUBE: the access addresses faces, which only a cube descriptor has.
-    public bool ImageCube { get; init; }
-    public ImageResourceClass ImageClass { get; init; }
-    public bool NeedsSampler { get; init; }
-    public bool AddressIsFull { get; init; }
-    public bool DataSigned { get; init; }
-    public bool Typed { get; init; }
-    public bool Formatted { get; init; }
-    public bool ImageHasMip { get; init; }
+    public bool ImageCube { get => Has(Facts.ImageCube); init => Set(Facts.ImageCube, value); }
+    public ImageResourceClass ImageClass { get => (ImageResourceClass)((uint)_facts >> ImageClassShift & 3); init => SetTwoBits(ImageClassShift, (uint)value); }
+    public bool NeedsSampler { get => Has(Facts.NeedsSampler); init => Set(Facts.NeedsSampler, value); }
+    public bool AddressIsFull { get => Has(Facts.AddressIsFull); init => Set(Facts.AddressIsFull, value); }
+    public bool DataSigned { get => Has(Facts.DataSigned); init => Set(Facts.DataSigned, value); }
+    public bool Typed { get => Has(Facts.Typed); init => Set(Facts.Typed, value); }
+    public bool Formatted { get => Has(Facts.Formatted); init => Set(Facts.Formatted, value); }
+    public bool ImageHasMip { get => Has(Facts.ImageHasMip); init => Set(Facts.ImageHasMip, value); }
     // A _PCK load or store: raw texel bits, which need the guest format to pack.
-    public bool ImagePacked { get; init; }
+    public bool ImagePacked { get => Has(Facts.ImagePacked); init => Set(Facts.ImagePacked, value); }
     // IMAGE_LOAD_*_PCK*: the load returns the texel's raw component bits, so the compiled shader needs the descriptor's format.
-    public bool ImageRawLoad { get; init; }
-    public bool ImageR128 { get; init; }
-    public bool Glc { get; init; }
-    public bool Slc { get; init; }
-    public bool IndexEnabled { get; init; }
-    public bool OffsetEnabled { get; init; }
-    public bool PlanningOnly { get; set; }
+    public bool ImageRawLoad { get => Has(Facts.ImageRawLoad); init => Set(Facts.ImageRawLoad, value); }
+    public bool ImageR128 { get => Has(Facts.ImageR128); init => Set(Facts.ImageR128, value); }
+    public bool Glc { get => Has(Facts.Glc); init => Set(Facts.Glc, value); }
+    public bool Slc { get => Has(Facts.Slc); init => Set(Facts.Slc, value); }
+    public bool IndexEnabled { get => Has(Facts.IndexEnabled); init => Set(Facts.IndexEnabled, value); }
+    public bool OffsetEnabled { get => Has(Facts.OffsetEnabled); init => Set(Facts.OffsetEnabled, value); }
+    public bool PlanningOnly { get => Has(Facts.PlanningOnly); set => Set(Facts.PlanningOnly, value); }
     // A FLAT access whose address derives from an LDS/scratch aperture. Set by the
     // device-address planner; such an access is routed per lane like the hardware
     // and has no device-address range of its own.
-    public FlatAddressSpace AddressSpace { get; set; }
+    public FlatAddressSpace AddressSpace { get => (FlatAddressSpace)((uint)_facts >> AddressSpaceShift & 3); set => SetTwoBits(AddressSpaceShift, (uint)value); }
     // A store or atomic through the device-address page table (ResourceTracker.NoteDeviceAddresses).
-    public bool DeviceWrite { get; set; }
+    public bool DeviceWrite { get => Has(Facts.DeviceWrite); set => Set(Facts.DeviceWrite, value); }
     // A FLAT access the device-address planner found never addresses a guest page: its
     // address lies in an aperture, or past the 48 bits a guest address has. It gets no
     // range, and as a store it writes no guest memory.
-    public bool OutsideGuestMemory { get; set; }
+    public bool OutsideGuestMemory { get => Has(Facts.OutsideGuestMemory); set => Set(Facts.OutsideGuestMemory, value); }
     // A scalar buffer load whose descriptor only exists on the device: the shader reads
     // through the descriptor in its registers instead of a host-bound buffer.
-    public bool DeviceDescriptor { get; set; }
+    public bool DeviceDescriptor { get => Has(Facts.DeviceDescriptor); set => Set(Facts.DeviceDescriptor, value); }
 
     // The guest V# behind a buffer access, filled in by the resource tracker.
     // Null until then. Its provenance tells the backend which lowering
     // strategy to pick; the access shape (Typed/Formatted/Access) completes
     // the choice via GuestBufferDescriptor.ChooseStrategy.
     public GuestBufferDescriptor? BufferDescriptor { get; set; }
+
+    // The yes-or-no facts and the two enums of up to four values, in one word for the same reason: a byte each made the object a
+    // quarter larger. The thread that builds the plan is the only one to write them.
+    private Facts _facts;
+    private const int ImageClassShift = 24;
+    private const int AddressSpaceShift = 26;
+
+    [Flags]
+    private enum Facts : uint
+    {
+        ImageCube = 1 << 0,
+        NeedsSampler = 1 << 1,
+        AddressIsFull = 1 << 2,
+        DataSigned = 1 << 3,
+        Typed = 1 << 4,
+        Formatted = 1 << 5,
+        ImageHasMip = 1 << 6,
+        ImagePacked = 1 << 7,
+        ImageRawLoad = 1 << 8,
+        ImageR128 = 1 << 9,
+        Glc = 1 << 10,
+        Slc = 1 << 11,
+        IndexEnabled = 1 << 12,
+        OffsetEnabled = 1 << 13,
+        PlanningOnly = 1 << 14,
+        DeviceWrite = 1 << 15,
+        OutsideGuestMemory = 1 << 16,
+        DeviceDescriptor = 1 << 17,
+    }
+
+    private bool Has(Facts fact) => (_facts & fact) != 0;
+
+    private void Set(Facts fact, bool value) => _facts = value ? _facts | fact : _facts & ~fact;
+
+    private void SetTwoBits(int shift, uint value)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(value, 3u);
+        _facts = (Facts)((uint)_facts & ~(3u << shift) | value << shift);
+    }
 
     public bool IsAddressKind =>
         Kind is MemoryResourceKind.ScalarAddress or MemoryResourceKind.Flat or
