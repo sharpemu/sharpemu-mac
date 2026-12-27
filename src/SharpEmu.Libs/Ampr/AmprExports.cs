@@ -1445,9 +1445,15 @@ public static partial class AmprExports
                             }
 
                             var parked = AprStatistics.Enabled ? Stopwatch.GetTimestamp() : 0;
+                            bool met;
                             using (SubmissionOrder.Park(captured.Ordered, SubmissionOrder.WaitOn(counterCommand)))
-                                WaitForCounter(counterCommand);
+                                met = WaitForCounter(counterCommand);
                             if (parked != 0) AprStatistics.Parked(Stopwatch.GetTimestamp() - parked);
+                            if (!met)
+                            {
+                                executionResult = AprStoppedResult;
+                                return true;
+                            }
                         }
                     }
                     else

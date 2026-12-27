@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Core.Memory;
 using SharpEmu.Core.Cpu;
@@ -1816,6 +1817,48 @@ public sealed class AmprAmmTests
         Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT, read.ExecutionResult);
         Assert.Equal(0UL, amm.Read(reads.Status));
         Assert.False(amm.TryRead(prt, out _));
+    }
+
+    // The same with the first buffer submitted while the kernel queues had no place in the order: the switch may be set
+    // while the game runs, and what its queue is stopped on must be known all the same, or the unmap waits for ever for a
+    // read that is stuck behind it.
+    [AmmFact]
+    public void AnUnmapDoesNotWaitForAReadBehindABufferSubmittedWithoutTheOrder()
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        var before = LiveSwitches.AprMappingOrder.Value;
+        using var reads = new ReadBuffers(amm, asyncReads: true);
+        amm.Give(0x40_0000, auto: true);
+        var prt = AreaStart + 0x7C0_0000;
+        amm.Record(c => c.MapAsPrt(prt, 0x10 * Page));
+        amm.Record(c => c.AllocatePaForPrt(prt, 0x10 * Page, 0, CpuReadWrite));
+        amm.Submit();
+        var file = reads.File("behind.bin", [1, 2, 3, 4, 5, 6, 7, 8]);
+        const byte counter = 120;
+        var mark = (uint)AmprExports.ReadCounter(counter, 1) + 1;
+        reads.ReleaseOnDispose(() => reads.Submit(3, 0x7418, reads.WriteCounter(counter, mark)));
+        try
+        {
+            LiveSwitches.AprMappingOrder.SetNow(0);
+            reads.SubmitToKernel(0, 1, reads.WaitCounter(counter, mark));
+            LiveSwitches.AprMappingOrder.SetNow(1);
+            reads.SubmitToKernel(1, 1, reads.Read(file, prt, 8), reads.Write(reads.Status, 2));
+            amm.Record(c => c.UnmapToPrt(prt, 0x10 * Page));
+            amm.Record(c => c.AllocatePaForPrt(prt, 0x10 * Page, 0, CpuReadWrite));
+            amm.Record(c => c.Counter(counter, mark));
+            var unmap = reads.Track(amm.SubmitRaw(amm.Context));
+
+            Assert.True(unmap.Wait(ReadBuffers.Timeout), "the unmap waited for a read that is stuck behind it");
+            Assert.Equal(0, unmap.ExecutionResult);
+            Assert.True(SpinWait.SpinUntil(() => amm.Read(reads.Status) == 2, ReadBuffers.Timeout), "the read never ran");
+            Assert.Equal(0x0807060504030201UL, amm.Read(prt));
+        }
+        finally
+        {
+            LiveSwitches.AprMappingOrder.SetNow(before);
+        }
     }
 
     // An unmap that waits on a counter which the read of its pages writes, submitted before the read: the read does not

@@ -240,12 +240,12 @@ public static partial class AmprExports
                 var level = (int)Math.Min(priority, AprPriorityCount - 1);
                 worker = session.Workers[level];
                 // In the same order as the mapping engine's buffers (SubmissionOrder): a read waits its turn here for seconds
-                // behind a slow disk, and a change that takes its pages meanwhile must not pass it.
-                if (LiveSwitches.AprMappingOrder.Value != 0)
-                {
-                    worker.Order ??= SubmissionOrder.Register($"SharpEmu apr p{level}");
-                    captured!.Ordered = SubmissionOrder.Admit(ctx.Memory, captured, worker.Order, resultAddress);
-                }
+                // behind a slow disk, and a change that takes its pages meanwhile must not pass it. A buffer submitted with the
+                // switch off is admitted too, without its reads: one behind it, submitted with the switch on, must not hold a
+                // change its own queue is stopped on.
+                worker.Order ??= SubmissionOrder.Register($"SharpEmu apr p{level}");
+                captured!.Ordered = SubmissionOrder.Admit(
+                    ctx.Memory, captured, worker.Order, resultAddress, waits: LiveSwitches.AprMappingOrder.Value != 0);
 
                 worker.Pending.Enqueue(submission);
                 submission.LastRead = worker.ReadAhead.Queue(submission.Captured);

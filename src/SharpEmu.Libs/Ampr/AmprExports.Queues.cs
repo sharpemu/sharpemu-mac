@@ -401,7 +401,7 @@ public static partial class AmprExports
     private readonly record struct ParkedWait(ICpuMemory? Memory, WaitAddressCommand? Address, CounterCommand? Counter);
 
     private sealed class OrderedWork(
-        object space, long sequence, QueueOrder queue, OrderedRange[] ranges, OrderedWrite[] writes, ulong low, ulong high)
+        object space, long sequence, QueueOrder queue, OrderedRange[] ranges, OrderedWrite[] writes, ulong low, ulong high, bool waits)
     {
         public object Space { get; } = space;
         public long Sequence { get; } = sequence;
@@ -413,6 +413,8 @@ public static partial class AmprExports
         public int NextRecord;
         public ulong Low { get; } = low;
         public ulong High { get; } = high;
+        // Whether its commands wait for earlier work. One that does not still shows what its queue is stopped on.
+        public bool Waits { get; } = waits;
     }
 
     // A queue's state in the submission order, kept under its lock: its unfinished buffers that write, and what its
@@ -490,7 +492,10 @@ public static partial class AmprExports
         }
 
         // completionResult: where the submission writes its result when the buffer ends, after its last record.
-        public static OrderedWork Admit(ICpuMemory space, CapturedCommands commands, QueueOrder queue, ulong completionResult)
+        // With waits false the buffer neither waits nor is waited for: only its writes and its queue's waits are known, which
+        // decide whether a buffer behind it in the queue can finish.
+        public static OrderedWork Admit(
+            ICpuMemory space, CapturedCommands commands, QueueOrder queue, ulong completionResult, bool waits = true)
         {
             var ranges = new List<OrderedRange>(commands.ReadCommands.Length + commands.AmmCommands.Length);
             var writes = new List<OrderedWrite>(commands.WriteAddressCommands.Length + commands.CounterCommands.Length);
@@ -524,6 +529,7 @@ public static partial class AmprExports
             if (completionResult != 0)
                 writes.Add(new(ResultRecord, completionResult, 0, null, true));
 
+            if (!waits) ranges.Clear();
             space = Inner(space);
             var low = ulong.MaxValue;
             ulong high = 0;
@@ -535,7 +541,7 @@ public static partial class AmprExports
 
             lock (_gate)
             {
-                var work = new OrderedWork(space, ++_sequence, queue, ranges.ToArray(), writes.ToArray(), low, high);
+                var work = new OrderedWork(space, ++_sequence, queue, ranges.ToArray(), writes.ToArray(), low, high, waits);
                 if (ranges.Count != 0)
                     _pending.Add(work);
                 if (writes.Count != 0)
@@ -558,13 +564,13 @@ public static partial class AmprExports
         // command waits does not hold it.
         public static bool IsClear(OrderedWork? work, int record, ulong address, ulong size, bool unmap, bool waive)
         {
-            if (work is null || size == 0) return true;
+            if (work is not { Waits: true } || size == 0) return true;
             lock (_gate) return HoldOf(work, record, address, End(address, size), unmap, waive) == Hold.None;
         }
 
         public static void WaitUntilClear(OrderedWork? work, int record, ulong address, ulong size, bool unmap)
         {
-            if (work is null || size == 0) return;
+            if (work is not { Waits: true } || size == 0) return;
             var end = End(address, size);
             lock (_gate)
             {

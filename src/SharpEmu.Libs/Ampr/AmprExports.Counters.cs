@@ -266,13 +266,17 @@ public static partial class AmprExports
         return IsWaitConditionSatisfied(current, reference, command.Operation);
     }
 
-    private static void WaitForCounter(CounterCommand command)
+    // False when the session ends first: its thread is joined, so a counter nobody writes any more must not keep it.
+    private static bool WaitForCounter(CounterCommand command)
     {
         var spinWait = new SpinWait();
         while (!IsCounterWaitMet(command))
         {
+            if (AprExecutionStopping) return false;
             spinWait.SpinOnce();
         }
+
+        return true;
     }
 
     // The bytes of the counter slots a field takes.

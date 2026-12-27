@@ -119,6 +119,32 @@ public sealed class AprSessionLifetimeTests
         }
     }
 
+    // A counter nobody writes any more must not keep the stopped session's thread, which Dispose joins.
+    [Fact]
+    public void StopCancelsAnUnsatisfiedCounterWait()
+    {
+        const byte counter = 121;
+        var memory = new ObservedMemory();
+        var ctx = new CpuContext(memory, Generation.Gen5);
+        using var session = AmprExports.BeginRuntimeSession(memory);
+        var buffer = BuildBuffer(ctx, 0x100);
+        AppendWrite(ctx, buffer, Done, 1);
+        ctx[CpuRegister.Rsp] = Base + 0x700;
+        ctx[CpuRegister.Rdi] = buffer;
+        ctx[CpuRegister.Rsi] = counter;
+        ctx[CpuRegister.Rdx] = 1;
+        ctx[CpuRegister.Rcx] = (uint)AmprExports.ReadCounter(counter, 1) + 1;
+        ctx[CpuRegister.R8] = 0;
+        ctx[CpuRegister.R9] = 0;
+        Assert.Equal(0, AmprExports.CommandBufferWaitOnCounter0400(ctx));
+        AppendWrite(ctx, buffer, Done, 2);
+        Assert.Equal(0, Submit(ctx, buffer));
+        Assert.True(SpinWait.SpinUntil(() => Read(ctx, Done) == 1, TimeSpan.FromSeconds(5)));
+
+        Assert.True(Task.Run(session.Dispose).Wait(TimeSpan.FromSeconds(5)), "the stopped session waited for the counter");
+        Assert.Equal(1UL, Read(ctx, Done));
+    }
+
     // The reads a stopped session never ran must not hold a later mapping change of their pages, nor its queues stay known.
     [Fact]
     public void StopTakesTheReadsItNeverRanOutOfTheMappingOrder()
