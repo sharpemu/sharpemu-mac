@@ -188,7 +188,8 @@ public static partial class AmprExports
     // for) and how much of that it was parked on a wait, and its reads with their bytes, their time, and the part of it the
     // file took (the rest is the write to guest memory). Then the buffers that ended at a failed command, the reads held for
     // an earlier mapping change of their pages, and the mapping changes held for an earlier read of the pages they take
-    // (SubmissionOrder), with the time they were held.
+    // (SubmissionOrder), with the time they were held. The totals at the end count since the start what warnings that stop
+    // after a while report: ampr.header_changed and ampr.unknown_records.
     private static class AprStatistics
     {
         public static readonly bool Enabled = Environment.GetEnvironmentVariable("SHARPEMU_APR_STATS") == "1";
@@ -308,6 +309,9 @@ public static partial class AmprExports
             text.Append(CultureInfo.InvariantCulture,
                 $" failed={_failed} reads_held={_readsHeld} read_held_ms={Ms(_readHeldTicks):F0}" +
                 $" changes_held={_changesHeld} change_held_ms={Ms(_changeHeldTicks):F0}");
+            var (changed, unknown) = AmprWarningTotals;
+            text.Append(CultureInfo.InvariantCulture,
+                $" header_changed_total={changed} unknown_records_total={unknown}");
             _failed = _readsHeld = _readHeldTicks = _changesHeld = _changeHeldTicks = 0;
             _windowStart = now;
             return text.ToString();

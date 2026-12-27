@@ -246,7 +246,8 @@ public static partial class AmprExports
     public static int AmmSubmitCommandBuffer(CpuContext ctx) =>
         SetAmmResult(ctx, SubmitAmmBuffer(ctx, out _));
 
-    // The entry takes the buffer the commands were written to, the bytes written and the priority.
+    // The entry takes the buffer the commands were written to, the bytes written (a title passes what
+    // sceAmprCommandBufferGetCurrentOffset gives it) and the priority.
     private static int SubmitAmmBuffer(CpuContext ctx, out AmprSubmission? submission)
     {
         submission = null;
@@ -263,7 +264,8 @@ public static partial class AmprExports
             AmprEngine.Amm,
             priority,
             (_, executionResult, errorOffset) => ReportAmmFailure(commandBuffer, executionResult, errorOffset),
-            out submission);
+            out submission,
+            recordBytes: unchecked((uint)ctx[CpuRegister.Rsi]));
         if (result != (int)OrbisGen2Result.ORBIS_GEN2_OK)
         {
             return result;
@@ -397,7 +399,7 @@ public static partial class AmprExports
         lock (state)
         {
             command.RecordOffset = state.WriteOffset;
-            if (!AppendCommandBufferRecord(ctx, commandBuffer, record))
+            if (AppendRecordLocked(ctx, commandBuffer, state, record) != OrbisGen2Result.ORBIS_GEN2_OK)
                 return RefuseAmmCommand(ctx, command, KernelEbusy);
             state.AmmCommands.Add(command);
         }

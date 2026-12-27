@@ -38,11 +38,12 @@ public static partial class AmprExports
         uint priority,
         Action<CpuContext, int, uint>? onQueuedCompletion,
         out AmprSubmission? submission,
-        ulong completionResult = 0)
+        ulong completionResult = 0,
+        ulong? recordBytes = null)
     {
         submission = null;
         var started = _traceAmpr ? Stopwatch.GetTimestamp() : 0;
-        var status = TryCaptureCommands(ctx, commandBuffer, out var captured);
+        var status = TryCaptureCommands(ctx, commandBuffer, out var captured, recordBytes);
         if (status != (int)OrbisGen2Result.ORBIS_GEN2_OK)
         {
             return status;
@@ -887,6 +888,10 @@ public static partial class AmprExports
     }
 
     internal static (int Pending, int Queues) SubmissionOrderCountsForTests => SubmissionOrder.Counts;
+
+    // How often what the capped warnings of these names report has happened, since the start.
+    internal static (long HeaderChanged, long UnknownRecords) AmprWarningTotals =>
+        (Interlocked.Read(ref _headerChanges), Interlocked.Read(ref _unknownRecords));
 
     // The record of the result a submission writes when its buffer ends: after every command.
     private const int ResultRecord = int.MaxValue;

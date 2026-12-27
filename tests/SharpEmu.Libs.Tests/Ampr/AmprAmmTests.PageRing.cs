@@ -23,12 +23,12 @@ public sealed partial class AmprAmmTests
 {
     // SHARPEMU_TEST_STRESS_SECONDS=<n> runs each seed longer.
     [AmmTheory]
-    [InlineData(1, false)]
-    [InlineData(2, false)]
-    [InlineData(3, true)]
-    [InlineData(4, true)]
-    [InlineData(5, true)]
-    public void ABlockStaysMappedFromItsCommitToItsRelease(int seed, bool gpuSideElsewhere)
+    [InlineData(1, false, true)]
+    [InlineData(2, false, false)]
+    [InlineData(3, true, true)]
+    [InlineData(4, true, true)]
+    [InlineData(5, true, false)]
+    public void ABlockStaysMappedFromItsCommitToItsRelease(int seed, bool gpuSideElsewhere, bool resetsWithACall)
     {
         if (gpuSideElsewhere && Environment.SystemPageSize != 4096)
         {
@@ -49,7 +49,7 @@ public sealed partial class AmprAmmTests
 
         try
         {
-            var heap = new PagedHeap(amm, reads, seed);
+            var heap = new PagedHeap(amm, reads, seed, resetsWithACall);
             var seconds = double.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_TEST_STRESS_SECONDS"), out var asked) ? asked : 1.5;
             heap.Run(owners: 4, TimeSpan.FromSeconds(seconds));
             Assert.True(heap.Failure is null, $"seed {seed} after {heap.Blocks} blocks, {heap.Batches} batches: {heap.Failure}{Environment.NewLine}{amm.Errors}");
@@ -135,13 +135,13 @@ public sealed partial class AmprAmmTests
         private int _threads;
         private volatile string? _failure;
 
-        public PagedHeap(AmmHarness amm, ReadBuffers reads, int seed)
+        public PagedHeap(AmmHarness amm, ReadBuffers reads, int seed, bool resetsWithACall)
         {
             (_amm, _reads, _seed) = (amm, reads, seed);
             new System.Random(seed).NextBytes(_contents);
             _file = reads.File("streamed.bin", _contents);
             _memory = amm.Allocate(0x4_0000);
-            _ring = [.. Enumerable.Range(0, Slots).Select(i => new Slot(_memory + 0x4000UL * (ulong)i, (byte)(100 + 2 * i)))];
+            _ring = [.. Enumerable.Range(0, Slots).Select(i => new Slot(_memory + 0x4000UL * (ulong)i, (byte)(100 + 2 * i), resetsWithACall))];
             amm.Give(BackedPages * HeapPage, auto: true);
             amm.Record(c => c.MapAsPrt(Heap, HeapPages * HeapPage));
             amm.Submit();
@@ -154,7 +154,8 @@ public sealed partial class AmprAmmTests
         public long Batches => _sequence;
 
         // One batch of the ring: its two buffers, the status its APR buffer writes, and its two counters.
-        private sealed class Slot(ulong memory, byte counter)
+        // A batch that is used again is emptied with the reset call, or by the title in the two headers.
+        private sealed class Slot(ulong memory, byte counter, bool resetsWithACall)
         {
             private uint _mapped = (uint)AmprExports.ReadCounter(counter, 1);
             private uint _read = (uint)AmprExports.ReadCounter((byte)(counter + 1), 1);
@@ -203,8 +204,12 @@ public sealed partial class AmprAmmTests
 
             public void Reset(CpuContext context)
             {
-                Call(context, AmprExports.CommandBufferReset, Amm);
-                Call(context, AmprExports.CommandBufferReset, Apr);
+                foreach (var header in (ulong[])[Amm, Apr])
+                {
+                    if (resetsWithACall) Call(context, AmprExports.CommandBufferReset, header);
+                    else Assert.True(context.TryWriteUInt64(header + 4, 0));
+                }
+
                 Assert.True(context.TryWriteUInt64(Status, 0));
                 (InFlight, Commands) = (false, 0);
             }
