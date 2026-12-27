@@ -539,6 +539,8 @@ internal static class MetalStaticPrecompile
     // onlyIdle: works while the game renders next to nothing, and only on what the game created.
     private static void Work(StaticShaderPlanner planner, MetalBinaryArchive archive, nint device, IGuestGpuBackend compiler, bool hold, bool onlyIdle)
     {
+        using var background = MetalCompilerService.Background();
+
         // The first frame's programs go first: the guest waits for those.
         while (!hold && !_stopping && MetalShaderPrewarm.Gate.IsHolding)
         {
@@ -685,6 +687,12 @@ internal static class MetalStaticPrecompile
         {
             Interlocked.Increment(ref _translated);
             var key = MetalBinaryArchive.LibraryKey(shader.Source, shader.UsesPerVertexInputs);
+            if (archive.CrashesCompiler(key))
+            {
+                NoteCompute(compute, job, "crashes_compiler");
+                continue;
+            }
+
             var present = archive.HasLibrary(key);
             if (present || !_inFlight.TryAdd(key, 0))
             {
@@ -701,7 +709,7 @@ internal static class MetalStaticPrecompile
             try
             {
                 // Waits while the game compiles, and holds a prewarm slot meanwhile.
-                using var slot = MetalCompileScheduler.Shared.EnterPrewarm(static () => _stopping);
+                using var slot = MetalCompileScheduler.Shared.EnterGuess(shader.Source.Length, static () => _stopping);
                 if (!slot.Entered)
                 {
                     return false;

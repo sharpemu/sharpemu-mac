@@ -1346,6 +1346,8 @@ internal static class MetalShaderPrewarm
             return false;
         }
 
+        using var background = MetalCompilerService.Background();
+
         // The game created this module while the prewarm waited: its own compile fills
         // the cache, and a second one beside it would only compete with it.
         if (_runtimeComputeIdentities?.ContainsKey(identity) == true)

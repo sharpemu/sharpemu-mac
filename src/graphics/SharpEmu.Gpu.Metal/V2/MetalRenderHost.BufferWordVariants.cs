@@ -772,6 +772,7 @@ internal sealed partial class MetalRenderHost
         nint pixelFunction = 0;
         var tally = TallyOf(entry);
         var build = new BufferWordBuild(this, tally);
+        using var background = MetalCompilerService.Background();
         long started = 0;
         try
         {

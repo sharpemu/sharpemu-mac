@@ -52,6 +52,27 @@ public sealed class MetalCompileSchedulerTests
     }
 
     [Fact]
+    public void AVeryLargeGuessIsCompiledBesideNoOtherSuchGuess()
+    {
+        var scheduler = new MetalCompileScheduler(4, TimeSpan.Zero, Forever);
+        var first = scheduler.EnterGuess(MetalCompileScheduler.HeavySourceLength, static () => false);
+        var second = Task.Run(() => scheduler.EnterGuess(MetalCompileScheduler.HeavySourceLength, static () => false));
+        Assert.False(second.Wait(Held));
+
+        // The usual ones, and what is no guess, go on beside it.
+        using (scheduler.EnterGuess(MetalCompileScheduler.HeavySourceLength - 1, static () => false))
+        using (scheduler.EnterPrewarm(static () => false))
+        {
+            Assert.Equal(3, scheduler.PrewarmInFlight);
+        }
+
+        first.Dispose();
+        Assert.True(second.Wait(Released));
+        second.Result.Dispose();
+        Assert.Equal(0, scheduler.PrewarmInFlight);
+    }
+
+    [Fact]
     public void ARuntimeScopeCountsAsPendingUntilItIsDisposed()
     {
         var scheduler = new MetalCompileScheduler(4, TimeSpan.Zero, Forever);

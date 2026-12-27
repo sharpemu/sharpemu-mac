@@ -377,6 +377,8 @@ internal static class MetalLibraryPrewarm
             return;
         }
 
+        using var background = MetalCompilerService.Background();
+
         var started = Stopwatch.GetTimestamp();
         try
         {

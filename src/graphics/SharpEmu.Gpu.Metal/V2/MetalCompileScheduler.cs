@@ -37,6 +37,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// slots, so the static precompile, which can hold every prewarm slot for many minutes, does
 /// not starve them, and they take none of its slots either. A variant that loads from the
 /// title's archive enters no lane at all.
+///
+/// A guess of a very large source (<see cref="HeavySourceLength"/>) has the driver to itself among the guesses: the
+/// driver takes seconds and gigabytes for one, and six of them side by side, on the threads a loading screen lends the
+/// static precompile, slow down whatever the game asks for next.
 /// </summary>
 internal sealed class MetalCompileScheduler
 {
@@ -49,6 +53,7 @@ internal sealed class MetalCompileScheduler
     private int _prewarmInFlight;
     private readonly int _variantSlots;
     private int _variantInFlight;
+    private int _heavyInFlight;
     private int _waiters;
     private long _heldTicks;
     private long _trickled;
@@ -86,6 +91,10 @@ internal sealed class MetalCompileScheduler
     /// they shared the prewarm's slots.
     /// </summary>
     public const int DefaultVariantSlots = 2;
+
+    /// <summary>MSL characters from which a guess is compiled beside no other such guess: an open-world title's largest
+    /// compute programs translate to 3.5 to 4.5 million, its usual ones to a tenth of this.</summary>
+    public const int HeavySourceLength = 1_000_000;
 
     public TimeSpan StarvationLimit { get; }
 
@@ -145,15 +154,22 @@ internal sealed class MetalCompileScheduler
     /// slot until the returned scope is disposed. A default scope when <paramref name="stopping"/>
     /// turned true while waiting; the caller then compiles nothing.
     /// </summary>
-    public PrewarmScope EnterPrewarm(Func<bool> stopping) => Enter(stopping, variant: false);
+    public PrewarmScope EnterPrewarm(Func<bool> stopping) => Enter(stopping, variant: false, heavy: false);
+
+    /// <summary>
+    /// As <see cref="EnterPrewarm(Func{bool})"/>, for a guess of <paramref name="sourceLength"/> MSL characters, which also
+    /// waits for the other one of <see cref="HeavySourceLength"/> or more, if it is one.
+    /// </summary>
+    public PrewarmScope EnterGuess(int sourceLength, Func<bool> stopping) =>
+        Enter(stopping, variant: false, heavy: sourceLength >= HeavySourceLength);
 
     /// <summary>
     /// As <see cref="EnterPrewarm"/>, a slot of the buffer-word variants' own lane: the same
     /// wait for the game's compiles, but none for the prewarm's.
     /// </summary>
-    public PrewarmScope EnterVariant(Func<bool> stopping) => Enter(stopping, variant: true);
+    public PrewarmScope EnterVariant(Func<bool> stopping) => Enter(stopping, variant: true, heavy: false);
 
-    private PrewarmScope Enter(Func<bool> stopping, bool variant)
+    private PrewarmScope Enter(Func<bool> stopping, bool variant, bool heavy)
     {
         var started = Stopwatch.GetTimestamp();
         var waited = false;
@@ -176,12 +192,13 @@ internal sealed class MetalCompileScheduler
                                 now - Volatile.Read(ref _lastRuntimeDoneTicks) >= _quietTicks;
                     var workerWaits = Volatile.Read(ref _workerWaits) != 0 ||
                                       now - Volatile.Read(ref _lastWorkerWaitTicks) < _quietTicks;
-                    if (quiet && !workerWaits && inFlight < slots)
+                    var apart = !heavy || _heavyInFlight == 0;
+                    if (quiet && !workerWaits && inFlight < slots && apart)
                     {
                         break;
                     }
 
-                    if (!quiet && !workerWaits && inFlight == 0 && now - started >= _starvationTicks)
+                    if (!quiet && !workerWaits && inFlight == 0 && apart && now - started >= _starvationTicks)
                     {
                         Interlocked.Increment(ref _trickled);
                         break;
@@ -200,6 +217,7 @@ internal sealed class MetalCompileScheduler
                 else
                 {
                     _prewarmInFlight++;
+                    _heavyInFlight += heavy ? 1 : 0;
                 }
             }
             finally
@@ -213,10 +231,10 @@ internal sealed class MetalCompileScheduler
             Interlocked.Add(ref _heldTicks, Stopwatch.GetTimestamp() - started);
         }
 
-        return new PrewarmScope(this, variant);
+        return new PrewarmScope(this, variant, heavy);
     }
 
-    private void PrewarmDone(bool variant)
+    private void PrewarmDone(bool variant, bool heavy)
     {
         lock (_sync)
         {
@@ -227,6 +245,7 @@ internal sealed class MetalCompileScheduler
             else
             {
                 _prewarmInFlight--;
+                _heavyInFlight -= heavy ? 1 : 0;
             }
 
             Monitor.PulseAll(_sync);
@@ -247,12 +266,12 @@ internal sealed class MetalCompileScheduler
         public void Dispose() => scheduler?.RuntimeDone();
     }
 
-    public readonly struct PrewarmScope(MetalCompileScheduler? scheduler, bool variant = false) : IDisposable
+    public readonly struct PrewarmScope(MetalCompileScheduler? scheduler, bool variant = false, bool heavy = false) : IDisposable
     {
         /// <summary>False when the prewarm stopped while waiting: nothing may be compiled.</summary>
         public bool Entered => scheduler is not null;
 
-        public void Dispose() => scheduler?.PrewarmDone(variant);
+        public void Dispose() => scheduler?.PrewarmDone(variant, heavy);
     }
 
     [ThreadStatic]

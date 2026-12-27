@@ -172,6 +172,12 @@ internal static class MetalUnstoredLibraries
             return false;
         }
 
+        if (entry.Archive.CrashesCompiler(key))
+        {
+            Interlocked.Increment(ref _notStorable);
+            return false;
+        }
+
         var entryPoint = EntryPointOf(entry.Source);
         if (entryPoint is null)
         {
@@ -181,8 +187,9 @@ internal static class MetalUnstoredLibraries
 
         try
         {
+            using var background = MetalCompilerService.Background();
             // Waits while the game compiles, as the static precompile does.
-            using var slot = MetalCompileScheduler.Shared.EnterPrewarm(static () => _stopping);
+            using var slot = MetalCompileScheduler.Shared.EnterGuess(entry.Source.Length, static () => _stopping);
             if (!slot.Entered)
             {
                 return false;

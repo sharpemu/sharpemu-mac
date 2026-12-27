@@ -163,6 +163,57 @@ public sealed class MetalBinaryArchiveUnpackableTests(ITestOutputHelper output) 
         Assert.Equal(MixedSet.Length - 1, LoadFromArchive(MixedSet));
     }
 
+    // Archiving it takes the compiler service, and every compile beside it, down: it is tried in one start, not in each.
+    [Fact]
+    public void APipelineTheCompilerCrashesOnIsNotArchivedByALaterStart()
+    {
+        if (!RequireDevice()) return;
+        var library = Compile(Source);
+        foreach (var known in (ReadOnlySpan<int>)[0, 1])
+        {
+            nint crashing = 0;
+            var tried = 0;
+            using var writing = MetalBinaryArchive.Open(_root, Device.Value, $"{Translator}-{known}", Budget);
+            writing.CrashesCompilerForTest = descriptor =>
+            {
+                crashing = crashing == 0 ? descriptor : crashing;
+                tried += descriptor == crashing ? 1 : 0;
+                return known == 0 && descriptor == crashing;
+            };
+            Assert.True(writing.WaitLoaded(TimeSpan.FromSeconds(10)));
+            Note(writing, library, MixedSet);
+            Assert.True(writing.Flush(wait: true, Timeout.InfiniteTimeSpan));
+            Assert.Equal(MixedSet.Length - 1, writing.Counters.PipelinesAdded);
+            Assert.Equal(known, writing.CapturesKnownToCrash);
+            if (known == 0)
+            {
+                // Once for the segment; not again for its libraries.
+                Assert.Equal(1, tried);
+            }
+        }
+
+        Release(library);
+        Assert.Single(System.IO.Directory.GetFiles(_root, MetalCrashingPipelines.FileName, SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public void ALibraryTheCompilerCrashesOnIsKnownToALaterStart()
+    {
+        var directory = System.IO.Directory.CreateDirectory(_root).FullName;
+        var crashing = new MetalCrashingPipelines(directory);
+        Assert.False(crashing.Contains(VertexKey));
+        crashing.Add(VertexKey, "Compute library\nof two lines");
+        crashing.Add(VertexKey, "again");
+        crashing.Add(default, "no key");
+        Assert.True(crashing.Contains(VertexKey));
+
+        var later = new MetalCrashingPipelines(directory);
+        Assert.Equal(1, later.Count);
+        Assert.True(later.Contains(VertexKey));
+        Assert.False(later.Contains(PixelKey));
+        Assert.Single(File.ReadAllLines(Path.Combine(directory, MetalCrashingPipelines.FileName)));
+    }
+
     // A write nothing of which is saved leaves the segment's earlier file in place: the
     // pipelines of the first flush still load at the next start, the second flush's are lost.
     [Fact]

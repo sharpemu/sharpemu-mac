@@ -14,43 +14,40 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// again at the same moment, and both became empty kernels for the session although each compiles on its own.
 ///
 /// So a compile that failed this way is tried again alone: with no other compile of a translated program under way. The
-/// innocent ones then succeed, and the one to blame fails by itself. Compiles hold <see cref="Together"/> around the
-/// Metal call and nothing else: no lock may be taken inside either scope, because a thread that waits for one may hold it.
+/// innocent ones then succeed, and the one to blame fails by itself. The gate is held around the
+/// Metal call and nothing else: no lock may be taken inside it, because a thread that waits for the gate may hold that lock.
+///
+/// A compile nothing waits for (<see cref="Background"/>: the prewarm, guesses, the archive's writer) stands behind the
+/// others in this. One archived pipeline that crashes the service took seven compiles down in a loading screen, among them
+/// a compute pipeline the GPU worker waited for: the seven were made again one after another, 4 MB guesses first, and the
+/// game stood still for 51 seconds.
 /// </summary>
 internal static class MetalCompilerService
 {
     // Pauses before the attempts made alone. The second is for a service killed under memory pressure.
     private static readonly int[] AloneDelaysMs = [250, 3000];
 
-    private static readonly ReaderWriterLockSlim Gate = new(LockRecursionPolicy.NoRecursion);
+    // Attempts of a background compile that do not count, because a compile of the game's ran beside them.
+    private const int MaxDisturbedAttempts = 3;
 
-    internal readonly ref struct Scope(bool alone)
+    private static readonly MetalCompileGate Gate = new();
+
+    [ThreadStatic]
+    private static int t_background;
+
+    /// <summary>Whether this thread's compiles are ones nothing waits for.</summary>
+    internal static bool InBackground => t_background != 0;
+
+    internal readonly ref struct BackgroundScope
     {
-        public void Dispose()
-        {
-            if (alone)
-            {
-                Gate.ExitWriteLock();
-            }
-            else
-            {
-                Gate.ExitReadLock();
-            }
-        }
+        public void Dispose() => t_background--;
     }
 
-    /// <summary>Held around one Metal compile call, beside any number of others.</summary>
-    internal static Scope Together()
+    /// <summary>The compiles this thread makes until the scope ends are ones nothing waits for.</summary>
+    internal static BackgroundScope Background()
     {
-        Gate.EnterReadLock();
-        return new Scope(alone: false);
-    }
-
-    /// <summary>Held around one Metal compile call with no other under way.</summary>
-    internal static Scope Alone()
-    {
-        Gate.EnterWriteLock();
-        return new Scope(alone: true);
+        t_background++;
+        return default;
     }
 
     /// <summary>One Metal compile: the object it made, or 0 with the NSError.</summary>
@@ -60,22 +57,36 @@ internal static class MetalCompilerService
     /// Runs <paramref name="compile"/> beside the others, and again alone while the compiler service keeps going away.
     /// 0 with <paramref name="error"/> when it failed, for that reason or another.
     /// </summary>
-    internal static nint Run(Compile compile, string what, ref nint error) =>
-        Run(compile, what, static error => MetalNative.DescribeError(error), AloneDelaysMs, ref error);
+    internal static nint Run(Compile compile, string what, ref nint error) => Run(compile, what, ref error, out _);
 
-    /// <summary>As above, with how an error is described and the pauses given.</summary>
-    internal static nint Run(Compile compile, string what, Func<nint, string> describe, ReadOnlySpan<int> aloneDelaysMs, ref nint error)
+    /// <summary>As above; <paramref name="crashes"/> when the service went away on it each time, with nothing beside it.</summary>
+    internal static nint Run(Compile compile, string what, ref nint error, out bool crashes) =>
+        Run(Gate, compile, what, static error => MetalNative.DescribeError(error), AloneDelaysMs, ref error, out crashes);
+
+    /// <summary>As above, with the gate, how an error is described and the pauses given.</summary>
+    internal static nint Run(
+        MetalCompileGate gate, Compile compile, string what, Func<nint, string> describe, ReadOnlySpan<int> aloneDelaysMs,
+        ref nint error, out bool crashes)
     {
+        crashes = false;
+        var background = InBackground;
         nint made;
-        using (Together())
+        gate.EnterBeside(background);
+        try
         {
             made = compile(ref error);
         }
+        finally
+        {
+            gate.Exit(alone: false, background);
+        }
 
+        var disturbed = 0;
         for (var attempt = 0; made == 0 && error != 0 && IsFailure(describe(error)); attempt++)
         {
             if (attempt == aloneDelaysMs.Length)
             {
+                crashes = true;
                 Console.Error.WriteLine($"[METAL-V2][WARN] The Metal compiler service keeps going away while it builds {what} with nothing beside it.");
                 break;
             }
@@ -83,16 +94,28 @@ internal static class MetalCompilerService
             Console.Error.WriteLine(
                 $"[METAL-V2][WARN] The Metal compiler service went away while building {what}; trying again alone in " +
                 $"{aloneDelaysMs[attempt]} ms (attempt {attempt + 2} of {aloneDelaysMs.Length + 1}).");
+            gate.AskAlone(background);
             Thread.Sleep(aloneDelaysMs[attempt]);
             error = 0;
-            using (Alone())
+            var joined = false;
+            gate.EnterAlone(background);
+            try
             {
                 made = compile(ref error);
+            }
+            finally
+            {
+                joined = gate.Exit(alone: true, background);
             }
 
             if (made != 0)
             {
                 Console.Error.WriteLine($"[METAL-V2][INFO] {what} built alone, after the compiler service came back.");
+            }
+            else if (joined && disturbed++ < MaxDisturbedAttempts)
+            {
+                // A compile of the game's started beside this one, and either may be the one to blame.
+                attempt--;
             }
         }
 

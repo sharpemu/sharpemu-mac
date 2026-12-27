@@ -180,6 +180,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     private readonly TimeSpan _maxUnused;
     private readonly ConcurrentDictionary<UInt128, byte> _known = new();
     private readonly ConcurrentDictionary<UInt128, byte> _pending = new();
+    private MetalCrashingPipelines _crashing = null!;
     private readonly BlockingCollection<Job> _jobs = new(MaxQueuedJobs);
     private readonly MetalCompileThread _writer;
     private readonly ManualResetEventSlim _loaded = new(false);
@@ -465,6 +466,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     {
         var archive = new MetalBinaryArchive(device, root, translatorStamp, budget, maxUnused ?? MaxUnusedAge);
         archive.Prepare();
+        archive._crashing = new MetalCrashingPipelines(archive._directory);
         archive._writer.Start();
         return archive;
     }
@@ -701,6 +703,9 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     /// <summary>Whether the library file of <paramref name="key"/> is on disk (or being written).</summary>
     public bool HasLibrary(UInt128 key) => key != default && (_known.ContainsKey(key) || _pending.ContainsKey(key));
 
+    /// <summary>Whether storing the library of <paramref name="key"/> takes the Metal compiler service down.</summary>
+    public bool CrashesCompiler(UInt128 key) => _crashing.Contains(key);
+
     /// <summary>Whether the library file of <paramref name="key"/> is written (a compute's holds its pipeline's binary too).</summary>
     public bool IsStored(UInt128 key) => key != default && _known.ContainsKey(key);
 
@@ -736,7 +741,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
 
     private long StoreLibraryOpen(UInt128 key, PipelineKind kind, nint descriptor, ref string? refusal)
     {
-        if (descriptor == 0 || !NeedsLibrary(key) || !_pending.TryAdd(key, 0))
+        if (descriptor == 0 || CrashesCompiler(key) || !NeedsLibrary(key) || !_pending.TryAdd(key, 0))
         {
             return -1;
         }
@@ -745,8 +750,14 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         var archive = NewArchive(null);
         try
         {
-            if (archive == 0 || !Add(archive, kind, descriptor, out refusal))
+            if (archive == 0)
             {
+                return -1;
+            }
+
+            if (!Add(archive, kind, descriptor, out refusal, out var crashes))
+            {
+                NoteCrash(crashes, key, $"{kind} library");
                 return -1;
             }
 
@@ -1026,9 +1037,9 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             if (!file.Name.EndsWith(Extension, StringComparison.Ordinal))
             {
                 // A fresh one may be a live serialization's (another start of the title); the
-                // lease file is the open archives' own.
+                // lease file is the open archives' own, and the list of what crashes the compiler every start's.
                 if (file.LastWriteTimeUtc < liveBefore &&
-                    !(string.Equals(file.Name, LeaseName, StringComparison.Ordinal) &&
+                    !(file.Name is LeaseName or MetalCrashingPipelines.FileName &&
                       string.Equals(file.DirectoryName, Path.GetFullPath(_directory), StringComparison.Ordinal)))
                 {
                     TryDelete(file.FullName);
@@ -1085,6 +1096,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         }
 
         MetalCompileThread.ApplyToCurrent(SharpEmu.HLE.Host.HostThreadQos.Utility);
+        using var background = MetalCompilerService.Background();
         try
         {
             while (!_jobs.IsCompleted)
@@ -1140,14 +1152,28 @@ internal sealed partial class MetalBinaryArchive : IDisposable
                 return;
             }
 
-            if (job.AddToSegment)
+            // A compute pipeline is its library; a draw's is both of its libraries (the pair) and what it draws to.
+            var compute = job.Pipeline == PipelineKind.Compute;
+            var description = compute
+                ? "Compute library"
+                : $"pair={job.Pair:x16} {Describe(new SegmentEntry(job.Pipeline, job.Descriptor, job.Pair))}";
+            var crashKey = compute ? job.Key0 : XxHash128.HashToUInt128(MemoryMarshal.AsBytes(description.AsSpan()));
+            if (_crashing.Contains(crashKey))
             {
-                AddToSegment(job.Pipeline, job.Descriptor, job.Pair);
+                Interlocked.Increment(ref _capturesKnownToCrash);
+                return;
+            }
+
+            if (job.AddToSegment && AddToSegment(job.Pipeline, job.Descriptor, job.Pair))
+            {
+                // Its libraries would be written from the same pipeline.
+                NoteCrash(true, crashKey, description);
+                return;
             }
 
             if (job.Key0 != default || job.Key1 != default)
             {
-                WriteLibraries(job.Pipeline, job.Descriptor, job.Key0, job.Key1);
+                NoteCrash(WriteLibraries(job.Pipeline, job.Descriptor, job.Key0, job.Key1), crashKey, description);
             }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -1167,18 +1193,38 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         }
     }
 
-    private void AddToSegment(PipelineKind kind, nint descriptor, ulong pair)
+    private int _capturesKnownToCrash;
+
+    /// <summary>Captures left out because the compiler service goes away on them, for tests.</summary>
+    internal int CapturesKnownToCrash => Volatile.Read(ref _capturesKnownToCrash);
+
+    /// <summary>The descriptors the compiler service is taken to go away on, for tests: no shader made here does that.</summary>
+    internal Func<nint, bool>? CrashesCompilerForTest { get; set; }
+
+    private void NoteCrash(bool crashes, UInt128 key, string description)
+    {
+        if (!crashes)
+        {
+            return;
+        }
+
+        _crashing.Add(key, description);
+        Console.Error.WriteLine($"[METAL-V2][ARCHIVE][WARN] The Metal compiler crashes on a pipeline when it is archived; no start tries it again: {description}");
+    }
+
+    // Whether the compiler service goes away on it.
+    private bool AddToSegment(PipelineKind kind, nint descriptor, ulong pair)
     {
         if (_segment == 0)
         {
             _segment = NewArchive(null);
             if (_segment == 0)
             {
-                return;
+                return false;
             }
         }
 
-        if (Add(_segment, kind, descriptor))
+        if (Add(_segment, kind, descriptor, out _, out var crashes))
         {
             MetalNative.Send(descriptor, SelRetain);
             _segmentEntries.Add(new SegmentEntry(kind, descriptor, pair));
@@ -1187,6 +1233,8 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             _segmentDirty++;
             Interlocked.Increment(ref _pipelinesAdded);
         }
+
+        return crashes;
     }
 
     // A flush also serializes what was added since the last one, so it is sized by what the
@@ -1565,24 +1613,25 @@ internal sealed partial class MetalBinaryArchive : IDisposable
                $"samples={MetalNative.SendUInteger(descriptor, MetalNative.Selector(entry.Kind == PipelineKind.Mesh ? "rasterSampleCount" : "sampleCount"))}";
     }
 
-    private void WriteLibraries(PipelineKind kind, nint descriptor, UInt128 first, UInt128 second)
+    // Whether the compiler service goes away on it.
+    private bool WriteLibraries(PipelineKind kind, nint descriptor, UInt128 first, UInt128 second)
     {
         if (kind != PipelineKind.Compute && !StageEntryPointsDiffer(kind, descriptor))
         {
-            return;
+            return false;
         }
 
         var archive = NewArchive(null);
         if (archive == 0)
         {
-            return;
+            return false;
         }
 
         try
         {
-            if (!Add(archive, kind, descriptor))
+            if (!Add(archive, kind, descriptor, out _, out var crashes))
             {
-                return;
+                return crashes;
             }
 
             var target = first != default ? first : second;
@@ -1590,7 +1639,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             var bytes = Serialize(archive, path);
             if (bytes < 0)
             {
-                return;
+                return false;
             }
 
             _known.TryAdd(target, 0);
@@ -1609,6 +1658,8 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         {
             MetalArchiverFolder.Release(archive);
         }
+
+        return false;
     }
 
     // A file's library is found by entry point name, so a stage whose name another stage
@@ -1628,10 +1679,18 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             StringComparison.Ordinal);
     }
 
-    private bool Add(nint archive, PipelineKind kind, nint descriptor) => Add(archive, kind, descriptor, out _);
+    private bool Add(nint archive, PipelineKind kind, nint descriptor) => Add(archive, kind, descriptor, out _, out _);
 
-    private bool Add(nint archive, PipelineKind kind, nint descriptor, out string? refusal)
+    // crashes: the compiler service goes away on it each time, also with nothing beside it.
+    private bool Add(nint archive, PipelineKind kind, nint descriptor, out string? refusal, out bool crashes)
     {
+        if (CrashesCompilerForTest?.Invoke(descriptor) == true)
+        {
+            refusal = "the compiler service went away (test)";
+            crashes = true;
+            return false;
+        }
+
         refusal = null;
         var selector = kind switch
         {
@@ -1643,7 +1702,8 @@ internal sealed partial class MetalBinaryArchive : IDisposable
         if (MetalCompilerService.Run(
                 (ref nint next) => SendBoolError(archive, MetalNative.Selector(selector), descriptor, ref next) ? 1 : 0,
                 $"a {kind} pipeline for the archive",
-                ref error) != 0)
+                ref error,
+                out crashes) != 0)
         {
             return true;
         }
