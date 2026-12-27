@@ -169,7 +169,7 @@ internal sealed partial class MetalImageTransfer
         // The quantisation must round as upstream's does: no fast-math reassociation or approximate division.
         MetalNative.SendVoidBool(options, MetalNative.Selector("setFastMathEnabled:"), false);
         nint error = 0;
-        var library = MetalNative.Send(
+        var library = MetalCompilerService.Send(
             device, MetalNative.Selector("newLibraryWithSource:options:error:"), MetalNative.NsString(HtileSource), options, ref error);
         MetalNative.SendVoid(options, MetalNative.Selector("release"));
         if (library == 0)
@@ -179,7 +179,7 @@ internal sealed partial class MetalImageTransfer
 
         var function = MetalNative.Send(library, MetalNative.Selector("newFunctionWithName:"), MetalNative.NsString(HtileKernel));
         error = 0;
-        var pipeline = function == 0 ? 0 : MetalNative.Send(
+        var pipeline = function == 0 ? 0 : MetalCompilerService.Send(
             device, MetalNative.Selector("newComputePipelineStateWithFunction:error:"), function, ref error);
         if (function != 0)
         {

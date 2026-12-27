@@ -190,14 +190,14 @@ internal sealed partial class MetalRenderHost
         var options = MetalNative.Send(MetalNative.Send(MetalNative.Class("MTLCompileOptions"), MetalNative.Selector("alloc")), MetalNative.Selector("init"));
         MetalNative.ApplyMslCompileOptions(options);
         nint error = 0;
-        var library = MetalNative.Send(_device, MetalNative.Selector("newLibraryWithSource:options:error:"),
+        var library = MetalCompilerService.Send(_device, MetalNative.Selector("newLibraryWithSource:options:error:"),
             MetalNative.NsString(FillWordsSource), options, ref error);
         MetalNative.SendVoid(options, SelRelease);
         if (library == 0) throw Fatal($"The fill kernel did not compile: {MetalNative.DescribeError(error)}.");
         var function = MetalNative.Send(library, MetalNative.Selector("newFunctionWithName:"), MetalNative.NsString("sharpemu_fill_words"));
         MetalNative.SendVoid(library, SelRelease);
         if (function == 0) throw Fatal("The fill function is missing.");
-        _fillWordsPipeline = MetalNative.Send(_device, MetalNative.Selector("newComputePipelineStateWithFunction:error:"), function, ref error);
+        _fillWordsPipeline = MetalCompilerService.Send(_device, MetalNative.Selector("newComputePipelineStateWithFunction:error:"), function, ref error);
         MetalNative.SendVoid(function, SelRelease);
         if (_fillWordsPipeline == 0) throw Fatal($"The fill pipeline did not build: {MetalNative.DescribeError(error)}.");
         return _fillWordsPipeline;
@@ -208,14 +208,14 @@ internal sealed partial class MetalRenderHost
         var options = MetalNative.Send(MetalNative.Send(MetalNative.Class("MTLCompileOptions"), MetalNative.Selector("alloc")), MetalNative.Selector("init"));
         MetalNative.ApplyMslCompileOptions(options);
         nint error = 0;
-        var library = MetalNative.Send(_device, MetalNative.Selector("newLibraryWithSource:options:error:"),
+        var library = MetalCompilerService.Send(_device, MetalNative.Selector("newLibraryWithSource:options:error:"),
             MetalNative.NsString(source), options, ref error);
         MetalNative.SendVoid(options, SelRelease);
         if (library == 0) throw Fatal($"The {name} kernel did not compile: {MetalNative.DescribeError(error)}.");
         var function = MetalNative.Send(library, MetalNative.Selector("newFunctionWithName:"), MetalNative.NsString(name));
         MetalNative.SendVoid(library, SelRelease);
         if (function == 0) throw Fatal($"The {name} function is missing.");
-        var pipeline = MetalNative.Send(_device, MetalNative.Selector("newComputePipelineStateWithFunction:error:"), function, ref error);
+        var pipeline = MetalCompilerService.Send(_device, MetalNative.Selector("newComputePipelineStateWithFunction:error:"), function, ref error);
         MetalNative.SendVoid(function, SelRelease);
         if (pipeline == 0) throw Fatal($"The {name} pipeline did not build: {MetalNative.DescribeError(error)}.");
         return pipeline;

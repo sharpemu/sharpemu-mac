@@ -99,6 +99,18 @@ internal static class MetalCompilerService
         return made;
     }
 
+    /// <summary>
+    /// A library or a pipeline state of the backend's own small shaders, made as <see cref="Run(Compile, string, ref nint)"/>
+    /// makes those of translated programs: most of these end the process when they fail, and they are made at first use, so a
+    /// service that went away over some other program would take the game with it.
+    /// </summary>
+    internal static nint Send(nint device, nint selector, nint source, nint options, ref nint error) =>
+        Run((ref nint next) => MetalNative.Send(device, selector, source, options, ref next), "a shader of the backend itself", ref error);
+
+    /// <summary>As above, for a pipeline state made from a function or a descriptor.</summary>
+    internal static nint Send(nint device, nint selector, nint from, ref nint error) =>
+        Run((ref nint next) => MetalNative.Send(device, selector, from, ref next), "a pipeline of the backend itself", ref error);
+
     /// <summary>Whether a Metal error says the compiler service went away, rather than that the shader is invalid.</summary>
     internal static bool IsFailure(string? description) =>
         description is not null &&

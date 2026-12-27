@@ -618,7 +618,7 @@ internal sealed unsafe class MetalStagedStorage(MetalGuestMemory memory, MetalSt
             var options = MetalNative.Send(MetalNative.Send(MetalNative.Class("MTLCompileOptions"), SelAlloc), SelInit);
             MetalNative.ApplyMslCompileOptions(options);
             nint error = 0;
-            var library = MetalNative.Send(device, SelNewLibrary, MetalNative.NsString(WritebackSource), options, ref error);
+            var library = MetalCompilerService.Send(device, SelNewLibrary, MetalNative.NsString(WritebackSource), options, ref error);
             MetalNative.SendVoid(options, SelRelease);
             if (library == 0)
             {
@@ -633,7 +633,7 @@ internal sealed unsafe class MetalStagedStorage(MetalGuestMemory memory, MetalSt
             }
 
             error = 0;
-            var pipeline = MetalNative.Send(device, SelNewComputePipeline, function, ref error);
+            var pipeline = MetalCompilerService.Send(device, SelNewComputePipeline, function, ref error);
             MetalNative.SendVoid(function, SelRelease);
             if (pipeline == 0)
             {

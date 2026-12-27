@@ -246,7 +246,7 @@ internal sealed partial class MetalRenderHost
                 MetalNative.Selector("init"));
             MetalNative.ApplyMslCompileOptions(options);
             nint error = 0;
-            var library = MetalNative.Send(
+            var library = MetalCompilerService.Send(
                 _device, MetalNative.Selector("newLibraryWithSource:options:error:"),
                 MetalNative.NsString(TessellationFactorSource), options, ref error);
             MetalNative.SendVoid(options, SelRelease);
@@ -264,7 +264,7 @@ internal sealed partial class MetalRenderHost
             }
 
             error = 0;
-            var pipeline = MetalNative.Send(
+            var pipeline = MetalCompilerService.Send(
                 _device, MetalNative.Selector("newComputePipelineStateWithFunction:error:"), function, ref error);
             MetalNative.SendVoid(function, SelRelease);
             if (pipeline == 0)

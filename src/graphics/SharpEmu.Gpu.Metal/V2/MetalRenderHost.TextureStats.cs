@@ -161,7 +161,7 @@ internal sealed partial class MetalRenderHost
             MetalNative.Send(MetalNative.Class("MTLCompileOptions"), MetalNative.Selector("alloc")), MetalNative.Selector("init"));
         MetalNative.ApplyMslCompileOptions(options);
         nint error = 0;
-        var library = MetalNative.Send(
+        var library = MetalCompilerService.Send(
             _device, MetalNative.Selector("newLibraryWithSource:options:error:"), MetalNative.NsString(TextureStatsSource), options, ref error);
         MetalNative.SendVoid(options, MetalNative.Selector("release"));
         if (library == 0)
@@ -173,7 +173,7 @@ internal sealed partial class MetalRenderHost
             MetalNative.NsString(arrayed ? TextureStatsArrayFunction : TextureStatsPlainFunction));
         MetalNative.SendVoid(library, MetalNative.Selector("release"));
         error = 0;
-        pipeline = MetalNative.Send(_device, MetalNative.Selector("newComputePipelineStateWithFunction:error:"), function, ref error);
+        pipeline = MetalCompilerService.Send(_device, MetalNative.Selector("newComputePipelineStateWithFunction:error:"), function, ref error);
         MetalNative.SendVoid(function, MetalNative.Selector("release"));
         if (pipeline == 0)
         {

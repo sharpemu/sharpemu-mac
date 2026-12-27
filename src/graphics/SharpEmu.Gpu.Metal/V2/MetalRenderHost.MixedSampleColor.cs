@@ -412,7 +412,7 @@ internal sealed partial class MetalRenderHost
                 MetalNative.Selector("init"));
             MetalNative.SetMslLanguageVersion(options);
             nint error = 0;
-            _mixedColorLibrary = MetalNative.Send(
+            _mixedColorLibrary = MetalCompilerService.Send(
                 _device, MetalNative.Selector("newLibraryWithSource:options:error:"), MetalNative.NsString(MixedColorSource),
                 options, ref error);
             MetalNative.SendVoid(options, MetalNative.Selector("release"));
@@ -442,7 +442,7 @@ internal sealed partial class MetalRenderHost
             MetalV2Native.SendVoidValue(color, MetalNative.Selector("setPixelFormat:"), (nuint)format);
             MetalV2Native.SendVoidValue(descriptor, MetalNative.Selector("setRasterSampleCount:"), samples);
             nint error = 0;
-            var pipeline = MetalNative.Send(
+            var pipeline = MetalCompilerService.Send(
                 _device, MetalNative.Selector("newRenderPipelineStateWithDescriptor:error:"), descriptor, ref error);
             if (pipeline == 0)
             {

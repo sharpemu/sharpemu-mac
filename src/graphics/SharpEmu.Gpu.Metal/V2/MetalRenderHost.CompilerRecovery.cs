@@ -58,7 +58,7 @@ internal sealed partial class MetalRenderHost
                     MetalNative.Send(MetalNative.Class("MTLCompileOptions"), MetalNative.Selector("alloc")),
                     MetalNative.Selector("init"));
                 nint libraryError = 0;
-                var library = MetalNative.Send(
+                var library = MetalCompilerService.Send(
                     _device,
                     MetalNative.Selector("newLibraryWithSource:options:error:"),
                     MetalNative.NsString(EmptyKernelSource),
@@ -84,6 +84,6 @@ internal sealed partial class MetalRenderHost
         }
 
         nint error = 0;
-        return MetalNative.Send(_device, MetalNative.Selector("newComputePipelineStateWithFunction:error:"), function, ref error);
+        return MetalCompilerService.Send(_device, MetalNative.Selector("newComputePipelineStateWithFunction:error:"), function, ref error);
     }
 }
