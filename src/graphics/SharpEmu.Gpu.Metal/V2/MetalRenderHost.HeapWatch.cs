@@ -22,12 +22,12 @@ namespace SharpEmu.Gpu.Metal.V2;
 // the watch for good, and every epoch compares the views again.
 internal sealed partial class MetalRenderHost
 {
-    // SHARPEMU_METAL_V2_HEAP_WATCH=0 turns the watch off: a view's records are compared at every epoch and no page is armed.
-    // The first run that ever armed heap pages ended in the guest calling a pure virtual function, and what led there is not
-    // known; the next one, which switched the watch on and off, did not. =verify (diagnostic) arms the pages too, compares all
-    // of the records every time all the same (so it skips nothing: HeapWatchUntouched counts what it would have skipped),
-    // counts and names the records the watch would have missed, and never ends the watch. Live (InitializeLive): a view's pages
-    // are let go at the first compare after it went off, and a watch that missed a write stays ended.
+    // SHARPEMU_METAL_V2_HEAP_WATCH=1 turns the watch on; without it a view's records are compared at every epoch and no page
+    // is armed. It is off until runs have cleared it: the first run that armed heap pages ended in the guest calling a pure
+    // virtual function, and what led there is not known. =verify (diagnostic) arms the pages too, compares all of the records
+    // every time all the same (so it skips nothing: HeapWatchUntouched counts what it would have skipped), counts and names
+    // the records the watch would have missed, and never ends the watch. Live (InitializeLive): a view's pages are let go at
+    // the first compare after it went off, and a watch that missed a write stays ended.
     // Tests set them. A scene's memory is written without page faults: one that turns the watch on tells of each write.
     internal bool HeapWatchEnabled { get; set; } = LiveSwitches.HeapWatch.Value != 0;
     internal bool HeapWatchVerify { get; set; } = LiveSwitches.HeapWatch.Value == 2;
