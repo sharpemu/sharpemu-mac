@@ -50,7 +50,7 @@ public sealed class IndirectLevelReaderTests
     }
 
     // Two images, one from each user pointer, sampled with one sampler: two runs in the program's one level.
-    private static readonly uint[] Code =
+    internal static readonly uint[] Code =
     [
         0xF4080600, 0xFA000200, // s_load_dwordx4 s[24:27], s[0:1], 512
         0xF40C0400, 0xFA000000, // s_load_dwordx8 s[16:23], s[0:1], 0
@@ -87,14 +87,19 @@ public sealed class IndirectLevelReaderTests
         user.Set(register + 1, (uint)(table >> 32), UserScalarKind.Unknown);
     }
 
+    // Under the pipeline cache's shared lock (a host that predicts kernels) and without it.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void AnIndirectRebindReadsItsLevelsInOneGroup(bool declines)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public void AnIndirectRebindReadsItsLevelsInOneGroup(bool declines, bool underSharedLock)
     {
         using var fatal = new FatalScope();
         var (cache, guest, host, banks) = Setup();
         host.Declines = declines;
+        host.ConsumesKernelPredictions = underSharedLock;
+        ShaderPipelineCache.TakeShardReport();
         var first = cache.GetComputeProgram(banks, 0x8001, 1, 1, 1, indirect: true);
         Assert.True(first.Available);
         Assert.Equal(0, host.Levels);
@@ -104,6 +109,8 @@ public sealed class IndirectLevelReaderTests
         SetTable(banks, 2, SecondTable + 0x1000);
         var rebound = cache.GetComputeProgram(banks, 0x8001, 1, 1, 1, indirect: true);
         Assert.Equal(1, host.Levels);
+        Assert.Contains(underSharedLock ? "unshared_compute=(kept=0,rebound=0)" : "unshared_compute=(kept=0,rebound=1)",
+            ShaderPipelineCache.TakeShardReport());
         Assert.Equal(first.Program, rebound.Program);
         Assert.Contains(rebound.Input.Stage.Resources.Images, image => image[0] == 0x83u);
         Assert.Contains(rebound.Input.Stage.Resources.Images, image => image[0] == 0x20u);

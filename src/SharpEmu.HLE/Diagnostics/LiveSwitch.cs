@@ -239,6 +239,11 @@ public static class LiveSwitches
     // and by the resolving threads: either may still see the old value for a draw the other one treats by the new one.
     public static readonly LiveSwitch SkipEmptyDraws = Add(Verified("SHARPEMU_SKIP_EMPTY_DRAWS"));
 
+    // A dispatch whose kept program holds or only needs new user data is answered without the pipeline cache's shared
+    // lock (ShaderPipelineCache.TryGetComputeProgramUnshared). Read by the GPU worker and by the resolving threads; both
+    // ways stand beside each other, so either may see the old value for a job.
+    public static readonly LiveSwitch ResolveUnsharedCompute = Add(Flag("SHARPEMU_RESOLVE_UNSHARED_COMPUTE"));
+
     // A read-only binding answered from an earlier one does not ask again whether an image owns its pages while no image was
     // added (MetalRenderHost.ReadBindingMemoRanges.cs).
     public static readonly LiveSwitch ReadBindingOwnerStamp = Add(Flag("SHARPEMU_METAL_V2_READ_BINDING_OWNER_STAMP"));

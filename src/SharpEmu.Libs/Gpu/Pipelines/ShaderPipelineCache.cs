@@ -361,8 +361,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
         _shards = shards;
         // A memo hit's revalidation of a cached (not fast) materialization reads the materialization cache, which only
-        // the shared tier may use.
-        _programs.MaterializationGate = count == 1 ? null : _resolveGate;
+        // the shared tier may use; so does that of a kept dispatch answered off it (TryGetComputeProgramUnshared).
+        _programs.MaterializationGate = _resolveGate;
     }
 
     private static GraphicsResolveMemo? NewMemoLike(GraphicsResolveMemo? memo) =>
@@ -446,7 +446,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     private static readonly ThreadCounter[] _sharedTakesBy = Enumerable.Range(0, (int)SharedReason.Count).Select(_ => new ThreadCounter()).ToArray();
     private static readonly ThreadCounter[] _sharedWaitTicksBy = Enumerable.Range(0, (int)SharedReason.Count).Select(_ => new ThreadCounter()).ToArray();
 
-    // Dispatches answered off the shared tier with shards (kept, rebound), and the rebindings it had to make, by why.
+    // Dispatches answered off the shared tier (kept, rebound), and the rebindings it had to make, by why.
     private static readonly ThreadCounter _unsharedComputeKept = new();
     private static readonly ThreadCounter _unsharedComputeRebound = new();
     private static readonly ThreadCounter[] _rebindSharedBy =
@@ -478,15 +478,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             FormattableString.Invariant($"unshared_compute=(kept={_unsharedComputeKept.Take()},rebound={_unsharedComputeRebound.Take()}) rebind_shared_by=({rebind})");
     }
 
-    // The shared tier's gate; timed and counted by reason with shards (with one shard, exactly the lock it always was).
+    // The shared tier's gate, counted by reason, and timed when another thread holds it: with one resolver that is the
+    // GPU worker resolving for itself what the prefetch refused, or the resolver while the worker does.
     private void EnterShared(SharedReason reason)
     {
-        if (_shards.Length == 1)
-        {
-            Monitor.Enter(_resolveGate);
-            return;
-        }
-
         _sharedTakes.Increment();
         _sharedTakesBy[(int)reason].Increment();
         if (Monitor.TryEnter(_resolveGate))
@@ -2572,9 +2567,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         refusal = ComputePrefetchRefusal.None;
         var compute = banks.Shader.Compute;
         var sharedReason = retry is not null ? SharedReason.ComputeRetry : SharedReason.ComputeResolve;
-        // With shards, a dispatch whose kept program holds or rebinds off the shared tier never takes it (the kept programs
-        // are this thread's own); the worker's form only where it predicts nothing (WithPrediction returns the program).
-        if (_shards.Length > 1 && UnsharedCompute && retry is null && !Monitor.IsEntered(_resolveGate))
+        // A dispatch whose kept program holds or rebinds off the shared tier never takes it (the kept programs are this
+        // thread's own); the worker's form only where it predicts nothing (WithPrediction returns the program) and no
+        // ticket can answer it. With one resolver too: the worker resolves the dispatches the prefetch refused, mostly
+        // for words the GPU still has to write, and waited for those holding the gate, so the resolver stood still, and
+        // the worker then waited for a resolver that had got no further.
+        if (UnsharedCompute && retry is null && (ahead || Tickets is null) && !Monitor.IsEntered(_resolveGate))
         {
             if (!ahead && PredictsKernels)
             {
@@ -2697,7 +2695,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         }
     }
 
-    // GetComputeProgramKept's kept and rebound answers without the shared tier (shards only): true with the answer, false
+    // GetComputeProgramKept's kept and rebound answers without the shared tier: true with the answer, false
     // with why the shared tier must make it (reason), having changed nothing the shared path reads differently.
     private bool TryGetComputeProgramUnshared(ComputeStageRegisters compute, uint dispatchInitiator, uint dimensionX, uint dimensionY, uint dimensionZ,
         bool indirect, bool ahead, bool gpuThreadCounts, out ComputeProgram? result, out ComputePrefetchRefusal refusal, ref SharedReason reason)
@@ -2777,9 +2775,17 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ShaderProgram handle;
         ShaderStageResources stage;
         ShaderProgramCache.UnsharedRefusal refused;
-        using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPreparation))
+        var previousRebind = MaterializationProgram.IndirectRebind;
+        // As RebindIndirect.
+        MaterializationProgram.IndirectRebind = previousRebind || (indirect && !ShaderProgramCache.SpeculativeResolve);
+        try
         {
+            using var workScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPreparation);
             completed = _programs.TryCompleteProgramUnshared(entry, source, options, ref pushDataCursor, out handle, out stage, out refused);
+        }
+        finally
+        {
+            MaterializationProgram.IndirectRebind = previousRebind;
         }
 
         options.ComputeInfo = null;
@@ -2804,8 +2810,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         return true;
     }
 
-    // SHARPEMU_RESOLVE_UNSHARED_COMPUTE=0: with shards, every dispatch takes the shared tier as with one resolver.
-    internal static bool UnsharedCompute { get; set; } = Environment.GetEnvironmentVariable("SHARPEMU_RESOLVE_UNSHARED_COMPUTE") != "0";
+    // SHARPEMU_RESOLVE_UNSHARED_COMPUTE=0: every dispatch takes the shared tier.
+    internal static bool UnsharedCompute
+    {
+        get => LiveSwitches.ResolveUnsharedCompute.Value != 0;
+        set => LiveSwitches.ResolveUnsharedCompute.SetNow(value ? 1 : 0);
+    }
 
     // This thread's user data memo and lookup options for unshared rebindings (the cache's own are the shared tier's).
     [ThreadStatic]

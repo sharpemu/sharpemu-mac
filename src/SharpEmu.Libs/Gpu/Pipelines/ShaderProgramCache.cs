@@ -556,9 +556,9 @@ internal sealed partial class ShaderProgramCache
         _spirvDumpEnabled || ReadLog is not null || Diagnostics.GpuReadTrace.Enabled || SharpEmu.Libs.Gpu.Images.ImageClearTrace.Enabled ||
         RenderTrace.Enabled;
 
-    // With resolver shards (ShaderPipelineCache.ResolveShardCount above 1), the shared tier's gate: a memo hit revalidates
+    // The shared tier's gate (ShaderPipelineCache): a memo hit with resolver shards, and a kept dispatch, revalidate
     // outside it, and a snapshot of the materialization cache (not single-threaded: lookups fill and refresh its entries)
-    // is revalidated under it. Null with one shard, where every caller already holds that gate.
+    // is revalidated under it. Null for a cache without that tier.
     internal object? MaterializationGate { get; set; }
 
     private static long _materializationGateTakes;
@@ -1114,6 +1114,7 @@ internal sealed partial class ShaderProgramCache
             t_unsharedInputs = new ResourceRuntimeInputs
             {
                 ReadMemory = _readGuestWord,
+                PrepareWordReads = _prepareGuestWordReads,
                 ReadCleanMemory = _readCleanGuestWord,
                 TraceImageCandidate = null,
                 ReadResidentMemory = _prefetchResidentGuestBytes,
