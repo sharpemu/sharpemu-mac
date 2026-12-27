@@ -15,12 +15,12 @@ namespace SharpEmu.Gpu.Metal.V2;
 // So the same is done for that memory, with proofs and refusals of its own, since a program that leaves commands alone may
 // well make what a draw reads. A block is entered when a program's resource read is about to wait in it and nothing but whole
 // bindings is pending over the words. While one of their programs is not trusted the read waits, and the block is compared
-// before and after: that is what comes to trust it. Once all are trusted the block belongs to the running submission's constants
+// before and after: that is what comes to trust it there. Once all are trusted the block belongs to the running submission's constants
 // until the submission ends. No other read waits in it then, nor does the look-ahead give up on the draws behind, and it is
 // compared when the write has completed, as command memory is.
 //
 // Being trusted is not enough: a program may leave the constants of one block alone and make an indirect record in the next. So a
-// write is left out over pages alone that a wait compared before, every byte of them (ComparedBlocksOnly). A guest fills such
+// write is left out over pages alone that enough waits compared before, every byte of them (ComparedBlocksOnly). A guest fills such
 // memory from one end, so a wait compares the blocks behind the one read with it, and they are entered with it. The records lie
 // among the constants: a page that was seen to change is waited for, and the others of its block are not.
 //
@@ -58,7 +58,6 @@ internal sealed partial class MetalRenderHost
     {
         Name = ("CONSTANTS-APART", "constant memory"),
         ComparedBlocksOnly = true,
-        CountsPages = static () => LiveSwitches.ConstantsApartPages.Value != 0,
         LeftOut = serial => NoteAwaited(serial, _gpuWrites.LastSequence),
     };
 
@@ -158,8 +157,8 @@ internal sealed partial class MetalRenderHost
     }
 
     // read_apart: waits that were not made. waited: those made to judge a program, and those behind something else, by what.
-    // behind: why the writes of those waits were not left out (WhyWaited), one for each write. writers: whose they were, with the
-    // proofs of each so far and those it needs, and how often it was a suspect of a changed word (*n).
+    // behind: why the writes of those waits were not left out (WhyWaited), one for each write. writers: whose they were, whether they
+    // are left out anywhere, and how often each was a suspect of a changed word (*n).
     internal string DescribeConstantBlocks() =>
         $"[METAL-V2][CONSTANTS-APART] mode={LiveSwitches.ConstantsApart.Text} {_constantBlocks.TakeCounters()} read_apart={_constantReadsApart} " +
         $"waited=[proving:{_constantReadsProving}{string.Concat(_constantBlockRefusals.Select(static pair => $",{pair.Key}:{pair.Value}"))}] " +
