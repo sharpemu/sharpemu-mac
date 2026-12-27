@@ -4614,7 +4614,7 @@ public static partial class Gen5MslTranslator
                 }
                 else
                 {
-                    Line($"if (({byteAddress} & 1u) == 0u) {{ {LdsSubword("ushort", byteAddress, 0)} = (ushort){value}; }}");
+                    Line($"if (({byteAddress} & 1u) == 0u) {{ {LdsSubword("uchar2", byteAddress, 0)} = as_type<uchar2>((ushort){value}); }}");
                     Line($"else {{ {LdsSubword("uchar", byteAddress, 0)} = (uchar){value}; {LdsSubword("uchar", byteAddress, 1)} = (uchar)({value} >> 8u); }}");
                 }
 
@@ -4638,7 +4638,8 @@ public static partial class Gen5MslTranslator
             return true;
         }
 
-        // The byte (uchar) or aligned short (ushort) of LDS at a byte address, inside the word LdsIndex gives it.
+        // The byte (uchar) or aligned short (uchar2) of LDS at a byte address, inside the word LdsIndex gives it. Not a
+        // ushort: the compiler may take that and the uint LDS is declared with for different memory, and reorder the two.
         private string LdsSubword(string type, string byteAddress, uint offsetBytes)
         {
             var at = offsetBytes == 0 ? byteAddress : $"({byteAddress} + {offsetBytes}u)";
@@ -4702,7 +4703,7 @@ public static partial class Gen5MslTranslator
             var raw = native
                 ? Temp("uint", LdsOrZero(inRange, bits == 8
                     ? $"(uint){LdsSubword("uchar", byteAddress, 0)}"
-                    : $"(({byteAddress} & 1u) == 0u ? (uint){LdsSubword("ushort", byteAddress, 0)} : " +
+                    : $"(({byteAddress} & 1u) == 0u ? (uint)as_type<ushort>({LdsSubword("uchar2", byteAddress, 0)}) : " +
                       $"((uint){LdsSubword("uchar", byteAddress, 0)} | ((uint){LdsSubword("uchar", byteAddress, 1)} << 8u)))"))
                 : bits == 8
                 ? Temp("uint", $"({low} >> {shift}) & 0xFFu")

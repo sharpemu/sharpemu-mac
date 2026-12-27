@@ -740,7 +740,9 @@ static inline void sharpemu_store_bytes(device uint* b, uint bytes, uint addr, u
 }
 
 // One dword of a formatted element at any byte address: aligned dwords and halves as such, other whole
-// bytes one by one, anything narrower through the one or two dwords it lies in.
+// bytes one by one, anything narrower through the one or two dwords it lies in. A half goes in as two bytes at
+// once: the compiler may take a ushort and a uint for different memory, and a load of the dword after the store
+// in the same thread for one before it. Bytes may be part of anything.
 static inline void sharpemu_store_element_word(device uint* b, uint addr, uint value, uint mask)
 {
     device uchar* p = (device uchar*)b + addr;
@@ -750,7 +752,7 @@ static inline void sharpemu_store_element_word(device uint* b, uint addr, uint v
     }
     else if (mask == 0xFFFFu && (addr & 1u) == 0u)
     {
-        *(device ushort*)p = (ushort)value;
+        *(device uchar2*)p = as_type<uchar2>((ushort)value);
     }
     else if (mask == 0xFFu)
     {
