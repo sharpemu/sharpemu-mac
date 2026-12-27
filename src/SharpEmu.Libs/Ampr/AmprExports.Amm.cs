@@ -511,6 +511,7 @@ public static partial class AmprExports
                 }
                 var command = captured.AmmCommands[entry.Index];
                 var status = ApplyAmmCommandLocked(ctx, command);
+                AmmHistory.NoteLocked(command, captured.Ordered, status);
                 if (status != 0) return status;
                 applied = cursor;
             }
@@ -604,7 +605,7 @@ public static partial class AmprExports
         if (ranges.Count == 0) return;
         if (AmmReleasesBesideWorker && GuestGpuMemoryHook.Current?.GpuSideHasItsOwnViews == true)
         {
-            ReleaseBesideTheWorker(ctx, ranges);
+            ReleaseBesideTheWorker(ctx, ranges, captured.Ordered);
             return;
         }
 
@@ -616,6 +617,7 @@ public static partial class AmprExports
                 {
                     // A failure is the command's own to report: it releases the range again.
                     if (ReleaseAmmRangeLocked(ctx, address, size) is not 0 and var status) return status;
+                    AmmHistory.NoteReleasedAheadLocked(address, size, captured.Ordered);
                 }
 
                 return 0;
@@ -628,7 +630,7 @@ public static partial class AmprExports
     // forgets them: one call for all of them. The host unmaps and the pages' way back to the pool took most of the 35 ms a
     // streaming game's change kept the worker parked; they follow while it runs on. The prefix's commands then find nothing
     // to release and run beside the worker as well (OnlyAdds).
-    private static void ReleaseBesideTheWorker(CpuContext ctx, List<(ulong Address, ulong Size)> ranges)
+    private static void ReleaseBesideTheWorker(CpuContext ctx, List<(ulong Address, ulong Size)> ranges, OrderedWork? work)
     {
         var forgotten = ranges.ConvertAll(range => new GuestSpan(range.Address, range.Size));
         _ = RunAmmMappingTransaction(
@@ -645,7 +647,8 @@ public static partial class AmprExports
             lock (_ammGate)
             {
                 // A failure is the command's own to report: it releases the range again.
-                _ = KernelMemoryCompatExports.TryReleaseForgottenRange(address, size, () => ReleaseAmmRangeLocked(ctx, address, size));
+                if (KernelMemoryCompatExports.TryReleaseForgottenRange(address, size, () => ReleaseAmmRangeLocked(ctx, address, size)))
+                    AmmHistory.NoteReleasedAheadLocked(address, size, work);
             }
         }
     }

@@ -98,7 +98,13 @@ public static partial class AmprExports
             var left = $" kind={kind} dropped_after={commands.Order.Length - 1 - i}";
             if (kind != 0) return left;
             var read = commands.ReadCommands[index];
-            return $"{left} read file=0x{read.FileId:X8} at=0x{read.FileOffset:X} to=0x{read.Destination:X}+0x{read.Size:X}";
+            left += $" read file=0x{read.FileId:X8} at=0x{read.FileOffset:X} to=0x{read.Destination:X}+0x{read.Size:X}";
+            if (commands.Ordered is { } work)
+            {
+                left += $" submitted={(Stopwatch.GetTimestamp() - work.Admitted) * 1000 / Stopwatch.Frequency}ms#{work.Sequence} let_past={work.LetPast}";
+            }
+
+            return left + AmmHistory.Describe(read.Destination, read.Size);
         }
 
         return "";
@@ -415,6 +421,10 @@ public static partial class AmprExports
         public ulong High { get; } = high;
         // Whether its commands wait for earlier work. One that does not still shows what its queue is stopped on.
         public bool Waits { get; } = waits;
+        public long Admitted { get; } = Stopwatch.GetTimestamp();
+        // The last earlier buffer one of its commands went past although it holds the command's memory: that buffer could not
+        // finish while the command waited.
+        public long LetPast;
     }
 
     // A queue's state in the submission order, kept under its lock: its unfinished buffers that write, and what its
@@ -678,6 +688,7 @@ public static partial class AmprExports
         {
             HashSet<QueueOrder>? visible = null, presumed = null;
             var hold = Hold.None;
+            var passed = 0L;
             foreach (var earlier in _pending)
             {
                 if (earlier.Sequence >= work.Sequence) break;
@@ -687,8 +698,10 @@ public static partial class AmprExports
                 if (visible.Contains(earlier.Queue)) return Hold.Visible;
                 presumed ??= Progressing(work, record, presume: true, visible);
                 if (presumed.Contains(earlier.Queue)) hold = Hold.Presumed;
+                else passed = earlier.Sequence;
             }
 
+            if (hold == Hold.None && passed != 0) work.LetPast = passed;
             return hold;
         }
 

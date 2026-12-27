@@ -532,6 +532,77 @@ public sealed class AmprAmmTests
         }
     }
 
+    // A file read lands in pages that stay mapped while other commands map and unmap the pages right before and after them.
+    // Its pages are mapped in pieces, so the write spans several views and regions.
+    [AmmTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AWriteToMappedPagesLandsWhileTheirNeighboursComeAndGo(bool withGpuMemory)
+    {
+        const ulong before = AreaStart + 0x1500_0000, start = before + 8 * Page, middle = start + 3 * Page, end = start + 10 * Page;
+        if (withGpuMemory && Environment.SystemPageSize != 4096)
+        {
+            throw new AmmAreaUnavailableException("The GPU memory manager needs native 4 KiB page protection.");
+        }
+
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+        amm.Give(0x100 * Page, auto: true);
+        using var gpu = withGpuMemory ? new GuestGpuMemory(amm.Kernel.Memory) : null;
+        var previous = GuestGpuMemoryHook.Current;
+        if (gpu is not null)
+        {
+            GuestGpuMemoryHook.Attach(gpu);
+        }
+
+        try
+        {
+            // Mapped out of order, so the pieces are not one run of the pool.
+            amm.Record(c => c.Map(middle, end - middle, 0, CpuGpuReadWrite));
+            amm.Record(c => c.Map(before, 2 * Page, 0, CpuGpuReadWrite));
+            amm.Record(c => c.Map(start, middle - start, 0, CpuGpuReadWrite));
+            amm.Submit();
+
+            var stop = false;
+            long writes = 0, failed = 0;
+            var memory = amm.Context.Memory;
+            var writers = Enumerable.Range(0, 2).Select(n => Task.Factory.StartNew(() =>
+            {
+                var data = new byte[0x2_0000];
+                data.AsSpan().Fill((byte)(n + 1));
+                while (!Volatile.Read(ref stop))
+                {
+                    if (!memory.TryWrite(start + 0x1000, data))
+                    {
+                        Interlocked.Increment(ref failed);
+                    }
+
+                    Interlocked.Increment(ref writes);
+                }
+            }, TaskCreationOptions.LongRunning)).ToArray();
+            var seconds = double.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_TEST_STRESS_SECONDS"), out var asked) ? asked : 1;
+            var changes = 0;
+            for (var clock = Stopwatch.StartNew(); clock.Elapsed.TotalSeconds < seconds; changes++)
+            {
+                amm.Record(c => c.Map(before, 8 * Page, 0, CpuGpuReadWrite));
+                amm.Record(c => c.Map(end, 8 * Page, 0, CpuGpuReadWrite));
+                amm.Submit();
+                amm.Record(c => c.Unmap(end, 8 * Page));
+                amm.Record(c => c.Unmap(before, 8 * Page));
+                amm.Submit();
+            }
+
+            Volatile.Write(ref stop, true);
+            Task.WaitAll(writers);
+            Assert.True(failed == 0, $"{failed} of {writes} writes failed beside {changes} changes");
+            Assert.True(writes > 100 && changes > 10, $"{writes} writes, {changes} changes");
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+        }
+    }
+
     private sealed class SilentSpanObserver : IGuestSpanObserver
     {
         public bool OnSpanRegistered(ulong address, ulong size, GuestPageProtection protection) => false;
@@ -1663,6 +1734,9 @@ public sealed class AmprAmmTests
         amm.Give(0x40_0000, auto: true);
         var prt = AreaStart + 0x780_0000;
         amm.Record(c => c.MapAsPrt(prt, 0x10 * Page));
+        amm.Record(c => c.AllocatePaForPrt(prt, 0x10 * Page, 0, CpuReadWrite));
+        amm.Submit();
+        amm.Record(c => c.UnmapToPrt(prt, 0x10 * Page));
         amm.Submit();
         var file = reads.File("nowhere.bin", [1, 2, 3, 4, 5, 6, 7, 8]);
         var result = reads.Status + 0x40;
@@ -1677,6 +1751,9 @@ public sealed class AmprAmmTests
         {
             Assert.True(SpinWait.SpinUntil(() => amm.Errors.Contains($"to=0x{prt:X}+0x8", StringComparison.Ordinal), ReadBuffers.Timeout));
             Assert.Contains("kind=0 dropped_after=1 read ", amm.Errors);
+            // Who took the pages: the newest command that touched them comes first.
+            Assert.Contains($" let_past=0 mapped=[] commands=[UnmapToPrt:0x{prt:X}+0x4", amm.Errors);
+            Assert.Contains($" AllocatePaForPrt:0x{prt:X}+0x4", amm.Errors);
         }
     }
 
