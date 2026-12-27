@@ -190,6 +190,8 @@ internal sealed partial class MetalRenderHost
         scan.EntriesSynced &= sameRecords && scan.Words.Length == bytes;
         if (!sameRecords)
         {
+            // The last compare was of the records at the old place, and the host's stores were counted there.
+            scan.Compared = default;
             scan.Words = records > 1 ? next.ToArray() : new byte[bytes];
         }
         else if (scan.Words.Length != bytes)
