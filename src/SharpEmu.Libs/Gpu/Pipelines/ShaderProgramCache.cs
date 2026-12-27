@@ -3,6 +3,7 @@
 
 using System.Runtime.InteropServices;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Rendering;
@@ -1959,6 +1960,11 @@ internal sealed partial class ShaderProgramCache
         ShaderResourcePlan materializedPlan, ResourceSpecialization specialization, uint pushDataCursor, ProgramKey? key, bool sourceWasCached,
         ResourceSnapshot snapshot, bool deferTranslation, bool mayReplan)
     {
+        if (ShaderPipelineCache.t_resolveWork == ShaderPipelineCache.ResolveWork.None)
+        {
+            ShaderPipelineCache.t_resolveWork = ShaderPipelineCache.ResolveWork.Permutation;
+        }
+
         lock (_gate)
         {
             // The specialization belongs to the snapshot's plan. Rematerialize it before compiling against the new plan.
@@ -2938,7 +2944,29 @@ internal sealed partial class ShaderProgramCache
             ? prewarm.Prepared.Take(KeyFor(source, options), source.UserDataBase, preferHeapRecords)
             : null;
 
+    // Programs decoded and planned, and how long that took on the threads that needed them (programs_planned=n/ms).
+    private static readonly ThreadCounter _plannedPrograms = new();
+    private static readonly ThreadCounter _planningTicks = new();
+
+    internal static string TakePlanningReport() => string.Create(System.Globalization.CultureInfo.InvariantCulture,
+        $"programs_planned={_plannedPrograms.Take()}/{_planningTicks.Take() * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1}");
+
     private ProgramSourceEntry CreateEntry(ShaderSource source, StageCompileOptions options)
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        ShaderPipelineCache.t_resolveWork = ShaderPipelineCache.ResolveWork.Program;
+        try
+        {
+            return PlanEntry(source, options);
+        }
+        finally
+        {
+            _plannedPrograms.Increment();
+            _planningTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - started);
+        }
+    }
+
+    private ProgramSourceEntry PlanEntry(ShaderSource source, StageCompileOptions options)
     {
         using var planningScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPlanning);
         var program = Decode(source);

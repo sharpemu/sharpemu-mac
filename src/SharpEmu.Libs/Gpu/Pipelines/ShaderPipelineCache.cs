@@ -424,12 +424,40 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     [ThreadStatic]
     internal static ResolvePath t_resolvePath;
 
+    // What this thread's last resolution had to make for the first time.
+    internal enum ResolveWork : byte
+    {
+        None,
+        Permutation, // a permutation of a known program: translated, or loaded from the disk cache
+        Program,     // the program itself: decoded and planned (ShaderProgramCache.CreateEntry)
+    }
+
+    [ThreadStatic]
+    internal static ResolveWork t_resolveWork;
+
+    // How a job of the prefetch was answered, for the worker's wait by it (wait_by=): the path its resolution took, or
+    // before that what it had to make first, or that it was given up (AbandonedJob).
+    internal static readonly string[] JobKindNames = [.. ResolvePathNames, "permutation", "program", "abandoned"];
+
+    internal static readonly int AbandonedJob = JobKindNames.Length - 1;
+
+    internal static void BeginJobKind()
+    {
+        t_resolvePath = ResolvePath.Other;
+        t_resolveWork = ResolveWork.None;
+    }
+
+    internal static int JobKind =>
+        t_resolveWork == ResolveWork.None ? (int)t_resolvePath : (int)ResolvePath.Count + (int)t_resolveWork - 1;
+
     // Why a resolution took the shared tier (shared_by= and shared_wait_by= in TakeShardReport).
     internal enum SharedReason
     {
         DrawNew,        // a draw whose key the shard's memo does not hold
         DrawMiss,       // a draw whose memo entry missed for another reason, or that cannot be kept (uncacheable)
-        DrawUnsharded,  // a draw resolved without a shard's memo (memo off)
+        // Any draw with one resolver, or one resolved without a shard's memo (memo off). With one resolver a memo miss takes
+        // the tier again inside, and that take is counted as well, as DrawNew or DrawMiss.
+        DrawUnsharded,
         Nested,         // a draw resolved inside another resolution on one thread (ResolveNestedShared)
         Verify,         // RESOLVE_MEMO=verify's full resolutions
         ComputeResolve, // a dispatch with no kept program of its shape: resolved in full
