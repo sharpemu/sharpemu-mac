@@ -632,9 +632,10 @@ internal static class MetalStaticPrecompile
 
             var started = Stopwatch.GetTimestamp();
             var crashes = false;
+            var unanswered = false;
             try
             {
-                if (!Process(planner, archive, device, compiler, job, out crashes))
+                if (!Process(planner, archive, device, compiler, job, out crashes, out unanswered))
                 {
                     break;
                 }
@@ -659,9 +660,7 @@ internal static class MetalStaticPrecompile
                 Interlocked.Add(ref _extraMs, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             }
 
-            // A compute's file may be gone by the next session, which creates the program again: it then looks again. One the
-            // compiler goes away on is never tried again: it stops every other compile while it is.
-            MarkDone(job.Id, remember: hold || !compute || crashes);
+            MarkDone(job.Id, Remembers(hold, compute, crashes, unanswered));
             Interlocked.Increment(ref _jobsDone);
             if (_phase)
             {
@@ -676,12 +675,21 @@ internal static class MetalStaticPrecompile
         }
     }
 
+    /// <summary>
+    /// Whether no later session takes a finished unit again. A compute's file may be gone by the next session, which creates
+    /// the program again: it then looks again. One the compiler goes away on is never tried again: it stops every other
+    /// compile while it is. One of which nothing is known, because the compiler service went away for a reason that need not
+    /// be the unit (<see cref="MetalCompilerLoss.Unexplained"/>), is always taken again.
+    /// </summary>
+    internal static bool Remembers(bool hold, bool compute, bool crashes, bool unanswered) =>
+        !unanswered && (hold || !compute || crashes);
+
     // False when the session's end interrupted the unit: it is not done, and the next session takes it again. crashes: the
-    // Metal compiler service goes away on it.
+    // Metal compiler service goes away on a shader of it; unanswered: it went away on one, for whatever reason.
     private static bool Process(StaticShaderPlanner planner, MetalBinaryArchive archive, nint device, IGuestGpuBackend compiler,
-        in StaticShaderJob job, out bool crashes)
+        in StaticShaderJob job, out bool crashes, out bool unanswered)
     {
-        crashes = false;
+        crashes = unanswered = false;
         var compute = job.Kind == StaticShaderKind.Compute;
         if (!planner.TryBuild(job, out var build, out _))
         {
@@ -702,7 +710,9 @@ internal static class MetalStaticPrecompile
             var key = MetalBinaryArchive.LibraryKey(shader.Source, shader.UsesPerVertexInputs);
             if (archive.CrashesCompiler(key))
             {
-                NoteCompute(compute, job, "crashes_compiler");
+                var known = archive.IsKnownToCrashCompiler(key);
+                unanswered |= !known;
+                NoteCompute(compute, job, known ? "crashes_compiler" : "compiler_went_away");
                 continue;
             }
 
@@ -746,9 +756,11 @@ internal static class MetalStaticPrecompile
                 }
                 else
                 {
-                    // It was tried alone (MetalCompilerService), so the program itself is what the service goes away on.
-                    crashes |= MetalCompilerService.IsFailure(error);
-                    NoteCompute(compute, job, crashes ? "crashes_compiler" : "refused");
+                    var lost = MetalCompilerService.IsFailure(error);
+                    var known = lost && archive.IsKnownToCrashCompiler(key);
+                    crashes |= known;
+                    unanswered |= lost && !known;
+                    NoteCompute(compute, job, known ? "crashes_compiler" : lost ? "compiler_went_away" : "refused");
                     if (error is not null)
                     {
                         NoteFailure($"{job.Kind} 0x{job.CodeHash:X16}: {error}");
@@ -870,6 +882,7 @@ internal static class MetalStaticPrecompile
             library = MetalRenderHost.TryCompileLibrary(device, source, usesPerVertexInputs, out var compileError, out _, askArchive: false);
             if (library == 0)
             {
+                archive.NoteLoss(MetalCompilerService.LastLoss, key, $"{kind} source");
                 error = compileError;
                 return -1;
             }

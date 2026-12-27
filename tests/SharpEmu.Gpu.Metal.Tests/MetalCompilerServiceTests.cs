@@ -16,6 +16,8 @@ public sealed class MetalCompilerServiceTests
         ? "Compilation failed due to an interrupted connection: XPC_ERROR_CONNECTION_INTERRUPTED. This error occurred after multiple retries."
         : "program_source:1:1: error: unknown type name";
 
+    private static (MetalMemoryPressure Level, long Changes) Plenty() => (MetalMemoryPressure.Normal, 0);
+
     // The service: a shader it cannot take fails whatever compiles beside it, and itself.
     private sealed class Service
     {
@@ -71,13 +73,13 @@ public sealed class MetalCompilerServiceTests
         var made = new nint[compiles];
         var errors = new nint[compiles];
         var attempts = new int[compiles];
-        var crashes = new bool[compiles];
+        var losses = new MetalCompilerLoss[compiles];
         var gate = new MetalCompileGate();
         var threads = Enumerable.Range(0, compiles).Select(id => new Thread(() =>
         {
             made[id] = MetalCompilerService.Run(
                 gate, (ref nint next) => service.Compile(id, bringsItDown: id == 0, attempts[id]++ == 0 ? together : null, ref next),
-                $"compile {id}", Describe, [1, 20], ref errors[id], out crashes[id]);
+                $"compile {id}", Describe, [1, 20], Plenty, ref errors[id], out losses[id]);
         })).ToArray();
         foreach (var thread in threads)
         {
@@ -91,7 +93,7 @@ public sealed class MetalCompilerServiceTests
 
         Assert.Equal([0, 101, 102, 103], made);
         Assert.Equal([WentAway, 0, 0, 0], errors);
-        Assert.Equal([true, false, false, false], crashes);
+        Assert.Equal([MetalCompilerLoss.Crashes, MetalCompilerLoss.None, MetalCompilerLoss.None, MetalCompilerLoss.None], losses);
         // The one to blame had both attempts alone; each of the others needed one.
         Assert.Equal([3, 2, 2, 2], attempts);
         Assert.Equal(1, service.MostAtOnceAfterTheFirst);
@@ -109,10 +111,10 @@ public sealed class MetalCompilerServiceTests
                 next = Invalid;
                 return 0;
             },
-            "an invalid shader", Describe, [1, 1], ref error, out var crashes);
+            "an invalid shader", Describe, [1, 1], Plenty, ref error, out var loss);
 
         Assert.Equal(0, made);
-        Assert.False(crashes);
+        Assert.Equal(MetalCompilerLoss.None, loss);
         Assert.Equal(Invalid, error);
         Assert.Equal(1, attempts);
     }
@@ -183,18 +185,67 @@ public sealed class MetalCompilerServiceTests
                 next = attempts < 4 ? WentAway : 0;
                 return attempts < 4 ? 0 : 7;
             },
-            "a guess", Describe, [1, 1], ref error, out var crashes);
+            "a guess", Describe, [1, 1], Plenty, ref error, out var loss);
 
         Assert.Equal(7, made);
-        Assert.False(crashes);
+        Assert.Equal(MetalCompilerLoss.None, loss);
         Assert.Equal(4, attempts);
     }
 
+    // macOS kills the service when it is short of memory, whatever it compiles. The readings are those before and after each of
+    // the two attempts made alone: the level, and how often it has changed.
     [Theory]
-    [InlineData("Compilation failed due to an interrupted connection: XPC_ERROR_CONNECTION_INTERRUPTED.", true)]
-    [InlineData("XPC_ERROR_CONNECTION_INVALID", true)]
-    [InlineData("program_source:4:2: error: use of undeclared identifier", false)]
-    [InlineData(null, false)]
-    public void OnlyAServiceThatWentAwayIsAFailureOfTheService(string? description, bool failure) =>
-        Assert.Equal(failure, MetalCompilerService.IsFailure(description));
+    [InlineData("Normal,0 Normal,0 Normal,0 Normal,0", "Crashes")]
+    [InlineData("Normal,3 Normal,3 Normal,3 Normal,3", "Crashes")]
+    [InlineData("Warn,1 Warn,1 Warn,1 Warn,1", "Unexplained")]
+    [InlineData("Critical,1 Normal,2 Normal,2 Normal,2", "Unexplained")]
+    [InlineData("Normal,0 Normal,0 Normal,0 Warn,1", "Unexplained")]
+    [InlineData("Normal,0 Normal,2 Normal,2 Normal,2", "Unexplained")]
+    [InlineData("Unknown,0 Unknown,0 Unknown,0 Unknown,0", "Unexplained")]
+    public void AServiceThatGoesAwayWhileMemoryIsShortDoesNotProveTheShaderCrashesIt(string readings, string expected)
+    {
+        var memory = new Queue<(MetalMemoryPressure, long)>(readings.Split(' ').Select(static reading =>
+            (Enum.Parse<MetalMemoryPressure>(reading.Split(',')[0]), long.Parse(reading.Split(',')[1]))));
+        var attempts = 0;
+        nint error = 0;
+        var made = MetalCompilerService.Run(
+            new MetalCompileGate(), (ref nint next) =>
+            {
+                attempts++;
+                next = WentAway;
+                return 0;
+            },
+            "a large shader", Describe, [1, 1], memory.Dequeue, ref error, out var loss);
+
+        Assert.Equal(0, made);
+        Assert.Equal(3, attempts);
+        Assert.Equal(expected, loss.ToString());
+    }
+
+    // Attempts the game compiled beside do not count, up to a number of them; after that the shader is still not the only suspect.
+    [Fact]
+    public void AGuessTheGameAlwaysCompilesBesideIsNotProvenToCrashTheService()
+    {
+        var gate = new MetalCompileGate();
+        var attempts = 0;
+        nint error = 0;
+        using var background = MetalCompilerService.Background();
+        var made = MetalCompilerService.Run(
+            gate, (ref nint next) =>
+            {
+                attempts++;
+                Task.Run(() =>
+                {
+                    gate.EnterBeside(background: false);
+                    gate.Exit(alone: false, background: false);
+                }).Wait();
+                next = WentAway;
+                return 0;
+            },
+            "a guess", Describe, [1, 1], Plenty, ref error, out var loss);
+
+        Assert.Equal(0, made);
+        Assert.Equal(6, attempts);
+        Assert.Equal(MetalCompilerLoss.Unexplained, loss);
+    }
 }

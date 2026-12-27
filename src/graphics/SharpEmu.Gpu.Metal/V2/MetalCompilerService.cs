@@ -3,6 +3,22 @@
 
 namespace SharpEmu.Gpu.Metal.V2;
 
+/// <summary>What it says of a shader that the compiler service went away on it (<see cref="MetalCompilerService"/>).</summary>
+internal enum MetalCompilerLoss
+{
+    /// <summary>It did not, or the shader was built after all.</summary>
+    None,
+
+    /// <summary>
+    /// It did each time, but the shader need not be why: macOS was short of memory, which it kills the service for, or
+    /// a compile of the game's ran beside it.
+    /// </summary>
+    Unexplained,
+
+    /// <summary>It did each time, also with nothing beside it and memory to spare: the shader crashes it.</summary>
+    Crashes,
+}
+
 /// <summary>
 /// macOS turns shader source into a library, and a function into a GPU binary, in a separate process,
 /// MTLCompilerService, which runs all of this process's compiles side by side. When it goes away (it crashes on one
@@ -59,16 +75,33 @@ internal static class MetalCompilerService
     /// </summary>
     internal static nint Run(Compile compile, string what, ref nint error) => Run(compile, what, ref error, out _);
 
-    /// <summary>As above; <paramref name="crashes"/> when the service went away on it each time, with nothing beside it.</summary>
-    internal static nint Run(Compile compile, string what, ref nint error, out bool crashes) =>
-        Run(Gate, compile, what, static error => MetalNative.DescribeError(error), AloneDelaysMs, ref error, out crashes);
+    /// <summary>As above, with what a service that went away each time says of the shader.</summary>
+    internal static nint Run(Compile compile, string what, ref nint error, out MetalCompilerLoss loss)
+    {
+        var made = Run(Gate, compile, what, static error => MetalNative.DescribeError(error), AloneDelaysMs, MemoryNow, ref error, out loss);
+        t_lastLoss = loss;
+        return made;
+    }
 
-    /// <summary>As above, with the gate, how an error is described and the pauses given.</summary>
+    [ThreadStatic]
+    private static MetalCompilerLoss t_lastLoss;
+
+    /// <summary>What this thread's last compile said of its shader, for a caller some calls above it.</summary>
+    internal static MetalCompilerLoss LastLoss => t_lastLoss;
+
+    // The level, and how often it has changed: a shortage may come and go within one compile.
+    private static (MetalMemoryPressure Level, long Changes) MemoryNow() =>
+        (MetalHostMemory.ReadPressureLevel(), MetalHostMemory.PressureEvents);
+
+    /// <summary>
+    /// As above, with the gate, how an error is described, the pauses, and the memory pressure and the number of its changes
+    /// so far given.
+    /// </summary>
     internal static nint Run(
         MetalCompileGate gate, Compile compile, string what, Func<nint, string> describe, ReadOnlySpan<int> aloneDelaysMs,
-        ref nint error, out bool crashes)
+        Func<(MetalMemoryPressure Level, long Changes)> memory, ref nint error, out MetalCompilerLoss loss)
     {
-        crashes = false;
+        loss = MetalCompilerLoss.None;
         var background = InBackground;
         nint made;
         gate.EnterBeside(background);
@@ -82,12 +115,15 @@ internal static class MetalCompilerService
         }
 
         var disturbed = 0;
+        var explained = true;
         for (var attempt = 0; made == 0 && error != 0 && IsFailure(describe(error)); attempt++)
         {
             if (attempt == aloneDelaysMs.Length)
             {
-                crashes = true;
-                Console.Error.WriteLine($"[METAL-V2][WARN] The Metal compiler service keeps going away while it builds {what} with nothing beside it.");
+                loss = explained ? MetalCompilerLoss.Crashes : MetalCompilerLoss.Unexplained;
+                Console.Error.WriteLine(
+                    $"[METAL-V2][WARN] The Metal compiler service keeps going away while it builds {what} " +
+                    (explained ? "with nothing beside it." : "(macOS was short of memory, or the game compiled beside it)."));
                 break;
             }
 
@@ -99,6 +135,7 @@ internal static class MetalCompilerService
             error = 0;
             var joined = false;
             gate.EnterAlone(background);
+            var before = memory();
             try
             {
                 made = compile(ref error);
@@ -116,6 +153,11 @@ internal static class MetalCompilerService
             {
                 // A compile of the game's started beside this one, and either may be the one to blame.
                 attempt--;
+            }
+            else
+            {
+                // Neither is the shader's doing for certain (MetalCompilerLoss.Unexplained).
+                explained &= !joined && before.Level == MetalMemoryPressure.Normal && memory() == before;
             }
         }
 

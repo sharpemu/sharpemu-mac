@@ -103,6 +103,20 @@ public sealed class StaticUnitQueueTests
     public void OnlyLargeCreatedComputesAreTakenByDefault(string computes, int codeSize, bool taken) =>
         Assert.Equal(taken, MetalStaticPrecompile.TakesCreated(Enum.Parse<MetalStaticPrecompile.ComputePrograms>(computes), (uint)codeSize));
 
+    // A later session takes a unit again that says nothing about itself: the compiler service went away, and need not have
+    // because of it. One that crashes it is remembered like a finished one.
+    [Theory]
+    [InlineData(false, false, false, false, true)]
+    [InlineData(false, true, false, false, false)]
+    [InlineData(false, true, true, false, true)]
+    [InlineData(true, true, false, false, true)]
+    [InlineData(false, false, false, true, false)]
+    [InlineData(false, true, false, true, false)]
+    [InlineData(true, false, false, true, false)]
+    [InlineData(false, false, true, true, false)]
+    public void AUnitTheCompilerServiceDidNotAnswerForIsTakenAgain(bool hold, bool compute, bool crashes, bool unanswered, bool remembered) =>
+        Assert.Equal(remembered, MetalStaticPrecompile.Remembers(hold, compute, crashes, unanswered));
+
     [Fact]
     public void AnUnmadePlanIsNotAFinishedOne()
     {

@@ -174,11 +174,11 @@ public sealed class MetalBinaryArchiveUnpackableTests(ITestOutputHelper output) 
             nint crashing = 0;
             var tried = 0;
             using var writing = MetalBinaryArchive.Open(_root, Device.Value, $"{Translator}-{known}", Budget);
-            writing.CrashesCompilerForTest = descriptor =>
+            writing.CompilerLossForTest = descriptor =>
             {
                 crashing = crashing == 0 ? descriptor : crashing;
                 tried += descriptor == crashing ? 1 : 0;
-                return known == 0 && descriptor == crashing;
+                return known == 0 && descriptor == crashing ? MetalCompilerLoss.Crashes : MetalCompilerLoss.None;
             };
             Assert.True(writing.WaitLoaded(TimeSpan.FromSeconds(10)));
             Note(writing, library, MixedSet);
@@ -196,15 +196,76 @@ public sealed class MetalBinaryArchiveUnpackableTests(ITestOutputHelper output) 
         Assert.Single(System.IO.Directory.GetFiles(_root, MetalCrashingPipelines.FileName, SearchOption.AllDirectories));
     }
 
+    // One the service went away on while macOS was short of memory: the next start archives it like the others, unless the
+    // service goes away on it there too. Then no later one tries it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void APipelineTheServiceWentAwayOnForNoKnownReasonIsTriedAgainByTheNextStart(bool again)
+    {
+        if (!RequireDevice()) return;
+        var library = Compile(Source);
+        for (var start = 0; start < 3; start++)
+        {
+            nint suspected = 0;
+            using var writing = MetalBinaryArchive.Open(_root, Device.Value, $"{Translator}-{start}", Budget);
+            writing.CompilerLossForTest = descriptor =>
+            {
+                suspected = suspected == 0 ? descriptor : suspected;
+                return descriptor == suspected && (start == 0 || (again && start == 1)) ? MetalCompilerLoss.Unexplained : MetalCompilerLoss.None;
+            };
+            Assert.True(writing.WaitLoaded(TimeSpan.FromSeconds(10)));
+            Note(writing, library, MixedSet);
+            Assert.True(writing.Flush(wait: true, Timeout.InfiniteTimeSpan));
+            Assert.Equal(MixedSet.Length - (start == 0 || again ? 1 : 0), writing.Counters.PipelinesAdded);
+            Assert.Equal(again && start == 2 ? 1 : 0, writing.CapturesKnownToCrash);
+        }
+
+        Release(library);
+    }
+
+    [Fact]
+    public void ALibraryIsListedOnceTwoStartsLostTheServiceOnItOrOneHasProvenIt()
+    {
+        var directory = System.IO.Directory.CreateDirectory(_root).FullName;
+        MetalCrashingPipelines Start() => new(directory);
+
+        // A loss that has another explanation is this start's reason to leave the pipeline alone, and no later one's.
+        var first = Start();
+        Assert.False(first.Add(VertexKey, "suspected", MetalCompilerLoss.Unexplained));
+        Assert.False(first.Add(VertexKey, "again in the same start", MetalCompilerLoss.Unexplained));
+        Assert.False(first.Add(PixelKey, "suspected and then built", MetalCompilerLoss.Unexplained));
+        Assert.True(first.Contains(VertexKey));
+        Assert.False(first.IsListed(VertexKey));
+        Assert.Equal(0, Start().Count);
+
+        // The service answers for one of them in the second start, and goes away on the other again.
+        var second = Start();
+        Assert.False(second.Contains(VertexKey) || second.Contains(PixelKey));
+        second.Clear(PixelKey);
+        Assert.True(second.Add(VertexKey, "suspected twice", MetalCompilerLoss.Unexplained));
+        Assert.True(second.IsListed(VertexKey));
+
+        var third = Start();
+        Assert.True(third.Contains(VertexKey) && third.IsListed(VertexKey));
+        Assert.Equal(1, third.Count);
+        // Cleared, so this loss is a first one again; and a proven one needs no second start.
+        Assert.False(third.Add(PixelKey, "suspected anew", MetalCompilerLoss.Unexplained));
+        Assert.True(third.Add(MeshKey, "proven", MetalCompilerLoss.Crashes));
+        Assert.True(Start().Contains(MeshKey));
+        Assert.False(Start().Contains(PixelKey));
+    }
+
     [Fact]
     public void ALibraryTheCompilerCrashesOnIsKnownToALaterStart()
     {
         var directory = System.IO.Directory.CreateDirectory(_root).FullName;
         var crashing = new MetalCrashingPipelines(directory);
         Assert.False(crashing.Contains(VertexKey));
-        crashing.Add(VertexKey, "Compute library\nof two lines");
-        crashing.Add(VertexKey, "again");
-        crashing.Add(default, "no key");
+        crashing.Add(VertexKey, "Compute library\nof two lines", MetalCompilerLoss.Crashes);
+        crashing.Add(VertexKey, "again", MetalCompilerLoss.Crashes);
+        crashing.Add(default, "no key", MetalCompilerLoss.Crashes);
+        crashing.Add(PixelKey, "no loss", MetalCompilerLoss.None);
         Assert.True(crashing.Contains(VertexKey));
 
         var later = new MetalCrashingPipelines(directory);

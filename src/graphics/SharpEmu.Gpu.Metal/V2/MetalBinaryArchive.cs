@@ -705,8 +705,14 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     /// <summary>Whether the library file of <paramref name="key"/> is on disk (or being written).</summary>
     public bool HasLibrary(UInt128 key) => key != default && (_known.ContainsKey(key) || _pending.ContainsKey(key));
 
-    /// <summary>Whether storing the library of <paramref name="key"/> takes the Metal compiler service down.</summary>
+    /// <summary>
+    /// Whether storing the library of <paramref name="key"/> takes the Metal compiler service down, or has in this session,
+    /// so that this session does not try it again.
+    /// </summary>
     public bool CrashesCompiler(UInt128 key) => _crashing.Contains(key);
+
+    /// <summary>Whether no later session tries to store the library of <paramref name="key"/> either.</summary>
+    public bool IsKnownToCrashCompiler(UInt128 key) => _crashing.IsListed(key);
 
     /// <summary>Whether the library file of <paramref name="key"/> is written (a compute's holds its pipeline's binary too).</summary>
     public bool IsStored(UInt128 key) => key != default && _known.ContainsKey(key);
@@ -757,9 +763,10 @@ internal sealed partial class MetalBinaryArchive : IDisposable
                 return -1;
             }
 
-            if (!Add(archive, kind, descriptor, out refusal, out var crashes))
+            var stored = Add(archive, kind, descriptor, out refusal, out var loss);
+            NoteLoss(loss, key, $"{kind} library");
+            if (!stored)
             {
-                NoteCrash(crashes, key, $"{kind} library");
                 return -1;
             }
 
@@ -1167,17 +1174,14 @@ internal sealed partial class MetalBinaryArchive : IDisposable
                 return;
             }
 
-            if (job.AddToSegment && AddToSegment(job.Pipeline, job.Descriptor, job.Pair))
+            var loss = job.AddToSegment ? AddToSegment(job.Pipeline, job.Descriptor, job.Pair) : MetalCompilerLoss.None;
+            // Its libraries would be written from the same pipeline.
+            if (loss == MetalCompilerLoss.None && (job.Key0 != default || job.Key1 != default))
             {
-                // Its libraries would be written from the same pipeline.
-                NoteCrash(true, crashKey, description);
-                return;
+                loss = WriteLibraries(job.Pipeline, job.Descriptor, job.Key0, job.Key1);
             }
 
-            if (job.Key0 != default || job.Key1 != default)
-            {
-                NoteCrash(WriteLibraries(job.Pipeline, job.Descriptor, job.Key0, job.Key1), crashKey, description);
-            }
+            NoteLoss(loss, crashKey, description);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -1201,33 +1205,36 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     /// <summary>Captures left out because the compiler service goes away on them, for tests.</summary>
     internal int CapturesKnownToCrash => Volatile.Read(ref _capturesKnownToCrash);
 
-    /// <summary>The descriptors the compiler service is taken to go away on, for tests: no shader made here does that.</summary>
-    internal Func<nint, bool>? CrashesCompilerForTest { get; set; }
+    /// <summary>What the compiler service is taken to do on a descriptor, for tests: no shader made here takes it away.</summary>
+    internal Func<nint, MetalCompilerLoss>? CompilerLossForTest { get; set; }
 
-    private void NoteCrash(bool crashes, UInt128 key, string description)
+    /// <summary>What a compile for the library of <paramref name="key"/>, or for the pipeline of that key, did to the compiler service.</summary>
+    internal void NoteLoss(MetalCompilerLoss loss, UInt128 key, string description)
     {
-        if (!crashes)
+        if (loss == MetalCompilerLoss.None)
         {
+            _crashing.Clear(key);
             return;
         }
 
-        _crashing.Add(key, description);
-        Console.Error.WriteLine($"[METAL-V2][ARCHIVE][WARN] The Metal compiler crashes on a pipeline when it is archived; no start tries it again: {description}");
+        Console.Error.WriteLine(_crashing.Add(key, description, loss)
+            ? $"[METAL-V2][ARCHIVE][WARN] The Metal compiler crashes on a pipeline when it is archived; no start tries it again: {description}"
+            : $"[METAL-V2][ARCHIVE][WARN] The Metal compiler service went away on a pipeline that need not be why; the next start tries it again: {description}");
     }
 
-    // Whether the compiler service goes away on it.
-    private bool AddToSegment(PipelineKind kind, nint descriptor, ulong pair)
+    // What the compiler service did on it.
+    private MetalCompilerLoss AddToSegment(PipelineKind kind, nint descriptor, ulong pair)
     {
         if (_segment == 0)
         {
             _segment = NewArchive(null);
             if (_segment == 0)
             {
-                return false;
+                return MetalCompilerLoss.None;
             }
         }
 
-        if (Add(_segment, kind, descriptor, out _, out var crashes))
+        if (Add(_segment, kind, descriptor, out _, out var loss))
         {
             MetalNative.Send(descriptor, SelRetain);
             _segmentEntries.Add(new SegmentEntry(kind, descriptor, pair));
@@ -1237,7 +1244,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             Interlocked.Increment(ref _pipelinesAdded);
         }
 
-        return crashes;
+        return loss;
     }
 
     // A flush also serializes what was added since the last one, so it is sized by what the
@@ -1616,25 +1623,25 @@ internal sealed partial class MetalBinaryArchive : IDisposable
                $"samples={MetalNative.SendUInteger(descriptor, MetalNative.Selector(entry.Kind == PipelineKind.Mesh ? "rasterSampleCount" : "sampleCount"))}";
     }
 
-    // Whether the compiler service goes away on it.
-    private bool WriteLibraries(PipelineKind kind, nint descriptor, UInt128 first, UInt128 second)
+    // What the compiler service did on it.
+    private MetalCompilerLoss WriteLibraries(PipelineKind kind, nint descriptor, UInt128 first, UInt128 second)
     {
         if (kind != PipelineKind.Compute && !StageEntryPointsDiffer(kind, descriptor))
         {
-            return false;
+            return MetalCompilerLoss.None;
         }
 
         var archive = NewArchive(null);
         if (archive == 0)
         {
-            return false;
+            return MetalCompilerLoss.None;
         }
 
         try
         {
-            if (!Add(archive, kind, descriptor, out _, out var crashes))
+            if (!Add(archive, kind, descriptor, out _, out var loss))
             {
-                return crashes;
+                return loss;
             }
 
             var target = first != default ? first : second;
@@ -1642,7 +1649,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             var bytes = Serialize(archive, path);
             if (bytes < 0)
             {
-                return false;
+                return MetalCompilerLoss.None;
             }
 
             _known.TryAdd(target, 0);
@@ -1662,7 +1669,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
             MetalArchiverFolder.Release(archive);
         }
 
-        return false;
+        return MetalCompilerLoss.None;
     }
 
     // A file's library is found by entry point name, so a stage whose name another stage
@@ -1684,13 +1691,12 @@ internal sealed partial class MetalBinaryArchive : IDisposable
 
     private bool Add(nint archive, PipelineKind kind, nint descriptor) => Add(archive, kind, descriptor, out _, out _);
 
-    // crashes: the compiler service goes away on it each time, also with nothing beside it.
-    private bool Add(nint archive, PipelineKind kind, nint descriptor, out string? refusal, out bool crashes)
+    private bool Add(nint archive, PipelineKind kind, nint descriptor, out string? refusal, out MetalCompilerLoss loss)
     {
-        if (CrashesCompilerForTest?.Invoke(descriptor) == true)
+        if (CompilerLossForTest?.Invoke(descriptor) is { } forced and not MetalCompilerLoss.None)
         {
             refusal = "the compiler service went away (test)";
-            crashes = true;
+            loss = forced;
             return false;
         }
 
@@ -1706,7 +1712,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
                 (ref nint next) => SendBoolError(archive, MetalNative.Selector(selector), descriptor, ref next) ? 1 : 0,
                 $"a {kind} pipeline for the archive",
                 ref error,
-                out crashes) != 0)
+                out loss) != 0)
         {
             return true;
         }
