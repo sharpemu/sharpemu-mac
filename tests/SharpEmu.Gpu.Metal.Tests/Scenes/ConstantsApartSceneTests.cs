@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using SharpEmu.Gpu.Metal.V2;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -342,5 +343,28 @@ public sealed class ConstantsApartSceneTests(ITestOutputHelper output) : SceneTe
 
         // The submission had ended when the first was compared; the waits after it can tell.
         Assert.Equal((3L, 1L), (rig.Host.ConstantBlocks.Checked.Changed, rig.Host.ConstantBlocks.Checked.Unclear));
+    }
+
+    // The callers of a small read that waits, for a line that names each reader once: looked up once for a program, and for the
+    // stream's own reads the first times and a few of the rest.
+    [Fact]
+    public void AWaitingReadIsLookedUpOnceForAProgram()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        try
+        {
+            MaterializingShader.Hash = 0x51;
+            Assert.True(rig.Host.LooksAtSmallReadWait());
+            for (var read = 0; read < 1000; read++) Assert.False(rig.Host.LooksAtSmallReadWait());
+            MaterializingShader.Hash = 0x52;
+            Assert.True(rig.Host.LooksAtSmallReadWait());
+        }
+        finally
+        {
+            MaterializingShader.Hash = 0;
+        }
+
+        Assert.Equal(256 + 4, Enumerable.Range(0, 512).Count(_ => rig.Host.LooksAtSmallReadWait()));
     }
 }

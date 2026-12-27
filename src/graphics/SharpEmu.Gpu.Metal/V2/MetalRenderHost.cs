@@ -2946,9 +2946,20 @@ internal sealed partial class MetalRenderHost :
     private const int SmallReadWaitCallers = 10;
     private readonly HashSet<string> _smallReadWaitSites = new(StringComparer.Ordinal);
 
+    // The programs whose reads were looked at, and how many of the stream's own were. Looking up the callers costs more than most
+    // of these reads wait (a write fence may have passed already), and one program's resolution always reads the same way.
+    private readonly HashSet<ulong> _smallReadWaitPrograms = [];
+    private long _smallReadWaitsOfStream;
+
+    internal bool LooksAtSmallReadWait()
+    {
+        var program = SharpEmu.ShaderCompiler.Resources.MaterializingShader.Hash;
+        return program != 0 ? _smallReadWaitPrograms.Add(program) : ++_smallReadWaitsOfStream <= 256 || _smallReadWaitsOfStream % 64 == 0;
+    }
+
     private void ReportSmallReadWaitSite(ulong address, ulong size)
     {
-        if (_smallReadWaitSites.Count >= MaxSmallReadWaitSites)
+        if (_smallReadWaitSites.Count >= MaxSmallReadWaitSites || !LooksAtSmallReadWait())
         {
             return;
         }
