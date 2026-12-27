@@ -614,55 +614,16 @@ public static class VertexInputResolver
     {
         attributes = [];
         buffers = [];
-        var semantics = metadata.InputSemantics;
-        if (semantics.Length > VertexInputInfo.MaxBuffers)
+        Span<byte> attributeBytes = stackalloc byte[MaxAttributeTableBytes];
+        Span<byte> bufferBytes = stackalloc byte[MaxBufferTableBytes];
+        if (!TryReadTableBytes(new GuestTables(context), metadata.InputSemantics, attributeTable, bufferTable, attributeBytes, bufferBytes,
+            out var attributeLength, out var bufferLength))
         {
             return false;
         }
 
-        var lowest = uint.MaxValue;
-        var highest = 0u;
-        foreach (var word in semantics)
-        {
-            var semantic = new ShaderInputSemantic(word);
-            if (semantic.StaticBufferIndex || semantic.StaticAttribute)
-            {
-                return false;
-            }
-
-            lowest = Math.Min(lowest, semantic.Semantic);
-            highest = Math.Max(highest, semantic.Semantic);
-        }
-
-        // A semantic is eight bits, so the words it can name span at most 256.
-        Span<byte> attributeBytes = stackalloc byte[256 * sizeof(uint)];
-        attributeBytes = attributeBytes[..(int)((highest - lowest + 1) * sizeof(uint))];
-        if (!context.Memory.TryRead(attributeTable + lowest * sizeof(uint), attributeBytes))
-        {
-            return false;
-        }
-
-        var highestBuffer = 0u;
-        foreach (var word in semantics)
-        {
-            var attribute = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(
-                attributeBytes[(int)((new ShaderInputSemantic(word).Semantic - lowest) * sizeof(uint))..]);
-            var index = attribute & 0x1Fu;
-            if (index >= VertexInputInfo.MaxBuffers)
-            {
-                return false;
-            }
-
-            highestBuffer = Math.Max(highestBuffer, index);
-        }
-
-        Span<byte> bufferBytes = stackalloc byte[VertexInputInfo.MaxBuffers * BufferDescriptorBytes];
-        bufferBytes = bufferBytes[..(int)((highestBuffer + 1) * BufferDescriptorBytes)];
-        if (!context.Memory.TryRead(bufferTable, bufferBytes))
-        {
-            return false;
-        }
-
+        attributeBytes = attributeBytes[..attributeLength];
+        bufferBytes = bufferBytes[..bufferLength];
         var memo = metadata.Layout;
         if (memo is not null &&
             attributeBytes.SequenceEqual(memo.AttributeBytes) && bufferBytes.SequenceEqual(memo.BufferBytes))
@@ -689,6 +650,103 @@ public static class VertexInputResolver
             }
         }
 
+        var layout = DecodeLayout(metadata.InputSemantics, attributeBytes, bufferBytes, shaderAddress);
+        attributes = layout.Attributes;
+        buffers = layout.Buffers;
+        metadata.Layout = layout;
+        metadata.LayoutHash = contentHash;
+        if (cache.CollectStatistics) cache.RecordLookup(VertexLayoutLookup.Decoded);
+        return true;
+    }
+
+    // How a draw's vertex tables are read.
+    private interface ITableReader
+    {
+        bool TryRead(ulong address, Span<byte> destination);
+    }
+
+    private readonly struct GuestTables(CpuContext context) : ITableReader
+    {
+        public bool TryRead(ulong address, Span<byte> destination) => context.Memory.TryRead(address, destination);
+    }
+
+    // The host's resident read: refused where the GPU may still write the bytes, and on a thread that resolves ahead of the
+    // worker noted for the check at the take.
+    private readonly struct ResidentTables(IShaderPipelineHost host) : ITableReader
+    {
+        public bool TryRead(ulong address, Span<byte> destination) => host.TryReadResidentGuestBytes(address, destination, clean: false);
+    }
+
+    // A semantic is eight bits, so the words it can name span at most 256.
+    private const int MaxAttributeTableBytes = 256 * sizeof(uint);
+    private const int MaxBufferTableBytes = VertexInputInfo.MaxBuffers * BufferDescriptorBytes;
+
+    // The attribute words from the lowest to the highest semantic, and the descriptors from the table's first to the highest
+    // an attribute names. False for tables not read whole and for semantics or attributes only the word-by-word path reports.
+    private static bool TryReadTableBytes<TReader>(TReader reader, uint[] semantics, ulong attributeTable, ulong bufferTable,
+        Span<byte> attributeBytes, Span<byte> bufferBytes, out int attributeLength, out int bufferLength) where TReader : struct, ITableReader
+    {
+        attributeLength = 0;
+        bufferLength = 0;
+        if (semantics.Length > VertexInputInfo.MaxBuffers)
+        {
+            return false;
+        }
+
+        var lowest = uint.MaxValue;
+        var highest = 0u;
+        foreach (var word in semantics)
+        {
+            var semantic = new ShaderInputSemantic(word);
+            if (semantic.StaticBufferIndex || semantic.StaticAttribute)
+            {
+                return false;
+            }
+
+            lowest = Math.Min(lowest, semantic.Semantic);
+            highest = Math.Max(highest, semantic.Semantic);
+        }
+
+        attributeLength = (int)((highest - lowest + 1) * sizeof(uint));
+        attributeBytes = attributeBytes[..attributeLength];
+        if (!reader.TryRead(attributeTable + lowest * sizeof(uint), attributeBytes))
+        {
+            return false;
+        }
+
+        var highestBuffer = 0u;
+        foreach (var word in semantics)
+        {
+            var attribute = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(
+                attributeBytes[(int)((new ShaderInputSemantic(word).Semantic - lowest) * sizeof(uint))..]);
+            var index = attribute & 0x1Fu;
+            if (index >= VertexInputInfo.MaxBuffers)
+            {
+                return false;
+            }
+
+            highestBuffer = Math.Max(highestBuffer, index);
+        }
+
+        bufferLength = (int)((highestBuffer + 1) * BufferDescriptorBytes);
+        return reader.TryRead(bufferTable, bufferBytes[..bufferLength]);
+    }
+
+    private static uint LowestSemantic(uint[] semantics)
+    {
+        var lowest = uint.MaxValue;
+        foreach (var word in semantics)
+        {
+            lowest = Math.Min(lowest, new ShaderInputSemantic(word).Semantic);
+        }
+
+        return lowest;
+    }
+
+    // The attributes and buffers of table bytes TryReadTableBytes read.
+    private static VertexLayoutMemo DecodeLayout(uint[] semantics, ReadOnlySpan<byte> attributeBytes, ReadOnlySpan<byte> bufferBytes, ulong shaderAddress)
+    {
+        var lowest = LowestSemantic(semantics);
         var resources = _attributeScratch ??= new List<VertexAttributeResource>(VertexInputInfo.MaxBuffers);
         resources.Clear();
         Span<uint> descriptorWords = stackalloc uint[BufferDescriptorBytes / sizeof(uint)];
@@ -706,13 +764,53 @@ public static class VertexInputResolver
             AddResource(semantic, attribute, descriptorWords, resources);
         }
 
-        buffers = MergeBuffers(resources, shaderAddress);
-        attributes = resources.ToArray();
+        var buffers = MergeBuffers(resources, shaderAddress);
+        var attributes = resources.ToArray();
         resources.Clear();
-        metadata.Layout = new VertexLayoutMemo(attributeBytes.ToArray(), bufferBytes.ToArray(), attributes, buffers);
-        metadata.LayoutHash = contentHash;
-        if (cache.CollectStatistics) cache.RecordLookup(VertexLayoutLookup.Decoded);
-        return true;
+        return new VertexLayoutMemo(attributeBytes.ToArray(), bufferBytes.ToArray(), attributes, buffers);
+    }
+
+    // The draw's layout off the shared tier (ShaderPipelineCache.ResolveShapes): last when its bytes are what the tables hold,
+    // else decoded from them as a full resolution decodes them. Null where that resolution has to read them: a null pointer, a
+    // table the GPU may still write or that is not read whole, and what is reported as an error.
+    internal static VertexLayoutMemo? ReadResidentLayout(IShaderPipelineHost host, VertexTableMetadata metadata, ulong attributeTable,
+        ulong bufferTable, ulong shaderAddress, VertexLayoutMemo? last)
+    {
+        if (attributeTable == 0 || bufferTable == 0)
+        {
+            return null;
+        }
+
+        Span<byte> attributeBytes = stackalloc byte[MaxAttributeTableBytes];
+        Span<byte> bufferBytes = stackalloc byte[MaxBufferTableBytes];
+        if (!TryReadTableBytes(new ResidentTables(host), metadata.InputSemantics, attributeTable, bufferTable, attributeBytes, bufferBytes,
+            out var attributeLength, out var bufferLength))
+        {
+            return null;
+        }
+
+        attributeBytes = attributeBytes[..attributeLength];
+        bufferBytes = bufferBytes[..bufferLength];
+        return last is not null && attributeBytes.SequenceEqual(last.AttributeBytes) && bufferBytes.SequenceEqual(last.BufferBytes)
+            ? last
+            : DecodeLayout(metadata.InputSemantics, attributeBytes, bufferBytes, shaderAddress);
+    }
+
+    // The words a layout was decoded from, for a later comparison with the guest's tables (SameTableWords).
+    internal static VertexTableWords TableWordsOf(VertexTableMetadata metadata, VertexLayoutMemo layout)
+    {
+        var words = new uint[(layout.AttributeBytes.Length + layout.BufferBytes.Length) / sizeof(uint)];
+        var bytes = MemoryMarshal.AsBytes(words.AsSpan());
+        layout.AttributeBytes.CopyTo(bytes);
+        layout.BufferBytes.CopyTo(bytes[layout.AttributeBytes.Length..]);
+        return new VertexTableWords
+        {
+            FirstAttribute = LowestSemantic(metadata.InputSemantics),
+            AttributeCount = layout.AttributeBytes.Length / sizeof(uint),
+            FirstBuffer = 0,
+            BufferCount = layout.BufferBytes.Length / BufferDescriptorBytes,
+            Words = words,
+        };
     }
 
     private const int BufferDescriptorBytes = 16;

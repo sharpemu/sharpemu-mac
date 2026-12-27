@@ -209,21 +209,6 @@ public sealed partial class KeptStageInputsTests
         Assert.Contains("verify_raced=(changed=0,came_and_went=0,superseded=0)", Report());
     }
 
-    // The attributes and buffers of a program that reads vertex tables come from where its user data points.
-    [Fact]
-    public void ResolveShape_KeepsNoneOfAProgramThatReadsVertexTables()
-    {
-        var cache = ShapeCache();
-        _banks.Shader.Vertex.ExportAddress = VertexAddress;
-        PointAtTables(AttributeTable, BufferTable);
-        Programs(cache, pixelActive: true);
-        PointPixelAt(ShapeDescriptor(1));
-        Programs(cache, pixelActive: true);
-        var report = Shapes();
-        Assert.Contains("taken=0,kept=0,", report);
-        Assert.Contains("no_table_metadata=0,vertex_tables=2)", report);
-    }
-
     // A fused program run as a primitive shader reads its user data behind the pointer in s[0:1], which is a register.
     [Fact]
     public void ResolveShape_PutsTheGeometryPointerBeforeTheUserDataOfAFusedProgram()
@@ -431,14 +416,14 @@ public sealed partial class KeptStageInputsTests
             shapes.Store(7, variant);
         }
 
-        Assert.All(variants, variant => Assert.Same(variant, shapes.Find(7, [1, 2])!.WithOutputs(variant.OutputMask)));
-        Assert.Null(shapes.Find(7, [1, 2])!.WithOutputs(3));
+        Assert.All(variants, variant => Assert.Same(variant, shapes.Find(7, [1, 2])!.With([], variant.OutputMask)));
+        Assert.Null(shapes.Find(7, [1, 2])!.With([], 3));
 
         // The same params again replace their variant alone.
         var again = Variant(1);
         shapes.Store(7, again);
-        Assert.Same(again, shapes.Find(7, [1, 2])!.WithOutputs(1));
-        Assert.Same(variants[3], shapes.Find(7, [1, 2])!.WithOutputs(2));
+        Assert.Same(again, shapes.Find(7, [1, 2])!.With([], 1));
+        Assert.Same(variants[3], shapes.Find(7, [1, 2])!.With([], 2));
 
         // Past the most kept, the one kept longest ago goes.
         for (var mask = 100u; mask < 100 + GraphicsResolveShapes.MaxVariants - 1; mask++)
@@ -446,8 +431,8 @@ public sealed partial class KeptStageInputsTests
             shapes.Store(7, Variant(mask));
         }
 
-        Assert.Same(again, shapes.Find(7, [1, 2])!.WithOutputs(1));
-        Assert.Null(shapes.Find(7, [1, 2])!.WithOutputs(2));
+        Assert.Same(again, shapes.Find(7, [1, 2])!.With([], 1));
+        Assert.Null(shapes.Find(7, [1, 2])!.With([], 2));
 
         // A program replaced since: none of the older ones stands.
         var later = Variant(5, epoch: 2);

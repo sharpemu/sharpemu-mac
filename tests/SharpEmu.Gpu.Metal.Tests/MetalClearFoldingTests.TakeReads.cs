@@ -51,6 +51,37 @@ public sealed unsafe partial class MetalClearFoldingTests
         return taken;
     }
 
+    // The two reads a draw answered from a shape makes of its vertex tables (VertexInputResolver.ReadResidentLayout): refused
+    // while a store into either is pending, and one recorded after them refuses the take, pending or landed.
+    [Theory]
+    [InlineData(0x404UL, false)]
+    [InlineData(0x2000CUL, false)]
+    [InlineData(0x600UL, true)]
+    public void AStoreIntoAVertexTableRefusesItsReadOrTheTake(ulong offset, bool beside)
+    {
+        if (!RequireDevice()) return;
+        using var scope = new TakeReadsScope(1);
+        static bool ReadTables(MetalRenderHost host)
+        {
+            Span<byte> attributes = stackalloc byte[8], buffers = stackalloc byte[32];
+            return host.TryReadResidentGuestBytes(LevelBase + 0x400, attributes, clean: false) &&
+                host.TryReadResidentGuestBytes(LevelBase + 0x20000, buffers, clean: false);
+        }
+
+        foreach (var retired in new[] { false, true })
+        {
+            using var rig = new Rig(Device.Value);
+            FillLevels(rig);
+            var assumptions = Resolve(rig.Host, () => Assert.True(ReadTables(rig.Host)));
+            Assert.Equal(beside, TakenAfterWrite(rig.Host, assumptions, LevelBase + offset, sizeof(uint), retired));
+            if (!retired)
+            {
+                Assert.Equal(beside, ReadTables(rig.Host));
+                ((IConcurrentResolveHost)rig.Host).ReleaseAssumptions(Resolve(rig.Host, () => Assert.Equal(beside, ReadTables(rig.Host))));
+            }
+        }
+    }
+
     // A word at +4 of a clean page, and one at +0x84 served from the line read with a word before it. The write is a store
     // beside them in the page (taken only with the switch on), over them, or beside them in the 64 bytes a part stands for.
     [Theory]

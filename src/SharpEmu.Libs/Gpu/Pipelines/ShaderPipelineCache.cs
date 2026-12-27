@@ -859,13 +859,13 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                     GraphicsResolveMemo.NoteNotAdmitted();
                     cacheable = false;
                     var shapes = LiveSwitches.ResolveShapes.Value;
-                    if (shapes != 0 && TryTakeResolveShape(memo, banks, flags, out keepShape) is { } shaped)
+                    if (shapes != 0 && TryTakeResolveShape(memo, banks, flags, out keepShape, out var shapeSource) is { } shaped)
                     {
                         GraphicsResolveMemo.NoteKeyMiss(ResolveMemoKeyMiss.UserDataOnly);
                         _graphicsShaped.Increment();
                         t_resolvePath = ResolvePath.DrawShaped;
                         return shapes == 2 || memo.Mode == ResolveMemoMode.Verify
-                            ? VerifyResolveShape(memo, shaped, banks, targetExportMapping, flags)
+                            ? VerifyResolveShape(memo, shapeSource, shaped, banks, targetExportMapping, flags)
                             : shaped;
                     }
                 }

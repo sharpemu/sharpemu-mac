@@ -25,6 +25,11 @@ internal enum ResolveShapeRefusal
     // The pixel permutation the draw's words pick reads other params than those of any draw with these registers so far, and
     // the vertex program is built for the params read (Shape.OutputMask).
     Outputs,
+    // The draw's vertex tables cannot be read here: a write of the GPU's to them is pending, or they are what a full
+    // resolution reports (VertexInputResolver.ReadResidentLayout).
+    Tables,
+    // The tables hold attributes no draw with these registers had, of which the vertex program is built (Shape.Layout).
+    Layout,
     Count,
 }
 
@@ -51,8 +56,6 @@ internal enum ResolveShapeNotKept
     PixelEntry,
     // The program's header was not read for vertex tables.
     NoTableMetadata,
-    // The program's vertex inputs come from the tables its user data names.
-    VertexTables,
     Count,
 }
 
@@ -88,10 +91,16 @@ internal sealed class GraphicsResolveShapes
         // the params of the pixel permutation this variant's vertex program was looked up for.
         public bool OutputsFollowPixel;
         public uint? OutputMask;
+        // The tables the vertex program reads, or null, and what of their attributes it is built from (StageStaticKey.AddAttributes).
+        public VertexTableMetadata? Tables;
+        public uint[] Layout = [];
+        // What the tables of the last draw that took these registers held (on the first variant).
+        public VertexLayoutMemo? Decoded;
         // Another vertex program of the same registers, kept under the same generations.
         public Shape? Next;
 
-        internal bool SameVariant(Shape other) => OutputsFollowPixel == other.OutputsFollowPixel && OutputMask == other.OutputMask;
+        internal bool SameVariant(Shape other) => OutputsFollowPixel == other.OutputsFollowPixel && OutputMask == other.OutputMask &&
+            Layout.AsSpan().SequenceEqual(other.Layout);
 
         // Whether what a draw checks of one stands for the other as well.
         internal bool SharesRegisters(Shape other) =>
@@ -101,12 +110,12 @@ internal sealed class GraphicsResolveShapes
             ReferenceEquals(PixelEntry, other.PixelEntry) && PixelSemanticCount == other.PixelSemanticCount && PixelCustomMask == other.PixelCustomMask &&
             Key.AsSpan().SequenceEqual(other.Key);
 
-        // The variant whose vertex program outputs these params, or null.
-        internal Shape? WithOutputs(uint? mask)
+        // The variant whose vertex program is built from these attributes and, given a mask, outputs these params, or null.
+        internal Shape? With(ReadOnlySpan<uint> layout, uint? mask, bool anyOutputs = false)
         {
             for (var shape = this; shape is not null; shape = shape.Next)
             {
-                if (shape.OutputMask == mask)
+                if ((anyOutputs || shape.OutputMask == mask) && layout.SequenceEqual(shape.Layout))
                 {
                     return shape;
                 }
@@ -187,10 +196,10 @@ internal sealed class GraphicsResolveShapes
         Enumerable.Range(0, (int)ResolveShapeRefusal.Count).Select(_ => new ThreadCounter()).ToArray();
     private static readonly ThreadCounter[] _stageRefused =
         Enumerable.Range(0, (int)ShaderProgramCache.UnsharedRefusal.Count).Select(_ => new ThreadCounter()).ToArray();
-    private static readonly string[] RefusalNames = ["new", "stale", "header", "semantics", "not_fast", "stage", "outputs"];
+    private static readonly string[] RefusalNames = ["new", "stale", "header", "semantics", "not_fast", "stage", "outputs", "tables", "layout"];
     private static readonly string[] NotKeptNames =
         ["unavailable", "mesh", "tessellation", "calls", "linked", "device_data", "content", "tables_dropped", "raw_program",
-            "vertex_entry", "pixel_entry", "no_table_metadata", "vertex_tables"];
+            "vertex_entry", "pixel_entry", "no_table_metadata"];
 
     public static void NoteTaken() => _taken.Increment();
 

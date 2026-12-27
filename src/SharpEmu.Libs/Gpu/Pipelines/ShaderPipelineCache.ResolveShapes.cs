@@ -16,7 +16,9 @@ namespace SharpEmu.Libs.Gpu.Pipelines;
 //
 // Where the user data words reach a full resolution (ResolveGraphicsProgramsCore), and what stands for each here:
 // - the source of each stage: made again from the draw's words, with the pointer of WithGeometryUserDataAddress;
-// - the vertex table pointers: a program that reads vertex tables has no shape;
+// - the vertex table pointers: the tables are read again for the draw, through the read that refuses what the GPU may still
+//   write and notes the answer for the check at the take. The attributes and buffers are decoded from them as a full
+//   resolution does, and what of them the vertex program is built from picks it among those kept (Shape.Layout);
 // - the program lookup: only the number of words is in its key, and that number is in the register half of the memo key;
 // - the materialization and the permutation it picks: ShaderProgramCache.TryCompleteProgramUnshared, pixel stage first,
 //   the push data cursor going on into the vertex stage;
@@ -37,11 +39,19 @@ internal sealed partial class ShaderPipelineCache
 
     private static readonly ThreadCounter _graphicsShaped = new();
 
+    [ThreadStatic]
+    private static List<uint>? t_layoutWords;
+
+    // A shape taken, with the tables its draw's vertex inputs were decoded from (null layout: the program reads none).
+    private readonly record struct TakenShape(GraphicsResolveShapes.Shape Shape, VertexLayoutMemo? Layout, ulong AttributeTable, ulong BufferTable);
+
     // The draw's programs from the shape of its registers, or null with why it is resolved in full (counted). keep: the
     // full resolution is to be kept as the shape of these registers (StoreResolveShape).
-    private GraphicsPrograms? TryTakeResolveShape(GraphicsResolveMemo memo, RegisterBanks banks, in KeptGraphicsFlags flags, out bool keep)
+    private GraphicsPrograms? TryTakeResolveShape(GraphicsResolveMemo memo, RegisterBanks banks, in KeptGraphicsFlags flags, out bool keep,
+        out TakenShape source)
     {
         keep = false;
+        source = default;
         if (memo.Shapes.Find(memo.RegisterHash, memo.RegisterKey) is not { } shape)
         {
             keep = true;
@@ -56,6 +66,7 @@ internal sealed partial class ShaderPipelineCache
             return null;
         }
 
+        var first = shape;
         var vertex = shape.VertexSource;
         var pixel = shape.PixelSource;
         if (!SameProgram(vertex, "vertex") || (pixel is not null && !SameProgram(pixel, "pixel")))
@@ -71,6 +82,39 @@ internal sealed partial class ShaderPipelineCache
             keep = true;
             GraphicsResolveShapes.NoteRefused(ResolveShapeRefusal.Semantics);
             return null;
+        }
+
+        var vertexRegisters = banks.Shader.Vertex;
+        var vertexWords = UserData(vertexRegisters.GeometryUserScalars, vertexRegisters.GeometryResource2.UserScalarCount, probeWrittenRegisters: true,
+            vertex.Address, "vertex", ref shape.VertexUserData);
+        VertexLayoutMemo? layout = null;
+        ulong attributeTable = 0, bufferTable = 0;
+        uint[] layoutWords = [];
+        if (shape.Tables is { } tables)
+        {
+            attributeTable = VertexInputResolver.ReadTablePointer(vertexWords, tables.VertexAttributeRegister);
+            bufferTable = VertexInputResolver.ReadTablePointer(vertexWords, tables.VertexBufferRegister);
+            layout = VertexInputResolver.ReadResidentLayout(_host, tables, attributeTable, bufferTable, vertex.Address, shape.Decoded);
+            if (layout is null)
+            {
+                GraphicsResolveShapes.NoteRefused(ResolveShapeRefusal.Tables);
+                return null;
+            }
+
+            shape.Decoded = layout;
+            var words = t_layoutWords ??= [];
+            words.Clear();
+            StageStaticKey.AddAttributes(layout.Attributes, words);
+            if (shape.With(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(words), mask: null, anyOutputs: true) is not { } variant)
+            {
+                keep = true;
+                GraphicsResolveShapes.NoteRefused(ResolveShapeRefusal.Layout);
+                return null;
+            }
+
+            // The variant's own words: a read below can resolve another draw on this thread, which uses the scratch.
+            layoutWords = variant.Layout;
+            shape = variant;
         }
 
         if (!_programs.CompletesUnshared(shape.VertexEntry) || (shape.PixelEntry is { } asked && !_programs.CompletesUnshared(asked)))
@@ -98,7 +142,7 @@ internal sealed partial class ShaderPipelineCache
 
         if (shape.OutputsFollowPixel)
         {
-            if (shape.WithOutputs(OutputMask(pixel, pixelStage)) is not { } variant)
+            if (first.With(layoutWords, OutputMask(pixel, pixelStage)) is not { } variant)
             {
                 keep = true;
                 GraphicsResolveShapes.NoteRefused(ResolveShapeRefusal.Outputs);
@@ -108,9 +152,6 @@ internal sealed partial class ShaderPipelineCache
             shape = variant;
         }
 
-        var vertexRegisters = banks.Shader.Vertex;
-        var vertexWords = UserData(vertexRegisters.GeometryUserScalars, vertexRegisters.GeometryResource2.UserScalarCount, probeWrittenRegisters: true,
-            vertex.Address, "vertex", ref shape.VertexUserData);
         var vertexSource = shape.GeometryPointer
             ? BehindGeometryPointer(vertex, vertexWords, vertexRegisters.GeometryUserDataAddress)
             : vertex with { UserData = vertexWords };
@@ -129,8 +170,11 @@ internal sealed partial class ShaderPipelineCache
         }
 
         var template = shape.Template;
-        var vertexInput = template.VertexInput.CopyWithStage(vertexStage);
+        var vertexInput = layout is null
+            ? template.VertexInput.CopyWithStage(vertexStage)
+            : template.VertexInput.CopyWithTables(layout.Attributes, layout.Buffers, vertexStage);
         var pixelInput = pixel is null ? template.PixelInput : template.PixelInput.CopyWithStage(pixelStage);
+        source = new(shape, layout, attributeTable, bufferTable);
         GraphicsResolveShapes.NoteTaken();
         return new GraphicsPrograms(vertexInput, pixelInput)
         {
@@ -138,7 +182,7 @@ internal sealed partial class ShaderPipelineCache
             Pixel = pixelProgram,
             Available = template.Available,
             SolidClear = template.SolidClear,
-            PositionStream = template.PositionStream,
+            PositionStream = layout is null ? template.PositionStream : FindPositionStream(vertexInput),
             DisableBlending = template.DisableBlending,
             DropUnwrittenColorTargets = template.DropUnwrittenColorTargets,
         };
@@ -157,10 +201,10 @@ internal sealed partial class ShaderPipelineCache
         HashOf(source.Registered, source.Address, label) == source.Hash;
 
     // Verify: what the shape answered against a full resolution of the draw, as a memo hit is verified.
-    private GraphicsPrograms VerifyResolveShape(GraphicsResolveMemo memo, GraphicsPrograms taken, RegisterBanks banks,
+    private GraphicsPrograms VerifyResolveShape(GraphicsResolveMemo memo, in TakenShape source, GraphicsPrograms taken, RegisterBanks banks,
         ReadOnlySpan<ColorComponentMap> targetExportMapping, in KeptGraphicsFlags flags)
     {
-        var shape = memo.Shapes.Find(memo.RegisterHash, memo.RegisterKey)!;
+        var shape = source.Shape;
         var entry = new GraphicsResolveMemo.Entry
         {
             Key = [],
@@ -172,6 +216,9 @@ internal sealed partial class ShaderPipelineCache
             PixelShader = shape.PixelSource?.Registered,
             PixelAddress = shape.PixelSource?.Address ?? 0,
             PixelHash = shape.PixelSource?.Hash ?? 0,
+            TableWords = source.Layout is null ? null : VertexInputResolver.TableWordsOf(shape.Tables!, source.Layout),
+            AttributeTable = source.AttributeTable,
+            BufferTable = source.BufferTable,
             PixelSemanticCount = shape.PixelSemanticCount,
             PixelCustomMask = shape.PixelCustomMask,
             ContentEpoch = shape.ContentEpoch,
@@ -187,12 +234,14 @@ internal sealed partial class ShaderPipelineCache
         long contentEpoch, long linkedLookups, long tablesGeneration)
     {
         var resolved = _lastShape;
-        if (NotKept(resolved, programs, pixelActive, deviceDataGeneration, contentEpoch, linkedLookups, tablesGeneration) is { } why)
+        if (NotKept(resolved, programs, pixelActive, deviceDataGeneration, contentEpoch, linkedLookups, tablesGeneration, out var metadata) is { } why)
         {
             GraphicsResolveShapes.NoteNotKept(why);
             return;
         }
 
+        List<uint> layout = [];
+        StageStaticKey.AddAttributes(programs.VertexInput.Attributes, layout);
         var pixelSource = pixelActive ? resolved.PixelSource : null;
         memo.Shapes.Store(memo.RegisterHash, new GraphicsResolveShapes.Shape
         {
@@ -215,6 +264,8 @@ internal sealed partial class ShaderPipelineCache
             PixelCustomMask = pixelSource is null ? 0 : programs.PixelInput.CustomInterpolationMask,
             OutputsFollowPixel = resolved.OutputsFollowPixel,
             OutputMask = resolved.OutputsFollowPixel ? OutputMask(pixelSource, programs.PixelInput.Stage) : null,
+            Tables = VertexInputResolver.ReadsTables(metadata!) ? metadata : null,
+            Layout = [.. layout],
             ContentEpoch = contentEpoch,
             DeviceDataGeneration = deviceDataGeneration,
             TablesGeneration = tablesGeneration,
@@ -222,8 +273,10 @@ internal sealed partial class ShaderPipelineCache
     }
 
     private ResolveShapeNotKept? NotKept(in ResolvedShape resolved, GraphicsPrograms programs, bool pixelActive, int deviceDataGeneration,
-        long contentEpoch, long linkedLookups, long tablesGeneration) =>
-        !programs.Available ? ResolveShapeNotKept.Unavailable
+        long contentEpoch, long linkedLookups, long tablesGeneration, out VertexTableMetadata? metadata)
+    {
+        metadata = null;
+        return !programs.Available ? ResolveShapeNotKept.Unavailable
         : programs.MeshInput is not null ? ResolveShapeNotKept.Mesh
         : programs.Tessellation is not null || programs.VertexInput.Tessellation is not null ? ResolveShapeNotKept.Tessellation
         : HasCalls(programs.VertexInput.Stage) || HasCalls(programs.PixelInput.Stage) ? ResolveShapeNotKept.Calls
@@ -235,10 +288,10 @@ internal sealed partial class ShaderPipelineCache
             ? ResolveShapeNotKept.RawProgram
         : !MadeBy(resolved.VertexEntry, resolved.VertexSource, programs.VertexInput.Stage) ? ResolveShapeNotKept.VertexEntry
         : pixelActive && !MadeBy(resolved.PixelEntry, resolved.PixelSource, programs.PixelInput.Stage) ? ResolveShapeNotKept.PixelEntry
-        : !_vertexTables.TryGet(resolved.VertexSource!.Registered, resolved.VertexSource.Hash, out var metadata) || metadata is null
+        : !_vertexTables.TryGet(resolved.VertexSource!.Registered, resolved.VertexSource.Hash, out metadata) || metadata is null
             ? ResolveShapeNotKept.NoTableMetadata
-        : VertexInputResolver.ReadsTables(metadata) ? ResolveShapeNotKept.VertexTables
         : null;
+    }
 
     // Whether the entry the lookup named last holds the permutation the stage was handed.
     private static bool MadeBy(ProgramSourceEntry? entry, ShaderSource? source, in ShaderStageResources stage)

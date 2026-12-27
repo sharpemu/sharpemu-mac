@@ -165,9 +165,20 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
     // A range the test names here stands for bytes the GPU still owns.
     public (ulong Address, ulong Size) GpuOwned { get; set; }
 
-    public bool TryReadResidentGuestBytes(ulong address, Span<byte> destination, bool clean) =>
-        (ResidentReadsEnabled || ResidentReads && !CpuWriteNeedsGpuData(address, (ulong)destination.Length)) &&
-        memory.TryRead(address, destination);
+    public bool TryReadResidentGuestBytes(ulong address, Span<byte> destination, bool clean)
+    {
+        if (!(ResidentReadsEnabled || ResidentReads && !CpuWriteNeedsGpuData(address, (ulong)destination.Length)) ||
+            !memory.TryRead(address, destination))
+        {
+            return false;
+        }
+
+        ResidentRead?.Invoke(address);
+        return true;
+    }
+
+    // Told of each resident read answered, before its caller goes on: what the test stores here lands behind the read.
+    public Action<ulong>? ResidentRead { get; set; }
 
     // A pending known write the test names here; a read it covers whole is served from it.
     public (ulong Address, uint[] Words) Shadow { get; set; }
