@@ -35,7 +35,6 @@ internal sealed partial class MetalRenderHost
         LiveSwitches.CommitWantedWhenGpuDry.Subscribe(this, static (host, value) => host.CommitWantedWhenGpuDry = value);
         LiveSwitches.GpuDryMinCommands.Subscribe(this, static (host, value) => host.GpuDryMinCommands = value);
         LiveSwitches.GpuDryMinMicroseconds.Subscribe(this, static (host, value) => host.GpuDryMinTicks = GpuDryTicks(value));
-        LiveSwitches.ReachTrim.Subscribe(this, static (host, value) => host.ReachTrimMode = value);
         if (LiveAb.Enabled)
         {
             var self = new WeakReference<MetalRenderHost>(this);

@@ -47,7 +47,6 @@ internal sealed partial class MetalRenderHost
 
     private MetalDeviceAddressReach? _reach;
     private readonly MetalWindowSet _rangeGranules = new();
-    private readonly MetalReachProbe? _reachProbe = MetalReachProbe.FromEnvironment();
     private long _deviceAddressUnplanned;
 
     // The granules an encoder running a device-address program reaches this submission: the
@@ -102,16 +101,14 @@ internal sealed partial class MetalRenderHost
         var table = _deviceAddressTableBuilder;
         if (DeviceAddressReachEnabled)
         {
-            var completed = _reachTrim is null ? 0 : CompletedSerial;
             Reach.TakeFeedback();
             // The same granules of the same entries lie in the same windows: nearly every submission's, and finding them
             // walks every entry (~22000 in one title).
             _deviceAddressReached.SetIntersection(table.Granules, Reach.Reached);
-            var named = TrimDeviceAddressReach(table, _deviceAddressReached, completed);
             if (!DeviceAddressTableMemo || _deviceAddressNamedGeneration != table.Generation ||
-                !named.SetEquals(_deviceAddressNamed))
+                !_deviceAddressReached.SetEquals(_deviceAddressNamed))
             {
-                _deviceAddressNamed.CopyFrom(named);
+                _deviceAddressNamed.CopyFrom(_deviceAddressReached);
                 _deviceAddressNamedWindows.Clear();
                 table.AddWindowsOfGranules(_deviceAddressNamed, _deviceAddressNamedWindows);
                 _deviceAddressNamedGeneration = table.Generation;
@@ -124,7 +121,6 @@ internal sealed partial class MetalRenderHost
         }
 
         _guestMemory.PinWindows(_deviceAddressNamedWindows);
-        _reachProbe?.Submission(Reach, _guestMemory, table, _deviceAddressNamedWindows);
         if (DeviceAddressBufferReuse)
             ResolveDeviceAddressBuffers();
     }
@@ -148,10 +144,7 @@ internal sealed partial class MetalRenderHost
         UploadDeviceAddressTable();
         _rangeGranules.Clear();
         _deviceAddressTableBuilder.AddGranulesOverlapping(address, size, _rangeGranules);
-        _reachProbe?.Planned(_rangeGranules);
-        _reachTrim?.Refresh(_rangeGranules, MetalReachTrim.Reason.Planned);
-        // Trimmed, the named granules are the wanted ones; the trim's verify mode names more, and has to want these all the same.
-        if (_rangeGranules.IsEmpty || _rangeGranules.IsSubsetOf(_reachTrim is { } trim ? trim.Wanted : _deviceAddressNamed))
+        if (_rangeGranules.IsEmpty || _rangeGranules.IsSubsetOf(_deviceAddressNamed))
         {
             return;
         }
@@ -191,7 +184,6 @@ internal sealed partial class MetalRenderHost
             $"da_buffer_lookups={Interlocked.Exchange(ref _deviceAddressBufferLookups, 0)} " +
             $"da_table_writes={_deviceAddressTableMemo.TakeWrites()} da_table_copies={_deviceAddressTableMemo.TakeCopies()} " +
             $"da_rebuilds={rebuilds} da_rebuilds_full={full} da_spans_resolved={spansResolved}") +
-            (_reachTrim is { } trim ? $" da_trim=(mode:{ReachTrimMode} {trim.Describe(_guestMemory.GranuleBytes)})" : string.Empty) +
             TakeDeviceAddressBandCounters();
     }
 
@@ -281,9 +273,6 @@ internal sealed class MetalDeviceAddressReach
     /// <summary>The granules the title's device-address programs are known to reach.</summary>
     public MetalWindowSet Reached { get; } = new();
 
-    /// <summary>When set, takes every granule the programs reported, reached before or not (MetalReachTrim, MetalReachProbe).</summary>
-    public MetalWindowSet? Reported { get; set; }
-
     /// <summary>Reads and clears the feedback; returns how many granules it added.</summary>
     public unsafe int TakeFeedback()
     {
@@ -300,7 +289,6 @@ internal sealed class MetalDeviceAddressReach
             for (var bits = (uint)Interlocked.Exchange(ref words[HeaderWords + word], 0); bits != 0; bits &= bits - 1)
             {
                 var granule = (word * 32) + System.Numerics.BitOperations.TrailingZeroCount(bits);
-                Reported?.Add(granule);
                 if (granule < _memory.GranuleCount && Reached.Add(granule))
                 {
                     added++;

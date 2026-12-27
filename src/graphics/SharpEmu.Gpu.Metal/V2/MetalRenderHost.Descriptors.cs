@@ -2745,7 +2745,7 @@ internal sealed partial class MetalRenderHost
             }
         }
         var range = _guestMemory.Allocate((ulong)table.ByteSize, 256, out var span);
-        WriteDeviceAddressTable(table, span, UnflaggedDeviceAddressWindows());
+        WriteDeviceAddressTable(table, span, DeviceAddressReachEnabled ? _deviceAddressNamedWindows : null);
         _deviceAddressTable = range.GpuAddress;
         _deviceAddressEntryCount = (uint)table.Count;
         _deviceAddressTableSerial = _submissionSerial;

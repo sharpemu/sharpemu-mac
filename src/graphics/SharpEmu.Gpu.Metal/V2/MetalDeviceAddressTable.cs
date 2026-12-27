@@ -186,12 +186,6 @@ internal sealed class MetalDeviceAddressTable
     /// <summary>Every window some entry lies in.</summary>
     public MetalWindowSet Windows { get; } = new();
 
-    /// <summary>
-    /// The granules part of which was mapped, or mapped otherwise, since whoever reads this cleared it. A rebuild that resolved every
-    /// run again adds none.
-    /// </summary>
-    public MetalWindowSet Remapped { get; } = new();
-
     /// <summary>The window cut the entries were made for.</summary>
     public long PartitionVersion { get; private set; } = long.MinValue;
 
@@ -406,11 +400,6 @@ internal sealed class MetalDeviceAddressTable
         else if (_dirty.Count != 0)
         {
             ReplaceEntries(memory);
-        }
-
-        foreach (var (first, end) in CollectionsMarshal.AsSpan(_dirty))
-        {
-            AddGranulesOverlapping(first << DeviceAddressPaging.PageBits, (end - first) << DeviceAddressPaging.PageBits, Remapped);
         }
     }
 

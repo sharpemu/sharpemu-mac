@@ -357,13 +357,6 @@ public static class LiveSwitches
     // (MetalRenderHost.HeapOrderedByFence).
     public static readonly LiveSwitch HeapFenceOrdered = Add(Flag("SHARPEMU_METAL_V2_HEAP_FENCE_ORDERED"));
 
-    // Of a large reach through pointers only what is used stays resident (MetalRenderHost.ReachTrim.cs).
-    public static readonly LiveSwitch ReachTrim = Add(new LiveSwitch("SHARPEMU_METAL_V2_DA_REACH_TRIM", LiveOwner.Worker, "0|1|verify",
-        ParseVerifiedEnvironment("SHARPEMU_METAL_V2_DA_REACH_TRIM", Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DA_REACH_TRIM"),
-            verifiesByDefault: false, unset: 0),
-        ParseVerified,
-        static value => value switch { 0 => "0", 2 => "verify", _ => "1" }));
-
     // A GPU-written image publishes only what the loss of part of it needs (MetalImageCache.ReplacedRuns.cs).
     public static readonly LiveSwitch ReplacedRuns = Add(Flag("SHARPEMU_METAL_V2_REPLACED_RUNS"));
 
