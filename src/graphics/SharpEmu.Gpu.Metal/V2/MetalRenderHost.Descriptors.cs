@@ -362,6 +362,10 @@ internal sealed partial class MetalRenderHost
 
         // Of the null texture table, not of the memo (MetalRenderHost.NullTextures.cs).
         public bool Null;
+
+        // The request brings DCC metadata, which changes without the cache counting it: each use scans it first
+        // (MetalImageCache.ScanMemoisedDcc), and no replay or recipe, which would not, may stand on the entry.
+        public bool ScansDcc;
     }
 
     private readonly Dictionary<TextureMemoKey, TextureMemoEntry> _textureMemo = new(TextureMemoKeyComparer.Instance);
@@ -398,9 +402,9 @@ internal sealed partial class MetalRenderHost
 
     internal string TakeTextureMemoCounters()
     {
-        var text = $"hits={_textureMemoHits} late={_textureMemoLate} misses={_textureMemoMisses} stores={_textureMemoStores} entries={_textureMemo.Count} " +
+        var text = $"hits={_textureMemoHits} late={_textureMemoLate} misses={_textureMemoMisses} stores={_textureMemoStores} entries={_textureMemo.Count} dcc_scans={_textureMemoDccScans} " +
             $"unstamped_by=[{TakeTextureMemoRefusals()}] {TakeNullTextureCounters()}";
-        _textureMemoHits = _textureMemoLate = _textureMemoMisses = _textureMemoStores = 0;
+        _textureMemoHits = _textureMemoLate = _textureMemoMisses = _textureMemoStores = _textureMemoDccScans = 0;
         return text;
     }
 
@@ -431,7 +435,8 @@ internal sealed partial class MetalRenderHost
     // A hit when the key's entry is there and its stamp may hold; otherwise notes the key for the full resolution.
     private bool TextureMemoAnswer(MetalStageBindings prepared, TextureMemoEntry? entry, in TextureMemoKey key, int index)
     {
-        if (entry is not null && _imageCache.TextureStampMayHold(in entry.Stamp, entry.OwnersAt))
+        if (entry is not null && _imageCache.TextureStampMayHold(in entry.Stamp, entry.OwnersAt) &&
+            (!entry.ScansDcc || MemoisedDccHolds(entry)))
         {
             // The request stays the entry's (MetalStageBindings.RequestAt): a copy is a quarter-kilobyte of
             // reference-holding struct per sampled binding per draw.
@@ -448,6 +453,23 @@ internal sealed partial class MetalRenderHost
         return false;
     }
 
+    private long _textureMemoDccScans;
+
+    internal long TextureMemoDccScans => _textureMemoDccScans;
+
+    // The lookup's scan of a DCC binding's metadata, and whether the stamp still holds after it.
+    private bool MemoisedDccHolds(TextureMemoEntry entry)
+    {
+        if (LiveSwitches.DccTextureMemo.Value == 0)
+        {
+            return false;
+        }
+
+        _textureMemoDccScans++;
+        return _imageCache.ScanMemoisedDcc(entry.Image, in entry.Request, in entry.Stamp) &&
+            _imageCache.TextureStampMayHold(in entry.Stamp, entry.OwnersAt);
+    }
+
     // Drops every entry; the stage plans made before it keep none of theirs (_textureMemoGeneration).
     internal void ClearTextureMemo()
     {
@@ -458,7 +480,12 @@ internal sealed partial class MetalRenderHost
     private void RememberTexture(MetalStageBindings stage, int index, ResourceSlotIdentifier identifier, in ImageRequest request,
         in MetalImageCache.TextureMemoStamp stamp)
     {
-        NoteReplayStamped(stage, index);
+        var scansDcc = request.Description.Metadata.Kind == MetadataKind.Dcc;
+        if (!scansDcc)
+        {
+            NoteReplayStamped(stage, index);
+        }
+
         var key = stage.MemoKeys[index];
         if (!_textureMemo.TryGetValue(key, out var entry))
         {
@@ -477,6 +504,7 @@ internal sealed partial class MetalRenderHost
         entry.ResourceId = stage.TextureIds[index];
         entry.Stamp = stamp;
         entry.OwnersAt = -1;
+        entry.ScansDcc = scansDcc;
         _textureMemoStores++;
     }
 
@@ -1384,7 +1412,8 @@ internal sealed partial class MetalRenderHost
                 if (stage.MemoWanted[index] && !stage.IsStorage[index])
                 {
                     stage.Textures[index] = _imageCache.AcquireTextureViewForMemo(
-                        identifier, request with { Role = role }, stage.MemoPages[index], out stage.TextureIds[index], out var stamp);
+                        identifier, request with { Role = role }, stage.MemoPages[index], out stage.TextureIds[index], out var stamp,
+                        scansDcc: LiveSwitches.DccTextureMemo.Value != 0);
                     if (stamp is { } held)
                     {
                         RememberTexture(stage, index, identifier, in request, in held);

@@ -1846,16 +1846,18 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// binding the caller memoises: in the same hold, the stamp that says when the view it returns is
     /// still what an acquire of the same binding would return (<see cref="TryReacquireTextureView"/>).
     /// <paramref name="requestPagesBefore"/> is <see cref="RequestPageVersions"/> read before the lookup
-    /// that found the image; no stamp when an image came or went over the request since.
+    /// that found the image; no stamp when an image came or went over the request since. With
+    /// <paramref name="scansDcc"/> a request or image with DCC metadata gets one too: the caller scans that metadata itself
+    /// before each use of the stamp (<see cref="ScanMemoisedDcc"/>).
     /// </summary>
     public nint AcquireTextureViewForMemo(
         ResourceSlotIdentifier imageIdentifier, in ImageRequest request, long requestPagesBefore,
-        out ulong resourceId, out TextureMemoStamp? stamp)
+        out ulong resourceId, out TextureMemoStamp? stamp, bool scansDcc = false)
     {
         LandCompletionStoresUnder(imageIdentifier, in request.Description);
         using var held = _lock.Hold();
         var view = AcquireTextureViewLocked(imageIdentifier, in request, out resourceId);
-        stamp = TryStampTextureLocked(imageIdentifier, in request, requestPagesBefore);
+        stamp = TryStampTextureLocked(imageIdentifier, in request, requestPagesBefore, scansDcc);
         return view;
     }
 
@@ -1944,16 +1946,19 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// unmemoised bindings): the acquire just made left them and the image agreeing, the lookup
     /// picks among the same images by their descriptions, and while none of them nor the image's
     /// contents change (AliasVersion) the next acquire would publish nothing and pick the same image.
+    /// With <paramref name="scansDcc"/> the caller reads the DCC metadata of the request before each use, as a lookup does;
+    /// an acquire itself reads it only where the image knows its address and not its size (MaterializeSampledDccClear).
     /// Caller holds the lock.
     /// </summary>
-    private TextureMemoStamp? TryStampTextureLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, long requestPagesBefore)
+    private TextureMemoStamp? TryStampTextureLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, long requestPagesBefore,
+        bool scansDcc = false)
     {
         ref readonly var data = ref request.Description.Data;
         LastStampRefusal = _deferredRefreshes.Count != 0 ? MemoRefusal.Deferred
             : ImageDescription.IsEmptyRange(data) ? MemoRefusal.EmptyRange
-            : request.Description.Metadata.Kind == MetadataKind.Dcc ? MemoRefusal.DccRequest
+            : ReadsDccUnseen(in request.Description.Metadata, scansDcc) ? MemoRefusal.DccRequest
             : _slots.TryGet(imageIdentifier) is not { } found || found.Texture == 0 ? MemoRefusal.NoTexture
-            : found.Description.Metadata.Kind == MetadataKind.Dcc ? MemoRefusal.DccImage
+            : ReadsDccUnseen(in found.Description.Metadata, scansDcc) ? MemoRefusal.DccImage
             : ImageDescription.IsEmptyRange(found.Description.Data) ? MemoRefusal.EmptyRange
             : _pageOwners.StampVersionSum(data.Address, data.Size) != requestPagesBefore ? MemoRefusal.PageVersions
             : MemoRefusal.None;
@@ -1997,6 +2002,40 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         return new TextureMemoStamp(image, image.BindingVersion, start, end - start,
             _pageOwners.StampVersionSum(start, end - start), _stencilOwnersVersion,
             aliases, aliases is null ? 0 : AliasVersion(image, aliases), SampledDepthClearStamp(image));
+    }
+
+    private static bool ReadsDccUnseen(in MetadataDescription metadata, bool scansDcc) =>
+        metadata.Kind == MetadataKind.Dcc && (!scansDcc || metadata.Range.Size == 0);
+
+    /// <summary>
+    /// What <see cref="FindImage"/> does with the DCC metadata of a request, for one whose image <paramref name="stamp"/> names:
+    /// a deferred clear the guest or the GPU has written into it since is applied, which moves the image's version and ends the
+    /// stamp. False when the image is no longer the one the request finds. The request is the one a lookup gave back.
+    /// </summary>
+    internal bool ScanMemoisedDcc(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, in TextureMemoStamp stamp)
+    {
+        bool scanDcc;
+        long imageWriteSequence;
+        Span<long> layerWrites = stackalloc long[DccLayerWriteStackSlices];
+        using (var held = _lock.Hold())
+        {
+            if (stamp.Image.BindingVersion != stamp.ImageVersion || !ReferenceEquals(_slots.TryGet(imageIdentifier), stamp.Image))
+            {
+                return false;
+            }
+
+            scanDcc = AdoptDccMetadataLocked(imageIdentifier, in request, out imageWriteSequence, ref layerWrites);
+        }
+
+        if (scanDcc)
+        {
+            // The layer the view starts at in the request's own description, as FindImage has it before it places the view.
+            MaterializeDccClear(
+                imageIdentifier, in request, request.View.BaseLayer - Math.Min(request.View.BaseLayer, request.PlacedLayer),
+                imageWriteSequence, layerWrites);
+        }
+
+        return true;
     }
 
     /// <summary>

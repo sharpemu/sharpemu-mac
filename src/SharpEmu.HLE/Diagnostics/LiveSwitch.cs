@@ -323,6 +323,10 @@ public static class LiveSwitches
     // (MetalRenderHost.NullTextures.cs).
     public static readonly LiveSwitch NullTextures = Add(Verified("SHARPEMU_METAL_V2_NULL_TEXTURES"));
 
+    // A sampled binding with DCC metadata is memoised like any other, its metadata scanned at each use
+    // (MetalImageCache.ScanMemoisedDcc); off looks it up in full each time.
+    public static readonly LiveSwitch DccTextureMemo = Add(Flag("SHARPEMU_METAL_V2_DCC_TEXTURE_MEMO"));
+
     // How many threads help the worker compare a large texture heap with what it last saw of it (MetalRenderHost.HeapCompare.cs);
     // 0: none.
     public static readonly LiveSwitch HeapCompareThreads = Add(Count("SHARPEMU_METAL_V2_HEAP_COMPARE_THREADS", unset: 2, most: 4));
