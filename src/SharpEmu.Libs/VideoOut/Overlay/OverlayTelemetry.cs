@@ -173,6 +173,66 @@ public static partial class OverlayTelemetry
         get => HostBlockedTime.Total;
     }
 
+    /// <summary>
+    /// The calling thread enters the HLE call that began at <paramref name="startTicks"/>, so the timeline knows what the
+    /// thread is in before the call ends. Returns the call it was in already (a guest callback that calls out again);
+    /// <see cref="LeaveHleCall"/> takes it back. Only call while <see cref="HleTimingActive"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static OpenHleCall EnterHleCall(int importIndex, long startTicks)
+    {
+        var slots = _hleSlots ?? RegisterHleThread();
+        var outer = slots.Open;
+        slots.LastCall = new OpenHleCall(startTicks, importIndex);
+        slots.Open = slots.LastCall;
+        return outer;
+    }
+
+    /// <summary>The call the thread entered last has ended; it is back in <paramref name="outer"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void LeaveHleCall(OpenHleCall outer)
+    {
+        if (_hleSlots is { } slots)
+        {
+            slots.Open = outer;
+        }
+    }
+
+    /// <summary>
+    /// The calling thread's guest thread parked in the scheduler: a wait leaves its import call at once and ends in
+    /// <see cref="NoteGuestResumed"/>, so without this the timeline shows it as guest code.
+    /// </summary>
+    public static void NoteGuestParked()
+    {
+        if (_hleSlots is not { } slots)
+        {
+            return;
+        }
+
+        var call = slots.LastCall;
+        slots.LastCall = default;
+        slots.Open = TimelineActive && call.StartTicks != 0 ? call with { Import = call.Import | MostlyBlockedCall } : default;
+    }
+
+    /// <summary>The parked guest thread runs again: its wait is one long call that was all waiting.</summary>
+    public static void NoteGuestResumed()
+    {
+        if (_hleSlots is not { } slots || slots.Open is not { StartTicks: not 0 } call)
+        {
+            return;
+        }
+
+        slots.Open = default;
+        var now = Stopwatch.GetTimestamp();
+        if (TimelineActive && now - call.StartTicks >= LongCallTicks)
+        {
+            slots.AppendLongCall(call.Import, call.StartTicks, now);
+        }
+    }
+
+    /// <summary>An HLE call that has not ended: when it began (0 for none) and its import.</summary>
+    public readonly record struct OpenHleCall(long StartTicks, int Import);
+
     /// <summary>Charges one HLE call that never blocks in host pacing.</summary>
     internal static void RecordHleCall(int importIndex, long startTicks, long endTicks) =>
         RecordHleCall(importIndex, startTicks, endTicks, HostBlockedTime.Total);
@@ -525,6 +585,9 @@ public static partial class OverlayTelemetry
         Deactivate();
     }
 
+    /// <summary>Test hook: the thread whose calls fill the guest main lane (the CPU sampler picks it, and tests have none).</summary>
+    internal static void SetGuestMainForTests(ulong threadId) => Builder.SetGuestMainForTests(threadId);
+
     /// <summary>Test hook: builds every pending raw frame now, on the calling thread.</summary>
     internal static void BuildPendingForTests() => Builder.DrainPending(force: true);
 
@@ -631,6 +694,8 @@ public static partial class OverlayTelemetry
         }
 
         private enum ThreadClass : byte { Guest, Render, RenderHelper, ShaderHelper, Other }
+
+        internal static void SetGuestMainForTests(ulong threadId) => _guestMainId = threadId;
 
         internal static void Reset()
         {
@@ -1357,6 +1422,7 @@ public static partial class OverlayTelemetry
 
             LongCallScratch.Clear();
             thread.TakeLongCalls(start, end, LongCallScratch);
+            AddOpenCall(thread.Open, end);
             return PlaceCalls(LongCallScratch, lane, frameMs, relative);
         }
 
@@ -1372,7 +1438,19 @@ public static partial class OverlayTelemetry
             }
 
             LongCallScratch.Sort(static (left, right) => left.Start.CompareTo(right.Start));
+            AddOpenCall(Bridge.OpenCall(lane), end);
             return PlaceCalls(LongCallScratch, lane, frameMs, relative);
+        }
+
+        // The call the thread has not returned from goes to the end of the frame: the wait that ends a frame ends after it.
+        // It begins after the calls it made itself (a guest callback) or its own body, which are in the list already.
+        private static void AddOpenCall(OpenHleCall call, long end)
+        {
+            var from = LongCallScratch.Count > 0 ? Math.Max(call.StartTicks, LongCallScratch[^1].End) : call.StartTicks;
+            if (call.StartTicks != 0 && end - from >= LongCallTicks)
+            {
+                LongCallScratch.Add((from, end, call.Import));
+            }
         }
 
         /// <summary>
@@ -1499,6 +1577,22 @@ public static partial class OverlayTelemetry
         public long[] PreviousTicks = [];
         public int[] PreviousCounts = [];
         public long[] PreviousBlocked = [];
+
+        // The call the thread is in and the last one it entered. Written by that thread; the publisher and the builder
+        // read Open, start last, so a call they see has its import (at worst another call's, for one frame).
+        private long _openStart;
+        private int _openImport;
+        public OpenHleCall LastCall;
+
+        public OpenHleCall Open
+        {
+            get => new(Volatile.Read(ref _openStart), Volatile.Read(ref _openImport));
+            set
+            {
+                Volatile.Write(ref _openImport, value.Import);
+                Volatile.Write(ref _openStart, value.StartTicks);
+            }
+        }
 
         private readonly object _longCallGate = new();
         private readonly (long Start, long End, int Import)[] _longCalls = new (long, long, int)[256];

@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using SharpEmu.Core.Cpu.Native;
 using SharpEmu.HLE;
+using SharpEmu.Libs.VideoOut.Overlay;
 using Xunit;
 namespace SharpEmu.Libs.Tests.Cpu;
 
@@ -175,6 +176,41 @@ public sealed class HleDispatchTimingTests
             catch (Exception exception) { failure = exception; }
         });
         thread.Start(); Assert.True(thread.Join(TimeSpan.FromSeconds(10))); Assert.Null(failure);
+    }
+
+    // The overlay's timeline needs the call a thread is in before it ends: the innermost while a guest callback calls out,
+    // the outer one after it, and none once the thread is back in guest code, whether the export returned or threw.
+    [Fact]
+    public void TheGatewayTellsTheOverlayWhichCallTheThreadIsIn()
+    {
+        var open = new List<int>();
+        void Note()
+        {
+            var call = OverlayTelemetry.RoundTripForTests(OverlayTelemetry.CurrentThreadIdForTests, (_, _) => { }, []);
+            open.Add(call.StartTicks == 0 ? -1 : call.Import);
+        }
+
+        OverlayTelemetry.ManualBuildForTests = true;
+        OverlayTelemetry.DataSource.SetCaptureDemand(OverlayCaptureDemand.Timeline);
+        try
+        {
+            using var fixture = new GatewayFixture();
+            fixture.Install("outer", () => { Note(); fixture.DispatchGateway(1); Note(); return 0; }, "inner", () => { Note(); return 0; });
+            fixture.DispatchGateway(0);
+            Note();
+            Assert.Equal([0, 1, 0, -1], open);
+
+            open.Clear();
+            fixture.Install("throws", () => { Note(); throw new InvalidOperationException("overlay test"); }, "unused", () => 0);
+            fixture.DispatchGateway(0);
+            Note();
+            Assert.Equal([0, -1], open);
+        }
+        finally
+        {
+            OverlayTelemetry.DataSource.SetCaptureDemand(OverlayCaptureDemand.None);
+            OverlayTelemetry.ResetForTests();
+        }
     }
 
     private const BindingFlags Statics = BindingFlags.Static | BindingFlags.NonPublic;

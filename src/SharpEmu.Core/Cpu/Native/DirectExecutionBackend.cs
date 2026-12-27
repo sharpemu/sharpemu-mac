@@ -6799,6 +6799,11 @@ public sealed unsafe partial class DirectExecutionBackend :
 				}
 			}
 
+			if (resumeContinuation)
+			{
+				SharpEmu.Libs.VideoOut.Overlay.OverlayTelemetry.NoteGuestResumed();
+			}
+
 			if (blockWaiter is not null)
 			{
 				continuation = continuation with { Rax = unchecked((ulong)(long)blockWaiter.Resume()) };
@@ -6825,6 +6830,11 @@ public sealed unsafe partial class DirectExecutionBackend :
 				GuestThreadExecution.NotifyGuestThreadEntryReturned(thread.Context);
 				thread.Context[CpuRegister.Rax] = returnedRax;
 			}
+			if (exitReason == GuestNativeCallExitReason.Blocked)
+			{
+				SharpEmu.Libs.VideoOut.Overlay.OverlayTelemetry.NoteGuestParked();
+			}
+
 			using (LockGate("RunGuestThread.exit"))
 			{
 				RecordGuestThreadFlow(thread, GuestThreadFlowProfile.EventKind.RunStopped, blockReason);

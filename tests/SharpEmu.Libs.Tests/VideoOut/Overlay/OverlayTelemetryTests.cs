@@ -120,6 +120,70 @@ public sealed class OverlayTelemetryTests : IDisposable
         Assert.Equal(4f, OverlayTelemetry.DataSource.Capture().Frames[^1].GpuMs, 2);
     }
 
+    // A guest wait leaves its import call at once and the thread parks in the scheduler, and the wait that ends a frame
+    // ends after it. The timeline showed both as guest code, so the main thread looked busy for the whole frame.
+    [Fact]
+    public void AGuestThreadThatWaitsIsShownWaitingToTheEndOfTheFrame()
+    {
+        const int waitImport = 901;
+        const int workImport = 902;
+        OverlayTelemetry.SetHleNameResolver(index => index == waitImport ? "libKernel:sceKernelWaitEventFlag" : "libSceAgc:sceAgcCbReleaseMem");
+        var start = Stopwatch.GetTimestamp() - 100 * Ms;
+        OverlayTelemetry.SetGuestMainForTests(OverlayTelemetry.CurrentThreadIdForTests);
+        OverlayTelemetry.EndRenderFrame(start, null, null);
+
+        // 10 ms of guest code, a call of 5 ms, 15 ms of guest code, then a wait that parks the thread for good.
+        var outer = OverlayTelemetry.EnterHleCall(workImport, start + 10 * Ms);
+        OverlayTelemetry.LeaveHleCall(outer);
+        OverlayTelemetry.RecordHleCall(workImport, start + 10 * Ms, start + 15 * Ms);
+        outer = OverlayTelemetry.EnterHleCall(waitImport, start + 30 * Ms);
+        OverlayTelemetry.LeaveHleCall(outer);
+        OverlayTelemetry.RecordHleCall(waitImport, start + 30 * Ms, start + 30 * Ms + 1);
+        OverlayTelemetry.NoteGuestParked();
+        OverlayTelemetry.EndRenderFrame(start + 80 * Ms, null, null);
+        OverlayTelemetry.BuildPendingForTests();
+
+        var main = GuestMain();
+        Assert.Equal(new[] { CostKind.Guest, CostKind.Hle, CostKind.Guest, CostKind.Wait }, main.Select(segment => segment.Kind));
+        Assert.Equal(new[] { 10f, 15f, 30f, 80f }, main.Select(segment => MathF.Round(segment.EndMs, 1)));
+        Assert.Equal("sceKernelWaitEventFlag", OverlayTelemetry.DataSource.Capture().NameOf(main[^1].NameId).Split(':')[^1]);
+
+        // It still waits through the next frame.
+        OverlayTelemetry.EndRenderFrame(start + 90 * Ms, null, null);
+        OverlayTelemetry.BuildPendingForTests();
+        main = GuestMain();
+        Assert.Equal(CostKind.Wait, Assert.Single(main).Kind);
+
+        // Resumed: the wait ends where the thread went on, and the rest of the frame is guest code.
+        OverlayTelemetry.NoteGuestResumed();
+        var resumed = (Stopwatch.GetTimestamp() - start) / (float)Ms;
+        OverlayTelemetry.EndRenderFrame(start + 1000 * Ms, null, null);
+        OverlayTelemetry.BuildPendingForTests();
+        main = GuestMain();
+        Assert.Equal(new[] { CostKind.Wait, CostKind.Guest }, main.Select(segment => segment.Kind));
+        Assert.InRange(main[0].EndMs, 0.1f, resumed - 90f + 1f);
+
+        static TimelineSegment[] GuestMain() => OverlayTelemetry.DataSource.Capture().Frames[^1].Segments
+            .Where(segment => segment.Lane == OverlayLane.GuestMain).ToArray();
+    }
+
+    // A thread inside a call, not parked (a host wait, a long export), and the two processes of the split.
+    [Fact]
+    public void ACallThatHasNotReturnedIsPublishedToTheGpuProcess()
+    {
+        var calls = new List<(long Start, long End, int Import, OverlayLane Lane)>();
+        var now = Stopwatch.GetTimestamp();
+        var outer = OverlayTelemetry.EnterHleCall(903, now);
+        var inner = OverlayTelemetry.EnterHleCall(904, now + Ms);
+        OverlayTelemetry.LeaveHleCall(inner);
+        var open = OverlayTelemetry.RoundTripForTests(OverlayTelemetry.CurrentThreadIdForTests, (_, _) => { }, calls);
+        Assert.Equal(903, open.Import);
+        Assert.InRange(open.StartTicks - now, -Ms / 100, Ms / 100);
+        OverlayTelemetry.LeaveHleCall(outer);
+        Assert.Equal(0, OverlayTelemetry.RoundTripForTests(OverlayTelemetry.CurrentThreadIdForTests, (_, _) => { }, calls).StartTicks);
+        Assert.Empty(calls);
+    }
+
     // A frame built by hand is made of the times the test gives it. The CPU time of whatever threads the test process
     // happens to have (another test's shader compile workers, still busy) is no part of it: it was, and the shader
     // time of the frame above came out as 10 ms for 2.
