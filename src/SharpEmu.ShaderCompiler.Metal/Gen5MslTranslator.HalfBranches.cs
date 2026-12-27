@@ -3,13 +3,18 @@
 
 namespace SharpEmu.ShaderCompiler.Metal;
 
-// Forward EXEC branches each half of a one-wave wave64 compute group takes on its own.
+// Forward EXEC branches each half of a bridged wave64 compute wave takes on its own.
 //
 // The guest compiler closes nearly every if with S_AND_SAVEEXEC and an S_CBRANCH_EXECZ over the
 // body: the wave skips it when no lane of all 64 is left. Bridged across two simdgroups, that
 // test needs the other half's lanes, so the S_AND_SAVEEXEC's EXEC is exchanged through
 // threadgroup memory at a threadgroup barrier first. Demon's Souls' tile-lighting kernels run
-// dozens of those per thread.
+// dozens of those per thread. In a group of several waves the halves meet at the wave's pair
+// barrier instead, which the waiting half polls: a 16x16 tile kernel of an open-world title ran
+// 112 of them per thread, nearly all for ifs over lane-local bodies. The rules below are the same
+// there. Neither half runs an exchange inside such a body, so both have counted in equally often
+// when they meet again, and a block an EXEC branch controls never takes the group's barrier
+// (FindGroupUniformBlocks).
 //
 // A half whose own lanes are all off can skip such a body by itself when running it could not
 // have changed anything the other half or the code after it sees:
@@ -70,8 +75,8 @@ public static partial class Gen5MslTranslator
             _halfLocalBranchJoins is { } joins && block < joins.Length && joins[block] != 0;
 
         private bool HalfLocalBranchesApply =>
-            _options.HalfLocalExecBranches && _stage == Gen5MslStage.Compute && _waveLaneCount == 64 &&
-            ComputeThreads == 64 && IsWave64 && !IsBridgedComputeWaves && !IsBridgedMeshWave64;
+            _options.HalfLocalExecBranches && _stage == Gen5MslStage.Compute && _waveLaneCount == 64 && IsWave64 &&
+            (IsBridgedComputeWaves ? _options.HalfLocalGroupBranches : ComputeThreads == 64);
 
         private void FindHalfLocalBranches(IReadOnlyList<ShaderBlock> blocks)
         {

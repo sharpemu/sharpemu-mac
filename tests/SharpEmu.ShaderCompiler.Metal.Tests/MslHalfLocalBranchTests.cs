@@ -111,6 +111,50 @@ public sealed class MslHalfLocalBranchTests
         }
     }
 
+    // In a group of four waves the halves meet at the wave's pair barrier, which they poll: the same ifs need none.
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(20u)]
+    [InlineData(40u)]
+    [InlineData(64u)]
+    public void AnIfInAGroupOfSeveralWaves_TestsEachHalfsLanes_AndStoresTheSame(uint threshold)
+    {
+        const uint threads = 256;
+        var fixture = new Gen5ComputeFixture($"half-branch-group-{threshold}", StoreIfProgram(threshold), 8, 64 * 4);
+        Gen5MslShader Build(Gen5MslCodegenOptions options)
+        {
+            var request = Gen5ComputeFixtures.CreateComputeRequest(fixture, 64, threads);
+            Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, options), error);
+            return shader;
+        }
+
+        var half = Build(new Gen5MslCodegenOptions());
+        var before = Build(new Gen5MslCodegenOptions { HalfLocalGroupBranches = false });
+        Assert.Contains("sharpemu_wave_pair", before.Source);
+        Assert.Contains(HalfLocalTest, half.Source);
+        Assert.DoesNotContain(HalfLocalTest, before.Source);
+        // A block every wave runs takes the group's barrier (Gen5MslTranslator.GroupWaves.cs), any other the pair's.
+        static int Exchanges(Gen5MslShader shader) =>
+            Count(shader.Source, "threadgroup_barrier(") + Count(shader.Source, "uint sharpemu_pair_spins");
+        Assert.True(Exchanges(half) < Exchanges(before),
+            $"{Exchanges(half)} exchanges with half-local branches, {Exchanges(before)} before");
+        Assert.DoesNotContain(HalfLocalTest, Build(new Gen5MslCodegenOptions { HalfLocalExecBranches = false }).Source);
+
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
+        {
+            return;
+        }
+
+        Assert.True(MetalNative.IsAvailable, "A Metal device is required.");
+        var actual = Execute(fixture, half, threads);
+        Assert.Equal(Execute(fixture, before, threads), actual);
+        for (var lane = 0; lane < 64; lane++)
+        {
+            Assert.Equal(lane < threshold ? (uint)(lane + 5) : 0xCDCDCDCDu,
+                BinaryPrimitives.ReadUInt32LittleEndian(actual.AsSpan(lane * 4, 4)));
+        }
+    }
+
     [Fact]
     public void ABodyThatLeavesALiveScalarBehind_KeepsTheWholeWaveTest()
     {
@@ -359,12 +403,12 @@ public sealed class MslHalfLocalBranchTests
             Enumerable.Range(0, 64).Select(lane => BinaryPrimitives.ReadInt32LittleEndian(stored.AsSpan(lane * 4, 4))));
     }
 
-    private static byte[] Execute(Gen5ComputeFixture fixture, Gen5MslShader shader)
+    private static byte[] Execute(Gen5ComputeFixture fixture, Gen5MslShader shader, uint threads = 64)
     {
         Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var compileError), compileError);
         var bytes = Enumerable.Repeat((byte)0xCD, fixture.StoreBackingBytes).ToArray();
         Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, bytes,
-            new byte[Resources.PushData.ByteSize], shader.ArgumentLayout!, 64,
+            new byte[Resources.PushData.ByteSize], shader.ArgumentLayout!, threads,
             out var result, out var runError), runError);
         return result;
     }
