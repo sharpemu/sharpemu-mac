@@ -8,6 +8,7 @@ using System.Diagnostics;
 using System.Threading;
 using System.Diagnostics.CodeAnalysis;
 using SharpEmu.Libs.Diagnostics;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.DsTrace;
 using SharpEmu.Libs.Threading;
 
