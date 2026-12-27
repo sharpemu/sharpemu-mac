@@ -49,7 +49,11 @@ internal sealed partial class MetalRenderHost
         }
 
         _preparationCommitCause = why;
-        _preparationCommitStack = _preparationCommitLines < PreparationCommitLines ? new StackTrace(1, fNeedFileInfo: false).ToString() : null;
+        // Some titles commit here at dozens of draws a frame, and a stack for each took ~1.5 ms of the worker's frame. So
+        // stacks are taken once the first line has said that there is something to look for.
+        _preparationCommitStack = _preparationCommitLines is > 0 and < PreparationCommitLines
+            ? new StackTrace(1, fNeedFileInfo: false).ToString()
+            : null;
     }
 
     // On every draw and dispatch, as its bindings go onto the encoder.
@@ -68,7 +72,7 @@ internal sealed partial class MetalRenderHost
                 $"[METAL-V2][ERROR] A {(graphics ? "draw" : "dispatch")} is encoded into submission {_submissionSerial}, but took its " +
                 $"resources in {_preparationSerial}: the ring space it reads may be reused and the guest windows only it resolved " +
                 $"are not named. cause={_preparationCommitCause}. After {PreparationCommitLines} of these lines they are counted " +
-                $"only (encoded_after_commit). Committed at:{Environment.NewLine}{_preparationCommitStack}");
+                $"only (encoded_after_commit). Committed at: {_preparationCommitStack ?? "not kept; the next line names it"}");
         }
     }
 
