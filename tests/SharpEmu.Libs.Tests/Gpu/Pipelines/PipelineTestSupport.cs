@@ -27,6 +27,8 @@ internal sealed class FakeCompiledShader(ShaderCompileRequest request, byte[]? s
     public byte[] Payload => Spirv;
 
     public string PayloadFileExtension => "fake";
+
+    public uint? InputLocationMask { get; init; }
 }
 
 // Counts modules and pipelines; every guest read comes straight from the fake memory.
@@ -308,6 +310,9 @@ internal sealed class FakeShaderCompiler(Func<ShaderCompileRequest, byte[]>? com
 
     public string? Rejection { get; set; }
 
+    // The params a compiled pixel program is said to read (IGuestCompiledShader.InputLocationMask).
+    public Func<ShaderCompileRequest, uint?>? InputLocations { get; set; }
+
     public List<FakeCompiledShader> Shaders { get; } = new();
 
     public int Compilations { get; private set; }
@@ -328,7 +333,7 @@ internal sealed class FakeShaderCompiler(Func<ShaderCompileRequest, byte[]>? com
             error = rejection;
             return false;
         }
-        var compiled = new FakeCompiledShader(request, compile?.Invoke(request));
+        var compiled = new FakeCompiledShader(request, compile?.Invoke(request)) { InputLocationMask = InputLocations?.Invoke(request) };
         Shaders.Add(compiled);
         shader = compiled;
         error = string.Empty;

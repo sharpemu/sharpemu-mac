@@ -22,6 +22,9 @@ internal enum ResolveShapeRefusal
     // A stage could not be completed for this draw's user data (ShaderProgramCache.UnsharedRefusal): a permutation not made
     // yet, a materialization that failed, a replan.
     Stage,
+    // The pixel permutation the draw's words pick reads other params than those of any draw with these registers so far, and
+    // the vertex program is built for the params read (Shape.OutputMask).
+    Outputs,
     Count,
 }
 
@@ -33,8 +36,6 @@ internal enum ResolveShapeNotKept
     // A guest mesh stage, or a native tessellation draw.
     Mesh,
     Tessellation,
-    // The outputs of an amplified primitive shader follow the pixel permutation (StageCompileOptions.MeshOutputLocationMask).
-    PixelOutputs,
     // A stage has shader calls, or a program was linked meanwhile.
     Calls,
     Linked,
@@ -61,7 +62,8 @@ internal enum ResolveShapeNotKept
 // the gate of the memo that holds it.
 internal sealed class GraphicsResolveShapes
 {
-    // One set of registers: what its resolution picked before it read any user data. Holds no snapshot.
+    // One set of registers: what its resolution picked before it read any user data. Holds no snapshot. The vertex program can
+    // depend on more than the registers: each program seen is a variant of its own, linked by Next.
     internal sealed class Shape
     {
         public required byte[] Key;
@@ -82,7 +84,40 @@ internal sealed class GraphicsResolveShapes
         // The user data of the last draw that took the shape: a draw with equal words shares the array.
         public uint[]? VertexUserData;
         public uint[]? PixelUserData;
+        // An amplified primitive shader outputs only the params its pixel program reads (StageCompileOptions.MeshOutputLocationMask):
+        // the params of the pixel permutation this variant's vertex program was looked up for.
+        public bool OutputsFollowPixel;
+        public uint? OutputMask;
+        // Another vertex program of the same registers, kept under the same generations.
+        public Shape? Next;
+
+        internal bool SameVariant(Shape other) => OutputsFollowPixel == other.OutputsFollowPixel && OutputMask == other.OutputMask;
+
+        // Whether what a draw checks of one stands for the other as well.
+        internal bool SharesRegisters(Shape other) =>
+            ContentEpoch == other.ContentEpoch && DeviceDataGeneration == other.DeviceDataGeneration && TablesGeneration == other.TablesGeneration &&
+            ReferenceEquals(VertexSource.Registered, other.VertexSource.Registered) && VertexSource.Hash == other.VertexSource.Hash &&
+            ReferenceEquals(PixelSource?.Registered, other.PixelSource?.Registered) && PixelSource?.Hash == other.PixelSource?.Hash &&
+            ReferenceEquals(PixelEntry, other.PixelEntry) && PixelSemanticCount == other.PixelSemanticCount && PixelCustomMask == other.PixelCustomMask &&
+            Key.AsSpan().SequenceEqual(other.Key);
+
+        // The variant whose vertex program outputs these params, or null.
+        internal Shape? WithOutputs(uint? mask)
+        {
+            for (var shape = this; shape is not null; shape = shape.Next)
+            {
+                if (shape.OutputMask == mask)
+                {
+                    return shape;
+                }
+            }
+
+            return null;
+        }
     }
+
+    // Vertex programs held for one set of registers; more drop the one kept longest ago.
+    internal const int MaxVariants = 16;
 
     // Sets of registers held; full, all are dropped and kept again as draws miss. An open-world scene has some 1500.
     internal const int Capacity = 4096;
@@ -96,7 +131,11 @@ internal sealed class GraphicsResolveShapes
 
     public void Store(ulong hash, Shape shape)
     {
-        if (_shapes.Count >= Capacity && !_shapes.ContainsKey(hash))
+        if (_shapes.TryGetValue(hash, out var held))
+        {
+            shape.Next = Others(held, shape);
+        }
+        else if (_shapes.Count >= Capacity)
         {
             _shapes.Clear();
             _cleared.Increment();
@@ -104,6 +143,39 @@ internal sealed class GraphicsResolveShapes
 
         _shapes[hash] = shape;
         _kept.Increment();
+    }
+
+    // The variants held that stay beside the new one, newest first.
+    private static Shape? Others(Shape held, Shape kept)
+    {
+        Shape? first = null, last = null;
+        var count = 1;
+        for (var shape = held; shape is not null && count < MaxVariants; shape = shape.Next)
+        {
+            if (!shape.SharesRegisters(kept) || shape.SameVariant(kept))
+            {
+                continue;
+            }
+
+            if (last is null)
+            {
+                first = shape;
+            }
+            else
+            {
+                last.Next = shape;
+            }
+
+            last = shape;
+            count++;
+        }
+
+        if (last is not null)
+        {
+            last.Next = null;
+        }
+
+        return first;
     }
 
     private static readonly ThreadCounter _taken = new();
@@ -115,9 +187,9 @@ internal sealed class GraphicsResolveShapes
         Enumerable.Range(0, (int)ResolveShapeRefusal.Count).Select(_ => new ThreadCounter()).ToArray();
     private static readonly ThreadCounter[] _stageRefused =
         Enumerable.Range(0, (int)ShaderProgramCache.UnsharedRefusal.Count).Select(_ => new ThreadCounter()).ToArray();
-    private static readonly string[] RefusalNames = ["new", "stale", "header", "semantics", "not_fast", "stage"];
+    private static readonly string[] RefusalNames = ["new", "stale", "header", "semantics", "not_fast", "stage", "outputs"];
     private static readonly string[] NotKeptNames =
-        ["unavailable", "mesh", "tessellation", "pixel_outputs", "calls", "linked", "device_data", "content", "tables_dropped", "raw_program",
+        ["unavailable", "mesh", "tessellation", "calls", "linked", "device_data", "content", "tables_dropped", "raw_program",
             "vertex_entry", "pixel_entry", "no_table_metadata", "vertex_tables"];
 
     public static void NoteTaken() => _taken.Increment();

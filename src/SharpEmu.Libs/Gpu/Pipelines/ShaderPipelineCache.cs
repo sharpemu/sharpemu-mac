@@ -1986,7 +1986,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             // its output budget by dropping params): the params the pixel program reads, null when it is unknown.
             vertexOptions.MeshOutputLocationMask = mesh is null && primitiveShader is not { AmplifiedVerticesOut: > 0 }
                 ? null
-                : pixelSource is null ? 0u : pixelStage.Program?.InputLocationMask;
+                : OutputMask(pixelSource, pixelStage);
             if (!TryPrepareProgram(
                 vertexCompileSource,
                 vertexOptions,

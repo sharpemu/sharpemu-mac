@@ -20,7 +20,8 @@ namespace SharpEmu.Libs.Gpu.Pipelines;
 // - the program lookup: only the number of words is in its key, and that number is in the register half of the memo key;
 // - the materialization and the permutation it picks: ShaderProgramCache.TryCompleteProgramUnshared, pixel stage first,
 //   the push data cursor going on into the vertex stage;
-// - the vertex program's outputs where they follow the pixel permutation (an amplified primitive shader): no shape.
+// - the vertex program's outputs where they follow the pixel permutation (an amplified primitive shader): the params the
+//   draw's own permutation reads pick the vertex program among those kept (GraphicsResolveShapes.Shape.OutputMask).
 // Everything else it reads is a register of that half, or one of the guest reads checked below as a memo hit checks them.
 internal sealed partial class ShaderPipelineCache
 {
@@ -95,6 +96,18 @@ internal sealed partial class ShaderPipelineCache
             }
         }
 
+        if (shape.OutputsFollowPixel)
+        {
+            if (shape.WithOutputs(OutputMask(pixel, pixelStage)) is not { } variant)
+            {
+                keep = true;
+                GraphicsResolveShapes.NoteRefused(ResolveShapeRefusal.Outputs);
+                return null;
+            }
+
+            shape = variant;
+        }
+
         var vertexRegisters = banks.Shader.Vertex;
         var vertexWords = UserData(vertexRegisters.GeometryUserScalars, vertexRegisters.GeometryResource2.UserScalarCount, probeWrittenRegisters: true,
             vertex.Address, "vertex", ref shape.VertexUserData);
@@ -130,6 +143,10 @@ internal sealed partial class ShaderPipelineCache
             DropUnwrittenColorTargets = template.DropUnwrittenColorTargets,
         };
     }
+
+    // StageCompileOptions.MeshOutputLocationMask of an amplified primitive shader, as ResolveGraphicsProgramsCore sets it.
+    private static uint? OutputMask(ShaderSource? pixel, in ShaderStageResources pixelStage) =>
+        pixel is null ? 0u : pixelStage.Program?.InputLocationMask;
 
     private bool ShapeStands(GraphicsResolveShapes.Shape shape) =>
         shape.ContentEpoch == _programs.ContentEpoch && shape.TablesGeneration == _vertexTables.Generation &&
@@ -196,6 +213,8 @@ internal sealed partial class ShaderPipelineCache
             PixelSemanticCount = pixelSource is null ? 0 : Math.Min(Math.Min(pixelSource.Registered.InputSemanticsCount, programs.PixelInput.InputCount),
                 (uint)PixelInputInfo.InterpolatorCount),
             PixelCustomMask = pixelSource is null ? 0 : programs.PixelInput.CustomInterpolationMask,
+            OutputsFollowPixel = resolved.OutputsFollowPixel,
+            OutputMask = resolved.OutputsFollowPixel ? OutputMask(pixelSource, programs.PixelInput.Stage) : null,
             ContentEpoch = contentEpoch,
             DeviceDataGeneration = deviceDataGeneration,
             TablesGeneration = tablesGeneration,
@@ -207,7 +226,6 @@ internal sealed partial class ShaderPipelineCache
         !programs.Available ? ResolveShapeNotKept.Unavailable
         : programs.MeshInput is not null ? ResolveShapeNotKept.Mesh
         : programs.Tessellation is not null || programs.VertexInput.Tessellation is not null ? ResolveShapeNotKept.Tessellation
-        : resolved.OutputsFollowPixel ? ResolveShapeNotKept.PixelOutputs
         : HasCalls(programs.VertexInput.Stage) || HasCalls(programs.PixelInput.Stage) ? ResolveShapeNotKept.Calls
         : _programs.LinkedLookups != linkedLookups ? ResolveShapeNotKept.Linked
         : DeviceDataLoads.Generation != deviceDataGeneration ? ResolveShapeNotKept.DeviceData
