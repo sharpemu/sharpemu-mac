@@ -1443,6 +1443,47 @@ internal sealed partial class MetalRenderHost
         var written = info.Buffers[index].Written;
         var computeStage = stage.Program.Stage == ShaderStageKind.Compute;
         _storageBindHash = stage.Program.Hash;
+        // Nearly every buffer is read only and answered here, tens of thousands a frame; the frame of the method below, with its
+        // scopes and messages, cost each of them more than its answer.
+        var asked = !written && _spans.Count == 0 && !SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled;
+        if (asked)
+        {
+            _readOnlyBufferBinds++;
+            if (TryBindReadAgain(stage, index, descriptor.Address, requested, computeStage))
+            {
+                return;
+            }
+        }
+
+        BindStageStorageBufferInFull(stage, index, info, snapshot, in descriptor, requested, asked);
+    }
+
+    // A range bound read-only before, whose binding still stands (MetalRenderHost.ReadBindingMemo.cs): mapped whole, nothing to
+    // flush or order, the same window.
+    private bool TryBindReadAgain(MetalStageBindings stage, int index, ulong address, ulong requested, bool computeStage)
+    {
+        if (!TryReadBindingMemo(address, requested, computeStage, out var memo))
+        {
+            return false;
+        }
+
+        if (ReadBindingMemoVerify)
+        {
+            VerifyReadBinding(address, requested, computeStage, MetalWritebackCause.StorageDescriptor, memo);
+        }
+
+        stage.Buffers[index] = memo;
+        stage.BufferLengths[index] = BoundBufferBytes(requested, memo);
+        return true;
+    }
+
+    // asked: a read-only binding the memo has no answer for.
+    private void BindStageStorageBufferInFull(
+        MetalStageBindings stage, int index, ShaderResourceInfo info, ResourceSnapshot snapshot, in BufferDescriptorWords descriptor,
+        ulong requested, bool asked)
+    {
+        var written = info.Buffers[index].Written;
+        var computeStage = stage.Program.Stage == ShaderStageKind.Compute;
         if (written && computeStage && RefusesAfterCap(requested))
         {
             BindAsNullAfterCap(stage, index, descriptor.Address, requested);
@@ -1461,24 +1502,11 @@ internal sealed partial class MetalRenderHost
         {
             _writtenBufferBinds++;
         }
-        else if (isShared)
+        else if (!asked)
         {
             _readOnlyBufferBinds++;
-        }
-        else
-        {
-            _readOnlyBufferBinds++;
-            // A range bound read-only before, whose binding still stands (MetalRenderHost.ReadBindingMemo.cs):
-            // mapped whole, nothing to flush or order, the same window.
-            if (TryReadBindingMemo(descriptor.Address, requested, computeStage, out var memo))
+            if (!isShared && TryBindReadAgain(stage, index, descriptor.Address, requested, computeStage))
             {
-                if (ReadBindingMemoVerify)
-                {
-                    VerifyReadBinding(descriptor.Address, requested, computeStage, MetalWritebackCause.StorageDescriptor, memo);
-                }
-
-                stage.Buffers[index] = memo;
-                stage.BufferLengths[index] = BoundBufferBytes(requested, memo);
                 return;
             }
         }
