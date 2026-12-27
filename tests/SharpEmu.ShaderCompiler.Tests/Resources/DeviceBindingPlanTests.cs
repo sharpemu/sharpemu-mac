@@ -129,30 +129,40 @@ public sealed class DeviceBindingPlanTests
         Assert.Equal([AddressOffset, AddressOffset + 4], plan.DeviceBindingCandidates!.Words.Select(static word => word.Offset).Order());
     }
 
-    // The shader's own reading of a V# knows no swizzle and no thread index.
+    // The shader takes the swizzle and the thread index from the words it loads, so they are learned like any other.
     [Theory]
     [InlineData((4u << 16) | 0x8000_0000, 0x16204u)]
     [InlineData(4u << 16, 0x16204u | (1u << 23))]
-    public void ABufferTheShaderWouldReadDifferentlyStaysWithTheHost(uint word1, uint word3)
+    public void ASwizzledOrThreadIndexedBufferIsLearnedToo(uint word1, uint word3)
     {
         var (program, hash) = (BuilderProgram(word1: word1, word3: word3), NewHash());
-        var plan = Plan(program, hash);
-        Assert.NotNull(plan.DeviceBindingCandidates);
-        Assert.False(DeviceBindingPlan.LearnPending(plan, InputsFor(HeaderMemory().Read), static _ => true));
-        Assert.Null(DeviceDataLoads.For(hash));
-        Assert.Null(Plan(program, hash).DeviceBindings);
-        // Asked once: the answer holds for the plan.
-        Assert.False(DeviceBindingPlan.LearnPending(plan, InputsFor(HeaderMemory().Read), static _ => throw new InvalidOperationException("Asked again.")));
+        Assert.True(DeviceBindingPlan.LearnPending(Plan(program, hash), InputsFor(HeaderMemory().Read), static _ => true));
+        var learned = Plan(program, hash);
+        Assert.Equal(2, learned.DeviceBindings!.Count);
+        Assert.Contains(DeviceAddressRangePlanner.Evaluate(learned, InputsFor(NoRead)), static range => range is { Planned: false, Written: true, Base: Target });
     }
 
-    // Learned from the file of an earlier start, with a V# that is swizzled now: refused, not read wrongly.
+    // Learned at an earlier dispatch, or in an earlier start, with a V# that is swizzled now. This is asked on the thread that
+    // draws, where an exception ends all drawing.
     [Fact]
-    public void ASwizzledBaseAmongLearnedWordsIsRefused()
+    public void ABaseThatIsSwizzledLaterStaysWhereItWas()
     {
         var (program, hash) = (BuilderProgram(word1: 4u << 16), NewHash());
         Assert.True(DeviceBindingPlan.LearnPending(Plan(program, hash), InputsFor(HeaderMemory().Read), static _ => true));
         var learned = Plan(program, hash);
-        var inputs = Inputs([Header, 0, Target, 0x8000_0000], NoRead, NoRead);
-        Assert.Throws<ResourcePlanException>(() => DeviceAddressRangePlanner.Evaluate(learned, inputs));
+        var plain = DeviceAddressRangePlanner.Evaluate(learned, InputsFor(NoRead));
+        Assert.Equal(plain, DeviceAddressRangePlanner.Evaluate(learned, Inputs([Header, 0, Target, 0x8000_0000], NoRead, NoRead)));
+    }
+
+    // A base the inputs do not give is one nobody knows: ordered against everything, and never an exception.
+    [Fact]
+    public void ABaseThatDoesNotEvaluateIsUnknown()
+    {
+        var (program, hash) = (BuilderProgram(), NewHash());
+        Assert.True(DeviceBindingPlan.LearnPending(Plan(program, hash), InputsFor(HeaderMemory().Read), static _ => true));
+        _ = DeviceBindingPlan.TakeCounters();
+        var ranges = DeviceAddressRangePlanner.Evaluate(Plan(program, hash), Inputs([Header, 0], NoRead, NoRead));
+        Assert.Contains(ranges, static range => range is { Planned: false, Written: true, Base: 0, Size: 0 });
+        Assert.DoesNotContain("unknown_bases=0", DeviceBindingPlan.TakeCounters(), StringComparison.Ordinal);
     }
 }

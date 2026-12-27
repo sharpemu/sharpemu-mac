@@ -11,8 +11,9 @@ namespace SharpEmu.ShaderCompiler.Resources;
 // turns this way some 360 times a frame, and the GPU idles in each of the waits.
 //
 // The shader has the words in its registers anyway, so it can read the buffer through them and the device page table, as it
-// does for a V# it assembles itself (MemoryAccessInfo.DeviceDescriptor). What is lost is the range: the host cannot tell what
-// the access reaches. So only the buffers of programs that already store through a V# nobody can evaluate are handled so:
+// does for a V# it assembles itself (MemoryAccessInfo.DeviceDescriptor). It takes the stride, the swizzle and the thread index
+// from the V# too, so the words may describe another kind of buffer at every dispatch. What is lost is the range: the host cannot
+// tell what the access reaches. So only the buffers of programs that already store through a V# nobody can evaluate are handled so:
 // they are ordered against everything before and after them as it is, and their reach is unknown either way.
 //
 // It is learned, not assumed. A program is first planned as any other. When the host is about to wait for one of these words,
@@ -28,10 +29,7 @@ public sealed class DeviceBindingPlan
     /// </summary>
     public const ulong BaseReachBytes = sizeof(uint);
 
-    private const uint SwizzleEnable = 0x8000_0000;
-    private const uint AddThreadId = 1u << 23;
-
-    private static long _learned, _refused;
+    private static long _learned, _unknownBases;
     private readonly Dictionary<int, ScalarValue> _handles;
     private readonly HashSet<int> _loads;
 
@@ -41,9 +39,12 @@ public sealed class DeviceBindingPlan
         _loads = loads;
     }
 
-    /// <summary>Programs that learned their buffer words since the last call, and those refused for the kind of their V#s.</summary>
+    /// <summary>
+    /// Programs that learned their buffer words since the last call, and the buffers whose base the dispatch's inputs should
+    /// have given and did not.
+    /// </summary>
     public static string TakeCounters() =>
-        $" binding_words=(learned={Interlocked.Exchange(ref _learned, 0)},refused={Interlocked.Exchange(ref _refused, 0)})";
+        $" binding_words=(learned={Interlocked.Exchange(ref _learned, 0)},unknown_bases={Interlocked.Exchange(ref _unknownBases, 0)})";
 
     public int Count => _handles.Count;
 
@@ -129,7 +130,8 @@ public sealed class DeviceBindingPlan
 
     /// <summary>
     /// Adds what these buffers reach: a range without an end each, which orders the dispatch against everything and, for a
-    /// store, makes later reads wait for it.
+    /// store, makes later reads wait for it. Nothing about the V# is refused here: this runs on the thread that draws, for
+    /// words that may differ from the ones it was learned with.
     /// </summary>
     internal DeviceAddressRange[] Append(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, DeviceAddressRange[] ordinary)
     {
@@ -143,11 +145,11 @@ public sealed class DeviceBindingPlan
             var address = 0ul;
             if (IsDispatchInput(words[0]) && IsDispatchInput(words[1]))
             {
-                if (!evaluator.Evaluate(words[0], out var low) || !evaluator.Evaluate(words[1], out var high))
-                    throw new ResourcePlanException("The address of a buffer whose record count the GPU writes cannot be resolved.");
-                if ((high & SwizzleEnable) != 0)
-                    throw new ResourcePlanException("A buffer whose record count the GPU writes is swizzled.");
-                address = low | ((ulong)(high & 0xFFFF) << 32);
+                // A base that does not evaluate is ordered like one the GPU wrote: unknown, against everything.
+                if (evaluator.Evaluate(words[0], out var low) && evaluator.Evaluate(words[1], out var high))
+                    address = low | ((ulong)(high & 0xFFFF) << 32);
+                else
+                    Interlocked.Increment(ref _unknownBases);
             }
 
             var written = plan.Memory[index].Access == MemoryAccess.Write;
@@ -161,13 +163,12 @@ public sealed class DeviceBindingPlan
     /// <summary>A word the host reads for a buffer, which the shader could read itself: its address and the memory records it stands for.</summary>
     public sealed record Word(ScalarValue Low, ScalarValue High, uint Offset, int[] MemoryIndices);
 
-    /// <summary>The words of a finished plan that may be learned, and the V#s that would be left to the shader with them.</summary>
-    public sealed class Candidates(IReadOnlyList<Word> words, IReadOnlyList<ScalarValue> handles)
+    /// <summary>The words of a finished plan that may be learned.</summary>
+    public sealed class Candidates(IReadOnlyList<Word> words)
     {
         public IReadOnlyList<Word> Words { get; } = words;
-        public IReadOnlyList<ScalarValue> Handles { get; } = handles;
 
-        // Learned or refused: nothing more to ask of this plan.
+        // Learned: nothing more to ask of this plan.
         internal volatile bool Settled;
     }
 
@@ -211,7 +212,7 @@ public sealed class DeviceBindingPlan
             words.Add(new(pointer.Operands[0], pointer.Operands[1], plan.Memory[plan.TableReads[slot].Value.MemoryIndex].Offset, indices));
         }
 
-        return words.Count == 0 ? null : new(words, [.. slotsByAccess.Keys.Select(index => plan.Accesses[index]!.Handle!).Distinct()]);
+        return words.Count == 0 ? null : new(words);
     }
 
     // The table slots anything but the given accesses' V#s takes a value from.
@@ -290,18 +291,6 @@ public sealed class DeviceBindingPlan
         }
 
         if (!waits) return false;
-        // The words as this dispatch finds them say what kind of buffers they describe: one the shader's own lowering reads
-        // differently than a binding stays a binding.
-        foreach (var handle in candidates.Handles)
-        {
-            if (!evaluator.Evaluate(handle.Operands[1], out var high) || !evaluator.Evaluate(handle.Operands[3], out var format)) return false;
-            if ((high & SwizzleEnable) == 0 && (format & AddThreadId) == 0) continue;
-            candidates.Settled = true;
-            Interlocked.Increment(ref _refused);
-            Console.Error.WriteLine($"[SHADER][INFO] The buffer words of 0x{plan.Hash:X16} stay with the host: word1=0x{high:X8} word3=0x{format:X8}.");
-            return false;
-        }
-
         candidates.Settled = true;
         var learned = DeviceDataLoads.Learn(plan.Hash, [.. candidates.Words.SelectMany(static word => word.MemoryIndices)]);
         if (learned) Interlocked.Increment(ref _learned);
