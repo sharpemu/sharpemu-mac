@@ -352,6 +352,9 @@ internal sealed class GraphicsResolveMemo
         at = Put(ref key, at, shaderInterface.ColorShaderMask);
         at = Put(ref key, at, shaderInterface.ScanShaderControl);
         at = Put(ref key, at, shaderInterface.DepthShaderControl);
+        // A pixel stage without a target keeps MRT0's export for the coverage then (ResolveBoundTargets).
+        at = Put(ref key, at, shaderInterface.AlphaToMaskEnable);
+        at = Put(ref key, at, shaderInterface.ScratchRingSize);
         // Whether the pixel stage writes the object id (ObjectIdOutput).
         at = Put(ref key, at, shaderInterface.DrawPayloadControl);
         at = Put(ref key, at, shaderInterface.ObjectPrimitiveIdControl);
