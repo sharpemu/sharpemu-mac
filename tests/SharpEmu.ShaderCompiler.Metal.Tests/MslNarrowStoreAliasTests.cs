@@ -11,8 +11,9 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 
 /// <summary>
 /// A store of half a dword between two loads of that dword in one invocation. Metal's compiler takes a ushort and a uint for
-/// different memory: with the store through a ushort pointer every lane read the dword of before the store again, from a
-/// buffer and from LDS alike. Bytes and vectors may be part of anything.
+/// different memory: with the store through a ushort pointer every lane read the dword of before the store again. Bytes and
+/// vectors may be part of anything. In LDS a kernel of nothing but the three accesses fails the same way. The shader below does
+/// not, probably as each of its accesses has a branch of its own, so there it is the look at the text that holds the rule.
 /// </summary>
 public sealed partial class MslNarrowStoreAliasTests(ITestOutputHelper output)
 {
@@ -48,6 +49,7 @@ public sealed partial class MslNarrowStoreAliasTests(ITestOutputHelper output)
             localSizeX: Lanes, runtimeInputs: new ResourceRuntimeInputs { UserData = userData });
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
         Assert.Contains(" sharpemu_store_element(b0, ", shader!.Source, StringComparison.Ordinal);
+        Assert.DoesNotMatch(HalfWidthPointer(), shader.Source);
         if (!RequireDevice()) return;
 
         Check(shader, offset);
@@ -64,11 +66,15 @@ public sealed partial class MslNarrowStoreAliasTests(ITestOutputHelper output)
             0x4A0800FF, 0x8041,                     // v_add_nc_u32 v4, 0x8041, v0
             0xE0301000, 0x80020601,                 // buffer_load_dword v6, v1, s[8:11], 0 offen
             0xBF8C3F70,                             // s_waitcnt vmcnt(0)
+            // v8 = v1 too, which only the loaded value tells.
+            0x2C120C9F,                             // v_lshrrev_b32 v9, 31, v6
+            0x34121282,                             // v_lshlrev_b32 v9, 2, v9
+            0x4A101301,                             // v_add_nc_u32 v8, v1, v9
             0xD8340000, 0x00000601,                 // ds_write_b32 v1, v6
             0xD8D80000, 0x02000001,                 // ds_read_b32 v2, v1
-            0xD87C0000 | offset, 0x00000401,        // ds_write_b16 v1, v4 offset:N
+            0xD87C0000 | offset, 0x00000408,        // ds_write_b16 v8, v4 offset:N
             0xD8D80000, 0x05000001,                 // ds_read_b32 v5, v1
-            0xD8F00000 | offset, 0x07000001,        // ds_read_u16 v7, v1 offset:N
+            0xD8F00000 | offset, 0x07000008,        // ds_read_u16 v7, v8 offset:N
             0xE0701000 | (Lanes * 4), 0x80020201,   // buffer_store_dword v2, v1, s[8:11], 0 offen offset:128
             0xE0701000 | (Lanes * 8), 0x80020501,   // buffer_store_dword v5, v1, s[8:11], 0 offen offset:256
             0xE0701000, 0x80020701,                 // buffer_store_dword v7, v1, s[8:11], 0 offen
@@ -76,14 +82,15 @@ public sealed partial class MslNarrowStoreAliasTests(ITestOutputHelper output)
         ];
         var shader = Gen5ComputeFixtures.CompileRequestOrThrow(new Gen5ComputeFixture("lds-load-half-store-load", words, 8, Bytes),
             localSizeX: Lanes, localDataShareDwords: Lanes);
+        Assert.DoesNotMatch(HalfWidthPointer(), shader.Source);
         if (!RequireDevice()) return;
 
         var result = Check(shader, offset);
         for (var lane = 0; lane < Lanes; lane++) Assert.Equal(Value(lane), Word(result, lane));
     }
 
-    // What the device tests above show for two places holds for every one: no text of the compiler names guest memory or LDS
-    // through a scalar that is neither the dword it is declared with nor a byte.
+    // The same for every place: no template names guest memory or LDS through a scalar that is neither the dword it is declared
+    // with nor a byte.
     [Fact]
     public void NoTemplateReachesMemoryThroughAHalfWidthScalar()
     {
