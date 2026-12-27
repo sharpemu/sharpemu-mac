@@ -17,10 +17,13 @@ public static unsafe class GuestBackingForensics
 {
     private static SharedBackingViews? _views;
 
+    internal static SharedBackingViews? Views => Volatile.Read(ref _views);
+
     // The newest backing views constructed in this process: the guest's, in a running game.
     internal static void Register(SharedBackingViews views)
     {
         Volatile.Write(ref _views, views);
+        GuestPoseScan.Arm();
         if (GpuWriteRing.HleEnabled)
         {
             // SHARPEMU_HLE_WRITE_RING=1: each recorded write keeps the backing its address maps now.
@@ -155,35 +158,8 @@ public static unsafe class GuestBackingForensics
             return ["empty needle"];
         }
 
-        // The backing bytes some view maps, merged.
-        var spans = new List<(ulong Start, ulong End)>();
-        foreach (var view in records)
-        {
-            var start = Math.Min(view.Offset, backingSize);
-            var end = Math.Min(view.Offset + view.Size, backingSize);
-            if (end > start)
-            {
-                spans.Add((start, end));
-            }
-        }
-
-        spans.Sort((a, b) => a.Start.CompareTo(b.Start));
-        var merged = new List<(ulong Start, ulong End)>();
-        foreach (var span in spans)
-        {
-            if (merged.Count > 0 && span.Start <= merged[^1].End)
-            {
-                merged[^1] = (merged[^1].Start, Math.Max(merged[^1].End, span.End));
-            }
-            else
-            {
-                merged.Add(span);
-            }
-        }
-
-        var pageSize = (ulong)Math.Max(Environment.SystemPageSize, 4096);
-        const ulong Batch = 256UL * 1024 * 1024;
-        var vector = residency is null ? [] : new byte[Batch / pageSize + 2];
+        var merged = MappedSpans(records, backingSize);
+        var vector = ResidencyVector(residency);
         ulong scanned = 0, skipped = 0, hits = 0;
         var overlap = (ulong)needle.Length - 1;
         foreach (var (spanStart, spanEnd) in merged)
@@ -191,35 +167,7 @@ public static unsafe class GuestBackingForensics
             for (var batchStart = spanStart; batchStart < spanEnd; batchStart += Batch)
             {
                 var batchEnd = Math.Min(spanEnd, batchStart + Batch);
-                var runs = new List<(ulong Start, ulong End)>();
-                var pageStart = batchStart / pageSize * pageSize;
-                if (residency is not null &&
-                    residency(alias + pageStart, batchEnd - pageStart, pageSize, vector))
-                {
-                    for (var page = pageStart; page < batchEnd; page += pageSize)
-                    {
-                        var index = (int)((page - pageStart) / pageSize);
-                        var from = Math.Max(page, batchStart);
-                        var to = Math.Min(page + pageSize, batchEnd);
-                        if (vector[index] == 0)
-                        {
-                            skipped += to - from;
-                        }
-                        else if (runs.Count > 0 && runs[^1].End == from)
-                        {
-                            runs[^1] = (runs[^1].Start, to);
-                        }
-                        else
-                        {
-                            runs.Add((from, to));
-                        }
-                    }
-                }
-                else
-                {
-                    runs.Add((batchStart, batchEnd));
-                }
-
+                var runs = ResidentRuns(alias, batchStart, batchEnd, residency, vector, ref skipped);
                 foreach (var (runStart, runEnd) in runs)
                 {
                     // A match may start in this run and end in the resident bytes after it.
@@ -252,6 +200,82 @@ public static unsafe class GuestBackingForensics
         return lines;
     }
 
+    // How much of the backing one residency query covers.
+    internal const ulong Batch = 256UL * 1024 * 1024;
+
+    private static ulong ResidencyPageSize => (ulong)Math.Max(Environment.SystemPageSize, 4096);
+
+    internal static byte[] ResidencyVector(ResidencyQuery? residency) =>
+        residency is null ? [] : new byte[Batch / ResidencyPageSize + 2];
+
+    /// <summary>The backing bytes some view maps, merged and in order.</summary>
+    internal static List<(ulong Start, ulong End)> MappedSpans(IReadOnlyList<ViewRecord> records, ulong backingSize)
+    {
+        var spans = new List<(ulong Start, ulong End)>();
+        foreach (var view in records)
+        {
+            var start = Math.Min(view.Offset, backingSize);
+            var end = Math.Min(view.Offset + view.Size, backingSize);
+            if (end > start)
+            {
+                spans.Add((start, end));
+            }
+        }
+
+        spans.Sort((a, b) => a.Start.CompareTo(b.Start));
+        var merged = new List<(ulong Start, ulong End)>();
+        foreach (var span in spans)
+        {
+            if (merged.Count > 0 && span.Start <= merged[^1].End)
+            {
+                merged[^1] = (merged[^1].Start, Math.Max(merged[^1].End, span.End));
+            }
+            else
+            {
+                merged.Add(span);
+            }
+        }
+
+        return merged;
+    }
+
+    /// <summary>The runs of [batchStart, batchEnd), at most <see cref="Batch"/> bytes, whose pages are resident.</summary>
+    internal static List<(ulong Start, ulong End)> ResidentRuns(
+        byte* alias, ulong batchStart, ulong batchEnd, ResidencyQuery? residency, byte[] vector, ref ulong skipped)
+    {
+        var pageSize = ResidencyPageSize;
+        var runs = new List<(ulong Start, ulong End)>();
+        var pageStart = batchStart / pageSize * pageSize;
+        if (residency is not null &&
+            residency(alias + pageStart, batchEnd - pageStart, pageSize, vector))
+        {
+            for (var page = pageStart; page < batchEnd; page += pageSize)
+            {
+                var index = (int)((page - pageStart) / pageSize);
+                var from = Math.Max(page, batchStart);
+                var to = Math.Min(page + pageSize, batchEnd);
+                if (vector[index] == 0)
+                {
+                    skipped += to - from;
+                }
+                else if (runs.Count > 0 && runs[^1].End == from)
+                {
+                    runs[^1] = (runs[^1].Start, to);
+                }
+                else
+                {
+                    runs.Add((from, to));
+                }
+            }
+        }
+        else
+        {
+            runs.Add((batchStart, batchEnd));
+        }
+
+        return runs;
+    }
+
     private static string DescribeHit(IReadOnlyList<ViewRecord> records, ulong offset)
     {
         var text = new System.Text.StringBuilder($"backing 0x{offset:X} =");
@@ -270,7 +294,7 @@ public static unsafe class GuestBackingForensics
     [DllImport("libc", EntryPoint = "mincore", SetLastError = true)]
     private static extern int MinCore(void* address, nuint length, byte* vector);
 
-    private static bool IsResidentPosix(byte* start, ulong length, ulong pageSize, byte[] vector)
+    internal static bool IsResidentPosix(byte* start, ulong length, ulong pageSize, byte[] vector)
     {
         Array.Clear(vector);
         try

@@ -432,6 +432,11 @@ public static class LiveSwitches
     // GPU time of every encoder, one line each (MetalRenderHost.PassProfile.cs): on for a few seconds of a long run.
     public static readonly LiveSwitch ProfilePasses = Add(Flag("SHARPEMU_METAL_V2_PROFILE_PASSES", unset: 0));
 
+    // Each new value other than 0 searches guest memory once for people drawn upside down (GuestPoseScan).
+    public static readonly LiveSwitch PoseScan = Add(new LiveSwitch("SHARPEMU_POSE_SCAN", LiveOwner.Immediate, "0..99",
+        ParsePoseScanEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_POSE_SCAN")),
+        static text => ParseCount(text, 99), static value => value.ToString(CultureInfo.InvariantCulture)));
+
     // How often the performance overlay redraws its live values (OverlayHost.TargetHz).
     public static readonly LiveSwitch OverlayHz = Add(new LiveSwitch("SHARPEMU_OVERLAY_HZ", LiveOwner.Immediate, "1..60",
         ParseOverlayHzEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_OVERLAY_HZ")),
@@ -542,6 +547,12 @@ public static class LiveSwitches
     internal static int ParseCountEnvironment(string name, string? value, int unset, int most) =>
         string.IsNullOrWhiteSpace(value) ? unset
         : ParseCount(value, most) ?? throw new InvalidOperationException($"{name}={value} is not a number from 0 to {most}.");
+
+    /// <summary>The start value of the pose scan is always 0: a scan at launch would find nothing, so asking for one is refused.</summary>
+    internal static int ParsePoseScanEnvironment(string? value) =>
+        string.IsNullOrWhiteSpace(value) || value.Trim() == "0" ? 0
+        : throw new InvalidOperationException(
+            $"SHARPEMU_POSE_SCAN={value} does nothing at start: give it while the game runs, through SHARPEMU_LIVE_CONTROL.");
 
     private static int? ParseCount(string text, int most) =>
         int.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value <= most ? value : null;
