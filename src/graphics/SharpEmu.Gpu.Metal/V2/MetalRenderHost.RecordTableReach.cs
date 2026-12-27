@@ -50,7 +50,7 @@ internal sealed partial class MetalRenderHost
     private long _nullTableWriteDispatches;
 
     // The reach of the stage's unplanned device-descriptor stores, or null when it cannot be told exactly.
-    private MetalWriteReach? RecordTableReach(MetalStageBindings stage, ResourceSnapshot snapshot)
+    internal MetalWriteReach? RecordTableReach(MetalStageBindings stage, ResourceSnapshot snapshot)
     {
         if (!RecordTableReachEnabled || stage.Program.RecordTableSources is not { Length: > 0 } sources)
         {
@@ -116,6 +116,9 @@ internal sealed partial class MetalRenderHost
         if (_recordTableReaches.TryGetValue(key, out var cached) && cached.Submission == submission &&
             !_gpuWrites.LoggedWriteSince(cached.WriteLogVersion, address, size))
         {
+            // Nothing logged up to now reached the table, so the next look starts here: a submission's dispatches ask one after the
+            // other, and each one went through everything logged since the first.
+            cached.WriteLogVersion = _gpuWrites.WriteLogVersion;
             _reachHits++;
             _reachUnread++;
             return cached.Reach;

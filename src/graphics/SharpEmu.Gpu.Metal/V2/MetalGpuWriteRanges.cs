@@ -1,6 +1,9 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+
 namespace SharpEmu.Gpu.Metal.V2;
 
 /// <summary>
@@ -431,14 +434,12 @@ internal sealed class MetalGpuWriteRanges
     // Every write recorded lately, newest last, kept after its record retires. Retiring forgets a write, so a
     // program resolution checked after a write it overlaps both landed and retired would take the bytes it read
     // before the write as current (MetalRenderHost.IsConcurrentResolveStillCurrent); the log still has it (LoggedWriteSince).
-    private const int WriteLogLength = 4096;
-    private readonly (ulong Version, ulong Start, ulong End)[] _writeLog = new (ulong, ulong, ulong)[WriteLogLength];
+    // The write that made the log's version v is in slot (v - 1) % WriteLogLength, until WriteLogLength later ones are logged.
+    internal const int WriteLogLength = 4096;
+    private readonly ulong[] _writeLogStarts = new ulong[WriteLogLength];
+    private readonly ulong[] _writeLogEnds = new ulong[WriteLogLength];
     // A slot's reach when it logs a reach-bounded write (its range is then all of memory, narrowed by the reach).
     private readonly MetalWriteReach?[] _writeLogReach = new MetalWriteReach?[WriteLogLength];
-    private long _writeLogCount;
-
-    // Every write logged at a version above this one is still in the log.
-    private ulong _writeLogFloor;
 
     private ulong _writeLogVersion;
 
@@ -451,17 +452,12 @@ internal sealed class MetalGpuWriteRanges
 
     private void LogWrite(ulong start, ulong end, MetalWriteReach? reach = null)
     {
-        _writeLogReach[(int)(_writeLogCount % WriteLogLength)] = reach;
-        ref var slot = ref _writeLog[(int)(_writeLogCount % WriteLogLength)];
-        if (_writeLogCount >= WriteLogLength)
-        {
-            _writeLogFloor = slot.Version;
-        }
-
-        var version = WriteLogVersion + 1;
-        slot = (version, start, end);
-        _writeLogCount++;
-        WriteLogVersion = version;
+        var version = WriteLogVersion;
+        var slot = (int)(version % WriteLogLength);
+        _writeLogReach[slot] = reach;
+        _writeLogStarts[slot] = start;
+        _writeLogEnds[slot] = end;
+        WriteLogVersion = version + 1;
     }
 
     /// <summary>
@@ -493,30 +489,57 @@ internal sealed class MetalGpuWriteRanges
     /// </summary>
     public bool LoggedWriteSince(ulong version, ulong address, ulong size)
     {
-        if (version == WriteLogVersion)
+        var logged = WriteLogVersion;
+        if (version == logged)
         {
             return false;
         }
 
-        if (version < _writeLogFloor)
+        if (logged - version > WriteLogLength)
         {
             return true;
         }
 
+        // The slots of versions version + 1 to logged: one run, or two around the end of the ring.
         var end = size > ulong.MaxValue - address ? ulong.MaxValue : address + size;
-        for (var index = _writeLogCount - 1; index >= 0 && index >= _writeLogCount - WriteLogLength; index--)
+        var first = (int)(version % WriteLogLength);
+        var count = (int)(logged - version);
+        var run = Math.Min(count, WriteLogLength - first);
+        return LoggedOver(first, run, address, end) || (run != count && LoggedOver(0, count - run, address, end));
+    }
+
+    // Whether a write in the slots [first, first + count) overlaps [address, end). Every take of a resolution asks this for each
+    // range it read, over all that was logged since it began, so the slots are looked at two at a time.
+    private bool LoggedOver(int first, int count, ulong address, ulong end)
+    {
+        ref var starts = ref MemoryMarshal.GetArrayDataReference(_writeLogStarts);
+        ref var ends = ref MemoryMarshal.GetArrayDataReference(_writeLogEnds);
+        var (low, high) = (Vector128.Create(address), Vector128.Create(end));
+        // Many dispatches in a row store through one reach: it is asked once.
+        MetalWriteReach? missed = null;
+        var stop = first + count;
+        var index = first;
+        while (index < stop)
         {
-            var entry = _writeLog[(int)(index % WriteLogLength)];
-            if (entry.Version <= version)
+            if (index + Vector128<ulong>.Count <= stop &&
+                (Vector128.LessThan(Vector128.LoadUnsafe(ref starts, (nuint)index), high) &
+                 Vector128.GreaterThan(Vector128.LoadUnsafe(ref ends, (nuint)index), low)) == Vector128<ulong>.Zero)
             {
-                break;
+                index += Vector128<ulong>.Count;
+                continue;
             }
 
-            if (entry.Start < end && address < entry.End &&
-                (_writeLogReach[(int)(index % WriteLogLength)] is not { } reach || reach.Overlaps(address, end)))
+            if (_writeLogStarts[index] < end && address < _writeLogEnds[index])
             {
-                return true;
+                if (_writeLogReach[index] is not { } reach || (!ReferenceEquals(reach, missed) && reach.Overlaps(address, end)))
+                {
+                    return true;
+                }
+
+                missed = reach;
             }
+
+            index++;
         }
 
         return false;
@@ -1391,15 +1414,41 @@ internal sealed class MetalGpuWriteRanges
     // By what the asker may leave out (MetalHostRead): what is clean for a reader of constants is not for an upload.
     private readonly ulong[][] _cleanGranules = [.. Enumerable.Range(0, (int)MetalHostRead.Program + 1).Select(static _ => new ulong[1 << CleanSlotBits])];
 
+    // A slot holds the granule under the stamp it was found clean at, so everything is forgotten by moving the stamp: every
+    // write of more than MaxCleanGranules forgets, thousands a frame, and clearing the tables for each was a tenth of what
+    // binding storage buffers cost. A granule past CleanGranuleBits (no guest address is) is not kept.
+    private const int CleanGranuleBits = 40;
+    internal const ulong MaxCleanStamp = ulong.MaxValue >> CleanGranuleBits;
+
+    // Never 0: an empty slot matches no granule.
+    private ulong _cleanStamp = 1;
+
+    /// <summary>Test seam: the stamp clean granules are kept under.</summary>
+    internal ulong CleanStampForTest
+    {
+        get => _cleanStamp;
+        set => _cleanStamp = value;
+    }
+
     private void ForgetCleanGranules()
     {
+        if (_cleanStamp != MaxCleanStamp)
+        {
+            _cleanStamp++;
+            return;
+        }
+
+        // The stamps start over: what is left from the first ones would hold again.
         foreach (var clean in _cleanGranules)
         {
             Array.Clear(clean);
         }
+
+        _cleanStamp = 1;
     }
 
-    // The slot holds the granule plus one, so an empty one matches no granule.
+    private ulong CleanKey(ulong granule) => (_cleanStamp << CleanGranuleBits) | granule;
+
     private static int CleanSlot(ulong granule) => (int)((granule * 0x9E3779B97F4A7C15UL) >> (64 - CleanSlotBits));
 
     private void InvalidateClean(ulong address, ulong end)
@@ -1417,7 +1466,7 @@ internal sealed class MetalGpuWriteRanges
             for (var granule = first; granule <= last; granule++)
             {
                 ref var slot = ref clean[CleanSlot(granule)];
-                if (slot == granule + 1)
+                if (slot == CleanKey(granule))
                 {
                     slot = 0;
                 }
@@ -1432,7 +1481,7 @@ internal sealed class MetalGpuWriteRanges
         var clean = _cleanGranules[(int)read];
         var first = address >> CleanGranuleShift;
         var last = (end - 1) >> CleanGranuleShift;
-        if (last - first >= MaxCleanGranules || last >= ulong.MaxValue >> CleanGranuleShift)
+        if (last - first >= MaxCleanGranules || last >= 1UL << CleanGranuleBits)
         {
             return false;
         }
@@ -1440,7 +1489,7 @@ internal sealed class MetalGpuWriteRanges
         var known = true;
         for (var granule = first; granule <= last; granule++)
         {
-            if (clean[CleanSlot(granule)] != granule + 1)
+            if (clean[CleanSlot(granule)] != CleanKey(granule))
             {
                 known = false;
                 break;
@@ -1459,7 +1508,7 @@ internal sealed class MetalGpuWriteRanges
 
         for (var granule = first; granule <= last; granule++)
         {
-            clean[CleanSlot(granule)] = granule + 1;
+            clean[CleanSlot(granule)] = CleanKey(granule);
         }
 
         return true;
