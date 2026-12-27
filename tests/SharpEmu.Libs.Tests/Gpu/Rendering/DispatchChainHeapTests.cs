@@ -790,6 +790,44 @@ public sealed class HeapTextureSpansTests
 
         Assert.Equal(held.Count(static texture => texture is not null), heap.Count);
     }
+
+    // The buffers a pass writes are asked about for every dispatch: the textures that read guest bytes are walked once for each,
+    // and again once such a texture over those bytes came, went or changed, and not for one elsewhere or with storage of its own.
+    [Fact]
+    public void AnInPlaceAnswerHoldsUntilATextureOverItsBytesChanges()
+    {
+        var heap = new HeapTextureSpans();
+        int over = 0, beside = 0, own = 0, other = 0;
+        var written = new GuestSpan(0x8000, 0x1000);
+        heap.Set(ref beside, 0, new GuestSpan(0x1000, 0x1000), inPlace: true);
+        _ = heap.TakeScans();
+        for (var asked = 0; asked < 5; asked++)
+        {
+            Assert.False(heap.MeetsInPlace(uint.MaxValue, written, heap.Removals));
+        }
+
+        Assert.Equal(1, heap.TakeScans());
+        heap.Set(ref own, 2, new GuestSpan(0x8000, 0x1000), inPlace: false);
+        heap.Set(ref other, 3, new GuestSpan(0x9000, 0x1000), inPlace: true);
+        Assert.False(heap.MeetsInPlace(uint.MaxValue, written, heap.Removals));
+        Assert.Equal(0, heap.TakeScans());
+
+        heap.Set(ref over, 4, new GuestSpan(0x8800, 0x100), inPlace: true);
+        Assert.True(heap.MeetsInPlace(1u << 4, written, heap.Removals));
+        Assert.False(heap.MeetsInPlace(1u << 3, written, heap.Removals));
+        heap.Set(ref over, 3, new GuestSpan(0x8800, 0x100), inPlace: true);
+        Assert.False(heap.MeetsInPlace(1u << 4, written, heap.Removals));
+        Assert.True(heap.MeetsInPlace(1u << 3, written, heap.Removals));
+
+        // The last of them takes the place of one that goes, and is still found where it lies.
+        heap.Remove(ref beside);
+        Assert.True(heap.MeetsInPlace(1u << 3, written, heap.Removals));
+        Assert.True(heap.MeetsInPlace(1u << 3, new GuestSpan(0x9000, 1), heap.Removals));
+        heap.Remove(ref over);
+        Assert.False(heap.MeetsInPlace(uint.MaxValue, written, heap.Removals));
+        heap.Remove(ref other);
+        Assert.False(heap.HoldsInPlace(heap.Removals));
+    }
 }
 
 public sealed class OverlapSpansTests
