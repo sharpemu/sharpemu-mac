@@ -1243,6 +1243,38 @@ public sealed unsafe partial class MetalImageAliasTests(ITestOutputHelper output
         Assert.False(rig.Cache.TryReacquireTextureView(large, request, stamp.Value));
     }
 
+    // A holder that keeps where the owner index stood at the last confirmation skips the page sums while no image came or
+    // went. One that comes over the texture's bytes after it ends the stamp all the same, and one elsewhere does not.
+    [Fact]
+    public void AStampWithItsOwnersRememberedStillEndsWhenAnImageComesOverItsBytes()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var large = rig.Acquire(ImageAddress, LargeSide, ImageRole.Texture);
+        var request = Rig.Request(ImageAddress, LargeSide, ImageRole.Texture);
+        var stamp = StampOf(rig, ImageAddress, LargeSide)!.Value;
+        var ownersAt = -1L;
+        Assert.True(TryReacquire(ref ownersAt));
+        Assert.NotEqual(-1, ownersAt);
+        Assert.True(rig.Cache.TextureStampMayHold(stamp, ownersAt));
+
+        rig.Acquire(ImageAddress + 0x8_0000, SmallSide, ImageRole.Texture);
+        Assert.True(rig.Cache.TextureStampMayHold(stamp, ownersAt));
+        Assert.True(TryReacquire(ref ownersAt));
+
+        rig.Acquire(ImageAddress + 0x2000, SmallSide, ImageRole.Texture);
+        Assert.False(rig.Cache.TextureStampMayHold(stamp, ownersAt));
+        var refusedAt = ownersAt;
+        Assert.False(TryReacquire(ref ownersAt));
+        Assert.Equal(refusedAt, ownersAt);
+
+        bool TryReacquire(ref long at)
+        {
+            using var held = rig.Cache.HoldForReacquire();
+            return rig.Cache.TryReacquireTextureViewHeld(large, request, stamp, ref at);
+        }
+    }
+
     // The full acquire a memoised binding stands for, with the stamp it issues.
     private static MetalImageCache.TextureMemoStamp? StampOf(Rig rig, ulong address, uint side)
     {

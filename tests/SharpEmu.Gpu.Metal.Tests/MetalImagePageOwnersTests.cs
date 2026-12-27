@@ -43,6 +43,28 @@ public sealed class MetalImagePageOwnersTests
         Assert.NotEqual(versionBefore, owners.VersionSum(address, 1));
     }
 
+    // A holder of a version sum that reads the change count before it checked the sum may skip the sum while the count
+    // stands, so every image that comes or goes has to move it, on fine pages and on whole ones.
+    [Theory]
+    [InlineData(FinePage)]
+    [InlineData(2 * OwnerPage)]
+    public void EveryImageThatComesOrGoesMovesTheChangeCount(ulong size)
+    {
+        var owners = new MetalImagePageOwners();
+        var image = new ResourceSlotIdentifier(9, 1);
+        var before = owners.Changes;
+        Assert.True(before >= 0, "-1 stands for a sum never checked");
+
+        owners.Add(Base, size, image);
+        var added = owners.Changes;
+        Assert.NotEqual(before, added);
+        _ = owners.StampVersionSum(Base, size);
+        Assert.Equal(added, owners.Changes);
+
+        owners.Remove(Base, size, image);
+        Assert.NotEqual(added, owners.Changes);
+    }
+
     [Fact]
     public void SmallImageAcrossAnOwnerPageBoundaryMarksBothOwnerPages()
     {

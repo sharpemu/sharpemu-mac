@@ -224,6 +224,17 @@ internal sealed class MetalImagePageOwners
     /// </summary>
     public long Additions => Volatile.Read(ref _additions);
 
+    private long _changes;
+
+    /// <summary>
+    /// Moves with every image added or removed, after the owner lists and all their versions. A range's version sum read under
+    /// the image cache lock is still the same while this is, also without the lock.
+    /// </summary>
+    public long Changes => Volatile.Read(ref _changes);
+
+    // Caller holds the image cache lock: one writer at a time.
+    private void NoteChange() => Volatile.Write(ref _changes, _changes + 1);
+
     /// <summary>
     /// Registers an image over <c>[address, address + size)</c>: counts first, then the
     /// owner lists. Caller holds the image cache lock.
@@ -242,6 +253,7 @@ internal sealed class MetalImagePageOwners
         {
             AddFine(address, size, imageIdentifier, 1);
             BumpStampVersions(address, size);
+            NoteChange();
             return;
         }
 
@@ -252,6 +264,7 @@ internal sealed class MetalImagePageOwners
         }
 
         BumpStampVersions(address, size);
+        NoteChange();
     }
 
     /// <summary>
@@ -279,6 +292,7 @@ internal sealed class MetalImagePageOwners
         }
 
         BumpStampVersions(address, size);
+        NoteChange();
         AdjustLiveOwners(address, size, -1);
     }
 

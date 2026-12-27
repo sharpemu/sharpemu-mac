@@ -355,6 +355,9 @@ internal sealed partial class MetalRenderHost
         public nint Texture;
         public ulong ResourceId;
         public MetalImageCache.TextureMemoStamp Stamp;
+
+        // Where the owner index stood when the stamp was last confirmed (MetalImageCache.TextureStampMayHold).
+        public long OwnersAt = -1;
     }
 
     private readonly Dictionary<TextureMemoKey, TextureMemoEntry> _textureMemo = new(TextureMemoKeyComparer.Instance);
@@ -412,7 +415,7 @@ internal sealed partial class MetalRenderHost
     // A hit when the key's entry is there and its stamp may hold; otherwise notes the key for the full resolution.
     private bool TextureMemoAnswer(MetalStageBindings prepared, TextureMemoEntry? entry, in TextureMemoKey key, int index)
     {
-        if (entry is not null && _imageCache.TextureStampMayHold(in entry.Stamp))
+        if (entry is not null && _imageCache.TextureStampMayHold(in entry.Stamp, entry.OwnersAt))
         {
             // The request stays the entry's (MetalStageBindings.RequestAt): a copy is a quarter-kilobyte of
             // reference-holding struct per sampled binding per draw.
@@ -457,6 +460,7 @@ internal sealed partial class MetalRenderHost
         entry.Texture = stage.Textures[index];
         entry.ResourceId = stage.TextureIds[index];
         entry.Stamp = stamp;
+        entry.OwnersAt = -1;
         _textureMemoStores++;
     }
 
@@ -1258,7 +1262,7 @@ internal sealed partial class MetalRenderHost
             {
                 if (index == stage.MovieLuma || index == stage.MovieChroma ||
                     stage.MemoHits[index] is not { } hit ||
-                    !_imageCache.TryReacquireTextureViewHeld(hit.Image, in hit.Request, in hit.Stamp))
+                    !_imageCache.TryReacquireTextureViewHeld(hit.Image, in hit.Request, in hit.Stamp, ref hit.OwnersAt))
                 {
                     break;
                 }

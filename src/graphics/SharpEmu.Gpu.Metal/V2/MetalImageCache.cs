@@ -2014,14 +2014,16 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
     /// <summary>
     /// Whether a stamp still holds, read without the lock: a hint for skipping the lookup, which
-    /// <see cref="TryReacquireTextureView"/> confirms under the lock.
+    /// <see cref="TryReacquireTextureView"/> confirms under the lock. <paramref name="ownersAt"/> is where the owner index
+    /// (<see cref="MetalImagePageOwners.Changes"/>) stood when a reacquire last found the stamp's page versions unmoved: while
+    /// no image came or went anywhere since, they are not summed again.
     /// </summary>
-    public bool TextureStampMayHold(in TextureMemoStamp stamp) =>
+    public bool TextureStampMayHold(in TextureMemoStamp stamp, long ownersAt = -1) =>
         !HasDeferredRefreshes &&
         Volatile.Read(ref stamp.Image.BindingVersion) == stamp.ImageVersion &&
         (stamp.Others is null || AliasVersion(stamp.Image, stamp.Others) == stamp.OthersVersion) &&
         SampledDepthClearStampHolds(stamp.DepthClears) &&
-        _pageOwners.StampVersionSum(stamp.RangeStart, stamp.RangeSize) == stamp.PageVersions;
+        (ownersAt == _pageOwners.Changes || _pageOwners.StampVersionSum(stamp.RangeStart, stamp.RangeSize) == stamp.PageVersions);
 
     /// <summary>
     /// A window view reads (or a storage binding of one writes) guest memory in place, so guest memory is never newer
@@ -2289,14 +2291,24 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     internal bool TryReacquireTextureViewHeld(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, in TextureMemoStamp stamp,
         bool deferredApart = false)
     {
+        var ownersAt = -1L;
+        return TryReacquireTextureViewHeld(imageIdentifier, in request, in stamp, ref ownersAt, deferredApart);
+    }
+
+    /// <summary>The same for a holder that keeps where the owner index stood when its stamp was last confirmed
+    /// (<see cref="TextureStampMayHold"/>); -1 for a new stamp.</summary>
+    internal bool TryReacquireTextureViewHeld(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, in TextureMemoStamp stamp,
+        ref long ownersAt, bool deferredApart = false)
+    {
         var image = stamp.Image;
+        var owners = _pageOwners.Changes;
         LastReacquireRefusal = _deferredRefreshes.Count != 0 && !deferredApart ? MemoRefusal.Deferred
             : !ReferenceEquals(_slots.TryGet(imageIdentifier), image) ? MemoRefusal.NoTexture
             : image.BindingVersion != stamp.ImageVersion ? MemoRefusal.BindingVersion
             : _stencilOwnersVersion != stamp.StencilOwners ? MemoRefusal.Stencil
             : stamp.Others is not null && AliasVersion(image, stamp.Others) != stamp.OthersVersion ? MemoRefusal.AliasVersion
             : !SampledDepthClearStampHolds(stamp.DepthClears) ? MemoRefusal.DepthClears
-            : _pageOwners.StampVersionSum(stamp.RangeStart, stamp.RangeSize) != stamp.PageVersions ? MemoRefusal.PageVersions
+            : ownersAt != owners && _pageOwners.StampVersionSum(stamp.RangeStart, stamp.RangeSize) != stamp.PageVersions ? MemoRefusal.PageVersions
             : WindowViewOwesHeldWrites(image) ? MemoRefusal.Deferred
             : MemoRefusal.None;
         if (LastReacquireRefusal != MemoRefusal.None)
@@ -2304,6 +2316,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             return false;
         }
 
+        ownersAt = owners;
         TouchImage(image);
         FitResidentLevelsLocked(image, in request.View);
         if (image.BindingVersion != stamp.ImageVersion)
