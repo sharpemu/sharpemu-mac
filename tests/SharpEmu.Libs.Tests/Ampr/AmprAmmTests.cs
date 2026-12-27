@@ -21,7 +21,7 @@ namespace SharpEmu.Libs.Tests.Ampr;
 // The AMM commands run against a real guest address space, the way the title's submit does. The cases follow the
 // AMM behaviour AnyPS5 tests: auto and direct maps, remaps and multimaps, protection changes, and PRT ranges.
 [Collection(KernelMemoryCompatStateCollection.Name)]
-public sealed class AmprAmmTests
+public sealed partial class AmprAmmTests
 {
     private const ulong Page = 0x4000;
     private const ulong AreaStart = 0x80_0000_0000UL;
