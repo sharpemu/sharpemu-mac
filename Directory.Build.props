@@ -25,13 +25,14 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <RepoRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)'))</RepoRoot>
   </PropertyGroup>
 
-  <!-- -p:SharpEmuNativeArm64=true builds the emulator as a native arm64 macOS process: guest code is
-       translated (docs/macos/arm64-execution.md), and memory is handled in the 16 KiB pages of such a
-       process. The page size is a constant of assemblies that both builds share, so this build has
-       its own output. -->
-  <PropertyGroup Condition="'$(SharpEmuNativeArm64)' == 'true'">
-    <SharpEmuBuildProfile Condition="'$(SharpEmuBuildProfile)' == ''">native-arm64</SharpEmuBuildProfile>
-    <DefineConstants>$(DefineConstants);SHARPEMU_NATIVE_ARM64</DefineConstants>
+  <!-- Which system this build is for: the target RID's, or without one the build machine's. macOS has 16 KiB pages and
+       translates guest code, Windows and Linux have 4 KiB pages and run it in place, and the libraries both share have
+       that compiled in (SharpEmu.HLE.Host.HostPage). They are built without a RID, so a macOS build needs a Mac and the
+       other two need something else; SharpEmu.CLI refuses a RID from the other side. -->
+  <PropertyGroup>
+    <SharpEmuTargetsMacOS>false</SharpEmuTargetsMacOS>
+    <SharpEmuTargetsMacOS Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('osx')) Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('OSX')))">true</SharpEmuTargetsMacOS>
+    <DefineConstants Condition="'$(SharpEmuTargetsMacOS)' == 'true'">$(DefineConstants);SHARPEMU_TARGET_MACOS</DefineConstants>
   </PropertyGroup>
 
   <PropertyGroup>
@@ -39,25 +40,16 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <_HostRidOSPrefix Condition="'$(RuntimeIdentifier)' == '' And '$(MSBuildProjectName)' == 'SharpEmu.CLI' And $([MSBuild]::IsOSPlatform('Windows'))">win</_HostRidOSPrefix>
     <_HostRidOSPrefix Condition="'$(RuntimeIdentifier)' == '' And '$(MSBuildProjectName)' == 'SharpEmu.CLI' And '$(_HostRidOSPrefix)' == '' And $([MSBuild]::IsOSPlatform('Linux'))">linux</_HostRidOSPrefix>
     <_HostRidOSPrefix Condition="'$(RuntimeIdentifier)' == '' And '$(MSBuildProjectName)' == 'SharpEmu.CLI' And '$(_HostRidOSPrefix)' == '' And $([MSBuild]::IsOSPlatform('OSX'))">osx</_HostRidOSPrefix>
-    <!-- macOS is pinned to x64 regardless of the build host's architecture:
-         the build that ships executes guest x86-64 instructions natively, so
-         the host process itself must be x86-64; on Apple Silicon that means
-         running the osx-x64 build under Rosetta 2. The native arm64 build is
-         asked for (SharpEmuNativeArm64 above) until it can take over. -->
-    <_HostRidArch Condition="'$(_HostRidOSPrefix)' == 'osx' And '$(SharpEmuNativeArm64)' == 'true'">arm64</_HostRidArch>
-    <_HostRidArch Condition="'$(_HostRidOSPrefix)' == 'osx' And '$(_HostRidArch)' == ''">x64</_HostRidArch>
+    <!-- macOS is always arm64: guest code is translated (SharpEmu.Cpu.Translation), whatever the architecture of the
+         process that builds it. -->
+    <_HostRidArch Condition="'$(_HostRidOSPrefix)' == 'osx'">arm64</_HostRidArch>
     <_HostRidArch Condition="'$(_HostRidOSPrefix)' != '' And '$(_HostRidArch)' == '' And '$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)' == 'Arm64'">arm64</_HostRidArch>
     <_HostRidArch Condition="'$(_HostRidOSPrefix)' != '' And '$(_HostRidArch)' == ''">x64</_HostRidArch>
     <RuntimeIdentifier Condition="'$(_HostRidOSPrefix)' != ''">$(_HostRidOSPrefix)-$(_HostRidArch)</RuntimeIdentifier>
-    <!-- The two-process split's executables have fixed RIDs on every build host, set here
-         rather than in their project files for the same reason as above: PublishDir's RID
-         suffix is decided below. SharpEmu.GpuHost is process B, the GPU host, which exists to
-         run natively on Apple silicon next to the Rosetta-hosted emulator; the GPU process
-         smoke tool plays process A and so is osx-x64 like SharpEmu.CLI. SharpEmu.GuiHost is
-         the bundle's native frontend, which starts the osx-x64 SharpEmu for each game. -->
+    <!-- The split's GPU host exists only for Apple silicon. Its RID is set here rather than in its project file for the
+         same reason as above: PublishDir's RID suffix is decided below. The smoke tool that starts it runs beside it. -->
     <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == '' And '$(MSBuildProjectName)' == 'SharpEmu.GpuHost'">osx-arm64</RuntimeIdentifier>
-    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == '' And '$(MSBuildProjectName)' == 'SharpEmu.GuiHost'">osx-arm64</RuntimeIdentifier>
-    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == '' And '$(MSBuildProjectName)' == 'SharpEmu.Tools.GpuProcessSmoke'">osx-x64</RuntimeIdentifier>
+    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == '' And '$(MSBuildProjectName)' == 'SharpEmu.Tools.GpuProcessSmoke'">osx-arm64</RuntimeIdentifier>
 
     <BaseIntermediateOutputPath>$(RepoRoot)artifacts/obj/$(MSBuildProjectName)/</BaseIntermediateOutputPath>
     <BaseOutputPath>$(RepoRoot)artifacts/bin/</BaseOutputPath>

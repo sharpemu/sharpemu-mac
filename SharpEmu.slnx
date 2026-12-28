@@ -17,7 +17,6 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <Project Path="src/SharpEmu.GpuRemote/SharpEmu.GpuRemote.csproj" />
     <Project Path="src/SharpEmu.GpuSplit/SharpEmu.GpuSplit.csproj" />
     <Project Path="src/SharpEmu.GUI/SharpEmu.GUI.csproj" />
-    <Project Path="src/SharpEmu.GuiHost/SharpEmu.GuiHost.csproj" />
     <Project Path="src/SharpEmu.GnmMode/SharpEmu.GnmMode.csproj" />
     <Project Path="src/SharpEmu.HLE/SharpEmu.HLE.csproj" />
     <Project Path="src/SharpEmu.Libs/SharpEmu.Libs.csproj" />
@@ -41,7 +40,6 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <Project Path="src/platforms/linux/SharpEmu.Cpu.DirectExecution.Linux.X64/SharpEmu.Cpu.DirectExecution.Linux.X64.csproj" />
     <Project Path="src/platforms/linux/SharpEmu.Host.Linux/SharpEmu.Host.Linux.csproj" />
     <Project Path="src/platforms/macos/SharpEmu.Cpu.DirectExecution.MacOS.Arm64/SharpEmu.Cpu.DirectExecution.MacOS.Arm64.csproj" />
-    <Project Path="src/platforms/macos/SharpEmu.Cpu.DirectExecution.MacOS.X64/SharpEmu.Cpu.DirectExecution.MacOS.X64.csproj" />
     <Project Path="src/platforms/macos/SharpEmu.Host.MacOS/SharpEmu.Host.MacOS.csproj" />
     <Project Path="src/platforms/macos/SharpEmu.Platform.MacOS/SharpEmu.Platform.MacOS.csproj" />
     <Project Path="src/platforms/windows/SharpEmu.Cpu.DirectExecution.Windows.X64/SharpEmu.Cpu.DirectExecution.Windows.X64.csproj" />
@@ -59,7 +57,6 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <Project Path="tests/SharpEmu.Core.Memory.Tests/SharpEmu.Core.Memory.Tests.csproj" />
     <Project Path="tests/SharpEmu.Cpu.Translation.Tests/SharpEmu.Cpu.Translation.Tests.csproj" />
     <Project Path="tests/SharpEmu.Libs.Tests/SharpEmu.Libs.Tests.csproj" />
-    <Project Path="tests/SharpEmu.RosettaFlushStress/SharpEmu.RosettaFlushStress.csproj" />
     <Project Path="tests/SharpEmu.ShaderCompiler.Metal.Tests/SharpEmu.ShaderCompiler.Metal.Tests.csproj" />
     <Project Path="tests/SharpEmu.ShaderCompiler.Tests/SharpEmu.ShaderCompiler.Tests.csproj" />
     <Project Path="tests/SharpEmu.SourceGenerators.Tests/SharpEmu.SourceGenerators.Tests.csproj" />

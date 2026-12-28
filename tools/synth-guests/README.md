@@ -57,9 +57,9 @@ The GPU staging-copy guest (e) is out of scope: Linux runs Vulkan, the Mac runs 
 
 ### gpuflip: what it proves and how to run it
 
-The other guests never start B's GPU worker or presenter. gpuflip does: `AGC=0` (step 1) only flips CPU-written buffers, which
+The other guests never start the GPU worker or presenter. gpuflip does: `AGC=0` (step 1) only flips CPU-written buffers, which
 starts the presenter and the flip path; `AGC=1` (default, step 2) also runs the command processor, the command thread, the
-worker, the completion queue and the store ordering across the two processes (a label seen means the data written before it
+worker, the completion queue and the store ordering (a label seen means the data written before it
 landed). The pixels are written in the display tiling's layout (`SWIZZLE=1`, a port of the emulator's
 `Gen5RenderTargetOffset` for 4-byte elements), so the window shows eight colour bars under the frame-index band; `SWIZZLE=0`
 writes them linear and the window shows them scrambled (the control for the picture check below). A draw (a clear and a
@@ -71,21 +71,19 @@ write, but the context state for a draw into a display surface is not written. K
 On macOS, `macrun.py` is the pass/fail runner (the CPU harness below is Linux-only):
 
 ```
-python3 tools/synth-guests/macrun.py artifacts/synth-guests/gpuflip.bin [--env SHARPEMU_SANDBOX=1] [--sigterm-after 1.0]
+python3 tools/synth-guests/macrun.py artifacts/synth-guests/gpuflip.bin [--sigterm-after 1.0]
 ```
 
-It refuses to start while another `SharpEmu` or `SharpEmu.GpuHost` runs (waits up to `--wait-idle`), caps the run (`--timeout`
-120 s, then SIGTERM; it never sends SIGKILL and reports a pair still alive 30 s later), and fails on: no `Result=ORBIS_GEN2_OK` / `@@ DONE` / exit 0, any `@@ ERROR`, fatal line or thread-left / could-not-stop
-warning, a process of the pair still alive `--exit-grace` (5 s) after the end, or a crash report newer than the run (in `~/Library/Logs/DiagnosticReports` or `/Library/Logs/DiagnosticReports`). For gpuflip
-it also reads the GPU process's exit line `[GPU-SPLIT] GPU host summary ... flips=N flips_presented=P ...` and requires
-`P == N == frames` and, with `AGC=1`, B's `submissions` >= the guest's. `--sigterm-after S` sends SIGTERM S seconds after the
-guest's `@@ MARK start` (inside the flip loop); then only the shutdown and the summary are checked (and the picture, if a
+It refuses to start while another `SharpEmu` runs (waits up to `--wait-idle`), caps the run (`--timeout`
+120 s, then SIGTERM; it never sends SIGKILL and reports a process still alive 30 s later), and fails on: no `Result=ORBIS_GEN2_OK` / `@@ DONE` / exit 0, any `@@ ERROR`, fatal line or thread-left / could-not-stop
+warning, a process still alive `--exit-grace` (5 s) after the end, or a crash report newer than the run (in `~/Library/Logs/DiagnosticReports` or `/Library/Logs/DiagnosticReports`). `--sigterm-after S` sends SIGTERM S seconds after the
+guest's `@@ MARK start` (inside the flip loop); then only the shutdown is checked (and the picture, if a
 probe line was printed). macrun sets `SHARPEMU_WINDOW_BACKGROUND=1`: the window opens behind the others, windowed, never
 takes focus, and the cursor is never held.
 
-Picture check (gpuflip): macrun sets `SHARPEMU_PRESENT_PROBE=60x34` (`docs/macos/configuration.md`). The GPU process's
+Picture check (gpuflip): macrun sets `SHARPEMU_PRESENT_PROBE=60x34` (`docs/macos/configuration.md`). The
 presenter then reads back each newly shown guest frame through its screenshot path (the frame drawn again with the present
-pipelines at the drawable's size: after B's tiling decode, format conversion and scaling, without overlays) and, when its
+pipelines at the drawable's size: after the tiling decode, format conversion and scaling, without overlays) and, when its
 window closes, prints `[METAL-V2][INFO] present_probe sequence=S presented=P grid=60x34 ... pixels=RRGGBB,...`: one pixel at
 the centre of each cell of a 60x34 grid over the frame's area. Row 0 (y = 15.9) hits the centre of each 32x32 block of the
 band's first block row: the 16 frame-index bits (white 1, dark grey 0x20 0), the red marker, then black; rows 2-33 sample

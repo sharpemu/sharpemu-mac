@@ -77,15 +77,15 @@ jobs:
               github.rest.actions.listWorkflowRunArtifacts,
               { owner, repo, run_id: run.id, per_page: 100 },
             );
-            // Matched by predicate, not by substring: "sharpemu-osx-x64-app-<sha>"
-            // also contains "osx-x64", so a plain includes() check would let the
+            // Matched by predicate, not by substring: "sharpemu-osx-arm64-app-<sha>"
+            // also contains "osx-arm64", so a plain includes() check would let the
             // .app bundle answer for the flat macOS directory (or the reverse,
             // depending on upload order).
             const platforms = [
               { label: 'Windows (win-x64)', match: n => n.startsWith('sharpemu-win-x64-') },
               { label: 'Linux (linux-x64)', match: n => n.startsWith('sharpemu-linux-x64-') },
-              { label: 'macOS (osx-x64)', match: n => n.startsWith('sharpemu-osx-x64-') && !n.includes('-app-') },
-              { label: 'macOS app bundle (osx-x64)', match: n => n.startsWith('sharpemu-osx-x64-app-') },
+              { label: 'macOS (osx-arm64)', match: n => n.startsWith('sharpemu-osx-arm64-') && !n.includes('-app-') },
+              { label: 'macOS app bundle (osx-arm64)', match: n => n.startsWith('sharpemu-osx-arm64-app-') },
             ];
             const rows = [];
             for (const platform of platforms) {

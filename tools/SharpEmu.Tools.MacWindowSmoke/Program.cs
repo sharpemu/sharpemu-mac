@@ -20,8 +20,7 @@ namespace SharpEmu.Tools.MacWindowSmoke;
 /// window and menu setup, the non-blocking NSApp event drain inside
 /// <see cref="MacHostWindow.Run"/>, the layer-hosting CAMetalLayer with its
 /// Retina contentsScale and drawable resize, the keyboard hotkeys and the
-/// GameController poll. It runs natively on arm64, unlike the emulator itself
-/// which needs osx-x64 for the guest CPU backend.
+/// GameController poll.
 ///
 /// Usage: <c>dotnet run --project tools/SharpEmu.Tools.MacWindowSmoke [seconds]</c>
 /// </remarks>

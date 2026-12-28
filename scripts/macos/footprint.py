@@ -4,7 +4,7 @@
 #
 # Prints "<footprint_mb> <rss_mb>" for a pid: the physical footprint Activity Monitor
 # shows (proc_pid_rusage ri_phys_footprint) and the resident size. ps -o rss misses
-# compressed memory and, for a Rosetta process, most of what it really holds.
+# compressed memory and memory held through Metal.
 # Prints "0 0" when the pid is gone.
 import ctypes
 import sys

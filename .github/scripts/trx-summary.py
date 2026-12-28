@@ -30,7 +30,7 @@ def main() -> int:
     results_dir = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(".")
     trx_files = sorted(results_dir.rglob("*.trx"))
 
-    print("## Test results (osx-x64)")
+    print("## Test results (osx-arm64)")
     print()
     if not trx_files:
         print("No .trx files were produced. The test run probably failed before executing tests.")
