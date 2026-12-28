@@ -38,8 +38,13 @@ internal sealed partial class MetalGuestMemory
     internal const long RelayMilliseconds = 200;
     internal const int RelaysAtOnce = 4;
 
-    // Each window costs a place in the residency set and in the lists that walk them.
-    internal const int MostWindows = 6000;
+    // Granules looked at as one command buffer begins, most of which need nothing.
+    internal const int LooksAtOnce = 32;
+
+    // Each window costs a place in the residency set and in the lists that walk them: with more dead ones than this only
+    // longer stretches count, and the windows of the others are joined again.
+    internal const int MostDeadWindows = 3000;
+    private const int ScansPerCoarsening = 30;
 
     private MetalDeadPieces? _deadPieces;
     private readonly List<(ulong Offset, ulong Size)> _deadScanRuns = new();
@@ -48,6 +53,8 @@ internal sealed partial class MetalGuestMemory
     private long _nextDeadScan = long.MinValue;
     private long _nextRelay = long.MinValue;
     private ulong _deadScanSerial;
+    private long _coarsenedAtScan = -ScansPerCoarsening;
+    private MetalWindowSet? _reachedGranules;
     private bool _anyDead;
 
     private long _relays;
@@ -79,8 +86,9 @@ internal sealed partial class MetalGuestMemory
     /// which granules are to be cut again. <paramref name="mapped"/> are the runs of the device-address table as it is now and
     /// <paramref name="granules"/> those whose windows are held for the programs that read through it. The table is only as new
     /// as the last such program: without one since the last look (<paramref name="current"/>) it says nothing.
+    /// <paramref name="reached"/> are all granules those programs are known to reach, null when every window is named anyway.
     /// </summary>
-    internal void ScanDeadPieces(MetalDeviceAddressTable mapped, MetalWindowSet granules, bool current)
+    internal void ScanDeadPieces(MetalDeviceAddressTable mapped, MetalWindowSet granules, MetalWindowSet? reached, bool current)
     {
         var now = DeadPiecesClock();
         var on = CutsDeadPiecesNow;
@@ -96,6 +104,7 @@ internal sealed partial class MetalGuestMemory
         _deadScanRuns.Clear();
         mapped.AddBackingRuns(_deadScanRuns);
         pieces.Scan(_deadScanRuns);
+        _reachedGranules = reached;
         _relayGranules.Clear();
         long bytes = 0, windows = 0;
         lock (_windowLock)
@@ -128,6 +137,15 @@ internal sealed partial class MetalGuestMemory
 
         _deadScanSerial = _submissionSerial;
         _anyDead = windows != 0;
+        if (on && windows > MostDeadWindows && DeadScans - _coarsenedAtScan >= ScansPerCoarsening)
+        {
+            _coarsenedAtScan = DeadScans;
+            pieces.Coarsen();
+            Console.Error.WriteLine(
+                $"[METAL-V2][INFO] {windows} stretches of memory the title gave back are cut out of the guest windows; from now on " +
+                $"only those of {pieces.Least >> 10} KB or more are.");
+        }
+
         Volatile.Write(ref _deadBytes, bytes);
         Volatile.Write(ref _deadWindows, windows);
         Interlocked.Add(ref _deadTicks, Stopwatch.GetTimestamp() - started);
@@ -171,19 +189,20 @@ internal sealed partial class MetalGuestMemory
 
         var started = Stopwatch.GetTimestamp();
         var on = CutsDeadPiecesNow;
-        for (var relays = 0; relays < RelaysAtOnce && _relayGranules.TryDequeue(out var granule);)
+        for (int relays = 0, looks = 0; relays < RelaysAtOnce && looks < LooksAtOnce && _relayGranules.TryDequeue(out var granule); looks++)
         {
             var start = (ulong)granule << _granuleBits;
             var end = Math.Min(start + _granuleBytes, _aliasSize);
             _deadScratch.Clear();
             if (on)
             {
-                if (_partition.Windows.Count >= MostWindows)
+                var (from, to) = (_partition.At(start).Start, _partition.At(end - 1).End);
+                if (!ReachedLocked(from, to))
                 {
-                    break;
+                    continue;
                 }
 
-                pieces.Collect(_partition.At(start).Start, _partition.At(end - 1).End, _deadScratch);
+                pieces.Collect(from, to, _deadScratch);
             }
 
             if (_partition.Relay(start, end, _deadScratch, _pinnedWindows, _retiredScratch, out var replaced))
@@ -197,6 +216,25 @@ internal sealed partial class MetalGuestMemory
         }
 
         Interlocked.Add(ref _deadTicks, Stopwatch.GetTimestamp() - started);
+    }
+
+    // Whether the programs are known to reach every granule of these bytes. A window over two granules is named for either one
+    // and holds the bytes of both, so no lookup in the other was a miss and nobody learned of it; cut apart, the part in that
+    // granule would be named by nothing, and the next program there would read zeros. Such a window stays whole.
+    private bool ReachedLocked(ulong start, ulong end)
+    {
+        if (_reachedGranules is { } reached)
+        {
+            for (var granule = start >> _granuleBits; granule <= (end - 1) >> _granuleBits; granule++)
+            {
+                if (!reached.Contains((int)granule))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     /// <summary>

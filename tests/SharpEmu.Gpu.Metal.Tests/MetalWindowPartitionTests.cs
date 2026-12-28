@@ -262,6 +262,9 @@ public sealed class MetalWindowPartitionTests
 
                     foreach (var window in partition.Windows)
                     {
+                        // Nothing grows by it: a window fits in a granule or lies in one that was there.
+                        Assert.True(window.Size <= Mib || before.Any(old => old.Start <= window.Start && old.End >= window.End),
+                            $"0x{window.Start:X}..0x{window.End:X}");
                         var inside = Enumerable.Range((int)(window.Start / chunk), (int)((window.End - 1) / chunk - window.Start / chunk) + 1)
                             .Select(index => dead[index]).Distinct().ToArray();
                         Assert.Equal([window.Dead], inside);

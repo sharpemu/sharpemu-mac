@@ -299,7 +299,8 @@ internal sealed class MetalWindowPartition
     /// <summary>
     /// Cuts the windows over [<paramref name="start"/>, <paramref name="end"/>) again so that each of the stretches of
     /// <paramref name="dead"/> in them (in order, disjoint, on pages) is a window of its own, and joins what an earlier cut
-    /// left apart: a cut that no dead stretch ends at goes when the two sides fit in one granule. Windows that stay as they
+    /// left apart: a cut that no dead stretch ends at goes when the two sides fit in one granule, so no window gets larger than
+    /// that or the one it was. Windows that stay as they
     /// are keep their buffers. False, with nothing changed, when they all do or one that would change is pinned.
     /// <paramref name="replaced"/> counts the windows that went.
     /// </summary>
@@ -434,20 +435,9 @@ internal sealed class MetalWindowPartition
             }
         }
 
-        var next = 0;
         for (var index = first; index < last; index++)
         {
-            var cut = _windows[index].End;
-            while (next < dead.Count && dead[next].End <= cut)
-            {
-                next++;
-            }
-
-            // A cut inside a dead stretch has nothing on either side.
-            if (next == dead.Count || dead[next].Start >= cut)
-            {
-                edges.TryAdd(cut, false);
-            }
+            edges.TryAdd(_windows[index].End, false);
         }
 
         var previous = outerStart;

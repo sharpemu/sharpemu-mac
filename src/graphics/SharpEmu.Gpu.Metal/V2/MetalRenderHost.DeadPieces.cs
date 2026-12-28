@@ -18,7 +18,8 @@ internal sealed partial class MetalRenderHost
     private void NoteDeadPieces()
     {
         var before = _guestMemory.DeadScans;
-        _guestMemory.ScanDeadPieces(_deviceAddressTableBuilder, _deviceAddressNamed, _deviceAddressTableSerial > _deadPiecesTableSerial);
+        _guestMemory.ScanDeadPieces(_deviceAddressTableBuilder, _deviceAddressNamed, DeviceAddressReachEnabled ? _reach?.Reached : null,
+            _deviceAddressTableSerial > _deadPiecesTableSerial);
         if (_guestMemory.DeadScans != before)
         {
             _deadPiecesTableSerial = _deviceAddressTableSerial;

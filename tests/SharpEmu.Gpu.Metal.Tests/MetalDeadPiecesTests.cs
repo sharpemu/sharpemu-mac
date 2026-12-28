@@ -56,6 +56,24 @@ public sealed class MetalDeadPiecesTests
     }
 
     [Fact]
+    public void WithTooManyStretchesOnlyLongerOnesCountAndALongOneIsNotWalkedToItsEnds()
+    {
+        var pieces = new MetalDeadPieces(1024 * Mib);
+        for (var look = 0; look < MetalDeadPieces.ScansUntilDead; look++)
+        {
+            pieces.Scan([(MetalDeadPieces.LeastBytes, 2 * Mib)]);
+        }
+
+        Assert.Equal([(0, MetalDeadPieces.LeastBytes)], Dead(pieces, 0, 2 * Mib));
+        var part = Assert.Single(Dead(pieces, 512 * Mib, 513 * Mib));
+        Assert.True(part.Start <= 512 * Mib && part.End >= 513 * Mib && part.End - part.Start <= 2 * Mib, $"{part}");
+
+        pieces.Coarsen();
+        Assert.Empty(Dead(pieces, 0, 2 * Mib));
+        Assert.Single(Dead(pieces, 512 * Mib, 513 * Mib));
+    }
+
+    [Fact]
     public void BytesUsedWithoutAMappingAreNotDeadForAWhile()
     {
         var pieces = new MetalDeadPieces(4 * Mib);

@@ -224,17 +224,75 @@ public sealed class DeadPieceSceneTests(ITestOutputHelper output) : SceneTestBas
         }
     }
 
+    /// <summary>
+    /// A window that a binding stretched over two granules is named for the one a program is known to reach, and holds the
+    /// other's bytes too, so no lookup there was ever a miss. Were a dead stretch cut out of it, what is behind the stretch
+    /// would be in no named window, and the first program to get there would read zeros.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AWindowOverAGranuleNoProgramIsKnownToReachStaysWhole(bool cut)
+    {
+        using var rig = CreateRig(ownMemory: true);
+        if (rig is null) return;
+        var host = rig.Host;
+        HurryClock(host);
+        host.GuestMemory.CutsDeadPieces = () => cut;
+        var origin = rig.Memory.Origin;
+        var returned = rig.Memory.Allocate(Threads * 4, 256);
+        var table = rig.Memory.Allocate(Threads * 8, 256);
+        var data = origin + (71 * Mebibyte);
+        rig.Memory.Write<uint>(table, Enumerable.Range(0, (int)Threads)
+            .SelectMany(i => new[] { Descriptors.Lo(data + ((ulong)i * 4)), Descriptors.Hi(data + ((ulong)i * 4)) }).ToArray());
+        // Each thread loads its pointer from a table and reads through it: nothing can evaluate where. (A store through such a
+        // pointer is dropped whatever the windows are: the translator lets one through only inside an evaluated range.)
+        uint[] program =
+        [
+            0x8F098608,                // s_lshl_b32 s9, s8, 6
+            0x4A020009,                // v_add_nc_u32_e32 v1, s9, v0
+            0xE0342000, 0x80000401,    // buffer_load_dwordx2 v[4:5], v1, s[0:3], 0 idxen
+            0xBF8C3F70,                // s_waitcnt vmcnt(0)
+            0xDC308000, 0x027D0004,    // global_load_dword v2, v[4:5]
+            0xBF8C3F70,                // s_waitcnt vmcnt(0)
+            0x4A0404FF, 0x000003E8,    // v_add_nc_u32_e32 v2, 0x3e8, v2
+            0xE0702000, 0x80010201,    // buffer_store_dword v2, v1, s[4:7], 0 idxen
+            0xBF810000,                // s_endpgm
+        ];
+        var pointers = Descriptors.Buffer(table, 8, Threads, 20);
+        var behind = Dispatch(rig, program, [.. pointers, .. Descriptors.Buffer(returned, 4, Threads, 20)]);
+        // Binds [63 MB, 72 MB) in place: one window over the granule edge at 64 MB.
+        var across = Dispatch(rig, program, [.. pointers, .. Descriptors.Buffer(origin + (63 * Mebibyte), 4, 9 * 0x40000, 20)]);
+        var settle = GlobalLoadStore(rig, origin + Live, returned);
+        rig.Submit(settle);
+        rig.Submit(across);
+        rig.Submit(settle);
+        rig.UnmapRange(origin + (65 * Mebibyte), 5 * Mebibyte);
+        for (var frame = 0; frame < MetalDeadPieces.ScansUntilDead + 6; frame++)
+        {
+            rig.Submit(settle);
+        }
+
+        rig.Memory.Write<uint>(data, Pattern(7));
+        rig.Submit(behind);
+
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(Pattern(1007), rig.Read<uint>(returned, (int)Threads));
+    }
+
     // global_load_dword / global_store_dword (+1000, 1024 bytes on) through the guest pointer in user data s[0:1]; results to
     // the V# in s[4:7].
-    private static uint[] GlobalLoadStore(SceneRig rig, ulong data, ulong returned)
+    private static uint[] GlobalLoadStore(SceneRig rig, ulong data, ulong returned) =>
+        Dispatch(rig, ComputeScenePrograms.GlobalLoadStore,
+            [Descriptors.Lo(data), Descriptors.Hi(data), 0, 0, .. Descriptors.Buffer(returned, 4, Threads, 20)]);
+
+    private static uint[] Dispatch(SceneRig rig, uint[] program, uint[] userData)
     {
         var pm4 = new ScenePm4();
         var state = new SceneState(1, 1);
         state.Context.Clear();
         state.Uconfig.Clear();
-        state.ComputeShader(rig.Program(ComputeScenePrograms.GlobalLoadStore), 64, 1, 1,
-            [Descriptors.Lo(data), Descriptors.Hi(data), 0, 0, .. Descriptors.Buffer(returned, 4, Threads, 20)],
-            true, false, false, 0, 0);
+        state.ComputeShader(rig.Program(program), 64, 1, 1, userData, true, false, false, 0, 0);
         state.Emit(pm4);
         pm4.DispatchDirect(Threads / 64, 1, 1);
         return pm4.ToArray();

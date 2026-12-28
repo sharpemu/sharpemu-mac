@@ -60,17 +60,27 @@ internal sealed class MetalDeadPieces
         }
     }
 
+    /// <summary>From how many bytes on a stretch counts. Doubles when there are too many of them (<see cref="Coarsen"/>).</summary>
+    public ulong Least { get; private set; } = LeastBytes;
+
+    /// <summary>Only stretches twice as long count from now on.</summary>
+    public void Coarsen() => Least *= 2;
+
     private bool IsDead(int chunk) => _scan - _lastMapped[chunk] >= ScansUntilDead;
 
     /// <summary>
     /// The dead stretches that reach into [<paramref name="start"/>, <paramref name="end"/>), in order. They may begin before it
-    /// and end after it, so a stretch that a window edge parts is not taken for two short ones.
+    /// and end after it, so a stretch that a window edge parts is not taken for two short ones; no further than it takes to
+    /// know that, since one can be most of the backing.
     /// </summary>
     public void Collect(ulong start, ulong end, List<(ulong Start, ulong End)> dead)
     {
         dead.Clear();
         var chunk = (int)(start / ChunkBytes);
         var stop = (int)((Math.Min(end, _bytes) + ChunkBytes - 1) / ChunkBytes);
+        var beyond = (int)(Least / ChunkBytes);
+        var lowest = Math.Max(0, chunk - beyond);
+        var highest = Math.Min(_lastMapped.Length, stop + beyond);
         while (chunk < stop)
         {
             if (!IsDead(chunk))
@@ -80,19 +90,19 @@ internal sealed class MetalDeadPieces
             }
 
             var first = chunk;
-            while (first > 0 && IsDead(first - 1))
+            while (first > lowest && IsDead(first - 1))
             {
                 first--;
             }
 
-            while (chunk < _lastMapped.Length && IsDead(chunk))
+            while (chunk < highest && IsDead(chunk))
             {
                 chunk++;
             }
 
             var from = (ulong)first * ChunkBytes;
             var to = Math.Min((ulong)chunk * ChunkBytes, _bytes);
-            if (to - from >= LeastBytes)
+            if (to - from >= Least)
             {
                 dead.Add((from, to));
             }
