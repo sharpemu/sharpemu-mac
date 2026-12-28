@@ -193,12 +193,16 @@ internal sealed unsafe class Metal4Resources
         }
     }
 
-    /// <summary>A recording's work is done, or it never became any: what it named may go.</summary>
+    /// <summary>
+    /// A recording's work is done, or it never became any: what it named may go. The set lets go of a large allocation at
+    /// once and of the others with the next <see cref="Publish"/>: a commit of the set costs the same for one as for many.
+    /// </summary>
     public void Release(ReadOnlySpan<int> entries)
     {
         lock (_gate)
         {
             _completed++;
+            var large = false;
             foreach (var index in entries)
             {
                 ref var entry = ref _entries[index];
@@ -206,6 +210,7 @@ internal sealed unsafe class Metal4Resources
                 entry.IdleSince = _completed;
                 if (entry.Pins == 0 && entry.Length >= LargeAllocation)
                 {
+                    large = true;
                     Evict(index);
                 }
             }
@@ -221,7 +226,10 @@ internal sealed unsafe class Metal4Resources
                 }
             }
 
-            PublishLocked();
+            if (large)
+            {
+                PublishLocked();
+            }
         }
     }
 
