@@ -191,7 +191,7 @@ public sealed unsafe partial class MetalGuestViewTests
 
             var text = File.ReadAllLines(Path.Combine(directory, "cap-0.txt"));
             Assert.StartsWith("hash=0000000000005AFE invocations=1", text[0], StringComparison.Ordinal);
-            Assert.Contains(text, line => line.Contains(" e1234 B ", StringComparison.Ordinal) && line.Contains($" 1:{links + 0x2000:X}+100/", StringComparison.Ordinal));
+            Assert.Contains(text, line => line.Contains(" e1234 B ", StringComparison.Ordinal) && line.Contains($" 1w:{links + 0x2000:X}+100/", StringComparison.Ordinal));
             Assert.Equal(2, text.Count(line => line.StartsWith("dump ", StringComparison.Ordinal) && line.Contains(" b0=", StringComparison.Ordinal)));
             Assert.Contains(text, line => line.Contains($" Copy {backing.Base + (40 * piece):X}+1000", StringComparison.Ordinal));
             var expected = new byte[(4 * 0x1000) + 1024];

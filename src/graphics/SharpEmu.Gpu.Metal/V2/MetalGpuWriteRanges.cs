@@ -1134,6 +1134,9 @@ internal sealed class MetalGpuWriteRanges
     {
         NoteMutatingThread();
         Volatile.Write(ref _mutation, _mutation + 1);
+        // The odd stamp is seen before anything the mutation writes: a release store alone lets what follows it overtake it,
+        // and a reader could then meet a half-made change between two equal even stamps.
+        Volatile.WriteBarrier();
     }
 
     // The records have one writer, the GPU worker; a second thread changing them corrupts the
@@ -1167,10 +1170,12 @@ internal sealed class MetalGpuWriteRanges
     /// <summary>
     /// <see cref="PendingSerial"/> for a thread other than the worker: nothing is retired, and false
     /// when the worker changed the records meanwhile, so the caller treats the bytes as pending.
+    /// <paramref name="any"/>: whether a write is pending is all that is asked, and <paramref name="pending"/> is the serial of
+    /// one of them, not of the newest.
     /// </summary>
     public bool TryPendingSerialSnapshot(
         ulong address, ulong size, ulong completed, out ulong pending, bool includeUnbounded = true,
-        MetalHostRead read = MetalHostRead.None)
+        MetalHostRead read = MetalHostRead.None, bool any = false)
     {
         pending = 0;
         var before = Volatile.Read(ref _mutation);
@@ -1195,13 +1200,11 @@ internal sealed class MetalGpuWriteRanges
             var records = _records;
             // The hashed counts let a query no record or label can reach skip the walks; they
             // change only inside a mutation, which the check below rejects the read over.
-            var count = Volatile.Read(ref _wideRecordCount) == 0 &&
-                !HashedMayCover(_bucketHashCounts, address >> RecordBucketShift, (end - 1) >> RecordBucketShift, MaxRecordBucketLookups)
-                ? 0
-                : Math.Min(_count, records.Length);
-            for (var index = 0; index < count; index++)
+            var count = SnapshotMayCover(address, end) ? Math.Min(_count, records.Length) : 0;
+            // From the newest: bytes that are written dispatch after dispatch are mostly found there at once.
+            for (var index = count - 1; index >= 0 && !(any && found != 0); index--)
             {
-                var record = records[index];
+                ref readonly var record = ref records[index];
                 if (record.Serial > completed && record.Serial > found && record.End > address && record.Start < end &&
                     Counts(in record, address, end, completed, read))
                 {
@@ -1213,9 +1216,9 @@ internal sealed class MetalGpuWriteRanges
             var labelCount = HashedMayCover(_labelPageHashCounts, address >> LabelPageShift, (end - 1) >> LabelPageShift, MaxLabelPageLookups)
                 ? Math.Min(_labelCount, labels.Length)
                 : 0;
-            for (var index = 0; index < labelCount; index++)
+            for (var index = labelCount - 1; index >= 0 && !(any && found != 0); index--)
             {
-                var label = labels[index];
+                ref readonly var label = ref labels[index];
                 if (label.Serial > completed && label.Serial > found && label.End > address && label.Start < end)
                 {
                     found = label.Serial;
@@ -1263,13 +1266,10 @@ internal sealed class MetalGpuWriteRanges
             else
             {
                 var records = _records;
-                var count = Volatile.Read(ref _wideRecordCount) == 0 &&
-                    !HashedMayCover(_bucketHashCounts, line >> RecordBucketShift, (end - 1) >> RecordBucketShift, MaxRecordBucketLookups)
-                    ? 0
-                    : Math.Min(_count, records.Length);
+                var count = SnapshotMayCover(line, end) ? Math.Min(_count, records.Length) : 0;
                 for (var index = 0; index < count; index++)
                 {
-                    var record = records[index];
+                    ref readonly var record = ref records[index];
                     if (record.Serial > completed && record.End > line && record.Start < end && Counts(in record, line, end, completed, read))
                     {
                         mask |= LineWordBits(line, record.Start, record.End);
@@ -1282,7 +1282,7 @@ internal sealed class MetalGpuWriteRanges
                     : 0;
                 for (var index = 0; index < labelCount; index++)
                 {
-                    var label = labels[index];
+                    ref readonly var label = ref labels[index];
                     if (label.Serial > completed && label.End > line && label.Start < end)
                     {
                         mask |= LineWordBits(line, label.Start, label.End);
@@ -1326,13 +1326,10 @@ internal sealed class MetalGpuWriteRanges
             var end = address + size;
             var found = _unboundedSerial != 0 || ReachCovers(_reaches, address, end) ? _unboundedSequence : 0;
             var records = _records;
-            var count = Volatile.Read(ref _wideRecordCount) == 0 &&
-                !HashedMayCover(_bucketHashCounts, address >> RecordBucketShift, (end - 1) >> RecordBucketShift, MaxRecordBucketLookups)
-                ? 0
-                : Math.Min(_count, records.Length);
+            var count = SnapshotMayCover(address, end) ? Math.Min(_count, records.Length) : 0;
             for (var index = 0; index < count; index++)
             {
-                var record = records[index];
+                ref readonly var record = ref records[index];
                 if (record.Sequence > found && record.End > address && record.Start < end && Counts(in record, address, end, 0, read))
                 {
                     found = record.Sequence;
@@ -1345,7 +1342,7 @@ internal sealed class MetalGpuWriteRanges
                 : 0;
             for (var index = 0; index < labelCount; index++)
             {
-                var label = labels[index];
+                ref readonly var label = ref labels[index];
                 if (label.Sequence > found && label.End > address && label.Start < end)
                 {
                     found = label.Sequence;
@@ -1827,6 +1824,43 @@ internal sealed class MetalGpuWriteRanges
     private readonly int[] _labelPageHashCounts = new int[1 << HashSlotBits];
     private int _wideRecordCount;
 
+    // The extents of the wide records for those readers, the first _wideRecordCount of them; with more than fit, every query walks.
+    private const int MaxWideExtents = 32;
+    private readonly (ulong Start, ulong End)[] _wideExtents = new (ulong, ulong)[MaxWideExtents];
+
+    // Inside a mutation.
+    private void PublishWideRecords()
+    {
+        var wide = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_wideRecords);
+        _wideRecordCount = wide.Length;
+        if (wide.Length <= MaxWideExtents)
+        {
+            wide.CopyTo(_wideExtents);
+        }
+    }
+
+    // RecordsMayCover for a reader off the worker, good only while the mutation stamp stands: false only when no live record
+    // can reach into [address, end).
+    internal bool SnapshotMayCover(ulong address, ulong end)
+    {
+        var wide = Volatile.Read(ref _wideRecordCount);
+        if (wide > MaxWideExtents)
+        {
+            return true;
+        }
+
+        for (var index = 0; index < wide; index++)
+        {
+            ref readonly var extent = ref _wideExtents[index];
+            if (extent.End > address && extent.Start < end)
+            {
+                return true;
+            }
+        }
+
+        return HashedMayCover(_bucketHashCounts, address >> RecordBucketShift, (end - 1) >> RecordBucketShift, MaxRecordBucketLookups);
+    }
+
     private static int HashSlot(ulong key) => (int)((key * 0x9E3779B97F4A7C15UL) >> (64 - HashSlotBits));
 
     // Whether any hashed count of keys first..last is non-zero; true for a range too wide to look up.
@@ -1863,7 +1897,7 @@ internal sealed class MetalGpuWriteRanges
                 _wideRecords.Remove((start, end));
             }
 
-            _wideRecordCount += delta;
+            PublishWideRecords();
             return;
         }
 
@@ -1957,6 +1991,15 @@ internal sealed class MetalGpuWriteRanges
         return false;
     }
 
+    // Apart from Retire: its lambdas over the serial are made on entry, and few calls have a reach to drop.
+    private void RetireReaches(ulong completed)
+    {
+        if (_reaches.Any(entry => entry.Serial <= completed))
+        {
+            _reaches = _reaches.Where(entry => entry.Serial > completed).ToArray();
+        }
+    }
+
     /// <summary>Drops every record the GPU has finished.</summary>
     public void Retire(ulong completed)
     {
@@ -1977,9 +2020,9 @@ internal sealed class MetalGpuWriteRanges
 
             RetireUnboundedRegionVersions(completed);
 
-            if (_reaches.Length != 0 && _reaches.Any(entry => entry.Serial <= completed))
+            if (_reaches.Length != 0)
             {
-                _reaches = _reaches.Where(entry => entry.Serial > completed).ToArray();
+                RetireReaches(completed);
             }
 
             var kept = 0;

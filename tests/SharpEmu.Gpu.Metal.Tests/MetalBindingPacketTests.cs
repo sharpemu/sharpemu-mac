@@ -92,11 +92,35 @@ public sealed class MetalBindingPacketTests
 
         Assert.True(packet.HasResolution(0));
         Assert.False(packet.HasMemoKey(0));
-        Assert.Equal(ImageRequestBuilders.Texture(storageWords, ShapeOf(storage)), packet.Resolutions![0]);
+        Assert.Equal(ImageRequestBuilders.Texture(storageWords, ShapeOf(storage)), packet.Resolution(0));
         Assert.True(packet.HasMemoKey(1));
         Assert.False(packet.HasResolution(1));
         Assert.Equal(new MetalRenderHost.TextureMemoKey(sampledWords[0], sampledWords[1], sampledWords[2], sampledWords[3],
-            sampledWords[4], sampledWords[5], sampledWords[6], sampledWords[7], ShapeOf(sampled)), packet.MemoKeys![1]);
+            sampledWords[4], sampledWords[5], sampledWords[6], sampledWords[7], ShapeOf(sampled)), packet.MemoKey(1));
+    }
+
+    // The entries lie one after the other, whatever images are between them.
+    [Fact]
+    public void AnEntryIsFoundBehindImagesOfTheOtherKindAndRefusedOnes()
+    {
+        ImageResource[] images = [Sampled(), Storage(), Sampled(), Storage(), Sampled(), Storage(), Storage()];
+        var (program, _, _) = Program(images, [], []);
+        uint[][] words = [.. images.Select((_, index) => Descriptors.Texture(0x10_0000 + (ulong)index * 0x1_0000, Rgba8, 16, 16))];
+        words[2] = new uint[5];
+        words[3] = [1, 2, 3];
+        var packet = Build(program, Snapshot(words, [], []));
+        Assert.Equal(0b0010001UL, packet.MemoKeyMask);
+        Assert.Equal(0b1100010UL, packet.ResolutionMask);
+        foreach (var index in new[] { 1, 5, 6 })
+        {
+            Assert.Equal(ImageRequestBuilders.Texture(words[index], ShapeOf(images[index])), packet.Resolution(index));
+        }
+
+        foreach (var index in new[] { 0, 4 })
+        {
+            Assert.Equal<uint>(words[index], (uint[])[packet.MemoKey(index).W0, packet.MemoKey(index).W1, packet.MemoKey(index).W2, packet.MemoKey(index).W3,
+                packet.MemoKey(index).W4, packet.MemoKey(index).W5, packet.MemoKey(index).W6, packet.MemoKey(index).W7]);
+        }
     }
 
     // The worker refuses these itself (TryTextureMemo, ResolveImageBinding) and fails where it always failed.
@@ -125,10 +149,10 @@ public sealed class MetalBindingPacketTests
         var expected = MetalRenderHost.NativeSamplerWords(sampler, words);
         for (var index = 0; index < 4; index++)
         {
-            Assert.Equal(expected[index], packet.Samplers![0][index]);
+            Assert.Equal(expected[index], packet.Sampler(0)[index]);
         }
 
-        Assert.Equal(depthCompare, ((packet.Samplers![0][0] >> 12) & 0x7) != 0);
+        Assert.Equal(depthCompare, ((packet.Sampler(0)[0] >> 12) & 0x7) != 0);
     }
 
     [Fact]
@@ -161,7 +185,7 @@ public sealed class MetalBindingPacketTests
         var images = Enumerable.Range(0, 65).Select(_ => Sampled()).ToArray();
         var (program, _, _) = Program(images, [], [0]);
         var packet = Build(program, Snapshot([.. images.Select(_ => new uint[8])], [], [7]));
-        Assert.Null(packet.MemoKeys);
+        Assert.Equal(0UL, packet.MemoKeyMask);
         Assert.False(packet.HasMemoKey(0));
         Assert.False(packet.HasMemoKey(64));
         Assert.Equal(7u, packet.ShaderData[0]);

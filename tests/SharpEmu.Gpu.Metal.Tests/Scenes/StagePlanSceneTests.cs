@@ -39,6 +39,7 @@ public sealed class StagePlanSceneTests(ITestOutputHelper output) : SceneTestBas
         {
             _rig = rig;
             rig.Host.StagePlanEnabled = plan;
+            rig.Host.StagePlanOnSecondUse = false;
             rig.Host.StagePlanVerify = plan;
             rig.Host.DrawReplayEnabled = replay;
             _target = rig.ColorTarget(Width, Width, 16, 0xFF);
@@ -159,6 +160,28 @@ public sealed class StagePlanSceneTests(ITestOutputHelper output) : SceneTestBas
         }
 
         scene.AssertColour(12, Red);
+        Assert.Empty(rig.Fatals);
+    }
+
+    // A material bound once leaves no plan, one bound again does, and the binding after that takes it.
+    [Fact]
+    public void APlanIsKeptFromAMaterialsSecondBindingOn()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var scene = new Scene(rig, plan: true, replay: false);
+        rig.Host.StagePlanOnSecondUse = true;
+        var red = scene.Solid(Red);
+        var green = scene.Solid(Green);
+        scene.Submit(pm4 => scene.Stripe(pm4, 0, 4, red), pm4 => scene.Stripe(pm4, 4, 8, green));
+        Assert.Equal((0L, 0L), (rig.Host.StagePlanCounts.Stores, rig.Host.StagePlanCounts.Hits));
+        scene.Submit(pm4 => scene.Stripe(pm4, 0, 4, red));
+        Assert.Equal((1L, 0L), (rig.Host.StagePlanCounts.Stores, rig.Host.StagePlanCounts.Hits));
+        scene.Submit(pm4 => scene.Stripe(pm4, 0, 4, red), pm4 => scene.Stripe(pm4, 8, 12, green));
+        Assert.Equal((2L, 1L), (rig.Host.StagePlanCounts.Stores, rig.Host.StagePlanCounts.Hits));
+        scene.AssertColour(1, Red);
+        scene.AssertColour(5, Green);
+        scene.AssertColour(9, Green);
         Assert.Empty(rig.Fatals);
     }
 

@@ -306,6 +306,34 @@ public sealed class MetalPendingWriteOverlayTests
         Assert.Equal(MetalOverlayCoverage.None, overlay.Coverage(0x7020_0000, 0x20_0000, () => 0));
     }
 
+    // A range too long for the page counts asks a count per 2 MiB: far writes do not send it to the walk, one inside does,
+    // and a write that left is counted out again.
+    [Fact]
+    public void ALongRangeIsAskedOfTheRegionsItCovers()
+    {
+        var overlay = new MetalPendingWriteOverlay();
+        const ulong region = 0x20_0000;
+        overlay.Add(0x7000_0000 - 8, [1, 2, 3, 4], serial: 5);
+        overlay.Add(0x7000_0000 + 8 * region, [1, 2, 3, 4], serial: 6);
+        Assert.False(overlay.MayOverlap(0x7000_0000, 8 * region));
+        Assert.True(overlay.MayOverlap(0x7000_0000 - Page, 8 * region));
+        Assert.True(overlay.MayOverlap(0x7000_0000, 8 * region + 1));
+
+        // Every place of a run across regions, one write at a time.
+        for (ulong page = 0; page < 3 * region / Page; page += 37)
+        {
+            var at = 0x7000_0000 + page * Page;
+            overlay.Add(at, [9, 9, 9, 9], serial: 7);
+            Assert.True(overlay.MayOverlap(0x7000_0000, 3 * region));
+            Assert.Equal(MetalOverlayCoverage.Partial, overlay.Coverage(0x7000_0000, 3 * region, () => 0));
+            overlay.Forget(0x7000_0000, 3 * region);
+            Assert.False(overlay.MayOverlap(0x7000_0000, 3 * region));
+        }
+
+        overlay.Retire(7);
+        Assert.False(overlay.MayOverlap(0x7000_0000 - Page, 9 * region));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

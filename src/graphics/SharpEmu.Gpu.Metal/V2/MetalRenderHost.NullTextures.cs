@@ -52,20 +52,17 @@ internal sealed partial class MetalRenderHost
         (image.Atomic ? 1 << 10 : 0) |
         (image.Atomic64 ? 1 << 11 : 0);
 
-    // Whether the T# names no memory (TextureDescriptorWords.IsNull), and the binding samples it.
-    private static bool IsNullTexture(ImageResource image, uint[] words) =>
-        words.Length >= 4 && (words[0] | (words[1] & 0xFF)) == 0 && image.ResourceClass != MslImageResourceClass.Storage;
-
     // A null binding answered from the table, as TryTextureMemo answers one from the memo; the bind confirms it.
-    private bool TryNullTexture(MetalStageBindings prepared, ImageResource image, uint[] words, int index, int mode)
+    private bool TryNullTexture(MetalStageBindings prepared, in PlannedImage slot, uint[] words, int index, int mode)
     {
-        if (!IsNullTexture(image, words) || _nullTextures[NullShapeIndex(image)] is not { } entry ||
+        // The T# names no memory (TextureDescriptorWords.IsNull), and the binding samples it.
+        if (slot.NullIndex < 0 || words.Length < 4 || (words[0] | (words[1] & 0xFF)) != 0 || _nullTextures[slot.NullIndex] is not { } entry ||
             entry.Stamp.Image.BindingVersion != entry.Stamp.ImageVersion)
         {
             return false;
         }
 
-        if (mode == NullTexturesVerify && !VerifyNullTexture(prepared, image, words, index, entry))
+        if (mode == NullTexturesVerify && !VerifyNullTexture(prepared, slot.Resource, words, index, entry))
         {
             return false;
         }

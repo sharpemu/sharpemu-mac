@@ -40,6 +40,7 @@ public sealed class ParallelProgramPrefetchBindingTests : IDisposable
     private sealed class ConcurrentHost : IConcurrentResolveHost
     {
         internal readonly List<(ShaderStageKind Stage, bool Dispatch)> Prepared = [];
+        internal readonly List<ShaderStageKind> Released = [];
         internal Action? OnPrepare;
         public void BeginConcurrentResolve() { }
         public object EndConcurrentResolve() => this;
@@ -54,6 +55,8 @@ public sealed class ParallelProgramPrefetchBindingTests : IDisposable
 
             OnPrepare?.Invoke();
         }
+
+        public void ReleaseBindingsAhead(in ShaderStageResources stage) => Released.Add(stage.Program!.Stage);
     }
 
     private ParallelProgramPrefetch.Job ResolvedDispatch()
@@ -69,6 +72,25 @@ public sealed class ParallelProgramPrefetchBindingTests : IDisposable
         var job = ResolvedDispatch();
         Assert.Equal(1, job.State);
         Assert.Equal([(ShaderStageKind.Compute, true)], _concurrent.Prepared);
+    }
+
+    // The draw or dispatch has run, bound or not: what was decoded ahead for its stages goes back to the host, once.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WhatWasPreparedForAJobGoesBackWhenItsWorkHasRun(bool withPixel)
+    {
+        _prefetch.Retire(null);
+        var dispatch = ResolvedDispatch();
+        _prefetch.Retire(dispatch);
+        _prefetch.Retire(dispatch);
+        Assert.Equal([ShaderStageKind.Compute], _concurrent.Released);
+
+        var draw = _prefetch.Submit(Banks(withPixel: withPixel).Snapshot());
+        _prefetch.WaitIdle();
+        _prefetch.Retire(draw);
+        _prefetch.Retire(draw);
+        Assert.Equal(_concurrent.Prepared.Select(prepared => prepared.Stage), _concurrent.Released);
     }
 
     [Theory]

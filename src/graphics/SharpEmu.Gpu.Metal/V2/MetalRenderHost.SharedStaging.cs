@@ -161,9 +161,12 @@ internal sealed partial class MetalRenderHost
     internal void BindStorageBuffers(MetalStageBindings stage, ShaderResourceInfo info, ResourceSnapshot snapshot)
     {
         PlanSharedStaging(stage, info, snapshot);
+        _storageBindHash = stage.Program.Hash;
+        var computeStage = stage.Program.Stage == ShaderStageKind.Compute;
+        var memoAsked = _spans.Count == 0 && !SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled;
         for (var index = 0; index < stage.BufferCount; index++)
         {
-            BindStageStorageBuffer(stage, index, info, snapshot);
+            BindStageStorageBuffer(stage, index, info, snapshot, computeStage, memoAsked);
         }
 
         NoteCapCaptureStage(stage);
@@ -173,18 +176,7 @@ internal sealed partial class MetalRenderHost
     private void PlanSharedStaging(MetalStageBindings stage, ShaderResourceInfo info, ResourceSnapshot snapshot)
     {
         _spans.Clear();
-        if (!SharedStaging || stage.BufferCount < 2)
-        {
-            return;
-        }
-
-        var writes = false;
-        for (var index = 0; index < stage.BufferCount && !writes; index++)
-        {
-            writes = info.Buffers[index].Written;
-        }
-
-        if (!writes)
+        if (!SharedStaging || stage.BufferCount < 2 || !stage.Plan.WritesBuffers)
         {
             return;
         }
@@ -200,7 +192,7 @@ internal sealed partial class MetalRenderHost
                 continue;
             }
 
-            _spanBindings.Add(new StorageSpanBinding(descriptor.Address, size, info.Buffers[index].Written));
+            _spanBindings.Add(new StorageSpanBinding(descriptor.Address, size, stage.Plan.WrittenBuffers[index]));
         }
 
         PlanStorageSpans(_spanBindings, _spans);

@@ -273,7 +273,7 @@ public sealed partial class RenderExecutor
 
         var input = computeProgram.Input;
         var program = input.Stage.Program ?? throw _host.Fatal($"The compute program is missing: shader=0x{compute.Address:X16}.");
-        if (indirectArgumentsAddress != 0 && program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.LocalDataShareSpill) is not null)
+        if (indirectArgumentsAddress != 0 && program.SpillsLocalDataShare)
         {
             // A program whose LDS is in device memory binds a slot for each group it runs at once, so its host needs the
             // group counts: GPU-written ones are read here (waiting for the GPU, as SHARPEMU_CPU_INDIRECT_DISPATCH does),
@@ -509,7 +509,7 @@ public sealed partial class RenderExecutor
     private bool NeedsTooManySpillChunks(ComputeInputInfo input, ShaderProgramInfo program, ComputeStageRegisters compute,
         uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)
     {
-        if (program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.LocalDataShareSpill) is null)
+        if (!program.SpillsLocalDataShare)
         {
             return false;
         }
@@ -760,6 +760,11 @@ public sealed partial class RenderExecutor
         }
     }
 
+    // Apart from its caller: the lambdas over its parameters would be made for every dispatch of a linked program.
+    private bool WaitForLinkedModule(ComputeInputInfo input, ShaderProgram handle, long bound) =>
+        WaitForLinkedModule(() => _pipelines.TryCreateComputePipeline(input, handle, out _),
+            () => _pipelines.GetComputePipelineCompletion(handle), bound);
+
     private bool SkipWhileLinkedModuleCompiles(ComputeInputInfo input, ShaderProgram handle, ShaderProgramInfo program)
     {
         if (program.Bindings is not { CallTargetCount: not 0 }) return false;
@@ -774,8 +779,7 @@ public sealed partial class RenderExecutor
             using (SharpEmu.HLE.GuestClockHold.Scope.Begin())
             using (HostCompileStall.Shared.Begin())
             {
-                ready = WaitForLinkedModule(() => _pipelines.TryCreateComputePipeline(input, handle, out _),
-                    () => _pipelines.GetComputePipelineCompletion(handle), bound);
+                ready = WaitForLinkedModule(input, handle, bound);
             }
 
             var waitedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - waiting) * 1000 / System.Diagnostics.Stopwatch.Frequency;

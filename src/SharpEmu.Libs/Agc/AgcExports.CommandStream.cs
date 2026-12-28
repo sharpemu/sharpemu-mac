@@ -57,6 +57,15 @@ public static partial class AgcExports
 
         long EnqueueDeferred(DeferredWork work, bool isDraw);
 
+        // Whether it runs its items in the order it was given them, and counts them: what an item held is used again once
+        // it has run (StreamObjects).
+        bool CountsItems => false;
+
+        // The items handed over so far, and how many of them have run; nothing reads one of those again.
+        long QueuedItems => 0;
+
+        long RanItems => 0;
+
         // The non-draw items handed over so far up to the last that is not a dispatch (nor a collector call the
         // resolutions look ahead of): a dispatch's program may resolve once they ran, while the dispatches after them
         // still wait (ParallelProgramPrefetch.SubmitCompute, LooksAheadOfCollects).
@@ -312,6 +321,8 @@ public static partial class AgcExports
             public ulong SubmitId;
             public SubmittedDcbState State = null!;
             public RegisterBanks Banks = null!;
+            // Which snapshot Banks was when the draw was queued (RegisterBanks.VerifySnapshot).
+            public long BanksSerial;
             public bool Indexed;
             public DrawIndexedArguments IndexedArguments;
             public DrawAutoArguments AutoArguments;
@@ -342,11 +353,14 @@ public static partial class AgcExports
             RegisterBanks banks, bool indexed, in DrawIndexedArguments indexedArguments,
             in DrawAutoArguments autoArguments, ParallelProgramPrefetch.Job? job)
         {
-            var draw = !producing && _recycleLocalDraws && _spareLocalDraws.TryPop(out var spare)
+            var draw = producing ? (PendingDraw?)_objects?.Take(_objects.Draws) ?? new PendingDraw()
+                : _recycleLocalDraws && _spareLocalDraws.TryPop(out var spare)
                 ? spare : new PendingDraw();
             draw.SubmitId = submitId;
             draw.State = state;
             draw.Banks = banks;
+            draw.BanksSerial = banks.SnapshotSerial;
+            draw.Storeless = false;
             draw.Indexed = indexed;
             draw.IndexedArguments = indexedArguments;
             draw.AutoArguments = autoArguments;
@@ -379,22 +393,29 @@ public static partial class AgcExports
             _spareLocalDraws.Push(draw);
         }
 
-        private sealed record PendingDispatch(
-            ulong SubmitId,
-            SubmittedDcbState State,
-            RegisterBanks Banks,
-            uint GroupsX,
-            uint GroupsY,
-            uint GroupsZ,
-            uint DispatchInitiator,
-            ulong IndirectArgumentsAddress) : DeferredWork
+        private sealed record PendingDispatch : DeferredWork
         {
+            public ulong SubmitId;
+            public SubmittedDcbState State = null!;
+            public RegisterBanks Banks = null!;
+            public long BanksSerial;
+            public uint GroupsX;
+            public uint GroupsY;
+            public uint GroupsZ;
+            public uint DispatchInitiator;
+            public ulong IndirectArgumentsAddress;
+
             // The resolution of its program ahead of it, when the host prefetches dispatches.
-            public ParallelProgramPrefetch.Job? Job { get; init; }
+            public ParallelProgramPrefetch.Job? Job;
 
             // Its packet's indirect-argument window (RenderExecutor.DeferredArguments).
-            public RenderExecutor.DeferredArgumentWindow Arguments { get; init; }
+            public RenderExecutor.DeferredArgumentWindow Arguments;
         }
+
+        // What the command thread uses again of the work that has run; null where the sink does not count its items.
+        private StreamObjects? _objects;
+
+        public string? TakeStreamObjectReport() => _objects?.TakeReport();
 
         private sealed record ResolvedDrawWork(ResolvedDraw Record) : DeferredWork;
         // Resolves the programs of deferred draws ahead of them, for a host that answers reads from
@@ -430,6 +451,7 @@ public static partial class AgcExports
             set
             {
                 _sink = value;
+                _objects = value is { CountsItems: true } && _defersWholeWork ? new StreamObjects(value, _parallel) : null;
                 _resolvePool?.Dispose();
                 _resolvePool = value is not null && _executor is not null && !_defersWholeWork && _pipelines!.SupportsParallelResolution &&
                     _host.RenderHost is { } renderHost && _host.ResolveWorkerCount > 0
@@ -543,6 +565,40 @@ public static partial class AgcExports
         }
 
         public void RunDeferred(DeferredWork work)
+        {
+            RunDeferredCore(work);
+            // The work has run: nothing but the command thread, which may use the object again (StreamObjects), sees it from
+            // here on. What it held is let go of now rather than then.
+            switch (work)
+            {
+                case PendingDraw draw:
+                    if (StreamObjects.Verifies)
+                    {
+                        draw.Banks.VerifySnapshot(draw.BanksSerial);
+                    }
+
+                    _parallel?.Retire(draw.Job);
+                    draw.Job = null;
+                    draw.VertexSnapshot = null;
+                    draw.IndexSnapshot = null;
+                    draw.IndirectOffsets = null;
+                    draw.Candidate = null;
+                    draw.Arguments = default;
+                    break;
+                case PendingDispatch dispatch:
+                    if (StreamObjects.Verifies)
+                    {
+                        dispatch.Banks.VerifySnapshot(dispatch.BanksSerial);
+                    }
+
+                    _parallel?.Retire(dispatch.Job);
+                    dispatch.Job = null;
+                    dispatch.Arguments = default;
+                    break;
+            }
+        }
+
+        private void RunDeferredCore(DeferredWork work)
         {
             switch (work)
             {
@@ -994,13 +1050,14 @@ public static partial class AgcExports
         private void DeferWholeDraw(bool producing, ulong submitId, SubmittedDcbState state, RegisterBanks banks, bool indexed,
             in DrawIndexedArguments indexedArguments, in DrawAutoArguments autoArguments, uint[]? offsets, Gpu.Direct.DirectCandidate? candidate = null)
         {
-            var snapshot = banks.Snapshot();
+            var objects = producing ? _objects : null;
+            var snapshot = banks.SnapshotFor(objects);
             var gate = producing ? Sink!.Gate : 0;
             var job = producing && ExpectsRepeat(submitId, state, snapshot, indexed, in indexedArguments, offsets, gate)
                 ? null
                 : _parallel?.SubmitDrawAhead(snapshot, producing && _drawsCrossDispatches ? Sink!.DispatchGate : gate, gate, indexed,
                     indexed ? indexedArguments.StartInstanceUserData : autoArguments.StartInstanceUserData,
-                    indexed ? 0 : autoArguments.IndirectArgumentsAddress);
+                    indexed ? 0 : autoArguments.IndirectArgumentsAddress, objects?.Take(objects.Jobs));
             var pending = TakePendingDraw(producing, submitId, state, snapshot, indexed, in indexedArguments, in autoArguments, job);
             pending.IndirectOffsets = offsets;
             pending.Candidate = candidate;
@@ -1012,6 +1069,14 @@ public static partial class AgcExports
             if (producing)
             {
                 Sink!.EnqueueDeferred(pending, isDraw: true);
+                if (objects is not null)
+                {
+                    objects.Retire(objects.Draws, pending);
+                    if (job is not null)
+                    {
+                        objects.Retire(objects.Jobs, job);
+                    }
+                }
             }
             else
             {
@@ -1287,22 +1352,42 @@ public static partial class AgcExports
 
                 if (_defersWholeWork && Producing)
                 {
-                    var snapshot = banks.Snapshot();
+                    var objects = _objects;
+                    var snapshot = banks.SnapshotFor(objects);
                     var sink = Sink!;
                     // A dispatch with no program or no groups resolves nothing (RenderExecutor.Dispatch): no job for it.
                     var job = _prefetchesDispatches && _parallel is { } parallel && compute.Address != 0 &&
                         (indirectArgumentsAddress != 0 || (endX != 0 && endY != 0 && endZ != 0))
                         ? parallel.SubmitCompute(snapshot, _dispatchesCrossDispatches ? sink.DispatchGate : sink.Gate,
-                            dispatchInitiator & ~RenderExecutor.DispatchMayOverlapBit, endX, endY, endZ, indirectArgumentsAddress != 0)
+                            dispatchInitiator & ~RenderExecutor.DispatchMayOverlapBit, endX, endY, endZ, indirectArgumentsAddress != 0,
+                            objects?.Take(objects.Jobs))
                         : null;
                     // The work carries its packet's window: an indirect dispatch whose record the window holds keeps the
                     // operand its packet fetched when its own shader overwrites the record (IndirectArgumentWindow
                     // .BeforeDeferredWrite), recorded in stream order behind the work before it, without waiting here. A
                     // later packet that fetches that record again waits for it (IndirectArgumentWindow.Fetch).
-                    sink.EnqueueDeferredDispatch(
-                        new PendingDispatch(submitId, state, snapshot, endX, endY, endZ, dispatchInitiator, indirectArgumentsAddress)
-                            { Job = job, Arguments = CaptureArgumentWindow(indirectArgumentsAddress, mayKeep: indirectArgumentsAddress != 0) },
-                        hasJob: job is not null);
+                    var pending = (PendingDispatch?)objects?.Take(objects.Dispatches) ?? new PendingDispatch();
+                    pending.SubmitId = submitId;
+                    pending.State = state;
+                    pending.Banks = snapshot;
+                    pending.BanksSerial = snapshot.SnapshotSerial;
+                    pending.GroupsX = endX;
+                    pending.GroupsY = endY;
+                    pending.GroupsZ = endZ;
+                    pending.DispatchInitiator = dispatchInitiator;
+                    pending.IndirectArgumentsAddress = indirectArgumentsAddress;
+                    pending.Job = job;
+                    pending.Arguments = CaptureArgumentWindow(indirectArgumentsAddress, mayKeep: indirectArgumentsAddress != 0);
+                    sink.EnqueueDeferredDispatch(pending, hasJob: job is not null);
+                    if (objects is not null)
+                    {
+                        objects.Retire(objects.Dispatches, pending);
+                        if (job is not null)
+                        {
+                            objects.Retire(objects.Jobs, job);
+                        }
+                    }
+
                     return;
                 }
                 ExecuteDispatch(executor, submitId, banks, endX, endY, endZ, dispatchInitiator, indirectArgumentsAddress);

@@ -211,6 +211,34 @@ public class ShaderProgramInfo
 
     private int _loadsThroughOwnDescriptors;
 
+    // Whether its groups keep their local data share in a buffer the host sizes by the group count; found once, as the
+    // executor and the recorder ask for every dispatch. Internal, so not a part of the permutation's name (GraphicsPrewarmList).
+    internal bool SpillsLocalDataShare
+    {
+        get
+        {
+            var known = Volatile.Read(ref _spillsLocalDataShare);
+            if (known == 0)
+            {
+                known = Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.LocalDataShareSpill) is not null ? 2 : 1;
+                Volatile.Write(ref _spillsLocalDataShare, known);
+            }
+
+            return known == 2;
+        }
+    }
+
+    private int _spillsLocalDataShare;
+
+    private object? _hostPlan;
+
+    /// <summary>What the host that binds the program keeps with it (MetalRenderHost.ProgramPlan.cs), or null. Methods, so not
+    /// a part of the permutation's name (GraphicsPrewarmList).</summary>
+    public object? GetHostPlan() => Volatile.Read(ref _hostPlan);
+
+    /// <summary>Keeps the host's plan; the last one kept stands.</summary>
+    public void KeepHostPlan(object plan) => Volatile.Write(ref _hostPlan, plan);
+
     public int SamplerCount { get; init; }
     public uint WaveSize { get; init; } = 64;
     public uint ScratchDwords { get; init; }

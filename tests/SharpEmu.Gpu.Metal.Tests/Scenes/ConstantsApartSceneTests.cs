@@ -357,15 +357,14 @@ public sealed class ConstantsApartSceneTests(ITestOutputHelper output) : SceneTe
 
         Assert.Equal((1L, 0L), (rig.Host.ConstantBlocks.Checked.Changed, rig.Host.ConstantBlocks.Checked.Unclear));
         AssertWriters(rig, ":proving*1");
-        var (waits, passes) = (0, 0);
-        for (; passes < 200 && waits < 2 * Proofs; passes++)
+        // Counted by the comparisons: one can be made without a wait, when the GPU is done just before the reader would wait for it.
+        var passes = 0;
+        for (; passes < 200 && rig.Host.ConstantBlocks.Checked.Same < 2 * Proofs; passes++)
         {
-            var (source, waited) = RunBehindSeven(rig, scene, scene.Behind, (uint)passes + 7, passes % 5);
-            Assert.Equal(passes % 5, source);
-            waits += waited ? 1 : 0;
+            Assert.Equal(passes % 5, RunBehindSeven(rig, scene, scene.Behind, (uint)passes + 7, passes % 5).Source);
         }
 
-        Assert.Equal(2 * Proofs, waits);
+        Assert.Equal(2L * Proofs, rig.Host.ConstantBlocks.Checked.Same);
         for (var pass = passes; pass < passes + 3; pass++)
         {
             Assert.Equal((pass % 5, false), RunBehindSeven(rig, scene, scene.Behind, (uint)pass + 7, pass % 5));

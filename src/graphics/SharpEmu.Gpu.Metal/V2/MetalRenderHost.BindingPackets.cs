@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
+using System.Numerics;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
@@ -38,10 +39,12 @@ internal sealed class MetalBindingPacket
     public ResourceSnapshot Snapshot = null!;
     public ulong ShaderBase;
 
-    // Capacities may exceed the stage's counts on a recycled packet.
-    public MetalRenderHost.TextureMemoKey[]? MemoKeys;
-    public TextureRequestResolution[]? Resolutions;
-    public SamplerDescriptorWords[]? Samplers;
+    // The decoded entries one after the other, without a place for those that are not: a stage has many images and few of
+    // them are storage, and one resolution is some hundred bytes. Read through MemoKey, Resolution and Sampler. Capacities
+    // may exceed the stage's counts on a recycled packet.
+    private MetalRenderHost.TextureMemoKey[] _memoKeys = [];
+    private TextureRequestResolution[] _resolutions = [];
+    private SamplerDescriptorWords[] _samplers = [];
 
     // Bit n: image or sampler n was decoded.
     public ulong MemoKeyMask;
@@ -80,6 +83,35 @@ internal sealed class MetalBindingPacket
         Program = null!;
         Layout = null!;
         Snapshot = null!;
+    }
+
+    // Entries are added in the order of their index, each at most once.
+    public ref MetalRenderHost.TextureMemoKey AddMemoKey(int index) => ref Add(ref _memoKeys, ref MemoKeyMask, index);
+
+    public ref TextureRequestResolution AddResolution(int index) => ref Add(ref _resolutions, ref ResolutionMask, index);
+
+    public ref SamplerDescriptorWords AddSampler(int index) => ref Add(ref _samplers, ref SamplerMask, index);
+
+    // Only for an index whose Has… is true.
+    public ref readonly MetalRenderHost.TextureMemoKey MemoKey(int index) => ref _memoKeys[Place(MemoKeyMask, index)];
+
+    public ref readonly TextureRequestResolution Resolution(int index) => ref _resolutions[Place(ResolutionMask, index)];
+
+    public ref readonly SamplerDescriptorWords Sampler(int index) => ref _samplers[Place(SamplerMask, index)];
+
+    private static int Place(ulong mask, int index) => BitOperations.PopCount(mask & ((1UL << index) - 1));
+
+    private static ref T Add<T>(ref T[] entries, ref ulong mask, int index)
+    {
+        Debug.Assert(index < MaximumEntries && mask >> index == 0);
+        var place = BitOperations.PopCount(mask);
+        if (place == entries.Length)
+        {
+            Array.Resize(ref entries, Math.Max(2, place * 2));
+        }
+
+        mask |= 1UL << index;
+        return ref entries[place];
     }
 
     public bool HasMemoKey(int index) => index < MaximumEntries && (MemoKeyMask & (1UL << index)) != 0;
@@ -224,9 +256,8 @@ internal sealed partial class MetalRenderHost
                 // Only TryTextureMemo reads a sampled image's key; a storage image is never memoised.
                 if (words.Length >= 8)
                 {
-                    (packet.MemoKeys is { } keys && keys.Length >= images ? keys : packet.MemoKeys = new TextureMemoKey[images])[index] =
+                    packet.AddMemoKey(index) =
                         new TextureMemoKey(words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], shape);
-                    packet.MemoKeyMask |= 1UL << index;
                 }
 
                 continue;
@@ -243,9 +274,7 @@ internal sealed partial class MetalRenderHost
                         resolution.Request.Description.Validate();
                     }
 
-                    (packet.Resolutions is { } held && held.Length >= images ? held : packet.Resolutions = new TextureRequestResolution[images])[index] =
-                        resolution;
-                    packet.ResolutionMask |= 1UL << index;
+                    packet.AddResolution(index) = resolution;
                 }
                 catch
                 {
@@ -261,16 +290,14 @@ internal sealed partial class MetalRenderHost
             var words = snapshot.Samplers[index];
             if (words.Length >= 4)
             {
-                (packet.Samplers is { } held && held.Length >= samplers ? held : packet.Samplers = new SamplerDescriptorWords[samplers])[index] =
-                    NativeSamplerWords(info.Samplers[index], words);
-                packet.SamplerMask |= 1UL << index;
+                packet.AddSampler(index) = NativeSamplerWords(info.Samplers[index], words);
             }
         }
 
         var shaderDwords = checked((int)layout.ShaderDataDwordCount);
         if (packet.ShaderData.Length < shaderDwords)
         {
-            packet.ShaderData = new uint[shaderDwords];
+            packet.ShaderData = new uint[BitOperations.RoundUpToPowerOf2((uint)shaderDwords)];
         }
         else
         {
@@ -376,6 +403,22 @@ internal sealed partial class MetalRenderHost
         }
     }
 
+    // The draw or dispatch the stage was resolved for has run, on the worker: a packet it did not bind (its programs were
+    // refused, it was skipped, or it repeated the draw before it) goes back as well. A quarter of all packets ended so, and
+    // each was a new one of some KB for the resolving thread. Whoever binds the snapshot later decodes it.
+    void IConcurrentResolveHost.ReleaseBindingsAhead(in ShaderStageResources stage)
+    {
+        if (stage.Resources is { } snapshot && Volatile.Read(ref snapshot.BindingPacket) is MetalBindingPacket packet &&
+            ReferenceEquals(packet.Snapshot, snapshot) && !packet.Shared)
+        {
+            _packetsReleased++;
+            RecyclePacket(packet);
+        }
+    }
+
+    // Packets returned unbound since the last report. The worker's.
+    private long _packetsReleased;
+
     // SHARPEMU_METAL_V2_PACKET_HANDOFF=0 counts and returns every packet with interlocked operations, as before.
     internal static readonly bool CheapPacketHandOff =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_PACKET_HANDOFF") != "0";
@@ -428,6 +471,7 @@ internal sealed partial class MetalRenderHost
             $"program={Interlocked.Exchange(ref _packetRefusals[kind, (int)PacketRefusal.Program], 0)}," +
             $"base={Interlocked.Exchange(ref _packetRefusals[kind, (int)PacketRefusal.ShaderBase], 0)})," +
             $"saved_ms={(Interlocked.Exchange(ref _packetSavedTicks[kind], 0) * 1000.0 / Stopwatch.Frequency).ToString("F1", culture)})";
-        return $" {Kind(PacketDraw, "draw")} {Kind(PacketDispatch, "dispatch")} packets_allocated={Interlocked.Exchange(ref _packetsAllocated, 0)}";
+        return $" {Kind(PacketDraw, "draw")} {Kind(PacketDispatch, "dispatch")} packets_allocated={Interlocked.Exchange(ref _packetsAllocated, 0)} " +
+            $"packets_released={Interlocked.Exchange(ref _packetsReleased, 0)}";
     }
 }

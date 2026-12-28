@@ -127,6 +127,11 @@ internal sealed class MetalImagePageOwners
     // so a lock-free reader that finds it may keep reading it.
     private readonly int[]?[] _liveOwners = new int[]?[1 << CountRootBits];
 
+    // How many of a leaf's counts are not zero, per block of 4 MiB: a written range of hundreds of megabytes, asked about twice
+    // by each dispatch that binds it, read the count of every one of its pages. Published with its leaf.
+    private const int CountBlockBits = 6;
+    private readonly int[]?[] _liveBlocks = new int[]?[1 << CountRootBits];
+
     // Images smaller than an owner page are listed per 64 KiB fine page instead (SHARPEMU_METAL_V2_IMAGE_FINE_PAGES=0 lists
     // every image per 1 MiB page, as before): Ghost of Tsushima's texture pool packs hundreds of small images into each
     // 1 MiB page, and a lookup there walked all of them; a large image, listed per 1 MiB page, is still walked once per
@@ -444,12 +449,20 @@ internal sealed class MetalImagePageOwners
                     throw GpuFatal.Fatal($"An image left a page it was never counted on: page=0x{page:X}.");
                 }
 
+                Volatile.Write(ref _liveBlocks[page >> CountLeafBits], new int[1 << (CountLeafBits - CountBlockBits)]);
                 Volatile.Write(ref leaf, new int[1 << CountLeafBits]);
             }
 
-            if (Interlocked.Add(ref leaf[page & CountLeafMask], delta) < 0)
+            // One writer at a time (the image cache lock), so a page's first and last owner are told apart.
+            var owners = Interlocked.Add(ref leaf[page & CountLeafMask], delta);
+            if (owners < 0)
             {
                 throw GpuFatal.Fatal($"An image left a page it was never counted on: page=0x{page:X}.");
+            }
+
+            if (owners == 0 || (delta > 0 && owners == delta))
+            {
+                Interlocked.Add(ref _liveBlocks[page >> CountLeafBits]![(page & CountLeafMask) >> CountBlockBits], delta > 0 ? 1 : -1);
             }
         }
     }
@@ -477,12 +490,30 @@ internal sealed class MetalImagePageOwners
                 continue;
             }
 
-            // Whole vectors of counts at a time: an arena a shader stores to spans thousands of pages, and is asked about for
-            // every dispatch that binds it.
+            // Whole vectors of counts at a time, and for the blocks the range covers whole, one count each: an arena a shader
+            // stores to spans thousands of pages, and is asked about for every dispatch that binds it.
             var leafLast = Math.Min(last, page | CountLeafMask);
-            if (leaf.AsSpan((int)(page & CountLeafMask), (int)(leafLast - page) + 1).ContainsAnyExcept(0))
+            const ulong blockMask = (1UL << CountBlockBits) - 1;
+            var firstBlock = (page + blockMask) & ~blockMask;
+            var endBlock = (leafLast + 1) & ~blockMask;
+            if (firstBlock >= endBlock)
             {
-                return true;
+                if (AnyOwner(leaf, page, leafLast + 1))
+                {
+                    return true;
+                }
+            }
+            else
+            {
+                // The page counts are published before the owner lists, the block counts with them: a range none of whose
+                // blocks counts a page has none, as one none of whose pages counts an owner.
+                var blocks = Volatile.Read(ref _liveBlocks[page >> CountLeafBits])!;
+                var first = (int)((firstBlock & CountLeafMask) >> CountBlockBits);
+                if (AnyOwner(leaf, page, firstBlock) || AnyOwner(leaf, endBlock, leafLast + 1) ||
+                    blocks.AsSpan(first, (int)((endBlock - firstBlock) >> CountBlockBits)).ContainsAnyExcept(0))
+                {
+                    return true;
+                }
             }
 
             page = leafLast + 1;
@@ -492,6 +523,9 @@ internal sealed class MetalImagePageOwners
         Volatile.ReadBarrier();
         return false;
     }
+
+    private static bool AnyOwner(int[] leaf, ulong page, ulong end) =>
+        page < end && leaf.AsSpan((int)(page & CountLeafMask), (int)(end - page)).ContainsAnyExcept(0);
 
     public static bool TryGetPageRange(ulong address, ulong size, out ulong first, out ulong lastExclusive)
     {

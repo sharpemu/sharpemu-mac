@@ -175,7 +175,7 @@ internal sealed partial class RenderRecorder
         // dispatch that needs more chunks than one records runs nothing, decided before it reserves slots or anything of it
         // is consumed or runs (the executor rejects such a dispatch before it decodes it; RenderExecutor.NeedsTooManySpillChunks).
         var spill = default(((uint X, uint Y, uint Z) Groups, uint Slots));
-        if (program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.LocalDataShareSpill) is not null &&
+        if (program.SpillsLocalDataShare &&
             LocalDataShareSpillGroups(record, input) is var spillGroups and (not 0, not 0, not 0))
         {
             var groupCount = ShaderCompiler.LocalDataShareSpill.GroupCount(spillGroups.X, spillGroups.Y, spillGroups.Z);
@@ -705,7 +705,9 @@ internal sealed partial class RenderRecorder
         disposition = null;
         effect = DispatchEffectKind.Unknown;
         if (record.MetadataClearCount != 0 &&
-            TryClearMetadata(record.MetadataClear, program, program.Frontend is not null && program.StoresUniformValues))
+            TryClearMetadata(record.MetadataClear, program, program.Frontend is not null && program.StoresUniformValues,
+                program.ConstantStoreValue ?? record.ImageClear?.PackedClear ??
+                (record.BoundedFill is { Uniform: true } uniform ? uniform.Value : null)))
         {
             disposition = "metadata-clear";
             effect = DispatchEffectKind.MetadataClear;
@@ -819,7 +821,7 @@ internal sealed partial class RenderRecorder
     // its uniform stores), and every buffer it writes has to be a whole metadata surface: a store
     // anywhere else is not a clear, and neither is a small buffer that only starts where a
     // surface's metadata was registered.
-    private bool TryClearMetadata(ReadOnlySpan<MetadataClearProbe> probes, ShaderProgramInfo program, bool readsOnlyGuardStores)
+    private bool TryClearMetadata(ReadOnlySpan<MetadataClearProbe> probes, ShaderProgramInfo program, bool readsOnlyGuardStores, uint? value)
     {
         foreach (ref readonly var probe in probes)
         {
@@ -852,7 +854,7 @@ internal sealed partial class RenderRecorder
                 Console.Error.WriteLine(
                     $"[GPU][INFO] A compute dispatch is taken as a metadata clear: hash=0x{program.Hash:X16} " +
                     $"metadata=0x{probe.Address:X16} records={probe.Records} stride={probe.Stride} " +
-                    $"constant=0x{program.ConstantStoreValue ?? 0:X8}.");
+                    $"value={(value is { } fill ? $"0x{fill:X8}" : "unknown")}.");
             }
         }
 

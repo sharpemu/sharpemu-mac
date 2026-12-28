@@ -249,6 +249,15 @@ public sealed class VertexStageRegisters
 
     internal void CopyForDeferredDraw(VertexStageRegisters target)
     {
+        var scalars = target.GeometryUserScalars;
+        ShareInto(target);
+        GeometryUserScalars.CopyTo(scalars);
+        target.GeometryUserScalars = scalars;
+    }
+
+    // ShallowCopy into an object nothing reads any more.
+    internal void ShareInto(VertexStageRegisters target)
+    {
         target.ExportAddress = ExportAddress;
         target.LocalAddress = LocalAddress;
         target.HullAddress = HullAddress;
@@ -260,7 +269,7 @@ public sealed class VertexStageRegisters
         target.GeometryResource1 = GeometryResource1;
         target.GeometryResource2 = GeometryResource2;
         target.HullUserScalars = HullUserScalars;
-        GeometryUserScalars.CopyTo(target.GeometryUserScalars);
+        target.GeometryUserScalars = GeometryUserScalars;
         target.ExportResource1 = ExportResource1;
         target.ExportResource2 = ExportResource2;
         target.LegacyVertexAddress = LegacyVertexAddress;
@@ -294,12 +303,21 @@ public sealed class PixelStageRegisters
 
     internal void CopyForDeferredDraw(PixelStageRegisters target)
     {
+        var scalars = target.UserScalars;
+        ShareInto(target);
+        UserScalars.CopyTo(scalars);
+        target.UserScalars = scalars;
+    }
+
+    // ShallowCopy into an object nothing reads any more.
+    internal void ShareInto(PixelStageRegisters target)
+    {
         target.Address = Address;
         target.UserDataAddress = UserDataAddress;
         target.AuxiliaryTableAddress = AuxiliaryTableAddress;
         target.Resource1 = Resource1;
         target.Resource2 = Resource2;
-        UserScalars.CopyTo(target.UserScalars);
+        target.UserScalars = UserScalars;
     }
 
     public PixelStageRegisters Copy()
@@ -352,6 +370,15 @@ public sealed class ComputeStageRegisters
     // one object instead of allocating two per copy.
     public void CopyTo(ComputeStageRegisters target)
     {
+        var scalars = target.UserScalars;
+        ShareInto(target);
+        UserScalars.CopyTo(scalars);
+        target.UserScalars = scalars;
+    }
+
+    // ShallowCopy into an object nothing reads any more.
+    internal void ShareInto(ComputeStageRegisters target)
+    {
         target.Address = Address;
         target.ProgramChecksum = ProgramChecksum;
         target.ThreadsX = ThreadsX;
@@ -377,10 +404,7 @@ public sealed class ComputeStageRegisters
         target.ThreadIdComponentCount = ThreadIdComponentCount;
         target.LocalDataShareSize = LocalDataShareSize;
         target.SharedVectorRegisters = SharedVectorRegisters;
-        var scalars = target.UserScalars;
-        scalars.Values = UserScalars.Values;
-        scalars.Kinds = UserScalars.Kinds;
-        scalars.Count = UserScalars.Count;
+        target.UserScalars = UserScalars;
     }
 }
 

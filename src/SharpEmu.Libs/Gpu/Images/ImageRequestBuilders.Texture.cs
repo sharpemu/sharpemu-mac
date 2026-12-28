@@ -651,6 +651,11 @@ public static partial class ImageRequestBuilders
         }
 
         var request = new ImageRequest(description, view, storage ? ImageRole.StorageImage : ImageRole.Texture);
+        if (storage && tile == GuestTileMode.Depth && !shape.R128 && words.Length >= 8 && descriptor.MetadataCompress)
+        {
+            request.StorageHtileAddress = descriptor.MetadataAddress << 8;
+        }
+
         if (ImageClearTrace.Enabled && volume)
         {
             request.TraceTextureMetadataAddress = descriptor.MetadataAddress << 8;

@@ -4191,7 +4191,7 @@ internal sealed partial class ShaderProgramCache
     }
 
     // asDispatched: the plan the program's first dispatch ends with, where the program alone decides that it is planned again.
-    private static bool TryPlan(ShaderCorpusRecord record, out ShaderResourcePlan? plan, out string error, bool asDispatched = false)
+    internal static bool TryPlan(ShaderCorpusRecord record, out ShaderResourcePlan? plan, out string error, bool asDispatched = false)
     {
         plan = null;
         error = string.Empty;

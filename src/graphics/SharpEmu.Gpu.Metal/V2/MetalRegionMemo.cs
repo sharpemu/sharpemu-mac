@@ -23,7 +23,9 @@ internal sealed class MetalRegionMemo
     {
         public ulong Serial;
         public MetalGuestRange Range;
-        public byte[]? Bytes;
+        // The bytes where they were written, in the range itself: a third copy of every block that no later draw repeats (most
+        // of a dispatch's) was all a copy beside it gave. Read only while the submission that wrote them records.
+        public unsafe byte* Bytes;
         public int Length;
     }
 
@@ -43,14 +45,14 @@ internal sealed class MetalRegionMemo
     public long Misses { get; private set; }
 
     /// <summary>The range this submission already holds these bytes in, if it does.</summary>
-    public bool TryFind(ReadOnlySpan<byte> bytes, ulong serial, out MetalGuestRange range)
+    public unsafe bool TryFind(ReadOnlySpan<byte> bytes, ulong serial, out MetalGuestRange range)
     {
         var slots = _slots;
         for (var index = 0; index < slots.Length; index++)
         {
             ref var slot = ref slots[index];
-            if (slot.Bytes is { } held && slot.Serial == serial && slot.Length == bytes.Length &&
-                held.AsSpan(0, slot.Length).SequenceEqual(bytes))
+            if (slot.Bytes != null && slot.Serial == serial && slot.Length == bytes.Length &&
+                new ReadOnlySpan<byte>(slot.Bytes, slot.Length).SequenceEqual(bytes))
             {
                 range = slot.Range;
                 Hits++;
@@ -63,24 +65,23 @@ internal sealed class MetalRegionMemo
         return false;
     }
 
-    /// <summary>Remembers a range this submission just filled with these bytes.</summary>
-    public void Add(ReadOnlySpan<byte> bytes, ulong serial, in MetalGuestRange range)
+    /// <summary>
+    /// Remembers a range this submission just filled. <paramref name="written"/> is the range's own memory, the bytes to find it
+    /// by: it neither moves nor changes until the submission completes, and is not looked at by any later one.
+    /// </summary>
+    public unsafe void Add(ReadOnlySpan<byte> written, ulong serial, in MetalGuestRange range)
     {
         ref var slot = ref _slots[_next];
-        _next = (_next + 1) % _slots.Length;
-        if (slot.Bytes is null || slot.Bytes.Length < bytes.Length)
-        {
-            slot.Bytes = new byte[bytes.Length];
-        }
-
-        bytes.CopyTo(slot.Bytes);
-        slot.Length = bytes.Length;
+        _next = _next + 1 == _slots.Length ? 0 : _next + 1;
+        slot.Bytes = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(
+            ref System.Runtime.InteropServices.MemoryMarshal.GetReference(written));
+        slot.Length = written.Length;
         slot.Serial = serial;
         slot.Range = range;
     }
 
     /// <summary>Forgets everything (a new device or a disposed ring pool).</summary>
-    public void Clear()
+    public unsafe void Clear()
     {
         for (var index = 0; index < _slots.Length; index++)
         {

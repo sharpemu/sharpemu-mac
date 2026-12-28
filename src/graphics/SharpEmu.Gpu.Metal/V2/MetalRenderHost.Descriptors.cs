@@ -37,6 +37,7 @@ internal sealed partial class MetalRenderHost
     {
         public ShaderStageResources StageResources;
         public ShaderProgramInfo Program = null!;
+        public ProgramPlan Plan = null!;
         public nint[] Textures = [];
         public uint[] TextureLevels = [];
         public ulong[] TextureIds = [];
@@ -145,7 +146,7 @@ internal sealed partial class MetalRenderHost
 
     // The argument layout of one binding layout, with the per-field resource indices that
     // a draw would otherwise look up by scanning the descriptors.
-    private sealed class ArgumentPlan(Gen5MslArgumentLayout layout, int[]?[] fieldResources, int[]?[] fieldMips)
+    internal sealed class ArgumentPlan(Gen5MslArgumentLayout layout, int[]?[] fieldResources, int[]?[] fieldMips)
     {
         public readonly Gen5MslArgumentLayout Layout = layout;
 
@@ -179,9 +180,6 @@ internal sealed partial class MetalRenderHost
     // reference instead of comparing the layout field by field (BindingLayout.Equals).
     private readonly Dictionary<BindingLayout, ArgumentPlan> _argumentPlansByInstance = new(ReferenceEqualityComparer.Instance);
 
-    // Each stage's last layout and its plan: consecutive draws mostly keep their programs.
-    private readonly BindingLayout?[] _lastPlanLayouts = new BindingLayout?[StageCount];
-    private readonly ArgumentPlan?[] _lastPlans = new ArgumentPlan?[StageCount];
     private readonly Dictionary<(uint, uint, uint, uint, bool), (nint Handle, ulong ResourceId)> _samplers = new();
     private readonly nint[] _stageArgumentBuffers = new nint[StageCount];
     private readonly ulong[] _stageArgumentOffsets = new ulong[StageCount];
@@ -411,20 +409,20 @@ internal sealed partial class MetalRenderHost
     // A sampled binding found in the memo with a stamp that still holds; otherwise notes the key for
     // the full resolution, which reads the owner-list counts over the request before its lookup.
     // `found` is the entry the key maps to, whether or not its stamp holds (the stage plan keeps it).
-    private bool TryTextureMemo(MetalStageBindings prepared, ImageResource image, uint[] words, int index, MetalBindingPacket? packet,
+    private bool TryTextureMemo(MetalStageBindings prepared, in PlannedImage slot, uint[] words, int index, MetalBindingPacket? packet,
         out TextureMemoEntry? found)
     {
         prepared.MemoHits[index] = null;
         prepared.MemoWanted[index] = false;
         found = null;
-        if (!TextureMemoApplies(image, words))
+        if (!TextureMemoApplies(slot.Resource, words))
         {
             return false;
         }
 
         var key = packet is not null && packet.HasMemoKey(index)
-            ? packet.MemoKeys![index]
-            : new TextureMemoKey(words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], ShapeOf(image));
+            ? packet.MemoKey(index)
+            : new TextureMemoKey(words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], slot.Shape);
         found = _textureMemo.TryGetValue(key, out var entry) ? entry : null;
         return TextureMemoAnswer(prepared, found, in key, index);
     }
@@ -524,6 +522,7 @@ internal sealed partial class MetalRenderHost
                 $"buffers={snapshot.Buffers.Length}/{info.Buffers.Count}.");
         }
 
+        var programPlan = PlanOf(program);
         var stageIndex = StageIndexOf(program.Stage);
         // What the resolving thread decoded of this stage already (MetalBindingPacket), when it stands for it.
         var packet = TakeBindingPacket(in stage, program, stageIndex == StageCompute);
@@ -531,9 +530,10 @@ internal sealed partial class MetalRenderHost
         _drawStages[stageIndex] = prepared;
         prepared.StageResources = stage;
         prepared.Program = program;
+        prepared.Plan = programPlan;
         prepared.Committed = false;
         BeginDeviceRangeOrdering(prepared);
-        var shaderDwords = checked((int)layout.ShaderDataDwordCount);
+        var shaderDwords = programPlan.ShaderDwords;
         prepared.EnsureCapacity(info.Images.Count, info.Samplers.Count, info.Buffers.Count, shaderDwords);
         _preparedStageMask |= 1 << stageIndex;
         _stagePrepares[stageIndex]++;
@@ -559,18 +559,21 @@ internal sealed partial class MetalRenderHost
         }
 
         var nullTextures = LiveSwitches.NullTextures.Value;
-        for (var index = 0; index < info.Images.Count; index++)
+        var slots = programPlan.Images;
+        var images = snapshot.Images;
+        for (var index = 0; index < slots.Length; index++)
         {
+            ref readonly var slot = ref slots[index];
             // The half of a run-time compare pair the shader does not sample for this T# binds null (DepthCompare.cs).
-            var words = BoundImageWords(info.Images[index], snapshot.Images[index]);
+            var words = slot.ComparePair ? BoundImageWords(slot.Resource, images[index]) : images[index];
             if (index == movie.Luma || index == movie.Chroma)
             {
                 prepared.MemoHits[index] = null;
-                PrepareHostMovieBinding(prepared, info.Images[index], words, index);
+                PrepareHostMovieBinding(prepared, slot.Resource, words, index);
                 continue;
             }
 
-            if (nullTextures != 0 && TryNullTexture(prepared, info.Images[index], words, index, nullTextures))
+            if (nullTextures != 0 && TryNullTexture(prepared, in slot, words, index, nullTextures))
             {
                 if (storePlan)
                 {
@@ -584,7 +587,7 @@ internal sealed partial class MetalRenderHost
             {
                 if (StagePlanVerify)
                 {
-                    VerifyPlannedImage(prepared, info.Images[index], words, index, planned);
+                    VerifyPlannedImage(prepared, slot.Resource, words, index, planned);
                 }
 
                 prepared.MemoHits[index] = null;
@@ -598,12 +601,12 @@ internal sealed partial class MetalRenderHost
             }
             else
             {
-                var hit = TryTextureMemo(prepared, info.Images[index], words, index, packet, out var found);
+                var hit = TryTextureMemo(prepared, in slot, words, index, packet, out var found);
                 if (storePlan)
                 {
                     _stagePlanEntries[index] = found;
                 }
-                else if (plan is not null && TextureMemoApplies(info.Images[index], words))
+                else if (plan is not null && TextureMemoApplies(slot.Resource, words))
                 {
                     // A memoisable key that had no entry when the plan was made: the plan takes the one found now.
                     _stagePlanImageLookups++;
@@ -616,7 +619,7 @@ internal sealed partial class MetalRenderHost
                 }
             }
 
-            ResolveImageBinding(prepared, info.Images[index], words, index, packet);
+            ResolveImageBinding(prepared, slot.Resource, words, index, packet);
         }
 
         // All image requests, including movie replacements and texture memo hits, are current.
@@ -865,7 +868,7 @@ internal sealed partial class MetalRenderHost
         words = BoundImageWords(image, words);
         var storage = image.ResourceClass == MslImageResourceClass.Storage;
         var resolution = packet is not null && packet.HasResolution(index)
-            ? packet.Resolutions![index]
+            ? packet.Resolution(index)
             : ResolveDirectTexture(words, ShapeOf(image), prepared.Program.Hash, index);
         var request = resolution.Request;
         if (SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled)
@@ -949,7 +952,7 @@ internal sealed partial class MetalRenderHost
         NoteSamplerReduction(new SamplerDescriptorWords(words), integerViews, sampler.Reduction);
         if (packet is not null && packet.HasSampler(index))
         {
-            return GetSampler(in packet.Samplers![index], integerViews, out resourceId);
+            return GetSampler(in packet.Sampler(index), integerViews, out resourceId);
         }
 
         var descriptor = NativeSamplerWords(sampler, words);
@@ -1312,17 +1315,24 @@ internal sealed partial class MetalRenderHost
     {
         var count = 0;
         var serial = _submissionSerial;
+        // The empty slots of a stage mostly bind one null texture: confirmed once under this hold, nothing moves it.
+        TextureMemoEntry? confirmed = null;
         using (var held = _imageCache.HoldForReacquire())
         {
             for (var index = first; index < stage.ImageCount; index++)
             {
                 if (index == stage.MovieLuma || index == stage.MovieChroma ||
                     stage.MemoHits[index] is not { } hit ||
-                    !(hit.Null
+                    (!ReferenceEquals(hit, confirmed) && !(hit.Null
                         ? _imageCache.TryReacquireNullTextureHeld(hit.Image, in hit.Stamp, serial)
-                        : _imageCache.TryReacquireTextureViewHeld(hit.Image, in hit.Request, in hit.Stamp, ref hit.OwnersAt)))
+                        : _imageCache.TryReacquireTextureViewHeld(hit.Image, in hit.Request, in hit.Stamp, ref hit.OwnersAt))))
                 {
                     break;
+                }
+
+                if (hit.Null)
+                {
+                    confirmed = hit;
                 }
 
                 stage.Textures[index] = hit.Texture;
@@ -1493,6 +1503,15 @@ internal sealed partial class MetalRenderHost
     // The caller has planned the stage's shared copies (PlanSharedStaging).
     private void BindStageStorageBuffer(MetalStageBindings stage, int index, ShaderResourceInfo info, ResourceSnapshot snapshot)
     {
+        _storageBindHash = stage.Program.Hash;
+        BindStageStorageBuffer(stage, index, info, snapshot, stage.Program.Stage == ShaderStageKind.Compute,
+            _spans.Count == 0 && !SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled);
+    }
+
+    // The same for a caller that has set _storageBindHash; memoAsked: nothing of the stage keeps a read-only range from the memo.
+    private void BindStageStorageBuffer(
+        MetalStageBindings stage, int index, ShaderResourceInfo info, ResourceSnapshot snapshot, bool computeStage, bool memoAsked)
+    {
         var words = snapshot.Buffers[index];
         if (words.Length < 4)
         {
@@ -1511,12 +1530,9 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        var written = info.Buffers[index].Written;
-        var computeStage = stage.Program.Stage == ShaderStageKind.Compute;
-        _storageBindHash = stage.Program.Hash;
         // Nearly every buffer is read only and answered here, tens of thousands a frame; the frame of the method below, with its
         // scopes and messages, cost each of them more than its answer.
-        var asked = !written && _spans.Count == 0 && !SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled;
+        var asked = memoAsked && !stage.Plan.WrittenBuffers[index];
         if (asked)
         {
             _readOnlyBufferBinds++;
@@ -1927,6 +1943,12 @@ internal sealed partial class MetalRenderHost
 
         NoteUnboundedGuestMemoryWrite();
         _deviceAddressWrites++;
+        // Asked by the hash: every one of these dispatches built the key and the whole message, which is one string by now.
+        if (!_unboundedStoresReported.Add(stage.Program.Hash))
+        {
+            return;
+        }
+
         MetalV2Diagnostics.WarnOnce(
             $"device-address-unbounded-{stage.Program.Hash:X16}",
             $"A shader stores through the device-address page table with no evaluated range, so every " +
@@ -1936,6 +1958,8 @@ internal sealed partial class MetalRenderHost
                 $"h{range.Handle} {(range.Planned ? "planned" : "unplanned")} {(range.Written ? "written" : "read")} " +
                 $"0x{range.Base:X}+0x{range.Size:X}")) + "].");
     }
+
+    private readonly HashSet<ulong> _unboundedStoresReported = new();
 
     // SHARPEMU_TRACE_BUFFER_USER=<hex>: each program that binds a buffer or device range over that address,
     // once per program and binding, for naming the shader behind a GPU-written table the CPU reads back.
@@ -2294,8 +2318,7 @@ internal sealed partial class MetalRenderHost
             var layout = stage.Program.Bindings!;
             if (layout.UsesPushData)
             {
-                // The count once: it is a chain of a dozen computed offsets, and was walked again for every dword.
-                var shaderDwords = (int)layout.ShaderDataDwordCount;
+                var shaderDwords = stage.Plan.ShaderDwords;
                 stage.ShaderData.AsSpan(0, shaderDwords).CopyTo(pushData[(int)layout.PushDataStartDword..]);
 
                 hasPushData = true;
@@ -2344,7 +2367,7 @@ internal sealed partial class MetalRenderHost
             pushBytes.CopyTo(span);
             if (ArgumentBufferReuse)
             {
-                _pushRegions.Add(pushBytes, _submissionSerial, in range);
+                _pushRegions.Add(span[..pushBytes.Length], _submissionSerial, in range);
             }
         }
 
@@ -2357,15 +2380,7 @@ internal sealed partial class MetalRenderHost
     private void WriteArgumentBuffer(MetalStageBindings stage, int stageIndex)
     {
         using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.ArgumentBufferWrite);
-        var layout = stage.Program.Bindings!;
-        var plan = _lastPlans[stageIndex];
-        if (!ReferenceEquals(_lastPlanLayouts[stageIndex], layout) || plan is null)
-        {
-            plan = ArgumentPlanOf(layout);
-            _lastPlanLayouts[stageIndex] = layout;
-            _lastPlans[stageIndex] = plan;
-        }
-
+        var plan = stage.Plan.Arguments;
         var argumentLayout = plan.Layout;
         var fields = plan.Fields;
         if (fields.Length == 0)
@@ -2445,7 +2460,7 @@ internal sealed partial class MetalRenderHost
                     break;
                 case MslArgumentFieldKind.StepReport:
                     BinaryPrimitives.WriteUInt64LittleEndian(
-                        span, StepReportAddress(stage.Program.Hash, stageIndex));
+                        span, StepReportAddress(stage.Plan, stage.Program.Hash, stageIndex));
                     break;
                 case MslArgumentFieldKind.PairLocks:
                     // One table for every program, resident with the windows, so two programs
@@ -2481,7 +2496,7 @@ internal sealed partial class MetalRenderHost
             }
         }
 
-        var range = ArgumentBufferReuse ? CommitArgumentBytes(stageIndex, argument) : WriteArgumentRange(argument);
+        var range = ArgumentBufferReuse ? CommitArgumentBytes(stageIndex, argument) : WriteArgumentRange(argument, out _);
         _stageArgumentBuffers[stageIndex] = range.Buffer;
         _stageArgumentOffsets[stageIndex] = range.Offset;
         _stageArgumentValid[stageIndex] = true;
@@ -2526,9 +2541,9 @@ internal sealed partial class MetalRenderHost
     /// <summary>Argument buffers written to a new ring range.</summary>
     internal long ArgumentBufferWrites => _argumentRegions.Sum(memo => memo.Misses) + _pushRegions.Misses;
 
-    private MetalGuestRange WriteArgumentRange(ReadOnlySpan<byte> bytes)
+    private MetalGuestRange WriteArgumentRange(ReadOnlySpan<byte> bytes, out Span<byte> span)
     {
-        var range = _guestMemory.Allocate((ulong)bytes.Length, 256, out var span);
+        var range = _guestMemory.Allocate((ulong)bytes.Length, 256, out span);
         bytes.CopyTo(span);
         span[bytes.Length..].Clear();
         return range;
@@ -2547,8 +2562,8 @@ internal sealed partial class MetalRenderHost
             return found;
         }
 
-        var range = WriteArgumentRange(bytes);
-        memo.Add(bytes, _submissionSerial, in range);
+        var range = WriteArgumentRange(bytes, out var written);
+        memo.Add(written[..bytes.Length], _submissionSerial, in range);
         return range;
     }
 
@@ -2658,7 +2673,7 @@ internal sealed partial class MetalRenderHost
                     return UploadShaderDataForGpuLimits(stage);
                 }
 
-                return UploadDwords(stage.ShaderData.AsSpan(0, (int)stage.Program.Bindings!.ShaderDataDwordCount));
+                return UploadDwords(stage.ShaderData.AsSpan(0, stage.Plan.ShaderDwords));
             case DescriptorBindingKind.MipStatistics:
                 return LodStatisticsAddress();
             case DescriptorBindingKind.CallRecords:
@@ -2679,7 +2694,7 @@ internal sealed partial class MetalRenderHost
         DescriptorBindingKind.FaultBuffer => 0,
         DescriptorBindingKind.FlattenedResourceTable =>
             (uint)stage.StageResources.Resources.FlattenedResourceTable.Length,
-        DescriptorBindingKind.ShaderData => stage.Program.Bindings!.ShaderDataDwordCount,
+        DescriptorBindingKind.ShaderData => (uint)stage.Plan.ShaderDwords,
         DescriptorBindingKind.CallRecords => (uint)stage.CallRecordWords.Length,
         _ => throw Fatal($"The argument layout has a word field of an unknown kind: kind={kind}."),
     };
@@ -2855,7 +2870,7 @@ internal sealed partial class MetalRenderHost
         span[bytes.Length..].Clear();
         if (ArgumentBufferReuse)
         {
-            _uploadedTables.Add(bytes, _submissionSerial, in range);
+            _uploadedTables.Add(span[..bytes.Length], _submissionSerial, in range);
         }
 
         return range.GpuAddress;

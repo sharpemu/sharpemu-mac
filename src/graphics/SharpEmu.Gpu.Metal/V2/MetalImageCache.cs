@@ -2160,6 +2160,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             EnsureStorageUsageLocked(image);
             EnsureSparseBacked(image);
             WatchImage(imageIdentifier);
+            if (request.StorageHtileAddress != 0)
+            {
+                ClearDepthBeforeStoreLocked(image, request.StorageHtileAddress);
+            }
+
             SynchronizeAliases(imageIdentifier, takesGpuOwnership: true, role: "storage");
             OrderWindowViewAfterHeldWrites(image);
             RefreshFromGuest(image);
@@ -3048,6 +3053,9 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         InvalidateImagesUnderGpuWriteLocked(address, size, held);
     }
 
+    // The write and image sizes of the invalidations reported (InvalidateImagesUnderGpuWriteLocked); under the lock.
+    private readonly HashSet<(ulong Write, ulong Image)> _gpuInvalidatesReported = new();
+
     // The images over a GPU or command-processor write: a window view's memos stop holding; an owned image keeps the
     // texture's other bytes where it can and goes stale over the written ones, or gives the texture up to guest memory
     // and goes stale over them. keepWatch leaves a stale image's page watch, so a guest store into the rest of it is still
@@ -3079,12 +3087,17 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 _lossyGpuBytePromotions++;
             }
 
-            MetalV2Diagnostics.WarnOnce(
-                $"gpu-invalidate:{size:X}:{image.Description.Data.Size:X}",
-                $"A GPU write to guest memory invalidated a cached image, so the image uploads again: " +
-                $"write=0x{address:X16}+0x{size:X} image=0x{image.Description.Data.Address:X16}+0x{image.Description.Data.Size:X} " +
-                $"extent={image.Description.Extent.Width}x{image.Description.Extent.Height} " +
-                $"format={image.Description.PixelFormat} gpu_modified={image.IsGpuModified}.");
+            // Asked by the sizes, under the lock: the key and the message are strings, and most writes report nothing new.
+            if (_gpuInvalidatesReported.Add((size, image.Description.Data.Size)))
+            {
+                MetalV2Diagnostics.WarnOnce(
+                    $"gpu-invalidate:{size:X}:{image.Description.Data.Size:X}",
+                    $"A GPU write to guest memory invalidated a cached image, so the image uploads again: " +
+                    $"write=0x{address:X16}+0x{size:X} image=0x{image.Description.Data.Address:X16}+0x{image.Description.Data.Size:X} " +
+                    $"extent={image.Description.Extent.Width}x{image.Description.Extent.Height} " +
+                    $"format={image.Description.PixelFormat} gpu_modified={image.IsGpuModified}.");
+            }
+
             image.ClearGpuModified();
             // Only the bytes the write names: a shader store into one corner of a surface
             // leaves the rest of it as good as it was, and a page-granular overlap is the

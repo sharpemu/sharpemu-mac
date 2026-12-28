@@ -364,6 +364,10 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     private static uint PagesOf(int from, int to) =>
         uint.MaxValue >> (PageCount - 1 - (to - 1 >> PageShift)) & uint.MaxValue << (from >> PageShift);
 
+    // On its own: a lambda over a parameter is made on entry, so here it was one for every question the shortcut answers.
+    private static void ForgetLanded(List<(ulong Start, ulong End, ulong Serial)> writes, ulong completed) =>
+        writes.RemoveAll(write => write.Serial <= completed);
+
     private bool Watch(Block block, ulong writer, ulong serial, ulong completed, bool waits, int from, int to)
     {
         if (ComparedBlocksOnly && !waits && !IsCompared(block, writer, from, to))
@@ -406,7 +410,7 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
                 }
 
                 // Those that had landed are in the copy.
-                block.Others.RemoveAll(write => write.Serial <= completed);
+                ForgetLanded(block.Others, completed);
                 block.LostSerial = block.LostSerial > completed ? block.LostSerial : 0;
                 Array.Clear(block.AskedWords);
                 Array.Clear(block.AskedLines);
