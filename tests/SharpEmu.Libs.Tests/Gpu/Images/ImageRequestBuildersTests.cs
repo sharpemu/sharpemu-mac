@@ -67,6 +67,24 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
         Assert.True(twoChannel.ExactFormat);
     }
 
+    // Only a storage descriptor over a depth-tiled surface with metadata compression on keeps that surface's HTILE in step
+    // with what the shader stores (MetalImageCache.SampledDepthClear.cs).
+    [Theory]
+    [InlineData(true, true, GuestTileMode.Depth, Base + 0x4B0000)]
+    [InlineData(true, false, GuestTileMode.Depth, 0UL)]
+    [InlineData(false, true, GuestTileMode.Depth, 0UL)]
+    [InlineData(true, true, GuestTileMode.RenderTarget, 0UL)]
+    public void AStorageDescriptorNamesTheHtileItCompresses(bool storage, bool compressed, GuestTileMode tile, ulong htile)
+    {
+        const uint MetadataCompress = 1u << 21;
+        var words = RegisterWords.Texture(Base, GuestPixelFormat.Bits32Float, 1280, 736, tile: tile);
+        var metadata = (Base + 0x4B0000) >> 8;
+        words[6] = ((uint)metadata << 24) | (compressed ? MetadataCompress : 0);
+        words[7] = (uint)(metadata >> 8);
+        var shape = new ShaderImageShape(false, false, storage, false, TextureNumericClass.Float);
+        Assert.Equal(htile, ImageRequestBuilders.Texture(words, shape).Request.StorageHtileAddress);
+    }
+
     [Fact]
     public void StorageWithoutMipOperandUsesTheAvailableMipRange()
     {
