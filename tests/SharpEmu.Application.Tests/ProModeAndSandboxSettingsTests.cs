@@ -78,16 +78,6 @@ public sealed class ProModeAndSandboxSettingsTests
     }
 
     [Fact]
-    public void ExitFiveWithTheMissingGpuProcessSaysToTurnTheSandboxOff()
-    {
-        var run = new SandboxRunTracker();
-        run.ObserveLine("[SANDBOX][ERROR] SHARPEMU_SANDBOX=1 needs the GPU in its own process, which this version does " +
-            "not have; refusing to run without the sandbox.");
-        Assert.Equal(SandboxExitReason.NeedsGpuProcess, run.ExitReason(5));
-        Assert.Equal("Sandbox.Exit.NeedsGpuProcess", SandboxFeedback.MessageKey(run.ExitReason(5)));
-    }
-
-    [Fact]
     public void ExitFiveWithAPlanErrorIsASetupFailure()
     {
         var run = new SandboxRunTracker();

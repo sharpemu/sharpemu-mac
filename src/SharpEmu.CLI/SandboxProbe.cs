@@ -13,11 +13,11 @@ namespace SharpEmu.CLI;
 /// <summary>
 /// <c>--sandbox-probe &lt;game eboot&gt; [--deny-read &lt;path&gt;]... [--deny-write &lt;folder&gt;]... [--tcp &lt;port&gt;]</c>:
 /// the synthetic proof of the macOS guest sandbox. The process plans the launch of that game exactly as a sandboxed
-/// launch does, makes a shared-memory region before the profile, applies the guest profile and then tries what the plan
+/// launch does, makes a shared-memory region and the Metal device before the profile, applies the guest profile and then tries what the plan
 /// allows and what it must refuse. Prints <c>probe.&lt;name&gt;=ok|denied|fail: ...</c> lines on stdout and exits 0 when
 /// every line matched its expectation.
 /// </summary>
-internal static unsafe class SandboxProbe
+internal static unsafe partial class SandboxProbe
 {
     public const string Argument = "--sandbox-probe";
 
@@ -40,6 +40,11 @@ internal static unsafe class SandboxProbe
         {
             Expect("audio.coreaudio.unconfined", true, () => PlayAudio(HostPlatform.Current.Audio));
             return _failures == 0 ? 0 : 1;
+        }
+
+        if (args.Length == 2 && args[1] == ArchiveControlArgument)
+        {
+            return RunArchiveControl();
         }
 
         if (args.Length < 2)
@@ -84,6 +89,12 @@ internal static unsafe class SandboxProbe
 
         var region = CreateSharedRegion(out var regionName);
         var audio = HostPlatform.Current.Audio;
+        var device = MTLCreateSystemDefaultDevice();
+        if (device == 0)
+        {
+            Console.Out.WriteLine("probe.device=fail: no Metal device");
+            return 1;
+        }
 
         SeatbeltSandbox.ConfineGuest();
 
@@ -103,6 +114,7 @@ internal static unsafe class SandboxProbe
             Expect("read.gamelogs.other", false, () => Read(Path.Combine(logsRoot, "game_logs", "PROBE99999", "probe.txt")));
         }
 
+        ProbeMetal(device, titleId is null ? null : Path.Combine(userDirectory, "pipeline_cache", SandboxTitleId.CacheSegment(titleId)));
         Expect("write.temp", true, () => Write(Path.GetTempPath()));
         Expect("write.logs", true, () => Write(logsRoot));
         Expect("write.game", false, () => Write(Path.GetDirectoryName(eboot)!));
@@ -123,6 +135,10 @@ internal static unsafe class SandboxProbe
             process.WaitForExit();
             return null;
         });
+        // The process may talk to LaunchServices and the window server for its window: neither may start a program or
+        // read what the user copied elsewhere.
+        Expect("open.program", false, OpenCalculator);
+        Expect("lookup.pasteboard", false, () => LookUpService("com.apple.pasteboard.1"));
         if (tcpPort is { } port)
         {
             Expect("net.tcp", false, () =>
@@ -249,6 +265,35 @@ internal static unsafe class SandboxProbe
         File.Delete(path);
         return null;
     }
+
+    // LaunchServices would start the program outside this process, where the refused exec does not reach.
+    private static string? OpenCalculator()
+    {
+        var url = Send(Class("NSURL"), Sel("fileURLWithPath:"), NsString("/System/Applications/Calculator.app"));
+        var status = LSOpenCFURLRef(url, 0);
+        return status == 0 ? null : throw new UnauthorizedAccessException($"LSOpenCFURLRef {status}");
+    }
+
+    private static string? LookUpService(string name)
+    {
+        const int BootstrapNotPrivileged = 1100;
+        var result = bootstrap_look_up(*bootstrap_port, name, out _);
+        return result switch
+        {
+            0 => null,
+            BootstrapNotPrivileged => throw new UnauthorizedAccessException(name),
+            _ => $"bootstrap_look_up {result}",
+        };
+    }
+
+    private static uint* bootstrap_port { get; } =
+        (uint*)NativeLibrary.GetExport(NativeLibrary.Load("/usr/lib/libSystem.B.dylib"), "bootstrap_port");
+
+    [DllImport("libSystem.B.dylib")]
+    private static extern int bootstrap_look_up(uint bootstrap, [MarshalAs(UnmanagedType.LPUTF8Str)] string name, out uint service);
+
+    [DllImport("/System/Library/Frameworks/CoreServices.framework/CoreServices")]
+    private static extern int LSOpenCFURLRef(nint url, nint launched);
 
     private static nint CreateSharedRegion(out string name)
     {

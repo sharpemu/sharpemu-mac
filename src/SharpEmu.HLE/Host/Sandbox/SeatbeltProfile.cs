@@ -14,8 +14,7 @@ namespace SharpEmu.HLE.Host.Sandbox;
 public sealed record SeatbeltProfile(string Source, IReadOnlyList<KeyValuePair<string, string>> Parameters)
 {
     // The process after its setup: no process start, no network (upstream's AppContainer has no network capability),
-    // no new shared-memory objects. Nothing for the GPU, the window and the pads (SeatbeltSandbox). Its own
-    // Mach exception ports, thread states, signals and __ulock need no rule.
+    // no new shared-memory objects. Its own Mach exception ports, thread states, signals and __ulock need no rule.
     private const string GuestRules = """
         ;; This process only: its own task, threads and signals (the fault bridge, the GC's thread suspension).
         (allow process-info* (target self))
@@ -32,6 +31,48 @@ public sealed record SeatbeltProfile(string Source, IReadOnlyList<KeyValuePair<s
         ;; Fonts for the overlay layers this process paints.
         (allow mach-lookup (global-name "com.apple.fonts"))
         (allow file-read* (subpath "/Library/Fonts"))
+        """;
+
+    // The GPU, the window and the pads. The game shares the process with them, so the list is kept to what they use:
+    // no pasteboard, no Apple events to other programs, and no LaunchServices, which starts programs outside this process
+    // for anyone who can read its database. system-graphics grants that database (com.apple.lsd.mapdb, to choose an
+    // external GPU), so the rule after it takes it back.
+    private const string HostRules = """
+        (system-graphics)
+        (deny mach-lookup (global-name-prefix "com.apple.lsd."))
+        ;; Metal: the compiler service, the GPU's user clients.
+        (allow mach-lookup
+               (global-name "com.apple.MTLCompilerService")
+               (xpc-service-name "com.apple.MTLCompilerService"))
+        (allow iokit-open-service (iokit-registry-entry-class "IOGPU" "AGXAccelerator"))
+        (allow iokit-open-user-client
+               (iokit-user-client-class "AGXDeviceUserClient" "AGXSharedUserClient" "IOGPUDeviceUserClient"))
+        ;; AppKit window, display link and events.
+        (allow mach-lookup
+               (global-name "com.apple.windowserver.active")
+               (global-name "com.apple.windowmanager.server")
+               (global-name "com.apple.dock.server")
+               (global-name "com.apple.dock.fullscreen")
+               (global-name "com.apple.iohideventsystem")
+               (global-name "com.apple.tccd")
+               (global-name "com.apple.tccd.system"))
+        (allow user-preference-read)
+        ;; Keyboard layouts and input methods for the window's typed text, the menu bar and the window proxies.
+        (allow mach-lookup
+               (global-name "com.apple.tsm.uiserver")
+               (global-name-prefix "com.apple.inputmethodkit.")
+               (global-name "com.apple.window_proxies")
+               (global-name "com.apple.MenuBarAgent.systemservices")
+               (global-name "com.apple.touchbarserver.mig"))
+        (allow file-read*
+               (subpath (string-append (param "HOME") "/Library/Keyboard Layouts"))
+               (subpath (string-append (param "HOME") "/Library/Input Methods"))
+               (subpath "/Library/Keyboard Layouts")
+               (subpath "/Library/Input Methods"))
+        (allow file-read-metadata (literal "/private/var/db/.AppleSetupDone"))
+        ;; GameController and the pads' HID.
+        (allow mach-lookup (global-name-prefix "com.apple.GameController") (global-name "com.apple.gamecontrollerd"))
+        (allow iokit-open-user-client (iokit-user-client-class "IOHIDEventServiceFastPathUserClient"))
         """;
 
     /// <summary>Builds the profile over <paramref name="plan"/>.</summary>
@@ -59,6 +100,7 @@ public sealed record SeatbeltProfile(string Source, IReadOnlyList<KeyValuePair<s
         source.AppendLine("(deny default)");
         source.AppendLine("(import \"system.sb\")");
         source.AppendLine(GuestRules);
+        source.AppendLine(HostRules);
         if (!string.IsNullOrWhiteSpace(startupTempDirectory))
         {
             var pid = Environment.ProcessId.ToString(CultureInfo.InvariantCulture);
@@ -77,6 +119,11 @@ public sealed record SeatbeltProfile(string Source, IReadOnlyList<KeyValuePair<s
             {
                 case SandboxAccess.ReadWrite:
                     source.Append("(allow file-read* file-write* ").Append(target).AppendLine(")");
+                    if (folder.IsMetalCache)
+                    {
+                        source.Append("(allow file-issue-extension ").Append(target).AppendLine(")");
+                    }
+
                     break;
                 case SandboxAccess.ReadExecute:
                     source.Append("(allow file-read* ").Append(target).AppendLine(")");

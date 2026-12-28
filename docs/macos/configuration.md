@@ -36,7 +36,7 @@ them for measurements or to isolate a problem.
 | `SHARPEMU_USER_DIR` | unset | Alternative data root, used when `SHARPEMU_DATA_ROOT` is unset. |
 | `SHARPEMU_SAVEDATA_DIR` | `<data root>/user/savedata` | Save data directory. |
 | `SHARPEMU_LOG_DIR` | `<data root>/user/logs` | Folder for every log, trace, crash dump and dump below. The dump variables that name a folder accept `1` for their default subfolder there. |
-| `SHARPEMU_SANDBOX` | unset | `1` is refused on macOS (exit 5): the [game sandbox](sandbox.md) needed the GPU work in a second process, which this version does not have. The launcher setting is gone too, unless it was switched on before. |
+| `SHARPEMU_SANDBOX` | unset (launcher setting "Run games in a sandbox", off by default) | `1` runs the game in the [game sandbox](sandbox.md): the process confines itself with a Seatbelt profile (game and emulator read-only, its own save, cache, log and temp folders writable, no other user files, no program start, no network). A profile that cannot be applied fails the launch (exit 5 or 3). `0` forces it off over the launcher setting. |
 | `SHARPEMU_OVERLAY` | unset | `0` starts the [performance display](../performance-overlay.md) hidden. |
 | `SHARPEMU_OVERLAY_HZ` | `10` | `1` to `60`: how often the performance display redraws its live values, and how often an unchanged guest frame is presented again to show them. Moving, hovering or editing a panel redraws at once. |
 | `SHARPEMU_GUEST_BACKING` | chunked | `shm` backs guest memory with one POSIX shared-memory object instead of 2 MiB purgeable memory objects. The default allows memory the guest frees to return to the OS. |

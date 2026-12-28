@@ -14,8 +14,7 @@ namespace SharpEmu.HLE.Host.Sandbox;
 /// <see cref="ConfineGuest"/> before the first guest instruction). Then it reads the game and the emulator, writes its
 /// own save, cache, log and temp folders, and cannot read the rest of the user's files, start a program or use the
 /// network.
-/// The profile has no rules for the GPU, the window and the pads: they were in a process of their own while there was
-/// one. So the emulator refuses <c>SHARPEMU_SANDBOX=1</c>, and only <c>--sandbox-probe</c> applies it.
+/// The GPU, the window and the pads are in this process too, so the profile also lets it use them.
 /// A profile that cannot be applied fails the launch; nothing falls back to an unconfined run.
 /// </summary>
 public static class SeatbeltSandbox
@@ -37,6 +36,12 @@ public static class SeatbeltSandbox
     /// <summary>True once this process applied its profile.</summary>
     public static bool IsConfined => Volatile.Read(ref _guestConfined) != 0;
 
+    /// <summary>
+    /// Runs right before the profile goes on: what is set up outside it (the GPU backend). Registered by the CLI; an
+    /// exception fails the launch.
+    /// </summary>
+    public static Action? BeforeGuestConfine { get; set; }
+
     /// <summary>The inputs of the plan: this process, its data root and the runtime it loads from.</summary>
     public static SandboxInputs GuestInputs(string ebootPath, string? logFilePath) => new(
         AppContext.BaseDirectory,
@@ -46,7 +51,10 @@ public static class SeatbeltSandbox
         Environment.GetCommandLineArgs(),
         Environment.GetEnvironmentVariable,
         SandboxConfinement.Seatbelt,
-        RuntimeDirectories());
+        RuntimeDirectories())
+    {
+        MetalCacheDirectories = MetalCacheDirectories(),
+    };
 
     /// <summary>
     /// Before the runtime exists: builds the plan, points the process at the planned folders and creates the writable ones. Throws when the game is missing.
@@ -67,7 +75,7 @@ public static class SeatbeltSandbox
     }
 
     /// <summary>
-    /// Before the first guest instruction (SharpEmuRuntime.Run): applies the profile. Does nothing when <see cref="PrepareGuest"/> did not run or the profile is already applied.
+    /// Before the first guest instruction (SharpEmuRuntime.Run): runs <see cref="BeforeGuestConfine"/>, then applies the profile. Does nothing when <see cref="PrepareGuest"/> did not run or the profile is already applied.
     /// </summary>
     public static void ConfineGuest()
     {
@@ -77,6 +85,7 @@ public static class SeatbeltSandbox
             return;
         }
 
+        BeforeGuestConfine?.Invoke();
         var profile = SeatbeltProfile.Build(plan, _startupTempDirectory);
         SeatbeltNative.Apply(profile.Source, profile.Parameters);
         Volatile.Write(ref _guestConfined, 1);
@@ -92,6 +101,26 @@ public static class SeatbeltSandbox
     /// </summary>
     public static string[] RuntimeDirectories() =>
         RuntimeEnvironment.GetRuntimeDirectory() is { Length: > 0 } runtime ? [runtime] : [];
+
+    // Metal's per-user caches (DARWIN_USER_CACHE_DIR): the front end's and the archiver's, which the compiler service
+    // is handed a sandbox extension for, and the shader cache.
+    private static string[] MetalCacheDirectories() =>
+        DarwinUserCacheDirectory() is { } cache
+            ? [Path.Combine(cache, "com.apple.metalfe"), Path.Combine(cache, "com.apple.gpuarchiver"), Path.Combine(cache, "com.apple.metal")]
+            : [];
+
+    private static unsafe string? DarwinUserCacheDirectory()
+    {
+        const int DarwinUserCacheDir = 65538; // _CS_DARWIN_USER_CACHE_DIR
+        if (!OperatingSystem.IsMacOS())
+        {
+            return null;
+        }
+
+        var buffer = stackalloc byte[1024];
+        var length = confstr(DarwinUserCacheDir, buffer, 1024);
+        return length is > 1 and <= 1024 ? Marshal.PtrToStringUTF8((nint)buffer) : null;
+    }
 
     // The runtime made its diagnostic pipes in the temp folder it started with (resolved, as Seatbelt sees it).
     private static string StartupTempDirectory() => SandboxPlan.NormalizeRealPath(Path.GetTempPath());
@@ -158,4 +187,7 @@ public static class SeatbeltSandbox
             }
         }
     }
+
+    [DllImport("libc")]
+    private static extern unsafe nuint confstr(int name, byte* buffer, nuint length);
 }

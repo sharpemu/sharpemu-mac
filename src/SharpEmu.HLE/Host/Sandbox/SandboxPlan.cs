@@ -38,8 +38,10 @@ public enum SandboxConfinement
 
 /// <summary>One path the sandboxed emulator may touch and how. A file entry covers that file alone.</summary>
 /// <param name="IsData">A data file read in place (never mapped executable), such as the live input-settings channel.</param>
+/// <param name="IsMetalCache">Metal keeps caches or pipeline archives in it and hands those on to its compiler service.</param>
 public sealed record SandboxFolder(
-    string Path, SandboxAccess Access, string Purpose, bool IsFile = false, bool IsGame = false, bool IsData = false)
+    string Path, SandboxAccess Access, string Purpose, bool IsFile = false, bool IsGame = false, bool IsData = false,
+    bool IsMetalCache = false)
 {
     public string Describe() =>
         $"{Label(Access)} {Path} ({Purpose})";
@@ -76,6 +78,9 @@ public sealed record SandboxInputs(
     IReadOnlyList<string>? RuntimeDirectories = null)
 {
     public string? HomebrewModulePath { get; init; }
+
+    /// <summary>Folders Metal and its compiler service keep their caches in (Seatbelt only).</summary>
+    public IReadOnlyList<string> MetalCacheDirectories { get; init; } = [];
 }
 
 /// <summary>
@@ -162,6 +167,11 @@ public sealed record SandboxPlan(
                     builder.Add(normalize(runtime), SandboxAccess.ReadExecute, ".NET runtime");
                 }
             }
+
+            foreach (var metalCache in inputs.MetalCacheDirectories)
+            {
+                builder.Add(normalize(metalCache), SandboxAccess.ReadWrite, "Metal compiler cache", isMetalCache: true);
+            }
         }
 
         var game = AddGame(builder, inputs, normalize, inheritedFiles, environment);
@@ -202,7 +212,7 @@ public sealed record SandboxPlan(
             var directory = System.IO.Path.GetDirectoryName(normalize(System.Environment.ExpandEnvironmentVariables(cachePath)));
             if (!string.IsNullOrEmpty(directory))
             {
-                builder.Add(directory, SandboxAccess.ReadWrite, "SHARPEMU_VK_PIPELINE_CACHE_PATH: pipeline cache");
+                builder.Add(directory, SandboxAccess.ReadWrite, "SHARPEMU_VK_PIPELINE_CACHE_PATH: pipeline cache", isMetalCache: true);
             }
         }
 
@@ -292,7 +302,7 @@ public sealed record SandboxPlan(
             : System.IO.Path.Combine(userDirectory, "logs");
         if (game.TitleId is not { } titleId)
         {
-            builder.Add(userDirectory, SandboxAccess.ReadWrite, "user data: saves, caches, logs, mods, temp");
+            builder.Add(userDirectory, SandboxAccess.ReadWrite, "user data: saves, caches, logs, mods, temp", isMetalCache: true);
             if (!IsUnder(userDirectory, logsRoot))
             {
                 builder.Add(logsRoot, SandboxAccess.ReadWrite, "logs");
@@ -319,7 +329,7 @@ public sealed record SandboxPlan(
 
         if (string.IsNullOrWhiteSpace(inputs.GetVariable("SHARPEMU_VK_PIPELINE_CACHE_PATH")))
         {
-            builder.Add(User("pipeline_cache", cacheSegment), SandboxAccess.ReadWrite, $"pipeline cache of {titleId}");
+            builder.Add(User("pipeline_cache", cacheSegment), SandboxAccess.ReadWrite, $"pipeline cache of {titleId}", isMetalCache: true);
         }
 
         var gameLogs = System.IO.Path.Combine(logsRoot, "game_logs");
@@ -614,7 +624,8 @@ public sealed record SandboxPlan(
 
         public IReadOnlyList<string> Warnings => _warnings;
 
-        public void Add(string path, SandboxAccess access, string purpose, bool isFile = false, bool isGame = false, bool isData = false)
+        public void Add(string path, SandboxAccess access, string purpose, bool isFile = false, bool isGame = false, bool isData = false,
+            bool isMetalCache = false)
         {
             foreach (var existing in _folders)
             {
@@ -623,12 +634,14 @@ public sealed record SandboxPlan(
                 {
                     if (access == SandboxAccess.ReadWrite && existing.Access == SandboxAccess.ReadExecute)
                     {
-                        _folders[_folders.IndexOf(existing)] = new SandboxFolder(path, access, purpose, isFile, existing.IsGame || isGame);
+                        _folders[_folders.IndexOf(existing)] = new SandboxFolder(
+                            path, access, purpose, isFile, existing.IsGame || isGame, IsMetalCache: existing.IsMetalCache || isMetalCache);
                         _warnings.Add($"{path} is both read-only and writable: it is writable");
                     }
                     else if (access > existing.Access)
                     {
-                        _folders[_folders.IndexOf(existing)] = new SandboxFolder(path, access, purpose, isFile, existing.IsGame || isGame);
+                        _folders[_folders.IndexOf(existing)] = new SandboxFolder(
+                            path, access, purpose, isFile, existing.IsGame || isGame, IsMetalCache: existing.IsMetalCache || isMetalCache);
                     }
 
                     return;
@@ -645,6 +658,11 @@ public sealed record SandboxPlan(
                         _warnings.Add($"{path} ({purpose}) lies inside the writable folder {existing.Path}");
                     }
 
+                    if (isMetalCache && !existing.IsMetalCache)
+                    {
+                        _folders[_folders.IndexOf(existing)] = existing with { IsMetalCache = true };
+                    }
+
                     return;
                 }
             }
@@ -659,6 +677,7 @@ public sealed record SandboxPlan(
                     .ToArray())
                 {
                     _folders.Remove(inside);
+                    isMetalCache |= inside.IsMetalCache;
                     if (access == SandboxAccess.ReadWrite && inside.Access == SandboxAccess.ReadExecute)
                     {
                         _warnings.Add($"{inside.Path} ({inside.Purpose}) lies inside the writable folder {path}");
@@ -666,7 +685,7 @@ public sealed record SandboxPlan(
                 }
             }
 
-            _folders.Add(new SandboxFolder(path, access, purpose, isFile, isGame, isData));
+            _folders.Add(new SandboxFolder(path, access, purpose, isFile, isGame, isData, isMetalCache));
         }
 
         // A hidden folder at or above path and below outer: outer's grant does not reach path.

@@ -168,7 +168,6 @@ public sealed class SandboxPlanMacTests : IDisposable
         Assert.DoesNotContain("process-exec", profile.Source, StringComparison.Ordinal);
         Assert.DoesNotContain("process-fork", profile.Source, StringComparison.Ordinal);
         Assert.DoesNotContain("network", profile.Source, StringComparison.Ordinal);
-        Assert.DoesNotContain("file-issue-extension", profile.Source, StringComparison.Ordinal);
 
         var text = profile.Describe();
         var logs = Path.Combine(data, "user", "logs");
@@ -301,6 +300,57 @@ public sealed class SandboxPlanMacTests : IDisposable
             HomebrewModulePath = Path.Combine(modules, "missing.prx"),
         });
         Assert.DoesNotContain(missing.Folders, folder => folder.Path.StartsWith(modules, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void TheProfileReachesMetalAndTheWindowButNoOtherProgram()
+    {
+        var game = GameWithTitle("PPSA00004-app", "PPSA00004");
+        var metal = Folder("cache", "com.apple.metalfe");
+        var plan = SandboxPlan.Build(
+            Inputs(Folder("emulator"), Folder("data"), Path.Combine(game, "eboot.bin")) with { MetalCacheDirectories = [metal] });
+        Assert.Equal(SandboxAccess.ReadWrite, Find(plan, metal).Access);
+
+        var text = SeatbeltProfile.Build(plan).Describe();
+        Assert.Contains("(system-graphics)", text, StringComparison.Ordinal);
+        Assert.Contains("com.apple.MTLCompilerService", text, StringComparison.Ordinal);
+        Assert.Contains("com.apple.windowserver.active", text, StringComparison.Ordinal);
+        Assert.Contains($"(allow file-issue-extension (subpath \"{metal}\"))", text, StringComparison.Ordinal);
+        // Only what Metal's compiler service works on may be handed to another process.
+        var cache = Path.Combine(_root, "data", "user", "pipeline_cache", "PPSA00004");
+        Assert.Equal(
+            new[] { metal, cache }.Order(StringComparer.Ordinal),
+            text.Split('\n').Where(line => line.StartsWith("(allow file-issue-extension", StringComparison.Ordinal))
+                .Select(line => line.Split('"')[1]).Order(StringComparer.Ordinal));
+        // system-graphics grants LaunchServices' database, with which a process can open any program: taken back after it.
+        Assert.True(text.IndexOf("(deny mach-lookup (global-name-prefix \"com.apple.lsd.\"))", StringComparison.Ordinal) >
+            text.IndexOf("(system-graphics)", StringComparison.Ordinal), text);
+        foreach (var refused in new[] { "network", "process-exec", "process-fork", "(allow lsopen", "appleevent", "pasteboard", "launchservicesd" })
+        {
+            Assert.DoesNotContain(refused, text, StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void APipelineCacheInsideAnotherWritableFolderStaysOneMetalCanUse(bool cacheFirst)
+    {
+        var data = Folder("data");
+        var game = GameWithTitle("PPSA00006-app", "PPSA00006");
+        var outer = Folder("caches");
+        var variables = new Dictionary<string, string>
+        {
+            [cacheFirst ? "SHARPEMU_VK_PIPELINE_CACHE_PATH" : "SHARPEMU_SHADER_ANALYSIS_CACHE_PATH"] =
+                cacheFirst ? Path.Combine(outer, "inner", "cache.bin") : outer,
+            [cacheFirst ? "SHARPEMU_LOG_DIR" : "SHARPEMU_VK_PIPELINE_CACHE_PATH"] =
+                cacheFirst ? Folder("elsewhere") : Path.Combine(outer, "inner", "cache.bin"),
+        };
+        var plan = SandboxPlan.Build(new SandboxInputs(
+            Folder("emulator"), data, Path.Combine(game, "eboot.bin"), cacheFirst ? Path.Combine(outer, "game.log") : null, [],
+            name => variables.GetValueOrDefault(name), SandboxConfinement.Seatbelt));
+        Assert.True(Find(plan, outer).IsMetalCache);
+        Assert.DoesNotContain(plan.Folders, folder => folder.Path == Path.Combine(outer, "inner"));
     }
 
     private string ChannelFile(string data)

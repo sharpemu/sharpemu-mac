@@ -23,10 +23,9 @@ public partial class MainWindow
     private void InitializeSandboxControls()
     {
         // Windows: AppContainer. macOS: a Seatbelt profile the game process applies to itself (SeatbeltSandbox).
-        // The emulator refuses that profile, which allows no GPU work, so on macOS the rows appear only for
-        // settings that still ask for the sandbox (SetSandboxToggle): games do not start until it is turned off here.
-        SandboxRow.IsVisible = OperatingSystem.IsWindows();
-        SandboxCleanupRow.IsVisible = OperatingSystem.IsWindows();
+        var supported = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS();
+        SandboxRow.IsVisible = supported;
+        SandboxCleanupRow.IsVisible = supported;
         SandboxToggle.IsCheckedChanged += (_, _) => OnSandboxToggleChanged();
         SandboxCleanupButton.Click += (_, _) => OnSandboxCleanupClicked();
         if (OperatingSystem.IsMacOS())
@@ -39,12 +38,6 @@ public partial class MainWindow
 
     private void SetSandboxToggle(bool value)
     {
-        if (value && OperatingSystem.IsMacOS())
-        {
-            SandboxRow.IsVisible = true;
-            SandboxCleanupRow.IsVisible = true;
-        }
-
         _sandboxToggleSyncing = true;
         try
         {
