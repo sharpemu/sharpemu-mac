@@ -118,8 +118,8 @@ internal static unsafe class SandboxProbe
 
         Expect("exec", false, () =>
         {
-            using var process = SharpEmu.GpuRemote.HostChildProcess.Start(
-                new SharpEmu.GpuRemote.HostChildProcessStartInfo("/bin/ls") { CaptureOutput = true });
+            using var process = SharpEmu.Logging.HostChildProcess.Start(
+                new SharpEmu.Logging.HostChildProcessStartInfo("/bin/ls") { CaptureOutput = true });
             process.WaitForExit();
             return null;
         });

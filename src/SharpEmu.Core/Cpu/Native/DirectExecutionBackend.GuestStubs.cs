@@ -114,7 +114,7 @@ public sealed unsafe partial class DirectExecutionBackend
 	}
 
 	// Off on macOS, whose own stubs answer first and test GuestCopyWatchMap (WithCopyWatchTest). The prefix asks
-	// ReadOnlyPageMap, which stays empty under the GPU process, and the copy it asks for (TryWriteProtected) writes the
+	// ReadOnlyPageMap, and the copy it asks for (TryWriteProtected) writes the
 	// backing alias without the ordinary-write admission and the single-copy restore a macOS backing needs.
 	internal static bool CopyReleasePrefixSupported =>
 		PlatformHas(DirectExecutionCapabilities.GuestCopyReleasePrefix) && !GuestAddressWindow.Enabled;

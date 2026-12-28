@@ -11,7 +11,7 @@ namespace SharpEmu.GUI;
 /// <summary>
 /// macOS half of the launcher's banners over a running game (the compile notice, the sandbox notice): find the game's
 /// window, and let the banner float over it, full screen included, without taking clicks. The game window belongs
-/// to the GPU host (a child of the emulator process) under the two-process split, or to the emulator itself.
+/// to the emulator itself or, after a game replaced itself with another executable, to a child of it.
 /// Window bounds from CGWindowList need no Screen Recording permission (only window titles would).
 /// </summary>
 internal static class MacOverlayWindows

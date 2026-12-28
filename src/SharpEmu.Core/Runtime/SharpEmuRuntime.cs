@@ -117,15 +117,11 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             ImportTraceLimit = Math.Max(0, options.ImportTraceLimit),
             DebugHook = options.DebugHook,
         };
-        // The two-process split (SHARPEMU_GPU_PROCESS=1 or SHARPEMU_GUEST_BACKING_SHAREABLE=1) grows the
-        // backing past direct and flexible memory for the guest memory the GPU process must see.
-        var splitLayout = SplitBackingLayout.FromEnvironment();
         var virtualMemory = new PhysicalVirtualMemory(
             viewHost: HostViewMemory.Create(),
-            backingBytes: splitLayout?.End ?? GuestMemoryLayout.BackingBytes,
+            backingBytes: GuestMemoryLayout.BackingBytes,
             preReserveGuestAddressSpace: true,
-            adoptStartupAddressReservations: options.AdoptStartupAddressReservations,
-            splitLayout: splitLayout);
+            adoptStartupAddressReservations: options.AdoptStartupAddressReservations);
         // SYNC-e0a109650: the DLSS address layout is a Windows driver-aperture arrangement
         // (PrepareForNativeGpuInterop refuses elsewhere); on macOS it would only log a false warning.
         if (OperatingSystem.IsWindows() && SharpEmu.Libs.VideoOut.Upscaling.SuperResolutionSettings.Enabled &&
@@ -326,7 +322,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             Console.Error.WriteLine("[RUNTIME][WARN] dir_index.snapshot_wait_timed_out");
         }
 
-        // SHARPEMU_SANDBOX=1 on macOS: the process confines itself here, after guest memory, the GPU host and the
+        // SHARPEMU_SANDBOX=1 on macOS: the process confines itself here, after guest memory and the
         // loaded modules exist and before the first guest instruction. Throws (and the launch fails) when it cannot.
         SharpEmu.HLE.Host.Sandbox.SeatbeltSandbox.ConfineGuest();
         var initializerResult = RunAllInitializers(

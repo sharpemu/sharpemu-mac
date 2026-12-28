@@ -227,7 +227,7 @@ public sealed unsafe partial class DirectExecutionBackend
         }
     }
 
-    // How long the GPU side may take to describe itself: longer than the guest process waits for the GPU process's answer.
+    // How long the GPU side may take to describe itself.
     private static readonly TimeSpan GpuStallReportLimit = TimeSpan.FromSeconds(5);
 
     // What the guest's threads may be waiting for outside the guest, which their registers do not show: the import the

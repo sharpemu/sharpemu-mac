@@ -4,7 +4,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using SharpEmu.GnmMode;
-using SharpEmu.GpuRemote;
+using SharpEmu.Logging;
 
 namespace SharpEmu.CLI;
 

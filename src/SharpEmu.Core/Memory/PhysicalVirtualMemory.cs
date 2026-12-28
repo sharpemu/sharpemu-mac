@@ -15,7 +15,7 @@ using SharpEmu.Logging;
 
 namespace SharpEmu.Core.Memory;
 
-public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryAllocator, IGuestAddressSpace, IGuestBackedSpace, IHostAddressableMemory, IDisposable, ICpuMappedCopySource, ICpuMappedReadWatchSource, ICpuMappedPublicationSource, IGuestDerivedProtectionAddressSpace, IGuestMemorySharing
+public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryAllocator, IGuestAddressSpace, IGuestBackedSpace, IHostAddressableMemory, IDisposable, ICpuMappedCopySource, ICpuMappedReadWatchSource, ICpuMappedPublicationSource, IGuestDerivedProtectionAddressSpace
 {
     private static readonly SharpEmuLogger Log = SharpEmuLog.For("VMEM");
 
@@ -139,7 +139,6 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
     private readonly object _fixedAllocationGate = new();
     private readonly HashSet<ulong> _fixedGranuleReservationBases = new();
     private ulong _guestAllocationArenaBase;
-    private bool _guestAllocationArenaBacked;
     private readonly SortedDictionary<ulong, ulong> _guestAllocationFreeRanges = new();
     private readonly Dictionary<ulong, (ulong Offset, ulong Size)> _guestAllocations = new();
     private static readonly ulong LazyReservePrimeBytes = ResolveLazyReservePrimeBytes();
@@ -148,7 +147,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
 
     public PhysicalVirtualMemory(IHostMemory? hostMemory = null, IHostViewMemory? viewHost = null,
         ulong backingBytes = GuestMemoryLayout.BackingBytes, bool preReserveGuestAddressSpace = false,
-        bool adoptStartupAddressReservations = false, SplitBackingLayout? splitLayout = null)
+        bool adoptStartupAddressReservations = false)
     {
         _hostMemory = hostMemory ?? CrossPlatformHostMemory.Instance;
         if (adoptStartupAddressReservations)
@@ -166,7 +165,6 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
                 : null;
             _backedSpace = new GuestSpaceOwner(viewHost, backingBytes, preReserveGuestAddressSpace, startupReservation, demandCommitted: true);
             RunBackingSelfTest();
-            _splitLayout = SelectSplitLayout(splitLayout);
         }
     }
 
@@ -1171,29 +1169,22 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
         {
             if (_guestAllocationArenaBase == 0)
             {
-                // Split layout: one view of the backing, so the GPU process sees the arena.
-                var arenaSize = GuestAllocationArenaSize;
-                var backed = TryMapSplitArena(out _guestAllocationArenaBase, ref arenaSize);
-                if (!backed)
+                try
                 {
-                    try
-                    {
-                        _guestAllocationArenaBase = AllocateAt(
-                            GuestAllocationArenaAddress,
-                            arenaSize,
-                            executable: false,
-                            allowAlternative: true);
-                    }
-                    catch (Exception)
-                    {
-                        return false;
-                    }
+                    _guestAllocationArenaBase = AllocateAt(
+                        GuestAllocationArenaAddress,
+                        GuestAllocationArenaSize,
+                        executable: false,
+                        allowAlternative: true);
+                }
+                catch (Exception)
+                {
+                    return false;
                 }
 
-                _guestAllocationArenaBacked = backed;
                 _guestAllocationFreeRanges.Add(
                     GuestAllocationArenaStartOffset,
-                    arenaSize - GuestAllocationArenaStartOffset);
+                    GuestAllocationArenaSize - GuestAllocationArenaStartOffset);
             }
 
             ulong rangeOffset = 0;
@@ -1234,11 +1225,6 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
 
             address = _guestAllocationArenaBase + alignedOffset;
             _guestAllocations.Add(address, (alignedOffset, size));
-            if (_guestAllocationArenaBacked)
-            {
-                NoteSplitArenaUse(allocationEnd);
-            }
-
             return true;
         }
     }
@@ -1673,15 +1659,6 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
 
     public (ulong Base, ulong Size) BackingAliasRange =>
         !_disposed && _backedSpace is { } backed ? (backed.AliasBase, backed.BackingSize) : (0, 0);
-
-    // The two-process split's view of guest memory (SHARPEMU_GPU_PROCESS=1): what another process
-    // needs to map the backing, and the shared table of guest views into it. Null otherwise.
-    public GuestBackingExport? GuestBackingExport => _backedSpace?.BackingExport;
-
-    public GuestViewTable? GuestViewTable => _backedSpace?.ViewTable;
-
-    /// <inheritdoc />
-    public ulong SharedArenaAddress => _splitLayout is { } layout && HasBackingOwner() ? layout.ArenaAddress : 0;
 
     private bool HasBackingOwner() => !_disposed && _backedSpace != null;
 
@@ -2278,8 +2255,6 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
                 : HostPageProtection.NoAccess;
     }
 
-    public void Clear() => Clear(holdSplitArena: true);
-
     private readonly HashSet<ulong> _threadStacks = [];
 
     private void ReleaseThreadStacks()
@@ -2297,8 +2272,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
         }
     }
 
-    // Dispose clears without holding the split arena again: the backing's owner goes next.
-    private void Clear(bool holdSplitArena)
+    public void Clear()
     {
         lock (_guestAllocationGate)
         {
@@ -2340,10 +2314,6 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
                     if (_ownsStartupAddressReservations)
                         _fixedGranuleReservationBases.Add(WindowsGuestAddressReservation.ImageStart);
                     _backedSpace?.ReleaseAddressRanges();
-                    if (holdSplitArena)
-                    {
-                        HoldSplitArenaAfterClear();
-                    }
 
                     _regions.Clear();
                     _allocationGaps.Clear();
@@ -2361,12 +2331,8 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
             }
 
             _guestAllocationArenaBase = 0;
-            _guestAllocationArenaBacked = false;
             _guestAllocationFreeRanges.Clear();
             _guestAllocations.Clear();
-            // Every image view went with the address ranges; the slice starts again from its
-            // beginning, zeroed as it is handed out again.
-            _splitImageNext = 0;
         }
     }
 
@@ -2388,9 +2354,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
         try
         {
             var existingRegion = FindRegion(mapStart, mapSize);
-            // A module image in the split layout is private pages and views side by side.
-            var splitImage = existingRegion == null && IsCoveredBySplitImage(mapStart, mapSize);
-            if (existingRegion == null && !splitImage)
+            if (existingRegion == null)
             {
                 var isExecutable = (protection & ProgramHeaderFlags.Execute) != 0;
                 AllocateAt(mapStart, mapSize, isExecutable, allowAlternative: false);
@@ -2399,7 +2363,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
             // Memory AllocateAt just obtained from the host is already zero (it commits
             // only pages that were free or reserved). Clearing it again touched every page
             // of each guest thread stack and .bss, committing memory the guest may never use.
-            var alreadyZero = existingRegion == null && !splitImage;
+            var alreadyZero = existingRegion == null;
 
             var stageProtection = (protection & ProgramHeaderFlags.Execute) != 0
                 ? ProgramHeaderFlags.Read | ProgramHeaderFlags.Write | ProgramHeaderFlags.Execute
@@ -2512,12 +2476,6 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
         else
         {
             protection = HostPageProtection.ReadOnly;
-        }
-
-        // A split layout's module image: its views of the backing are protected by their owner.
-        if (TrySetSplitImageProtection(address, size, protection, flags))
-        {
-            return;
         }
 
         if (!_hostMemory.Protect(address, size, protection, out _))
@@ -2708,8 +2666,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
         }
     }
 
-    // A range no single region holds - in the split layout a module image is several regions,
-    // views of the backing between private pieces, and a table or string can straddle two - is
+    // A range no single region holds (a table or string can straddle two mappings) is
     // read and written as its part in each region, in order. Null unless regions cover the
     // range without a gap and it has more than one part.
     private List<(int Offset, int Length)>? SplitAcrossRegions(ulong virtualAddress, int length)
@@ -3998,7 +3955,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
     {
         if (!_disposed)
         {
-            Clear(holdSplitArena: false);
+            Clear();
             _backedSpace?.Dispose();
             _backedSpace = null;
             if (_ownsStartupAddressReservations && !_hostMemory.Free(WindowsGuestAddressReservation.ImageStart))

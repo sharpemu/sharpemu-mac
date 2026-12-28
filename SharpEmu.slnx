@@ -13,9 +13,6 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <Project Path="src/SharpEmu.Cpu.Translation/SharpEmu.Cpu.Translation.csproj" />
     <Project Path="src/SharpEmu.DebugClient/SharpEmu.DebugClient.csproj" />
     <Project Path="src/SharpEmu.Debugger/SharpEmu.Debugger.csproj" />
-    <Project Path="src/SharpEmu.GpuHost/SharpEmu.GpuHost.csproj" />
-    <Project Path="src/SharpEmu.GpuRemote/SharpEmu.GpuRemote.csproj" />
-    <Project Path="src/SharpEmu.GpuSplit/SharpEmu.GpuSplit.csproj" />
     <Project Path="src/SharpEmu.GUI/SharpEmu.GUI.csproj" />
     <Project Path="src/SharpEmu.GnmMode/SharpEmu.GnmMode.csproj" />
     <Project Path="src/SharpEmu.HLE/SharpEmu.HLE.csproj" />
@@ -51,8 +48,6 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <Project Path="tests/SharpEmu.Fonts.Tests/SharpEmu.Fonts.Tests.csproj" />
     <Project Path="tests/SharpEmu.Gpu.Metal.LeakTests/SharpEmu.Gpu.Metal.LeakTests.csproj" />
     <Project Path="tests/SharpEmu.Gpu.Metal.Tests/SharpEmu.Gpu.Metal.Tests.csproj" />
-    <Project Path="tests/SharpEmu.GpuRemote.Tests/SharpEmu.GpuRemote.Tests.csproj" />
-    <Project Path="tests/SharpEmu.GpuSplit.Tests/SharpEmu.GpuSplit.Tests.csproj" />
     <Project Path="tests/SharpEmu.Host.Memory.Tests/SharpEmu.Host.Memory.Tests.csproj" />
     <Project Path="tests/SharpEmu.Core.Memory.Tests/SharpEmu.Core.Memory.Tests.csproj" />
     <Project Path="tests/SharpEmu.Cpu.Translation.Tests/SharpEmu.Cpu.Translation.Tests.csproj" />

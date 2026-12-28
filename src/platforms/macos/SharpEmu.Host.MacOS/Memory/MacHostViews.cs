@@ -245,8 +245,6 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
                 {
                     Descriptor = descriptor,
                     // mmap(MAP_SHARED) of a shm object has a read-write maximum: never executable.
-                    // Shareable (MacHostViews.Sharing.cs): the descriptor is all another process needs.
-                    Export = UseShareableBacking ? SharedObjectExport(descriptor, size) : null,
                 };
                 MacMappedCopyState.Ledger?.RegisterBacking(backing);
             }
@@ -800,8 +798,6 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
             // the descriptor while alias ownership remains uncertain.
             return new(HostBackingReleaseStatus.AliasOutcomeUnknown, error);
         }
-        // A shareable chunked backing kept its entry ports for other processes; they go with it.
-        if (backing.Export is { Kind: GuestBackingExportKind.MemoryEntries } export) ReleaseEntries(export.Entries);
         // A chunked backing has no descriptor: its chunks die with their last mapping.
         if (backing.Descriptor >= 0 && close(backing.Descriptor) != 0)
         {

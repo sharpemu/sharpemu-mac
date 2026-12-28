@@ -3,7 +3,7 @@
 
 using System.Runtime.Versioning;
 using System.Text.Json;
-using SharpEmu.GpuRemote;
+using SharpEmu.Logging;
 
 namespace SharpEmu.GUI;
 
@@ -11,7 +11,7 @@ namespace SharpEmu.GUI;
 /// macOS counterpart of upstream's job monitor for a sandboxed game: the kernel reports every Seatbelt refusal to the
 /// unified log (<c>Sandbox: SharpEmu(1234) deny(1) process-exec* /usr/bin/true</c>), which a normal user can stream
 /// without extra privileges. For the game's lifetime this runs <c>/usr/bin/log stream</c> and raises
-/// <see cref="Denied"/> for the refusals of the emulator process and of its children (the GPU host). A program the
+/// <see cref="Denied"/> for the refusals of the emulator process and of its children. A program the
 /// game could not start shows up only here: the emulator sees nothing but the caller's own error.
 /// </summary>
 internal sealed class MacSandboxDenyMonitor : IDisposable
@@ -102,7 +102,7 @@ internal sealed class MacSandboxDenyMonitor : IDisposable
         Denied?.Invoke(violation);
     }
 
-    // The emulator, or one of its children (the GPU host); a child is remembered, since it may be gone by the time a
+    // The emulator, or one of its children; a child is remembered, since it may be gone by the time a
     // later report for it is read.
     [SupportedOSPlatform("macos")]
     private bool IsGameProcess(int processId)

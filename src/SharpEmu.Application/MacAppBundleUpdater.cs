@@ -7,7 +7,6 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.ComponentModel;
 using System.Text.RegularExpressions;
-using SharpEmu.GpuRemote;
 using SharpEmu.Logging;
 
 namespace SharpEmu.Application;
@@ -99,7 +98,7 @@ public sealed record BundleSwapResult(BundleSwapOutcome Outcome, string Message,
 /// In-place update of a macOS <c>.app</c> bundle. The GUI downloads the app archive next to the installed bundle,
 /// checks its SHA-256 against the GitHub API's digest, unpacks it with entry and symlink checks, verifies the code
 /// signature and the signing identity, and starts a helper from a clone of the running bundle. The helper waits for
-/// every process of the bundle (GUI, emulator, GPU host) to exit, exchanges the bundles atomically, starts the new one
+/// every process of the bundle (GUI, emulator) to exit, exchanges the bundles atomically, starts the new one
 /// and deletes the old one only after the new one has stayed up; otherwise it puts the old one back.
 /// </summary>
 public static class MacAppBundleUpdater

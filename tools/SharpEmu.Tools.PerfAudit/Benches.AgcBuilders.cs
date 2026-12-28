@@ -3,8 +3,6 @@
 
 using SharpEmu.Core.Cpu;
 using SharpEmu.Core.Memory;
-using SharpEmu.GpuRemote;
-using SharpEmu.GpuSplit;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.Host;
@@ -14,24 +12,23 @@ using SharpEmu.Libs.Agc;
 namespace SharpEmu.PerfAudit;
 
 /// <summary>
-/// The guest-side cost of an sceAgc command builder in the split's guest process: the builder body over
-/// a real PhysicalVirtualMemory with a GuestGpuMemory whose image store is the split's page filter
-/// (a real SplitSharedState), and each per-write hook on its own. Select with <c>agc</c>.
+/// The guest-side cost of an sceAgc command builder: the builder body over a real PhysicalVirtualMemory with a
+/// GuestGpuMemory whose image store watches one page elsewhere, and each per-write hook on its own. Select with <c>agc</c>.
 /// </summary>
 internal static unsafe class AgcBuilderBenches
 {
     private const ulong GuestBase = 0x2_0000_0000;
     private const ulong Dwords = 0x8000;
 
-    // The guest process's image store minus the transport: the interest filter of RemoteImageStore.
-    internal sealed class FilterStore(SplitSharedState state) : IGuestImageStore
+    // An image store that holds one page.
+    internal sealed class OnePageStore(ulong page) : IGuestImageStore
     {
         public long Landed;
         public bool MarkCpuWrite(ulong address, ulong size) => false;
-        public bool MarkPreciseCpuWrite(ulong address, ulong size) => state.MayInterest(address, size) && false;
+        public bool MarkPreciseCpuWrite(ulong address, ulong size) => false;
         public bool MarkCpuWriteLanded(ulong address, ulong size)
         {
-            if (!state.MayInterest(address, size)) return false;
+            if (address >= page + 0x1000 || address + size <= page) return false;
             Landed++;
             return true;
         }
@@ -41,7 +38,7 @@ internal static unsafe class AgcBuilderBenches
 
     public static void Run()
     {
-        Console.WriteLine("--- AGC builder cost in the split guest process ---");
+        Console.WriteLine("--- AGC builder cost ---");
         HostMemoryAuthority.Initialize(MacOSHost.CreateMemory);
         var views = MacOSHost.CreateViewMemory();
         using var pvm = new PhysicalVirtualMemory(viewHost: views, backingBytes: 32UL * 1024 * 1024);
@@ -53,13 +50,10 @@ internal static unsafe class AgcBuilderBenches
             throw new InvalidOperationException("PVM map failed");
         }
 
-        using var channel = GpuRemoteChannel.Create(SharedMemoryRegion.CreateUniqueName("agcbench"), SplitSharedState.Layout);
-        var state = new SplitSharedState(channel);
-        // A watched page far from the command buffer, as the images a title draws to are.
-        state.SetPage(address + 0x40_0000);
         using var gpuMemory = new GuestGpuMemory(pvm);
         gpuMemory.Register(address, Region, GuestPageProtection.Read | GuestPageProtection.Write);
-        var store = new FilterStore(state);
+        // A watched page far from the command buffer, as the images a title draws to are.
+        var store = new OnePageStore(address + 0x40_0000);
         gpuMemory.AttachStores(null, store);
         GuestGpuMemoryHook.Attach(gpuMemory);
         var memory = new TrackedCpuMemory(pvm);
@@ -92,8 +86,6 @@ internal static unsafe class AgcBuilderBenches
         Harness.Measure("a4", "GuestGpuMemory.Covers", 1, 1, i =>
             sink += gpuMemory.Covers(packets + (ulong)((i & 255) << 3), 8) ? 1 : 0, unit: "call");
         Harness.Measure("a5", "Interlocked.MemoryBarrier", 1, 1, i => Interlocked.MemoryBarrier(), unit: "call");
-        Harness.Measure("a6", "SplitSharedState.MayInterest (1 page, clear)", 1, 1, i =>
-            sink += state.MayInterest(packets + (ulong)((i & 255) << 3), 8) ? 1 : 0, unit: "call");
         Harness.Measure("a7", "PVM.TryWriteBacking 8 B (no hooks)", 1, 1, i =>
             pvm.TryWriteBacking(packets + (ulong)((i & 255) << 3), eight), unit: "call");
 

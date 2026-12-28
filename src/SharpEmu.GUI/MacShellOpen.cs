@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.Versioning;
-using SharpEmu.GpuRemote;
 using SharpEmu.Logging;
 
 namespace SharpEmu.GUI;

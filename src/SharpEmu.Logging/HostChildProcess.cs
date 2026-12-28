@@ -7,7 +7,7 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 
-namespace SharpEmu.GpuRemote;
+namespace SharpEmu.Logging;
 
 /// <summary>What <see cref="HostChildProcess"/> starts and how.</summary>
 public sealed class HostChildProcessStartInfo
@@ -54,9 +54,6 @@ public sealed class HostChildProcessStartInfo
     /// <see cref="HostChildProcess.Kill"/> kills the child alone.
     /// </summary>
     public bool OwnProcessGroup { get; init; } = true;
-
-    /// <summary>macOS: ask for the arm64 slice of a universal binary.</summary>
-    public bool PreferArm64 { get; init; }
 }
 
 /// <summary>The outcome of <see cref="HostChildProcess.Run"/>.</summary>
@@ -235,7 +232,7 @@ public sealed class HostChildProcess : IDisposable
                 if (waitid(P_PID, (uint)Id, info, WEXITED | WNOWAIT) != 0)
                 {
                     var error = Marshal.GetLastPInvokeError();
-                    if (error != RemoteNative.EINTR && error != RemoteNative.ECHILD)
+                    if (error != HostChildProcessNative.EINTR && error != HostChildProcessNative.ECHILD)
                     {
                         throw new Win32Exception(error, $"waitid({Id}) failed: errno {error}");
                     }
@@ -287,13 +284,6 @@ public sealed class HostChildProcess : IDisposable
 
         return new HostChildProcessResult(false, -1, child.ReadOutput() + description);
     }
-
-    /// <summary>
-    /// Starts a child the caller reaps itself (with <c>waitpid</c>) and returns its pid. macOS only; this is what
-    /// <see cref="GpuProcessLauncher"/> starts the GPU host with.
-    /// </summary>
-    internal static int SpawnUnmanaged(HostChildProcessStartInfo startInfo, IReadOnlyList<string> environment) =>
-        Spawn(startInfo, environment, outputPath: null, errorPath: null, pipes: null);
 
     public bool HasExited => _process?.HasExited ?? TryReap();
 
@@ -379,7 +369,7 @@ public sealed class HostChildProcess : IDisposable
         lock (_reapLock)
         {
             if (HasExited) return;
-            if (_ownProcessGroup) _ = RemoteNative.kill(-Id, RemoteNative.SIGKILL);
+            if (_ownProcessGroup) _ = HostChildProcessNative.kill(-Id, HostChildProcessNative.SIGKILL);
             try
             {
                 using var running = Process.GetProcessById(Id);
@@ -390,7 +380,7 @@ public sealed class HostChildProcess : IDisposable
                 // Already gone.
             }
 
-            _ = RemoteNative.kill(Id, RemoteNative.SIGKILL);
+            _ = HostChildProcessNative.kill(Id, HostChildProcessNative.SIGKILL);
         }
 
         var clock = Stopwatch.StartNew();
@@ -478,9 +468,9 @@ public sealed class HostChildProcess : IDisposable
             int result;
             do
             {
-                result = RemoteNative.waitpid(Id, &status, RemoteNative.WNOHANG);
+                result = HostChildProcessNative.waitpid(Id, &status, HostChildProcessNative.WNOHANG);
             }
-            while (result < 0 && Marshal.GetLastPInvokeError() == RemoteNative.EINTR);
+            while (result < 0 && Marshal.GetLastPInvokeError() == HostChildProcessNative.EINTR);
 
             if (result == Id)
             {
@@ -494,7 +484,7 @@ public sealed class HostChildProcess : IDisposable
             if (result < 0)
             {
                 var error = Marshal.GetLastPInvokeError();
-                if (error == RemoteNative.ECHILD)
+                if (error == HostChildProcessNative.ECHILD)
                 {
                     // Someone else took the status (an inherited SIGCHLD=SIG_IGN reaps automatically): the child
                     // is gone, its exit code is not known.
@@ -578,56 +568,47 @@ public sealed class HostChildProcess : IDisposable
             var file = NativeString(startInfo.FileName.Contains('/') ? Path.GetFullPath(startInfo.FileName) : startInfo.FileName,
                 allocations);
 
-            Check(RemoteNative.posix_spawnattr_init(&attributes), "posix_spawnattr_init");
+            Check(HostChildProcessNative.posix_spawnattr_init(&attributes), "posix_spawnattr_init");
             attributesReady = true;
-            Check(RemoteNative.posix_spawn_file_actions_init(&actions), "posix_spawn_file_actions_init");
+            Check(HostChildProcessNative.posix_spawn_file_actions_init(&actions), "posix_spawn_file_actions_init");
             actionsReady = true;
 
             // As Process.Start: a signal this process handles starts at its default in the child (exec would reset
             // it anyway), an ignored one stays ignored (nohup's SIGHUP), and the child gets the calling thread's mask.
-            var flags = (short)(RemoteNative.POSIX_SPAWN_SETSIGDEF | RemoteNative.POSIX_SPAWN_SETSIGMASK |
-                RemoteNative.POSIX_SPAWN_CLOEXEC_DEFAULT);
+            var flags = (short)(HostChildProcessNative.POSIX_SPAWN_SETSIGDEF | HostChildProcessNative.POSIX_SPAWN_SETSIGMASK |
+                HostChildProcessNative.POSIX_SPAWN_CLOEXEC_DEFAULT);
             if (startInfo.OwnProcessGroup)
             {
-                flags |= RemoteNative.POSIX_SPAWN_SETPGROUP;
-                Check(RemoteNative.posix_spawnattr_setpgroup(&attributes, 0), "posix_spawnattr_setpgroup");
+                flags |= HostChildProcessNative.POSIX_SPAWN_SETPGROUP;
+                Check(HostChildProcessNative.posix_spawnattr_setpgroup(&attributes, 0), "posix_spawnattr_setpgroup");
             }
 
-            Check(RemoteNative.posix_spawnattr_setflags(&attributes, flags), "posix_spawnattr_setflags");
+            Check(HostChildProcessNative.posix_spawnattr_setflags(&attributes, flags), "posix_spawnattr_setflags");
             var defaults = HandledSignals();
-            Check(RemoteNative.posix_spawnattr_setsigdefault(&attributes, &defaults), "posix_spawnattr_setsigdefault");
+            Check(HostChildProcessNative.posix_spawnattr_setsigdefault(&attributes, &defaults), "posix_spawnattr_setsigdefault");
             var mask = 0u;
-            Check(RemoteNative.pthread_sigmask(RemoteNative.SIG_BLOCK, null, &mask), "pthread_sigmask");
-            Check(RemoteNative.posix_spawnattr_setsigmask(&attributes, &mask), "posix_spawnattr_setsigmask");
-
-            if (startInfo.PreferArm64)
-            {
-                var cpuType = RemoteNative.CPU_TYPE_ARM64;
-                var cpuSubtype = RemoteNative.CPU_SUBTYPE_ANY;
-                nuint copied = 0;
-                Check(RemoteNative.posix_spawnattr_setarchpref_np(&attributes, 1, &cpuType, &cpuSubtype, &copied),
-                    "posix_spawnattr_setarchpref_np");
-            }
+            Check(HostChildProcessNative.pthread_sigmask(HostChildProcessNative.SIG_BLOCK, null, &mask), "pthread_sigmask");
+            Check(HostChildProcessNative.posix_spawnattr_setsigmask(&attributes, &mask), "posix_spawnattr_setsigmask");
 
             if (startInfo.WorkingDirectory is not null)
             {
                 var directory = NativeString(startInfo.WorkingDirectory, allocations);
-                Check(RemoteNative.posix_spawn_file_actions_addchdir_np(&actions, (byte*)directory),
+                Check(HostChildProcessNative.posix_spawn_file_actions_addchdir_np(&actions, (byte*)directory),
                     "posix_spawn_file_actions_addchdir_np");
             }
 
             if (pipes is { } pipe)
             {
-                Check(RemoteNative.posix_spawn_file_actions_addinherit_np(&actions, 0),
+                Check(HostChildProcessNative.posix_spawn_file_actions_addinherit_np(&actions, 0),
                     "posix_spawn_file_actions_addinherit_np");
-                Check(RemoteNative.posix_spawn_file_actions_adddup2(&actions, pipe.Output, 1), "posix_spawn_file_actions_adddup2");
-                Check(RemoteNative.posix_spawn_file_actions_adddup2(&actions, pipe.Error, 2), "posix_spawn_file_actions_adddup2");
+                Check(HostChildProcessNative.posix_spawn_file_actions_adddup2(&actions, pipe.Output, 1), "posix_spawn_file_actions_adddup2");
+                Check(HostChildProcessNative.posix_spawn_file_actions_adddup2(&actions, pipe.Error, 2), "posix_spawn_file_actions_adddup2");
             }
             else if (outputPath is null)
             {
                 for (var descriptor = 0; descriptor <= 2; descriptor++)
                 {
-                    Check(RemoteNative.posix_spawn_file_actions_addinherit_np(&actions, descriptor),
+                    Check(HostChildProcessNative.posix_spawn_file_actions_addinherit_np(&actions, descriptor),
                         "posix_spawn_file_actions_addinherit_np");
                 }
             }
@@ -635,27 +616,27 @@ public sealed class HostChildProcess : IDisposable
             {
                 var devNull = NativeString("/dev/null", allocations);
                 var output = NativeString(outputPath, allocations);
-                Check(RemoteNative.posix_spawn_file_actions_addopen(&actions, 0, (byte*)devNull, RemoteNative.O_RDONLY, 0),
+                Check(HostChildProcessNative.posix_spawn_file_actions_addopen(&actions, 0, (byte*)devNull, HostChildProcessNative.O_RDONLY, 0),
                     "posix_spawn_file_actions_addopen");
-                Check(RemoteNative.posix_spawn_file_actions_addopen(&actions, 1, (byte*)output,
-                    RemoteNative.O_WRONLY | RemoteNative.O_TRUNC, 0), "posix_spawn_file_actions_addopen");
+                Check(HostChildProcessNative.posix_spawn_file_actions_addopen(&actions, 1, (byte*)output,
+                    HostChildProcessNative.O_WRONLY | HostChildProcessNative.O_TRUNC, 0), "posix_spawn_file_actions_addopen");
                 if (errorPath is null)
                 {
-                    Check(RemoteNative.posix_spawn_file_actions_adddup2(&actions, 1, 2), "posix_spawn_file_actions_adddup2");
+                    Check(HostChildProcessNative.posix_spawn_file_actions_adddup2(&actions, 1, 2), "posix_spawn_file_actions_adddup2");
                 }
                 else
                 {
                     var error = NativeString(errorPath, allocations);
-                    Check(RemoteNative.posix_spawn_file_actions_addopen(&actions, 2, (byte*)error,
-                        RemoteNative.O_WRONLY | RemoteNative.O_TRUNC, 0), "posix_spawn_file_actions_addopen");
+                    Check(HostChildProcessNative.posix_spawn_file_actions_addopen(&actions, 2, (byte*)error,
+                        HostChildProcessNative.O_WRONLY | HostChildProcessNative.O_TRUNC, 0), "posix_spawn_file_actions_addopen");
                 }
             }
 
             int pid;
             // A path is used as given; only a bare name is looked up on PATH (as execvp, with libc's PATH).
             var spawnError = startInfo.FileName.Contains('/')
-                ? RemoteNative.posix_spawn(&pid, (byte*)file, &actions, &attributes, (byte**)argv, (byte**)envp)
-                : RemoteNative.posix_spawnp(&pid, (byte*)file, &actions, &attributes, (byte**)argv, (byte**)envp);
+                ? HostChildProcessNative.posix_spawn(&pid, (byte*)file, &actions, &attributes, (byte**)argv, (byte**)envp)
+                : HostChildProcessNative.posix_spawnp(&pid, (byte*)file, &actions, &attributes, (byte**)argv, (byte**)envp);
             if (spawnError != 0)
             {
                 // The chdir file action fails the spawn with the same ENOENT as a missing program: name the directory,
@@ -673,8 +654,8 @@ public sealed class HostChildProcess : IDisposable
         }
         finally
         {
-            if (actionsReady) _ = RemoteNative.posix_spawn_file_actions_destroy(&actions);
-            if (attributesReady) _ = RemoteNative.posix_spawnattr_destroy(&attributes);
+            if (actionsReady) _ = HostChildProcessNative.posix_spawn_file_actions_destroy(&actions);
+            if (attributesReady) _ = HostChildProcessNative.posix_spawnattr_destroy(&attributes);
             foreach (var allocation in allocations)
             {
                 NativeMemory.Free((void*)allocation);
@@ -689,12 +670,12 @@ public sealed class HostChildProcess : IDisposable
     internal static unsafe uint HandledSignals()
     {
         var handled = 0u;
-        for (var signal = 1; signal < RemoteNative.NSIG; signal++)
+        for (var signal = 1; signal < HostChildProcessNative.NSIG; signal++)
         {
-            if (signal is RemoteNative.SIGKILL or RemoteNative.SIGSTOP) continue;
-            RemoteNative.SigAction current;
-            if (RemoteNative.sigaction(signal, null, &current) == 0 &&
-                current.Handler != RemoteNative.SIG_DFL && current.Handler != RemoteNative.SIG_IGN)
+            if (signal is HostChildProcessNative.SIGKILL or HostChildProcessNative.SIGSTOP) continue;
+            HostChildProcessNative.SigAction current;
+            if (HostChildProcessNative.sigaction(signal, null, &current) == 0 &&
+                current.Handler != HostChildProcessNative.SIG_DFL && current.Handler != HostChildProcessNative.SIG_IGN)
             {
                 handled |= 1u << (signal - 1);
             }
@@ -734,7 +715,7 @@ public sealed class HostChildProcess : IDisposable
 
     private static unsafe nint NativeString(string value, List<nint> allocations)
     {
-        var bytes = RemoteNative.NullTerminated(value);
+        var bytes = HostChildProcessNative.NullTerminated(value);
         var native = (byte*)NativeMemory.Alloc((nuint)bytes.Length);
         allocations.Add((nint)native);
         bytes.CopyTo(new Span<byte>(native, bytes.Length));

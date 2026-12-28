@@ -23,7 +23,7 @@ public partial class MainWindow
     private void InitializeSandboxControls()
     {
         // Windows: AppContainer. macOS: a Seatbelt profile the game process applies to itself (SeatbeltSandbox).
-        // The emulator refuses that profile while it has no separate GPU process, so on macOS the rows appear only for
+        // The emulator refuses that profile, which allows no GPU work, so on macOS the rows appear only for
         // settings that still ask for the sandbox (SetSandboxToggle): games do not start until it is turned off here.
         SandboxRow.IsVisible = OperatingSystem.IsWindows();
         SandboxCleanupRow.IsVisible = OperatingSystem.IsWindows();
@@ -135,8 +135,8 @@ public partial class MainWindow
         {
             // macOS only (Windows cleans up in this process). posix_spawn (HostChildProcess), not Process.Start,
             // whose fork can freeze this process against the GC. Same group and working directory as Process.Start gave it.
-            using var child = SharpEmu.GpuRemote.HostChildProcess.Start(
-                new SharpEmu.GpuRemote.HostChildProcessStartInfo(_emulatorExePath, [SandboxCleanupArgument])
+            using var child = SharpEmu.Logging.HostChildProcess.Start(
+                new SharpEmu.Logging.HostChildProcessStartInfo(_emulatorExePath, [SandboxCleanupArgument])
                 {
                     CaptureOutput = true,
                     SeparateStandardError = true,
@@ -176,7 +176,7 @@ public partial class MainWindow
         }
     }
 
-    // Called once the sandboxed emulator process exists: streams the kernel's refusals for it and its GPU host.
+    // Called once the sandboxed emulator process exists: streams the kernel's refusals for it.
     private void StartSandboxDenyMonitor(int emulatorProcessId)
     {
         if (!OperatingSystem.IsMacOS() || emulatorProcessId == 0)
