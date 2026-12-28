@@ -6,28 +6,10 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests;
 
-public sealed class NativeX64FactAttribute : FactAttribute
-{
-    public NativeX64FactAttribute()
-    {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
-            Skip = "The native execution backend requires an x64 process.";
-    }
-}
-
-public sealed class NativeX64TheoryAttribute : TheoryAttribute
-{
-    public NativeX64TheoryAttribute()
-    {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
-            Skip = "The native execution backend requires an x64 process.";
-    }
-}
-
 /// <summary>Whether guest code can run in this process, directly or translated.</summary>
 internal static class GuestExecution
 {
-    public const string SkipReason = "Guest code needs an x64 process, or the native arm64 build that translates it.";
+    public const string SkipReason = "Guest code needs an x64 host, or the arm64 macOS build that translates it.";
 
 #if SHARPEMU_CPU_MACOS_ARM64
     public static bool IsTranslated => RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
@@ -38,9 +20,8 @@ internal static class GuestExecution
     public static bool IsAvailable => IsTranslated || RuntimeInformation.ProcessArchitecture == Architecture.X64;
 
     /// <summary>
-    /// What this process has right above the range the host blocks, or null if guest memory can go there. It is free in
-    /// an x64 process. In an arm64 one the kernel sometimes puts the runtime's own heap there, before the first line of
-    /// this code runs.
+    /// What this process has right above the range the host blocks, or null if guest memory can go there. The kernel
+    /// sometimes puts the runtime's own heap there, before the first line of this code runs.
     /// </summary>
     public static string? WindowEndOwner
     {

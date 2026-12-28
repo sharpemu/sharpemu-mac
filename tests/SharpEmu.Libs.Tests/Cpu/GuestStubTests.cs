@@ -49,7 +49,7 @@ public sealed unsafe class GuestStubTests
     [Fact]
     public void TheShRegistersStubWritesEveryRunTheExportWritesAndDeclinesTheRest()
     {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!GuestExecution.IsAvailable)
         {
             return;
         }
@@ -215,7 +215,7 @@ public sealed unsafe class GuestStubTests
     [Fact]
     public void TheShRegistersStubWritesTheTableInItsOrder()
     {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!GuestExecution.IsAvailable)
         {
             return;
         }
@@ -255,7 +255,7 @@ public sealed unsafe class GuestStubTests
     [Fact]
     public void TheShRegistersStubTakesTheLargestTableInEveryShape()
     {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!GuestExecution.IsAvailable)
         {
             return;
         }
@@ -294,7 +294,7 @@ public sealed unsafe class GuestStubTests
     [Fact]
     public void TheShRegistersStubWritesTheTableItReadWhenThePacketsMapTheSameBytes()
     {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !HostViewTestSupport.Supported)
+        if (!GuestExecution.IsAvailable || !HostViewTestSupport.Supported)
         {
             return;
         }
@@ -430,7 +430,7 @@ public sealed unsafe class GuestStubTests
     [Fact]
     public void ThePrimStateStubWritesWhatTheExportWritesAndDeclinesTheRest()
     {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!GuestExecution.IsAvailable)
         {
             return;
         }
@@ -549,7 +549,7 @@ public sealed unsafe class GuestStubTests
     [InlineData(DirectExecutionBackend.MemmoveStubNid)]
     public void TheCopyStubCopiesWhatTheExportCopiesAndLeavesBackwardOverlapsToIt(string nid)
     {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!GuestExecution.IsAvailable)
         {
             return;
         }
@@ -615,7 +615,7 @@ public sealed unsafe class GuestStubTests
     [Fact]
     public void TheSetStubFillsWhatTheExportFillsAndLeavesLargeClearsToIt()
     {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!GuestExecution.IsAvailable)
         {
             return;
         }
@@ -676,7 +676,7 @@ public sealed unsafe class GuestStubTests
     [InlineData(DirectExecutionBackend.MemsetStubNid)]
     public void TheCopyReleasePrefixAsksAboutWatchedDestinationsAndKeepsTheArguments(string nid)
     {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!GuestExecution.IsAvailable)
         {
             return;
         }
@@ -795,7 +795,7 @@ public sealed unsafe class GuestStubTests
         private const int StubOffset = 0x200;
         private const int AdapterOffset = 0xE00;
         private readonly byte* _page;
-        private readonly delegate* unmanaged<ulong, ulong, ulong, ulong, ulong, ulong> _entry;
+        private readonly EmittedCodeCaller _caller = new();
 
         public GuestStubHarness(Func<nint, List<byte>> emit)
         {
@@ -807,7 +807,6 @@ public sealed unsafe class GuestStubTests
             Place(Capture.EmitAdapter((ulong)(_page + StubOffset)), AdapterOffset, 4096);
             Assert.True(HostMemory.Protect(_page, 4096, HostMemory.PAGE_EXECUTE_READ, out _));
             HostMemory.FlushInstructionCache(_page, 4096);
-            _entry = (delegate* unmanaged<ulong, ulong, ulong, ulong, ulong, ulong>)(_page + AdapterOffset);
         }
 
         /// <summary>The registers the stub handed its fallback, and the callee-saved ones it returned with.</summary>
@@ -816,11 +815,12 @@ public sealed unsafe class GuestStubTests
         public ulong Call(ulong rdi, ulong rsi, ulong rdx, ulong rcx, ulong r8)
         {
             Capture.Reset();
-            return _entry(rdi, rsi, rdx, rcx, r8);
+            return _caller.Call((nint)(_page + AdapterOffset), rdi, rsi, rdx, rcx, r8);
         }
 
         public void Dispose()
         {
+            _caller.Dispose();
             HostMemory.Free(_page, 0, HostMemory.MEM_RELEASE);
             Capture.Dispose();
         }

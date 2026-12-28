@@ -102,7 +102,7 @@ public sealed class PadHapticsTests : IDisposable
         Assert.True(PadHaptics.HapticRefreshIntervalMs < PadHaptics.HapticDurationMs);
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void SetVibrationExport_RoutesThroughHaptics()
     {
         PadHaptics.SubmitAudioHaptics(200, 0);

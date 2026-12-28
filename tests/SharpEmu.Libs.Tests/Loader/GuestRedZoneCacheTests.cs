@@ -17,9 +17,8 @@ public sealed class GuestRedZoneCacheTests : IDisposable
 {
     private const ulong SavedValue = 0x1122334455667788;
     private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("sharpemu-redzone-cache-");
-    // Windows, and macOS under Rosetta: the two hosts whose red zone the patcher protects.
-    private static bool Supported => (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()) &&
-        RuntimeInformation.ProcessArchitecture == Architecture.X64;
+    // The one host whose red zone the patcher protects: guest code runs on Windows' own stack there.
+    private static bool Supported => OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64;
     // ModRM of [first argument + disp]: RCX in the Windows ABI, RDI in System V.
     private static byte FirstArgument(byte windows) => OperatingSystem.IsWindows() ? windows : (byte)(windows + 6);
     private static readonly DateTime OldStamp = new(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc);

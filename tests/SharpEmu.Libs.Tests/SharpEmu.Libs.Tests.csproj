@@ -58,8 +58,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
   <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'macos'">
     <ProjectReference Include="..\..\src\platforms\macos\SharpEmu.Host.MacOS\SharpEmu.Host.MacOS.csproj" />
-    <!-- Build order only: the sandbox probe tests start the osx-x64 CLI and the osx-arm64 GPU host from their output
-         folders (SeatbeltSandboxProbeTests). -->
+    <!-- Build order only: the sandbox probe tests start the CLI and the GPU host from their output folders
+         (SeatbeltSandboxProbeTests). -->
     <ProjectReference Include="..\..\src\SharpEmu.CLI\SharpEmu.CLI.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\..\src\SharpEmu.GpuHost\SharpEmu.GpuHost.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
@@ -75,11 +75,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
        cannot load here (their native declarations and context layouts are
        this OS's siblings), and the whole point of the split is that a process
        carries exactly one. DirectExecutionPlatformFixture registers it. -->
-  <PropertyGroup Condition="'$(_SharpEmuHostOS)' == 'macos' And '$(SharpEmuNativeArm64)' != 'true'">
-    <DefineConstants>$(DefineConstants);SHARPEMU_CPU_MACOS_X64</DefineConstants>
-  </PropertyGroup>
-  <!-- -p:SharpEmuNativeArm64=true runs these tests in a native arm64 process, with translated guest code. -->
-  <PropertyGroup Condition="'$(_SharpEmuHostOS)' == 'macos' And '$(SharpEmuNativeArm64)' == 'true'">
+  <PropertyGroup Condition="'$(_SharpEmuHostOS)' == 'macos'">
     <DefineConstants>$(DefineConstants);SHARPEMU_CPU_MACOS_ARM64</DefineConstants>
   </PropertyGroup>
   <PropertyGroup Condition="'$(_SharpEmuHostOS)' == 'linux'">
@@ -89,10 +85,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <DefineConstants>$(DefineConstants);SHARPEMU_CPU_WINDOWS_X64</DefineConstants>
   </PropertyGroup>
 
-  <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'macos' And '$(SharpEmuNativeArm64)' != 'true'">
-    <ProjectReference Include="..\..\src\platforms\macos\SharpEmu.Cpu.DirectExecution.MacOS.X64\SharpEmu.Cpu.DirectExecution.MacOS.X64.csproj" />
-  </ItemGroup>
-  <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'macos' And '$(SharpEmuNativeArm64)' == 'true'">
+  <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'macos'">
     <ProjectReference Include="..\..\src\platforms\macos\SharpEmu.Cpu.DirectExecution.MacOS.Arm64\SharpEmu.Cpu.DirectExecution.MacOS.Arm64.csproj" />
   </ItemGroup>
   <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'linux'">
@@ -131,11 +124,9 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <Compile Include="../Fixtures/R8FourKArray/R8FourKOracle.cs" Link="Fixtures/R8FourKOracle.cs" />
     <EmbeddedResource Include="../../docs/guest-ownership-trace.md" LogicalName="GuestOwnershipTraceGuide" />
   </ItemGroup>
-  <!-- Under Rosetta, keeps the GC's process-wide barrier off thread_get_state in this x86-64 test process. -->
-  <ItemGroup><Compile Include="../Shared/RosettaSafeFlushInitializer.cs" Link="Shared/RosettaSafeFlushInitializer.cs" /></ItemGroup>
-  <!-- The watchdog-guarded GC stress RosettaSafeFlushTests runs as its own x86-64 process. -->
-  <ItemGroup><ProjectReference Include="../SharpEmu.RosettaFlushStress/SharpEmu.RosettaFlushStress.csproj" ReferenceOutputAssembly="false" /></ItemGroup>
   <ItemGroup><Compile Include="../Shared/AllocationMeasurement.cs" Link="Shared/AllocationMeasurement.cs" /><Using Include="SharpEmu.Tests.Shared" /></ItemGroup>
+  <!-- The program is no library: its start-up check of the macOS version is compiled in here. -->
+  <ItemGroup><Compile Include="../../src/SharpEmu.CLI/MacOSRequirement.cs" Link="Shared/MacOSRequirement.cs" /></ItemGroup>
   <ItemGroup><Compile Include="../Shared/GcSafePoint.cs" Link="Shared/GcSafePoint.cs" /></ItemGroup>
   <ItemGroup><Compile Include="../Shared/FrameTraceFile.cs" Link="Shared/FrameTraceFile.cs" /></ItemGroup>
 </Project>

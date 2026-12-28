@@ -47,10 +47,6 @@ public sealed class KernelBackedMemoryTests
             if (OperatingSystem.IsMacOS())
             {
                 Assert.False(address + 0x10000 > 0xF_C000_0000UL && address < 0x70_0000_0000UL, $"0x{address:X} is in the macOS guard region");
-                if (System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X64)
-                {
-                    Assert.True(address < 0xF_C000_0000UL, $"0x{address:X}");
-                }
             }
         }
         finally

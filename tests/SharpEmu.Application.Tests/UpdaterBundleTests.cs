@@ -38,27 +38,13 @@ public sealed class UpdaterBundleTests : IDisposable
 
     // ---- stream choice -------------------------------------------------------------------------------------------
 
-    [Theory]
-    [InlineData(true, Architecture.Arm64, "osx-x64-app", ".zip")]   // bundle: GUI host runs as arm64
-    [InlineData(true, Architecture.X64, "osx-x64-app", ".zip")]
-    [InlineData(false, Architecture.Arm64, "osx-x64", ".tar.gz")]  // loose tarball install
-    public void MacStreamFollowsHowTheAppRuns(bool inBundle, Architecture architecture, string rid, string extension)
-    {
-        var platform = Updater.SelectPlatform(isMacOS: true, isWindows: false, isLinux: false, architecture, inBundle);
-
-        Assert.NotNull(platform);
-        Assert.Equal(rid, platform.Rid);
-        Assert.Equal(extension, platform.Extension);
-        Assert.Equal(inBundle, platform.AppBundle);
-    }
-
-    /// <summary>It must never replace itself with the build that needs Rosetta.</summary>
+    // Never osx-x64 or osx-x64-app: those are the streams of the retired Rosetta builds.
     [Theory]
     [InlineData(true, "osx-arm64-app", ".zip")]
     [InlineData(false, "osx-arm64", ".tar.gz")]
-    public void TheNativeEmulatorHasStreamsOfItsOwn(bool inBundle, string rid, string extension)
+    public void MacStreamFollowsThePackaging(bool inBundle, string rid, string extension)
     {
-        var platform = Updater.SelectPlatform(true, false, false, Architecture.Arm64, inBundle, translatesGuestCode: true);
+        var platform = Updater.SelectPlatform(isMacOS: true, isWindows: false, isLinux: false, Architecture.Arm64, inBundle);
 
         Assert.Equal((rid, extension, inBundle), (platform!.Rid, platform.Extension, platform.AppBundle));
     }
@@ -123,7 +109,7 @@ public sealed class UpdaterBundleTests : IDisposable
     {
         Assert.Equal("/Applications/SharpEmu.app",
             MacAppBundleUpdater.FindBundleRoot("/Applications/SharpEmu.app/Contents/MacOS/arm64/"));
-        Assert.Null(MacAppBundleUpdater.FindBundleRoot("/Users/me/sharpemu-osx-x64/"));
+        Assert.Null(MacAppBundleUpdater.FindBundleRoot("/Users/me/sharpemu-osx-arm64/"));
     }
 
     [Fact]
@@ -848,9 +834,9 @@ public sealed class UpdaterBundleTests : IDisposable
     }
 
     private static Updater.UpdateInfo Asset(long size, string? sha256) => new(
-        new string('a', 40), "sharpemu-osx-x64-app-5af2e46.zip",
-        "https://github.com/sharpemu/sharpemu-nightly/releases/download/osx-x64-app-5af2e46/sharpemu-osx-x64-app-5af2e46.zip",
-        size, sha256, "osx-x64-app-5af2e46");
+        new string('a', 40), "sharpemu-osx-arm64-app-5af2e46.zip",
+        "https://github.com/sharpemu/sharpemu-nightly/releases/download/osx-arm64-app-5af2e46/sharpemu-osx-arm64-app-5af2e46.zip",
+        size, sha256, "osx-arm64-app-5af2e46");
 
     private static HttpMessageInvoker Serve(byte[] payload, string? redirect = null) => new(new FakeHandler(payload, redirect));
 

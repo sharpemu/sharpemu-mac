@@ -133,6 +133,24 @@ public sealed class UpdaterCatalogTests
         Assert.Equal("https://github.com/sharpemu/sharpemu-mac/releases/tag/v0.0.7-pulse", Updater.DownloadPageUrl(entry));
     }
 
+    // Installed osx-x64 builds accept any macOS and swap in whatever their stream offers. A release or nightly that has
+    // only osx-arm64 assets offers them nothing, and the native build is not offered the last osx-x64 one.
+    [Theory]
+    [InlineData("osx-x64-app", "osx-arm64-app", ".zip")]
+    [InlineData("osx-x64", "osx-arm64", ".tar.gz")]
+    public void TheRetiredX64StreamsAndTheNativeOnesNeverMatchEachOther(string retired, string native, string extension)
+    {
+        var nativeRelease = MacReleaseJson.Replace("osx-x64", "osx-arm64", StringComparison.Ordinal);
+        Assert.Single(Updater.ParseReleaseEntries(nativeRelease, native, extension, Fork));
+        Assert.Empty(Updater.ParseReleaseEntries(nativeRelease, retired, extension, Fork));
+        Assert.Empty(Updater.ParseReleaseEntries(MacReleaseJson, native, extension, Fork));
+
+        var nativeNightlies = NightlyFeedJson.Replace("osx-x64", "osx-arm64", StringComparison.Ordinal);
+        Assert.Single(Updater.ParseNightlyEntries(nativeNightlies, native, extension, Now, Fork, Nightly));
+        Assert.Empty(Updater.ParseNightlyEntries(nativeNightlies, retired, extension, Now, Fork, Nightly));
+        Assert.Empty(Updater.ParseNightlyEntries(NightlyFeedJson, native, extension, Now, Fork, Nightly));
+    }
+
     [Fact]
     public void ParseReleaseEntries_IgnoresAnotherRepositorysAssetsAndCommitLinks()
     {

@@ -42,7 +42,7 @@ public sealed class PadReadHistoryTests : IDisposable
 
     public void Dispose() => HostWindowInput.Disconnect();
 
-    [NativeX64Fact]
+    [Fact]
     public void ATapBetweenTwoReadsReachesTheGameAsAPressAndARelease()
     {
         Assert.Equal(1, Read(64));
@@ -60,7 +60,7 @@ public sealed class PadReadHistoryTests : IDisposable
         Assert.Equal(0u, Buttons(0) & Cross);
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void ReadsOfOneStateTakeTheChangesInOrder()
     {
         Assert.Equal(1, Read(1));
@@ -76,7 +76,7 @@ public sealed class PadReadHistoryTests : IDisposable
         Assert.Equal(0u, Buttons(0) & Cross);
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void GamepadButtonEventsBetweenPollsReachTheGame()
     {
         HostWindowInput.SetGamepad("test pad", new HostGamepadState(true, HostGamepadButtons.None, 128, 128, 128, 128, 0, 0));
@@ -92,7 +92,7 @@ public sealed class PadReadHistoryTests : IDisposable
         Assert.Equal(0u, Buttons(2) & Cross);
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void AHeldButtonStaysPressedInTheCurrentState()
     {
         Assert.Equal(1, Read(64));

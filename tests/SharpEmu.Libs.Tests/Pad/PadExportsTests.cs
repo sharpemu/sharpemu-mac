@@ -28,7 +28,7 @@ public sealed class PadExportsTests
         Assert.Equal(1, Open(0));
     }
 
-    [NativeX64Theory]
+    [Theory]
     [InlineData(0, 0)]
     [InlineData(4, 4)]
     [InlineData(15, 12)]
@@ -57,7 +57,7 @@ public sealed class PadExportsTests
         Assert.All(output[24..], value => Assert.Equal(0xA5, value));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void DeviceClassGetExtendedInformation_LeavesAdjacentMemoryIntact()
     {
         const ulong address = Base + 0x100;
@@ -71,7 +71,7 @@ public sealed class PadExportsTests
         Assert.All(output[0x14..], value => Assert.Equal(0xA5, value));
     }
 
-    [NativeX64Theory]
+    [Theory]
     [InlineData(0, InvalidHandle)]
     [InlineData(1, 0)]
     [InlineData(2, InvalidHandle)]
@@ -84,7 +84,7 @@ public sealed class PadExportsTests
 
     // ABI: int scePadResetOrientation(int32_t handle) — handle only, no out
     // parameter, so the only failure mode is a bad handle.
-    [NativeX64Theory]
+    [Theory]
     [InlineData(0, InvalidHandle)]
     [InlineData(1, 0)]
     [InlineData(2, InvalidHandle)]
@@ -96,7 +96,7 @@ public sealed class PadExportsTests
         Assert.Equal(unchecked((ulong)expected), _ctx[CpuRegister.Rax]);
     }
 
-    [NativeX64Theory]
+    [Theory]
     [InlineData(0, InvalidHandle)]
     [InlineData(1, 0)]
     [InlineData(2, InvalidHandle)]
@@ -107,7 +107,7 @@ public sealed class PadExportsTests
         Assert.Equal(expected, PadExports.PadSetAngularVelocityDeadbandState(_ctx));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void SetAngularVelocityDeadbandState_AcceptsReopenedSessionAndRejectsClosedHandle()
     {
         _ctx[CpuRegister.Rdi] = 1;
@@ -127,7 +127,7 @@ public sealed class PadExportsTests
     /// eight bytes. Writing more would smash the cookie and fail the guest's
     /// stack check, which is the failure mode this size guards against.
     /// </summary>
-    [NativeX64Fact]
+    [Fact]
     public void GetTriggerEffectState_WritesEightBytesAndLeavesTheCookieIntact()
     {
         const ulong stateAddress = Base + 0x100;
@@ -154,7 +154,7 @@ public sealed class PadExportsTests
         Assert.Equal(cookie, BitConverter.ToUInt64(guard));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void GetExtControllerInformation_DoesNotOverwriteCallerCookie()
     {
         const ulong informationAddress = Base + 0x100;
@@ -172,7 +172,7 @@ public sealed class PadExportsTests
         Assert.Equal(cookie, BitConverter.ToUInt64(guard));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void GetExtControllerInformation_DoesNotOverwriteAdjacentMemory()
     {
         const ulong informationAddress = Base + 0x200;
@@ -198,7 +198,7 @@ public sealed class PadExportsTests
         Assert.Equal(cookie, BitConverter.ToUInt64(guard));
     }
 
-    [NativeX64Theory]
+    [Theory]
     [InlineData(0ul, InvalidArgument)]
     [InlineData(Base + 0x1000, InvalidArgument)]
     public void GetExtControllerInformation_RejectsInvalidOutput(ulong address, int expected)
@@ -208,7 +208,7 @@ public sealed class PadExportsTests
         Assert.Equal(expected, PadExports.PadGetExtControllerInformation(_ctx));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void GetExtControllerInformation_RejectsClosedHandleWithoutWriting()
     {
         const ulong informationAddress = Base + 0x200;
@@ -225,7 +225,7 @@ public sealed class PadExportsTests
         Assert.Equal(sentinel, information.ToArray());
     }
 
-    [NativeX64Theory]
+    [Theory]
     [InlineData(2)]
     [InlineData(-1)]
     public void GetTriggerEffectState_RejectsForeignHandles(int handle)
@@ -235,7 +235,7 @@ public sealed class PadExportsTests
         Assert.Equal(InvalidHandle, PadExports.PadGetTriggerEffectState(_ctx));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void GetTriggerEffectState_ReportsTheEffectTheGameSet()
     {
         const ulong parameterAddress = Base + 0x200;
@@ -260,7 +260,7 @@ public sealed class PadExportsTests
         Assert.Equal(3, BinaryPrimitives.ReadInt32LittleEndian(state[4..]));
     }
 
-    [NativeX64Theory]
+    [Theory]
     [InlineData(0, new byte[0], 255, 0)]
     [InlineData(1, new byte[] { 3, 5 }, 0, 1)]
     [InlineData(1, new byte[] { 3, 5 }, 128, 2)]
@@ -284,7 +284,7 @@ public sealed class PadExportsTests
         Assert.Equal(expected, PadExports.TriggerEffectState(command, (byte)travel));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void ReadState_RejectsHandleZeroOnceAPadIsOpen()
     {
         const ulong dataAddress = Base + 0x200;
@@ -296,7 +296,7 @@ public sealed class PadExportsTests
         Assert.Equal(0, PadExports.PadReadState(_ctx));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void SpecialPort_UsesASeparateDisconnectedHandle()
     {
         Assert.Equal(0, Open(2, extended: true));
@@ -320,7 +320,7 @@ public sealed class PadExportsTests
         Assert.Equal(0, PadExports.PadReadState(_ctx));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void GetHandle_ReturnsOnlyAnOpenMatchingPort()
     {
         _ctx[CpuRegister.Rdi] = PrimaryUserId;
@@ -341,14 +341,14 @@ public sealed class PadExportsTests
         Assert.Equal(NoHandle, PadExports.PadGetHandle(_ctx));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void Open_RejectsAnAlreadyOpenStandardPort()
     {
         Assert.Equal(AlreadyOpened, Open(0));
         Assert.Equal(AlreadyOpened, Open(0, extended: true));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void Open_AcceptsAnSdkReservedParameterPointer()
     {
         _ctx[CpuRegister.Rdi] = 1;
@@ -362,7 +362,7 @@ public sealed class PadExportsTests
         Assert.True(PadExports.PadOpen(_ctx) >= 0);
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void InitAgain_PreservesOpenHandles()
     {
         Assert.Equal(0, PadExports.PadInit(_ctx));
@@ -372,7 +372,7 @@ public sealed class PadExportsTests
         Assert.Equal(1, PadExports.PadGetHandle(_ctx));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void OpenAndGetHandle_RequireInitialization()
     {
         var context = new CpuContext(new FakeCpuMemory(Base, 0x1000), Generation.Gen5);
@@ -385,7 +385,7 @@ public sealed class PadExportsTests
         Assert.Equal(NotInitialized, PadExports.PadGetHandle(context));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void ExtendedOpens_CloseOnlyTheirOwnHandle()
     {
         var firstSpecialHandle = Open(2, extended: true);
@@ -403,7 +403,7 @@ public sealed class PadExportsTests
         Assert.Equal(0, PadExports.PadReadState(_ctx));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void IsRemoteController_WritesOneFalseByte()
     {
         const ulong resultAddress = Base + 0x100;
@@ -418,7 +418,7 @@ public sealed class PadExportsTests
         Assert.Equal(0xA5, result[1]);
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void UnknownZBsgF0q8DIM_WritesZeroForAnOpenHandle()
     {
         const ulong valueAddress = Base + 0x100;
@@ -432,7 +432,7 @@ public sealed class PadExportsTests
         Assert.Equal(new byte[] { 0, 0, 0, 0, 0xA5 }, value.ToArray());
     }
 
-    [NativeX64Theory]
+    [Theory]
     [InlineData(2, Base + 0x100, InvalidHandle)]
     [InlineData(1, 0ul, unchecked((int)0x80920001))]
     [InlineData(1, Base + 0x1000, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT)]
@@ -443,7 +443,7 @@ public sealed class PadExportsTests
         Assert.Equal(expected, PadExports.PadUnknownZBsgF0q8DIM(_ctx));
     }
 
-    [NativeX64Theory]
+    [Theory]
     [InlineData(0ul, InvalidArgument)]
     [InlineData(Base + 0x1000, InvalidArgument)]
     public void IsRemoteController_RejectsInvalidOutput(ulong address, int expected)
@@ -453,7 +453,7 @@ public sealed class PadExportsTests
         Assert.Equal(expected, PadExports.PadIsRemoteController(_ctx));
     }
 
-    [NativeX64Theory]
+    [Theory]
     [InlineData(0)]
     [InlineData(2)]
     [InlineData(-1)]
@@ -470,7 +470,7 @@ public sealed class PadExportsTests
         Assert.Equal(0xA5, result[0]);
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void OrientationAndRemoteQueries_RejectClosedSession()
     {
         _ctx[CpuRegister.Rdi] = 1;
@@ -481,7 +481,7 @@ public sealed class PadExportsTests
         Assert.Equal(InvalidHandle, PadExports.PadIsRemoteController(_ctx));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void SystemRemotePort_HasAnIndependentDisconnectedSession()
     {
         _ctx[CpuRegister.Rdi] = 0xFF;
@@ -518,7 +518,7 @@ public sealed class PadExportsTests
         Assert.Equal(0, PadExports.PadReadState(_ctx));
     }
 
-    [NativeX64Theory]
+    [Theory]
     [InlineData(0x10000000, 16, 0)]
     [InlineData(0xFF, 0, 0)]
     [InlineData(0xFF, 2, 0)]
@@ -533,7 +533,7 @@ public sealed class PadExportsTests
         Assert.Equal(unchecked((int)0x80920002), PadExports.PadGetHandle(_ctx));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void GetExtControllerInformation_FillsTheBaseInformationAndZeroesTheExtensionTail()
     {
         const ulong informationAddress = Base + 0x100;
@@ -553,7 +553,7 @@ public sealed class PadExportsTests
         Assert.All(information[0x2C..], value => Assert.Equal(0xEE, value));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void NullOutputsReturnPadInvalidArgument()
     {
         _ctx[CpuRegister.Rdi] = 1;
@@ -578,7 +578,7 @@ public sealed class PadExportsTests
         Assert.Equal(InvalidArgument, PadExports.PadReadExt(_ctx));
     }
 
-    [NativeX64Theory]
+    [Theory]
     [InlineData(0x04, 0u, 0u)]
     [InlineData(0x01, 7u, 0u)]
     [InlineData(0x02, 0u, 7u)]
@@ -596,7 +596,7 @@ public sealed class PadExportsTests
         Assert.Equal(InvalidArgument, PadExports.PadSetTriggerEffect(_ctx));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void SetVibrationMode_RequiresInit()
     {
         var context = new CpuContext(new FakeCpuMemory(Base, 0x1000), Generation.Gen5);
@@ -605,7 +605,7 @@ public sealed class PadExportsTests
         Assert.Equal(NotInitialized, PadExports.PadSetVibrationMode(context));
     }
 
-    [NativeX64Theory]
+    [Theory]
     [InlineData(0, InvalidArgument)]
     [InlineData(1, 0)]
     [InlineData(2, 0)]
@@ -619,7 +619,7 @@ public sealed class PadExportsTests
         Assert.Equal(expected, PadExports.PadSetVibrationMode(_ctx));
     }
 
-    [NativeX64Theory]
+    [Theory]
     [InlineData(1, 0)]
     [InlineData(0, InvalidHandle)]
     [InlineData(2, InvalidHandle)]
@@ -632,7 +632,7 @@ public sealed class PadExportsTests
         Assert.Equal(expected, PadExports.PadSetLightBarBaseBrightness(_ctx));
     }
 
-    [NativeX64Fact]
+    [Fact]
     public void ProcessWideSwitches_AreAccepted()
     {
         _ctx[CpuRegister.Rdi] = 1;
@@ -648,7 +648,7 @@ public sealed class PadExportsTests
     // changed timestamp as a new sample, so a timestamp taken from the clock on
     // every call splits one button press across tens of thousands of "samples"
     // and the press is gone before the frame that would act on it.
-    [NativeX64Fact]
+    [Fact]
     public void ReadState_RepeatsOneSamplesTimestampUntilTheSampleChanges()
     {
         const int handle = 1;

@@ -120,8 +120,7 @@ public sealed class MacGameControllerInputTests
         Assert.Equal(HostGamepadType.DualSense, state.Type);
     }
 
-    // Reads through HostPlatform.Current, which the macOS host creates only in an x64 process (MacOSHost.Create).
-    [NativeX64Fact]
+    [Fact]
     public void ATouchPadHalfBindingPressesTheTouchPadOnThatHalf()
     {
         var pad = _source.Connect("Gamepad", HostGamepadType.Generic);

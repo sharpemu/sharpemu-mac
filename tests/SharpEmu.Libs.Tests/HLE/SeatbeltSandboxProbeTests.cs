@@ -10,7 +10,7 @@ using Xunit.Abstractions;
 
 namespace SharpEmu.Libs.Tests.HLE;
 
-/// <summary>Needs macOS, the built CLI (osx-x64, under Rosetta) and GPU host (osx-arm64), and an unsandboxed test host.</summary>
+/// <summary>Needs macOS, the built CLI and GPU host, and an unsandboxed test host.</summary>
 public sealed class SeatbeltProbeFactAttribute : FactAttribute
 {
     public SeatbeltProbeFactAttribute()
@@ -25,14 +25,14 @@ public sealed class SeatbeltProbeFactAttribute : FactAttribute
         }
         else if (SeatbeltProbes.Cli is null || SeatbeltProbes.GpuHost is null)
         {
-            Skip = $"The osx-x64 CLI or the osx-arm64 GPU host is not built next to {AppContext.BaseDirectory}.";
+            Skip = $"The CLI or the GPU host is not built next to {AppContext.BaseDirectory}.";
         }
     }
 }
 
 internal static class SeatbeltProbes
 {
-    public static string? Cli { get; } = Find(Path.Combine("osx-x64", "SharpEmu"));
+    public static string? Cli { get; } = Find(Path.Combine("osx-arm64", "SharpEmu"));
 
     public static string? GpuHost { get; } = Find(Path.Combine("osx-arm64", "SharpEmu.GpuHost"));
 
@@ -85,7 +85,7 @@ public sealed class SeatbeltSandboxProbeTests : IDisposable
     }
 
     [SeatbeltProbeFact]
-    public void TheGuestProcessReachesOnlyItsPlanAndKeepsRosettaTheFaultBridgeAndTheSplitRegion()
+    public void TheGuestProcessReachesOnlyItsPlanAndKeepsManagedFaultsAndItsSharedMemory()
     {
         AssertControls();
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -100,7 +100,7 @@ public sealed class SeatbeltSandboxProbeTests : IDisposable
         foreach (var allowed in new[]
         {
             "sandboxed", "read.game", "read.emulator", "read.runtime", "load.assembly", "load.native", "write.savedata",
-            "write.gamelogs.own", "write.temp", "write.logs", "jit.x64", "fault.bridge", "fault.managed",
+            "write.gamelogs.own", "write.temp", "write.logs", "fault.managed",
             "shm.existing", "accesslog",
         })
         {
@@ -264,7 +264,7 @@ public sealed class SeatbeltSandboxProbeTests : IDisposable
 
     private (int ExitCode, string Output, string Errors) RunProbe(string executable, string[] arguments)
     {
-        // Fork-free (SpawnedProcess): this test host may be x64 under Rosetta. stdout and stderr come back
+        // stdout and stderr come back
         // together, so both parts of the tuple hold all of it.
         var result = Cpu.SpawnedProcess.Run(executable, arguments, TimeSpan.FromSeconds(120), new Dictionary<string, string?>
         {

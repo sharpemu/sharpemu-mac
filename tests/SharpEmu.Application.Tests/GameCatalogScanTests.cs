@@ -117,14 +117,14 @@ public sealed class GameCatalogScanTests : IDisposable
     public void ManualDownloadPagesNameTheReleaseOrNightlyTag()
     {
         var release = new Updater.UpdateEntry(BuildChannel.Release, "v1.0", new string('a', 40), DateTimeOffset.UnixEpoch,
-            new Updater.UpdateInfo(new string('a', 40), "sharpemu-1.0-osx-x64.tar.gz", "https://example.invalid/a", 1, "", "v1.0"));
+            new Updater.UpdateInfo(new string('a', 40), "sharpemu-1.0-osx-arm64.tar.gz", "https://example.invalid/a", 1, "", "v1.0"));
         var nightly = release with
         {
             Channel = BuildChannel.Nightly,
-            Asset = release.Asset with { TagName = "osx-x64-aaaaaaa" },
+            Asset = release.Asset with { TagName = "osx-arm64-aaaaaaa" },
         };
 
         Assert.Equal($"{ProjectLinks.RepositoryUrl}/releases/tag/v1.0", Updater.DownloadPageUrl(release));
-        Assert.Equal("https://github.com/sharpemu/sharpemu-nightly/releases/tag/osx-x64-aaaaaaa", Updater.DownloadPageUrl(nightly));
+        Assert.Equal("https://github.com/sharpemu/sharpemu-nightly/releases/tag/osx-arm64-aaaaaaa", Updater.DownloadPageUrl(nightly));
     }
 }

@@ -10,12 +10,8 @@ using Xunit;
 namespace SharpEmu.Libs.Tests.Cpu;
 
 /// <summary>
-/// The stall watchdog reads the live registers of the thread executing guest code by suspending
-/// it, or by having it copy them in a signal handler. Guest code runs natively, so the managed CpuContext still holds whatever execution was
-/// entered with — reporting its RIP names the entry point rather than where the guest is stuck.
-///
-/// Suspending the thread it is diagnosing is the risk in that: a capture that fails to resume
-/// would freeze the emulator at exactly the moment someone is trying to find out why it stopped.
+/// The stall watchdog reads the live registers of the thread executing guest code. The managed CpuContext still holds
+/// whatever execution was entered with — reporting its RIP names the entry point rather than where the guest is stuck.
 /// </summary>
 public sealed class HostThreadContextCaptureTests
 {
@@ -24,61 +20,10 @@ public sealed class HostThreadContextCaptureTests
         BindingFlags.Static | BindingFlags.NonPublic)!;
 
     /// <summary>
-    /// A running thread must keep running afterwards. This is the property that keeps the
-    /// watchdog from deadlocking the process it reports on.
+    /// The watchdog's own thread runs no guest code, and where a capture suspends a thread it would never return. It has to
+    /// decline.
     /// </summary>
-    [NativeX64Fact]
-    public void LeavesTheCapturedThreadRunning()
-    {
-        var progress = 0L;
-        var stop = false;
-        var started = new ManualResetEventSlim();
-        var threadId = 0;
-
-        var worker = new Thread(() =>
-        {
-            threadId = GetCurrentThreadId();
-            started.Set();
-            while (!Volatile.Read(ref stop))
-            {
-                Interlocked.Increment(ref progress);
-                GcSafePoint.Poll();
-            }
-        })
-        { IsBackground = true };
-
-        worker.Start();
-        try
-        {
-            Assert.True(started.Wait(TimeSpan.FromSeconds(10)));
-
-            Assert.True(TryCapture(threadId, out var rip, out var rsp));
-            Assert.NotEqual(0UL, rip);
-            Assert.NotEqual(0UL, rsp);
-
-            var afterCapture = Interlocked.Read(ref progress);
-            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
-            while (Interlocked.Read(ref progress) == afterCapture && DateTime.UtcNow < deadline)
-            {
-                Thread.Sleep(1);
-            }
-
-            Assert.True(
-                Interlocked.Read(ref progress) > afterCapture,
-                "the captured thread made no progress afterwards - it was left suspended");
-        }
-        finally
-        {
-            Volatile.Write(ref stop, true);
-            worker.Join(TimeSpan.FromSeconds(10));
-        }
-    }
-
-    /// <summary>
-    /// Capturing the calling thread would suspend the watchdog itself, which never returns. It
-    /// has to decline instead.
-    /// </summary>
-    [NativeX64Fact]
+    [Fact]
     public void DeclinesToCaptureTheCallingThread()
     {
         Assert.False(TryCapture(GetCurrentThreadId(), out _, out _));

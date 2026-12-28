@@ -12,8 +12,7 @@ namespace SharpEmu.Libs.Tests.Cpu;
 // The product's fork-free child start (HostChildProcess), as its callers use it: the GNM load-exec supervisor
 // (a child in this process group that shares stdio, killed with its children, waited for without a deadline),
 // the sandbox self-test and probe (a refused start is a Win32Exception), and codesign (Run with a deadline).
-// The update helper's tools (stdout and stderr apart, a working directory) and the forced-GC stress, which runs
-// in a watchdog-guarded child process (RosettaSafeFlushTests), are covered elsewhere.
+// The update helper's tools (stdout and stderr apart, a working directory) are covered elsewhere.
 public sealed class HostChildProcessTests
 {
     [Fact]

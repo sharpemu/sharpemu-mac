@@ -1,7 +1,6 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Runtime.InteropServices;
 using SharpEmu.Core.Diagnostics;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.VideoOut.Overlay;
@@ -12,9 +11,6 @@ namespace SharpEmu.Libs.Tests.Cpu;
 public sealed class GuestThreadCpuCensusTests
 {
     private const long Second = 1_000_000_000;
-
-    // An arm64 test process has no host platform: guest code runs in x64 processes.
-    private static bool HasHostPlatform => RuntimeInformation.ProcessArchitecture == Architecture.X64;
 
     private readonly List<uint> _captured = [];
 
@@ -100,7 +96,7 @@ public sealed class GuestThreadCpuCensusTests
     [Fact]
     public void MacOSRefusesToReadAThreadsRegisters()
     {
-        if (!OperatingSystem.IsMacOS() || !HasHostPlatform) return;
+        if (!OperatingSystem.IsMacOS()) return;
         using var done = new ManualResetEventSlim();
         using var started = new ManualResetEventSlim();
         var id = 0u;
@@ -122,7 +118,6 @@ public sealed class GuestThreadCpuCensusTests
     [Fact]
     public void TheHostsCpuTimesBelongToTheRecordedThreadIds()
     {
-        if (!HasHostPlatform) return;
         var sampler = OverlayThreadSampler.CreateForCurrentProcess();
         Assert.NotNull(sampler);
         var self = HostPlatform.Current.Threading.CurrentThreadId;

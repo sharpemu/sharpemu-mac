@@ -105,8 +105,8 @@ public sealed unsafe class RunningThreadCaptureTests : IDisposable
         }
     }
 
-    [NativeX64Fact]
-    public void AThreadThatSleepsAnswersAndOneThatEndedDoesNot()
+    [GuestExecutionFact]
+    public void AThreadThatEndedDoesNotAnswer()
     {
         var threadId = 0;
         using var leave = new ManualResetEventSlim();
@@ -115,13 +115,6 @@ public sealed unsafe class RunningThreadCaptureTests : IDisposable
         using var handle = DirectExecutionBackend.OpenThreadForContext((uint)threadId);
         Assert.NotNull(handle);
         Assert.Equal((uint)threadId, DirectExecutionPlatform.Current.GetThreadId(handle.DangerousGetHandle()));
-        Thread.Sleep(50);
-        for (var capture = 0; capture < 20; capture++)
-        {
-            Assert.True(SpinWait.SpinUntil(() => DirectExecutionBackend.TryCaptureGuestState(handle, new GuestMachineState()), 5000));
-        }
-
-        Assert.False(worker.Join(50), "a capture ended the thread's wait");
         leave.Set();
         worker.Join();
         Assert.True(SpinWait.SpinUntil(() => !DirectExecutionBackend.TryReadThreadCycles(handle, out _), 5000));
@@ -130,20 +123,6 @@ public sealed unsafe class RunningThreadCaptureTests : IDisposable
 
         // The request that found nobody is over.
         ACaptureIsTheStateBetweenTwoInstructions();
-    }
-
-    // The answer of a thread that lost its core while it copied comes after the request was given up.
-    [NativeX64Fact]
-    public void AnAnswerThatComesTooLateDoesNotEndTheCaptures()
-    {
-        if (!OperatingSystem.IsMacOS()) return;
-        const int copied = 3;
-        AThreadThatSleepsAnswersAndOneThatEndedDoesNot();
-        var capture = DirectExecutionPlatform.Current.GetType().Assembly
-            .GetType("SharpEmu.Cpu.DirectExecution.MacOS.X64.MacOSThreadCapture", throwOnError: true)!;
-        var request = capture.GetField("_request", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
-        Volatile.Write(ref *(int*)Pointer.Unbox(request), copied);
-        AThreadThatSleepsAnswersAndOneThatEndedDoesNot();
     }
 
     [GuestExecutionFact]

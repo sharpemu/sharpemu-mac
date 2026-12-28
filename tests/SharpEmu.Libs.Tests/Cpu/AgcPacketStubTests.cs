@@ -58,7 +58,7 @@ public sealed unsafe class AgcPacketStubTests
     [MemberData(nameof(Nids))]
     public void TheStubWritesWhatTheExportWritesAndDeclinesWhereTheExportWouldCallBack(string nid)
     {
-        if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!OperatingSystem.IsMacOS() || !GuestExecution.IsAvailable)
         {
             return;
         }
@@ -161,7 +161,7 @@ public sealed unsafe class AgcPacketStubTests
     [MemberData(nameof(VariableNids))]
     public void TheVariableLengthStubWritesWhatTheExportWritesAndLeavesTheBufferAloneWhenItDeclines(string nid)
     {
-        if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!OperatingSystem.IsMacOS() || !GuestExecution.IsAvailable)
         {
             return;
         }
@@ -364,7 +364,7 @@ public sealed unsafe class AgcPacketStubTests
     [Fact]
     public void TheRangeStubWritesEveryRegisterOffsetAsTheExportDoes()
     {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!GuestExecution.IsAvailable)
         {
             return;
         }
@@ -418,7 +418,7 @@ public sealed unsafe class AgcPacketStubTests
     [Fact]
     public void TheRangeStubLeavesASourceOutsideTheUserRangeToTheExport()
     {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!GuestExecution.IsAvailable)
         {
             return;
         }
@@ -483,7 +483,7 @@ public sealed unsafe class AgcPacketStubTests
     [MemberData(nameof(PatchNids))]
     public void ThePatchStubPatchesWhatTheExportPatchesAndDeclinesEverythingElse(string nid)
     {
-        if (OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (OperatingSystem.IsWindows() || !GuestExecution.IsAvailable)
         {
             return;
         }
@@ -626,7 +626,7 @@ public sealed unsafe class AgcPacketStubTests
     [Fact]
     public void ThePayloadAddressStubAnswersWhatTheExportAnswersAndDeclinesEverythingElse()
     {
-        if (OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (OperatingSystem.IsWindows() || !GuestExecution.IsAvailable)
         {
             return;
         }
@@ -800,7 +800,7 @@ public sealed unsafe class AgcPacketStubTests
     [Fact]
     public void TheIndirectDrawStubsEncodeTheExportsRegisterLocations()
     {
-        if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!OperatingSystem.IsMacOS() || !GuestExecution.IsAvailable)
         {
             return;
         }
@@ -1026,12 +1026,12 @@ public sealed unsafe class AgcPacketStubTests
         }
     }
 
-    // On an x64 Mac the stubs run: each cursor-advancing stub leaves (buffer, this thread's TLS slot value) in the
+    // On a Mac the stubs run: each cursor-advancing stub leaves (buffer, this thread's TLS slot value) in the
     // buffer's table slot, the slot AgcExports reads for a marker.
     [Fact]
     public void ACursorAdvancingStubRecordsItsBufferAndTheCallingThreadInTheWriterTable()
     {
-        if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!OperatingSystem.IsMacOS() || !GuestExecution.IsAvailable)
         {
             return;
         }
@@ -1172,7 +1172,7 @@ public sealed unsafe class AgcPacketStubTests
         private const int StubOffset = 0x200;
         private const int AdapterOffset = 0x600;
         private readonly byte* _page;
-        private readonly delegate* unmanaged<ulong, ulong, ulong, ulong, ulong, ulong> _entry;
+        private readonly EmittedCodeCaller _caller = new();
 
         public StubHarness(AgcPacketStubSpec spec)
             : this(spec, null)
@@ -1211,7 +1211,6 @@ public sealed unsafe class AgcPacketStubTests
             Place(Capture.EmitAdapter((ulong)(_page + StubOffset)), AdapterOffset, 4096);
             Assert.True(HostMemory.Protect(_page, 4096, HostMemory.PAGE_EXECUTE_READ, out _));
             HostMemory.FlushInstructionCache(_page, 4096);
-            _entry = (delegate* unmanaged<ulong, ulong, ulong, ulong, ulong, ulong>)(_page + AdapterOffset);
         }
 
         /// <summary>The registers the stub handed its fallback, and the callee-saved ones it returned with.</summary>
@@ -1220,11 +1219,12 @@ public sealed unsafe class AgcPacketStubTests
         public ulong Call(ulong buffer, ulong rsi, ulong rdx, ulong rcx, ulong r8)
         {
             Capture.Reset();
-            return _entry(buffer, rsi, rdx, rcx, r8);
+            return _caller.Call((nint)(_page + AdapterOffset), buffer, rsi, rdx, rcx, r8);
         }
 
         public void Dispose()
         {
+            _caller.Dispose();
             HostMemory.Free(_page, 0, HostMemory.MEM_RELEASE);
             Capture.Dispose();
         }

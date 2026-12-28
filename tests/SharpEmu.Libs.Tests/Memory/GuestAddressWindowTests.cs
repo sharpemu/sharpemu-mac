@@ -108,9 +108,9 @@ public sealed unsafe class GuestAddressWindowTests : IDisposable
         Assert.True(views.SplitHole(outside, size));
         Assert.True(views.TryMapView(backing!, outside, 0, size, HostPageProtection.ReadWrite, out _));
 
-        // In the window, and across its end: both name the same backing bytes as the view outside. What is above the
-        // end is free in the emulator's own process, an x64 one; in an arm64 one anything may be there.
-        ulong[] addresses = RuntimeInformation.ProcessArchitecture == Architecture.X64 ? [0x22_0000_0000UL, End - size / 2] : [0x22_0000_0000UL];
+        // In the window it names the same backing bytes as the view outside. (Not across the window's end: anything of
+        // this process may lie above it.)
+        ulong[] addresses = [0x22_0000_0000UL];
         foreach (var address in addresses)
         {
             Assert.Equal(address, views.ReserveHole(address, size));

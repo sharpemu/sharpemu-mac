@@ -17,8 +17,8 @@ public sealed class EmulatorLocatorTests : IDisposable
     [Fact]
     public void TheFolderFoundOnceIsKeptWithoutLookingAgain()
     {
-        var guiDirectory = Directory.CreateDirectory(Path.Combine(_root.FullName, "bin", "osx-arm64")).FullName;
-        var emulatorDirectory = Directory.CreateDirectory(Path.Combine(_root.FullName, "bin", "osx-x64")).FullName;
+        var guiDirectory = Directory.CreateDirectory(Path.Combine(_root.FullName, "bin")).FullName;
+        var emulatorDirectory = Directory.CreateDirectory(Path.Combine(_root.FullName, "bin", "win-x64")).FullName;
         var executable = Path.Combine(emulatorDirectory, EmulatorLocator.ExecutableName);
         File.WriteAllBytes(executable, [0]);
 
@@ -44,8 +44,8 @@ public sealed class EmulatorLocatorTests : IDisposable
     [Fact]
     public void AFolderWithoutTheEmulatorIsAskedAgainUntilItAppears()
     {
-        var guiDirectory = Directory.CreateDirectory(Path.Combine(_root.FullName, "bin", "osx-arm64")).FullName;
-        var emulatorDirectory = Directory.CreateDirectory(Path.Combine(_root.FullName, "bin", "osx-x64")).FullName;
+        var guiDirectory = Directory.CreateDirectory(Path.Combine(_root.FullName, "bin")).FullName;
+        var emulatorDirectory = Directory.CreateDirectory(Path.Combine(_root.FullName, "bin", "win-x64")).FullName;
 
         Assert.Equal(guiDirectory, EmulatorLocator.DirectoryFor(guiDirectory));
 

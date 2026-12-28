@@ -92,7 +92,7 @@ public sealed class LoaderScanHarnessTests
             (finished && redZone
                 ? $"pass=redzone functions={redZoneResult.Functions} red_zone={redZoneResult.RedZoneFunctions} candidates={redZoneResult.CandidateSites} " +
                   $"unrelocatable={redZoneResult.UnrelocatableSites} indirect_branch={redZoneResult.IndirectBranchRefusals} " +
-                  $"vector_stores={redZoneResult.VectorStoreCount} jump_table_budget={redZoneResult.JumpTableBudgetRefusals}"
+                  $"jump_table_budget={redZoneResult.JumpTableBudgetRefusals}"
                 : "") +
             (finished && !redZone
                 ? $"jump_table_budget={result.JumpTableBudgetRefusals} functions={result.Functions} pause_sites={result.PauseSites} sites={sites} unrelocatable={result.UnrelocatableSites} non_loop={result.NonLoopSites}"
