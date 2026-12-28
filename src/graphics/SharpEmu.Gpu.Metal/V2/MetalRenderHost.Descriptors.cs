@@ -1927,6 +1927,12 @@ internal sealed partial class MetalRenderHost
 
         NoteUnboundedGuestMemoryWrite();
         _deviceAddressWrites++;
+        // Asked by the hash: every one of these dispatches built the key and the whole message, which is one string by now.
+        if (!_unboundedStoresReported.Add(stage.Program.Hash))
+        {
+            return;
+        }
+
         MetalV2Diagnostics.WarnOnce(
             $"device-address-unbounded-{stage.Program.Hash:X16}",
             $"A shader stores through the device-address page table with no evaluated range, so every " +
@@ -1936,6 +1942,8 @@ internal sealed partial class MetalRenderHost
                 $"h{range.Handle} {(range.Planned ? "planned" : "unplanned")} {(range.Written ? "written" : "read")} " +
                 $"0x{range.Base:X}+0x{range.Size:X}")) + "].");
     }
+
+    private readonly HashSet<ulong> _unboundedStoresReported = new();
 
     // SHARPEMU_TRACE_BUFFER_USER=<hex>: each program that binds a buffer or device range over that address,
     // once per program and binding, for naming the shader behind a GPU-written table the CPU reads back.
