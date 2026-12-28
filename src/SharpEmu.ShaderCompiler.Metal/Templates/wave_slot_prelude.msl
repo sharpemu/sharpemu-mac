@@ -1,0 +1,55 @@
+// What one half of a bridged 64-lane wave hands the other where the waves of a group meet in pairs
+// (Gen5MslTranslator.WaveExchange.cs). Metal orders relaxed accesses to one word only: on Apple GPUs a count made after a
+// store, by atomics or not, fenced or not, is seen before it now and then. So no word here vouches for another. A value
+// travels as two words, each 16 bits of it, a flag and the exchange's number, and the other half takes them once both
+// carry the number it is at. A slot is either right or not taken.
+//
+// A half stores exchange k+2 into the words of exchange k only after it took the partner's k+1, which the partner stores
+// only after it took k, so a word never skips a number the partner still needs. One that did (the partner gave up on
+// this half) is reported like a wait that ran out, never passed on silently.
+template <typename Slots>
+static inline void sharpemu_wave_publish(Slots slots, uint lane, thread uint& exchange, uint value, bool flag)
+{
+    exchange += 1u;
+    if (simd_is_first())
+    {
+        const uint tag = (exchange << 17u) | (flag ? 0x10000u : 0u);
+        const uint own = (lane >> 5u) * 2u;
+        atomic_store_explicit(&slots[own], tag | (value & 0xFFFFu), memory_order_relaxed);
+        atomic_store_explicit(&slots[own + 1u], tag | (value >> 16u), memory_order_relaxed);
+    }
+}
+
+// The partner's value and flag. One lane's loads decide for the whole half, so its lanes leave the wait together and none
+// of them goes on before the words were read. Between polls it reads a device word, which lets the partner be scheduled.
+template <typename Slots>
+static inline uint2 sharpemu_wave_take(Slots slots, uint lane, uint exchange, device atomic_uint* report)
+{
+    const uint other = ((lane >> 5u) ^ 1u) * 2u;
+    uint2 words;
+    for (uint polls = 0u;;)
+    {
+        words = simd_broadcast_first(uint2(
+            atomic_load_explicit(&slots[other], memory_order_relaxed),
+            atomic_load_explicit(&slots[other + 1u], memory_order_relaxed)));
+        const uint2 ahead = ((words >> 17u) - exchange) & 0x7FFFu;
+        if (all(ahead == 0u))
+        {
+            break;
+        }
+
+        if (any(ahead != 0u && ahead < 0x4000u) || ++polls == {{poll_limit}}u)
+        {
+            sharpemu_note_step_cap(report);
+            break;
+        }
+
+        if (report != nullptr)
+        {
+            (void)atomic_load_explicit(report, memory_order_relaxed);
+        }
+    }
+
+    return uint2((words.x & 0xFFFFu) | (words.y << 16u), (words.x >> 16u) & 1u);
+}
+

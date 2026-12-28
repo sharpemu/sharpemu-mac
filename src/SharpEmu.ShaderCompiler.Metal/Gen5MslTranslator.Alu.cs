@@ -1954,6 +1954,20 @@ public static partial class Gen5MslTranslator
             var ballot = Temp("uint", "sharpemu_ballot(exec)");
             // The ballot only has lanes that are running, so the shuffle reads one.
             var halfFirst = Temp("uint", ShuffleLane(value, $"({ballot} == 0u ? 0u : (uint)ctz({ballot}))"));
+            if (UsesNumberedWaveSlots)
+            {
+                // A half's value and whether it has an active lane at all travel together.
+                Line($"sharpemu_wave_mine = {halfFirst};");
+                foreach (var statement in NumberedWaveSwap($"{ballot} != 0u"))
+                {
+                    Line(statement);
+                }
+
+                // The low half's value unless only the high half has an active lane.
+                var own = Temp("bool", $"sharpemu_lane < 32u ? ({ballot} != 0u || sharpemu_wave_other.y == 0u) : ({ballot} != 0u && sharpemu_wave_other.y == 0u)");
+                return Temp("uint", $"{own} ? sharpemu_wave_mine : sharpemu_wave_other.x");
+            }
+
             Line($"{WaveHalfBallotSlot} = {ballot};");
             Line($"{WaveHalfValueSlot} = {halfFirst};");
             Line(WaveExchangeBarrier);
@@ -2007,6 +2021,12 @@ public static partial class Gen5MslTranslator
             var laneA = Temp("uint", $"({RawSource(first, 1)}) & 63u");
             var valueB = RawSource(second, 0);
             var laneB = Temp("uint", $"({RawSource(second, 1)}) & 63u");
+            if (UsesNumberedWaveSlots)
+            {
+                EmitNumberedWave64ReadLanes(first, second, valueA, laneA, valueB, laneB);
+                return;
+            }
+
             Line(WaveSetFlip);
             Line($"if (sharpemu_lane == {laneA}) {{ {WaveSlot(2)} = {valueA}; }}");
             Line($"if (sharpemu_lane == {laneB}) {{ {WaveSlot(3)} = {valueB}; }}");
@@ -2014,6 +2034,43 @@ public static partial class Gen5MslTranslator
             StoreScalar(first.Destinations[0].Value, Temp("uint", WaveSlot(2)));
             StoreScalar(second.Destinations[0].Value, Temp("uint", WaveSlot(3)));
         }
+
+        /// <summary>The same through numbered slots, which carry one value a half: one exchange when the lanes lie in different
+        /// halves, as lanes 31 and 63 do, else one for each.</summary>
+        private void EmitNumberedWave64ReadLanes(
+            Gen5ShaderInstruction first, Gen5ShaderInstruction second, string valueA, string laneA, string valueB, string laneB)
+        {
+            if (ConstantLaneHalf(first) is not { } halfA || ConstantLaneHalf(second) is not { } halfB || halfA == halfB)
+            {
+                var a = EmitWave64BroadcastFromLane(valueA, laneA);
+                var b = EmitWave64BroadcastFromLane(valueB, laneB);
+                StoreScalar(first.Destinations[0].Value, a);
+                StoreScalar(second.Destinations[0].Value, b);
+                return;
+            }
+
+            Line(WaveSetFlip);
+            Line("sharpemu_wave_mine = 0u;");
+            Line($"if (sharpemu_lane == {laneA}) {{ sharpemu_wave_mine = {valueA}; }}");
+            Line($"if (sharpemu_lane == {laneB}) {{ sharpemu_wave_mine = {valueB}; }}");
+            Line("sharpemu_wave_mine = simd_or(sharpemu_wave_mine);");
+            foreach (var statement in NumberedWaveSwap())
+            {
+                Line(statement);
+            }
+
+            StoreScalar(first.Destinations[0].Value, Temp("uint", NumberedWaveValue(halfA)));
+            StoreScalar(second.Destinations[0].Value, Temp("uint", NumberedWaveValue(halfB)));
+        }
+
+        /// <summary>The half of the lane a V_READLANE names with an inline integer or a literal; null for any other
+        /// constant.</summary>
+        private static uint? ConstantLaneHalf(Gen5ShaderInstruction instruction) => instruction.Sources[1] switch
+        {
+            { Kind: Gen5OperandKind.EncodedConstant, Value: >= 128 and <= 191 } lane => (lane.Value - 128) >> 5,
+            { Kind: Gen5OperandKind.LiteralConstant } lane => (lane.Value & 63u) >> 5,
+            _ => null,
+        };
 
         /// <summary>Stores the wave ballot of <paramref name="condition"/> into the
         /// mask register pair (low, low+1). Wave32 fills the low dword and clears
@@ -2067,10 +2124,10 @@ public static partial class Gen5MslTranslator
                 Line(statement);
             }
 
-            Line($"s[{loRegister}] = {WaveSlot(0)};");
+            Line($"s[{loRegister}] = {WaveBallotHalf(0)};");
             if (hiRegister < ScalarRegisterFileCount)
             {
-                Line($"s[{hiRegister}] = {WaveSlot(1)};");
+                Line($"s[{hiRegister}] = {WaveBallotHalf(1)};");
             }
         }
 

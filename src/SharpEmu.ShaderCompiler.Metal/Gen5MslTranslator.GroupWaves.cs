@@ -246,7 +246,8 @@ public static partial class Gen5MslTranslator
             {
                 if (uniform[block])
                 {
-                    _blockText[block] = original[block].Replace(Wave64Barrier, GroupWaveBarrier, StringComparison.Ordinal);
+                    _blockText[block] = original[block].Replace(Wave64Barrier, GroupWaveBarrier, StringComparison.Ordinal)
+                        .Replace(NumberedWaveMeeting, GroupWaveBarrier, StringComparison.Ordinal);
                     expected += CountOccurrences(_blockText[block], GroupWaveBarrier);
                 }
             }

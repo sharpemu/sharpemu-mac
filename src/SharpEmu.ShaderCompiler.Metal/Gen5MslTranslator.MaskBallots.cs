@@ -643,11 +643,11 @@ public static partial class Gen5MslTranslator
                 text.AppendLine($"{pad}{statement}");
             }
 
-            text.Append($"{pad}s[{loRegister}] = {WaveSlot(0)};");
+            text.Append($"{pad}s[{loRegister}] = {WaveBallotHalf(0)};");
             if (loRegister + 1 < ScalarRegisterFileCount)
             {
                 text.AppendLine();
-                text.Append($"{pad}s[{loRegister + 1}] = {WaveSlot(1)};");
+                text.Append($"{pad}s[{loRegister + 1}] = {WaveBallotHalf(1)};");
             }
 
             return text.ToString();

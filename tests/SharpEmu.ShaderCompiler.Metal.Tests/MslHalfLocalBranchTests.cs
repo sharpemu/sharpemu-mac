@@ -135,7 +135,8 @@ public sealed class MslHalfLocalBranchTests
         Assert.DoesNotContain(HalfLocalTest, before.Source);
         // A block every wave runs takes the group's barrier (Gen5MslTranslator.GroupWaves.cs), any other the pair's.
         static int Exchanges(Gen5MslShader shader) =>
-            Count(shader.Source, "threadgroup_barrier(") + Count(shader.Source, "uint sharpemu_pair_spins");
+            Count(shader.Source, "threadgroup_barrier(") + Count(shader.Source, "uint sharpemu_pair_spins") +
+                Count(shader.Source, "/* the halves meet at their slots */");
         Assert.True(Exchanges(half) < Exchanges(before),
             $"{Exchanges(half)} exchanges with half-local branches, {Exchanges(before)} before");
         Assert.DoesNotContain(HalfLocalTest, Build(new Gen5MslCodegenOptions { HalfLocalExecBranches = false }).Source);

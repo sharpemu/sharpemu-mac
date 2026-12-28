@@ -728,6 +728,10 @@ public static partial class Gen5MslTranslator
                     source.AppendLine(
                         $"        atomic_store_explicit(&sharpemu_wave_pair[{wave}], 0u, memory_order_relaxed);");
                 }
+
+                source.AppendLine(
+                    $"        for (uint sharpemu_slot = 0u; sharpemu_slot < {WaveScratchDwords * mesh.WavesPerThreadgroup}u; sharpemu_slot++) " +
+                    $"{{ atomic_store_explicit((threadgroup atomic_uint*)&{WaveScratchName}[sharpemu_slot], 0u, memory_order_relaxed); }}");
             }
 
             if (UsesDeviceLds)

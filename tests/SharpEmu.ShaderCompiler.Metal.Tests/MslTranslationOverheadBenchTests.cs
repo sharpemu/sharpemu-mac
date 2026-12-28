@@ -200,7 +200,8 @@ public sealed class MslTranslationOverheadBenchTests(ITestOutputHelper output)
         }
 
         static int Exchanges(Gen5MslShader shader) =>
-            shader.Source.Split("threadgroup_barrier(").Length + shader.Source.Split("uint sharpemu_pair_spins").Length - 2;
+            shader.Source.Split("threadgroup_barrier(").Length + shader.Source.Split("uint sharpemu_pair_spins").Length +
+                shader.Source.Split("/* the halves meet at their slots */").Length - 3;
         var (old, now) = (times[0].Order().ElementAt(3), times[1].Order().ElementAt(3));
         output.WriteLine(FormattableString.Invariant(
             $"{name}: before {old:F3} ms (min {times[0].Min():F3}), now {now:F3} ms (min {times[1].Min():F3}), {100 * (now / old - 1):F1} %, exchanges {Exchanges(shaders[0])} and {Exchanges(shaders[1])}"));
