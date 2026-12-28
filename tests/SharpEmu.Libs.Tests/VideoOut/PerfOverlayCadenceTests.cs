@@ -15,24 +15,6 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 public sealed class PerfOverlayCadenceTests
 {
     [Fact]
-    public void MetalGuestCadenceExcludesHostRedrawsAndUnpresentedGuestSubmissions()
-    {
-        using var state = new OverlayState();
-        PerfOverlay.UsePresentedGuestFrameTiming();
-        for (var index = 0; index < 120; index++)
-        {
-            PerfOverlay.RecordPresent();
-            PerfOverlay.RecordSubmit();
-        }
-        Assert.Equal(0, ReadPublishedFps());
-
-        // One guest frame over this window and the empty one before it.
-        PerfOverlay.RecordGuestPresent();
-        for (var index = 0; index < 120; index++) PerfOverlay.RecordPresent();
-        Assert.InRange(ReadPublishedFps(), .45, .55);
-    }
-
-    [Fact]
     public void SlowGuestCadenceDoesNotReadZeroBetweenFrames()
     {
         using var state = new OverlayState();
@@ -76,10 +58,9 @@ public sealed class PerfOverlayCadenceTests
             displayOptions = new HostVideoOptions { OverlayEnabled = display.Enabled,
                 OverlayCorner = display.Corner, OverlayMode = display.Mode };
             display.Configure(new HostVideoOptions { OverlayMode = PerformanceOverlayMode.TitleBar }, false);
-            foreach (var name in new[] { "_presentedInWindow", "_submittedInWindow", "_guestPresentedInWindow",
+            foreach (var name in new[] { "_presentedInWindow", "_submittedInWindow",
                          "_lastSubmitTimestamp", "_lastPresentTimestamp", "_sessionStartTimestamp" })
                 Field(name).SetValue(null, 0L);
-            Field("_trackPresentedGuestFrames").SetValue(null, false);
             Field("_fpsAverage").SetValue(null, Activator.CreateInstance(Field("_fpsAverage").FieldType));
             Field("_gpuUsage").SetValue(null, null);
         }

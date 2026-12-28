@@ -1445,7 +1445,7 @@ public sealed class KernelBackedMemoryTests
     // A batch's entries park the GPU worker as their standalone calls would: protection changes over GPU memory not
     // at all (as sceKernelMprotect), a lone unmap of GPU memory for itself only, not for the map entries after it;
     // several entries that need the worker share one park. Before, any such entry put the whole batch in one park
-    // (in the split, a park of 6-8 ms per streaming batch in Demon's Souls, of which the unmap is ~1.3 ms).
+    // (a park of 6-8 ms per streaming batch in Demon's Souls, of which the unmap is ~1.3 ms).
     [NativePageProtectionFact]
     public void BatchOfProtectionChangesOverGpuMemoryRunsWithoutTheGpuWorker()
     {

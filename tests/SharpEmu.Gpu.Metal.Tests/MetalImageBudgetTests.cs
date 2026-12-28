@@ -26,7 +26,7 @@ public sealed unsafe partial class MetalImageBudgetTests(ITestOutputHelper outpu
 {
     private const ulong MiB = 1024 * 1024;
     private const ulong GiB = 1024 * MiB;
-    private const ulong GuestBase = 0x2_0000_0000;
+    private const ulong GuestBase = 0x80_0000_0000; // in the PRT area, above the window macOS keeps
     private const uint Side = 64;
     private const ulong ImageSize = Side * Side * 4;
 

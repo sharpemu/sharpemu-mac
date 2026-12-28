@@ -58,10 +58,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
   <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'macos'">
     <ProjectReference Include="..\..\src\platforms\macos\SharpEmu.Host.MacOS\SharpEmu.Host.MacOS.csproj" />
-    <!-- Build order only: the sandbox probe tests start the CLI and the GPU host from their output folders
-         (SeatbeltSandboxProbeTests). -->
+    <!-- Build order only: the sandbox probe tests start the CLI from its output folder (SeatbeltSandboxProbeTests). -->
     <ProjectReference Include="..\..\src\SharpEmu.CLI\SharpEmu.CLI.csproj" ReferenceOutputAssembly="false" />
-    <ProjectReference Include="..\..\src\SharpEmu.GpuHost\SharpEmu.GpuHost.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
   <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'linux'">
     <ProjectReference Include="..\..\src\platforms\linux\SharpEmu.Host.Linux\SharpEmu.Host.Linux.csproj" />

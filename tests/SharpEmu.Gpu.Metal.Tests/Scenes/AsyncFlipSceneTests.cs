@@ -17,7 +17,7 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 /// a GPU flip's id is taken on the command thread and its capture is posted to the worker at the flip's place in
 /// the stream, so the parser reads on; frame boundaries are acknowledged from the worker. Every case runs the
 /// whole stack (PM4 flip packets through the interpreter, the command thread, the worker, the image cache, the
-/// flip copy) against a recorded video-out (the backend bridge, as the GPU process of the split sees video-out)
+/// flip copy) against a recorded video-out (VideoOutBackendServices.Bridge)
 /// and a flip target that reads each published frame back once the GPU finished it.
 /// </summary>
 public sealed partial class AsyncFlipSceneTests(ITestOutputHelper output) : SceneTestBase(output)
@@ -402,27 +402,16 @@ public sealed partial class AsyncFlipSceneTests(ITestOutputHelper output) : Scen
     {
         using var session = Open(asyncFlip: false);
         if (session is null) return;
-        var recorder = new StallRecorder();
-        var previous = HostCompileStall.Shared.Publisher;
-        HostCompileStall.Shared.Publisher = recorder;
-        try
-        {
-            // The scope count is the process's: a scope an earlier host left open is not this case's.
-            Assert.True(recorder.Last.Active == 0, $"a compile-stall scope was open before the case: active={recorder.Last.Active}");
-            long activeDuringCapture = -1;
-            // With the switch off the command thread waits in PrepareFlip while the worker captures.
-            session.Target.OnPublish = () => activeDuringCapture = recorder.Last.Active;
-            var pm4 = new ScenePm4();
-            Fill(pm4, session.Display, DisplayBytes, Color(0));
-            Flip(pm4, 0, 1);
-            session.Rig.Submit(pm4);
-            Assert.True(activeDuringCapture >= 1, $"active={activeDuringCapture}");
-            Assert.Equal(0, recorder.Last.Active);
-        }
-        finally
-        {
-            HostCompileStall.Shared.Publisher = previous;
-        }
+        AssertNoStallScope("before the case");
+        var openDuringCapture = false;
+        // With the switch off the command thread waits in PrepareFlip while the worker captures.
+        session.Target.OnPublish = () => openDuringCapture = HostCompileStall.Shared.WaitingFor > TimeSpan.Zero;
+        var pm4 = new ScenePm4();
+        Fill(pm4, session.Display, DisplayBytes, Color(0));
+        Flip(pm4, 0, 1);
+        session.Rig.Submit(pm4);
+        Assert.True(openDuringCapture);
+        AssertNoStallScope("after the case");
     }
 
     // A case that fails while its command thread waits for the worker (a timed-out Drain) disposes the host with the
@@ -432,32 +421,26 @@ public sealed partial class AsyncFlipSceneTests(ITestOutputHelper output) : Scen
     [Fact]
     public void AHostDisposedWhileItsCommandThreadWaitsForTheWorkerClosesTheCompileStallScope()
     {
-        var recorder = new StallRecorder();
-        var previous = HostCompileStall.Shared.Publisher;
-        HostCompileStall.Shared.Publisher = recorder;
-        try
+        using (var session = Open(asyncFlip: false))
         {
-            using (var session = Open(asyncFlip: false))
-            {
-                if (session is null) return;
-                Assert.True(recorder.Last.Active == 0, $"a compile-stall scope was open before the case: active={recorder.Last.Active}");
-                var pm4 = new ScenePm4();
-                Fill(pm4, session.Display, DisplayBytes, Color(0));
-                Flip(pm4, 0, 1);
-                session.Rig.Enqueue(pm4.ToArray());
-                // One worker pass starts the command thread and runs only the items queued when it began: the flip's
-                // waits for the worker come after it, and nothing serves them until the host is disposed.
-                session.Rig.Step();
-                Assert.True(SpinWait.SpinUntil(() => recorder.Last.Active >= 1, 10_000), "the command thread never waited for the worker");
-            }
+            if (session is null) return;
+            AssertNoStallScope("before the case");
+            var pm4 = new ScenePm4();
+            Fill(pm4, session.Display, DisplayBytes, Color(0));
+            Flip(pm4, 0, 1);
+            session.Rig.Enqueue(pm4.ToArray());
+            // One worker pass starts the command thread and runs only the items queued when it began: the flip's
+            // waits for the worker come after it, and nothing serves them until the host is disposed.
+            session.Rig.Step();
+            Assert.True(SpinWait.SpinUntil(static () => HostCompileStall.Shared.WaitingFor > TimeSpan.Zero, 10_000), "the command thread never waited for the worker");
+        }
 
-            Assert.Equal(0, recorder.Last.Active);
-        }
-        finally
-        {
-            HostCompileStall.Shared.Publisher = previous;
-        }
+        AssertNoStallScope("after the host's dispose");
     }
+
+    // The scope count is the process's: a scope an earlier host left open would show here.
+    private static void AssertNoStallScope(string when) =>
+        Assert.True(HostCompileStall.Shared.WaitingFor == TimeSpan.Zero, $"a compile-stall scope is open {when}");
 
     /// <summary>
     /// The only throughput evidence without a title: a recorded stream of frames (draws into an offscreen target,
@@ -660,17 +643,6 @@ public sealed partial class AsyncFlipSceneTests(ITestOutputHelper output) : Scen
         }
     }
 
-    private sealed class StallRecorder : IHostCompileStallChannel
-    {
-        private HostCompileStallState _last;
-
-        public HostCompileStallState Last => _last;
-
-        public void Publish(in HostCompileStallState state) => _last = state;
-
-        public HostCompileStallState Read() => _last;
-    }
-
     /// <summary>The presenter's seam: each published frame is read back once the GPU finished the copy.</summary>
     internal sealed class RecordingFlipTarget(nint device) : IMetalFlipTarget
     {
@@ -849,7 +821,7 @@ public sealed partial class AsyncFlipSceneTests(ITestOutputHelper output) : Scen
 
         public List<(ulong Id, ulong Order, int Thread)> Released { get { lock (_gate) return [.. _released]; } }
 
-        // sceAgcDcbSetFlip in the guest process: a GPU-queued flip reserved before the packet is submitted.
+        // sceAgcDcbSetFlip: a GPU-queued flip reserved before the packet is submitted.
         public ulong ReserveRecorded(int handle, int index, int mode, long argument)
         {
             lock (_gate)

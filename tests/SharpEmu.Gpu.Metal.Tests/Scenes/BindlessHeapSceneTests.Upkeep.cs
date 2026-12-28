@@ -42,39 +42,6 @@ public sealed partial class BindlessHeapSceneTests
         }
     }
 
-    // The guest writes the memory of every texture of a view between two submissions: the next dispatch reads the new
-    // texels of all of them, and their pages are watched again with one wait for the guest process instead of one each.
-    [Fact]
-    public void TexturesWrittenTogetherAreWatchedAgainWithOneWait()
-    {
-        const int textures = 8;
-        using var rig = CreateRig();
-        if (rig is null) return;
-        var heap = Build(rig, textures, textures, textures);
-        var keys = Enumerable.Range(0, Lanes).Select(lane => lane % textures).ToArray();
-        _ = Pass(rig, heap, keys);
-        AssertPass(rig, heap, keys, key => Expected(key), "held");
-        var apart = Waits(together: false, shift: 1);
-        var together = Waits(together: true, shift: 2);
-        Assert.Equal(textures - 1, apart - together);
-
-        // The waits of a pass over textures the guest has just written, each now of the colour of the one shift further.
-        int Waits(bool together, int shift)
-        {
-            rig.Host.HeapWatchTogether = together;
-            var images = (IGuestImageStore)rig.Host.ImageCache;
-            for (var texture = 0; texture < textures; texture++)
-            {
-                Assert.True(images.MarkCpuWrite(heap.Textures[texture], 4));
-                rig.Memory.Write<uint>(heap.Textures[texture], Enumerable.Repeat(Colour(texture + shift), TextureBytes / 4).ToArray());
-            }
-
-            var before = rig.ProtectionConfirmations;
-            AssertPass(rig, heap, keys, key => Expected(key + shift), $"written, together={together}");
-            return rig.ProtectionConfirmations - before;
-        }
-    }
-
     // Every texture a view names is in use by each submission that reads the view, also when the pass looks at none of them:
     // one the cache drops is kept until that submission is done.
     [Fact]

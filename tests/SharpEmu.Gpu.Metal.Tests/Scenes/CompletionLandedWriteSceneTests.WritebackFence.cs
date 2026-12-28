@@ -10,8 +10,8 @@ public sealed partial class CompletionLandedWriteSceneTests
 {
     /// <summary>
     /// The completion thread lands a WRITE_DATA while the open submission holds a writeback over the same page, and the
-    /// worker waits for that landing (a copy reads the written word). In the GPU process the landing announces its write
-    /// to the image cache; there it waited for the writeback's submission, which only the waiting worker commits, and
+    /// worker waits for that landing (a copy reads the written word). The landing may announce its write
+    /// to the image cache; it once waited for the writeback's submission, which only the waiting worker commits, and
     /// neither ever moved again. The completion thread waits for no writeback. The announced bytes here are the writeback's
     /// own, which no recorded store meets (MetalImageCache.CompletionStores.cs), so it is also reported as one that lost its
     /// order.
@@ -47,7 +47,7 @@ public sealed partial class CompletionLandedWriteSceneTests
             fenced.Wait(10_000);
             // Only once the worker waits for this landing: before that it still takes the request to commit.
             if (IsBlocked(worker, 10_000)) Volatile.Write(ref workerWaited, 1);
-            // What the GPU process's address space does around every write it makes (RemoteGuestAddressSpace.TryWrite),
+            // What an address space that reports its writes does around each of them,
             // here over the target's own bytes.
             var started = Environment.TickCount64;
             _ = images.MarkPreciseCpuWrite(target, 4);

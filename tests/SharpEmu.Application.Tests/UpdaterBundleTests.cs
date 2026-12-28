@@ -8,7 +8,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using SharpEmu.GpuRemote;
+using SharpEmu.Logging;
 using Xunit;
 
 namespace SharpEmu.Application.Tests;
@@ -576,7 +576,7 @@ public sealed class UpdaterBundleTests : IDisposable
     public void SwapWaitsForEveryBundleProcessAndAbortsIfOneStays()
     {
         var (install, staged, backupDir) = PlainBundles();
-        var processes = new FakeProcesses { Lingering = [4242] }; // e.g. a GPU host that never exits
+        var processes = new FakeProcesses { Lingering = [4242] }; // e.g. an emulator that never exits
 
         var result = MacAppBundleUpdater.Swap(install, staged, backupDir, MacAppBundleUpdater.RealFileOperations.Instance,
             processes, _ => { }, exitTimeout: TimeSpan.FromSeconds(1));

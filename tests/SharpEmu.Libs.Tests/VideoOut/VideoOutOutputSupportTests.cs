@@ -239,7 +239,7 @@ public sealed class VideoOutOutputSupportTests
     }
 
     // The 119.88 Hz mode is offered only when the window's screen shows it (the AppKit window publishes its
-    // maximumFramesPerSecond; under the split through the GPU process's notice). In this class: the other tests here
+    // maximumFramesPerSecond). In this class: the other tests here
     // expect the default of no published rate.
     [Fact]
     public void HighRefreshModeFollowsThePublishedDisplayRate()

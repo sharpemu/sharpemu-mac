@@ -312,7 +312,7 @@ public sealed class IndirectArgumentSceneTests(ITestOutputHelper output) : Scene
     }
 
     /// <summary>
-    /// Under the two-process split the interpreter takes a register or ticket table captured at submit unless the host says
+    /// The interpreter takes a register or ticket table captured at submit unless the host says
     /// GPU work may have written it (HasGpuWrittenCommandData). Metal cannot tell for tables (work its worker holds
     /// unrecorded, GPU stores that already landed), so it keeps answering true there, as before the window, while it answers
     /// the window's own question (HasGpuWrittenIndirectArguments) for a record only the CPU wrote: no.

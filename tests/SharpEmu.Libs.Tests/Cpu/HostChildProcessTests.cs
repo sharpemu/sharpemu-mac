@@ -4,7 +4,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using SharpEmu.GpuRemote;
+using SharpEmu.Logging;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Cpu;

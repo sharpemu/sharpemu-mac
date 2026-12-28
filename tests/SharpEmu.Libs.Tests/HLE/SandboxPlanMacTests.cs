@@ -160,7 +160,7 @@ public sealed class SandboxPlanMacTests : IDisposable
         var data = Folder("data");
         var game = GameWithTitle("PPSA00003-app", "PPSA00003");
         var plan = SandboxPlan.Build(Inputs(Folder("emulator"), data, Path.Combine(game, "eboot.bin")));
-        var profile = SeatbeltProfile.Build(plan, SeatbeltRole.Guest);
+        var profile = SeatbeltProfile.Build(plan);
 
         Assert.StartsWith("(version 1)\n(deny default)\n(import \"system.sb\")", profile.Source.ReplaceLineEndings("\n"), StringComparison.Ordinal);
         // Paths travel as parameters only: nothing of the user's folders is spliced into the source.
@@ -303,29 +303,6 @@ public sealed class SandboxPlanMacTests : IDisposable
         Assert.DoesNotContain(missing.Folders, folder => folder.Path.StartsWith(modules, StringComparison.Ordinal));
     }
 
-    [Fact]
-    public void TheGpuHostPlanHasNoGameFilesOrSavesAndItsProfileHasTheGraphicsRules()
-    {
-        var data = Folder("data");
-        var host = Folder("osx-arm64");
-        var metal = Folder("cache", "com.apple.metalfe");
-        var plan = SandboxPlan.BuildGpuHost(
-            new SandboxInputs(host, data, null, null, [], _ => null, SandboxConfinement.Seatbelt), "PPSA00004", [metal]);
-
-        Assert.Equal(SandboxAccess.ReadExecute, Find(plan, host).Access);
-        Assert.Equal(SandboxAccess.ReadWrite, Find(plan, Path.Combine(data, "user", "pipeline_cache", "PPSA00004")).Access);
-        Assert.Equal(SandboxAccess.ReadWrite, Find(plan, metal).Access);
-        Assert.DoesNotContain(plan.Folders, folder => folder.IsGame);
-        Assert.DoesNotContain(plan.Folders, folder => folder.Path.Contains("savedata", StringComparison.Ordinal));
-
-        var profile = SeatbeltProfile.Build(plan, SeatbeltRole.GpuHost);
-        Assert.Contains("(system-graphics)", profile.Source, StringComparison.Ordinal);
-        Assert.Contains("com.apple.MTLCompilerService", profile.Source, StringComparison.Ordinal);
-        Assert.Contains("file-issue-extension", profile.Source, StringComparison.Ordinal);
-        Assert.DoesNotContain("network", profile.Source, StringComparison.Ordinal);
-        Assert.DoesNotContain("process-exec", profile.Source, StringComparison.Ordinal);
-    }
-
     private string ChannelFile(string data)
     {
         var path = Path.Combine(Folder("data", "user", "input-channel"), "4242-0123456789abcdef0123456789abcdef.bin");
@@ -348,19 +325,10 @@ public sealed class SandboxPlanMacTests : IDisposable
         Assert.Equal(SandboxAccess.ReadExecute, granted.Access);
         Assert.DoesNotContain(plan.Folders, folder => folder.Path == Path.GetDirectoryName(channel));
 
-        var text = SeatbeltProfile.Build(plan, SeatbeltRole.Guest).Describe();
+        var text = SeatbeltProfile.Build(plan).Describe();
         Assert.Contains($"(allow file-read* (literal \"{channel}\"))", text, StringComparison.Ordinal);
         Assert.DoesNotContain($"file-map-executable (literal \"{channel}\")", text, StringComparison.Ordinal);
         Assert.DoesNotContain($"file-write* (literal \"{channel}\")", text, StringComparison.Ordinal);
-
-        // The GPU host reads the pad under the split, so it polls the same file, read-only too.
-        var host = SandboxPlan.BuildGpuHost(
-            new SandboxInputs(Folder("osx-arm64"), data, null, null, [], name => variables.GetValueOrDefault(name), SandboxConfinement.Seatbelt),
-            "PPSA00005", []);
-        var hostGrant = Find(host, channel);
-        Assert.True(hostGrant.IsData);
-        Assert.Equal(SandboxAccess.ReadExecute, hostGrant.Access);
-        Assert.DoesNotContain($"file-map-executable (literal \"{channel}\")", SeatbeltProfile.Build(host, SeatbeltRole.GpuHost).Describe(), StringComparison.Ordinal);
     }
 
     [Theory]

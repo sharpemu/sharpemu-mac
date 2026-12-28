@@ -106,14 +106,6 @@ public sealed class ProModeAndSandboxSettingsTests
         Assert.Equal("Sandbox.Exit.ProfileRefused", SandboxFeedback.MessageKey(run.ExitReason(3)));
     }
 
-    [Fact]
-    public void ExitThreeWithoutTheGpuHostIsASetupFailure()
-    {
-        var run = new SandboxRunTracker();
-        run.ObserveLine("System.InvalidOperationException: the GPU host is not running, and the sandbox cannot start it later");
-        Assert.Equal(SandboxExitReason.SetupFailed, run.ExitReason(3));
-    }
-
     [Theory]
     [InlineData(3)]
     [InlineData(5)]
@@ -183,7 +175,7 @@ public sealed class ProModeAndSandboxSettingsTests
     public void OtherKernelDenialsKeepTheirOperation()
     {
         Assert.True(SandboxFeedback.TryParseDenyMessage(
-            "Sandbox: SharpEmu.GpuHost(9) deny(1) mach-lookup com.apple.uiintelligencesupport.agent", out var pid, out var violation));
+            "Sandbox: SharpEmu(9) deny(1) mach-lookup com.apple.uiintelligencesupport.agent", out var pid, out var violation));
         Assert.Equal(9, pid);
         Assert.Equal(SandboxViolationKind.Other, violation.Kind);
         Assert.Equal("mach-lookup com.apple.uiintelligencesupport.agent", violation.Target);

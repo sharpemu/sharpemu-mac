@@ -35,7 +35,7 @@ public sealed class PsmlCaptureTests : IDisposable
         Environment.SetEnvironmentVariable(CaptureVariable, _previousCapture);
         Environment.SetEnvironmentVariable(SuperResolutionSettings.QualityVariable, _previousQuality);
         Environment.SetEnvironmentVariable(SuperResolutionSettings.UpscalerVariable, _previousUpscaler);
-        SuperResolutionSettings.Adopt(null, null);
+        SuperResolutionSettings.SetForTests(null, null);
     }
 
     [Fact]
@@ -133,7 +133,7 @@ public sealed class PsmlCaptureTests : IDisposable
     {
         ConsoleHardware.Configure(pro: false);
         Assert.False(PsmlExports.CaptureEnabled);
-        SuperResolutionSettings.Adopt(SuperResolutionQuality.Quality, new SuperResolutionPlan(1280, 720, 1920, 1080));
+        SuperResolutionSettings.SetForTests(SuperResolutionQuality.Quality, new SuperResolutionPlan(1280, 720, 1920, 1080));
         Assert.True(SuperResolutionSettings.Enabled);
         Assert.True(PsmlExports.CaptureEnabled);
         var (handle, id) = CreateContext();
@@ -170,7 +170,7 @@ public sealed class PsmlCaptureTests : IDisposable
         ConsoleHardware.Configure(pro);
         Environment.SetEnvironmentVariable(SuperResolutionSettings.QualityVariable, quality);
         Environment.SetEnvironmentVariable(SuperResolutionSettings.UpscalerVariable, upscaler);
-        SuperResolutionSettings.Adopt(SuperResolutionQuality.Dlaa, new SuperResolutionPlan(1, 1, 1, 1)); // an earlier game's
+        SuperResolutionSettings.SetForTests(SuperResolutionQuality.Dlaa, new SuperResolutionPlan(1, 1, 1, 1)); // an earlier game's
         SuperResolutionSettings.SelectQuality(() => supported);
         Assert.Equal(expected, SuperResolutionSettings.Quality);
         Assert.Null(SuperResolutionSettings.Plan);

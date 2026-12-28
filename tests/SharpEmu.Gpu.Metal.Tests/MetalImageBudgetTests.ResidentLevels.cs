@@ -188,11 +188,9 @@ public sealed unsafe partial class MetalImageBudgetTests
         Assert.False(image.IsCpuDirty);
     }
 
-    // The same hole inside a PRT aperture as the split's GPU process sees it: its backing has no kernel to ask (as this
-    // rig's has not), so the guest process's mirrored aperture (PartiallyResidentRanges) is what lets the upload read
-    // the unmapped page as zero, without SHARPEMU_IMAGE_BACKING_HOLES, as the kernel's PRT read does in one process.
+    // The same hole inside a PRT aperture: the upload reads the unmapped page as zero without SHARPEMU_IMAGE_BACKING_HOLES.
     [Fact]
-    public void AHoleInsideAMirroredPrtApertureReadsAsZeroWithoutTheHolePolicy()
+    public void AHoleInsideAPrtApertureReadsAsZeroWithoutTheHolePolicy()
     {
         if (!RequireDevice()) return;
         using var scope = new ResidentLevelsScope(baseLevelCut: false);
@@ -200,30 +198,20 @@ public sealed unsafe partial class MetalImageBudgetTests
         var reference = AcquireReference(rig, seed: 0x66);
         StreamIn(rig, StreamedAddress, residentFrom: 2, seed: 0x66);
         var whole = StreamedRequest(StreamedAddress, baseLevel: 0).Description;
-        var holeOffset = (whole.MipLayout[2].Offset + whole.MipLayout[2].TailOffset) & ~0xFFFUL;
-        rig.GuestBacking.Unmapped.Add((StreamedAddress + holeOffset, 0x1000));
-        PartiallyResidentRanges.ResetMirror();
-        try
+        var holeOffset = (whole.MipLayout[2].Offset + whole.MipLayout[2].TailOffset) & ~0x3FFFUL;
+        rig.GuestBacking.Unmapped.Add((StreamedAddress + holeOffset, 0x4000));
+        using var aperture = new PartlyResidentRange(rig.GuestBacking, StreamedAddress, whole.Data.Size);
+        var request = StreamedRequest(StreamedAddress, baseLevel: 2);
+        var identifier = rig.Cache.FindImage(ref request);
+        var view = rig.Cache.AcquireTextureView(identifier, request);
+        rig.Harness.Submit();
+        rig.Harness.Begin();
+        var image = rig.Cache.GetImage(identifier);
+        Assert.False(image.IsCpuDirty);
+        Assert.NotEqual(ReadLevel(rig, reference.Texture, 2), ReadLevel(rig, view, 0));
+        for (uint level = 1; level < MipLevels - 2; level++)
         {
-            _ = PartiallyResidentRanges.Mirror(new PartiallyResidentRanges.Range(1, StreamedAddress, whole.Data.Size, LazilyBacked: true));
-            var request = StreamedRequest(StreamedAddress, baseLevel: 2);
-            var identifier = rig.Cache.FindImage(ref request);
-            var before = ResidentImageBacking.MirroredPrtReads;
-            var view = rig.Cache.AcquireTextureView(identifier, request);
-            rig.Harness.Submit();
-            rig.Harness.Begin();
-            var image = rig.Cache.GetImage(identifier);
-            Assert.False(image.IsCpuDirty);
-            Assert.True(ResidentImageBacking.MirroredPrtReads > before);
-            Assert.NotEqual(ReadLevel(rig, reference.Texture, 2), ReadLevel(rig, view, 0));
-            for (uint level = 1; level < MipLevels - 2; level++)
-            {
-                Assert.Equal(ReadLevel(rig, reference.Texture, level + 2), ReadLevel(rig, view, level));
-            }
-        }
-        finally
-        {
-            PartiallyResidentRanges.ResetMirror();
+            Assert.Equal(ReadLevel(rig, reference.Texture, level + 2), ReadLevel(rig, view, level));
         }
     }
 

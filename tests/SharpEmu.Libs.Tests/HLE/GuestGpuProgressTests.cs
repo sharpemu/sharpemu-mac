@@ -82,42 +82,8 @@ public sealed class GuestGpuProgressTests
     {
         var frozen = new GuestGpuProgressState(SampledAt: 5000, LastWork: 100, Compiles: 1, CompilingSince: 1000);
         Assert.Equal(5000, frozen.LastProgress);
-        // Read while the GPU process was changing it.
+        // Read while another thread was changing it.
         Assert.Equal(5000, (frozen with { CompilingSince = 0 }).LastProgress);
-
-        // This process's own sample does not vouch for the other's compile, and the other's old one, long past its limit,
-        // takes nothing from a compile here.
-        var progress = new GuestGpuProgress { Remote = () => frozen };
-        Assert.Equal(5000, progress.Sample().LastProgress);
-        using (progress.BeginCompile())
-        {
-            var both = progress.Sample();
-            Assert.Equal(both.SampledAt, both.LastProgress);
-            Assert.True(both.SampledAt > frozen.SampledAt);
-        }
-    }
-
-    // The guest process of the split counts the GPU process's work as its own; the GPU process publishes only its own.
-    [Fact]
-    public void TheOtherProcessCountsUntilItIsDetached()
-    {
-        var other = new GuestGpuProgressState(SampledAt: 600, LastWork: 500, Compiles: 2, CompilingSince: 400);
-        var progress = new GuestGpuProgress { Remote = () => other };
-        Assert.Equal(other, progress.Sample());
-        Assert.Equal(default, progress.SampleLocal() with { SampledAt = 0 });
-
-        // The one that got on last speaks for both.
-        using (progress.BeginCompile())
-        {
-            Assert.Equal(1, progress.Sample().Compiles);
-        }
-
-        Assert.Equal(0, progress.Sample().Compiles);
-        other = new GuestGpuProgressState(Stopwatch.GetTimestamp(), Stopwatch.GetTimestamp(), 0, 0);
-        Assert.Equal(other, progress.Sample());
-
-        progress.Remote = null;
-        Assert.Equal(0, progress.Sample().Compiles);
     }
 
     [Fact]
@@ -128,10 +94,7 @@ public sealed class GuestGpuProgressTests
         Assert.Equal("last GPU work done 2.5 s ago", new GuestGpuProgressState(second * 3, second, 0, 0).Describe(second * 7 / 2));
         var running = new GuestGpuProgressState(second * 13, second, 2, second);
         Assert.Equal("shader compiles running or waited for: 2, for 12.0 s", running.Describe(second * 13));
-        // Read while the GPU process was changing it: no since yet.
-        Assert.Equal("shader compiles running or waited for: 2, for 0.0 s", (running with { CompilingSince = 0 }).Describe(second * 13));
-        // The two ways a compile stops counting.
-        Assert.Equal("shader compiles running or waited for: 2, for 32.0 s, but the GPU process last said so 20.0 s ago", running.Describe(second * 33));
+        // When compiles stop counting.
         Assert.Equal("shader compiles running or waited for: 2, for 400.0 s, taken for hung as nothing has finished for 400.0 s",
             (running with { SampledAt = second * 401 }).Describe(second * 401));
     }

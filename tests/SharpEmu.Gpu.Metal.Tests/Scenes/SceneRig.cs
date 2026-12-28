@@ -32,8 +32,6 @@ internal sealed unsafe class SceneRig : IDisposable
     private readonly SceneAddressSpace _space = new();
     private readonly PageGuard _pages;
 
-    /// <summary>How often a watch change waited for its protections so far (<see cref="SceneAddressSpace"/>).</summary>
-    public int ProtectionConfirmations => _space.Confirmations;
     // One registry for every live rig: a scene may hold two rigs at once, the hook takes
     // one manager, and every rig's memory sits at the same guest span.
     private static readonly object RegistryGate = new();
