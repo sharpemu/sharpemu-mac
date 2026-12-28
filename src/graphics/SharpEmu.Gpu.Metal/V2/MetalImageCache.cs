@@ -2470,7 +2470,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
                 // Nothing marks the guest bytes, so the claim is what keeps the next
                 // sample from clearing over whatever is drawn into the surface in between.
-                if (!TryClaimMaterializedDccLocked(imageIdentifier, guestSlice, sliceSize, code))
+                if (!TryClaimMaterializedDccLocked(imageIdentifier, guestSlice, sliceSize, code) &&
+                    !IsClearOfAnotherClassDueLocked(imageIdentifier, guestSlice, code, request.ColorMetadataFormat, layer))
                 {
                     Interlocked.Increment(ref _dccRepeatsSkipped);
                     continue;
@@ -2504,6 +2505,10 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             if (tracked)
             {
                 SetMetadataSliceLocked(metadataAddress, layer, false);
+            }
+            else
+            {
+                NoteDccClearedLocked(imageIdentifier, guestSlice, request.ColorMetadataFormat, layer, in clear);
             }
         }
     }

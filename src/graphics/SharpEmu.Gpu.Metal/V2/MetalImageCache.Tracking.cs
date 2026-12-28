@@ -167,6 +167,7 @@ internal sealed partial class MetalImageCache
 
                 UnindexDccClaim(entry.Address);
                 UnstandDccClaimLocked(entry.Image, entry.Address);
+                _coloredDccClears.Remove((entry.Image, entry.Address));
                 return true;
             });
             if (removed != 0)
@@ -1154,7 +1155,7 @@ internal sealed partial class MetalImageCache
     /// image's bytes are written back. Returns how many were marked.
     /// </summary>
     private int ProbeStandingDccClaims(
-        ResourceSlotIdentifier imageIdentifier, ulong firstAddress, ulong sliceSize, uint count,
+        ResourceSlotIdentifier imageIdentifier, GpuFormat format, ulong firstAddress, ulong sliceSize, uint count,
         Span<bool> standing, Span<byte> codes)
     {
         if (Volatile.Read(ref _standingDccClaimCount) == 0)
@@ -1168,6 +1169,7 @@ internal sealed partial class MetalImageCache
         {
             var address = firstAddress + sliceSize * slice;
             if (!_standingDccClaims.TryGetValue((imageIdentifier, address), out var code) ||
+                IsClearedAsAnotherClassLocked(imageIdentifier, address, code, format) ||
                 (_recordedDccFills.Count != 0 && RecordedDccFillOverlapsLocked(address, sliceSize)) ||
                 GpuModifiedImageOverlapsLocked(address, sliceSize))
             {
@@ -1396,6 +1398,7 @@ internal sealed partial class MetalImageCache
 
         UnindexDccClaim(entry.Address);
         UnstandDccClaimLocked(entry.Image, entry.Address);
+        _coloredDccClears.Remove((entry.Image, entry.Address));
         return true;
     }
 
@@ -1410,6 +1413,7 @@ internal sealed partial class MetalImageCache
 
             UnindexDccClaim(entry.Address);
             UnstandDccClaimLocked(entry.Image, entry.Address);
+            _coloredDccClears.Remove((entry.Image, entry.Address));
             return true;
         });
 
@@ -1555,11 +1559,24 @@ internal sealed partial class MetalImageCache
     }
 
     // Whether the run's marker stands with these codes.
-    private bool DccRunMarkerHolds(ResourceSlotIdentifier image, ulong address, ulong sliceSize, ReadOnlySpan<byte> codes)
+    private bool DccRunMarkerHolds(ResourceSlotIdentifier image, GpuFormat format, ulong address, ulong sliceSize, ReadOnlySpan<byte> codes)
     {
         using var held = _lock.Hold();
-        return _dccRunMarkers.TryGetValue((image, address), out var marker) &&
-            marker.SliceSize == sliceSize && codes.SequenceEqual(marker.Codes);
+        if (!_dccRunMarkers.TryGetValue((image, address), out var marker) ||
+            marker.SliceSize != sliceSize || !codes.SequenceEqual(marker.Codes))
+        {
+            return false;
+        }
+
+        for (var slice = 0; _coloredDccClears.Count != 0 && slice < codes.Length; slice++)
+        {
+            if (IsClearedAsAnotherClassLocked(image, address + (sliceSize * (ulong)slice), codes[slice], format))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     // A scan found every slice of the run a settled claimed repeat with these codes. Taken only
@@ -1855,7 +1872,7 @@ internal sealed partial class MetalImageCache
     /// </summary>
     private DccClearDecision DecideDccClear(
         ResourceSlotIdentifier image, ulong address, ulong size, byte code, long imageWriteSequence, long layerWriteSequence,
-        ImageRole role, bool expands)
+        ImageRole role, bool expands, GpuFormat format, uint layer)
     {
         using var held = _lock.Hold();
         var deferred = _deferredDccSlices.Remove((image, address), out var deferredAt);
@@ -1866,7 +1883,7 @@ internal sealed partial class MetalImageCache
 
         if (!TryClaimMaterializedDccLocked(image, address, size, code))
         {
-            return DccClearDecision.Repeat;
+            return IsClearOfAnotherClassDueLocked(image, address, code, format, layer) ? DccClearDecision.Apply : DccClearDecision.Repeat;
         }
 
         // A fast clear stands for the surface as it was when its keys were written. When the host wrote them and the GPU
@@ -2546,7 +2563,7 @@ internal sealed partial class MetalImageCache
         standing = standing[..(int)count];
         standing.Clear();
         var standingCount = DccClaimFirst
-            ? ProbeStandingDccClaims(imageIdentifier, range.Address + sliceSize * first, sliceSize, count, standing, standingCodes)
+            ? ProbeStandingDccClaims(imageIdentifier, request.ColorMetadataFormat, range.Address + sliceSize * first, sliceSize, count, standing, standingCodes)
             : 0;
         var verify = standingCount != 0 && DccClaimFirstVerify;
         if (standingCount != 0 && !verify)
@@ -2587,7 +2604,7 @@ internal sealed partial class MetalImageCache
         if (markable && Volatile.Read(ref _dccRunMarkerCount) != 0)
         {
             codesRead = ReadDccCodes(runStart, sliceSize, codes);
-            if (codesRead && DccRunMarkerHolds(imageIdentifier, runStart, sliceSize, codes))
+            if (codesRead && DccRunMarkerHolds(imageIdentifier, request.ColorMetadataFormat, runStart, sliceSize, codes))
             {
                 Interlocked.Add(ref _dccRepeatsSkipped, count);
                 Interlocked.Increment(ref _dccRunMarkerHits);
@@ -2687,7 +2704,8 @@ internal sealed partial class MetalImageCache
                     // again: every rewrite of the metadata removes the claim, so a claim that
                     // stands means the bytes still hold the clear it was taken for. This is
                     // the repeat DecideDccClear would reach after the scan, deferral and all.
-                    if (_materializedDccSlices.Contains((imageIdentifier, address, code)))
+                    if (_materializedDccSlices.Contains((imageIdentifier, address, code)) &&
+                        !IsClearOfAnotherClassDueLocked(imageIdentifier, address, code, request.ColorMetadataFormat, imageFirst + slice))
                     {
                         RemoveDccDeferralLocked(imageIdentifier, address);
                         Interlocked.Increment(ref _dccRepeatsSkipped);
@@ -2756,7 +2774,8 @@ internal sealed partial class MetalImageCache
                 // what has been done; a rewrite of the metadata re-arms it, so a surface
                 // the game clears every frame keeps working.
                 var decision = DecideDccClear(imageIdentifier, address, sliceSize, code, imageWriteSequence,
-                    slice < layerWrites.Length ? layerWrites[(int)slice] : imageWriteSequence, request.Role, expands);
+                    slice < layerWrites.Length ? layerWrites[(int)slice] : imageWriteSequence, request.Role, expands,
+                    request.ColorMetadataFormat, imageFirst + slice);
                 if (DccTraceActive)
                 {
                     TraceDcc(imageIdentifier, in request, address, sliceSize, $"decision={decision} code=0x{code:X2} recorded={recorded}");
@@ -2877,6 +2896,10 @@ internal sealed partial class MetalImageCache
             clearFormat,
             new SubresourceRange(view.BaseLevel, view.LevelCount, run.First, run.Count),
             in run.Clear);
+        for (var slice = 0u; slice < run.Count; slice++)
+        {
+            NoteDccClearedLocked(imageIdentifier, run.Keys + (run.KeyBytes * slice), clearFormat, run.First + slice, in run.Clear);
+        }
     }
 
     private bool IsUniformSlice(ulong address, ulong size, byte code, byte[] buffer)
@@ -3190,13 +3213,6 @@ internal sealed partial class MetalImageCache
             return false;
         }
 
-        // The ones of an integer target are the largest values of its channels.
-        if (code is 0x40 or 0x80 or 0xc0 && ViewFormatRules.IsIntegerFormat(format))
-        {
-            return PackedClearValue.TryDecodeDccColor(
-                format, code * 0x01010101u, request.Description.Metadata, allowClearToRegister: false, out clearValue) && fixedClearSupported;
-        }
-
         switch (code)
         {
             case 0x00:
@@ -3204,20 +3220,10 @@ internal sealed partial class MetalImageCache
             case 0x20:
                 clearValue = registerClear;
                 return registerClearSupported;
-            case 0x40:
-                clearValue.Float32_3 = 1f;
-                return fixedClearSupported;
-            case 0x80:
-                clearValue.Float32_0 = 1f;
-                clearValue.Float32_1 = 1f;
-                clearValue.Float32_2 = 1f;
-                return fixedClearSupported;
-            case 0xc0:
-                clearValue.Float32_0 = 1f;
-                clearValue.Float32_1 = 1f;
-                clearValue.Float32_2 = 1f;
-                clearValue.Float32_3 = 1f;
-                return fixedClearSupported;
+            case 0x40 or 0x80 or 0xc0:
+                // As a lookup of the surface decodes them: which channels a format keeps, and what one is in it.
+                return PackedClearValue.TryDecodeDccColor(
+                    format, code * 0x01010101u, request.Description.Metadata, allowClearToRegister: false, out clearValue) && fixedClearSupported;
             default:
                 return false;
         }
