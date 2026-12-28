@@ -1,0 +1,11 @@
+// sharpemu_note_step_cap for a wait of the translation's own that gave up, which no loop of the guest's is: `kind` is the
+// bit that says which (Gen5MslStepReport). The bits lie above the count, which no flush gets near.
+static inline void sharpemu_note_wait_cap(device atomic_uint* report, uint kind)
+{
+    if (report != nullptr)
+    {
+        atomic_fetch_or_explicit(report, kind, memory_order_relaxed);
+        atomic_fetch_add_explicit(report, 1u, memory_order_relaxed);
+    }
+}
+

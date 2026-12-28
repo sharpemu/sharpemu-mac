@@ -240,7 +240,8 @@ public sealed class Gen5MslBridgedWavesTests
             .Replace(limit, "++polls == 1024u", StringComparison.Ordinal);
         if (RunOnDevice(shader, stale) is { } run)
         {
-            Assert.Equal(Threads / 2, run.StepCaps);
+            Assert.Equal((Threads / 2, " waits=wave-exchange"),
+                (Gen5MslStepReport.Count(run.StepCaps), Gen5MslStepReport.DescribeWaits(run.StepCaps)));
         }
     }
 

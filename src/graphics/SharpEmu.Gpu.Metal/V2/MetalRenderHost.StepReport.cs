@@ -13,7 +13,9 @@ namespace SharpEmu.Gpu.Metal.V2;
 // field of every stage argument buffer is now a pointer to one word of this buffer,
 // private to the program's hash, which the dispatcher increments when it gives up. The
 // host reads the words back after each flush, so hitting the cap reads as
-// [METAL-V2][STEP-CAP] with the hash to dump with SHARPEMU_SHADER_MSL_DUMP_HASH.
+// [METAL-V2][STEP-CAP] with the hash to dump with SHARPEMU_SHADER_MSL_DUMP_HASH. The waits the
+// translation adds of its own (between the halves of a wave, for a lock) give up into the same
+// word; the line then ends with waits=<which> (Gen5MslStepReport). Without it, a guest loop did.
 internal sealed partial class MetalRenderHost
 {
     private const int StepReportSlots = 8192;
@@ -388,13 +390,14 @@ internal sealed partial class MetalRenderHost
         var words = StepReportWords;
         for (var slot = 0; slot < _stepReportUsed; slot++)
         {
-            var hits = words[slot * StepReportStride];
-            if (hits == 0)
+            var word = words[slot * StepReportStride];
+            if (word == 0)
             {
                 continue;
             }
 
             words[slot * StepReportStride] = 0;
+            var hits = Gen5MslStepReport.Count(word);
             _computeCapped |= _stepReportStageBySlot[slot] == StepReportStageName(StageCompute);
             NoteStepCapForDispatchInputs(_stepReportHashBySlot[slot], hits);
             var probe = words.Slice(slot * StepReportStride + 1, StepReportStride - 1);
@@ -425,13 +428,14 @@ internal sealed partial class MetalRenderHost
             _stepCapReports++;
             Console.Error.WriteLine(string.Format(
                 CultureInfo.InvariantCulture,
-                "[METAL-V2][STEP-CAP] hash=0x{0:X16} stage={1} invocations={2} total={3}{5}{4}",
+                "[METAL-V2][STEP-CAP] hash=0x{0:X16} stage={1} invocations={2} total={3}{6}{5}{4}",
                 _stepReportHashBySlot[slot],
                 _stepReportStageBySlot[slot],
                 hits,
                 _stepCapTotalBySlot[slot],
                 _stepCapReports == MaxStepCapReports ? " (further reports suppressed)" : string.Empty,
-                probeText));
+                probeText,
+                Gen5MslStepReport.DescribeWaits(word)));
         }
     }
 

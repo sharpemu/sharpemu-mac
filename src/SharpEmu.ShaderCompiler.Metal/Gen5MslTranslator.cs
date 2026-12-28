@@ -32,7 +32,9 @@ internal enum Gen5MslPreludes
     BvhStack = 1 << 13,
     // Formatted loads through a V# in scalar registers (device_format_fetch_prelude.msl); always carries BufferOffset.
     DeviceFormatFetch = 1 << 14,
-    All = (1 << 15) - 1,
+    // The report of a wait of the translation's own that gave up (wait_cap_prelude.msl); PairLocks always carries it.
+    WaitCaps = 1 << 15,
+    All = (1 << 16) - 1,
 }
 
 // Compiles shader requests into Metal source with argument-buffer bindings.
@@ -238,6 +240,10 @@ public static partial class Gen5MslTranslator
         // is the last field of every stage argument buffer, so it is always in scope.
         private const string StepCapReportCall =
             $"sharpemu_note_step_cap({ResourcesName}.{Gen5MslArgumentLayout.StepReportName});";
+
+        // The call a pair barrier makes when the other half never came.
+        private static readonly string PairBarrierCapReportCall =
+            $"sharpemu_note_wait_cap({ResourcesName}.{Gen5MslArgumentLayout.StepReportName}, 0x{Gen5MslStepReport.PairBarrier:X}u);";
 
         // The dispatch-wide half of the cap (sharpemu_step_capped): a loop whose counter has passed a multiple of 1024
         // ends as soon as any invocation of the program has been capped. Only with SHARPEMU_SHADER_STEP_CAP_SHARED=1: it
@@ -654,7 +660,7 @@ public static partial class Gen5MslTranslator
             : UsesWavePairBarrier
             ? $"{{ simdgroup_barrier({GroupMemoryFlags}); {PairFence}sharpemu_wave_gen += 2u; {PairCountIn}" +
               "for (uint sharpemu_pair_spins = 0u; atomic_load_explicit(&sharpemu_wave_pair[sharpemu_tg_index >> 6u], memory_order_relaxed) < sharpemu_wave_gen;) " +
-              $"{{ if (++sharpemu_pair_spins == {PairBarrierSpinLimit}u) {{ {StepCapReportCall} break; }} {PairBarrierBackoff} }} " +
+              $"{{ if (++sharpemu_pair_spins == {PairBarrierSpinLimit}u) {{ {PairBarrierCapReportCall} break; }} {PairBarrierBackoff} }} " +
               $"{PairFence}simdgroup_barrier({GroupMemoryFlags}); }}"
             : $"threadgroup_barrier({GroupMemoryFlags});";
 
@@ -665,7 +671,7 @@ public static partial class Gen5MslTranslator
             "{ simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); " +
               $"atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_threadgroup); sharpemu_wave_gen += 2u; {PairCountIn}" +
               "for (uint sharpemu_pair_spins = 0u; atomic_load_explicit(&sharpemu_wave_pair[sharpemu_tg_index >> 6u], memory_order_relaxed) < sharpemu_wave_gen;) " +
-              $"{{ if (++sharpemu_pair_spins == {PairBarrierSpinLimit}u) {{ {StepCapReportCall} break; }} {PairBarrierBackoff} }} " +
+              $"{{ if (++sharpemu_pair_spins == {PairBarrierSpinLimit}u) {{ {PairBarrierCapReportCall} break; }} {PairBarrierBackoff} }} " +
               "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_threadgroup); " +
               "simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); }";
 
@@ -1855,7 +1861,7 @@ public static partial class Gen5MslTranslator
 
         private Gen5MslPreludes ModulePreludes()
         {
-            var preludes = Gen5MslPreludes.None;
+            var preludes = UsesWavePairBarrier ? Gen5MslPreludes.WaitCaps : Gen5MslPreludes.None;
             if (_usesFormatLoads)
             {
                 preludes |= Gen5MslPreludes.FormatLoads;
@@ -2018,6 +2024,11 @@ public static partial class Gen5MslTranslator
                     "coherent_load_prelude",
                     ("missing_device_word", MissingDeviceWord((preludes & Gen5MslPreludes.Bvh) != 0)),
                     ("device_fallbacks", deviceFallbackCalls ? CoherentDeviceFallbackHelpers : string.Empty)));
+            }
+
+            if ((preludes & (Gen5MslPreludes.WaitCaps | Gen5MslPreludes.PairLocks)) != 0)
+            {
+                source.Append(MslTemplates.Render("wait_cap_prelude"));
             }
 
             if ((preludes & Gen5MslPreludes.PairLocks) != 0)

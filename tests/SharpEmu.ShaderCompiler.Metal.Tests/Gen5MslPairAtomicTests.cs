@@ -398,8 +398,9 @@ public sealed class Gen5MslPairAtomicTests(ITestOutputHelper output)
         var locks = new uint[Gen5MslArgumentLayout.PairLockSlots];
         locks.AsSpan().Fill(1);
         var result = Execute(shader, initial, 1, out var stepCapHits, locks);
-        output.WriteLine($"{stepCapHits} lanes ran out of tries");
-        Assert.InRange(stepCapHits, 1u, 32u);
+        output.WriteLine($"{Gen5MslStepReport.Count(stepCapHits)} lanes ran out of tries");
+        Assert.InRange(Gen5MslStepReport.Count(stepCapHits), 1u, 32u);
+        Assert.Equal(" waits=lock", Gen5MslStepReport.DescribeWaits(stepCapHits));
         Assert.Equal(2ul << 32 | 1ul, BinaryPrimitives.ReadUInt64LittleEndian(result.AsSpan(store ? 32 : 48)));
         Assert.Equal(0u, Assert.Single(locks, static word => word != 1) & 1);
     }

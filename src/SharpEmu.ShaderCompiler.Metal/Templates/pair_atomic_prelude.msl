@@ -76,7 +76,7 @@ static inline bool sharpemu_pair_break_lock(device atomic_uint* lock, uint obser
     {
         return false;
     }
-    sharpemu_note_step_cap(report);
+    sharpemu_note_wait_cap(report, 0x20000000u);
     if ((observed & 1u) != 0u && observed == seen)
     {
         sharpemu_pair_release(lock, observed);
@@ -312,7 +312,7 @@ static inline uint sharpemu_gws_sema_p(device atomic_uint* resource, device atom
         }
         if (tries >= sharpemu_pair_lock_tries)
         {
-            sharpemu_note_step_cap(report);
+            sharpemu_note_wait_cap(report, 0x20000000u);
             break;
         }
     }
@@ -344,7 +344,7 @@ static inline uint sharpemu_gws_barrier(device atomic_uint* resource, uint value
             {
                 if (tries >= sharpemu_pair_lock_tries)
                 {
-                    sharpemu_note_step_cap(report);
+                    sharpemu_note_wait_cap(report, 0x20000000u);
                     break;
                 }
             }
