@@ -761,6 +761,24 @@ internal sealed partial class MetalCachedImage : IDisposable
     /// <summary>The tile backing of a sparse texture (MetalImageCache.Sparse.cs); null for an ordinary one.</summary>
     public MetalSparseResidency? Sparse;
 
+    /// <summary>Whether the image's current texture is a sparse one.</summary>
+    public bool HasSparseTexture => Sparse is { } sparse && sparse.Texture == Texture && Texture != 0;
+
+    /// <summary>
+    /// Whether the current texture is sparse and this view of it needs a swizzle, which Metal reads wrong from a sparse
+    /// texture (MetalImageCache.Sparse.cs).
+    /// </summary>
+    public bool SparseNeedsBackingFor(in ImageViewDescription requested)
+    {
+        if (!HasSparseTexture)
+        {
+            return false;
+        }
+
+        SwizzleOf(MetalV2Formats.HostMapping(requested.Format, requested.Mapping), out var identity);
+        return !identity;
+    }
+
     /// <summary>What the cache added to its total for this image when it registered it, taken back on removal.</summary>
     public ulong CountedBytes;
 
@@ -1843,6 +1861,13 @@ internal sealed partial class MetalCachedImage : IDisposable
             }
 
             identitySwizzle = true;
+        }
+
+        if (HasSparseTexture && !identitySwizzle)
+        {
+            throw GpuFatal.Fatal(
+                $"A sparse texture cannot give a swizzled view (MetalImageCache.Sparse.cs): address=0x{Description.Data.Address:X16} " +
+                $"format={Shape.PixelFormat} swizzle={swizzle.Red},{swizzle.Green},{swizzle.Blue},{swizzle.Alpha}.");
         }
 
         // A volume rendered slice by slice asks for the 2D-array view Vulkan makes of a

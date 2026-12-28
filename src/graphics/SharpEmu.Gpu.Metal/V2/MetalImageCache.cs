@@ -2227,6 +2227,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         {
             // A colour twin sampled through the depth texture: a same-format view, whose
             // swizzle needs no usage the depth texture lacks.
+            EnsureSparseViewLocked(image, in depthView);
             return image.GetOrCreateView(depthView, out resourceId);
         }
 

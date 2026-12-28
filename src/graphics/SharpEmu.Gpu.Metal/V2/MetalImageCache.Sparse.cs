@@ -90,6 +90,16 @@ internal sealed class MetalSparseResidency(nint texture, nint heap, ulong heapBy
 // formats on Apple GPUs, so only images whose shape lacks both qualify; a usage the image
 // later needs replaces it with an ordinary texture through the usual path.
 //
+// A sparse texture gives no swizzled view: before one, the image gets an ordinary texture (EnsureSparseViewLocked). In a
+// replayed Demon's Souls frame (M4, macOS 27.2) a view made with newTextureViewWithPixelFormat:...:swizzle: of a sparse
+// Depth16Unorm array read 0 or 1 in place of the depth in every layer - also with the identity swizzle, also with
+// MTLTextureUsagePixelFormatView, also with the swizzle on the texture's own descriptor, and with the tiles resident -
+// while the texture itself, a view made without a swizzle and a swizzled view of an ordinary copy read right: shadow
+// tests lit what should be dark. A sparse Depth32Float pool changed the picture too. What in the driver does it is not
+// known; a test with one texture does not show it. A view without a swizzle is no way out, as a depth texture then reads
+// as (depth, depth, depth, 1) where a guest descriptor asks for (depth, 0, 0, 1). So a pool that is sampled holds all its
+// layers, and one that is only rendered or read in its own order stays sparse.
+//
 // SHARPEMU_METAL_V2_SPARSE_LARGE=0 makes every texture an ordinary one.
 internal sealed unsafe partial class MetalImageCache
 {
@@ -145,7 +155,7 @@ internal sealed unsafe partial class MetalImageCache
 
     // The residency of the image's current texture, or null for an ordinary one.
     private static MetalSparseResidency? SparseOf(MetalCachedImage image) =>
-        image.Sparse is { } sparse && sparse.Texture == image.Texture && image.Texture != 0 ? sparse : null;
+        image.HasSparseTexture ? image.Sparse : null;
 
     // The bytes the device holds for a sparse texture: its own allocation and its heap.
     private static ulong SparseHeapBytes(MetalCachedImage image) => SparseOf(image)?.HeapBytes ?? 0;
@@ -422,6 +432,15 @@ internal sealed unsafe partial class MetalImageCache
         if (SparseOf(image) is { } sparse)
         {
             MapSparseLayers(image, 0, sparse.Layers);
+        }
+    }
+
+    // Before a view that reorders components: the image gets an ordinary texture. Caller holds the lock.
+    private void EnsureSparseViewLocked(MetalCachedImage image, in ImageViewDescription view)
+    {
+        if (image.SparseNeedsBackingFor(in view))
+        {
+            EnsureSparseBacked(image);
         }
     }
 

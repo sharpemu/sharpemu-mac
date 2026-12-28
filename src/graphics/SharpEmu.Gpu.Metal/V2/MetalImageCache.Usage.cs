@@ -97,8 +97,11 @@ internal sealed partial class MetalImageCache
         EnsureTextureUsageLocked(image, Mtl.TextureUsageShaderWrite);
 
     /// <summary>Makes sure the image's texture can give this view. Caller holds the lock.</summary>
-    private void EnsureViewUsageLocked(MetalCachedImage image, in ImageViewDescription view) =>
+    private void EnsureViewUsageLocked(MetalCachedImage image, in ImageViewDescription view)
+    {
+        EnsureSparseViewLocked(image, in view);
         EnsureTextureUsageLocked(image, image.UsageNeededFor(in view));
+    }
 
     /// <summary>
     /// Gives an image created compressible the full usage of its format when something
