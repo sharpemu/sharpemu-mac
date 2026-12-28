@@ -1391,6 +1391,29 @@ public sealed class Gen5ManualInterpolationTests
     }
 
     [Theory]
+    [InlineData(30u, 132u, true)]  // v30..v33
+    [InlineData(6u, 132u, true)]   // v6..v9
+    [InlineData(6u, 134u, false)]  // v6..v11: v11 holds P1
+    [InlineData(30u, 8u, false)]   // below another number the draw sets: any register
+    public void ARelativeReadPastATestOfItsIndex_ReadsNoOtherRegister(uint first, uint bound, bool expectPlan)
+    {
+        // if (s8 < bound) v21 = v[first + s8], with s8 loaded; v11..v15 hold vertex values.
+        var plan = Analyze(
+            [.. HalfInterpolation(false, result: 20),
+             CompareScalar(0x50) with { Opcode = "SCmpLtU32", Sources = [Gen5Operand.Scalar(8), bound == 8 ? Gen5Operand.Scalar(9) : Inline(bound)] },
+             Branch(0x54, "SCbranchScc0", 0x60),
+             Sop1(0x58, "SMovB32", 124, 8), Relative(0x5C, "VMovrelsB32", 21, V(first)),
+             Export(20) with { Pc = 0x60 }, Export(21) with { Pc = 0xFF08 }],
+            out var reason);
+
+        Assert.True(expectPlan == plan is not null, reason);
+        Assert.Equal(0u, plan?.Barycentrics ?? 0);
+        Assert.Equal(expectPlan ? "1 interpolations"
+            : bound == 8 ? "VMovrelsB32 at 0x5C can read the vertex value in v11: nothing bounds M0"
+            : "VMovrelsB32 at 0x5C reads a vertex value", reason);
+    }
+
+    [Theory]
     [InlineData(0u, false, true)]  // v[10 + 1] = 1.0: v11 is P1 no more
     [InlineData(0u, true, false)]  // v[10 + 0..3] = 1.0: v11 may still be
     [InlineData(20u, true, true)]  // v[30 + 0..3] = 1.0: v11 is, and is not read

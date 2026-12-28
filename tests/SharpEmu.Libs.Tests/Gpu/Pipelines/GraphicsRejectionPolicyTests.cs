@@ -84,7 +84,12 @@ public sealed class GraphicsRejectionPolicyTests
             Assert.Empty(guest.Host.GraphicsPipelines);
             if (setting == "0")
             {
+                // The refusal stands for the session: the next draw does not translate again.
+                var requests = guest.Compiler.Requests.Count;
                 guest.Compiler.Rejection = null;
+                Assert.False(Lookup().Available);
+                Assert.Equal(requests, guest.Compiler.Requests.Count);
+                cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry);
                 Assert.True(Lookup().Available);
             }
         }
