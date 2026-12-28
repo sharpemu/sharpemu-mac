@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System.Reflection;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 using Xunit;
 
 namespace SharpEmu.Host.Memory.Tests;
@@ -36,7 +37,7 @@ public sealed class NativeRangeDecisionTests
         Assert.Equal(0x8120UL, Value<ulong>(decisions[0], "OwnerAddress"));
         Assert.Equal(16UL, Value<ulong>(decisions[0], "RawAddress")); // Kind8 requested bytes
         Assert.Equal(0x8000UL, Value<ulong>(decisions[0], "ErrorCode")); // Kind8 tracking start
-        Assert.Equal(0x9000UL, Value<ulong>(decisions[0], "OwnerEnd"));
+        Assert.Equal(0x8000UL + HostPage.Bytes, Value<ulong>(decisions[0], "OwnerEnd"));
         Assert.Equal(7L, Value<long>(decisions[0], "ArmEpoch"));
         Check(decisions[1], 3, 8, -1, false);
         Assert.Equal(0L, Value<long>(decisions[1], "OwnerIdentity"));
@@ -45,7 +46,7 @@ public sealed class NativeRangeDecisionTests
     [Fact]
     public void NoMatchingRangeProducesOnlyNoHandledCompletion()
     {
-        using var fixture = new Fixture(true, new Range(0xA120, 16, 0));
+        using var fixture = new Fixture(true, new Range(0x8120 + (2 * HostPage.Bytes), 16, 0));
         Assert.False(GuestImageWriteTracker.TryHandleWriteFaultWithNativeDiagnostics(0x8120, 17));
         Check(Assert.Single(fixture.Decisions), 3, 8, -1, false);
     }
@@ -69,10 +70,11 @@ public sealed class NativeRangeDecisionTests
     public void SharedPageOutsideExactBytesIdentifiesInitiatingRange()
     {
         using var fixture = new Fixture(true, new Range(0x8120, 16, 2));
-        Assert.True(GuestImageWriteTracker.TryHandleWriteFaultWithNativeDiagnostics(0x8F00, 17));
+        const ulong lastBytesOfPage = 0x8000UL + HostPage.Bytes - 0x100;
+        Assert.True(GuestImageWriteTracker.TryHandleWriteFaultWithNativeDiagnostics(lastBytesOfPage, 17));
         var record = Assert.Single(fixture.Decisions);
         Check(record, 2, 3, 2, true);
-        Assert.Equal(0x8F00UL, Value<ulong>(record, "Address"));
+        Assert.Equal(lastBytesOfPage, Value<ulong>(record, "Address"));
         Assert.Equal(0x8120UL, Value<ulong>(record, "OwnerAddress"));
     }
 
@@ -177,7 +179,7 @@ public sealed class NativeRangeDecisionTests
         Assert.Equal(0x8120UL, Value<ulong>(records[0], "OwnerAddress"));
         Assert.Equal(16UL, Value<ulong>(records[0], "RawAddress"));
         Assert.Equal(0x8000UL, Value<ulong>(records[0], "ErrorCode"));
-        Assert.Equal(0x9000UL, Value<ulong>(records[0], "OwnerEnd"));
+        Assert.Equal(0x8000UL + HostPage.Bytes, Value<ulong>(records[0], "OwnerEnd"));
         Assert.Equal(7L, Value<long>(records[0], "ArmEpoch"));
         Assert.Equal(2, Value<int>(records[0], "OwnerObservation"));
         Assert.Equal(0L, Value<long>(fixture.Buffer, "Dropped"));
@@ -200,7 +202,7 @@ public sealed class NativeRangeDecisionTests
     {
         Assert.Equal(8, Value<int>(record, "Kind"));
         Assert.Equal(17L, Value<long>(record, "Invocation"));
-        Assert.Equal(4096UL, Value<ulong>(record, "Size")); // guest tracking geometry, not native16K
+        Assert.Equal(HostPage.Bytes, Value<ulong>(record, "Size")); // the tracking page
         Assert.Equal(pass, Value<int>(record, "Route"));
         Assert.Equal(reason, Value<int>(record, "Reason"));
         Assert.Equal(previous, Value<int>(record, "Reserved"));
@@ -239,7 +241,7 @@ public sealed class NativeRangeDecisionTests
             {
                 var value = Activator.CreateInstance(rangeType, nonPublic: true)!;
                 Set(value, "Address", range.Address); Set(value, "ByteCount", range.Size);
-                Set(value, "Start", range.Address & ~4095UL); Set(value, "End", (range.Address + range.Size + 4095) & ~4095UL);
+                Set(value, "Start", range.Address & ~(HostPage.Bytes - 1)); Set(value, "End", (range.Address + range.Size + HostPage.Bytes - 1) & ~(HostPage.Bytes - 1));
                 Set(value, "Armed", range.State); Set(value, "DiagnosticArmEpoch", 7L);
                 return value;
             }).ToArray();

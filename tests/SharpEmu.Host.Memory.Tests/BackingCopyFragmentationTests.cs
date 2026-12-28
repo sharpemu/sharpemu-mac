@@ -20,7 +20,8 @@ namespace SharpEmu.Host.Memory.Tests;
 /// </summary>
 public sealed class BackingCopyFragmentationTests
 {
-    private const ulong Page = 4096;
+    private const ulong Page = HostPage.Bytes;
+    private const int P = (int)Page; // for the offsets of the cases below
     private const int Pages = 16;
 
     private static readonly ulong SourceBase = 0x10_0000;
@@ -67,13 +68,13 @@ public sealed class BackingCopyFragmentationTests
     // sourceOffset and destinationOffset are deliberately different, so the payload
     // crosses the source's page edge at one data offset and the destination's at another.
     [Theory]
-    [InlineData(0x800, 0x100, 0x1800)]   // both sides cross, at 0x800 and 0xF00
-    [InlineData(0x100, 0x800, 0x1800)]   // the same, the other way round
-    [InlineData(0xFF8, 0x008, 0x1010)]   // a source edge eight bytes in
-    [InlineData(0x008, 0xFF8, 0x1010)]   // a destination edge eight bytes in
-    [InlineData(0xFFF, 0x001, 0x1002)]   // one byte either side of each edge
-    [InlineData(0x000, 0x000, 0x3000)]   // whole, aligned, every piece paired one to one
-    [InlineData(0x7F0, 0x7F0, 0x0020)]   // the eight-byte tail straddling both edges alike
+    [InlineData(P / 2, 0x100, P + (P / 2))]   // both sides cross, at half a page and 0x100 before a page
+    [InlineData(0x100, P / 2, P + (P / 2))]   // the same, the other way round
+    [InlineData(P - 8, 0x008, P + 0x10)]   // a source edge eight bytes in
+    [InlineData(0x008, P - 8, P + 0x10)]   // a destination edge eight bytes in
+    [InlineData(P - 1, 0x001, P + 2)]   // one byte either side of each edge
+    [InlineData(0x000, 0x000, 3 * P)]   // whole, aligned, every piece paired one to one
+    [InlineData(P - 0x10, P - 0x10, 0x0020)]   // a short copy straddling both edges alike
     public void ACopyAcrossFragmentedBackingLandsEveryByteWhereItBelongs(
         int sourceOffset, int destinationOffset, int length)
     {
@@ -104,10 +105,10 @@ public sealed class BackingCopyFragmentationTests
     // The same guest range on both sides, shifted: libc memcpy is called with overlap by
     // real titles and the copy has to behave as memmove does, through the backing alias.
     [Theory]
-    [InlineData(0x800, 0x808, 0x1000)]   // forward overlap across a page edge
-    [InlineData(0x808, 0x800, 0x1000)]   // backward overlap across a page edge
-    [InlineData(0x000, 0x008, 0x2000)]   // overlap spanning all three pieces
-    [InlineData(0xFF8, 0x1000, 0x0010)]  // eight bytes, straddling the edge, overlapping
+    [InlineData(P / 2, (P / 2) + 8, P)]   // forward overlap across a page edge
+    [InlineData((P / 2) + 8, P / 2, P)]   // backward overlap across a page edge
+    [InlineData(0x000, 0x008, 2 * P)]   // overlap spanning all three pieces
+    [InlineData(P - 8, P, 0x0010)]  // eight bytes, straddling the edge, overlapping
     public void AnOverlappingCopyInsideFragmentedBackingKeepsMemmoveSemantics(
         int sourceOffset, int destinationOffset, int length)
     {

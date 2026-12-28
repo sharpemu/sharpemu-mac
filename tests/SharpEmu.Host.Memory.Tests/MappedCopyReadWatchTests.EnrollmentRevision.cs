@@ -81,7 +81,7 @@ public sealed unsafe partial class MappedCopyReadWatchTests
     }
 
     [Theory]
-    [InlineData(32ul, true)] [InlineData(32ul, false)] [InlineData(16384ul, false)]
+    [InlineData(32ul, true)] [InlineData(32ul, false)] [InlineData(State.Page, false)]
     public void OverlappingOrUnknownWriteAfterEnrollmentCannotMintOriginal(ulong offset, bool succeeded)
     {
         using var state = new State(); Enroll(state); var held = state.Begin(32, 16);

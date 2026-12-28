@@ -25,7 +25,7 @@ internal static class MacOwnedNativeWorker
         try
         {
             HostMemoryAuthority.Initialize(Composition.CreateMemory);
-            Assert.True(Environment.SystemPageSize is 4096 or 16384);
+            Assert.Equal(HostPage.Bytes, (ulong)Environment.SystemPageSize);
             using var owner = new Owner(scenario == "reserve-commit");
             switch (scenario)
             {

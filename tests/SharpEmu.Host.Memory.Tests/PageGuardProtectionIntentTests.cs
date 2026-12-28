@@ -17,7 +17,7 @@ public sealed class PageGuardProtectionIntentTests(ITestOutputHelper output)
         var expected = Environment.GetEnvironmentVariable("SHARPEMU_TEST_EXPECT_ARCH");
         if (!string.IsNullOrEmpty(expected)) Assert.Equal(expected, RuntimeInformation.ProcessArchitecture.ToString());
     }
-    private const ulong Address = 0x7000000000, Page = 4096;
+    private const ulong Address = 0x7000000000, Page = TrackerLayout.PageBytes;
     private const GuestPageProtection RW = GuestPageProtection.Read | GuestPageProtection.Write;
     private readonly record struct Applied(ulong Address, ulong Size, GuestPageProtection Guest,
         GuestPageProtection Derived, bool Ordinary);

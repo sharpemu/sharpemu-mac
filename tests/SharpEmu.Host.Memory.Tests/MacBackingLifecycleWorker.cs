@@ -26,7 +26,7 @@ internal static class MacBackingLifecycleWorker
             Assert.False(string.IsNullOrEmpty(expected)); Assert.Equal(expected, RuntimeInformation.ProcessArchitecture.ToString());
             var host = new ObservedProvider();
             Assert.Equal((ulong)Environment.SystemPageSize, host.PageSize);
-            Assert.Equal(RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 16384ul : 4096ul, host.PageSize);
+            Assert.Equal(HostPage.Bytes, host.PageSize);
             switch (scenario)
             {
                 case "roundtrip": Roundtrip(host); break;

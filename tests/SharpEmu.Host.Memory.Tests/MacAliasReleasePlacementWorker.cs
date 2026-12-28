@@ -152,6 +152,7 @@ internal static partial class MacAliasReleasePlacementWorker
     // makes small placements. Every placement succeeds and none lands in a recorded alias.
     private static unsafe void Churn(IHostViewMemory views, HostMappedCopyLedger ledger)
     {
+        var page = (nuint)Environment.SystemPageSize;
         var stop = 0; var releases = 0; Exception? churnError = null;
         var churn = new Thread(() =>
         {
@@ -180,7 +181,7 @@ internal static partial class MacAliasReleasePlacementWorker
                 Assert.Fail($"churn: only {waits} placement(s) waited for an in-flight release in {rounds} rounds");
             lock (HostViewRegions.Gate) waits = ledger.AnonymousPlacementWaits;
             lock (HostViewRegions.Gate) if (!ledger.CanMakeAnonymousPlacement()) sawInFlight++;
-            foreach (var size in (ReadOnlySpan<nuint>)[4096, 16384])
+            foreach (var size in (ReadOnlySpan<nuint>)[page, 4 * page])
             {
                 var address = HostMemory.Alloc(null, size, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_READWRITE);
                 if (address == null) { failures++; continue; }

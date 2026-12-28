@@ -272,8 +272,8 @@ public sealed partial class MappedPublicationTests
 
     [Theory]
     [InlineData(1, true)]
-    [InlineData(16384, true)]
-    [InlineData(16385, false)]
+    [InlineData((int)State.Page, true)]
+    [InlineData((int)State.Page + 1, false)]
     public void ValueOriginalIdentityRetainsExactlyItsInitialViewSet(int bytes, bool unaffected)
     {
         using var state = new State(); _ = state.Capture();
