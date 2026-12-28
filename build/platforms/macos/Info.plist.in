@@ -93,12 +93,16 @@ Keys deliberately absent:
 	     GCGen0MaxBudget caps the budget at the same 64 MB: gen0size is only the minimum, and
 	     the runtime otherwise grows the budget, so each collection pauses longer (upstream
 	     7a25bbea34 sets the same cap for its game processes). The runtime matches the name
-	     case-sensitively here: the GCgen0MaxBudget spelling used before was ignored. -->
+	     case-sensitively here: the GCgen0MaxBudget spelling used before was ignored.
+	     GCGen1MaxBudget: a heap keeps this much committed after a compaction, and the runtime's own
+	     value is half a segment (up to 512 MB a heap). -->
 	<key>LSEnvironment</key>
 	<dict>
 		<key>DOTNET_GCgen0size</key>
 		<string>0x4000000</string>
 		<key>DOTNET_GCGen0MaxBudget</key>
+		<string>0x4000000</string>
+		<key>DOTNET_GCGen1MaxBudget</key>
 		<string>0x4000000</string>
 	</dict>
 

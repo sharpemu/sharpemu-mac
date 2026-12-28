@@ -184,11 +184,11 @@ public sealed class PerGameSettings
 
         if (settings?.EnvironmentToggles is { } toggles)
         {
-            settings.EnvironmentToggles = toggles.Where(entry => !string.IsNullOrEmpty(entry)).ToList();
+            settings.EnvironmentToggles = toggles.Where(EnvironmentOverrides.IsKept).ToList();
         }
         if (settings?.EnvironmentChanges is { } changes)
         {
-            settings.EnvironmentChanges = changes.Where(entry => !string.IsNullOrEmpty(entry)).ToList();
+            settings.EnvironmentChanges = changes.Where(EnvironmentOverrides.IsKept).ToList();
         }
         if (settings?.CustomEnvironmentVariables is { } customEnvironmentVariables)
         {

@@ -858,6 +858,30 @@ public sealed partial class BlockedWindowExecutionTests
         });
 
     /// <summary>
+    /// The guest unloads code and maps other code at the same address. That code was written through another mapping, so
+    /// nothing but the unmapping and the mapping say that the address holds something else now.
+    /// </summary>
+    [Fact]
+    public Task CodeMappedWhereOtherCodeWasUnmappedRunsAsItself() =>
+        InWorker(nameof(CodeMappedWhereOtherCodeWasUnmappedRunsAsItself), guest =>
+        {
+            const ulong place = 0x20_0000_0000, size = 0x10000;
+            for (var round = 0U; round < 4; round++)
+            {
+                byte[] code = [0xB8, .. BitConverter.GetBytes(0x1000 + round), 0xC3]; // mov eax, 0x1000 + round; ret
+                var alias = guest.MapTwice(place, size);
+                Assert.True(guest.Memory.TryWrite(alias + 0x40, code));
+                guest.Protect(place, size, 0x5);
+                for (var call = 0; call < 3; call++)
+                {
+                    Assert.Equal(0x1000UL + round, guest.Call(place + 0x40, 0));
+                }
+
+                guest.Unmap(place, size);
+            }
+        });
+
+    /// <summary>
     /// What HLE writes into code opens the page by itself, whatever is recorded of its protection: a store to a page that is
     /// closed after all would end the process.
     /// </summary>
@@ -1717,6 +1741,15 @@ public sealed partial class BlockedWindowExecutionTests
             _kernel.Allocate(offset, size);
             return _kernel.Map(offset, size, address);
         }
+
+        /// <summary>Maps fresh memory at an address and once more elsewhere; returns where else.</summary>
+        public ulong MapTwice(ulong address, ulong size)
+        {
+            MapFixed(address, size);
+            return _kernel.Map(_direct - size, size);
+        }
+
+        public void Unmap(ulong address, ulong size) => Assert.Equal(0, _kernel.Unmap(address, size));
 
         /// <summary>A map call without the fixed flag; returns where the memory is.</summary>
         public ulong MapAtHint(ulong hint, ulong size)

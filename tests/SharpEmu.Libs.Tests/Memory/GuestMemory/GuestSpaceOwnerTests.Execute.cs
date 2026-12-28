@@ -16,8 +16,7 @@ public sealed unsafe partial class GuestSpaceOwnerTests
 
     // A writable view becomes executable (upstream 936a7a6f3) where the host's backing allows it,
     // and is refused, with the view, its bytes and its page access untouched, where it does not:
-    // on macOS the chunked backing in the x64 emulator process can, POSIX shm and any arm64
-    // process cannot. Before, macOS mapped the view without execute and then failed the access
+    // no macOS backing gives a view native execute rights in an arm64 process. Before, macOS mapped the view without execute and then failed the access
     // restore fatally ("Could not restore the page access ... after a partial unmap").
     [Theory]
     [MemberData(nameof(ExecuteBackings))]

@@ -16,7 +16,8 @@ message of its own for the app bundle.
 
 **`SHARPEMU_GPU_PROCESS=1 is not supported any more` (exit code 5).** SharpEmu used to
 render in a second process, and this switched it on. Remove the variable from the
-environment or from the launch variables in the settings.
+environment or from the custom variables in the settings. The old **GPU process** switch
+in saved settings is ignored.
 
 **macOS refuses to open the app.** Release bundles are ad-hoc signed and not
 notarized unless the publisher supplied a Developer ID and notarization

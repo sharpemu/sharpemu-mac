@@ -379,9 +379,9 @@ value set under it on under the right name).
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `DOTNET_GCgen0size` | `0x4000000` (bundle `Info.plist`, `run-game.sh`) | Minimum gen0 budget per heap. |
+| `DOTNET_GCgen0size` | `0x4000000` (bundle `Info.plist`, the launcher, `run-game.sh`) | Minimum gen0 budget per heap. |
 | `DOTNET_GCGen0MaxBudget` | `0x4000000` (same places) | Maximum gen0 budget per heap. `0` lets the runtime grow it (to 130-145 MB a heap in Demon's Souls: same total pause, worst pause 50 instead of 21 ms, ~410 MB more committed). |
-| `DOTNET_GCGen1MaxBudget` | `0x4000000` (`GcFootprint`, `run-game.sh`) | Maximum gen1 budget per heap. On macOS a heap keeps this much committed after a compaction. `0` leaves it to the runtime (half a segment: up to 512 MB a heap on a Mac with more than 8 cores); a value set in the environment is kept. |
+| `DOTNET_GCGen1MaxBudget` | `0x4000000` (same places) | Maximum gen1 budget per heap. On macOS a heap keeps this much committed after a compaction. `0` leaves it to the runtime (half a segment: up to 512 MB a heap on a Mac with more than 8 cores); a value set in the environment is kept. |
 | `DOTNET_gcServer`, `DOTNET_GCHeapCount` | `1`, `4` (`SharpEmu.runtimeconfig.json`) | Server GC with 4 heaps; a value set in the environment wins. |
 | `SHARPEMU_GUEST_PROFILE=<seconds>` | unset | Every interval, one `[CPU][PROFILE]` line for each of the five threads that ran the most guest code: how busy it was, how much of that was guest code, and the guest instructions it was found at most. |
 | `SHARPEMU_LOG_TRANSLATION` | unset | `1` logs every 2 s what translating guest code has cost (`[CPU][TRANSLATION] regions= instructions= ms= longest_ms= allocated_mb= code_mb= moved_sites= split_sites= crossings= naps= live_mb= dropped_mb= dropped_for= starts= detours= largest=`), if there was any. `ms` adds up all threads. `moved_sites` counts the instructions that faulted at an address in the blocked window, `split_sites` those that crossed a 16-byte boundary, `crossings` the faults the latter took, and `naps` those of waiting threads. The rest says what the code memory holds: code in use and dropped code, why it was dropped, and the guest addresses whose translations take the most room. |

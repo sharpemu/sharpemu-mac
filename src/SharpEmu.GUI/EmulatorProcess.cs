@@ -146,8 +146,7 @@ internal sealed class EmulatorProcess : IDisposable
             {
                 foreach (var (name, value) in environment ?? new Dictionary<string, string?>())
                     Environment.SetEnvironmentVariable(name, value);
-                // macOS keeps the GC its app bundle configures (Info.plist), as the CLI does for its game processes.
-                foreach (var (name, value) in OperatingSystem.IsMacOS() ? Enumerable.Empty<KeyValuePair<string, string>>() : GcFootprint.ChildDefaults())
+                foreach (var (name, value) in GcFootprint.ChildDefaults())
                 {
                     if (environment?.ContainsKey(name) == true) continue;
                     gcDefaults.Add(name);

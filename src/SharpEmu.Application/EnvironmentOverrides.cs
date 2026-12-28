@@ -12,6 +12,16 @@ public static class EnvironmentOverrides
 {
     private static readonly StringComparer NameComparer = StringComparer.OrdinalIgnoreCase;
 
+    /// <summary>
+    /// Switches older versions had a control for and this one refuses to start with. A settings file may still hold one,
+    /// and nothing in the launcher could clear it.
+    /// </summary>
+    private static readonly string[] Retired = ["SHARPEMU_GPU_PROCESS"];
+
+    /// <summary>Whether a switch read from a settings file is kept: not empty, and not <see cref="Retired"/>.</summary>
+    internal static bool IsKept(string? entry) =>
+        !string.IsNullOrEmpty(entry) && !Retired.Contains(Name(entry), NameComparer);
+
     /// <summary>The variable an entry ("NAME" or "NAME=value") sets.</summary>
     public static string Name(string entry) => entry.Split('=', 2, StringSplitOptions.TrimEntries)[0];
 

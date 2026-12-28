@@ -19,8 +19,7 @@ public static class GcFootprint
         memory.AvailablePhysicalBytes is >= 0 and <= LowAvailableBytes;
 
     // Windows: GlobalMemoryStatusEx. macOS: hw.memsize and host_statistics64 free + file-backed pages
-    // (HostSystemInfo). Only the decision reads it there; ChildDefaults stays unused on macOS, whose GC settings come
-    // from the bundle's LSEnvironment and SharpEmu.runtimeconfig.json.
+    // (HostSystemInfo).
     public static HostMemoryAvailability ReadMemory()
     {
         if (!OperatingSystem.IsLinux()) return HostSystemInfo.GetMemoryAvailability();
@@ -44,10 +43,11 @@ public static class GcFootprint
         catch (UnauthorizedAccessException) { return new(-1, -1, -1); }
     }
 
-    // Install only missing defaults before child creation. The GUI restores exactly these names.
+    // Install only missing defaults before child creation. The GUI restores exactly these names. On macOS the app bundle
+    // (Info.plist) sets the same budgets, and these reach a game whose launcher was started without it.
     public static IEnumerable<KeyValuePair<string, string>> ChildDefaults()
     {
-        var compact = Constrained(ReadMemory());
+        var compact = !OperatingSystem.IsMacOS() && Constrained(ReadMemory());
         return MissingDefaults(compact, Environment.GetEnvironmentVariable);
     }
 

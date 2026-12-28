@@ -34,6 +34,22 @@ public sealed class LaunchConfigurationTests
         Assert.Equal("0", environment["SHARPEMU_SPIN_NAP"]);
     }
 
+    // The launcher of older versions saved this switch, and a game started with it is refused.
+    [Theory]
+    [InlineData("""{"EnvironmentToggles":["SHARPEMU_GPU_PROCESS=1","SHARPEMU_LOG_IO"]}""")]
+    [InlineData("""{"EnvironmentToggles":["sharpemu_gpu_process","SHARPEMU_LOG_IO=1"]}""")]
+    [InlineData("""{"EnvironmentChanges":["SHARPEMU_GPU_PROCESS=1","SHARPEMU_LOG_IO=1"]}""")]
+    public void ARetiredSwitchInASettingsFileReachesNeitherTheGameNorTheNextSave(string json)
+    {
+        var settings = PerGameSettings.NormalizeFromJson(json)!;
+        Assert.DoesNotContain(
+            (settings.EnvironmentToggles ?? []).Concat(settings.EnvironmentChanges ?? []),
+            entry => entry.Contains("GPU_PROCESS", StringComparison.OrdinalIgnoreCase));
+        var environment = new LaunchConfiguration(EffectiveLaunchSettings.Resolve(settings), []).BuildEnvironment(macOS: true);
+        Assert.False(environment.ContainsKey("SHARPEMU_GPU_PROCESS"));
+        Assert.Equal("1", environment["SHARPEMU_LOG_IO"]);
+    }
+
     [Fact]
     public void CustomVariablesWinWithinFileAndScriptVariablesWinForCli()
     {
