@@ -40,16 +40,17 @@ public static class App0SourceFactory
 
     // Opens the game image with its patch laid over it, when a PS4 patch of a higher version is found in the
     // image's folder or SHARPEMU_PATCH_DIR. `patch` is the one applied, else null. A patch that cannot be
-    // opened is skipped with a warning.
-    public static IApp0Source OpenPatched(string path, out AppliedPatch? patch)
+    // opened is skipped with a warning. With `cache`, the package bytes of both are kept there: for a game that runs, not for
+    // a look at its files.
+    public static IApp0Source OpenPatched(string path, out AppliedPatch? patch, PackageBlockCache? cache = null)
     {
-        var baseSource = Open(path);
+        var baseSource = Cached(Open(path), cache);
         patch = null;
         try
         {
             if (GamePatches.Find(path, Environment.GetEnvironmentVariable(GamePatches.PatchDirectoryVariable)) is { } found)
             {
-                var overlay = new PatchedApp0Source(baseSource, GamePatches.OpenSource(found));
+                var overlay = new PatchedApp0Source(baseSource, Cached(GamePatches.OpenSource(found), cache));
                 patch = found;
                 return overlay;
             }
@@ -65,7 +66,7 @@ public static class App0SourceFactory
     // Opens a game folder (given as its eboot.bin or the folder) with its patch laid over it, when a patch of a
     // higher version is found beside the game or in SHARPEMU_PATCH_DIR. Null, with `patch` null, when there is
     // none or it cannot be opened (a warning is logged): the folder then runs as it is.
-    public static IApp0Source? OpenPatchedFolder(string path, out AppliedPatch? patch)
+    public static IApp0Source? OpenPatchedFolder(string path, out AppliedPatch? patch, PackageBlockCache? cache = null)
     {
         patch = null;
         try
@@ -76,7 +77,7 @@ public static class App0SourceFactory
                 return null;
             }
 
-            var overlay = new PatchedApp0Source(new FolderApp0Source(folder), GamePatches.OpenSource(found));
+            var overlay = new PatchedApp0Source(new FolderApp0Source(folder), Cached(GamePatches.OpenSource(found), cache));
             patch = found;
             return overlay;
         }
@@ -89,7 +90,7 @@ public static class App0SourceFactory
 
     // Opens a DLC package (.pkg, PS4 or PS5) as add-on content. Throws InvalidDataException when the file
     // is not a DLC package. The caller disposes the source.
-    public static IApp0Source OpenAddon(string path)
+    public static IApp0Source OpenAddon(string path, PackageBlockCache? cache = null)
     {
         var fullPath = Path.GetFullPath(path);
         if (!fullPath.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase))
@@ -97,7 +98,19 @@ public static class App0SourceFactory
             throw new InvalidDataException($"'{fullPath}' is not a .pkg package.");
         }
 
-        return Ps4PackageSource.IsPackagePath(fullPath) ? Ps4PackageSource.OpenAddon(fullPath) : Ps5PackageSource.OpenAddon(fullPath);
+        return Cached(Ps4PackageSource.IsPackagePath(fullPath) ? Ps4PackageSource.OpenAddon(fullPath) : Ps5PackageSource.OpenAddon(fullPath), cache);
+    }
+
+    // Has a package's source read through the cache; every other source stays as it is.
+    private static IApp0Source Cached(IApp0Source source, PackageBlockCache? cache)
+    {
+        if (cache is not null)
+        {
+            (source as Ps5PackageSource)?.UseCache(cache);
+            (source as Ps4PackageSource)?.UseCache(cache);
+        }
+
+        return source;
     }
 
     // Opens the game folder held by the image. Throws InvalidDataException with a message that says

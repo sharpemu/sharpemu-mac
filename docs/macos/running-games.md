@@ -222,6 +222,7 @@ SharpEmu writes everything under one data root:
 | `user/savedata/<title ID>/` | Save data (`SHARPEMU_SAVEDATA_DIR` moves it) |
 | `user/patches/` | Game patches |
 | `user/mods/<title ID>/` | Game mods, one folder each, and which are enabled |
+| `user/package_cache/` | Package bytes kept from slow drives ([`SHARPEMU_PACKAGE_CACHE_GB`](configuration.md#package-cache)); safe to delete while no game runs |
 | `user/redzone_cache/` | Red-zone patch plans, one per executable as loaded; safe to delete |
 | `user/game-art/shortcut-splashes/` | Splash images shown while a shortcut starts its game |
 | `user/zar-cache/` | Unpacked parts of `.zar` archives |

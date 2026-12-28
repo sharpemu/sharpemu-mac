@@ -60,6 +60,9 @@ public sealed class Ps4PackageSource : TreeApp0Source
         Walk(pfs, pfs.GetUserRoot(), [], new HashSet<int>(), 0);
     }
 
+    // Keeps the package bytes read from now on in the cache, and takes them from there. Before other threads read.
+    internal void UseCache(PackageBlockCache cache) => _package.UseCache(cache, Path);
+
     // True for a readable .pkg file with the PS4 ("\x7FCNT") magic.
     public static bool IsPackagePath(string? path)
     {

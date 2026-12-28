@@ -22,10 +22,10 @@ public sealed class Ps5PackageBlockTests
 {
     private const int Half = 0x20000;
 
-    private sealed record Sample(byte[] Package, byte[] Data, List<PkgZarConverterTests.StoredBlock> Blocks);
+    internal sealed record Sample(byte[] Package, byte[] Data, List<PkgZarConverterTests.StoredBlock> Blocks);
 
     // One file of six blocks: five of two chunks whose second one goes on from the first, and one stored raw.
-    private static Sample BuildSample(bool breakSecondChunks = false)
+    internal static Sample BuildSample(bool breakSecondChunks = false)
     {
         var random = new System.Random(77);
         var data = new List<byte>();

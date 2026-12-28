@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Buffers.Binary;
+using System.Security.Cryptography;
 using Microsoft.Win32.SafeHandles;
 
 namespace SharpEmu.HLE.FileSystem.Pkg;
@@ -20,6 +22,7 @@ internal sealed class PackageSource : IDisposable
     // Sorted, non-overlapping.
     private (long Offset, byte[] Bytes)[] _snapshot = [];
     private long _frontier;
+    private PackageBlocks? _blocks;
 
     public PackageSource(string path)
         : this(InheritedFiles.OpenReadHandle(path), null)
@@ -160,7 +163,7 @@ internal sealed class PackageSource : IDisposable
             }
 
             FileReadObserver?.Invoke(position, next - position);
-            ReadFile(buffer.Slice((int)(position - offset), (int)(next - position)), position);
+            ReadStored(buffer.Slice((int)(position - offset), (int)(next - position)), position);
             position = next;
         }
 
@@ -197,6 +200,24 @@ internal sealed class PackageSource : IDisposable
         lock (_gate)
         {
             _recorded?.Add((offset, offset + count));
+        }
+    }
+
+    // From the block cache as far as it holds the bytes, the rest from the file.
+    private void ReadStored(Span<byte> buffer, long offset)
+    {
+        if (_blocks is not { } blocks)
+        {
+            ReadFile(buffer, offset);
+            return;
+        }
+
+        var cached = blocks.Read(offset, buffer);
+        if (cached < buffer.Length)
+        {
+            var rest = buffer[cached..];
+            ReadFile(rest, offset + cached);
+            blocks.Store(offset + cached, rest);
         }
     }
 
@@ -241,7 +262,28 @@ internal sealed class PackageSource : IDisposable
         return bytes;
     }
 
-    public void Dispose() => _handle.Dispose();
+    // Sends the reads from now on through the cache, when it takes this package. Before other threads read.
+    internal void UseCache(PackageBlockCache cache, string path) => _blocks ??= cache.Attach(this, path);
+
+    // Names the file's contents, wherever the file is: its length, its write time and a hash of both of its ends, where the
+    // headers and tables of a package are. Bypasses the cache.
+    internal UInt128 Identity()
+    {
+        const int End = 64 << 10;
+        var bytes = new byte[2 * sizeof(long) + 2 * End];
+        BinaryPrimitives.WriteInt64LittleEndian(bytes, Length);
+        BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(sizeof(long)), File.GetLastWriteTimeUtc(_handle).Ticks);
+        var count = (int)Math.Min(End, Length);
+        ReadFile(bytes.AsSpan(2 * sizeof(long), count), 0);
+        ReadFile(bytes.AsSpan(2 * sizeof(long) + End, count), Length - count);
+        return BinaryPrimitives.ReadUInt128LittleEndian(SHA256.HashData(bytes));
+    }
+
+    public void Dispose()
+    {
+        _blocks?.Dispose();
+        _handle.Dispose();
+    }
 }
 
 // A read-only, seekable Stream over a PackageSource for readers written against Stream (the PS4

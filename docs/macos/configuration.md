@@ -486,6 +486,7 @@ earlier behaviour, for comparisons.
 | `SHARPEMU_APR_MAPPING_ORDER` | on | The reads a title queues with the kernel's APR calls keep their place among its memory mapping commands (AMM): a change that takes the pages of a queued read waits until the read has landed, and a read waits for an earlier change of its pages. Behind a slow disk a read waits seconds for its turn, so a change that passed it made it fail or write over what came next. `0` runs the two without regard for each other. With `SHARPEMU_APR_STATS=1` the `[APR][STATS]` line counts what was held (`reads_held`, `changes_held`, with the time) and the buffers that ended at a failed command (`failed`); a failed buffer is always logged as `ampr.apr command failed`. |
 | `SHARPEMU_APR_READ_AHEAD` | on | The package blocks of the reads a title has queued are decoded ahead on other threads, so its streaming thread finds them done. Every byte, counter and result is still written in submission order. `0` decodes each block when its read runs. |
 | `SHARPEMU_PKG_HALF_BLOCKS` | on | A read of a title mounted from its package that ends in the first 128 KiB of a block loads and decodes only that half of it; the rest follows from there once a read needs it. `0` always loads whole blocks of 256 KiB. |
+| `SHARPEMU_PACKAGE_CACHE_GB=<n>` | off | For a title mounted from its package on a slow drive: keeps the package bytes it reads in `<data root>/user/package_cache`, up to `n` GB (0.125 to 1024), so that the next visit to the same place, or the next session, reads them from the data root's drive. See [Package cache](#package-cache). |
 | `SHARPEMU_PKG_STATS` | off | `1` logs a `[PKG][STATS]` line every five seconds with work: the reads of a title mounted from its package and their bytes (`read_mb`), the blocks decoded for them, how many only up to their first half and how many were finished later, the bytes loaded from the drive (`stored_mb`) and decoded, and the time of the loads with their decodes, added up over the threads. |
 | `SHARPEMU_AMM_RELEASE_FIRST` | on | A run of memory commands that both takes pages away and maps others releases the pages first, in a short change of its own, and maps the rest while the GPU worker carries on. `0` stops the worker for the whole run (30 to 80 ms in a title that streams its world). |
 | `SHARPEMU_AMM_RELEASE_BESIDE_WORKER` | on | With the GPU process on, its worker stands still only while it forgets the pages such a run takes; the guest process then unmaps them while the worker carries on. `0` keeps it standing until they are unmapped (about 1 ms a range). |
@@ -495,6 +496,33 @@ earlier behaviour, for comparisons.
 | `SHARPEMU_SRT_COMPILE_USES=<n>` | `16384` | A shader's resource plan is interpreted until it has asked for its compiled evaluator this often (2 to 11 times per evaluation). Compiling one takes 60 to 160 ms of a background thread. |
 | `SHARPEMU_HEAP_SWEEP` | on | While macOS reports memory pressure, the GPU process starts a full garbage collection in the background once the heap in use has grown by a quarter (at least 512 MB) since the last one, at most every 30 seconds. The runtime itself waits until the heap is 1.8 times as large. `0` leaves it to the runtime. |
 | `SHARPEMU_VA_HOLE_BASE=<hex>` | unset | Moves the guest's mappings out of the address range macOS reserves to this base. |
+
+## Package cache
+
+A title mounted from a package on a slow drive (an external one behind a USB 2 link gives about 30 MB/s) can ask for more than
+the drive delivers, and its world then appears late. `SHARPEMU_PACKAGE_CACHE_GB=<n>` keeps what was read once on the drive of
+the data root, across sessions. The first visit is as slow as before; copying the package to the fast drive, where there is
+room, still beats the cache.
+
+- It keeps the bytes as the package stores them (compressed), below everything that decodes them. PS5 and PS4 packages, patches
+  and add-ons share the folder. The tables read while a package is opened are not kept.
+- A package is known by its length, its write time and a hash of its first and last 64 KB, not by its path: a changed file
+  starts anew, a moved one does not.
+- Every range has a checksum, checked at every read, so what a crash or a bad drive damaged is dropped and read from the package again.
+- At the limit, the part that was unused for the longest goes (a 64th of the limit, 16 MB to 1 GB at a time).
+- Writing never delays a read: it runs on a thread of its own, and is dropped when 32 MB are waiting.
+- It checks the free space of its drive every 64 MB it writes. With less than 40 GB free it stores nothing more in that session,
+  and says so in one `[WARN]` line. What it holds is still used.
+- It stays off, with one line in the log, for a package on the same volume as the data root, and in a second emulator that
+  runs at the same time.
+- Delete the folder `user/package_cache` to empty it, while no game runs.
+
+About every ten seconds with work, and once more with the totals when the title closes, the log has a line
+`[PKG][CACHE] hits= misses= hit_mb= stored_mb= dropped_writes= evicted_mb= bad_checksums= size_mb=`. A hit is a read answered
+from the cache alone; a read it could answer only in part counts as a miss, with that part in `hit_mb`. With
+`SHARPEMU_PKG_STATS=1`, `stored_mb` in the `[PKG][STATS]` line counts the bytes from both drives.
+
+`tools/SharpEmu.Tools.PackageCacheBench` measures both passes on a real package.
 
 ## Live switches, in-run A/B and the delay probe
 
