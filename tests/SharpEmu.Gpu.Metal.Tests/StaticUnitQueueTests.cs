@@ -14,12 +14,15 @@ public sealed class StaticUnitQueueTests
 {
     private readonly StaticUnitQueue _units = new();
     private bool _planWaits;
+    private double _now = 1000;
+
+    public StaticUnitQueueTests() => _units.Clock = () => _now;
 
     private static StaticShaderJob Job(ulong id) => new(id, StaticShaderKind.Graphics, id, 0, 0, 1, false);
 
     private (Taken Taken, ulong Id) Take()
     {
-        var taken = _units.Take(() => _planWaits, out var job);
+        var taken = _units.Take(() => _planWaits, () => _planWaits, out var job);
         return (taken, taken == Taken.Unit ? job.Id : 0);
     }
 
@@ -41,6 +44,48 @@ public sealed class StaticUnitQueueTests
         Assert.Equal((Taken.Unit, 2UL), Take());
         Assert.Equal((Taken.PlanDone, 0UL), Take());
         Assert.Equal((0, 3, 1), (_units.PlanLeft, _units.Count, _units.CreatedCount));
+    }
+
+    // An open-world title creates 2,000 programs while it loads and uses few of them: past the first half minute they are
+    // guesses like the plan's, and compiling them must not take the machine from its frames all session.
+    [Fact]
+    public void AProgramCreatedAWhileAgoWaitsAsThePlanDoes()
+    {
+        _units.SetPlan([Job(1)]);
+        _units.AddCreated(Job(8) with { CodeSize = 9000 });
+        _units.AddCreated(Job(9) with { CodeSize = 8000 });
+        _planWaits = true;
+        _now += StaticUnitQueue.FreshSeconds;
+        Assert.Equal((Taken.Unit, 8UL), Take());
+
+        _now += 1;
+        Assert.Equal((Taken.PlanWaits, 0UL), Take());
+        Assert.Equal(1, _units.CreatedLeft);
+
+        // A smaller one just created goes ahead of it, and one the game creates again is fresh again.
+        _units.AddCreated(Job(10) with { CodeSize = 100 });
+        Assert.Equal((Taken.Unit, 10UL), Take());
+        Assert.Equal((Taken.PlanWaits, 0UL), Take());
+        _units.AddCreated(Job(9) with { CodeSize = 8000 });
+        Assert.Equal((Taken.Unit, 9UL), Take());
+
+        // There is room again: nothing was lost.
+        _units.AddCreated(Job(11));
+        _now += StaticUnitQueue.FreshSeconds * 2;
+        Assert.Equal((Taken.PlanWaits, 0UL), Take());
+        _planWaits = false;
+        Assert.Equal([11UL, 1UL], Enumerable.Range(0, 2).Select(_ => Take().Id));
+        Assert.Equal(Taken.PlanDone, Take().Taken);
+    }
+
+    // The extra workers of a loading screen, which run only while nothing is rendered, take the old ones too.
+    [Fact]
+    public void AWorkerOfALoadingScreenTakesProgramsOfAnyAge()
+    {
+        _units.AddCreated(Job(8));
+        _now += StaticUnitQueue.FreshSeconds * 10;
+        Assert.Equal(Taken.Unit, _units.Take(static () => true, null, out var job));
+        Assert.Equal(8UL, job.Id);
     }
 
     [Fact]
@@ -143,7 +188,7 @@ public sealed class StaticUnitQueueTests
         var seen = new ConcurrentQueue<ulong>();
         var workers = Enumerable.Range(0, 4).Select(_ => new Thread(() =>
         {
-            while (_units.Take(static () => false, out var job) == Taken.Unit)
+            while (_units.Take(static () => false, null, out var job) == Taken.Unit)
             {
                 seen.Enqueue(job.Id);
             }

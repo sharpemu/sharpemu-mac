@@ -508,7 +508,8 @@ internal static class MetalStaticPrecompile
         return records;
     }
 
-    // The plan waits while the game's frames leave no room (SHARPEMU_SHADER_PRECOMPILE_YIELD, on unless 0). Said once.
+    // The plan and what the game created a while ago wait while its frames leave no room (SHARPEMU_SHADER_PRECOMPILE_YIELD, on
+    // unless 0). Said once.
     private static bool MustYield()
     {
         if (LiveSwitches.PrecompileYield.Value == 0 || !PrecompileHeadroom.Shared.IsShort(Stopwatch.GetTimestamp()))
@@ -561,8 +562,10 @@ internal static class MetalStaticPrecompile
         }
 
         var lastReport = Stopwatch.GetTimestamp();
-        Func<bool> planWaits = onlyIdle ? static () => true :
-            hold ? static () => MetalShaderPrewarm.Gate.InBackground && MustYield() : MustYield;
+        Func<bool> waits = hold ? static () => MetalShaderPrewarm.Gate.InBackground && MustYield() : MustYield;
+        Func<bool> planWaits = onlyIdle ? static () => true : waits;
+        // The ones that only work while nothing is rendered are there for what the game created.
+        var createdWait = onlyIdle ? null : waits;
         var lowered = !hold;
         while (!_stopping)
         {
@@ -592,7 +595,7 @@ internal static class MetalStaticPrecompile
                 continue;
             }
 
-            var taken = _units.Take(planWaits, out var job);
+            var taken = _units.Take(planWaits, createdWait, out var job);
             if (taken == StaticUnitQueue.Taken.PlanDone && hold)
             {
                 break;
