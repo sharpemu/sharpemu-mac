@@ -64,21 +64,30 @@ internal sealed partial class MetalRenderHost
     // Two ways per set, the more recently used first.
     private const int StagePlanSets = 1024;
     private readonly StagePlan?[] _stagePlans = new StagePlan?[StagePlanSets * 2];
+    private const int StagePlanMarks = 8192;
+    private readonly uint[] _stagePlanSeen = new uint[StagePlanMarks];
+
+    /// <summary>Whether a plan is kept only for arrays bound before (tests of a plan's answers keep one at once).</summary>
+    internal bool StagePlanOnSecondUse { get; set; } = true;
     private TextureMemoEntry?[] _stagePlanEntries = [];
     private long _textureMemoGeneration;
     private long _samplerGeneration;
 
     private long _stagePlanHits, _stagePlanAbsent, _stagePlanMemoCleared, _stagePlanSamplersCleared, _stagePlanMovie;
     private long _stagePlanStores, _stagePlanEvictions, _stagePlanStaleImages, _stagePlanImageLookups;
-    private long _stagePlanSamplerClass, _stagePlanVerified;
+    private long _stagePlanSamplerClass, _stagePlanVerified, _stagePlanFirstUses;
 
     internal (long Hits, long Absent, long MemoCleared, long Stores, long StaleImages, long ImageLookups, long Verified) StagePlanCounts =>
         (_stagePlanHits, _stagePlanAbsent, _stagePlanMemoCleared, _stagePlanStores, _stagePlanStaleImages, _stagePlanImageLookups,
             _stagePlanVerified);
 
+    // The arrays' identity: the high bits pick the set, the low ones the mark that says they were seen.
+    private static uint StagePlanMark(int stage, uint[][] images, uint[][] samplers) =>
+        ((uint)RuntimeHelpers.GetHashCode(images) * 0x9E3779B1u) ^ ((uint)RuntimeHelpers.GetHashCode(samplers) * 0x85EBCA77u) ^
+            ((uint)stage * 0xC2B2AE3Du);
+
     private static int StagePlanSet(int stage, uint[][] images, uint[][] samplers) =>
-        (int)((((uint)RuntimeHelpers.GetHashCode(images) * 0x9E3779B1u) ^ ((uint)RuntimeHelpers.GetHashCode(samplers) * 0x85EBCA77u) ^
-            ((uint)stage * 0xC2B2AE3Du)) >> 22) & (StagePlanSets - 1);
+        (int)(StagePlanMark(stage, images, samplers) >> 22);
 
     private static bool PlanFor([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] StagePlan? plan, int stage, ShaderProgramInfo program,
         ResourceSnapshot snapshot) =>
@@ -105,7 +114,8 @@ internal sealed partial class MetalRenderHost
         }
 
         store = true;
-        var way = StagePlanSet(stage, snapshot.Images, snapshot.Samplers) * 2;
+        var mark = StagePlanMark(stage, snapshot.Images, snapshot.Samplers);
+        var way = (int)(mark >> 22) * 2;
         var plan = _stagePlans[way];
         if (!PlanFor(plan, stage, program, snapshot))
         {
@@ -113,6 +123,18 @@ internal sealed partial class MetalRenderHost
             if (!PlanFor(plan, stage, program, snapshot))
             {
                 _stagePlanAbsent++;
+                // A snapshot whose descriptors change with every draw comes with new arrays every time, and its plan, a copy of
+                // each entry and handle, only pushed out one that was used: 21,700 of 21,700 stored in two seconds of an
+                // open-world title. So a plan is kept for arrays seen before. The marks are a hint: two arrays that share one
+                // store a plan early or a use late, never a wrong one.
+                ref var seen = ref _stagePlanSeen[mark & (StagePlanMarks - 1)];
+                if (StagePlanOnSecondUse && seen != mark)
+                {
+                    seen = mark;
+                    store = false;
+                    _stagePlanFirstUses++;
+                }
+
                 return null;
             }
 
@@ -233,10 +255,10 @@ internal sealed partial class MetalRenderHost
         var text = $"stage_plan=(hits={_stagePlanHits} absent={_stagePlanAbsent} memo_cleared={_stagePlanMemoCleared} " +
             $"samplers_cleared={_stagePlanSamplersCleared} movie={_stagePlanMovie} stores={_stagePlanStores} " +
             $"evictions={_stagePlanEvictions} stale_images={_stagePlanStaleImages} image_lookups={_stagePlanImageLookups} " +
-            $"sampler_class={_stagePlanSamplerClass} verified={_stagePlanVerified})";
+            $"sampler_class={_stagePlanSamplerClass} verified={_stagePlanVerified} first_uses={_stagePlanFirstUses})";
         _stagePlanHits = _stagePlanAbsent = _stagePlanMemoCleared = _stagePlanSamplersCleared = _stagePlanMovie = 0;
         _stagePlanStores = _stagePlanEvictions = _stagePlanStaleImages = _stagePlanImageLookups = 0;
-        _stagePlanSamplerClass = _stagePlanVerified = 0;
+        _stagePlanSamplerClass = _stagePlanVerified = _stagePlanFirstUses = 0;
         return text;
     }
 }
