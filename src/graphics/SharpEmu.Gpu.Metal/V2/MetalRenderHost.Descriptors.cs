@@ -3527,10 +3527,9 @@ internal sealed partial class MetalRenderHost
             MetalV2Native.SendVoidValue(descriptor, MetalNative.Selector("setMaxAnisotropy:"), anisotropy);
             if (mipFilter != 0)
             {
-                MetalV2Native.SendVoidFloatValue(
-                    descriptor, MetalNative.Selector("setLodMinClamp:"), words.MinLod / 256.0f);
-                MetalV2Native.SendVoidFloatValue(
-                    descriptor, MetalNative.Selector("setLodMaxClamp:"), words.MaxLod / 256.0f);
+                var (minLod, maxLod) = MetalV2Formats.SamplerLodRange(words);
+                MetalV2Native.SendVoidFloatValue(descriptor, MetalNative.Selector("setLodMinClamp:"), minLod);
+                MetalV2Native.SendVoidFloatValue(descriptor, MetalNative.Selector("setLodMaxClamp:"), maxLod);
             }
 
             if (words.DepthCompareFunction != 0)

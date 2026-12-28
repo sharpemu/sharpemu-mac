@@ -389,7 +389,7 @@ public static partial class Gen5MslTranslator
                     NormalizeHalfBits(ReadMinimumHalfBits(instruction, 0), signed: false)),
                 "VSatPkU8I16" => EmitSaturatePackU8(instruction),
                 // RPI is floor(x + 0.5) (round to nearest, ties up); FLR is floor(x).
-                "VCvtRpiI32F32" => SaturatedFloatToInt(Temp("float", $"floor({F(instruction, 0)} + 0.5f)")),
+                "VCvtRpiI32F32" => SaturatedFloatToInt(RoundHalfUp(F(instruction, 0))),
                 "VCvtFlrI32F32" => SaturatedFloatToInt(Temp("float", $"floor({F(instruction, 0)})")),
                 "VCvtF32Ubyte0" => FloatResult(instruction, $"(float)(({RawSource(instruction, 0)}) & 0xFFu)"),
                 "VCvtF32Ubyte1" => FloatResult(instruction, $"(float)((({RawSource(instruction, 0)}) >> 8) & 0xFFu)"),
@@ -819,6 +819,15 @@ public static partial class Gen5MslTranslator
             Pick($"{x} >= 4294967296.0f", "0xFFFFFFFFu", $"(uint)clamp({Number(x)}, 0.0f, 4294967040.0f)");
 
         // V_CVT_I32_F32 and the rounding variants: saturate to INT_MIN..INT_MAX, NaN is 0.
+        // floor(x + 0.5) of the exact sum. The sum in f32 rounds up to the next integer just below a half
+        // (0.49999997 + 0.5 = 1) and for odd integers past 2^23; what floor leaves over is exact.
+        private string RoundHalfUp(string source)
+        {
+            var x = Temp("float", source);
+            var floor = Temp("float", $"floor({x})");
+            return Temp("float", $"{floor} + ({x} - {floor} >= 0.5f ? 1.0f : 0.0f)");
+        }
+
         private string SaturatedFloatToInt(string x) =>
             AsUInt(Pick($"{x} >= 2147483648.0f", "2147483647", $"(int)clamp({Number(x)}, -2147483648.0f, 2147483520.0f)"));
 

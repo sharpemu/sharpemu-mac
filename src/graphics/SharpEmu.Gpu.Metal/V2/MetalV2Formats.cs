@@ -470,6 +470,11 @@ internal static class MetalV2Formats
         };
     }
 
+    // The levels a guest sampler is clamped to: a largest level below the smallest leaves the smallest, where Metal does not
+    // define what it samples.
+    public static (float Min, float Max) SamplerLodRange(in SamplerDescriptorWords words) =>
+        (words.MinLod / 256.0f, Math.Max(words.MinLod, words.MaxLod) / 256.0f);
+
     // Guest sampler clamp codes to MTLSamplerAddressMode. MIRROR_ONCE_BORDER (7) samples
     // mirror-once-to-edge and the shader substitutes the border past the mirrored copy; the
     // half-border modes take their nearest host mode, a deviation the sampler reports.
