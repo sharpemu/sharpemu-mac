@@ -15,6 +15,8 @@ namespace SharpEmu.Libs.Tests.HLE;
 public sealed class FrameOverlapTrackerTests
 {
     private static readonly long Millisecond = Stopwatch.Frequency / 1000;
+    private const ulong Page = TrackerLayout.PageBytes;
+    private const ulong Block = TrackerLayout.BlockBytes;
 
     private sealed class FakeWatches : IFrameOverlapWatches
     {
@@ -59,7 +61,7 @@ public sealed class FrameOverlapTrackerTests
     {
         var watches = new FakeWatches();
         var tracker = Create(watches);
-        tracker.MarkRead(0x10000, 0x2000, OverlapRead.InPlace);
+        tracker.MarkRead(0x10000, 2 * Page, OverlapRead.InPlace);
         tracker.MarkRead(0x20000, 0x1000, OverlapRead.Staged);
         tracker.NoteWrite(0x30000, 0x1000, OverlapWrite.Storage);
         tracker.NoteWrite(0x40008, 8, OverlapWrite.EopDestination);
@@ -73,7 +75,7 @@ public sealed class FrameOverlapTrackerTests
         tracker.DrainRequests();
 
         Assert.Equal(1, watches.Counts[(0x10000, false)]);
-        Assert.Equal(1, watches.Counts[(0x11000, false)]);
+        Assert.Equal(1, watches.Counts[(0x10000 + Page, false)]);
         Assert.Equal(1, watches.Counts[(0x30000, true)]);
         Assert.Equal(1, watches.Counts[(0x40000, true)]);
         Assert.False(watches.Counts.ContainsKey((0x20000, false)));
@@ -166,7 +168,7 @@ public sealed class FrameOverlapTrackerTests
         var watches = new FakeWatches();
         watches.ReadWatchedElsewhere.Add(0x30000);
         var tracker = Create(watches, maxPages: 2);
-        tracker.NoteWrite(0x30000, 0x3000, OverlapWrite.Writeback);
+        tracker.NoteWrite(0x30000, 3 * Page, OverlapWrite.Writeback);
         tracker.OnBoundaryAdmitted(0, 0);
         tracker.OnFrameCommitted(1);
         tracker.OnCompleted(1);
@@ -174,8 +176,8 @@ public sealed class FrameOverlapTrackerTests
 
         // The one read bit belongs to someone else: write-watched instead, and two pages fit the cap.
         Assert.Equal(1, watches.Counts[(0x30000, false)]);
-        Assert.Equal(1, watches.Counts[(0x31000, true)]);
-        Assert.False(watches.Counts.ContainsKey((0x32000, true)));
+        Assert.Equal(1, watches.Counts[(0x30000 + Page, true)]);
+        Assert.False(watches.Counts.ContainsKey((0x30000 + 2 * Page, true)));
         tracker.OnBoundaryAdmitted(0, 0);
         tracker.DrainRequests();
         Assert.Equal(0, watches.Live);
@@ -252,7 +254,7 @@ public sealed class FrameOverlapTrackerTests
         tracker.MarkRead(0x20000, 0x100, OverlapRead.InPlace);
         tracker.MarkRead(0x60000, 0x10, OverlapRead.DeviceAddress, program: 0xDA);
         tracker.NoteWrite(0x30000, 0x100, OverlapWrite.Storage, program: 0xABC);
-        tracker.NoteWrite(0x31800, 0x10, OverlapWrite.Storage);
+        tracker.NoteWrite(0x30000 + Page + 0x800, 0x10, OverlapWrite.Storage);
         tracker.NoteWrite(0x40008, 8, OverlapWrite.CpWrite);
         tracker.OnBoundaryAdmitted(0, 0);
         _now = 10 * Millisecond;
@@ -265,7 +267,7 @@ public sealed class FrameOverlapTrackerTests
         Assert.True(tracker.TryHandleFault(FaultKind.Write, 0x10F00, out _)); // read set, other bytes of the page
         Assert.True(tracker.TryHandleFault(FaultKind.Write, 0x20010, out _)); // read set, inside the bound range
         Assert.True(tracker.TryHandleFault(FaultKind.Read, 0x30010, out _));  // GPU-valued store: a real wait
-        Assert.True(tracker.TryHandleFault(FaultKind.Read, 0x31000, out _));  // shares the page only
+        Assert.True(tracker.TryHandleFault(FaultKind.Read, 0x30000 + Page, out _));  // shares the page only
         Assert.True(tracker.TryHandleFault(FaultKind.Read, 0x4000C, out _));  // a CP write: landed at publication
         Assert.True(tracker.TryHandleFault(FaultKind.Write, 0x60008, out _)); // device-address reach itself
         _now = 55 * Millisecond;
@@ -303,11 +305,11 @@ public sealed class FrameOverlapTrackerTests
     public void ThePageSetCountsDistinctPagesAcrossBlocks()
     {
         var set = new OverlapPageSet();
-        Assert.Equal(3, set.Add(0x3FF000, 0x2001));
-        Assert.Equal(0, set.Add(0x400000, 0x1000));
-        Assert.True(set.Contains(0x401FFF));
-        Assert.False(set.Contains(0x402000));
-        Assert.True(set.ContainsAny(0x3FE000, 0x1001));
+        Assert.Equal(3, set.Add(Block - Page, 2 * Page + 1));
+        Assert.Equal(0, set.Add(Block, Page));
+        Assert.True(set.Contains(Block + 2 * Page - 1));
+        Assert.False(set.Contains(Block + 2 * Page));
+        Assert.True(set.ContainsAny(Block - 2 * Page, Page + 1));
         Assert.Equal(3, set.Count);
     }
 

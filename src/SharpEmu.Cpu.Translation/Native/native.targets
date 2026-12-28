@@ -1,0 +1,33 @@
+<!--
+Copyright (C) 2026 SharpEmu Emulator Project
+SPDX-License-Identifier: GPL-2.0-or-later
+-->
+
+<!--
+  Builds libsharpemu-translation.dylib (writing JIT memory, handling faults in it) and copies it to the output. Imported
+  by the projects whose process runs translated code, not by SharpEmu.Cpu.Translation itself: the x86-64 emulator
+  references that too, and an arm64 library must not get into its app.
+-->
+<Project>
+
+  <ItemGroup Condition="$([MSBuild]::IsOSPlatform('OSX'))">
+    <TranslationNativeSource Include="$(MSBuildThisFileDirectory)*.c" />
+  </ItemGroup>
+
+  <PropertyGroup Condition="$([MSBuild]::IsOSPlatform('OSX'))">
+    <!-- IntermediateOutputPath is not set yet here; an empty one would put the library next to the sources. -->
+    <TranslationNativeDirectory>$(BaseIntermediateOutputPath)native/</TranslationNativeDirectory>
+    <TranslationNativeLibrary>$(TranslationNativeDirectory)libsharpemu-translation.dylib</TranslationNativeLibrary>
+  </PropertyGroup>
+
+  <Target Name="SharpEmuBuildTranslationNative" BeforeTargets="AssignTargetPaths" Condition="'$(TranslationNativeLibrary)' != ''"
+    Inputs="@(TranslationNativeSource);$(MSBuildThisFileFullPath)" Outputs="$(TranslationNativeLibrary)">
+    <MakeDir Directories="$(TranslationNativeDirectory)" />
+    <Exec Command="xcrun clang -arch arm64 -mmacosx-version-min=15.0 -O2 -Wall -Wextra -Werror -fvisibility=hidden -dynamiclib -install_name @rpath/libsharpemu-translation.dylib -o &quot;$(TranslationNativeLibrary)&quot; @(TranslationNativeSource->'&quot;%(FullPath)&quot;', ' ')" />
+  </Target>
+
+  <ItemGroup Condition="'$(TranslationNativeLibrary)' != ''">
+    <None Include="$(TranslationNativeLibrary)" Link="libsharpemu-translation.dylib" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+
+</Project>

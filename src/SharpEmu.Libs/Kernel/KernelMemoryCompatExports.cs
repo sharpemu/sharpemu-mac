@@ -209,10 +209,10 @@ public static partial class KernelMemoryCompatExports
 
     private static ulong _nextVirtualAddress;
     // Start the address search outside the host memory regions.
-    // On macOS, also exclude the graphics memory region below 0x7000000000.
+    // On macOS, also exclude the range the host keeps to itself.
     private static readonly ulong DefaultMapSearchBase =
         OperatingSystem.IsWindows() ? 0x1_0000_0000UL :
-        OperatingSystem.IsMacOS() ? 0x70_0000_0000UL : 0x20_0000_0000UL;
+        OperatingSystem.IsMacOS() ? GuestMemoryLayout.HostPlacementStart : 0x20_0000_0000UL;
     private const ulong Gen5KernelPlacementBase = 0x2_0000_0000UL;
 
     // The PS5 kernel places Gen5 mappings from 0x2_0000_0000 (upstream #1242), and a guest sees the
@@ -222,7 +222,8 @@ public static partial class KernelMemoryCompatExports
     // KERN_NO_SPACE from 0xF_C000_0000 to 0x70_0000_0000), so the Gen5 base applies there too. A search
     // that runs into the guard moves past it: the host refuses the reservation and the backing search
     // jumps to the next unmapped host range. SHARPEMU_GEN5_LOW_PLACEMENT=0 keeps the old macOS base
-    // (DefaultMapSearchBase) for Gen5 titles.
+    // (DefaultMapSearchBase) for Gen5 titles. So does a host that has its own memory in the low range
+    // (GuestMemoryLayout.LowAddressesAreGuests), where a title's mappings would end up between the host's.
     private static readonly bool Gen5LowPlacementOnMacOS =
         !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_GEN5_LOW_PLACEMENT"), "0", StringComparison.Ordinal);
 
@@ -230,7 +231,8 @@ public static partial class KernelMemoryCompatExports
 
     private static ulong GuestPlacementBase(CpuContext ctx) =>
         ctx.TargetGeneration == Generation.Gen5 &&
-        (!OperatingSystem.IsMacOS() || (Gen5LowPlacementOverride ?? Gen5LowPlacementOnMacOS))
+        (!OperatingSystem.IsMacOS() ||
+         (Gen5LowPlacementOverride ?? (Gen5LowPlacementOnMacOS && GuestMemoryLayout.LowAddressesAreGuests)))
             ? Gen5KernelPlacementBase
             : DefaultMapSearchBase;
     private static ulong _threadAtexitCountCallback;

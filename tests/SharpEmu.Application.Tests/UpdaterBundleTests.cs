@@ -52,6 +52,17 @@ public sealed class UpdaterBundleTests : IDisposable
         Assert.Equal(inBundle, platform.AppBundle);
     }
 
+    /// <summary>It must never replace itself with the build that needs Rosetta.</summary>
+    [Theory]
+    [InlineData(true, "osx-arm64-app", ".zip")]
+    [InlineData(false, "osx-arm64", ".tar.gz")]
+    public void TheNativeEmulatorHasStreamsOfItsOwn(bool inBundle, string rid, string extension)
+    {
+        var platform = Updater.SelectPlatform(true, false, false, Architecture.Arm64, inBundle, translatesGuestCode: true);
+
+        Assert.Equal((rid, extension, inBundle), (platform!.Rid, platform.Extension, platform.AppBundle));
+    }
+
     [Fact]
     public void OtherPlatformsStillNeedAnX64Process()
     {

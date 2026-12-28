@@ -381,6 +381,22 @@ internal static partial class Program
     /// </summary>
     private static bool CheckHostArchitecture()
     {
+#if SHARPEMU_CPU_MACOS_ARM64
+        // The native arm64 build translates guest code (SharpEmu.Cpu.Translation).
+        if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
+        {
+            // Both processes would be arm64, and what they share is laid out in 4 KiB pages.
+            if (!string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_GPU_PROCESS"), "1", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            Console.Error.WriteLine(
+                "[LOADER][ERROR] SHARPEMU_GPU_PROCESS=1 is for the x64 build. The native arm64 build renders in its own process.");
+            return false;
+        }
+
+#endif
         if (RuntimeInformation.ProcessArchitecture == Architecture.X64)
         {
             return true;
@@ -444,6 +460,7 @@ internal static partial class Program
         }
 
         SharpEmuLog.MinimumLevel = logLevel;
+        HostComposition.PrepareGuestAddresses();
         if (!HostVideoHost.TryConfigureVideo(videoOptions))
         {
             Console.Error.WriteLine("[LOADER][ERROR] Video options cannot change while a presenter is active.");

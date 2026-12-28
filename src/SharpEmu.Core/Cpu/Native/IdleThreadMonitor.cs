@@ -26,6 +26,7 @@ internal sealed class IdleThreadMonitor(
     internal const string LogEnvironmentVariable = "SHARPEMU_LOG_IDLE_THREADS";
 
     private const int PeriodsPerSleepReport = 100;
+    private const int StopMilliseconds = 2000;
 
     private sealed class Suspect
     {
@@ -40,6 +41,7 @@ internal sealed class IdleThreadMonitor(
     private readonly HashSet<string> _reportedRefusals = [];
     private readonly bool _logs = Environment.GetEnvironmentVariable(LogEnvironmentVariable) == "1";
     private volatile bool _stopping;
+    private Thread? _thread;
 
     /// <summary>The share of a core from which a thread is looked at.</summary>
     internal double SuspiciousShare { get; init; } = 0.4;
@@ -47,10 +49,21 @@ internal sealed class IdleThreadMonitor(
     /// <summary>The most periods between two looks at a thread that stays busy.</summary>
     internal int LongestBackoffPeriods { get; init; } = 100;
 
-    internal void Start() =>
-        new Thread(Run) { IsBackground = true, Name = "SharpEmu idle loop monitor" }.Start();
+    internal void Start()
+    {
+        _thread = new Thread(Run) { IsBackground = true, Name = "SharpEmu idle loop monitor" };
+        _thread.Start();
+    }
 
-    internal void Stop() => _stopping = true;
+    /// <summary>Waits for the end, so that no guest code is changed while the session goes away.</summary>
+    internal void Stop()
+    {
+        _stopping = true;
+        if (_thread is { } thread && !thread.Join(StopMilliseconds))
+        {
+            Console.Error.WriteLine("[LOADER][WARN] The idle loop monitor did not end in time.");
+        }
+    }
 
     private void Run()
     {
@@ -62,6 +75,7 @@ internal sealed class IdleThreadMonitor(
             threads = snapshotThreads();
             foreach (var thread in threads)
             {
+                if (_stopping) return;
                 Inspect(thread, period);
             }
 
@@ -176,7 +190,14 @@ internal sealed class IdleThreadMonitor(
         IdleWaitHooks.ResolveTarget,
         thread.ThreadPointer,
         threadPointerSlot,
-        KernelRuntimeCompatExports.TryReadHostTsc(out var clock) ? clock : 0);
+        ReadGuestCounter());
+
+    // What rdtsc gives in guest code.
+    private static ulong ReadGuestCounter()
+    {
+        if (DirectExecutionBackend.TranslatesGuestCode) return KernelRuntimeCompatExports.ReadTscCounter();
+        return KernelRuntimeCompatExports.TryReadHostTsc(out var clock) ? clock : 0;
+    }
 
     private bool IsGuestCode(ulong address)
     {

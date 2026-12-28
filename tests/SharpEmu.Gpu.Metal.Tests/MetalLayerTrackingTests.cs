@@ -518,7 +518,7 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
         public bool AllowsWrite(ulong address) => _pages.Allows(address, FaultKind.Write);
 
         // A store the guest makes: the page watch reports the page it hit.
-        public void Fault(ulong address) => _ = ((IGuestImageStore)Cache).MarkCpuWrite(address & ~0xFFFUL, 0x1000);
+        public void Fault(ulong address) => _ = ((IGuestImageStore)Cache).MarkCpuWrite(address & ~(TrackerLayout.PageBytes - 1), TrackerLayout.PageBytes);
 
         public void Submit()
         {
@@ -684,7 +684,7 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
 
     private sealed class AddressSpace : IGuestAddressSpace
     {
-        public ulong ProtectionPageSize => 4096;
+        public ulong ProtectionPageSize => TrackerLayout.PageBytes;
         public bool TryProtect(ulong address, ulong size, GuestPageProtection protection) => true;
         public ulong AllocateAt(ulong desiredAddress, ulong size, bool executable = true, bool allowAlternative = true) => throw new NotSupportedException();
         public bool TryBackFixedRange(ulong address, ulong size, bool executable) => throw new NotSupportedException();

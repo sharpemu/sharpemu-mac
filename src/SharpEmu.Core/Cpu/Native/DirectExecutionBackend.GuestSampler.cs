@@ -46,8 +46,8 @@ public sealed partial class DirectExecutionBackend
 	private static readonly string? _profileGuestRipThreadFilter =
 		Environment.GetEnvironmentVariable("SHARPEMU_PROFILE_GUEST_RIP_THREAD");
 
-	private const ulong GuestImageBase = 0x0000_0008_0000_0000UL;
-	private const ulong GuestImageLimit = 0x0000_0009_0000_0000UL;
+	private static ulong GuestImageBase => GuestMemoryLayout.ImageBase;
+	private static ulong GuestImageLimit => GuestMemoryLayout.ImageBase + GuestMemoryLayout.ImageAreaBytes;
 
 	private int _guestRipSamplerStarted;
 	private readonly ConcurrentDictionary<ulong, long> _guestRipSamples = new();

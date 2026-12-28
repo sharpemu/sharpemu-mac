@@ -723,7 +723,7 @@ public sealed class KernelRuntimeCompatExportsTests
         var memory = new FakeCpuMemory(MemoryBase, 0x1000);
         var context = new CpuContext(memory, Generation.Gen5);
         Assert.True(context.TryWriteUInt64(UnwindInfoAddress, UnwindInfoSize));
-        context[CpuRegister.Rdi] = 0x00000008_7FFF_1234;
+        context[CpuRegister.Rdi] = GuestMemoryLayout.ImageBase + 0x7FFF_1234;
         context[CpuRegister.Rsi] = 1;
         context[CpuRegister.Rdx] = UnwindInfoAddress;
 

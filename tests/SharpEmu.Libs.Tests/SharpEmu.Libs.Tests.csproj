@@ -75,8 +75,12 @@ SPDX-License-Identifier: GPL-2.0-or-later
        cannot load here (their native declarations and context layouts are
        this OS's siblings), and the whole point of the split is that a process
        carries exactly one. DirectExecutionPlatformFixture registers it. -->
-  <PropertyGroup Condition="'$(_SharpEmuHostOS)' == 'macos'">
+  <PropertyGroup Condition="'$(_SharpEmuHostOS)' == 'macos' And '$(SharpEmuNativeArm64)' != 'true'">
     <DefineConstants>$(DefineConstants);SHARPEMU_CPU_MACOS_X64</DefineConstants>
+  </PropertyGroup>
+  <!-- -p:SharpEmuNativeArm64=true runs these tests in a native arm64 process, with translated guest code. -->
+  <PropertyGroup Condition="'$(_SharpEmuHostOS)' == 'macos' And '$(SharpEmuNativeArm64)' == 'true'">
+    <DefineConstants>$(DefineConstants);SHARPEMU_CPU_MACOS_ARM64</DefineConstants>
   </PropertyGroup>
   <PropertyGroup Condition="'$(_SharpEmuHostOS)' == 'linux'">
     <DefineConstants>$(DefineConstants);SHARPEMU_CPU_LINUX_X64</DefineConstants>
@@ -85,8 +89,11 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <DefineConstants>$(DefineConstants);SHARPEMU_CPU_WINDOWS_X64</DefineConstants>
   </PropertyGroup>
 
-  <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'macos'">
+  <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'macos' And '$(SharpEmuNativeArm64)' != 'true'">
     <ProjectReference Include="..\..\src\platforms\macos\SharpEmu.Cpu.DirectExecution.MacOS.X64\SharpEmu.Cpu.DirectExecution.MacOS.X64.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'macos' And '$(SharpEmuNativeArm64)' == 'true'">
+    <ProjectReference Include="..\..\src\platforms\macos\SharpEmu.Cpu.DirectExecution.MacOS.Arm64\SharpEmu.Cpu.DirectExecution.MacOS.Arm64.csproj" />
   </ItemGroup>
   <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'linux'">
     <ProjectReference Include="..\..\src\platforms\linux\SharpEmu.Cpu.DirectExecution.Linux.X64\SharpEmu.Cpu.DirectExecution.Linux.X64.csproj" />

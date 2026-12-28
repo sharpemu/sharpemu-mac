@@ -866,15 +866,17 @@ public sealed unsafe class GuestFastPathBlockStubTests
 
     private const ulong MemoryCopySlowPathMarker = 0x5105_1A7B_AC4E_0001UL;
 
-    [Fact]
-    public void MemoryCopyStub_CopiesForwardAndReturnsTheDestination()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MemoryCopyStub_CopiesForwardAndReturnsTheDestination(bool translated)
     {
-        if (!CanRunStubs())
+        if (!CanCopy(translated))
         {
             return;
         }
 
-        using var stub = new MemoryCopyStub();
+        using var stub = new MemoryCopyStub(translated);
         var source = Enumerable.Range(1, 300).Select(value => (byte)value).ToArray();
         var destination = new byte[300];
         fixed (byte* sourcePointer = source)
@@ -887,15 +889,17 @@ public sealed unsafe class GuestFastPathBlockStubTests
         Assert.Equal(source, destination);
     }
 
-    [Fact]
-    public void MemoryCopyStub_HandlesADestinationBelowAnOverlappingSource()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MemoryCopyStub_HandlesADestinationBelowAnOverlappingSource(bool translated)
     {
-        if (!CanRunStubs())
+        if (!CanCopy(translated))
         {
             return;
         }
 
-        using var stub = new MemoryCopyStub();
+        using var stub = new MemoryCopyStub(translated);
         var buffer = Enumerable.Range(0, 64).Select(value => (byte)value).ToArray();
         fixed (byte* pointer = buffer)
         {
@@ -906,15 +910,17 @@ public sealed unsafe class GuestFastPathBlockStubTests
         Assert.Equal(Enumerable.Range(40, 24).Select(value => (byte)value), buffer.Skip(40));
     }
 
-    [Fact]
-    public void MemoryCopyStub_LeavesADestinationInsideTheSourceToTheManagedExport()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MemoryCopyStub_LeavesADestinationInsideTheSourceToTheManagedExport(bool translated)
     {
-        if (!CanRunStubs())
+        if (!CanCopy(translated))
         {
             return;
         }
 
-        using var stub = new MemoryCopyStub();
+        using var stub = new MemoryCopyStub(translated);
         var buffer = Enumerable.Range(0, 64).Select(value => (byte)value).ToArray();
         var original = buffer.ToArray();
         fixed (byte* pointer = buffer)
@@ -926,15 +932,17 @@ public sealed unsafe class GuestFastPathBlockStubTests
         Assert.Equal(original, buffer);
     }
 
-    [Fact]
-    public void MemorySetStub_FillsEveryLengthAndLeavesTheEdgesCasesToTheManagedExport()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MemorySetStub_FillsEveryLengthAndLeavesTheEdgesCasesToTheManagedExport(bool translated)
     {
-        if (!CanRunStubs())
+        if (!CanCopy(translated))
         {
             return;
         }
 
-        using var stub = new MemoryCopyStub(memset: true);
+        using var stub = new MemoryCopyStub(translated, memset: true);
         var buffer = new byte[96];
         fixed (byte* pointer = buffer)
         {
@@ -961,16 +969,18 @@ public sealed unsafe class GuestFastPathBlockStubTests
     /// from the address the dispatch knows the request by. Where the answer is not the destination the stub makes the copy.
     /// </summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void MemoryStubs_LeaveADestinationUnderAWatchToTheManagedExport(bool memset)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void MemoryStubs_LeaveADestinationUnderAWatchToTheManagedExport(bool memset, bool translated)
     {
-        if (!CanRunStubs())
+        if (!CanCopy(translated))
         {
             return;
         }
 
-        const int page = 4096, pages = 200;
+        const int page = 1 << ReadOnlyPageMap.PageShift, pages = 200;
         byte* region = null;
         for (var hint = 0x10_0000_0000UL; region == null && hint < TrackerLayout.SpaceBytes; hint += 0x10_0000_0000UL)
         {
@@ -979,20 +989,23 @@ public sealed unsafe class GuestFastPathBlockStubTests
 
         Assert.True(region != null && (ulong)region + 2 * pages * page <= TrackerLayout.SpaceBytes, "no free pages below the tracked space");
         // One bit per page of the whole tracked space, as both maps have it; only the touched pages cost memory.
-        var map = (ulong*)HostMemory.Alloc(null, (nuint)(TrackerLayout.SpaceBytes >> 15), HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_READWRITE);
+        var map = (ulong*)HostMemory.Alloc(null, (nuint)(TrackerLayout.SpaceBytes >> (ReadOnlyPageMap.PageShift + 3)), HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_READWRITE);
         var cell = (nint*)NativeMemory.AllocZeroed((nuint)sizeof(nint));
         Assert.True(map != null);
         try
         {
-            using var stub = new MemoryCopyStub(memset, (nint)cell);
+            using var stub = new MemoryCopyStub(translated, memset, (nint)cell);
             var source = region + pages * page;
             new Span<byte>(source, pages * page).Fill(0x5A);
             var argument = memset ? (byte*)0x5A : source;
-            var first = (ulong)region >> 12;
+            var first = (ulong)region >> ReadOnlyPageMap.PageShift;
+            // Longer ones are not the memset stub's.
+            var longest = (int)Math.Min(199, DirectExecutionBackend.MemorySetStubMaxBytes / page) * page;
             // Page 57 starts another word of the map, or the ones around it do: every bit position is used.
             foreach (var (offset, length) in new[]
             {
-                (0, page), (0, page + 1), (1, page), (page - 1, page), (3 * page, 5 * page), (0x123, 70 * page), (0, 199 * page),
+                (0, page), (0, page + 1), (1, page), (page - 1, page), (3 * page, 5 * page), (0x123, Math.Min(70 * page, longest)), (0, longest),
+                (199 * page - longest, longest),
             })
             {
                 var destination = region + offset;
@@ -1034,20 +1047,25 @@ public sealed unsafe class GuestFastPathBlockStubTests
             // A shorter copy is not tested.
             *cell = (nint)map;
             map[first >> 6] = 1UL << (int)(first & 63);
-            Assert.Equal((ulong)region, stub.Call(region, argument, page - 1));
+            Assert.Equal((ulong)region, stub.Call(region, argument, DirectExecutionBackend.CopyWatchMinimumBytes - 1));
             Assert.Null(stub.TakeCall());
             // Nor one outside the tracked space, for which the map has no bits.
-            var outside = (byte*)NativeMemory.AlignedAlloc(2 * page, page);
+            byte* outside = null;
+            for (var hint = 2 * TrackerLayout.SpaceBytes; outside == null && hint < 8 * TrackerLayout.SpaceBytes; hint += TrackerLayout.SpaceBytes / 2)
+            {
+                outside = (byte*)HostMemory.Alloc((void*)hint, 2 * page, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_READWRITE);
+            }
+
+            Assert.True((ulong)outside >= TrackerLayout.SpaceBytes, "no free pages above the tracked space");
             try
             {
-                Assert.True((ulong)outside >= TrackerLayout.SpaceBytes, "the heap lies below the tracked space");
                 Assert.Equal((ulong)outside, stub.Call(outside, argument, 2 * page));
                 Assert.Null(stub.TakeCall());
                 Assert.Equal(-1, new ReadOnlySpan<byte>(outside, 2 * page).IndexOfAnyExcept((byte)0x5A));
             }
             finally
             {
-                NativeMemory.AlignedFree(outside);
+                _ = HostMemory.Free(outside, 0, HostMemory.MEM_RELEASE);
             }
         }
         finally
@@ -1066,8 +1084,20 @@ public sealed unsafe class GuestFastPathBlockStubTests
         // What the fallback was last entered with (RDI, RSI, RDX, RCX, R8, its return address), whether it was, and its answer.
         private readonly ulong* _slots = (ulong*)NativeMemory.AllocZeroed(8 * sizeof(ulong));
 
-        public MemoryCopyStub(bool memset = false, nint watchCell = 0)
+        // Runs the stub where the CPU cannot.
+        private readonly DirectExecutionBackend? _backend;
+        private readonly CpuContext? _context;
+
+        public MemoryCopyStub(bool translated, bool memset = false, nint watchCell = 0)
         {
+            if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            {
+                var modules = new ModuleManager();
+                modules.Freeze();
+                _backend = new DirectExecutionBackend(modules);
+                _context = new CpuContext(new FakeCpuMemory(0x10000, 0x1000), Generation.Gen5);
+            }
+
             Answer = MemoryCopySlowPathMarker;
             _page = (byte*)HostMemory.Alloc(
                 null,
@@ -1091,7 +1121,7 @@ public sealed unsafe class GuestFastPathBlockStubTests
 
             var stub = DirectExecutionBackend.EmitGuestFastPathStub(
                 memset ? DirectExecutionBackend.GuestFastPathStub.MemorySet : DirectExecutionBackend.GuestFastPathStub.MemoryCopy,
-                0, (nint)(_page + 0x400), watchCell);
+                0, (nint)(_page + 0x400), watchCell, translated);
             for (var i = 0; i < stub.Count; i++)
             {
                 _page[i] = stub[i];
@@ -1117,15 +1147,21 @@ public sealed unsafe class GuestFastPathBlockStubTests
             return calls == 0 ? null : (_slots[0], _slots[1], _slots[2], _slots[3], _slots[4], _slots[5]);
         }
 
-        public ulong Call(byte* destination, byte* source, nuint count) =>
-            ((delegate* unmanaged<byte*, byte*, nuint, ulong>)_page)(destination, source, count);
+        public ulong Call(byte* destination, byte* source, nuint count) => _backend is null
+            ? ((delegate* unmanaged<byte*, byte*, nuint, ulong>)_page)(destination, source, count)
+            : EmittedCode.Call(_backend, (nint)_page, _context!, (ulong)destination, (ulong)source, count);
 
         public void Dispose()
         {
+            _backend?.Dispose();
             _ = HostMemory.Free(_page, 0, HostMemory.MEM_RELEASE);
             NativeMemory.Free(_slots);
         }
     }
+
+    /// <summary>The stub for the translator is x86-64 code like the other one, so it runs in both kinds of process.</summary>
+    private static bool CanCopy(bool translated) => CanRunStubs() ||
+        translated && OperatingSystem.IsMacOS() && GuestExecution.IsTranslated;
 
     private static bool CanRunStubs() =>
         OperatingSystem.IsMacOS() && RuntimeInformation.ProcessArchitecture == Architecture.X64;

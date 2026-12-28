@@ -314,12 +314,15 @@ public sealed class BackingLifetimeTests
         var host = new ManagedViews(); var owner = new GuestSpaceOwner(host, 8192);
         Assert.True(owner.TryReserveAddressRange(0x100000, 0x4000));
         Assert.True(owner.TryEnterAliasAccess());
-        var disposing = Task.Run(owner.Dispose);
+        // Threads of their own: the pool may have none free for a second while other tests block theirs.
+        var disposing = Task.Factory.StartNew(owner.Dispose, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         try
         {
             Assert.True(SpinWait.SpinUntil(() => !owner.TryClearBacking(0, 1), 10000));
-            var protection = Task.Run(() => owner.SetTransientAccess(0x100000, 4096, HostPageProtection.ReadWrite));
-            Assert.False(await protection.WaitAsync(TimeSpan.FromSeconds(1)));
+            var protection = Task.Factory.StartNew(() => owner.SetTransientAccess(0x100000, 4096, HostPageProtection.ReadWrite),
+                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            // The alias access ends only below, so a gate Dispose still held would keep this waiting for good.
+            Assert.False(await protection.WaitAsync(TimeSpan.FromSeconds(10)));
             Assert.False(disposing.IsCompleted); Assert.Equal(0, host.Releases);
         }
         finally { owner.ExitAliasAccess(); }

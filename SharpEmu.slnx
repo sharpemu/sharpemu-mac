@@ -10,6 +10,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <Project Path="src/SharpEmu.LibAtrac9/SharpEmu.LibAtrac9.csproj" />
     <Project Path="src/SharpEmu.CLI/SharpEmu.CLI.csproj" />
     <Project Path="src/SharpEmu.Core/SharpEmu.Core.csproj" />
+    <Project Path="src/SharpEmu.Cpu.Translation/SharpEmu.Cpu.Translation.csproj" />
     <Project Path="src/SharpEmu.DebugClient/SharpEmu.DebugClient.csproj" />
     <Project Path="src/SharpEmu.Debugger/SharpEmu.Debugger.csproj" />
     <Project Path="src/SharpEmu.GpuHost/SharpEmu.GpuHost.csproj" />
@@ -39,6 +40,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <Project Path="src/platforms/macos/SharpEmu.Fonts.CoreTextMac/SharpEmu.Fonts.CoreTextMac.csproj" />
     <Project Path="src/platforms/linux/SharpEmu.Cpu.DirectExecution.Linux.X64/SharpEmu.Cpu.DirectExecution.Linux.X64.csproj" />
     <Project Path="src/platforms/linux/SharpEmu.Host.Linux/SharpEmu.Host.Linux.csproj" />
+    <Project Path="src/platforms/macos/SharpEmu.Cpu.DirectExecution.MacOS.Arm64/SharpEmu.Cpu.DirectExecution.MacOS.Arm64.csproj" />
     <Project Path="src/platforms/macos/SharpEmu.Cpu.DirectExecution.MacOS.X64/SharpEmu.Cpu.DirectExecution.MacOS.X64.csproj" />
     <Project Path="src/platforms/macos/SharpEmu.Host.MacOS/SharpEmu.Host.MacOS.csproj" />
     <Project Path="src/platforms/macos/SharpEmu.Platform.MacOS/SharpEmu.Platform.MacOS.csproj" />
@@ -55,6 +57,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <Project Path="tests/SharpEmu.GpuSplit.Tests/SharpEmu.GpuSplit.Tests.csproj" />
     <Project Path="tests/SharpEmu.Host.Memory.Tests/SharpEmu.Host.Memory.Tests.csproj" />
     <Project Path="tests/SharpEmu.Core.Memory.Tests/SharpEmu.Core.Memory.Tests.csproj" />
+    <Project Path="tests/SharpEmu.Cpu.Translation.Tests/SharpEmu.Cpu.Translation.Tests.csproj" />
     <Project Path="tests/SharpEmu.Libs.Tests/SharpEmu.Libs.Tests.csproj" />
     <Project Path="tests/SharpEmu.RosettaFlushStress/SharpEmu.RosettaFlushStress.csproj" />
     <Project Path="tests/SharpEmu.ShaderCompiler.Metal.Tests/SharpEmu.ShaderCompiler.Metal.Tests.csproj" />

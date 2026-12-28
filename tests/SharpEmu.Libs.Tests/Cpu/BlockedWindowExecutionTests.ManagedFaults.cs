@@ -5,8 +5,11 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Iced.Intel;
+#if SHARPEMU_CPU_MACOS_X64
 using SharpEmu.Cpu.DirectExecution.MacOS.X64;
+#endif
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 using Xunit;
 using static Iced.Intel.AssemblerRegisters;
 
@@ -15,8 +18,7 @@ namespace SharpEmu.Libs.Tests.Cpu;
 // Access faults of managed code on a thread that runs guest code: they are the runtime's, and the guest's stay ours.
 public sealed partial class BlockedWindowExecutionTests
 {
-    private const string MeasureVariable = "SHARPEMU_GUARD_FAULT_BENCH_OUTPUT";
-    private const ulong TrackedPage = 0x1000;
+    private const ulong TrackedPage = HostPage.Bytes;
 
     [Fact]
     public Task ANullDereferenceInAnImportFailsThatCallLikeAnyOtherException() =>
@@ -128,6 +130,9 @@ public sealed partial class BlockedWindowExecutionTests
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static int Length(int[] values) => values.Length;
 
+#if SHARPEMU_CPU_MACOS_X64
+    private const string MeasureVariable = "SHARPEMU_GUARD_FAULT_BENCH_OUTPUT";
+
     // Opt-in (SHARPEMU_GUARD_FAULT_BENCH_OUTPUT names the report): what a guest store to a guarded page costs with and
     // without the native step in the signal's entry, in alternating blocks of one process.
     [Fact]
@@ -238,4 +243,5 @@ public sealed partial class BlockedWindowExecutionTests
             Assert.Equal(0, PosixSignalLayout.Sigaction(signal, action, null));
         }
     }
+#endif
 }

@@ -4,6 +4,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using SharpEmu.HLE.Host;
 
 namespace SharpEmu.HLE;
 
@@ -41,9 +42,14 @@ public static unsafe partial class GuestImageWriteTracker
 
     private const int ProtRead = 0x1;
     private const int ProtWrite = 0x2;
+#if SHARPEMU_NATIVE_ARM64
+    // Guest code is translated, not run in place, and macOS refuses to make such a page executable.
+    private const int ProtExec = 0;
+#else
     private const int ProtExec = 0x4;
+#endif
     private const int ClockMonotonicRaw = 4;
-    private const ulong TrackingPageSize = 0x1000UL;
+    private const ulong TrackingPageSize = HostPage.Bytes;
     private const int RangeDisarmed = 0;
     private const int RangeArmed = 1;
     private const int RangeInvalidating = 2;
@@ -838,7 +844,7 @@ public static unsafe partial class GuestImageWriteTracker
         while (candidate < end)
         {
             _ = TryHandleWriteFault(candidate);
-            var nextPage = (candidate & ~0xFFFUL) + 0x1000UL;
+            var nextPage = (candidate & ~(HostPage.Bytes - 1)) + HostPage.Bytes;
             if (nextPage <= candidate)
             {
                 break;
@@ -1513,7 +1519,7 @@ public static unsafe partial class GuestImageWriteTracker
 
     private static (ulong Start, ulong Length) PageAlign(ulong address, ulong byteCount)
     {
-        const ulong pageMask = 0xFFFUL;
+        const ulong pageMask = TrackingPageSize - 1;
         var start = address & ~pageMask;
         var end = (address + byteCount + pageMask) & ~pageMask;
         return (start, end - start);

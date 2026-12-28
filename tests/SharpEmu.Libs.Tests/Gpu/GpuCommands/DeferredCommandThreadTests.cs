@@ -124,6 +124,7 @@ public sealed class DeferredCommandThreadTests
         DeferredCommandThread producer = null!;
         var moved = new List<(string Item, DeferredCommandThread.StoreSource Source)>();
         var held = new List<(string Item, bool Over, bool Beside)>();
+        using var asked = new ManualResetEventSlim();
         using var done = new ManualResetEventSlim();
         // Holds the first item, so that none has run while the ranges of the queued ones are asked for.
         using var asked = new ManualResetEventSlim();
@@ -163,6 +164,8 @@ public sealed class DeferredCommandThreadTests
         producer.Start();
         try
         {
+            // Nothing runs before the questions about what is queued are answered.
+            Assert.True(asked.Wait(TimeSpan.FromSeconds(10)));
             Assert.True(SpinWait.SpinUntil(() => { producer.RunBatch(long.MaxValue, 64, () => { }); return done.IsSet; }, TimeSpan.FromSeconds(10)));
             producer.ThrowIfFailed();
         }

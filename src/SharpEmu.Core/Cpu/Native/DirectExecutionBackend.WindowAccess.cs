@@ -9,6 +9,7 @@ using Iced.Intel;
 using SharpEmu.Core.Memory;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GuestMemory;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Kernel;
 
 namespace SharpEmu.Core.Cpu.Native;
@@ -178,6 +179,12 @@ public sealed partial class DirectExecutionBackend
     {
         get
         {
+            if (_translation is not null)
+            {
+                // No site is rewritten there: each one that met the window is translated with a look at its address.
+                return (_translation.Code.MovedSiteCount, 0, 0, 0, 0, 0);
+            }
+
             lock (ImportStubPatchGate)
             {
                 return (_windowSites.Count - _windowSitesFaulting - _windowSitesMoved, _windowSitesFaulting, _windowSiteSlowFaults, _windowJumpsAimedAnew, _windowSitesMoved, _windowCodeBytes);
@@ -189,7 +196,7 @@ public sealed partial class DirectExecutionBackend
     internal long WindowCodeEntries => Volatile.Read(ref _windowCodeEntries);
 
     private const int WindowBlockBytes = 0x10000;
-    private const int WindowNarrowBlockBytes = 0x1000;
+    private const int WindowNarrowBlockBytes = (int)HostPage.Bytes;
     private const int EntryJumpBytes = 5;
 
     // How much code behind a site is searched for registers it no longer needs.
@@ -205,6 +212,14 @@ public sealed partial class DirectExecutionBackend
 
         var native = record->ExceptionInformation[2];
         var access = record->ExceptionInformation[0];
+        if (_translation is not null)
+        {
+            // The translator goes to the twins by itself, for data (MovedRange) and for code (GuestTranslation), so code
+            // that gets here is not mapped or not executable there, and other accesses cannot be helped.
+            return access == 8 || !GuestAddressWindow.Contains(native) ? WindowFault.NotOurs :
+                RefuseWindowAccess(rip, native, "the instruction uses the stack pointer, or the access runs over an end of the window");
+        }
+
         if (GuestAddressWindow.Contains(native))
         {
             return access == 8 || native == rip
@@ -333,7 +348,7 @@ public sealed partial class DirectExecutionBackend
 
     private void NoteSteppedAccess(in Instruction instruction)
     {
-        if (IsSteppedAccess(in instruction) && GuestAddressWindow.Enabled)
+        if (_translation is null && IsSteppedAccess(in instruction) && GuestAddressWindow.Enabled)
         {
             _steppedAccesses.Add(instruction.IP);
         }

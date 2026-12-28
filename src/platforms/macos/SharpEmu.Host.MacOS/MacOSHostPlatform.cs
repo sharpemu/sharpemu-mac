@@ -22,5 +22,10 @@ internal sealed class MacOSHostPlatform : IHostPlatform
 
     public IHostInput Input { get; } = new WindowHostInput();
 
+#if SHARPEMU_NATIVE_ARM64
+    // Guest code does not read the host's counter here. The emulator answers for it, so any rate can be had.
+    public HostTscInstructionFacts ProbeTscInstructions() => new(true, true, "translated guest code");
+#else
     public HostTscInstructionFacts ProbeTscInstructions() => MacTscInstructionProbe.Facts;
+#endif
 }

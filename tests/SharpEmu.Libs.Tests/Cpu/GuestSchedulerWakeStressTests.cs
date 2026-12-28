@@ -33,7 +33,7 @@ public sealed class GuestSchedulerWakeStressTests
     private static readonly int Ok = (int)OrbisGen2Result.ORBIS_GEN2_OK;
     private static readonly int TimedOut = (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT;
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void SemaphoreProducersAndTimedConsumersLoseNoWakeups()
     {
         using var harness = new Harness();
@@ -85,7 +85,7 @@ public sealed class GuestSchedulerWakeStressTests
         Assert.Equal(consumers * perConsumer, consumed);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void BlockingPingPongPairsLoseNoWakeups()
     {
         using var harness = new Harness();
@@ -119,7 +119,7 @@ public sealed class GuestSchedulerWakeStressTests
 
     // The wait's import call is over at once and the guest thread parks: the overlay must see the time until the scheduler
     // runs it again as one call that waited, or it shows the thread as busy with guest code.
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void AParkedGuestThreadIsOneWaitingCallInTheOverlay()
     {
         const int waitImport = 77;
@@ -173,7 +173,7 @@ public sealed class GuestSchedulerWakeStressTests
         }
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void ContendedMutexCounterStaysExactWhileOwnersPark()
     {
         using var harness = new Harness();
@@ -220,7 +220,7 @@ public sealed class GuestSchedulerWakeStressTests
         Assert.Equal(threads * iterations, Interlocked.Read(ref counter));
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void UltMutexAndQueueWakeOnlyTheirOwnWaiters()
     {
         using var harness = new Harness();

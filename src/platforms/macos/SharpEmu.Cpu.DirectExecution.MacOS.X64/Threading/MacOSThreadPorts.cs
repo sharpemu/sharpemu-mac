@@ -3,11 +3,15 @@
 
 using System.Runtime.InteropServices;
 
+#if SHARPEMU_CPU_MACOS_ARM64
+namespace SharpEmu.Cpu.DirectExecution.MacOS.Arm64;
+#else
 namespace SharpEmu.Cpu.DirectExecution.MacOS.X64;
+#endif
 
 /// <summary>
-/// The Mach ports of this process's threads, found by the id guest threads record
-/// (<see cref="MacOSExecutionStubs.GetCurrentThreadId"/>).
+/// The Mach ports of this process's threads, found by the id guest threads record: the low half of what
+/// <c>pthread_threadid_np</c> gives.
 /// </summary>
 /// <remarks>
 /// Finding one lists every thread of the process, so the ports are kept: a right to a thread's port stays valid as a

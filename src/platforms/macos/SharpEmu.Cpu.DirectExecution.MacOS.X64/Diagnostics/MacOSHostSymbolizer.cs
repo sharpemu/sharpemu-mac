@@ -4,7 +4,11 @@
 using System.Runtime.InteropServices;
 using SharpEmu.Core.Cpu.Native.Platform;
 
+#if SHARPEMU_CPU_MACOS_ARM64
+namespace SharpEmu.Cpu.DirectExecution.MacOS.Arm64;
+#else
 namespace SharpEmu.Cpu.DirectExecution.MacOS.X64;
+#endif
 
 /// <summary>
 /// Resolves host addresses inside dyld-loaded images (system libraries, the GPU

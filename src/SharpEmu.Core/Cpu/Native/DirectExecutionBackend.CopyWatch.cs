@@ -53,9 +53,9 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.or(r10, rdi);
 		a.shr(r10, (byte)BitOperations.Log2(TrackerLayout.SpaceBytes));
 		a.jnz(ordinary);
-		a.shr(r9, 12);
+		a.shr(r9, ReadOnlyPageMap.PageShift);
 		a.mov(r10, rdi);
-		a.shr(r10, 12);
+		a.shr(r10, ReadOnlyPageMap.PageShift);
 		// R10 = the first page not tested yet, R9 = the last one.
 		a.Label(ref scan);
 		a.mov(r11, r10);

@@ -1,7 +1,6 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Runtime.InteropServices;
 using Iced.Intel;
 using SharpEmu.Core.Cpu;
 using SharpEmu.Core.Cpu.Native;
@@ -23,7 +22,7 @@ public sealed class ModuleStartThreadTests
     private const string CreateNid = "6UgtwV+0zb4";
     private const string JoinNid = "onNY9Byn-W8";
     private const string UsleepNid = "1jfXLRVzisc";
-    private const ulong Code = 0x9_0000_0000;
+    private static readonly ulong Code = ProgramAddresses.Beside(0x9_0000_0000);
     private const int CodeBytes = 0x4000;
     private const ulong WorkerResult = 0x77;
 
@@ -33,7 +32,7 @@ public sealed class ModuleStartThreadTests
     [Fact]
     public async Task AThreadOfAModuleStartRunsThroughTheNextStartAndTheEntry()
     {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !OperatingSystem.IsMacOS()) return;
+        if (!GuestExecution.IsAvailable || !OperatingSystem.IsMacOS()) return;
         if (Environment.GetEnvironmentVariable(Gen5NativeReturnSmokeTests.WorkerEnvironmentVariable) == "1")
         {
             RunGuest();

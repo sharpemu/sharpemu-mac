@@ -129,10 +129,10 @@ public sealed class GnmLoadExecRuntimeTests
                 new ModuleManager(), modsDirectory: repository.DirectoryPath);
             Assert.Equal(OrbisGen2Result.ORBIS_GEN2_OK, runtime.Run(application));
             Assert.Equal(Generation.Gen5, dispatcher.Generation);
-            Assert.Equal(0x8_0000_00C0UL, dispatcher.EntryPoint);
+            Assert.Equal(GuestMemoryLayout.ImageBase + 0xC0, dispatcher.EntryPoint);
             repository.SetEnabled("Executable", false);
             Assert.Equal(OrbisGen2Result.ORBIS_GEN2_OK, runtime.Run(application));
-            Assert.Equal(0x8_0000_00A0UL, dispatcher.EntryPoint);
+            Assert.Equal(GuestMemoryLayout.ImageBase + 0xA0, dispatcher.EntryPoint);
             Assert.Equal(original, File.ReadAllBytes(Path.Combine(app0, "eboot.bin")));
         }
         finally

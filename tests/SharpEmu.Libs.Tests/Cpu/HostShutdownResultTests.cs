@@ -8,7 +8,7 @@ namespace SharpEmu.Libs.Tests.Cpu;
 
 public sealed class HostShutdownResultTests
 {
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData(true, true, true, null, 123UL, false, true)]
     [InlineData(true, false, true, null, 0UL, false, false)]
     [InlineData(true, true, false, "native access violation", ulong.MaxValue, false, false)]
@@ -46,7 +46,7 @@ public sealed class HostShutdownResultTests
         else if (!success) Assert.DoesNotContain("repeating import loop", backend.LastError);
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void RequestDoesNotOverwriteAnExistingGuestFailure()
     {
         var modules = new ModuleManager(); modules.Freeze();

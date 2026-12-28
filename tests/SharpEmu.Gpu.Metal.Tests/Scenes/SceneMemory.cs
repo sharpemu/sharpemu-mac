@@ -21,7 +21,7 @@ internal sealed class SceneAddressSpace : IGuestAddressSpace, IProtectionBatchSp
 
     public int Confirmations => Volatile.Read(ref _confirmations);
 
-    public ulong ProtectionPageSize => 4096;
+    public ulong ProtectionPageSize => TrackerLayout.PageBytes;
 
     public bool TryProtect(ulong address, ulong size, GuestPageProtection protection)
     {

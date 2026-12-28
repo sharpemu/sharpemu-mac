@@ -152,12 +152,11 @@ public sealed unsafe class SharedBackingAliasStripesTests
             var wrong = 0;
             var reads = 0L;
             var refusals = 0L;
-            using var started = new CountdownEvent(8);
+            using var reading = new CountdownEvent(8);
             var readers = Enumerable.Range(0, 8).Select(slot => new Thread(() =>
             {
                 var bytes = new byte[8];
-                started.Signal();
-                while (Volatile.Read(ref stop) == 0)
+                for (var first = true; Volatile.Read(ref stop) == 0; first = false)
                 {
                     GcSafePoint.Poll();
                     if (mapping.Store.TryReadSingleView(mapping.Address + (ulong)(slot * 64), bytes))
@@ -166,17 +165,17 @@ public sealed unsafe class SharedBackingAliasStripesTests
                         Interlocked.Increment(ref reads);
                     }
                     else Interlocked.Increment(ref refusals);
+                    if (first) reading.Signal();
                 }
             }) { IsBackground = true }).ToArray();
             foreach (var reader in readers) reader.Start();
             try
             {
-                Assert.True(started.Wait(TimeSpan.FromSeconds(10)));
-                Thread.Sleep(5);
+                Assert.True(reading.Wait(TimeSpan.FromSeconds(10)), "not every reader got to read");
                 mapping.Store.Dispose();
                 Assert.False(mapping.Store.TryReadSingleView(mapping.Address, new byte[8]));
                 Assert.False(mapping.Store.TryEnterAliasAccess());
-                Thread.Sleep(5);
+                Assert.True(SpinWait.SpinUntil(() => Interlocked.Read(ref refusals) > 0, 10_000), "no reader was refused");
             }
             finally
             {
@@ -187,12 +186,12 @@ public sealed unsafe class SharedBackingAliasStripesTests
 
             Assert.Equal(0, wrong);
             Assert.True(reads > 0);
-            Assert.True(refusals > 0);
         }
     }
 
     // Lock-free writes and reads in a stable view stay exact while another range is mapped and
-    // unmapped over and over.
+    // unmapped over and over. On a busy machine all rounds can pass before a worker gets a processor,
+    // so they begin once each has been through its loop.
     [Fact]
     public void SingleViewAccessesHoldWhileOtherRangesAreRemapped()
     {
@@ -201,7 +200,7 @@ public sealed unsafe class SharedBackingAliasStripesTests
         var churn = mapping.Address + 2 * Part;
         var stop = 0;
         var failures = 0;
-        var accesses = 0L;
+        using var running = new CountdownEvent(4);
         var workers = Enumerable.Range(0, 4).Select(worker => new Thread(() =>
         {
             var bytes = new byte[8];
@@ -212,17 +211,19 @@ public sealed unsafe class SharedBackingAliasStripesTests
                 if (!mapping.Store.TryWriteSingleView(slot, BitConverter.GetBytes(value)) ||
                     !mapping.Store.TryReadSingleView(slot, bytes) || BitConverter.ToUInt64(bytes) != value)
                     Interlocked.Increment(ref failures);
-                Interlocked.Increment(ref accesses);
                 _ = mapping.Store.TryReadSingleView(churn + 8, bytes);
+                if (value == 1) running.Signal();
             }
         }) { IsBackground = true }).ToArray();
         foreach (var worker in workers) worker.Start();
         try
         {
+            Assert.True(running.Wait(TimeSpan.FromSeconds(10)), "not every worker got to run");
             for (var round = 0; round < 200; round++)
             {
-                Assert.True(mapping.Store.TryMapReservedRange(churn, Part, 3 * Part, HostPageProtection.ReadWrite, out _));
-                Assert.True(mapping.Store.Unmap(churn, Part, out _));
+                Assert.True(mapping.Store.TryMapReservedRange(churn, Part, 3 * Part, HostPageProtection.ReadWrite, out var failure),
+                    $"round {round}: not mapped, {failure}");
+                Assert.True(mapping.Store.Unmap(churn, Part, out _), $"round {round}: not unmapped");
             }
         }
         finally
@@ -232,7 +233,6 @@ public sealed unsafe class SharedBackingAliasStripesTests
         }
 
         Assert.Equal(0, failures);
-        Assert.True(accesses > 0);
     }
 
     private static bool WholeRecord(ulong address)

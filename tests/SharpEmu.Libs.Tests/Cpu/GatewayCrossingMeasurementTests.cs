@@ -14,7 +14,7 @@ namespace SharpEmu.Libs.Tests.Cpu;
 /// <summary>
 /// What a guest import costs to cross into managed code, measured through the real import trampoline:
 /// native code calls the trampoline the backend emits for an import, which switches to the host
-/// stack and enters the managed gateway (the reverse P/Invoke under Rosetta), and the gateway
+/// stack and enters the managed gateway (the reverse P/Invoke under Rosetta, a return from translated code in the native arm64 build), and the gateway
 /// dispatches a managed export that only sets RAX. Opt-in (SHARPEMU_GATEWAY_BENCH_OUTPUT names the
 /// report file): ordinary runs do not collect timing data.
 /// </summary>
@@ -22,7 +22,7 @@ public sealed unsafe class GatewayCrossingMeasurementTests
 {
     private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic;
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void GatewayCrossingMeasurement()
     {
         var outputPath = Environment.GetEnvironmentVariable("SHARPEMU_GATEWAY_BENCH_OUTPUT");
@@ -59,7 +59,8 @@ public sealed unsafe class GatewayCrossingMeasurementTests
         modules.Freeze();
         using var backend = new DirectExecutionBackend(modules);
         var type = typeof(DirectExecutionBackend);
-        type.GetField("_cpuContext", Instance)!.SetValue(backend, new CpuContext(new FakeCpuMemory(0x1_0000_0000, 0x1000), Generation.Gen5));
+        var context = new CpuContext(new FakeCpuMemory(0x1_0000_0000, 0x1000), Generation.Gen5);
+        type.GetField("_cpuContext", Instance)!.SetValue(backend, context);
         // Entry 0 is classified a trivial leaf by its NID; entry 1 takes the full import path.
         var entryType = type.GetNestedType("ImportStubEntry", BindingFlags.NonPublic)!;
         var entries = Array.CreateInstance(entryType, 2);
@@ -117,12 +118,11 @@ public sealed unsafe class GatewayCrossingMeasurementTests
         Assert.True(HostMemory.Protect(nativeOnly, 4096, HostMemory.PAGE_EXECUTE_READ, out _));
         HostMemory.FlushInstructionCache(loop, 4096);
         HostMemory.FlushInstructionCache(nativeOnly, 4096);
-        var run = (delegate* unmanaged<ulong, nint, ulong*, void>)loop;
 
         double NanosPerCall(nint target, ulong count)
         {
             var start = Stopwatch.GetTimestamp();
-            run(count, target, hostRspSlot);
+            EmittedCode.Call(backend, (nint)loop, context, count, (ulong)target, (ulong)hostRspSlot);
             return Stopwatch.GetElapsedTime(start).TotalNanoseconds / count;
         }
 

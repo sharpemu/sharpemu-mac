@@ -791,6 +791,7 @@ public sealed unsafe class PhysicalVirtualMemoryBackedTests
     {
         if (!Supported) return;
         const GuestPageProtection readWrite = GuestPageProtection.Read | GuestPageProtection.Write;
+        const ulong page = HostPage.Bytes;
         var host = HostViewMemory.Create();
         using var memory = new PhysicalVirtualMemory(viewHost: host, backingBytes: BackingSize);
         var view = Hold(memory, host);
@@ -798,22 +799,22 @@ public sealed unsafe class PhysicalVirtualMemoryBackedTests
         using var gpu = new GuestGpuMemory(memory);
         gpu.Register(view, 3 * Segment, readWrite);
         GuestGpuMemoryHook.Attach(gpu);
-        var writeWatched = view + 0x1000;
+        var writeWatched = view + page;
         var guestReadOnly = view + 2 * Segment;
-        var readWatched = view + 2 * Segment + 0x2000;
-        gpu.Pages.AddWatch(writeWatched, 0x1000, blockReads: false);
-        gpu.Pages.AddWatch(readWatched, 0x1000, blockReads: true);
+        var readWatched = view + 2 * Segment + 2 * page;
+        gpu.Pages.AddWatch(writeWatched, page, blockReads: false);
+        gpu.Pages.AddWatch(readWatched, page, blockReads: true);
         try
         {
-            Assert.True(gpu.NoteProtected(guestReadOnly, 0x1000, GuestPageProtection.Read));
+            Assert.True(gpu.NoteProtected(guestReadOnly, page, GuestPageProtection.Read));
             ExpectAccess("before the unmap");
             Assert.True(memory.TryUnmapBacked(view + Segment, Segment));
             ExpectAccess("after the unmap");
         }
         finally
         {
-            gpu.Pages.RemoveWatch(writeWatched, 0x1000, blockReads: false);
-            gpu.Pages.RemoveWatch(readWatched, 0x1000, blockReads: true);
+            gpu.Pages.RemoveWatch(writeWatched, page, blockReads: false);
+            gpu.Pages.RemoveWatch(readWatched, page, blockReads: true);
             GuestGpuMemoryHook.Attach(null);
         }
 
@@ -823,7 +824,7 @@ public sealed unsafe class PhysicalVirtualMemoryBackedTests
             NativePageProtection.Expect(HostMemory.PAGE_READONLY, guestReadOnly, $"guest read-only page {step}");
             NativePageProtection.Expect(HostMemory.PAGE_NOACCESS, readWatched, $"read-watched page {step}");
             NativePageProtection.Expect(HostMemory.PAGE_READWRITE, view, $"left page {step}");
-            NativePageProtection.Expect(HostMemory.PAGE_READWRITE, view + 3 * Segment - 0x1000, $"right page {step}");
+            NativePageProtection.Expect(HostMemory.PAGE_READWRITE, view + 3 * Segment - page, $"right page {step}");
         }
     }
 

@@ -34,7 +34,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
     private long _mappingGeneration;
     bool IGuestBackedSpace.SupportsDisjointPageOffsetAccess => true;
 
-    private const ulong PageSize = 0x1000;
+    private const ulong PageSize = HostPage.Bytes;
     private const ulong HostAllocationGranularity = 0x10000;
     private const ulong GuestAllocationArenaAddress = GuestMemoryLayout.AllocatorArenaAddress;
     // Full C++ runtimes can route large numbers of HLE-backed heap allocations
@@ -350,7 +350,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
             return false;
         }
 
-        var alignedSize = (size + 0xFFF) & ~0xFFFUL;
+        var alignedSize = AlignUp(size, PageSize);
         var protection = executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
         var hostProtection = executable ? HostPageProtection.ReadWriteExecute : HostPageProtection.ReadWrite;
         var allowLazyReserve = !executable &&
@@ -555,7 +555,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
         if (size == 0)
             throw new ArgumentOutOfRangeException(nameof(size), "Size must be greater than zero");
 
-        var alignedSize = (size + 0xFFF) & ~0xFFFUL;
+        var alignedSize = AlignUp(size, PageSize);
 
         var protection = executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
         var hostProtection = executable ? HostPageProtection.ReadWriteExecute : HostPageProtection.ReadWrite;
@@ -1125,6 +1125,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
     private void ReleaseUntrackedAllocation(ulong address)
     {
         ulong allocationSize = 0;
+        var executable = false;
         _gate.EnterWriteLock();
         try
         {
@@ -1133,6 +1134,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
                 if (_regions[i].VirtualAddress == address)
                 {
                     allocationSize = _regions[i].Size;
+                    executable = _regions[i].IsExecutable;
                     _allocationGaps.Remove(_regions[i].VirtualAddress);
                     _regions.RemoveAt(i);
                     break;
@@ -1145,6 +1147,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
         }
 
         Interlocked.Increment(ref _mappingGeneration);
+        if (executable) HostMemory.OnCodeChanged(address, allocationSize);
         if (_ownsStartupAddressReservations && WindowsGuestAddressReservation.ContainsImageRange(address, allocationSize))
         {
             if (allocationSize != 0)
@@ -1986,6 +1989,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
 
             using var bookkeepingProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.VirtualUnmapBookkeeping);
             var end = address + size;
+            var executable = false;
             var searchStart = 0;
             var searchEnd = _regions.Count;
             while (searchStart < searchEnd)
@@ -2006,6 +2010,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
                     break;
                 if (!region.IsBackedView)
                     continue;
+                executable |= region.IsExecutable;
                 _allocationGaps.Remove(region.VirtualAddress);
                 _regions.RemoveAt(index);
                 if (region.VirtualAddress < address)
@@ -2034,6 +2039,7 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
             }
 
             Interlocked.Increment(ref _mappingGeneration);
+            if (executable) HostMemory.OnCodeChanged(address, size);
             return true;
         }
         finally
@@ -2049,6 +2055,8 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
             return false;
         }
 
+        // The guest does this once it has written code there, possibly over older code.
+        HostMemory.OnCodeChanged(address, size);
         _gate.EnterWriteLock();
         try
         {

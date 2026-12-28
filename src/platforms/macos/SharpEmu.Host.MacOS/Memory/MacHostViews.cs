@@ -175,7 +175,7 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
     // Keep the canonical host alias out of the guest application's fixed VA.
     // A kernel-chosen 16 GiB alias can otherwise cover a title's low arena
     // (ASTRO BOT maps its libc heap at 0x300000000) before that title maps it.
-    // Guest VA ends at GuestMemoryLayout.ShiftedUserAreaEnd (0x15C_0000_0000) on macOS 27, where a
+    // Guest VA ends at GuestMemoryLayout.ShiftedUserAreaEnd (0x16C_0000_0000 at most) on macOS 27, where a
     // title's reservation can run past the console's 0xFC_0000_0000; the aliases start above both.
     private const ulong HostAliasStart = 0x200_0000_0000;
 
@@ -245,7 +245,7 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
                 {
                     Descriptor = descriptor,
                     // mmap(MAP_SHARED) of a shm object has a read-write maximum: never executable.
-                    ViewsCanExecute = false,
+                    ViewsCanExecute = !GuestExecuteNeedsHostExecute,
                     // Shareable (MacHostViews.Sharing.cs): the descriptor is all another process needs.
                     Export = UseShareableBacking ? SharedObjectExport(descriptor, size) : null,
                 };
@@ -772,7 +772,10 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
     private static int OpenSharedObject()
     {
         var name = $"/sharpemu-{Environment.ProcessId}-{Interlocked.Increment(ref _sharedObjectCounter)}";
-        var descriptor = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0x180);
+        const int flags = O_RDWR | O_CREAT | O_EXCL, mode = 0x180;
+        var descriptor = RuntimeInformation.ProcessArchitecture == Architecture.Arm64
+            ? shm_open_arm64(name, flags, 0, 0, 0, 0, 0, 0, mode)
+            : shm_open(name, flags, mode);
         if (descriptor >= 0)
         {
             shm_unlink(name);
@@ -814,13 +817,19 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
 
     private static int GetNativeProtection(HostPageProtection protection) => protection switch
     {
-        HostPageProtection.NoAccess => PROT_NONE,
-        HostPageProtection.ReadOnly => PROT_READ,
-        HostPageProtection.ReadWrite => PROT_READ | PROT_WRITE,
+#if SHARPEMU_NATIVE_ARM64
+        // Guest code is x86-64 code: read by the translator, never run (MacHostMemory.ToPosixProtect).
+        HostPageProtection.Execute or HostPageProtection.ReadExecute => PROT_READ,
+        HostPageProtection.ReadWriteExecute or HostPageProtection.ExecuteWriteCopy => PROT_READ | PROT_WRITE,
+#else
         HostPageProtection.Execute => PROT_EXEC,
         HostPageProtection.ReadExecute => PROT_READ | PROT_EXEC,
         HostPageProtection.ReadWriteExecute => PROT_READ | PROT_WRITE | PROT_EXEC,
         HostPageProtection.ExecuteWriteCopy => PROT_READ | PROT_WRITE | PROT_EXEC,
+#endif
+        HostPageProtection.NoAccess => PROT_NONE,
+        HostPageProtection.ReadOnly => PROT_READ,
+        HostPageProtection.ReadWrite => PROT_READ | PROT_WRITE,
         _ => throw new ArgumentOutOfRangeException(nameof(protection), protection, null),
     };
 
@@ -841,6 +850,11 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
 
     [LibraryImport("libc", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     private static partial int shm_open(string name, int flags, int mode);
+
+    // The mode is variadic: on the stack on arm64, which the ninth integer argument is the first to use.
+    [LibraryImport("libc", EntryPoint = "shm_open", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int shm_open_arm64(
+        string name, int flags, nint x2, nint x3, nint x4, nint x5, nint x6, nint x7, int mode);
 
     [LibraryImport("libc", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     private static partial int shm_unlink(string name);

@@ -305,6 +305,12 @@ public sealed unsafe partial class DirectExecutionBackend
 
 	private bool IsGuestStackFault(ulong rsp)
 	{
+		if (_translation is not null)
+		{
+			// Only faults of translated guest code come here (RecoverTranslated), whatever its stack pointer is.
+			return true;
+		}
+
 		var state = TlsGetValue(_hostRspSlotTlsIndex);
 		if (state == 0)
 		{

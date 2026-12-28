@@ -438,7 +438,8 @@ public sealed unsafe class SplitGuestMemoryTests : IDisposable
         Assert.True(memory.TryAllocateModuleImage(imageBase, size, ModuleCode, out _));
         var tail = imageBase + ModuleBytes - Page;
         Assert.True(memory.IsBackedRange(tail - Page, Page));
-        Assert.False(memory.IsBackedRange(tail, 1));
+        // Where the host's pages are as large as the guest's, no part of one can stay out.
+        Assert.Equal(HostPage.Bytes >= Page, memory.IsBackedRange(tail, 1));
 
         var written = Pattern(0x200, 0x5A);
         Assert.True(memory.TryWrite(tail - 0x100, written));

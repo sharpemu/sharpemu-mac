@@ -4,10 +4,12 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using Iced.Intel;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
 
 using SharpEmu.Core.Cpu.Native.Platform;
+using static Iced.Intel.AssemblerRegisters;
 
 namespace SharpEmu.Core.Cpu.Native;
 
@@ -167,7 +169,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		// needs no per-thread block, so it does not depend on GuestFastPath
 		// being armed at all.
 		_nativeConstantThunksAllowed =
-			RuntimeInformation.ProcessArchitecture == Architecture.X64 &&
+			RunsEmittedGuestCode &&
 			!_logAllImports &&
 			string.IsNullOrEmpty(_importFilter);
 
@@ -177,7 +179,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		// (the Darwin pthread gs-indexed key array). Platforms whose TLS read is
 		// a real call keep the managed gateway.
 		if ((ExecutionPlatform.Capabilities & DirectExecutionCapabilities.EmittedTlsFastPath) == 0 ||
-			RuntimeInformation.ProcessArchitecture != Architecture.X64)
+			!RunsEmittedGuestCode)
 		{
 			return;
 		}
@@ -311,7 +313,8 @@ public sealed unsafe partial class DirectExecutionBackend
 
 		var code = AsInstalled(kind is GuestFastPathStub.ClockGettime or GuestFastPathStub.GetTimeOfDay or GuestFastPathStub.ProcessTimeMicroseconds
 			? EmitGuestClockStub(kind, _clockStubTargets!.Value, fallbackTrampoline)
-			: EmitGuestFastPathStub(kind, _fastPathBlockTlsIndex, fallbackTrampoline, GuestCopyWatchMap.Enabled ? GuestCopyWatchMap.CellAddress : 0));
+			: EmitGuestFastPathStub(kind, _fastPathBlockTlsIndex, fallbackTrampoline, GuestCopyWatchMap.Enabled ? GuestCopyWatchMap.CellAddress : 0,
+				TranslatesGuestCode));
 		var stubAllocationSize = FastPathStubAllocationSize;
 		if (code.Count > stubAllocationSize)
 		{
@@ -368,17 +371,19 @@ public sealed unsafe partial class DirectExecutionBackend
 	/// count - is restored before jumping to the trampoline.
 	/// </summary>
 	/// <param name="copyWatchCell">The cell of <see cref="GuestCopyWatchMap"/>, or 0 for copies that test no map.</param>
+	/// <param name="translated">Whether SharpEmu.Cpu.Translation runs the stub, not the CPU or Rosetta.</param>
 	internal static List<byte> EmitGuestFastPathStub(
 		GuestFastPathStub kind,
 		uint blockTlsIndex,
 		nint fallbackTrampoline,
-		nint copyWatchCell = 0)
+		nint copyWatchCell = 0,
+		bool translated = false)
 	{
 		if (kind is GuestFastPathStub.MemoryCopy or GuestFastPathStub.MemorySet)
 		{
 			var copy = kind == GuestFastPathStub.MemoryCopy
-				? EmitGuestRosettaMemoryCopyStub(fallbackTrampoline)
-				: EmitGuestRosettaMemorySetStub(fallbackTrampoline);
+				? translated ? EmitGuestTranslatedMemoryCopyStub(fallbackTrampoline) : EmitGuestRosettaMemoryCopyStub(fallbackTrampoline)
+				: translated ? EmitGuestTranslatedMemorySetStub(fallbackTrampoline) : EmitGuestRosettaMemorySetStub(fallbackTrampoline);
 			return copyWatchCell == 0 ? copy
 				: WithCopyWatchTest(copy, kind == GuestFastPathStub.MemorySet, fallbackTrampoline, copyWatchCell);
 		}
@@ -769,5 +774,50 @@ public sealed unsafe partial class DirectExecutionBackend
 		code.AddRange([0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
 		code.AddRange(BitConverter.GetBytes((long)fallbackTrampoline));
 		return code;
+	}
+
+	/// <summary>
+	/// memcpy/memmove for the emulator's own translator: the answers and the slow path of
+	/// <see cref="EmitGuestRosettaMemoryCopyStub"/> around a <c>rep movsb</c>, which the translator turns into a loop of
+	/// 32 bytes with one barrier before and one behind it. The SSE loop would have a barrier at every load and store.
+	/// </summary>
+	internal static List<byte> EmitGuestTranslatedMemoryCopyStub(nint fallbackTrampoline)
+	{
+		var a = new Assembler(64);
+		var slow = a.CreateLabel();
+		a.mov(rcx, rdi);
+		a.sub(rcx, rsi);
+		a.cmp(rcx, rdx);
+		a.jb(slow);
+		a.mov(rax, rdi);
+		a.mov(rcx, rdx);
+		a.rep.movsb();
+		a.ret();
+		a.Label(ref slow);
+		EmitGuestStubFallback(a, fallbackTrampoline);
+		return AssembleGuestStub(a);
+	}
+
+	/// <summary>memset for the emulator's own translator, as <see cref="EmitGuestRosettaMemorySetStub"/> otherwise.</summary>
+	internal static List<byte> EmitGuestTranslatedMemorySetStub(nint fallbackTrampoline)
+	{
+		var a = new Assembler(64);
+		var slow = a.CreateLabel();
+		a.cmp(rdi, 0x10000);
+		a.jb(slow);
+		a.mov(rcx, 0x7FFF_FFFF_FFFFUL);
+		a.cmp(rdi, rcx);
+		a.ja(slow);
+		a.cmp(rdx, 0x100000);
+		a.ja(slow);
+		a.mov(r8, rdi);
+		a.movzx(eax, sil);
+		a.mov(rcx, rdx);
+		a.rep.stosb();
+		a.mov(rax, r8);
+		a.ret();
+		a.Label(ref slow);
+		EmitGuestStubFallback(a, fallbackTrampoline);
+		return AssembleGuestStub(a);
 	}
 }

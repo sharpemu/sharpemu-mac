@@ -395,9 +395,10 @@ public sealed class GuestWriteReservationsTests
         try
         {
             await reserved.Task.WaitAsync(Deadline);
+            // Another page of the write's 64 KiB chunk, with either host page size.
             gpu = Start(() =>
             {
-                using var claim = owner.BeginGpuClaim(Address + 5 * TrackerLayout.PageBytes, 16);
+                using var claim = owner.BeginGpuClaim(Address + 0x5000, 16);
                 admitted = true;
             });
             await blocked.Task.WaitAsync(Deadline);
@@ -433,7 +434,7 @@ public sealed class GuestWriteReservationsTests
             while (DateTime.UtcNow < stop)
             {
                 var chunk = random.Next(chunks);
-                var address = Address + (ulong)chunk * chunkBytes + (ulong)random.Next(16) * TrackerLayout.PageBytes;
+                var address = Address + (ulong)chunk * chunkBytes + (ulong)random.Next((int)(chunkBytes / TrackerLayout.PageBytes)) * TrackerLayout.PageBytes;
                 while (true)
                 {
                     using var attempt = owner.BeginCpuAttempt(address, 8);

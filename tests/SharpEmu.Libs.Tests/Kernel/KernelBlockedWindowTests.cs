@@ -157,8 +157,7 @@ public sealed class KernelBlockedWindowTests : IDisposable
         Assert.Equal(78UL, ReadHost(inside + 0x8008));
     }
 
-    // x64 only, as the emulator: an arm64 test host keeps parts of the area above the window to itself.
-    [NativeX64Fact]
+    [FreeWindowEndFact]
     public void ARangeAcrossTheWindowsEndIsOneRangeToTheTitleAndToEveryReader()
     {
         if (!Supported) return;
@@ -216,7 +215,7 @@ public sealed class KernelBlockedWindowTests : IDisposable
 
     // A question about host memory by an address from a register: the answer is about that address. What the mapping has
     // past the window's end is at its own address, not behind the twins.
-    [NativeX64Fact]
+    [FreeWindowEndFact]
     public unsafe void HostMemoryIsKnownByItsTwinUpToTheWindowsEdge()
     {
         if (!Supported) return;
@@ -277,7 +276,7 @@ public sealed class KernelBlockedWindowTests : IDisposable
         Assert.Contains("its twin at 0x204800000000 could not be reserved", written.ToString());
     }
 
-    [NativeX64Fact]
+    [FreeWindowEndFact]
     public void ALargeReservationKeepsItsHintInTheWindowOnlyWhenAskedTo()
     {
         if (!Supported) return;

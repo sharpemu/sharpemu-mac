@@ -21,7 +21,7 @@ public sealed class KernelWaitParityTests
     private const ulong Base = 0x6_5100_0000;
     private const BindingFlags PrivateInstance = BindingFlags.NonPublic | BindingFlags.Instance;
 
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData(true)]
     [InlineData(false)]
     public void ContendedPublicationPreservesRecipientOrder(bool display)
@@ -133,7 +133,7 @@ public sealed class KernelWaitParityTests
         }
     }
 
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData(Generation.Gen4)]
     [InlineData(Generation.Gen5)]
     public void NoHoldSweepKeepsHostDeadlinesAndReadyOrder(Generation generation)

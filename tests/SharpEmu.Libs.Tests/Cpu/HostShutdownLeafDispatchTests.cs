@@ -11,7 +11,7 @@ namespace SharpEmu.Libs.Tests.Cpu;
 
 public sealed class HostShutdownLeafDispatchTests
 {
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData("trivial", false, true)]
     [InlineData("ordinary", false, true)]
     [InlineData("hot-memory", false, true)]
@@ -93,7 +93,7 @@ public sealed class HostShutdownLeafDispatchTests
         }
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void LateLeafCheckPreservesAPendingEntryExit()
     {
         var modules = new ModuleManager(); modules.Freeze();

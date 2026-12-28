@@ -32,7 +32,12 @@ public static class GuestAddressWindow
     /// this adds is below the application area, where no title maps anything.
     /// </summary>
     public const ulong Start = 0xF_8000_0000UL;
-    public const ulong End = 0x70_0000_0000UL;
+
+    /// <summary>
+    /// Nothing of the host may ever be mapped in the window: an access to a guest address in it has to fault, or it
+    /// would reach the host's memory instead of the twin.
+    /// </summary>
+    public const ulong End = GuestMemoryLayout.HostBlockedWindowEnd;
 
     /// <summary>Twins are at [0x200F_8000_0000, 0x2070_0000_0000), far above every address this process uses for guest memory.</summary>
     public const int TwinBit = 45;

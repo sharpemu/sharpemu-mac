@@ -275,6 +275,30 @@ public sealed partial class MetalImageBudgetTests
         Assert.Equal(landed, rig.ReadGuest(GuestBase, ImageSize));
     }
 
+    // A write reported landed names its bytes. An image that begins behind them in the same page keeps what the GPU drew
+    // into it: nothing is published for a write that has landed, so taking the image's pixels as stale would lose them.
+    [Fact]
+    public void AWriteThatHasLandedLeavesAnImageBesideItItsPixels()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        const ulong word = GuestBase + 0x7F0;
+        const ulong beside = GuestBase + 0x800;
+        var identifier = rig.Acquire(beside, ImageRole.ColorTarget);
+        Assert.True(rig.Cache.GetImage(identifier).IsGpuModified);
+        IGuestImageStore store = rig.Cache;
+
+        _ = store.MarkCpuWriteLanded(word, 8);
+        Assert.True(rig.Cache.GetImage(identifier).IsGpuModified);
+        Assert.False(rig.Cache.GetImage(identifier).IsCpuDirty);
+        Assert.False(rig.Pages.Allows(beside, FaultKind.Write));
+
+        // One that reaches the image's first byte is a write to the image.
+        Assert.True(store.MarkCpuWriteLanded(word + 9, 8));
+        Assert.False(rig.Cache.GetImage(identifier).IsGpuModified);
+        Assert.True(rig.Cache.GetImage(identifier).IsCpuDirty);
+    }
+
     [Fact]
     public void AWritebackThatCannotBeRecordedIsNotCountedAsOne()
     {

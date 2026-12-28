@@ -12,7 +12,7 @@ public sealed class ImportResultLoggingTests
 {
     private delegate bool ImportResultFilter(string nid, OrbisGen2Result result, out int mutexOccurrence);
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void RepeatedImportFailuresAreSampledPerImportAndResult()
     {
         var modules = new ModuleManager();
