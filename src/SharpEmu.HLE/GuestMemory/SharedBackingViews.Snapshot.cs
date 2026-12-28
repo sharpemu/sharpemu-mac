@@ -333,6 +333,7 @@ public sealed unsafe partial class SharedBackingViews
 
     private void NoteViewChangeLocked(in ViewRecord record)
     {
+        _codeViewsChanged |= IsCode(record);
         _changedLow = Math.Min(_changedLow, record.Address);
         _changedHigh = Math.Max(_changedHigh, record.Size == 0 ? record.Address : record.Address + (record.Size - 1));
     }

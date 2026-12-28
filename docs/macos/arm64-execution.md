@@ -94,8 +94,10 @@ thread inside the old code notices when it next calls, returns, jumps or leaves 
 promises. Old code is not freed: a thread or a return stack may still refer to it.
 
 The emulator reports changed code through `HostMemory.CodeChanged`: when a page is given an executable protection, when
-executable memory is unmapped, and when the emulator itself writes code. **Not detected:** a guest that writes to code
-that stays writable and executable, or through a second mapping of the same memory (`sceKernelJitCreateSharedMemory`).
+executable memory is unmapped, and when the emulator itself writes code: into a file's or a copy's target, for example,
+and also through a second mapping of the same memory (`SharedBackingViews.ReportChangedCode`). **Not detected:** a guest
+that itself writes to code that stays writable and executable, or through a second mapping of it
+(`sceKernelJitCreateSharedMemory`), and what the GPU writes.
 It would go on running the old translation.
 
 ### Links and returns

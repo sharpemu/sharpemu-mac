@@ -647,6 +647,37 @@ public sealed unsafe class PhysicalVirtualMemoryBackedTests
         Assert.Equal(2UL, *(ulong*)(b + Segment));
     }
 
+    // A module's image can end in private memory right behind its views, with a table across that end.
+    [Fact]
+    public void ReadsAndWritesAcrossAViewAndThePrivateMemoryBehindItGoPieceByPiece()
+    {
+        if (!Supported) return;
+        var host = HostViewMemory.Create();
+        using var memory = new PhysicalVirtualMemory(viewHost: host, backingBytes: BackingSize);
+        var hole = HoleSize(host);
+        var border = 0UL;
+        for (var attempt = 0; attempt < 8 && border == 0; attempt++)
+        {
+            var start = ProbeGuestAddress(host, 2 * hole);
+            if (!memory.TryHoldRange(start, hole)) continue;
+            memory.Map(start + hole, Segment, 0, ReadOnlySpan<byte>.Empty, ProgramHeaderFlags.Read | ProgramHeaderFlags.Write);
+            border = start + hole;
+        }
+
+        Assert.NotEqual(0UL, border);
+        Assert.True(memory.TryMapBacked(border - Segment, Segment, 0, GuestPageProtection.Read | GuestPageProtection.Write, out _));
+        Assert.True(memory.IsBackedView(border - 1));
+        Assert.False(memory.IsBackedView(border));
+
+        var written = new byte[0x200];
+        new System.Random(7).NextBytes(written);
+        Assert.True(memory.TryWrite(border - 0x100, written));
+        var read = new byte[written.Length];
+        Assert.True(memory.TryRead(border - 0x100, read));
+        Assert.Equal(written, read);
+        Assert.Equal(written, new ReadOnlySpan<byte>((void*)(border - 0x100), written.Length).ToArray());
+    }
+
     [Fact]
     public void SearchStaysBelowTheReferenceUpperBound()
     {

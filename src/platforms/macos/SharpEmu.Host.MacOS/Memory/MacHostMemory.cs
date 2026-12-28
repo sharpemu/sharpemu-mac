@@ -430,12 +430,9 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
         }
 
         /// <summary>
-        /// Every protection change this process asks for takes the gates held here. Rosetta makes its own: it closes a page
-        /// to writes when a thread runs code of it that is not translated yet, between the opening of the page and the
-        /// write as well. It opens the page again when a store faults, but passes some of those faults on, and one in
-        /// managed code on a guest thread ends the process. So the kernel does the write: it refuses a closed page
-        /// instead of faulting, and the page is opened again. What is written to an open page is seen by every thread
-        /// that runs it afterwards, since no page is open while a translation of it is in use.
+        /// Every protection change this process asks for takes the gates held here. A page closed behind them would fault
+        /// on a store, and a fault in managed code on a guest thread ends the process. So the kernel does the write: it
+        /// refuses a closed page instead of faulting, and the page is opened again.
         /// </summary>
         public static bool WriteCode(ulong address, ReadOnlySpan<byte> code)
         {

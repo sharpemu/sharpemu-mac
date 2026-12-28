@@ -353,6 +353,37 @@ public sealed class SandboxPlanMacTests : IDisposable
         Assert.DoesNotContain(plan.Folders, folder => folder.Path == Path.Combine(outer, "inner"));
     }
 
+    [Fact]
+    public void AnAppBundleFindsMetalsCachesInItsOwnFolder()
+    {
+        Assert.Equal(
+            ["/c/org.example.app/com.apple.metalfe", "/c/org.example.app/com.apple.gpuarchiver", "/c/org.example.app/com.apple.metal"],
+            SeatbeltSandbox.MetalCacheDirectories("/c", "org.example.app"));
+        Assert.Equal(
+            ["/c/com.apple.metalfe", "/c/com.apple.gpuarchiver", "/c/com.apple.metal"],
+            SeatbeltSandbox.MetalCacheDirectories("/c", null));
+    }
+
+    [Fact]
+    public void TheFilesOfTheTestHarnessAreReachableAndNothingBesideThem()
+    {
+        var game = GameWithTitle("PPSA00007-app", "PPSA00007");
+        var run = Folder("run");
+        var keys = Path.Combine(run, "keys.state");
+        var times = Path.Combine(run, "frame-times.txt");
+        File.WriteAllText(keys, "");
+        var variables = new Dictionary<string, string> { ["SHARPEMU_INPUT_FILE"] = keys, ["SHARPEMU_FRAME_TIMES"] = times };
+        var plan = SandboxPlan.Build(new SandboxInputs(
+            Folder("emulator"), Folder("data"), Path.Combine(game, "eboot.bin"), null, [],
+            name => variables.GetValueOrDefault(name), SandboxConfinement.Seatbelt));
+
+        var text = SeatbeltProfile.Build(plan).Describe();
+        Assert.Contains($"(allow file-read* (literal \"{keys}\"))", text, StringComparison.Ordinal);
+        Assert.DoesNotContain($"(allow file-map-executable (literal \"{keys}\"))", text, StringComparison.Ordinal);
+        Assert.Contains($"(allow file-read* file-write* (literal \"{times}\"))", text, StringComparison.Ordinal);
+        Assert.DoesNotContain(plan.Folders, folder => folder.Path == run);
+    }
+
     private string ChannelFile(string data)
     {
         var path = Path.Combine(Folder("data", "user", "input-channel"), "4242-0123456789abcdef0123456789abcdef.bin");

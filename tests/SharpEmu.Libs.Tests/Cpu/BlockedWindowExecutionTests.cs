@@ -882,6 +882,55 @@ public sealed partial class BlockedWindowExecutionTests
         });
 
     /// <summary>
+    /// The emulator writes over code in memory that stays writable and executable (a game reads a file there): nothing but
+    /// the write itself says that the code changed, whichever way and through whichever mapping the bytes arrive.
+    /// </summary>
+    [Fact]
+    public Task CodeTheEmulatorWritesOverInMappedMemoryRunsAsItself() =>
+        InWorker(nameof(CodeTheEmulatorWritesOverInMappedMemoryRunsAsItself), guest =>
+        {
+            const ulong place = 0x21_0000_0000, size = 0x10000, at = 0x40;
+            var alias = guest.MapTwice(place, size);
+            guest.Protect(place, size, 0x7);
+            var source = guest.MapFixed(0x22_0000_0000, size);
+            var result = 0x2000U;
+            (string Name, Action<byte[]> Write)[] ways =
+            [
+                ("first code", code => Assert.True(guest.Memory.TryWrite(place + at, code))),
+                ("write", code => Assert.True(guest.Memory.TryWrite(place + at, code))),
+                ("write through the other mapping", code => Assert.True(guest.Memory.TryWrite(alias + at, code))),
+                ("backing write", code => Assert.True(guest.Memory.TryWriteBacking(place + at, code))),
+                ("copy", code =>
+                {
+                    Assert.True(guest.Memory.TryWrite(source, code));
+                    Assert.True(guest.Memory.TryCopy(place + at, source, (ulong)code.Length));
+                }),
+                ("copy through the other mapping", code =>
+                {
+                    Assert.True(guest.Memory.TryWrite(source, code));
+                    Assert.True(guest.Memory.TryCopy(alias + at, source, (ulong)code.Length));
+                }),
+                ("write of a few bytes in the middle", code => Assert.True(guest.Memory.TryWrite(place + at + 1, code.AsSpan(1, 4)))),
+            ];
+            foreach (var (name, write) in ways)
+            {
+                result++;
+                write([0xB8, .. BitConverter.GetBytes(result), 0xC3]); // mov eax, result; ret
+                for (var call = 0; call < 2; call++)
+                {
+                    Assert.True(result == guest.Call(place + at, 0), $"{name}: the old code ran");
+                }
+            }
+
+            // Other memory at the same address: what is written before it may be run is no code yet.
+            guest.Unmap(place, size);
+            guest.MapFixed(place, size);
+            Assert.True(guest.Memory.TryWrite(place + at, (byte[])[0xB8, 0x78, 0x56, 0x34, 0x12, 0xC3]));
+            guest.Protect(place, size, 0x5);
+            Assert.Equal(0x1234_5678UL, guest.Call(place + at, 0));
+        });
+
+    /// <summary>
     /// What HLE writes into code opens the page by itself, whatever is recorded of its protection: a store to a page that is
     /// closed after all would end the process.
     /// </summary>

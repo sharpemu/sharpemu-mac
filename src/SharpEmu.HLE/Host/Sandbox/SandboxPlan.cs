@@ -114,6 +114,13 @@ public sealed record SandboxPlan(
         ("SHARPEMU_METAL_V2_FLIP_THUMB_DIR", "flip thumbnails"),
     ];
 
+    // Variables of the test harness naming one file: the keys held right now, and the time of every frame.
+    private static readonly (string Name, SandboxAccess Access, string Purpose)[] HarnessFileVariables =
+    [
+        ("SHARPEMU_INPUT_FILE", SandboxAccess.ReadExecute, "scripted keys"),
+        ("SHARPEMU_FRAME_TIMES", SandboxAccess.ReadWrite, "frame times"),
+    ];
+
     /// <summary>The folder named by <c>TMPDIR</c> (Seatbelt) or <c>TEMP</c>/<c>TMP</c> (AppContainer).</summary>
     public const string SeatbeltTempVariable = "TMPDIR";
 
@@ -202,6 +209,14 @@ public sealed record SandboxPlan(
                 !value.Equals("on", StringComparison.OrdinalIgnoreCase) && !value.Equals("off", StringComparison.OrdinalIgnoreCase))
             {
                 builder.Add(normalize(value), SandboxAccess.ReadWrite, $"{name}: {purpose}");
+            }
+        }
+
+        foreach (var (name, access, purpose) in seatbelt ? HarnessFileVariables : [])
+        {
+            if (inputs.GetVariable(name)?.Trim() is { Length: > 1 } file)
+            {
+                builder.Add(normalize(file), access, $"{name}: {purpose}", isFile: true, isData: true);
             }
         }
 

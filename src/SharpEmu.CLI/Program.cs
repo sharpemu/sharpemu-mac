@@ -533,10 +533,14 @@ internal static partial class Program
                 Console.Error.WriteLine("[SANDBOX][WARN] The sandbox refuses network access: the debug server accepts no connection once the game runs.");
             }
 
+            SeatbeltSandbox.BeforeGuestConfine = static () =>
+            {
+                SharpEmu.Libs.SaveData.SaveDataExports.FinishSaveUpkeep();
 #if SHARPEMU_GPU_METAL
-            // The GPU backend is ours and finds its device outside the profile, before any guest code runs.
-            SeatbeltSandbox.BeforeGuestConfine = static () => _ = SharpEmu.Libs.Gpu.GuestGpu.Current;
+                // The GPU backend is ours and finds its device outside the profile, before any guest code runs.
+                _ = SharpEmu.Libs.Gpu.GuestGpu.Current;
 #endif
+            };
         }
 
         // The crash helper is a second process, which the sandbox job refuses (and reports as a blocked game action).

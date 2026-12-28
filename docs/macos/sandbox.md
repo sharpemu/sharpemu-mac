@@ -15,7 +15,7 @@ behind App Sandbox), which the process applies to itself.
 | | |
 | --- | --- |
 | Read | the emulator folder or app bundle, the .NET runtime, the game folder or image (`.zar`, `.pkg`, `.exfat`, by path), add-on content and DLC packages beside the game (by path), mods, the game's patch folder or package, the homebrew `modules/libSceLibcInternal.prx`, per-game settings |
-| Read and write | `user/savedata/<title>`, `user/pipeline_cache/<title>`, `user/screenshots/<title>`, the logs folder (other titles' `game_logs/<title>` excluded), `user/temp/<app>`, `user/sandbox-temp` (`TMPDIR`), `user/ampr-index`, `user/redzone_cache`, `user/package_cache`, `user/zar-cache`, `user/shader_seeds`, `user/overlay`, Metal's caches in `DARWIN_USER_CACHE_DIR`, folders named by the `SHARPEMU_*_DIR` variables |
+| Read and write | `user/savedata/<title>`, `user/pipeline_cache/<title>`, `user/screenshots/<title>`, the logs folder (other titles' `game_logs/<title>` excluded), `user/temp/<app>`, `user/sandbox-temp` (`TMPDIR`), `user/ampr-index`, `user/redzone_cache`, `user/package_cache`, `user/zar-cache`, `user/shader_seeds`, `user/overlay`, Metal's caches in `DARWIN_USER_CACHE_DIR` (for the app, those in its own folder there), folders named by the `SHARPEMU_*_DIR` variables |
 | Services | Metal and its compiler service, the window server, the display link, GameController and HID, CoreAudio output, fonts, reading user preferences |
 | Refused | every other file of the user, starting a program (also through LaunchServices), network (inbound and outbound), new shared-memory objects, the clipboard, Apple events to other programs |
 
@@ -37,7 +37,8 @@ itself only after the setup it needs from outside:
 
 1. It plans the launch at startup (`SeatbeltSandbox.PrepareGuest`): it points `TMPDIR` and the caches at the planned
    folders and creates the writable ones.
-2. It creates guest memory, loads the game's modules and makes the Metal backend (`BeforeGuestConfine`).
+2. It creates guest memory, loads the game's modules, finishes the upkeep of all titles' saves (old folder layouts,
+   interrupted undos) and makes the Metal backend (`BeforeGuestConfine`).
 3. It applies the profile right before the first guest instruction (`SharpEmuRuntime.Run`) and logs
    `[SANDBOX][INFO] guest process sandboxed=True`.
 

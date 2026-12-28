@@ -102,12 +102,35 @@ public static class SeatbeltSandbox
     public static string[] RuntimeDirectories() =>
         RuntimeEnvironment.GetRuntimeDirectory() is { Length: > 0 } runtime ? [runtime] : [];
 
-    // Metal's per-user caches (DARWIN_USER_CACHE_DIR): the front end's and the archiver's, which the compiler service
-    // is handed a sandbox extension for, and the shader cache.
+    // Metal's per-user caches: the front end's and the archiver's, which the compiler service is handed a sandbox
+    // extension for, and the shader cache.
     private static string[] MetalCacheDirectories() =>
-        DarwinUserCacheDirectory() is { } cache
-            ? [Path.Combine(cache, "com.apple.metalfe"), Path.Combine(cache, "com.apple.gpuarchiver"), Path.Combine(cache, "com.apple.metal")]
-            : [];
+        DarwinUserCacheDirectory() is { } cache ? MetalCacheDirectories(cache, MainBundleIdentifier()) : [];
+
+    /// <summary>
+    /// Where Metal keeps its caches below DARWIN_USER_CACHE_DIR: in a folder named after the app for a process of an app
+    /// bundle, else beside those of every other program without one.
+    /// </summary>
+    internal static string[] MetalCacheDirectories(string userCache, string? bundleIdentifier)
+    {
+        var root = string.IsNullOrEmpty(bundleIdentifier) ? userCache : Path.Combine(userCache, bundleIdentifier);
+        return [Path.Combine(root, "com.apple.metalfe"), Path.Combine(root, "com.apple.gpuarchiver"), Path.Combine(root, "com.apple.metal")];
+    }
+
+    private static unsafe string? MainBundleIdentifier()
+    {
+        const uint Utf8 = 0x0800_0100; // kCFStringEncodingUTF8
+        if (!OperatingSystem.IsMacOS())
+        {
+            return null;
+        }
+
+        // Neither is owned by the caller.
+        var bundle = CFBundleGetMainBundle();
+        var identifier = bundle == 0 ? 0 : CFBundleGetIdentifier(bundle);
+        var buffer = stackalloc byte[1024];
+        return identifier != 0 && CFStringGetCString(identifier, buffer, 1024, Utf8) != 0 ? Marshal.PtrToStringUTF8((nint)buffer) : null;
+    }
 
     private static unsafe string? DarwinUserCacheDirectory()
     {
@@ -190,4 +213,15 @@ public static class SeatbeltSandbox
 
     [DllImport("libc")]
     private static extern unsafe nuint confstr(int name, byte* buffer, nuint length);
+
+    private const string CoreFoundation = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+
+    [DllImport(CoreFoundation)]
+    private static extern nint CFBundleGetMainBundle();
+
+    [DllImport(CoreFoundation)]
+    private static extern nint CFBundleGetIdentifier(nint bundle);
+
+    [DllImport(CoreFoundation)]
+    private static extern unsafe byte CFStringGetCString(nint text, byte* buffer, nint size, uint encoding);
 }
