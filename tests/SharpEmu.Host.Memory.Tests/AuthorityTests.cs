@@ -110,9 +110,8 @@ public sealed class AuthorityTests
         var called = false;
         Assert.Throws<InvalidOperationException>(() => HostMemoryAuthority.Initialize(() => { called = true; return provider; }));
         Assert.False(called); Assert.Same(provider, HostMemoryAuthority.Current);
-        if (RuntimeInformation.ProcessArchitecture == Architecture.X64) Assert.Same(provider, HostPlatform.Current.Memory);
-        else Assert.Throws<PlatformNotSupportedException>(() => HostPlatform.Current);
-        Assert.Same(provider, HostMemoryAuthority.Current); // ARM plain memory works despite guest rejection
+        Assert.Same(provider, HostPlatform.Current.Memory);
+        Assert.Same(provider, HostMemoryAuthority.Current);
     }
 
     [Theory]
@@ -224,7 +223,7 @@ public sealed class AuthorityTests
         var previous = HostMemoryAuthority.Current;
         Assert.Throws<InvalidOperationException>(() => HostPlatform.Initialize(new DifferentPlatform(new MemoryProxy(previous))));
         Assert.Same(previous, HostMemoryAuthority.Current);
-        if (RuntimeInformation.ProcessArchitecture == Architecture.X64) Assert.Same(previous, HostPlatform.Current.Memory);
+        Assert.Same(previous, HostPlatform.Current.Memory);
     }
 
     internal static int RunWarmupFailureProbe(bool queryFailure, int cleanupFailure)

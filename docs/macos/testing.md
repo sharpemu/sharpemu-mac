@@ -44,6 +44,21 @@ The device tests share one default Metal device, so their collections run one at
 a time. Other gating variables, such as `SHARPEMU_TEST_REQUIRE_OWNED_NATIVE`
 for the native host memory workers, are named in the test that reads them.
 
+The host memory workers map real memory in a process of their own, so they are
+opt-in. Without these variables `SharpEmu.Core.Memory.Tests` skips its only test
+and `SharpEmu.Host.Memory.Tests` skips six. To run all of them in the native
+arm64 build:
+
+```sh
+export SHARPEMU_TEST_REQUIRE_PVM_MAPPED_COPY_NATIVE=1 SHARPEMU_TEST_REQUIRE_MAPPED_COPY_NATIVE=1 \
+  SHARPEMU_TEST_REQUIRE_MAPPED_PUBLICATION_NATIVE=1 SHARPEMU_TEST_REQUIRE_BACKING_NATIVE=1 \
+  SHARPEMU_TEST_REQUIRE_OWNED_NATIVE=1 SHARPEMU_TEST_REQUIRE_GUEST_MIRROR_PROCESS=1 \
+  SHARPEMU_TEST_EXPECT_ARCH=Arm64 SHARPEMU_TEST_EXPECT_KERNEL_PAGE=16384 \
+  SHARPEMU_TEST_EXPECT_FRAMEWORK='.NET 10.0.3'   # the runtime that runs the tests
+dotnet test tests/SharpEmu.Host.Memory.Tests -c Release -p:SharpEmuNativeArm64=true
+dotnet test tests/SharpEmu.Core.Memory.Tests -c Release -p:SharpEmuNativeArm64=true
+```
+
 ### Native x64 tests
 
 On Apple silicon a plain `dotnet test` runs an arm64 testhost. Every test that

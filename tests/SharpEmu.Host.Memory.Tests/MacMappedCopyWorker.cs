@@ -31,7 +31,7 @@ internal static unsafe partial class MacMappedCopyWorker
             var state = host.GetType().Assembly.GetType("SharpEmu.Host.MacOS.MacMappedCopyState")!;
             var ledger = (HostMappedCopyLedger)state.GetProperty("Ledger", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
             Assert.NotNull(ledger); var page = ledger.NativePageSize;
-            Assert.True(page is 4096 or 16384); Assert.True(page % host.PageSize == 0);
+            Assert.Equal(HostPage.Bytes, page); Assert.True(page % host.PageSize == 0);
             switch (scenario)
             {
                 case "shared-copy": Execute(host, ledger, page, 0); break;

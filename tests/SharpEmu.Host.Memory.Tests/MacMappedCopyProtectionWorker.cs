@@ -73,7 +73,7 @@ internal static unsafe partial class MacMappedCopyWorker
                 CommitProtectionByte(views, baseReadonly, hole.Address + 13, 211); seed[13] = 211;
                 _ = CopyProtection(views, hole.Address, seed);
                 Assert.False(views.IsMappedCopyObservationCurrent(original));
-                // Real Rosetta4K logical request, measured kernel-rounded footprint.
+                // A request of exactly one provider page.
                 ChangeProtectionWithReceipt(host, hole.Address, host.PageSize, ProtectionRW, HostPageProtection.ReadOnly, false, true);
                 _ = CopyProtection(views, hole.Address, seed); // alias bytes, never virtual permission proof
             }
