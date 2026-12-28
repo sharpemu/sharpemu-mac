@@ -571,7 +571,9 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
     // The float unit's box test against the integer planes', over whole nodes: the hit children and their order. The
     // nodes are what makes entries tie or nearly tie (children on a grid that share faces, flat boxes, boxes a unit in the
     // last place apart), absent children with infinite bounds, the bounds a 64-byte two-child node's test reads from the
-    // next node (its pointers, subnormal as floats), inverted boxes and arbitrary bits.
+    // next node (its pointers, subnormal as floats), inverted boxes, arbitrary bits, and rays aimed so that a plane of every axis
+    // and the extent lie a few units around one distance, inside and just outside the room the rounded planes leave. Some rays
+    // have a zero, infinite, subnormal or barely taken component.
     [Fact]
     public void FloatBoxNodesReturnWhatTheIntegerPlanesDo()
     {
@@ -583,7 +585,7 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
         void Put(int node, int word, uint value) => BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan((node * Words + word) * 4), value);
         for (var node = 0; node < Nodes; node++)
         {
-            var kind = node % 6;
+            var kind = node % 7;
             var grid = new[] { 16f, 4f, 1f }[random.Next(3)];
             float Coordinate() => kind < 3 ? MathF.Round(random.NextSingle() * 8 * grid - 4 * grid) / grid : (random.NextSingle() - 0.5f) * 8;
             var first = new uint[6];
@@ -615,11 +617,34 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
             }
 
             Put(node, 31, Bits(new[] { 1e4f, 3f, float.PositiveInfinity, 0f }[random.Next(4)]));
+            if (kind == 6)
+            {
+                // The planes as halves too: the bounds are rounded to one before the inverse is chosen.
+                float Word(int word) => (float)(Half)BitConverter.UInt32BitsToSingle(BinaryPrimitives.ReadUInt32LittleEndian(input.AsSpan((node * Words + word) * 4)));
+                uint Near(float value, int units) => (uint)((int)Bits(value) + random.Next(-units, units + 1));
+                for (var word = 4; word < 28; word++) Put(node, word, Bits(Word(word)));
+                var distance = random.NextSingle() * 8 + 0.01f;
+                for (var axis = 0; axis < 3; axis++)
+                {
+                    var from = random.NextSingle() * 10 - 5;
+                    Put(node, 28 + axis, Bits(from));
+                    Put(node, 32 + axis, Near(distance / (Word(4 + random.Next(4) * 6 + random.Next(2) * 3 + axis) - from), 12));
+                }
+
+                if (random.Next(3) == 0) Put(node, 31, Near(distance, 12));
+            }
+
+            if (random.Next(16) == 0)
+            {
+                uint[] edges = [0u, 1u << 31, 1u, 0x807FFFFFu, 0x00800000u, 0x337FFFFFu, 0x33800000u, 0x717FFFFFu, 0x71800000u, 0x7F7FFFFFu, 0x7F800000u, 0xFF800000u, 0x7FC00000u];
+                Put(node, 32 + random.Next(3), edges[random.Next(edges.Length)]);
+            }
+
             Put(node, 35, (uint)random.Next(16) | (random.Next(4) == 0 ? 0u : 1u << 31));
         }
 
         // Bit 0 of word 35 becomes 0 where both agree, for float and for half bounds, else 1; bit 1 says that the float path took
-        // the ray, bit 2 that it hit a child of the half node.
+        // the ray, bit 2 that it hit a child of the half node, bit 3 that the rounded planes settled the float node.
         var source = Gen5MslTranslator.DeviceAddressPrelude() + MslTemplates.Render("bvh_prelude") + $$"""
 
             kernel void box_nodes(device uint* data [[buffer(0)]], uint lane [[thread_position_in_threadgroup]])
@@ -655,9 +680,12 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
                         as_type<float>(node[31]), as_type<float3>(origin), as_type<float3>(inverse));
                     uint4 expected_half = sharpemu_bvh_box_exact(row[0], wide[0], wide[1], wide[2], wide[3], wide[4], wide[5], grow, sort,
                         node[31], origin, inverse);
+                    bool settled = false;
+                    sharpemu_bvh_rounded_box(row[0], as_type<float4>(row[1]), as_type<float4>(row[2]), as_type<float4>(row[3]), as_type<float4>(row[4]),
+                        as_type<float4>(row[5]), as_type<float4>(row[6]), grow, sort, as_type<float>(node[31]), as_type<float3>(origin), as_type<float3>(inverse), settled);
                     node[35] = (all(actual == expected) && all(actual_half == expected_half) ? 0u : 1u) |
                         (sharpemu_bvh_float_ray(origin, inverse) ? 2u : 0u) |
-                        (any(expected_half != uint4(0xFFFFFFFFu)) ? 4u : 0u);
+                        (any(expected_half != uint4(0xFFFFFFFFu)) ? 4u : 0u) | (settled ? 8u : 0u);
                 }
             }
             """;
@@ -668,6 +696,9 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
         Assert.DoesNotContain(answers, answer => (answer & 1) != 0);
         Assert.True(answers.Count(answer => (answer & 2) != 0) > Nodes / 2);
         Assert.True(answers.Count(answer => (answer & 6) == 6) > Nodes / 20);
+        output.WriteLine($"{answers.Count(answer => (answer & 10) == 10)} nodes settled by the rounded planes, {answers.Count(answer => (answer & 10) == 2)} not");
+        Assert.True(answers.Count(answer => (answer & 10) == 10) > Nodes / 4);
+        Assert.True(answers.Count(answer => (answer & 10) == 2) > Nodes / 50);
     }
 
     [Fact]
