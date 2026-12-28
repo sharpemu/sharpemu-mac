@@ -2344,7 +2344,7 @@ internal sealed partial class MetalRenderHost
             pushBytes.CopyTo(span);
             if (ArgumentBufferReuse)
             {
-                _pushRegions.Add(pushBytes, _submissionSerial, in range);
+                _pushRegions.Add(span[..pushBytes.Length], _submissionSerial, in range);
             }
         }
 
@@ -2481,7 +2481,7 @@ internal sealed partial class MetalRenderHost
             }
         }
 
-        var range = ArgumentBufferReuse ? CommitArgumentBytes(stageIndex, argument) : WriteArgumentRange(argument);
+        var range = ArgumentBufferReuse ? CommitArgumentBytes(stageIndex, argument) : WriteArgumentRange(argument, out _);
         _stageArgumentBuffers[stageIndex] = range.Buffer;
         _stageArgumentOffsets[stageIndex] = range.Offset;
         _stageArgumentValid[stageIndex] = true;
@@ -2526,9 +2526,9 @@ internal sealed partial class MetalRenderHost
     /// <summary>Argument buffers written to a new ring range.</summary>
     internal long ArgumentBufferWrites => _argumentRegions.Sum(memo => memo.Misses) + _pushRegions.Misses;
 
-    private MetalGuestRange WriteArgumentRange(ReadOnlySpan<byte> bytes)
+    private MetalGuestRange WriteArgumentRange(ReadOnlySpan<byte> bytes, out Span<byte> span)
     {
-        var range = _guestMemory.Allocate((ulong)bytes.Length, 256, out var span);
+        var range = _guestMemory.Allocate((ulong)bytes.Length, 256, out span);
         bytes.CopyTo(span);
         span[bytes.Length..].Clear();
         return range;
@@ -2547,8 +2547,8 @@ internal sealed partial class MetalRenderHost
             return found;
         }
 
-        var range = WriteArgumentRange(bytes);
-        memo.Add(bytes, _submissionSerial, in range);
+        var range = WriteArgumentRange(bytes, out var written);
+        memo.Add(written[..bytes.Length], _submissionSerial, in range);
         return range;
     }
 
@@ -2855,7 +2855,7 @@ internal sealed partial class MetalRenderHost
         span[bytes.Length..].Clear();
         if (ArgumentBufferReuse)
         {
-            _uploadedTables.Add(bytes, _submissionSerial, in range);
+            _uploadedTables.Add(span[..bytes.Length], _submissionSerial, in range);
         }
 
         return range.GpuAddress;

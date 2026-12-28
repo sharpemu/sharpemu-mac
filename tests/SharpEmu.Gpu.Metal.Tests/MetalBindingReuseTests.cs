@@ -24,7 +24,20 @@ public sealed unsafe class MetalBindingReuseTests(ITestOutputHelper output)
 
     private static readonly Lazy<nint> Device = new(MetalNative.MTLCreateSystemDefaultDevice);
 
-    private static byte[] Bytes(byte fill, int length = 64) => Enumerable.Repeat(fill, length).ToArray();
+    // The memo looks at a range's bytes where they lie: these neither move nor go away.
+    private static readonly List<byte[]> Held = [];
+
+    private static byte[] Bytes(byte fill, int length = 64)
+    {
+        var bytes = GC.AllocateArray<byte>(length, pinned: true);
+        bytes.AsSpan().Fill(fill);
+        lock (Held)
+        {
+            Held.Add(bytes);
+        }
+
+        return bytes;
+    }
 
     private static MetalGuestRange Range(nint buffer, ulong offset) => new(buffer, offset, 64, 0x1000 + offset);
 
@@ -83,7 +96,7 @@ public sealed unsafe class MetalBindingReuseTests(ITestOutputHelper output)
         memory.BeginSubmission(1, 0);
         var range = memory.Allocate(64, 256, out var span);
         first.CopyTo(span);
-        memo.Add(first, 1, in range);
+        memo.Add(span, 1, in range);
         Assert.True(memo.TryFind(first, 1, out var again));
         Assert.Equal(range, again);
 
@@ -95,7 +108,7 @@ public sealed unsafe class MetalBindingReuseTests(ITestOutputHelper output)
         second.CopyTo(nextSpan);
         Assert.False(next.Buffer == range.Buffer && next.Offset == range.Offset);
         Assert.True(memory.RingSpan(in range).SequenceEqual(first), "the in-flight range was overwritten");
-        memo.Add(second, 2, in next);
+        memo.Add(nextSpan, 2, in next);
 
         // Submissions 1 and 2 complete: the ring may be recycled and rewritten, and no old range
         // is offered for the same bytes in submission 3.
