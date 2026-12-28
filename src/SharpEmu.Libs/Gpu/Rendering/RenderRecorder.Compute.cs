@@ -705,7 +705,8 @@ internal sealed partial class RenderRecorder
         disposition = null;
         effect = DispatchEffectKind.Unknown;
         if (record.MetadataClearCount != 0 &&
-            TryClearMetadata(record.MetadataClear, program, program.Frontend is not null && program.StoresUniformValues))
+            TryClearMetadata(record.MetadataClear, program, program.Frontend is not null && program.StoresUniformValues,
+                program.ConstantStoreValue ?? record.ImageClear?.PackedClear ?? record.BoundedFill?.Value))
         {
             disposition = "metadata-clear";
             effect = DispatchEffectKind.MetadataClear;
@@ -819,7 +820,7 @@ internal sealed partial class RenderRecorder
     // its uniform stores), and every buffer it writes has to be a whole metadata surface: a store
     // anywhere else is not a clear, and neither is a small buffer that only starts where a
     // surface's metadata was registered.
-    private bool TryClearMetadata(ReadOnlySpan<MetadataClearProbe> probes, ShaderProgramInfo program, bool readsOnlyGuardStores)
+    private bool TryClearMetadata(ReadOnlySpan<MetadataClearProbe> probes, ShaderProgramInfo program, bool readsOnlyGuardStores, uint? value)
     {
         foreach (ref readonly var probe in probes)
         {
@@ -852,7 +853,7 @@ internal sealed partial class RenderRecorder
                 Console.Error.WriteLine(
                     $"[GPU][INFO] A compute dispatch is taken as a metadata clear: hash=0x{program.Hash:X16} " +
                     $"metadata=0x{probe.Address:X16} records={probe.Records} stride={probe.Stride} " +
-                    $"constant=0x{program.ConstantStoreValue ?? 0:X8}.");
+                    $"value={(value is { } fill ? $"0x{fill:X8}" : "unknown")}.");
             }
         }
 

@@ -16,6 +16,12 @@ namespace SharpEmu.Gpu.Metal.V2;
 // A sample of a one-layer, one-level depth surface with a pending clear now clears it first, with the clear value of the
 // surface's last depth-target bind (the value that bind would load), and consumes the clear. A layered surface keeps its
 // pending clear for its next bind, as its clear bits are not exact per layer. The stencil plane is left as it is.
+//
+// A shader that stores into such a surface through a descriptor naming its HTILE (compression on) takes the clear first
+// too: the console expands the tiles it stores to, so the next depth bind finds the stored texels among cleared ones. Left
+// pending, the clear ran after the store and erased it: an open-world title's mirrors store the far depth where a mirror
+// shows, over a depth cleared to the near plane, and lost the whole reflected room to the depth test. A store through a
+// descriptor without the HTILE leaves the words cleared, on the console as here, and the next bind still clears.
 // SHARPEMU_METAL_V2_SAMPLED_DEPTH_CLEAR=0 leaves every pending clear to the next bind again.
 internal sealed partial class MetalImageCache
 {
@@ -32,7 +38,10 @@ internal sealed partial class MetalImageCache
 
     private long _sampledDepthClearsTaken;
 
-    /// <summary>Pending HTILE clears a sample recorded since the last call.</summary>
+    // Each HTILE whose pending clear a store took, and each whose clear one could not take, reported once.
+    private readonly HashSet<(ulong Htile, bool Taken)> _loggedStoredDepthClears = new();
+
+    /// <summary>Pending HTILE clears a sample or a store recorded since the last call.</summary>
     public long TakeSampledDepthClears() => Interlocked.Exchange(ref _sampledDepthClearsTaken, 0);
 
     private void NoteHtileClearPendingLocked() => Interlocked.Increment(ref _sampledDepthClearVersion);
@@ -80,8 +89,49 @@ internal sealed partial class MetalImageCache
                 : null;
     }
 
-    // Records the clear the next depth-target bind would load, ahead of a sample, and consumes it. A write like any
-    // pass's: the image takes the bytes from its aliases and owes guest memory a writeback. Its stencil plane, which the
+    // The pending clear of the depth surface a storage image stores into, when its descriptor names that surface's HTILE.
+    // Caller holds the lock, and hands the storage image the surface's bytes afterwards (SynchronizeAliases).
+    private void ClearDepthBeforeStoreLocked(MetalCachedImage storage, ulong htileAddress)
+    {
+        if (!SampledDepthClears || !_surfaceMetadata.TryGetValue(htileAddress, out var pending) ||
+            pending is not { Kind: SurfaceMetadataKind.HTile, Invalidated: false } || pending.ClearMask == 0)
+        {
+            return;
+        }
+
+        var depthIdentifier = ResourceSlotIdentifier.Invalid;
+        MetalCachedImage? depth = null;
+        SurfaceMetadata? taken = null;
+        ref readonly var data = ref storage.Description.Data;
+        foreach (var candidate in FindImagesInRange(data.Address, data.Size, pageOverlap: false))
+        {
+            if (_slots.TryGet(candidate) is { } image && image.Description.IsDepth &&
+                image.Description.Data.Address == data.Address && image.Description.Metadata.Range.Address == htileAddress &&
+                SampleClearsDepthLocked(image) is { } metadata)
+            {
+                (depthIdentifier, depth, taken) = (candidate, image, metadata);
+                break;
+            }
+        }
+
+        if (_loggedStoredDepthClears.Add((htileAddress, taken is not null)))
+        {
+            Console.Error.WriteLine(taken is not null
+                ? $"[METAL-V2][INFO] A store into a depth surface takes its pending HTILE clear first: " +
+                  $"depth=0x{data.Address:X16} htile=0x{htileAddress:X16} value={taken.DepthClearValue}."
+                : $"[METAL-V2][WARN] A store into a depth surface leaves its pending HTILE clear to the next depth bind, which " +
+                  $"clears what it stores: depth=0x{data.Address:X16} htile=0x{htileAddress:X16} layers={pending.SliceCount} " +
+                  $"clear_value_known={pending.HasDepthClearValue}.");
+        }
+
+        if (depth is not null)
+        {
+            ClearDepthBeforeSampleLocked(depthIdentifier, depth, taken!);
+        }
+    }
+
+    // Records the clear the next depth-target bind would load, ahead of a sample or a store, and consumes it. A write like
+    // any pass's: the image takes the bytes from its aliases and owes guest memory a writeback. Its stencil plane, which the
     // clear leaves alone, is brought up to date first, since taking ownership drops what the image still owed it.
     // Caller holds the lock.
     private void ClearDepthBeforeSampleLocked(ResourceSlotIdentifier imageIdentifier, MetalCachedImage image, SurfaceMetadata metadata)

@@ -2160,6 +2160,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             EnsureStorageUsageLocked(image);
             EnsureSparseBacked(image);
             WatchImage(imageIdentifier);
+            if (request.StorageHtileAddress != 0)
+            {
+                ClearDepthBeforeStoreLocked(image, request.StorageHtileAddress);
+            }
+
             SynchronizeAliases(imageIdentifier, takesGpuOwnership: true, role: "storage");
             OrderWindowViewAfterHeldWrites(image);
             RefreshFromGuest(image);
