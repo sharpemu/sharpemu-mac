@@ -23,7 +23,7 @@ public sealed class Gen5MslShaderPayloadTests(ITestOutputHelper output)
         (typeof(Gen5MslShader),
         [
             "AttributeCount", "ArgumentLayout", "BufferWordConstants", "CannotDiscard", "ColorOutputMask", "ConstantPositions",
-            "EntryPoint", "FetchedPosition", "FlattenedTableMinimumWords", "MeshInfo", "PersistentThreads", "Source", "Stage", "Tessellation",
+            "EntryPoint", "FetchedPosition", "FlattenedTableMinimumWords", "GroupsWaitForEachOther", "MeshInfo", "PersistentThreads", "Source", "Stage", "Tessellation",
             "ThreadgroupSizeX", "ThreadgroupSizeY", "ThreadgroupSizeZ", "UsesMipStatisticsConstant", "UsesPerVertexInputs",
             "WritesLayer", "WritesViewportIndex",
         ]),
@@ -137,6 +137,7 @@ public sealed class Gen5MslShaderPayloadTests(ITestOutputHelper output)
             CannotDiscard = true,
             ColorOutputMask = 0x5,
             PersistentThreads = true,
+            GroupsWaitForEachOther = true,
             Tessellation = new Gen5TessellationLaunch(Gen5TessellationRole.Domain, 16, 4, 0x8000, 24,
                 Gen5TessellationPartition.FractionalOdd, OutputClockwise: true, MaxFactor: 15, Quad: true),
             FlattenedTableMinimumWords = 17,

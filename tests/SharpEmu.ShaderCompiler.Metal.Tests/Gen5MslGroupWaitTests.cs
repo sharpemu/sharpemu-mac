@@ -11,7 +11,8 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 /// <summary>
 /// A compute program whose groups wait for each other (Gen5ReadOrderAnalysis.WaitsForAnotherGroup) gets a core to itself:
 /// an Apple GPU does not promise that a group it has started keeps running beside new ones, and the group that is waited
-/// for may be the one that does not. The program takes the threadgroup memory a core has, so no second group fits.
+/// for may be the one that does not. The program takes the threadgroup memory a core has, and the host runs it in batches
+/// of one group a core (WaitingGroupsSceneTests).
 /// </summary>
 public sealed partial class Gen5MslGroupWaitTests
 {
@@ -101,6 +102,25 @@ public sealed partial class Gen5MslGroupWaitTests
         // More than half of the core's 32 KB, or a second group fits; and no more than all of it, or no pipeline is made.
         var dwords = ThreadgroupArrays().Matches(source).Sum(static match => int.Parse(match.Groups[2].Value));
         Assert.InRange(dwords * sizeof(uint), 28 * 1024, 32 * 1024);
+    }
+
+    // The host runs no more groups of such a program at a time than the GPU has cores, and says where each batch starts. A
+    // program that is not held to one group a core is dispatched whole.
+    [Fact]
+    public void OnlyAProgramThatWaitsForAnotherGroupIsRunInBatches()
+    {
+        const string GroupBase = "sharpemu_group_id = sharpemu_chunk_group + uint3(sharpemu_group_base)";
+        foreach (var (shader, batches) in new[]
+        {
+            (Compile(Chain), true),
+            (Compile(PlainPoll), false),
+            (Compile(Chain, reserve: false), false),
+            (Compile(Chain with { Name = "group-wait-gws", Words = [0xD8760000, 0x00000004, .. Chain.Words] }), false), // ds_gws_barrier v4 gds
+        })
+        {
+            Assert.Equal(batches, shader.GroupsWaitForEachOther);
+            Assert.Equal(batches, shader.Source.Contains(GroupBase, StringComparison.Ordinal));
+        }
     }
 
     // A store of a pair waits for the pair's lock: four groups fit on a core, five do not. A group that waits for nobody is not

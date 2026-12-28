@@ -135,7 +135,8 @@ public sealed class MslHalfLocalBranchTests
         Assert.DoesNotContain(HalfLocalTest, before.Source);
         // A block every wave runs takes the group's barrier (Gen5MslTranslator.GroupWaves.cs), any other the pair's.
         static int Exchanges(Gen5MslShader shader) =>
-            Count(shader.Source, "threadgroup_barrier(") + Count(shader.Source, "uint sharpemu_pair_spins");
+            Count(shader.Source, "threadgroup_barrier(") + Count(shader.Source, "uint sharpemu_pair_spins") +
+                Count(shader.Source, "/* the halves meet at their slots */");
         Assert.True(Exchanges(half) < Exchanges(before),
             $"{Exchanges(half)} exchanges with half-local branches, {Exchanges(before)} before");
         Assert.DoesNotContain(HalfLocalTest, Build(new Gen5MslCodegenOptions { HalfLocalExecBranches = false }).Source);
@@ -215,10 +216,11 @@ public sealed class MslHalfLocalBranchTests
         { "beside-the-resource", IfProgram([], [0xBE8C0387, AddFiveToV5], []), true },
         // The body writes s11 (with its own value), inside that resource.
         { "inside-the-resource", IfProgram([], [0xBE8B030B, AddFiveToV5], []), false },
-        // s_buffer_load_dwordx2 s[12:13] writes two registers; the join reads s14.
-        { "past-the-load", IfProgram([], [0xF4240304, 0xFA000000, 0xBF8CC07F, AddFiveToV5], [0x4A0A0A0E]), true },
+        // s_buffer_load_dwordx2 s[12:13] writes two registers; the join reads s14. It loads the two dwords past the lanes'
+        // stores: nothing orders one half's load after the other half's store.
+        { "past-the-load", IfProgram([], [0xF4240304, 0xFA000100, 0xBF8CC07F, AddFiveToV5], [0x4A0A0A0E]), true },
         // The join reads s13, which the load wrote.
-        { "inside-the-load", IfProgram([], [0xF4240304, 0xFA000000, 0xBF8CC07F, AddFiveToV5], [0x4A0A0A0D]), false },
+        { "inside-the-load", IfProgram([], [0xF4240304, 0xFA000100, 0xBF8CC07F, AddFiveToV5], [0x4A0A0A0D]), false },
         // A nested if saves EXEC in s[4:5] and restores it before anything else writes s4; s4 is
         // written afterwards, which no longer hides the restore's subset.
         { "restore-then-overwrite", IfProgram([], [0x7D88008A, 0xBE84246A, AddFiveToV5, 0xBEFE0404, 0xBE840380], []), true },
@@ -255,7 +257,7 @@ public sealed class MslHalfLocalBranchTests
     [MemberData(nameof(ProofShapes))]
     public void TheBodyProof_TakesExactlyTheHalfLocalShapes(string name, uint[] program, bool halfLocal)
     {
-        var fixture = new Gen5ComputeFixture($"half-branch-proof-{name}", program, 8, 64 * 4);
+        var fixture = new Gen5ComputeFixture($"half-branch-proof-{name}", program, 8, (64 + 2) * 4);
         var half = Compile(fixture, new Gen5MslCodegenOptions());
         if (halfLocal)
         {

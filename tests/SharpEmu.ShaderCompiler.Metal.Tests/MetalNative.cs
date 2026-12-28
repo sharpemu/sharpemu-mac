@@ -1030,6 +1030,12 @@ internal static partial class MetalNative
             SendSetBuffer(encoder, Selector("setBuffer:offset:atIndex:"), buffer, 0, index);
         }
 
+        // The dispatch is one part: its first group is group 0 (Gen5MslShader.GroupsWaitForEachOther). setBytes copies.
+        var groupBase = Marshal.AllocHGlobal(3 * sizeof(uint));
+        Marshal.Copy(new int[3], 0, groupBase, 3);
+        SendSetBuffer(encoder, Selector("setBytes:length:atIndex:"), groupBase, 3 * sizeof(uint), Gen5MslArgumentLayout.GroupBaseBufferIndex);
+        Marshal.FreeHGlobal(groupBase);
+
         foreach (var resident in residentBuffers)
         {
             SendUseResource(encoder, Selector("useResource:usage:"), resident, ReadWriteUsage);

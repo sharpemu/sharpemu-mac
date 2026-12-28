@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Text;
+
 namespace SharpEmu.ShaderCompiler.Metal;
 
 // The wave64 exchange, at one threadgroup barrier.
@@ -32,6 +34,12 @@ namespace SharpEmu.ShaderCompiler.Metal;
 //
 // A set is four dwords: the two halves' 32-bit ballots, then a value per half (or one
 // broadcast value in the first of them).
+//
+// All of that is for a wave that is the whole threadgroup. The waves of a larger group meet in pairs of halves
+// (UsesWavePairBarrier), where no barrier of Metal's orders a slot's store before the count that announces it. Their slots
+// carry the exchange's number instead (Templates/wave_slot_prelude.msl), in the same sets: two dwords per half. A half
+// that finds its partner's number in both has its value, so the slots are the meeting as well. In a block that every wave
+// of the group runs alike the halves still wait for each other at a threadgroup barrier first, parked rather than polling.
 public static partial class Gen5MslTranslator
 {
     private sealed partial class CompilationContext
@@ -46,6 +54,45 @@ public static partial class Gen5MslTranslator
 
         private string WaveExchangeBarrier => Wave64Barrier;
 
+        /// <summary>Whether this program's exchanges go through slots that carry the exchange's number.</summary>
+        private bool UsesNumberedWaveSlots => UsesWavePairBarrier;
+
+        /// <summary>Where the halves of a numbered exchange may wait at a threadgroup barrier: TryBuildComputeStructuredBody
+        /// puts <see cref="GroupWaveBarrier"/> here in a block every wave of the group runs alike.</summary>
+        private const string NumberedWaveMeeting = "/* the halves meet at their slots */";
+
+        private string NumberedWaveSlots =>
+            $"({(UsesDeviceComputeBridge ? "device" : "threadgroup")} atomic_uint*)&{WaveScratchName}[sharpemu_wave_set]";
+
+        /// <summary>The statements that hand the other half <c>sharpemu_wave_mine</c>, a value all lanes of this half hold,
+        /// and <paramref name="flag"/>, and take its own into <c>sharpemu_wave_other</c>.</summary>
+        private string[] NumberedWaveSwap(string flag = "false") =>
+        [
+            $"sharpemu_wave_publish({NumberedWaveSlots}, sharpemu_lane, sharpemu_wave_exchange, sharpemu_wave_mine, {flag});",
+            NumberedWaveMeeting,
+            $"sharpemu_wave_other = sharpemu_wave_take({NumberedWaveSlots}, sharpemu_lane, sharpemu_wave_exchange, {PairStepReportExpression});",
+        ];
+
+        /// <summary>The value the half of <paramref name="half"/> (0 or 1) gave in the numbered exchange just made.</summary>
+        private static string NumberedWaveValue(uint half) =>
+            $"((sharpemu_lane >> 5) == {half}u ? sharpemu_wave_mine : sharpemu_wave_other.x)";
+
+        /// <summary>A numbered slot is good only if it never holds a number of an earlier group's: the statement that clears
+        /// <paramref name="dwords"/> of them, one a thread, ahead of a barrier of the whole group.</summary>
+        private string ClearNumberedWaveSlots(uint dwords) =>
+            $"    if (sharpemu_tg_index < {dwords}u) {{ atomic_store_explicit(({(UsesDeviceComputeBridge ? "device" : "threadgroup")} atomic_uint*)" +
+            $"&{WaveScratchName}[sharpemu_tg_index], 0u, memory_order_relaxed); }}";
+
+        private void DeclareNumberedWaveExchange(StringBuilder source)
+        {
+            source.AppendLine("    uint sharpemu_wave_exchange = 0u;");
+            source.AppendLine("    uint sharpemu_wave_mine = 0u;");
+            source.AppendLine("    uint2 sharpemu_wave_other = 0u;");
+        }
+
+        /// <summary>The low (0) or high (1) half of the mask <see cref="WaveBallotExchange"/> published.</summary>
+        private string WaveBallotHalf(uint half) => UsesNumberedWaveSlots ? NumberedWaveValue(half) : WaveSlot(half);
+
         /// <summary>Slot <paramref name="slot"/> of the current set.</summary>
         private static string WaveSlot(uint slot) => slot == 0
             ? "sharpemu_wave_scratch[sharpemu_wave_set]"
@@ -58,11 +105,13 @@ public static partial class Gen5MslTranslator
         private const string WaveHalfValueSlot = "sharpemu_wave_scratch[sharpemu_wave_set + 2u + (sharpemu_lane >> 5)]";
 
         /// <summary>The statements that publish this half's ballot of
-        /// <paramref name="condition"/>: afterwards <c>WaveSlot(0)</c> and
-        /// <c>WaveSlot(1)</c> hold the low and high halves of the 64-lane mask. simd_ballot
+        /// <paramref name="condition"/>: afterwards <see cref="WaveBallotHalf"/> 0 and
+        /// 1 are the low and high halves of the 64-lane mask. simd_ballot
         /// is uniform across a simdgroup, so every lane of a half writes the same value to
         /// that half's slot and no first-lane guard is needed.</summary>
-        private string[] WaveBallotExchange(string condition) =>
+        private string[] WaveBallotExchange(string condition) => UsesNumberedWaveSlots
+            ? [WaveSetFlip, $"sharpemu_wave_mine = sharpemu_ballot({condition});", .. NumberedWaveSwap()]
+            :
         [
             WaveSetFlip,
             $"{WaveHalfBallotSlot} = sharpemu_ballot({condition});",
@@ -76,6 +125,20 @@ public static partial class Gen5MslTranslator
         {
             Line(WaveSetFlip);
             var condition = guard is null ? $"sharpemu_lane == {lane}" : $"{guard} && sharpemu_lane == {lane}";
+            if (UsesNumberedWaveSlots)
+            {
+                // The half without the lane gives 0.
+                Line("sharpemu_wave_mine = 0u;");
+                Line($"if ({condition}) {{ sharpemu_wave_mine = {value}; }}");
+                Line("sharpemu_wave_mine = simd_or(sharpemu_wave_mine);");
+                foreach (var statement in NumberedWaveSwap())
+                {
+                    Line(statement);
+                }
+
+                return Temp("uint", "sharpemu_wave_mine | sharpemu_wave_other.x");
+            }
+
             Line($"if ({condition}) {{ {WaveSlot(2)} = {value}; }}");
             Line(WaveExchangeBarrier);
             return Temp("uint", WaveSlot(2));
@@ -92,8 +155,8 @@ public static partial class Gen5MslTranslator
                 Line(statement);
             }
 
-            var low = Temp("uint", WaveSlot(0));
-            var high = Temp("uint", WaveSlot(1));
+            var low = Temp("uint", WaveBallotHalf(0));
+            var high = Temp("uint", WaveBallotHalf(1));
             var count = Temp("uint", $"popcount({low}) + popcount({high})");
             var first = Temp(
                 "uint",

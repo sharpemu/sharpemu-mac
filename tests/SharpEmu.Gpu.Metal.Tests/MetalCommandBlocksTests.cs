@@ -400,7 +400,9 @@ public sealed class MetalCommandBlocksTests
                     Interlocked.Increment(ref left);
             }
         })).ToArray();
-        for (var pass = 0; pass < 2000; pass++)
+        // On a machine with few cores 2,000 passes can be over before a reader had its turn.
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        for (var pass = 0; pass < 2000 || (Interlocked.Read(ref left) == 0 && clock.Elapsed < TimeSpan.FromSeconds(30)); pass++)
         {
             var serial = Note(Writer);
             Assert.Equal(0ul, _ranges.PendingSerial(Table, 64, _completed, MetalHostRead.Commands));

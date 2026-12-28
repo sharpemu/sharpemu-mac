@@ -4200,6 +4200,7 @@ internal sealed partial class MetalRenderHost :
         DisposeIndirectGuard();
         DisposeInPassLaunches();
         DisposeRefusedGroups();
+        DisposeWaitingGroups();
         DisposeFillWords();
         DisposeOcclusionAudit();
         DisposeWriteFences();

@@ -283,7 +283,27 @@ public static class HostSystemInfo
     }
 
     // The IOAccelerator service's "model" is the name MTLDevice.name reports ("Apple M4").
-    private static string GetMacGpuName()
+    private static string GetMacGpuName() => ReadMacGpuProperty("model", "unknown", static value =>
+    {
+        var buffer = new byte[256];
+        if (CFGetTypeID(value) != CFStringGetTypeID() || !CFStringGetCString(value, buffer, buffer.Length, CFStringEncodingUtf8))
+        {
+            return "unknown";
+        }
+
+        var name = System.Text.Encoding.UTF8.GetString(buffer, 0, Math.Max(0, Array.IndexOf(buffer, (byte)0))).Trim();
+        return name.Length != 0 ? name : "unknown";
+    });
+
+    /// <summary>The cores of this Mac's GPU, which Metal has no call for; 0 when the system does not say.</summary>
+    public static int MacGpuCoreCount => MacGpuCores.Value;
+
+    private static readonly Lazy<int> MacGpuCores = new(static () => !OperatingSystem.IsMacOS() ? 0
+        : ReadMacGpuProperty("gpu-core-count", 0, static value =>
+            CFGetTypeID(value) == CFNumberGetTypeID() && CFNumberGetValue(value, CFNumberSInt32Type, out var cores) ? Math.Max(cores, 0) : 0));
+
+    // A property of the IOAccelerator service, or `missing` when there is none.
+    private static T ReadMacGpuProperty<T>(string property, T missing, Func<nint, T> read)
     {
         uint service = 0;
         nint key = 0;
@@ -293,36 +313,24 @@ public static class HostSystemInfo
             var matching = IOServiceMatching("IOAccelerator");
             if (matching == 0)
             {
-                return "unknown";
+                return missing;
             }
 
             // IOServiceGetMatchingService consumes the matching dictionary.
             service = IOServiceGetMatchingService(0, matching);
-            key = CFStringCreateWithCString(0, "model", CFStringEncodingUtf8);
+            key = CFStringCreateWithCString(0, property, CFStringEncodingUtf8);
             if (service == 0 || key == 0)
             {
-                return "unknown";
+                return missing;
             }
 
             value = IORegistryEntryCreateCFProperty(service, key, 0, 0);
-            if (value == 0 || CFGetTypeID(value) != CFStringGetTypeID())
-            {
-                return "unknown";
-            }
-
-            var buffer = new byte[256];
-            if (!CFStringGetCString(value, buffer, buffer.Length, CFStringEncodingUtf8))
-            {
-                return "unknown";
-            }
-
-            var name = System.Text.Encoding.UTF8.GetString(buffer, 0, Math.Max(0, Array.IndexOf(buffer, (byte)0))).Trim();
-            return name.Length != 0 ? name : "unknown";
+            return value == 0 ? missing : read(value);
         }
         catch (Exception)
         {
-            // Hardware information is diagnostic only.
-            return "unknown";
+            // The caller says what it does without it.
+            return missing;
         }
         finally
         {
@@ -415,6 +423,7 @@ public static class HostSystemInfo
     private const string IOKit = "/System/Library/Frameworks/IOKit.framework/IOKit";
     private const string CoreFoundation = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
     private const uint CFStringEncodingUtf8 = 0x08000100;
+    private const nint CFNumberSInt32Type = 3;
     private const int HostVmInfo64 = 4;
     private const int HostVmInfo64Count = 38;
 
@@ -489,6 +498,13 @@ public static class HostSystemInfo
     [DllImport(CoreFoundation)]
     [return: MarshalAs(UnmanagedType.U1)]
     private static extern bool CFStringGetCString(nint value, byte[] buffer, nint bufferSize, uint encoding);
+
+    [DllImport(CoreFoundation)]
+    private static extern nuint CFNumberGetTypeID();
+
+    [DllImport(CoreFoundation)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static extern bool CFNumberGetValue(nint number, nint type, out int value);
 
     [DllImport(CoreFoundation)]
     private static extern void CFRelease(nint value);

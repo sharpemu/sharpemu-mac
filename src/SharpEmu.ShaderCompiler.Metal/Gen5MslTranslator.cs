@@ -32,7 +32,9 @@ internal enum Gen5MslPreludes
     BvhStack = 1 << 13,
     // Formatted loads through a V# in scalar registers (device_format_fetch_prelude.msl); always carries BufferOffset.
     DeviceFormatFetch = 1 << 14,
-    All = (1 << 15) - 1,
+    // The report of a wait of the translation's own that gave up (wait_cap_prelude.msl); PairLocks always carries it.
+    WaitCaps = 1 << 15,
+    All = (1 << 16) - 1,
 }
 
 // Compiles shader requests into Metal source with argument-buffer bindings.
@@ -238,6 +240,10 @@ public static partial class Gen5MslTranslator
         // is the last field of every stage argument buffer, so it is always in scope.
         private const string StepCapReportCall =
             $"sharpemu_note_step_cap({ResourcesName}.{Gen5MslArgumentLayout.StepReportName});";
+
+        // The call a pair barrier makes when the other half never came.
+        private static readonly string PairBarrierCapReportCall =
+            $"sharpemu_note_wait_cap({ResourcesName}.{Gen5MslArgumentLayout.StepReportName}, 0x{Gen5MslStepReport.PairBarrier:X}u);";
 
         // The dispatch-wide half of the cap (sharpemu_step_capped): a loop whose counter has passed a multiple of 1024
         // ends as soon as any invocation of the program has been capped. Only with SHARPEMU_SHADER_STEP_CAP_SHARED=1: it
@@ -638,7 +644,8 @@ public static partial class Gen5MslTranslator
         private bool IsBridgedMeshWave64 => _stage == Gen5MslStage.Mesh && _meshInfo is { GuestWaveLanes: 64 };
 
         /// <summary>Where the two halves of a bridged wave64 meet: a threadgroup barrier when
-        /// the wave is the whole threadgroup (compute), else the wave's own pair barrier. The
+        /// the wave is the whole threadgroup (compute), else the wave's own pair barrier. That one orders the halves' LDS and
+        /// device stores; what they exchange through the wave's slots needs no barrier (<see cref="UsesNumberedWaveSlots"/>). The
         /// pair barrier lands this half's threadgroup writes (<see cref="PairCountIn"/>), counts it in, and waits for the
         /// other half to count in for the same exchange; both halves run the same sequence of
         /// exchanges (their scalar state is the same), so each waits only for its partner.
@@ -653,7 +660,7 @@ public static partial class Gen5MslTranslator
             : UsesWavePairBarrier
             ? $"{{ simdgroup_barrier({GroupMemoryFlags}); {PairFence}sharpemu_wave_gen += 2u; {PairCountIn}" +
               "for (uint sharpemu_pair_spins = 0u; atomic_load_explicit(&sharpemu_wave_pair[sharpemu_tg_index >> 6u], memory_order_relaxed) < sharpemu_wave_gen;) " +
-              $"{{ if (++sharpemu_pair_spins == {PairBarrierSpinLimit}u) {{ {StepCapReportCall} break; }} {PairBarrierBackoff} }} " +
+              $"{{ if (++sharpemu_pair_spins == {PairBarrierSpinLimit}u) {{ {PairBarrierCapReportCall} break; }} {PairBarrierBackoff} }} " +
               $"{PairFence}simdgroup_barrier({GroupMemoryFlags}); }}"
             : $"threadgroup_barrier({GroupMemoryFlags});";
 
@@ -664,7 +671,7 @@ public static partial class Gen5MslTranslator
             "{ simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); " +
               $"atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_threadgroup); sharpemu_wave_gen += 2u; {PairCountIn}" +
               "for (uint sharpemu_pair_spins = 0u; atomic_load_explicit(&sharpemu_wave_pair[sharpemu_tg_index >> 6u], memory_order_relaxed) < sharpemu_wave_gen;) " +
-              $"{{ if (++sharpemu_pair_spins == {PairBarrierSpinLimit}u) {{ {StepCapReportCall} break; }} {PairBarrierBackoff} }} " +
+              $"{{ if (++sharpemu_pair_spins == {PairBarrierSpinLimit}u) {{ {PairBarrierCapReportCall} break; }} {PairBarrierBackoff} }} " +
               "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_threadgroup); " +
               "simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); }";
 
@@ -673,7 +680,8 @@ public static partial class Gen5MslTranslator
         /// ahead of it, and after it a plain load can still find what the partner stores next; neither simdgroup_barrier
         /// nor atomic_thread_fence orders the two. So every lane reads a word back first and the count is made of what it
         /// got: the wave's own counter, whose top bit is never set, so its shift is a zero the compiler cannot know, and
-        /// a word of the LDS as well where that is in the other kind of memory.
+        /// a word of the LDS as well where that is in the other kind of memory. No rule of Metal's promises this order: it is what
+        /// the hardware was measured to keep, so it serves the LDS only, whose words are the guest's and cannot carry a number.
         /// Without it about one exchange in ten million handed a half the slot from two exchanges earlier. The halves then
         /// took different branches, and the one left alone polled every later barrier to its limit: seconds of GPU time,
         /// a submission the watchdog killed, and wrong BVHs, sorts and tile lists behind it.</summary>
@@ -1068,6 +1076,7 @@ public static partial class Gen5MslTranslator
                     CannotDiscard = _stage == Gen5MslStage.Pixel && _usesPixelValidMask && !_validMaskFromExec,
                     ColorOutputMask = _stage == Gen5MslStage.Pixel ? ColorOutputLocations(_pixelOutputBindings) : 0,
                     PersistentThreads = IsPersistentThreadsKernel(),
+                    GroupsWaitForEachOther = GroupsWaitForEachOther,
                     Tessellation = _request.Tessellation,
                     FlattenedTableMinimumWords = _flattenedTableMinimumWords,
                 };
@@ -1209,6 +1218,12 @@ public static partial class Gen5MslTranslator
             if (_usesRuntimeFormatStore)
             {
                 source.Append(MslTemplates.Render("format_store_prelude"));
+            }
+
+            if (UsesNumberedWaveSlots && (DeclaresWaveScratch || IsBridgedMeshWave64))
+            {
+                source.Append(MslTemplates.Render(
+                    "wave_slot_prelude", ("poll_limit", PairBarrierSpinLimit.ToString(CultureInfo.InvariantCulture))));
             }
 
             AppendGcnSplitFormats(source);
@@ -1369,9 +1384,9 @@ public static partial class Gen5MslTranslator
                 source.AppendLine(PadsPartialWave
                     ? "    uint3 sharpemu_padded_id [[thread_position_in_threadgroup]],"
                     : "    uint3 sharpemu_local_id [[thread_position_in_threadgroup]],");
-                if (SpillsLds)
+                if (TakesGroupBase)
                 {
-                    EmitSpilledLdsParameters(source);
+                    EmitGroupBaseParameters(source);
                 }
                 else
                 {
@@ -1430,7 +1445,7 @@ public static partial class Gen5MslTranslator
 
             CloseParameterList(source);
             source.AppendLine("{");
-            if (SpillsLds)
+            if (_stage == Gen5MslStage.Compute && TakesGroupBase)
             {
                 source.AppendLine("    const uint3 sharpemu_group_id = sharpemu_chunk_group + uint3(sharpemu_group_base);");
             }
@@ -1450,6 +1465,10 @@ public static partial class Gen5MslTranslator
                     source.AppendLine(IsBridgedComputeWaves
                         ? $"    uint sharpemu_wave_set = (sharpemu_tg_index >> 6u) * {WaveScratchDwords}u;"
                         : "    uint sharpemu_wave_set = 0u;");
+                    if (UsesNumberedWaveSlots)
+                    {
+                        DeclareNumberedWaveExchange(source);
+                    }
                 }
 
                 if (IsBridgedComputeWaves)
@@ -1465,6 +1484,11 @@ public static partial class Gen5MslTranslator
                         source.AppendLine($"    threadgroup atomic_uint sharpemu_wave_pair[{waves}];");
                         source.AppendLine(
                             $"    if (sharpemu_tg_index < {waves}u) {{ atomic_store_explicit(&sharpemu_wave_pair[sharpemu_tg_index], 0u, memory_order_relaxed); }}");
+                        if (DeclaresWaveScratch)
+                        {
+                            source.AppendLine(ClearNumberedWaveSlots(ComputeWaveScratchDwords));
+                        }
+
                         source.AppendLine("    threadgroup_barrier(mem_flags::mem_threadgroup);");
                     }
                 }
@@ -1480,6 +1504,7 @@ public static partial class Gen5MslTranslator
                 source.AppendLine($"    uint sharpemu_wave_set = (sharpemu_tg_index >> 6u) * {WaveScratchDwords}u;");
                 source.AppendLine($"    threadgroup atomic_uint sharpemu_wave_pair[{waves}];");
                 source.AppendLine("    uint sharpemu_wave_gen = 0u;");
+                DeclareNumberedWaveExchange(source);
             }
             if (!HasRealWaveLanes)
             {
@@ -1583,6 +1608,11 @@ public static partial class Gen5MslTranslator
                         $"    if (sharpemu_tg_index < {pairDwords}u) {{ atomic_store_explicit(&sharpemu_wave_pair[sharpemu_tg_index], 0u, memory_order_relaxed); }}");
                 }
 
+                if (DeclaresWaveScratch)
+                {
+                    source.AppendLine(ClearNumberedWaveSlots(ComputeWaveScratchDwords));
+                }
+
                 source.AppendLine("    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);");
             }
             else if (AliasesWaveScratchIntoLds && (DeclaresWaveScratch || IsBridgedComputeWaves))
@@ -1607,6 +1637,11 @@ public static partial class Gen5MslTranslator
                         $"    threadgroup atomic_uint* sharpemu_wave_pair = (threadgroup atomic_uint*)&sharpemu_lds[{_computeLdsDwords - pairDwords}u];");
                     source.AppendLine(
                         $"    if (sharpemu_tg_index < {pairDwords}u) {{ atomic_store_explicit(&sharpemu_wave_pair[sharpemu_tg_index], 0u, memory_order_relaxed); }}");
+                    if (DeclaresWaveScratch)
+                    {
+                        source.AppendLine(ClearNumberedWaveSlots(ComputeWaveScratchDwords));
+                    }
+
                     source.AppendLine("    threadgroup_barrier(mem_flags::mem_threadgroup);");
                 }
             }
@@ -1827,7 +1862,7 @@ public static partial class Gen5MslTranslator
 
         private Gen5MslPreludes ModulePreludes()
         {
-            var preludes = Gen5MslPreludes.None;
+            var preludes = UsesWavePairBarrier ? Gen5MslPreludes.WaitCaps : Gen5MslPreludes.None;
             if (_usesFormatLoads)
             {
                 preludes |= Gen5MslPreludes.FormatLoads;
@@ -1990,6 +2025,11 @@ public static partial class Gen5MslTranslator
                     "coherent_load_prelude",
                     ("missing_device_word", MissingDeviceWord((preludes & Gen5MslPreludes.Bvh) != 0)),
                     ("device_fallbacks", deviceFallbackCalls ? CoherentDeviceFallbackHelpers : string.Empty)));
+            }
+
+            if ((preludes & (Gen5MslPreludes.WaitCaps | Gen5MslPreludes.PairLocks)) != 0)
+            {
+                source.Append(MslTemplates.Render("wait_cap_prelude"));
             }
 
             if ((preludes & Gen5MslPreludes.PairLocks) != 0)

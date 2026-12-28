@@ -42,10 +42,14 @@ public static partial class Gen5MslTranslator
 
         private string LdsOrderBarrier => IsWave64 ? Wave64Barrier : "simdgroup_barrier(mem_flags::mem_device);";
 
-        private static void EmitSpilledLdsParameters(StringBuilder source)
+        private void EmitGroupBaseParameters(StringBuilder source)
         {
             source.AppendLine("    uint3 sharpemu_chunk_group [[threadgroup_position_in_grid]],");
-            source.AppendLine("    uint3 sharpemu_chunk_size [[threadgroups_per_grid]],");
+            if (SpillsLds)
+            {
+                source.AppendLine("    uint3 sharpemu_chunk_size [[threadgroups_per_grid]],");
+            }
+
             source.AppendLine($"    constant packed_uint3& sharpemu_group_base [[buffer({Gen5MslArgumentLayout.GroupBaseBufferIndex})]],");
         }
 
