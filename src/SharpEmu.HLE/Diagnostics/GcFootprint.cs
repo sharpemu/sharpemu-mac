@@ -67,7 +67,8 @@ public static class GcFootprint
         // case-sensitively outside Windows: the runtime reads GCgen0size but GCGen0MaxBudget (GCgen0MaxBudget is ignored).
         yield return ("GCgen0size", "4000000");
         yield return ("GCGen0MaxBudget", "4000000");
-        yield return ("GCGen1MaxBudget", "8000000");
+        // Without GC regions (macOS) a heap keeps this budget too committed behind its last object after a compaction.
+        yield return ("GCGen1MaxBudget", "4000000");
         if (compact) yield return ("GCConserveMemory", "5");
     }
 }

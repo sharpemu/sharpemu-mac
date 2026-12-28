@@ -196,7 +196,7 @@ internal sealed class MetalSubmissionResidency : IDisposable
             return default;
         }
 
-        if (commandBuffer != 0)
+        if (!commandBuffer.IsNull)
         {
             Kept?.TakeExcess(Add);
         }
