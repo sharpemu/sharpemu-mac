@@ -29,6 +29,24 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests
         Assert.True(resident >= WindowGranule * 3 / 4, $"resident only 0x{resident:X} with the window in the kept set");
     }
 
+    // Every change of the windows makes another set, and Metal ends the process at the 33rd one of a command buffer. The sets
+    // named first give their windows to the command buffer's own set, and what they hold is as resident as before.
+    [Theory]
+    [InlineData(MetalKeptResidency.MostSetsPerCommandBuffer - 1)]
+    [InlineData(MetalKeptResidency.MostSetsPerCommandBuffer)]
+    [InlineData(100)]
+    public void WindowsThatChangeAllThroughACommandBufferStayWithinWhatMetalTakes(int changes)
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        var (value, resident) = ReadThroughCommandBufferSet(attach: true, kept: true, changes);
+        Assert.Equal(0x5EED1234u, value);
+        Assert.True(resident >= WindowGranule * 3 / 4, $"resident only 0x{resident:X} after {changes} changes");
+    }
+
     private sealed class KeptRig : IDisposable
     {
         private readonly MappedBacking _backing = new();

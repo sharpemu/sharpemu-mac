@@ -196,6 +196,11 @@ internal sealed class MetalSubmissionResidency : IDisposable
             return default;
         }
 
+        if (commandBuffer != 0)
+        {
+            Kept?.TakeExcess(Add);
+        }
+
         if (_currentDirty)
         {
             MetalNative.SendVoid(_current, SelCommit);

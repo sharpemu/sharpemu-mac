@@ -48,6 +48,12 @@ internal sealed class MetalKeptResidency : IDisposable
     internal const int IdlePerRequest = 4;
     internal const long PressureBackOffMilliseconds = 5000;
 
+    /// <summary>
+    /// The most of these sets one command buffer has attached. Metal ends the process at the 33rd residency set of a command
+    /// buffer, and the windows may change with every program a command buffer records, as while a world streams in.
+    /// </summary>
+    internal const int MostSetsPerCommandBuffer = 8;
+
     internal static readonly bool EnabledByDefault =
         SharpEmu.ShaderCompiler.PerfSwitches.Enabled("SHARPEMU_METAL_V2_KEEP_DEVICE_ADDRESS_WINDOWS");
 
@@ -82,6 +88,7 @@ internal sealed class MetalKeptResidency : IDisposable
 
     private long _made;
     private long _attached;
+    private long _folded;
     private long _requests;
     private double _requestMilliseconds;
     private long _idleReleases;
@@ -211,6 +218,26 @@ internal sealed class MetalKeptResidency : IDisposable
     }
 
     /// <summary>
+    /// Takes the sets named first out of the command buffer being recorded while it has more than
+    /// <see cref="MostSetsPerCommandBuffer"/>, and gives their windows to <paramref name="add"/>, which names them for that
+    /// command buffer some other way. The sets themselves live until it has completed, as any it used.
+    /// </summary>
+    public void TakeExcess(AddWindows add)
+    {
+        lock (_gate)
+        {
+            while (_current.Count > MostSetsPerCommandBuffer)
+            {
+                add(_current[0].Buffers);
+                _current.RemoveAt(0);
+                _folded++;
+            }
+        }
+    }
+
+    internal delegate void AddWindows(ReadOnlySpan<nint> buffers);
+
+    /// <summary>
     /// Attaches what was named to the command buffer about to be committed; zero for one that will never be. Returns what the
     /// attached sets hold.
     /// </summary>
@@ -311,10 +338,10 @@ internal sealed class MetalKeptResidency : IDisposable
             var text = string.Create(
                 CultureInfo.InvariantCulture,
                 $"kept_held={(_kept is { Held: true } ? 1 : 0)} kept_windows={_kept?.Buffers.Length ?? 0} kept_mb={(_kept?.Bytes ?? 0) >> 20} " +
-                $"kept_sets_made={_made} kept_attached={_attached} kept_requests={_requests} " +
+                $"kept_sets_made={_made} kept_attached={_attached} kept_folded={_folded} kept_requests={_requests} " +
                 $"kept_request_ms={_requestMilliseconds:F1} kept_idle_limit_ms={_idleLimit} " +
                 $"kept_idle_releases={_idleReleases} kept_pressure_releases={_pressureReleases} kept_retired={_retired.Count}");
-            _made = _attached = _requests = _idleReleases = _pressureReleases = 0;
+            _made = _attached = _folded = _requests = _idleReleases = _pressureReleases = 0;
             _requestMilliseconds = 0;
             return text;
         }

@@ -63,7 +63,7 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests
         Assert.True(resident < 64 * Mib, $"resident 0x{resident:X} with nothing naming the window");
     }
 
-    private (uint Value, ulong Resident) ReadThroughCommandBufferSet(bool attach, bool kept = false)
+    private (uint Value, ulong Resident) ReadThroughCommandBufferSet(bool attach, bool kept = false, int changes = 0)
     {
         using var backing = new MappedBacking();
         *(uint*)(backing.Base + (nint)(ReadAddress - GuestBase)) = 0x5EED1234u;
@@ -92,6 +92,10 @@ public sealed unsafe partial class MetalGuestWindowResidencyTests
             {
                 Assert.NotNull(memory.SubmissionResidency!.Kept);
                 memory.NameDeviceAddressWindowsForCommandBuffer(resident);
+                for (var change = 0; change < changes; change++)
+                {
+                    memory.NameDeviceAddressWindowsForCommandBuffer([harness.Buffer(4)]);
+                }
             }
             else
             {
