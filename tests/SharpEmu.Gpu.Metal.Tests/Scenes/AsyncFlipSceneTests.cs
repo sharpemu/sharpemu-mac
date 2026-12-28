@@ -72,10 +72,14 @@ public sealed partial class AsyncFlipSceneTests(ITestOutputHelper output) : Scen
             if (frame < frames) Flip(pm4, 0, frame + 1);
         }
 
+        var submitted = Stopwatch.GetTimestamp();
         session.Rig.Submit(pm4);
 
         var published = session.Target.Frames;
         Assert.Equal(frames, published.Count);
+        // A captured frame ends what the heap relief takes for a frame that stands still.
+        var sinceFrame = ManagedHeapRelief.SinceFrame;
+        Assert.True(sinceFrame < Stopwatch.GetElapsedTime(submitted), $"last frame {sinceFrame} ago");
         var reservations = session.VideoOut.Reservations;
         Assert.Equal(Enumerable.Range(1, frames).Select(argument => (long)argument), reservations.Select(r => r.Argument));
         Assert.Equal(reservations.Select(r => r.Id), published.Select(frame => frame.RequestId));

@@ -75,6 +75,9 @@ public sealed class ManagedHeapReliefTests
 
         Assert.Equal(Step.Rest, relief.Decide(At(42), loose, live, MetalMemoryPressure.Normal, At(5)));
         Assert.Equal(Step.Rest, relief.Decide(At(42), loose, live, MetalMemoryPressure.Warn, At(5), longStalls: false));
+        // Waits that follow one another count as one, over frames the game showed meanwhile: it is not standing.
+        Assert.Equal(Step.Wait, relief.Decide(At(42), loose, live, MetalMemoryPressure.Warn, At(5), sinceFrame: LongStall - At(0.01)));
+        Assert.Equal(Step.Compact, relief.Decide(At(42), loose, live, MetalMemoryPressure.Warn, At(5), sinceFrame: LongStall));
         Assert.Equal(Step.Rest, relief.Decide(At(42), loose, loose - Slack + 1, MetalMemoryPressure.Warn, At(5)));
         // No full collection yet: nothing says how much is live.
         Assert.Equal(Step.Rest, relief.Decide(At(42), loose, 0, MetalMemoryPressure.Warn, At(5)));

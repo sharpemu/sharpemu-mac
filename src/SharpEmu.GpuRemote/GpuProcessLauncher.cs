@@ -64,10 +64,11 @@ internal static unsafe class GpuProcessLauncher
     internal const string LegacyGen0MaxBudgetVariable = "DOTNET_GCgen0MaxBudget";
     private const string HostGen0MaxBudget = "0x4000000";
 
-    // The gen1 budget is capped at the same 64 MB a heap. The runtime's own cap for server heaps is 200 MB, and on macOS,
-    // where the GC has no regions, each heap keeps its gen0 and gen1 budgets committed behind its last object: a compaction
-    // that closed 1.1 GB of holes gave 0.2 GB back without the cap and 0.8 to 0.9 GB with it, for as many gen1 collections
-    // (bench with the plans of 2,580 programs). A cap the user set (0 = the runtime's own) is kept.
+    // The gen1 budget is capped at the same 64 MB a heap. The runtime's own cap for a server heap is half a segment, 512 MB
+    // with more than 8 cores, and on macOS, where the GC has no regions, each heap keeps its gen0 and gen1 budgets committed
+    // behind its last object: a compaction that closed 1.1 GB of holes gave 0.2 GB back without the cap and 0.8 to 0.9 GB
+    // with it, for as many gen1 collections (bench with the plans of 2,580 programs). A cap the user set (0 = the runtime's
+    // own) is kept.
     private const string Gen1MaxBudgetVariable = "DOTNET_GCGen1MaxBudget";
     private const string HostGen1MaxBudget = "0x4000000";
 

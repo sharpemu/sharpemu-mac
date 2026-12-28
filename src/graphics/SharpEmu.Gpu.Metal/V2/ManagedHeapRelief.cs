@@ -41,7 +41,7 @@ internal sealed class ManagedHeapRelief
 
     /// <summary>
     /// A frame that has waited this long is likely to wait for longer than the collection takes: 20 such frames in five
-    /// recorded runs of an open-world title took 1.7 s in the median (0.8 to 5.4 s), a compaction 0.4 s (0.2 to 1.2 s).
+    /// recorded runs of an open-world title took 1.7 s in the median (0.8 to 5.4 s), a compaction 0.4 s, seldom over 1.2 s.
     /// </summary>
     internal static readonly TimeSpan LongStall = TimeSpan.FromMilliseconds(700);
 
@@ -92,10 +92,12 @@ internal sealed class ManagedHeapRelief
 
     /// <summary>
     /// What to do at <paramref name="now"/> with this much committed heap, this much of it live after the last full collection
-    /// (0: not known) and the frame waiting this long.
+    /// (0: not known) and the frame waiting this long. A wait alone is no long stall: waits a few milliseconds apart count as
+    /// one, so a game whose frames wait for the worker all the time has one that spans many frames. The last frame must be as
+    /// long ago (<paramref name="sinceFrame"/>; null: none yet).
     /// </summary>
     internal Step Decide(TimeSpan now, long committedBytes, long liveBytes, MetalMemoryPressure pressure, TimeSpan compileWait,
-        bool longStalls = true)
+        TimeSpan? sinceFrame = null, bool longStalls = true)
     {
         var recent = _last != TimeSpan.MinValue && now - _last < Between;
         if (recent)
@@ -121,8 +123,16 @@ internal sealed class ManagedHeapRelief
             return Step.Rest;
         }
 
-        return compileWait >= LongStall ? Step.Compact : Step.Wait;
+        return compileWait >= LongStall && (sinceFrame is not { } since || since >= LongStall) ? Step.Compact : Step.Wait;
     }
+
+    private static long _lastFrame;
+
+    /// <summary>The worker captured a frame the guest shows.</summary>
+    internal static void FrameCaptured() => Volatile.Write(ref _lastFrame, Stopwatch.GetTimestamp());
+
+    /// <summary>How long ago the last frame was captured; null before the first.</summary>
+    internal static TimeSpan? SinceFrame => Volatile.Read(ref _lastFrame) is not 0 and var at ? Stopwatch.GetElapsedTime(at) : null;
 
     /// <summary>
     /// Whether to start a full collection in the background: under pressure, once the heap in use has grown by a quarter over
@@ -205,7 +215,7 @@ internal sealed class ManagedHeapRelief
             lock (_gate)
             {
                 step = Decide(Now, GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes, InUseAfterFull, pressure, wait,
-                    LiveSwitches.HeapReliefStalls.Value != 0);
+                    SinceFrame, LiveSwitches.HeapReliefStalls.Value != 0);
                 if (step != Step.Compact && LiveSwitches.HeapSweep.Value != 0 && RunsInBackground)
                 {
                     sweep = WantsSweep(Now, InUseNow, InUseAfterFull, pressure);
@@ -214,7 +224,7 @@ internal sealed class ManagedHeapRelief
 
             if (step == Step.Compact)
             {
-                Compact(wait >= LongStall ? "during a long stall" : wait >= StallBefore ? "during a compile" : "during play");
+                Compact(wait >= LongStall && !(SinceFrame < LongStall) ? "during a long stall" : wait >= StallBefore ? "during a compile" : "during play");
             }
             else if (sweep)
             {

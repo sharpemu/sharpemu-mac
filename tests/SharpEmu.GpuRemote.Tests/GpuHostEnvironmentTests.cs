@@ -55,7 +55,7 @@ public sealed class GpuHostEnvironmentTests
         Assert.Contains($"{name}=0x8000000", block);
     }
 
-    // Without it a compacted heap keeps up to 200 MB of gen1 budget committed in each of the host's four heaps.
+    // Without it a compacted heap keeps a gen1 budget of up to half a segment committed, in each of the host's four heaps.
     [Fact]
     public void TheGpuHostIsStartedWithTheGen1BudgetCapUnlessTheUserSetOne()
     {
