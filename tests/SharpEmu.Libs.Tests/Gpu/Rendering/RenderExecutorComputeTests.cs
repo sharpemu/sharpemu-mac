@@ -797,6 +797,20 @@ public sealed class RenderExecutorComputeTests : IDisposable
     }
 
     [Fact]
+    public void MetadataFill_TheHostRefusesAsAClearRunsAsAStore()
+    {
+        // Expanded tiles say that the depth is in memory: the host is told the word, takes no clear, and the fill is made.
+        _host.MetadataAddresses.Add(MetadataAddress);
+        var written = new BufferResourceInfo(false, true, false, false, false, 4, 0);
+        _pipelines.Compute = ComputeProgram(Stage(Program(ShaderStageKind.Compute, buffers: [written], constantStore: 0xFFFFFFFF), buffers: [BufferDescriptor(MetadataAddress, 4, 16)]));
+        _executor.Dispatch(1, Banks(), 4, 1, 1, 0x41);
+
+        Assert.Equal([0xFFFFFFFFu], _host.MetadataClearWords);
+        Assert.Contains($"htile_written {MetadataAddress:X}", _host.Calls);
+        AssertDispatched(4, 1, 1);
+    }
+
+    [Fact]
     public void MetadataClear_ThatIsConsumedDoesNotMarkTheHtileWritten()
     {
         _host.MetadataAddresses.Add(MetadataAddress);

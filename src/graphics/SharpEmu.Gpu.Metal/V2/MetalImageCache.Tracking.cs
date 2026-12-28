@@ -2191,8 +2191,13 @@ internal sealed partial class MetalImageCache
         return true;
     }
 
-    // A broad clear applies to CMask, FMask and HTile; DCC needs a validated fill value.
-    public bool ClearMetadata(ulong address)
+    // Whether an HTile word shows the tile as cleared, by its ZMask (bits 0-3): 0 is the clear code, 13 an expanded tile that
+    // holds the clear value. 15 is an expanded tile whose depth is in memory, and the others say how a tile is compressed.
+    private static bool HtileReadsAsClear(uint word) => (word & 0xF) is 0 or 13;
+
+    // A broad clear applies to CMask, FMask and HTile; DCC needs a validated fill value. An HTile fill with a word that is no
+    // clear is refused: it has to be made, and NoteHtileWritten then drops the marks of earlier clears.
+    public bool ClearMetadata(ulong address, uint? word = null)
     {
         using var held = _lock.Hold();
         // A broad clear of DCC metadata is the guest clearing it again, whether or not
@@ -2200,7 +2205,8 @@ internal sealed partial class MetalImageCache
         ReArmMaterializedDccLocked(
             address, _surfaceMetadata.TryGetValue(address, out var existing) ? Math.Max(existing.Size, 1) : 1);
         if (!_surfaceMetadata.TryGetValue(address, out var found) ||
-            found.Kind is SurfaceMetadataKind.PendingDcc or SurfaceMetadataKind.Dcc)
+            found.Kind is SurfaceMetadataKind.PendingDcc or SurfaceMetadataKind.Dcc ||
+            (found.Kind == SurfaceMetadataKind.HTile && word is { } stored && !HtileReadsAsClear(stored)))
         {
             return false;
         }

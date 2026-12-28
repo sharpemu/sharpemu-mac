@@ -843,7 +843,7 @@ internal sealed partial class RenderRecorder
         var cleared = false;
         foreach (ref readonly var probe in probes)
         {
-            if (!probe.Written || !_host.ClearMetadata(probe.Address))
+            if (!probe.Written || !_host.ClearMetadata(probe.Address, value))
             {
                 continue;
             }

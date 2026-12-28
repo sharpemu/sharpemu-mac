@@ -53,6 +53,32 @@ public sealed unsafe partial class MetalDccMaterializationTests
         return depthId;
     }
 
+    // The ZMask of an HTile word, bits 0-3, says what a fill with it means: a clear, or tiles whose depth is in memory.
+    [Theory]
+    [InlineData(0u, true)]
+    [InlineData(0xFFFFFFF0u, true)]
+    [InlineData(0xFFFFFFFDu, true)]
+    [InlineData(0xFFFFFFFFu, false)]
+    [InlineData(0xFFFFC00Fu, false)]
+    [InlineData(1u, false)]
+    public void OnlyAnHtileFillThatReadsAsClearIsTakenAsOne(uint word, bool clears)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var depth = HtileDepth(1, stencil: false);
+        var depthId = rig.Cache.FindImage(ref depth);
+        rig.Cache.AcquireDepthTargetView(depthId, in depth);
+        Assert.True(rig.Cache.SetMetadataSlice(SampledHtileAddress, 0, false));
+
+        Assert.Equal(clears, rig.Cache.ClearMetadata(SampledHtileAddress, word));
+        Assert.Equal(clears, rig.Cache.IsMetadataCleared(SampledHtileAddress, 0));
+
+        // The store a refused fill then makes ends the clear before it.
+        Assert.True(rig.Cache.ClearMetadata(SampledHtileAddress, 0));
+        Assert.True(clears || rig.Cache.NoteHtileWritten(SampledHtileAddress));
+        Assert.Equal(clears, rig.Cache.IsMetadataCleared(SampledHtileAddress, 0));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

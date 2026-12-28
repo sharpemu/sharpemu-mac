@@ -2369,7 +2369,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool IsMetadata(ulong address) => _imageCache.IsMetadata(address);
 
-        public bool ClearMetadata(ulong address)
+        public bool ClearMetadata(ulong address, uint? word = null)
         {
             if (_worker)
             {

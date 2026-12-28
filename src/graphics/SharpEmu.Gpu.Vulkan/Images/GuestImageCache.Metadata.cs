@@ -882,7 +882,7 @@ public sealed partial class GuestImageCache
     }
 
     // A broad clear applies to CMask, FMask and HTile; DCC needs a validated fill value.
-    public bool ClearMetadata(ulong address)
+    public bool ClearMetadata(ulong address, uint? word = null)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {

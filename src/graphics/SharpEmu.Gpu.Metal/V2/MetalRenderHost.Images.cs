@@ -554,7 +554,7 @@ internal sealed partial class MetalRenderHost
 
     public bool CoversMetadata(ulong address, ulong size) => _imageCache.CoversMetadata(address, size);
 
-    public bool ClearMetadata(ulong address) => _imageCache.ClearMetadata(address);
+    public bool ClearMetadata(ulong address, uint? word = null) => _imageCache.ClearMetadata(address, word);
 
     public bool ClearRewrittenHtile(ulong address, ulong size) => _imageCache.ClearRewrittenHtile(address, size);
 
