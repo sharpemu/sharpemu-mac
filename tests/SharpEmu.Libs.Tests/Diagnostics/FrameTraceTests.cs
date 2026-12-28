@@ -212,6 +212,13 @@ public sealed class FrameTraceTests : IDisposable
         Assert.True(item.End >= file.Of(FrameTraceKind.WorkerFlip).Max(static record => record.End));
     }
 
+    // A thread that was still recording when the capture ended adds a string after the writer counted them.
+    [Fact]
+    public void AStringAddedAfterTheyWereCountedIsWrittenToo() =>
+        Assert.Equal(
+            ["first", null, "third", "late"],
+            FrameTrace.InOrder(new Dictionary<string, uint> { ["late"] = 4, ["first"] = 1, ["third"] = 3 }, 3));
+
     [Fact]
     public void WithoutAWorkerTheGuestsFlipsEndIt()
     {

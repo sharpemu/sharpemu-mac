@@ -4,6 +4,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Numerics;
+using System.Runtime.InteropServices;
 
 namespace SharpEmu.Gpu.Metal.V2;
 
@@ -48,7 +49,7 @@ namespace SharpEmu.Gpu.Metal.V2;
 // a wait of 30 ms in each frame of play over constants 10 MB further on, which never changed.) Who was the only suspect did make
 // what was read there, and is refused in that block at once; that says no more about the next one. (The same title: the one of
 // the seven that fills in records at the first end kept the whole wait.) Everywhere is refused who was a suspect MaxStrikes
-// times: that program makes constants wherever it is.
+// times, or the only one in MaxSoleBlocks blocks: that program makes constants wherever it is.
 internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
 {
     // Constants and tables lie in the naturally aligned block their packets are in (MetalRenderHost.ConstantReads.cs).
@@ -65,7 +66,10 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     /// <summary>The passes with a changed word somebody had read that a program may be a suspect of (ComparedBlocksOnly).</summary>
     internal const int MaxStrikes = 16;
 
-    /// <summary>The same in one block, after which it is waited for there for good.</summary>
+    /// <summary>The blocks in which it was the only suspect of one.</summary>
+    internal const int MaxSoleBlocks = 4;
+
+    /// <summary>The passes with one in one block, after which it is waited for there for good.</summary>
     internal const int MaxPlaceStrikes = 3;
 
     // Pairs of a program and a block it was seen to leave alone. Beyond this all without a strike are forgotten, and compared again.
@@ -161,6 +165,9 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     // (ComparedBlocksOnly): a guest that starts another scene changes several blocks at once.
     private readonly Dictionary<ulong, int> _strikes = [];
     private readonly HashSet<ulong> _struck = [];
+
+    // The blocks a program was the only suspect in (ComparedBlocksOnly).
+    private readonly Dictionary<ulong, HashSet<ulong>> _soleBlocks = [];
 
     // The programs whose whole bindings were recorded last: a difference may be the store of one recorded behind the copy.
     private readonly ulong[] _arenaWriters = new ulong[64];
@@ -884,6 +891,14 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
     {
         var writers = Suspects(block);
         var (needed, refusedHere) = (0, 0);
+        var soleBlocks = 0;
+        if (writers.Count == 1)
+        {
+            var blocks = CollectionsMarshal.GetValueRefOrAddDefault(_soleBlocks, writers.First(), out _) ??= [];
+            _ = blocks.Add(block.Index);
+            soleBlocks = blocks.Count;
+        }
+
         foreach (var writer in writers)
         {
             if (_struck.Add(writer))
@@ -891,7 +906,7 @@ internal sealed class MetalCommandBlocks(Func<ulong, byte[], bool> read)
                 _strikes[writer] = _strikes.GetValueOrDefault(writer) + 1;
             }
 
-            if (_strikes[writer] >= MaxStrikes)
+            if (_strikes[writer] >= MaxStrikes || soleBlocks >= MaxSoleBlocks)
             {
                 _ = _refused.Add(writer);
                 _ = _trusted.Remove(writer);

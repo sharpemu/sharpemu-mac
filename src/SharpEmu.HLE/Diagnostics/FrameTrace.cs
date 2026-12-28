@@ -428,6 +428,24 @@ public static unsafe class FrameTrace
         }
     }
 
+    // Number 1 first. A number two threads fought over may have no text, and a thread that was recording when the capture
+    // ended may have added one after they were counted.
+    internal static string?[] InOrder(IEnumerable<KeyValuePair<string, uint>> numbered, int count)
+    {
+        var strings = new string?[count];
+        foreach (var (text, number) in numbered)
+        {
+            if (number > strings.Length)
+            {
+                Array.Resize(ref strings, (int)number);
+            }
+
+            strings[number - 1] = text;
+        }
+
+        return strings;
+    }
+
     /// <summary>Ends the running capture: its thread writes the file.</summary>
     public static void Stop()
     {
@@ -523,14 +541,7 @@ public static unsafe class FrameTrace
             WriteNames<FrameTraceKind>(writer, "kinds");
             WriteNames<FrameTraceWait>(writer, "waits");
             writer.WriteStartArray("strings");
-            // Number 1 first. A number two threads fought over may have no text.
-            var strings = new string[Volatile.Read(ref _strings)];
-            foreach (var (text, number) in Strings)
-            {
-                strings[number - 1] = text;
-            }
-
-            foreach (var text in strings)
+            foreach (var text in InOrder(Strings, Volatile.Read(ref _strings)))
             {
                 writer.WriteStringValue(text ?? string.Empty);
             }

@@ -791,20 +791,29 @@ public sealed class MetalCommandBlocksTests
         Assert.Contains("places_refused=1", arena.Blocks.TakeCounters());
     }
 
-    // It does make constants wherever it is, in one block after the other: everywhere at last, though each of them saw it once.
+    // It does make constants wherever it is, in one block after the other: everywhere before long, though each of them saw it once.
     [Fact]
     public void ASingleSuspectInEveryBlockIsRefusedEverywhere()
     {
         var arena = new ConstantArena(this);
-        arena.Blocks.Enter(0, 1, Elsewhere, (MetalCommandBlocks.MaxStrikes + 1) * (ulong)MetalCommandBlocks.BlockBytes);
-        for (var strike = 0ul; strike < MetalCommandBlocks.MaxStrikes; strike++)
+        arena.Blocks.Enter(0, 1, Elsewhere, (MetalCommandBlocks.MaxSoleBlocks + 1) * (ulong)MetalCommandBlocks.BlockBytes);
+        for (var strike = 0ul; strike < MetalCommandBlocks.MaxSoleBlocks; strike++)
         {
             Assert.DoesNotContain("refused", arena.Blocks.Describe(Writer));
             arena.Wait((strike * MetalCommandBlocks.BlockBytes) + 0x40, (strike * MetalCommandBlocks.BlockBytes) + 0x44);
         }
 
-        Assert.Contains(":refused*16", arena.Blocks.Describe(Writer));
+        Assert.Contains($":refused*{MetalCommandBlocks.MaxSoleBlocks}", arena.Blocks.Describe(Writer));
         Assert.False(arena.Blocks.IsTrusted(Writer));
+    }
+
+    // The buffer it fills in changes again and again: that is one block, however often.
+    [Fact]
+    public void ASingleSuspectInOneBlockIsNotRefusedEverywhere()
+    {
+        var arena = new ConstantArena(this);
+        for (var strike = 0; strike < MetalCommandBlocks.MaxSoleBlocks * 2; strike++) arena.Wait(0x40, 0x44);
+        Assert.DoesNotContain("refused", arena.Blocks.Describe(Writer));
     }
 
     // The submission has ended when the change is seen, so the guest may have made it: the block is proven again by twice the waits,
