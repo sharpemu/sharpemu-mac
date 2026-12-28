@@ -164,7 +164,7 @@ public static class GamePatches
     }
 
     // Opens the patch's files as an overlay source.
-    public static IApp0Source OpenSource(AppliedPatch patch)
+    public static IApp0Source OpenSource(AppliedPatch patch, PackageBlockCache? cache = null)
     {
         if (patch.IsFolder)
         {
@@ -173,11 +173,11 @@ public static class GamePatches
 
         if (Ps4PackageSource.IsPackagePath(patch.Path))
         {
-            return Ps4PackageSource.OpenPatch(patch.Path);
+            return Ps4PackageSource.OpenPatch(patch.Path, cache);
         }
 
         return Ps5PackageSource.IsPackagePath(patch.Path)
-            ? Ps5PackageSource.Open(patch.Path)
+            ? Ps5PackageSource.Open(patch.Path, cache)
             : throw new InvalidDataException($"'{patch.Path}' is not a game patch package.");
     }
 

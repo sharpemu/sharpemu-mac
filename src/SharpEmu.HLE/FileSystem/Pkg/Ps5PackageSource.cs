@@ -184,12 +184,12 @@ public sealed class Ps5PackageSource : IApp0Source
 
     // Opens a PS5 base game package for mounting. PS4 packages, patches and DLC are refused with a
     // message that says what to do instead.
-    public static Ps5PackageSource Open(string path) => Open(path, DefaultCacheBytes, DefaultReadAhead);
+    public static Ps5PackageSource Open(string path, PackageBlockCache? cache = null) => Open(path, DefaultCacheBytes, DefaultReadAhead, cache: cache);
 
     // Opens a PS5 DLC package for mounting as add-on content. Base games are refused.
-    public static Ps5PackageSource OpenAddon(string path) => Open(path, DefaultCacheBytes, DefaultReadAhead, addon: true);
+    public static Ps5PackageSource OpenAddon(string path, PackageBlockCache? cache = null) => Open(path, DefaultCacheBytes, DefaultReadAhead, addon: true, cache);
 
-    internal static Ps5PackageSource Open(string path, long cacheBytes, int readAhead, bool addon = false)
+    internal static Ps5PackageSource Open(string path, long cacheBytes, int readAhead, bool addon = false, PackageBlockCache? cache = null)
     {
         // The category is checked before the files are read, so a DLC that cannot be read (retail) is still
         // reported as a DLC.
@@ -201,7 +201,7 @@ public sealed class Ps5PackageSource : IApp0Source
             }
         }
 
-        var package = GamePackage.Open(path);
+        var package = GamePackage.Open(PackageSource.Open(path, cache));
         if (package is not Ps5Package ps5)
         {
             package.Dispose();

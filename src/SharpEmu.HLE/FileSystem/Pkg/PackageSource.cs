@@ -1,6 +1,9 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using Microsoft.Win32.SafeHandles;
 
 namespace SharpEmu.HLE.FileSystem.Pkg;
@@ -12,21 +15,25 @@ namespace SharpEmu.HLE.FileSystem.Pkg;
 //   - keep reporting the original length, so parsing a shrunk package sees the same file,
 //   - refuse any read of file bytes at or past the frontier (the length the file was cut to).
 // Reads may run on several threads; the snapshot is immutable once set.
-internal sealed class PackageSource : IDisposable
+internal sealed unsafe class PackageSource : IDisposable
 {
+    [ThreadStatic]
+    private static bool t_rereading;
+
     private readonly SafeFileHandle _handle;
     private readonly object _gate = new();
     private List<(long Offset, long End)>? _recorded;
     // Sorted, non-overlapping.
     private (long Offset, byte[] Bytes)[] _snapshot = [];
     private long _frontier;
+    private PackageBlocks? _blocks;
 
     public PackageSource(string path)
         : this(InheritedFiles.OpenReadHandle(path), null)
     {
     }
 
-    private PackageSource(SafeFileHandle handle, long? originalLength)
+    internal PackageSource(SafeFileHandle handle, long? originalLength)
     {
         _handle = handle;
         Length = originalLength ?? RandomAccess.GetLength(handle);
@@ -160,7 +167,7 @@ internal sealed class PackageSource : IDisposable
             }
 
             FileReadObserver?.Invoke(position, next - position);
-            ReadFile(buffer.Slice((int)(position - offset), (int)(next - position)), position);
+            ReadStored(buffer.Slice((int)(position - offset), (int)(next - position)), position);
             position = next;
         }
 
@@ -200,12 +207,38 @@ internal sealed class PackageSource : IDisposable
         }
     }
 
+    // From the block cache as far as it holds the bytes, the rest from the file.
+    private void ReadStored(Span<byte> buffer, long offset)
+    {
+        if (_blocks is not { } blocks)
+        {
+            ReadFile(buffer, offset);
+            return;
+        }
+
+        if (t_rereading)
+        {
+            blocks.Drop(offset, buffer.Length);
+            ReadFile(buffer, offset);
+            blocks.Store(offset, buffer);
+            return;
+        }
+
+        var cached = blocks.Read(offset, buffer);
+        if (cached < buffer.Length)
+        {
+            var rest = buffer[cached..];
+            ReadFile(rest, offset + cached);
+            blocks.Store(offset + cached, rest);
+        }
+    }
+
     private void ReadFile(Span<byte> buffer, long offset)
     {
         var done = 0;
         while (done < buffer.Length)
         {
-            var read = RandomAccess.Read(_handle, buffer[done..], offset + done);
+            var read = ReadOnce(buffer[done..], offset + done);
             if (read == 0)
             {
                 throw new InvalidDataException("The package file ended unexpectedly.");
@@ -214,6 +247,39 @@ internal sealed class PackageSource : IDisposable
             done += read;
         }
     }
+
+    // RandomAccess.Read is not safe on a drive that can be unplugged: when pread says ENXIO, as macOS does for a device that is
+    // gone, .NET takes the handle for one that cannot seek and reads with read() from then on, which ignores the offset. What it
+    // brings is then the start of the file, and the cache would keep that for good.
+    private int ReadOnce(Span<byte> buffer, long offset)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return RandomAccess.Read(_handle, buffer, offset);
+        }
+
+        const int Interrupted = 4;
+        fixed (byte* bytes = buffer)
+        {
+            while (true)
+            {
+                var read = pread(_handle, bytes, buffer.Length, offset);
+                if (read >= 0)
+                {
+                    return (int)read;
+                }
+
+                var error = Marshal.GetLastPInvokeError();
+                if (error != Interrupted)
+                {
+                    throw new IOException($"The package file cannot be read at 0x{offset:X}: {Marshal.GetPInvokeErrorMessage(error)} (errno {error}).");
+                }
+            }
+        }
+    }
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern nint pread(SafeFileHandle file, byte* buffer, nint count, long offset);
 
     public void ReadExactAt(Span<byte> buffer, long offset)
     {
@@ -241,7 +307,69 @@ internal sealed class PackageSource : IDisposable
         return bytes;
     }
 
-    public void Dispose() => _handle.Dispose();
+    // For a mount: every read goes through the cache, when there is one and it takes this package.
+    internal static PackageSource Open(string path, PackageBlockCache? cache)
+    {
+        var source = new PackageSource(path);
+        try
+        {
+            if (cache is not null)
+            {
+                source.UseCache(cache, path);
+            }
+
+            return source;
+        }
+        catch
+        {
+            source.Dispose();
+            throw;
+        }
+    }
+
+    // Sends the reads from now on through the cache, when it takes this package. Before other threads read.
+    internal void UseCache(PackageBlockCache cache, string path) => _blocks ??= cache.Attach(this, path);
+
+    public bool HasCache => _blocks is not null;
+
+    // Until the result is disposed, this thread's reads come from the package files, and what the cache holds of those bytes is
+    // replaced: for bytes that turned out not to be what the package should hold.
+    internal static Rereading Reread() => new(t_rereading);
+
+    internal readonly ref struct Rereading
+    {
+        private readonly bool _before;
+
+        internal Rereading(bool before)
+        {
+            _before = before;
+            t_rereading = true;
+        }
+
+        public void Dispose() => t_rereading = _before;
+    }
+
+    // Names the file's contents, wherever the file is: its length, its write and change times (the latter also moves when a copy
+    // is given an old write time) and a hash of both of its ends, where the headers and tables of a package are. Bypasses the cache.
+    internal UInt128 Identity(Func<SafeFileHandle, long> changeTimeOf)
+    {
+        const int End = 64 << 10;
+        const int Head = 3 * sizeof(long);
+        var bytes = new byte[Head + 2 * End];
+        BinaryPrimitives.WriteInt64LittleEndian(bytes, Length);
+        BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(sizeof(long)), File.GetLastWriteTimeUtc(_handle).Ticks);
+        BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(2 * sizeof(long)), changeTimeOf(_handle));
+        var count = (int)Math.Min(End, Length);
+        ReadFile(bytes.AsSpan(Head, count), 0);
+        ReadFile(bytes.AsSpan(Head + End, count), Length - count);
+        return BinaryPrimitives.ReadUInt128LittleEndian(SHA256.HashData(bytes));
+    }
+
+    public void Dispose()
+    {
+        _blocks?.Dispose();
+        _handle.Dispose();
+    }
 }
 
 // A read-only, seekable Stream over a PackageSource for readers written against Stream (the PS4

@@ -414,6 +414,7 @@ public sealed record SandboxPlan(
         builder.Add(User("sandbox-temp"), SandboxAccess.ReadWrite, "sandbox temp");
         builder.Add(User("ampr-index"), SandboxAccess.ReadWrite, "APR index cache");
         builder.Add(User("redzone_cache"), SandboxAccess.ReadWrite, "patched code cache");
+        builder.Add(User("package_cache"), SandboxAccess.ReadWrite, "package block cache");
         if (seatbelt)
         {
             // The GPU process's static shader plan, and the overlay layouts the in-game editor saves.

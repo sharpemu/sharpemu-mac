@@ -309,6 +309,9 @@ internal sealed class Ps5OuterFile(PackageSource source, long baseOffset, long b
 
     internal int ExtentCount => extents.Length;
 
+    // The bytes may come from the package cache.
+    internal bool HasCache => source.HasCache;
+
     public void ReadExactAt(Span<byte> buffer, long offset)
     {
         if (offset < 0 || offset > Size || buffer.Length > Size - offset)

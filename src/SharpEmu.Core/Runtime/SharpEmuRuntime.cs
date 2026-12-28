@@ -551,9 +551,9 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         if (App0SourceFactory.IsMountableImage(ebootPath))
         {
             // Refuses patches and DLC packages, and files that are not what their extension says, with a message.
-            archive = App0SourceFactory.OpenPatched(archivePath, out patch);
+            archive = App0SourceFactory.OpenPatched(archivePath, out patch, PackageBlockCache.Configured);
         }
-        else if (App0SourceFactory.OpenPatchedFolder(archivePath, out patch) is { } patchedFolder)
+        else if (App0SourceFactory.OpenPatchedFolder(archivePath, out patch, PackageBlockCache.Configured) is { } patchedFolder)
         {
             // A game folder is mounted only to lay its patch over it; without one it runs from the folder itself.
             archive = patchedFolder;

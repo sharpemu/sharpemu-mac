@@ -461,14 +461,46 @@ internal sealed class Ps5InnerImage
                     Kraken.DecodeFirstChunk(payload, block.Flags, destination);
                 }
             }
+            catch (InvalidDataException) when (_owner._image.HasCache)
+            {
+                return DecodeFromPackage(block, destination);
+            }
             catch (InvalidDataException exception)
             {
-                throw new InvalidDataException(
-                    $"{exception.Message} (block at logical 0x{block.Logical:X}, stored at 0x{block.OnDisk:X}, {block.Compressed} -> {block.Uncompressed} bytes, flags 0x{block.Flags:X}).");
+                throw Undecodable(exception, block);
             }
 
             return end - start;
         }
+
+        // The package cache may hold wrong bytes with a right checksum: those of a damaged copy of the package, or of a drive that
+        // failed. So a block that does not decode is read once more from the package itself, whole, since an earlier part may be
+        // what is wrong. It is decoded aside: others may be reading that part.
+        private int DecodeFromPackage(UBlock block, Span<byte> destination)
+        {
+            var payload = new byte[block.Compressed];
+            using (PackageSource.Reread())
+            {
+                _owner._image.ReadExactAt(payload, block.OnDisk);
+            }
+
+            var decoded = new byte[block.Uncompressed];
+            try
+            {
+                Kraken.DecodeBlock(payload, block.Flags, block.EvenComp, decoded);
+            }
+            catch (InvalidDataException exception)
+            {
+                throw Undecodable(exception, block);
+            }
+
+            decoded.CopyTo(destination);
+            Console.Error.WriteLine($"[PKG][CACHE][WARN] The block stored at 0x{block.OnDisk:X} did not decode, and did when read from the package again: what the cache held of it is replaced.");
+            return payload.Length;
+        }
+
+        private static InvalidDataException Undecodable(InvalidDataException exception, UBlock block) => new(
+            $"{exception.Message} (block at logical 0x{block.Logical:X}, stored at 0x{block.OnDisk:X}, {block.Compressed} -> {block.Uncompressed} bytes, flags 0x{block.Flags:X}).");
     }
 
     // Builds the logical-to-stored block list from the CblockInfo records.

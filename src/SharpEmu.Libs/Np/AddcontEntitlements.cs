@@ -4,6 +4,7 @@
 using System.Collections.Frozen;
 using System.Text.Json;
 using SharpEmu.HLE.FileSystem;
+using SharpEmu.HLE.FileSystem.Pkg;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Logging;
 
@@ -207,7 +208,7 @@ public static class AddcontEntitlements
                 var cacheRoot = ZArchiveCache.PrepareAddon(addon.Path);
                 if (!App0Archive.IsAddonMounted(cacheRoot))
                 {
-                    App0Archive.MountAddon(App0SourceFactory.OpenAddon(addon.Path), cacheRoot);
+                    App0Archive.MountAddon(App0SourceFactory.OpenAddon(addon.Path, PackageBlockCache.Configured), cacheRoot);
                 }
 
                 hostRoot = cacheRoot;

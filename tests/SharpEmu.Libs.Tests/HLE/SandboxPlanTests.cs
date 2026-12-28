@@ -239,7 +239,7 @@ public sealed class SandboxPlanTests : IDisposable
         // which the plan grants whole; only a Seatbelt plan hides the other titles' ones (SandboxPlanMacTests).
         Assert.True(Reaches(plan, Path.Combine(user, "logs", "game_logs", "PPSA00001")));
         Assert.Equal(SandboxAccess.ReadWrite, Find(plan, Path.Combine(user, "temp", "PPSA00001-app")).Access);
-        foreach (var shared in new[] { "logs", "sandbox-temp", "ampr-index", "redzone_cache" })
+        foreach (var shared in new[] { "logs", "sandbox-temp", "ampr-index", "redzone_cache", "package_cache" })
         {
             Assert.Equal(SandboxAccess.ReadWrite, Find(plan, Path.Combine(user, shared)).Access);
         }

@@ -543,6 +543,8 @@ public sealed class PkgPackage : IGamePackage, IPackageContent
         return path;
     }
 
+    internal bool HasCache => _source.HasCache;
+
     public void Dispose()
     {
         _contentImage?.Dispose();
