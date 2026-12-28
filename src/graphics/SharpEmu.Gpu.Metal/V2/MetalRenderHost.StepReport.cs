@@ -156,6 +156,27 @@ internal sealed partial class MetalRenderHost
     /// no slot is left; the shader null-checks the pointer, so zero just disables the
     /// report for that program.
     /// </summary>
+    private ulong StepReportAddress(ProgramPlan plan, ulong hash, int stageIndex)
+    {
+        // A program keeps its word for good, in the buffer of the host that gave it.
+        if (ReferenceEquals(plan.StepReportHost, this))
+        {
+            NoteUsedResource(_stepReportBuffer, Mtl.ResourceUsageRead | Mtl.ResourceUsageWrite);
+            return _stepReportGpuAddress + (ulong)(plan.StepReportSlot * StepReportStride * sizeof(uint));
+        }
+
+        var address = StepReportAddress(hash, stageIndex);
+        // Not a probed program's own log, nor a program the buffer had no word left for: those are asked again.
+        if (_stepReportSlotByHash.TryGetValue(hash, out var slot) &&
+            address == _stepReportGpuAddress + (ulong)(slot * StepReportStride * sizeof(uint)))
+        {
+            plan.StepReportSlot = slot;
+            plan.StepReportHost = this;
+        }
+
+        return address;
+    }
+
     private ulong StepReportAddress(ulong hash, int stageIndex)
     {
         for (var index = 0; index < ProbeLogs.Length; index++)

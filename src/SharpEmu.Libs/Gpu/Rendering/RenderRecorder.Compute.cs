@@ -175,7 +175,7 @@ internal sealed partial class RenderRecorder
         // dispatch that needs more chunks than one records runs nothing, decided before it reserves slots or anything of it
         // is consumed or runs (the executor rejects such a dispatch before it decodes it; RenderExecutor.NeedsTooManySpillChunks).
         var spill = default(((uint X, uint Y, uint Z) Groups, uint Slots));
-        if (program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.LocalDataShareSpill) is not null &&
+        if (program.SpillsLocalDataShare &&
             LocalDataShareSpillGroups(record, input) is var spillGroups and (not 0, not 0, not 0))
         {
             var groupCount = ShaderCompiler.LocalDataShareSpill.GroupCount(spillGroups.X, spillGroups.Y, spillGroups.Z);

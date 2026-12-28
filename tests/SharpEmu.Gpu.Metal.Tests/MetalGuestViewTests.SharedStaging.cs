@@ -401,10 +401,14 @@ public sealed unsafe partial class MetalGuestViewTests
         {
             Buffers = buffers.Select(static buffer => new[] { (uint)buffer.Address, (uint)(buffer.Address >> 32), (uint)buffer.Size, 0u }).ToArray(),
         };
-        var program = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = 0x5AFE };
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Hash = 0x5AFE, Bindings = new BindingLayout(), Resources = new SpecializedResourceInfo { Info = info },
+        };
         var stage = new MetalRenderHost.MetalStageBindings
         {
             Program = program,
+            Plan = host.PlanOf(program),
             StageResources = new ShaderStageResources(program, snapshot),
             Buffers = new MetalGuestRange[buffers.Length],
             BufferLengths = new uint[buffers.Length],

@@ -1544,7 +1544,7 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         var completed = completedSerial is null ? SignaledSerial() : completedSerial();
         for (var attempt = 0; attempt < 4; attempt++)
         {
-            if (_gpuWrites.TryPendingSerialSnapshot(address, size, completed, out var pending, read: read))
+            if (_gpuWrites.TryPendingSerialSnapshot(address, size, completed, out var pending, read: read, any: true))
             {
                 return pending != 0;
             }

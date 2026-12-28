@@ -1104,4 +1104,54 @@ public sealed class MetalGpuWriteRangesTests
             Assert.True(ranges.Version > version);
         }
     }
+
+    // A reader off the worker skips the records it cannot meet beside a write too wide for the buckets as well, and still
+    // finds every one it can meet: its answers are those of a walk over all records, whatever was recorded and retired.
+    [Fact]
+    public void ASnapshotBesideAWideWriteWalksOnlyWhereARecordCanReach()
+    {
+        const ulong mib = 1UL << 20;
+        var ranges = new MetalGpuWriteRanges();
+        ranges.Note(0x10_0000_0000, 128 * mib, 1, MetalGpuWriteOrigin.StorageBuffer);
+        ranges.Note(0x20_0000_0000, 0x1000, 2, MetalGpuWriteOrigin.StorageBuffer);
+        Assert.False(ranges.SnapshotMayCover(0x30_0000_0000, 0x30_0000_0100));
+        Assert.True(ranges.SnapshotMayCover(0x10_0000_0000 + (64 * mib), 0x10_0000_0100 + (64 * mib)));
+        Assert.True(ranges.SnapshotMayCover(0x20_0000_0000, 0x20_0000_0100));
+        ranges.Retire(1);
+        Assert.False(ranges.SnapshotMayCover(0x10_0000_0000 + (64 * mib), 0x10_0000_0100 + (64 * mib)));
+
+        var random = new Random(7);
+        ranges = new MetalGpuWriteRanges();
+        var completed = 0UL;
+        for (var serial = 1UL; serial < 600; serial++)
+        {
+            // At times more wide writes than have a place of their own.
+            var size = random.Next(3) == 0 ? (ulong)random.Next(64, 200) * mib : (ulong)random.Next(1, 64) * 4096;
+            ranges.Note(0x10_0000_0000 + ((ulong)random.Next(1 << 12) * 4 * mib), size, serial, MetalGpuWriteOrigin.StorageBuffer);
+            if (random.Next(40) == 0)
+            {
+                completed = serial - (ulong)random.Next((int)Math.Min(serial, 90));
+                ranges.Retire(completed);
+            }
+
+            for (var query = 0; query < 8; query++)
+            {
+                var address = 0x10_0000_0000 + ((ulong)random.Next(1 << 22) * 4096);
+                Assert.True(ranges.TryPendingSerialSnapshot(address, 256, completed, out var pending));
+                Assert.Equal(ranges.UnindexedPendingSerial(address, 256, completed), pending);
+                Assert.True(ranges.TryPendingSerialSnapshot(address, 256, completed, out var one, any: true));
+                Assert.Equal(pending != 0, one != 0);
+                Assert.True(one == 0 || (one > completed && one <= pending));
+            }
+        }
+
+        // Asked for any, one of two overlapping writes answers; asked for the newest, the newest serial does.
+        ranges = new MetalGpuWriteRanges();
+        ranges.Note(0x10_0000_0000, 0x1000, 9, MetalGpuWriteOrigin.StorageBuffer);
+        ranges.Note(0x10_0000_0800, 0x1000, 8, MetalGpuWriteOrigin.StorageBuffer);
+        Assert.True(ranges.TryPendingSerialSnapshot(0x10_0000_0800, 16, 0, out var newest));
+        Assert.True(ranges.TryPendingSerialSnapshot(0x10_0000_0800, 16, 0, out var first, any: true));
+        Assert.Equal(9UL, newest);
+        Assert.NotEqual(0UL, first);
+    }
 }
