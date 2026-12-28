@@ -123,6 +123,7 @@ internal sealed partial class MetalRenderHost
         {
             StageResources = source.StageResources,
             Program = source.Program,
+            Plan = source.Plan,
             ImageCount = source.ImageCount,
             SamplerCount = source.SamplerCount,
             BufferCount = source.BufferCount,
