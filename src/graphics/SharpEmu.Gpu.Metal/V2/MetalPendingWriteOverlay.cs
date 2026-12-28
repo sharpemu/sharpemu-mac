@@ -44,10 +44,18 @@ internal sealed class MetalPendingWriteOverlay
     private const ulong FilterMaxPages = 64;
     private readonly int[]? _pageFilter;
 
+    // The same count per 2 MiB region, for the ranges too long to ask page by page: a written buffer of a few megabytes, of
+    // which a frame binds thousands, took the lock and walked every page any entry is on, twice (two overlays).
+    private const int RegionShift = 9;
+    private const int RegionFilterBits = 12;
+    private const ulong FilterMaxRegions = 256;
+    private readonly int[]? _regionFilter;
+
     /// <param name="pageFilter">False takes the lock for every read, as before the page filter.</param>
     public MetalPendingWriteOverlay(bool pageFilter = true)
     {
         _pageFilter = pageFilter ? new int[1 << FilterBits] : null;
+        _regionFilter = pageFilter ? new int[1 << RegionFilterBits] : null;
     }
 
     private sealed class Entry
@@ -252,6 +260,7 @@ internal sealed class MetalPendingWriteOverlay
             if (_pageFilter is not null)
             {
                 Interlocked.Increment(ref _pageFilter[FilterSlot(page)]);
+                Interlocked.Increment(ref _regionFilter![RegionSlot(page >> RegionShift)]);
             }
         }
 
@@ -553,7 +562,7 @@ internal sealed class MetalPendingWriteOverlay
         }
     }
 
-    // False only when no entry overlaps the range; true may be a collision or a long range.
+    // False only when no entry overlaps the range; true may be a collision, or an entry in the same region of a long range.
     // A negative answer proves no overlay bytes are in this range without retiring
     // entries or reading their baselines. A positive answer still needs the locked path.
     public bool MayOverlap(ulong address, ulong size)
@@ -567,7 +576,7 @@ internal sealed class MetalPendingWriteOverlay
         var lastPage = (address + size - 1) >> PageShift;
         if (lastPage - firstPage >= FilterMaxPages)
         {
-            return true;
+            return MayOverlapRegions(firstPage >> RegionShift, lastPage >> RegionShift);
         }
 
         for (var page = firstPage; page <= lastPage; page++)
@@ -580,6 +589,26 @@ internal sealed class MetalPendingWriteOverlay
 
         return false;
     }
+
+    private bool MayOverlapRegions(ulong first, ulong last)
+    {
+        if (last - first >= FilterMaxRegions)
+        {
+            return true;
+        }
+
+        for (var region = first; region <= last; region++)
+        {
+            if (Volatile.Read(ref _regionFilter![RegionSlot(region)]) != 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static int RegionSlot(ulong region) => (int)((region * 0x9E3779B97F4A7C15UL) >> (64 - RegionFilterBits));
 
     private static int FilterSlot(ulong page) => (int)((page * 0x9E3779B97F4A7C15UL) >> (64 - FilterBits));
 
@@ -648,7 +677,8 @@ internal sealed class MetalPendingWriteOverlay
 
         for (var page = firstPage; page <= lastPage; page++)
         {
-            if (_pages.TryGetValue(page, out var list))
+            // The counts change with the lists, under the gate this walk holds.
+            if ((_pageFilter is null || _pageFilter[FilterSlot(page)] != 0) && _pages.TryGetValue(page, out var list))
             {
                 VisitPage(list, address, end, ref previous, ref seen, ref visit);
             }
@@ -822,6 +852,7 @@ internal sealed class MetalPendingWriteOverlay
             if (_pageFilter is not null)
             {
                 Interlocked.Decrement(ref _pageFilter[FilterSlot(page)]);
+                Interlocked.Decrement(ref _regionFilter![RegionSlot(page >> RegionShift)]);
             }
         }
     }
