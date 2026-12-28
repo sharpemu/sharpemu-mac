@@ -60,10 +60,32 @@ public sealed class MirroredSparseReadTests : IDisposable
         Assert.True(ResidentImageBacking.MirroredPrtReads > before || backing.IsBackedRange(Base + (ulong)offset, (ulong)length));
     }
 
+    // The guest streams a texture out while an image read of it is under way: some or all of its pages go between the look
+    // at the page table and the copy. Small reads and the ones copied in parallel.
+    [Theory]
+    [InlineData(4, 2, 1)]
+    [InlineData(4, 0, 4)]
+    [InlineData(256, 128, 1)]
+    [InlineData(256, 0, 256)]
+    [InlineData(256, 200, 56)]
+    public void APageReleasedBeforeItIsReadReadsAsZero(int pages, int firstReleased, int released)
+    {
+        var backing = new PagedBacking { ReleasedAtRead = (firstReleased, released) };
+        Array.Fill(backing.Mapped, true);
+        var actual = new byte[pages * PageBytes];
+        Array.Fill(actual, (byte)0xCC);
+        var before = ResidentImageBacking.MirroredPrtRescans;
+        Assert.True(ResidentImageBacking.TryReadMirroredPrtBacking(backing, Base, actual));
+        Assert.True(ResidentImageBacking.MirroredPrtRescans > before);
+        var expected = backing.Bytes.AsSpan(0, actual.Length).ToArray();
+        expected.AsSpan(firstReleased * PageBytes, released * PageBytes).Clear();
+        Assert.Equal(expected.Length, actual.AsSpan().CommonPrefixLength(expected));
+    }
+
     [Theory]
     [InlineData(4)]
     [InlineData(256)]
-    public void APageUnmappedBeforeItIsReadFailsTheRead(int pages)
+    public void APageThatStaysMappedAndCannotBeReadFailsTheRead(int pages)
     {
         var backing = new PagedBacking { RefusedPage = pages / 2 };
         Array.Fill(backing.Mapped, true);
@@ -92,7 +114,12 @@ public sealed class MirroredSparseReadTests : IDisposable
 
         public bool[] Mapped { get; } = new bool[Pages];
 
-        // Answers as mapped and then fails its read: unmapped in between.
+        // The first read releases these pages before it copies.
+        public (int First, int Count) ReleasedAtRead { get; init; }
+
+        private int _reads;
+
+        // Answers as mapped and fails every read.
         public int RefusedPage { get; init; } = -1;
 
         public bool IsBackedRange(ulong address, ulong size)
@@ -109,6 +136,15 @@ public sealed class MirroredSparseReadTests : IDisposable
 
         public bool TryReadBacking(ulong address, Span<byte> destination)
         {
+            // Under the lock, so that no read of a parallel copy gets past before the first one has released them.
+            lock (Mapped)
+            {
+                if (_reads++ == 0)
+                {
+                    Mapped.AsSpan(ReleasedAtRead.First, ReleasedAtRead.Count).Clear();
+                }
+            }
+
             if (!IsBackedRange(address, (ulong)destination.Length))
             {
                 return false;
