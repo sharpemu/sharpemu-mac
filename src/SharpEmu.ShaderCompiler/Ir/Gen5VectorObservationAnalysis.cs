@@ -317,7 +317,7 @@ public static partial class Gen5VectorObservationAnalysis
     private static bool KeepsPartOfDestination(Gen5ShaderInstruction instruction)
     {
         var opcode = instruction.Opcode;
-        return opcode.Contains("Mac", StringComparison.Ordinal) ||
+        return Gen5SourceOperands.IsMultiplyAccumulate(opcode) ||
             opcode.StartsWith("VDot", StringComparison.Ordinal) ||
             opcode is "VWritelaneB32" ||
             opcode.Contains("16", StringComparison.Ordinal) ||

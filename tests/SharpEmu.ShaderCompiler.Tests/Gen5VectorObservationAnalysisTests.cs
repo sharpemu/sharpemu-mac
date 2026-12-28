@@ -51,6 +51,23 @@ public sealed class Gen5VectorObservationAnalysisTests
         Assert.False(plan.UnobservedWrites(result).Contains(4));
     }
 
+    // if (c) sum = x; sum += a * b: a lane without c adds to the sum it had, so the write under c must leave it alone.
+    [Theory]
+    [InlineData("VMacF32")]
+    [InlineData("VFmacF32")]
+    [InlineData("VFmacF16")]
+    public void AnAccumulatorObservesWhatItAddsTo(string opcode)
+    {
+        SaveExec();
+        Narrow();
+        var write = Add(Vop2(0, "VAddU32", 3, Operand(1), Gen5Operand.Vector(2)));
+        RestoreExec();
+        Add(Vop2(0, opcode, 3, Gen5Operand.Vector(6), Gen5Operand.Vector(7)));
+        Add(Vop2(0, "VAddU32", 5, Operand(1), Gen5Operand.Vector(3)));
+
+        Assert.False(Analyze().UnobservedWrites(write).Contains(3));
+    }
+
     [Fact]
     public void ACrossLaneReadObservesInactiveLanes()
     {

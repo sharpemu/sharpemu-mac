@@ -225,11 +225,7 @@ public static class Gen5MoveRelativeOffsets
             return register is 126 or 127;
         }
 
-        if (register is 106 or 107 &&
-            instruction.Opcode.StartsWith('V') &&
-            (instruction.Opcode.StartsWith("VCmp", StringComparison.Ordinal) ||
-             instruction.Opcode.Contains("Co", StringComparison.Ordinal) ||
-             instruction.Opcode.Contains("Div", StringComparison.Ordinal)))
+        if (register is 106 or 107 && Gen5SourceOperands.WritesVccUnnamed(instruction))
         {
             return true;
         }
