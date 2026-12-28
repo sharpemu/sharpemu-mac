@@ -1014,23 +1014,8 @@ internal sealed partial class MetalRenderHost
     }
     private static int _unbackedPrtBufferBinds;
 
-    // A PRT aperture or the AMM area: the kernel's own ranges in a single process, their mirror in the split's GPU process.
-    private static bool InPartiallyResidentRange(ulong address)
-    {
-        foreach (var range in SharpEmu.HLE.GpuMemory.PartiallyResidentRanges.Mirrored)
-        {
-            if (address >= range.Address && address - range.Address < range.Size)
-                return true;
-        }
-
-        foreach (var range in SharpEmu.HLE.GpuMemory.PartiallyResidentRanges.SnapshotPublished())
-        {
-            if (address >= range.Address && address - range.Address < range.Size)
-                return true;
-        }
-
-        return false;
-    }
+    // A PRT aperture or the AMM area.
+    private static bool InPartiallyResidentRange(ulong address) => SharpEmu.Libs.Gpu.GuestBackingServices.ContainsPrtRange(address, 1);
 
     private void BindStorageMipViews(
         MetalStageBindings stage, ImageResource image, ResourceSlotIdentifier identifier, in ImageRequest request, int index)
@@ -1108,7 +1093,7 @@ internal sealed partial class MetalRenderHost
             : ClampMappedSize(address, size);
 
     private static long DeviceAddressMappingVersion() =>
-        SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Current?.MappedVersion ?? 0;
+        SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Current?.SpanVersion ?? 0;
 
     /// <summary>
     /// A device-address program can reach any mapped guest page through the page table, past

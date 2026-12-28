@@ -323,24 +323,6 @@ internal sealed class MetalShaderPrewarmGate(bool disabled, SharpEmu.HLE.GuestGp
         }
     }
 
-    /// <summary>Whether <see cref="Wait(string)"/> would hold its caller now (the split's guest polls it while the GPU
-    /// process holds the splash screen, so the guest waits inside its own call as it does in one process).</summary>
-    public bool Holds
-    {
-        get
-        {
-            if (disabled || _released)
-            {
-                return false;
-            }
-
-            lock (_sync)
-            {
-                return HoldingLocked(static () => HostSessionControl.IsShutdownRequested);
-            }
-        }
-    }
-
     private bool HoldingLocked(Func<bool> shutdownRequested) =>
         _started && (!_decided || _running) && !_cancelled && !_early && !shutdownRequested();
 }
@@ -377,7 +359,7 @@ internal static class MetalShaderPrewarm
             endsEarly ? limit : null, endsEarly ? StartKeyDown : null);
     }
 
-    // Enter or Cross in the window itself, which this process owns with and without the GPU process. The keys a test
+    // Enter or Cross in the window itself. The keys a test
     // plan presses (SHARPEMU_INPUT_FILE) are not in there: a measured run keeps its whole prewarm.
     private static bool StartKeyDown()
     {

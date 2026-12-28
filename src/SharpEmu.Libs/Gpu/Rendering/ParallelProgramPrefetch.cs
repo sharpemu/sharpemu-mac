@@ -2065,7 +2065,6 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
         _concurrent.BeginConcurrentResolve();
         _resolvingJob = job.Index + 1;
-        SharpEmu.HLE.GuestMemory.GuestReadContext.SetJob(job.Index);
         try
         {
             if (job.Compute is { } compute)
@@ -2152,7 +2151,6 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         finally
         {
             _resolvingJob = 0;
-            SharpEmu.HLE.GuestMemory.GuestReadContext.SetJob(-1);
         }
     }
 

@@ -16,8 +16,7 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// (pipeline_cache/&lt;title&gt;/metal-v2, where the prewarm list and the binary archive live): the
 /// translations (TranslationCache / TranslationDiskCache, <c>translations/</c>), so a later session takes a program's MSL
 /// and reflection from disk instead of translating it again, and the scalar graphs
-/// (ShaderAnalysisCache, <c>analysis/</c>). Opened by the process that translates, where the
-/// presenter starts: the GPU process with the split on, the one process with it off.
+/// (ShaderAnalysisCache, <c>analysis/</c>). Opened where the presenter starts.
 /// SHARPEMU_TRANSLATION_CACHE=0 turns the translations off; SHARPEMU_SHADER_ANALYSIS_CACHE_PATH
 /// names another folder for the graphs ("0" turns them off).
 /// </summary>

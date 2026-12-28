@@ -82,7 +82,7 @@ public static class GuestMemoryLayout
     // 0xC0_0000_0000 in one piece) can only be served above the window, so for such a title the
     // area keeps the console's size and ends that much higher (Libs KernelMemoryCompatExports).
     // Everything that covers "all guest addresses" (the address ranges held at startup, the GPU
-    // memory trackers, the GPU process's replica) reaches at least this far.
+    // memory trackers) reaches at least this far.
     public const ulong HostBlockedWindowEnd = 0x70_0000_0000;
 
     // Where the addresses begin that the kernel gives a title above the window. A native arm64 process

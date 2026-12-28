@@ -559,10 +559,6 @@ public static partial class AmprExports
     // SHARPEMU_AMM_RELEASE_FIRST=0 applies a prefix that both takes pages and maps some in one change on the GPU worker.
     internal static bool AmmReleasesFirst { get; set; } = Environment.GetEnvironmentVariable("SHARPEMU_AMM_RELEASE_FIRST") != "0";
 
-    // SHARPEMU_AMM_RELEASE_BESIDE_WORKER=0 releases them with the GPU worker parked for all of it.
-    internal static bool AmmReleasesBesideWorker { get; set; } =
-        Environment.GetEnvironmentVariable("SHARPEMU_AMM_RELEASE_BESIDE_WORKER") != "0";
-
     private static readonly object _ammPrefixGate = new();
 
     // Only a command that takes pages away needs the GPU worker to stand still; one that maps free pages does not (OnlyAdds).
@@ -610,12 +606,6 @@ public static partial class AmprExports
         }
 
         if (ranges.Count == 0) return;
-        if (AmmReleasesBesideWorker && GuestGpuMemoryHook.Current?.GpuSideHasItsOwnViews == true)
-        {
-            ReleaseBesideTheWorker(ctx, ranges, captured.Ordered);
-            return;
-        }
-
         if (!maps) return;
         _ = RunAmmMappingTransaction(
             () =>
@@ -631,33 +621,6 @@ public static partial class AmprExports
             },
             static () => false,
             memory => ranges.TrueForAll(range => memory.IsRangeUncached(range.Address, range.Size)));
-    }
-
-    // A GPU side in another process reads the pages through views of its own, so its worker has to stand still only while it
-    // forgets them: one call for all of them. The host unmaps and the pages' way back to the pool took most of the 35 ms a
-    // streaming game's change kept the worker parked; they follow while it runs on. The prefix's commands then find nothing
-    // to release and run beside the worker as well (OnlyAdds).
-    private static void ReleaseBesideTheWorker(CpuContext ctx, List<(ulong Address, ulong Size)> ranges, OrderedWork? work)
-    {
-        var forgotten = ranges.ConvertAll(range => new GuestSpan(range.Address, range.Size));
-        _ = RunAmmMappingTransaction(
-            () =>
-            {
-                GuestGpuMemoryHook.NoteUnmapped(forgotten);
-                return 0;
-            },
-            static () => false,
-            memory => forgotten.TrueForAll(range => memory.IsRangeUncached(range.Address, range.Size)));
-        foreach (var (address, size) in ranges)
-        {
-            // One range at a time: the GPU worker asks the mapping table questions meanwhile (GpuWriteReachSince).
-            lock (_ammGate)
-            {
-                // A failure is the command's own to report: it releases the range again.
-                if (KernelMemoryCompatExports.TryReleaseForgottenRange(address, size, () => ReleaseAmmRangeLocked(ctx, address, size)))
-                    AmmHistory.NoteReleasedAheadLocked(address, size, work);
-            }
-        }
     }
 
     // An earlier buffer's pending read of the pages a command takes lands first.
@@ -1365,10 +1328,8 @@ public static partial class AmprExports
         Volatile.Read(ref _ammAreaReserved) && size != 0 && address >= AmmAreaStart && address < AmmAreaEnd &&
         size <= AmmAreaEnd - address;
 
-    /// <summary>Whether the title uses AMM at all, in the process that runs its kernel or in the GPU process of the split.</summary>
-    internal static bool AmmAreaInUse =>
-        Volatile.Read(ref _ammAreaReserved) ||
-        SharpEmu.HLE.GpuMemory.PartiallyResidentRanges.Mirrors(SharpEmu.HLE.GpuMemory.PartiallyResidentRanges.AmmArea);
+    /// <summary>Whether the title uses AMM at all.</summary>
+    internal static bool AmmAreaInUse => Volatile.Read(ref _ammAreaReserved);
 
     private static bool TryReserveAmmArea(CpuContext ctx) =>
         Volatile.Read(ref _ammAreaReserved) ||
@@ -1399,9 +1360,6 @@ public static partial class AmprExports
         }
 
         Volatile.Write(ref _ammAreaReserved, true);
-        // The GPU process of the split has no kernel to ask (ContainsAmmRange): it is told instead.
-        SharpEmu.HLE.GpuMemory.PartiallyResidentRanges.Publish(
-            SharpEmu.HLE.GpuMemory.PartiallyResidentRanges.AmmArea, AmmAreaStart, AmmAreaEnd - AmmAreaStart, lazilyBacked: false);
         return 0;
     }
 

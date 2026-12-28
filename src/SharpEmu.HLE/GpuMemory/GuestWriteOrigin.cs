@@ -14,29 +14,20 @@ public enum GuestWriteKind : uint
 }
 
 /// <summary>
-/// The kind of the managed write the calling thread is making, and the thread it is made for, so
-/// the GPU caches can name the writer when a write has to wait (a writeback fence that stalls). A
-/// thread acting for another - the GPU process answering the guest's call - enters the guest
-/// thread's id. Diagnostics only: nothing decides on it.
+/// The kind of the managed write the calling thread is making, so the GPU caches can name the writer
+/// when a write has to wait (a writeback fence that stalls). Diagnostics only: nothing decides on it.
 /// </summary>
 public static class GuestWriteOrigin
 {
     [ThreadStatic]
     private static GuestWriteKind t_kind;
 
-    [ThreadStatic]
-    private static int t_remoteThreadId;
-
     public static GuestWriteKind Current => t_kind;
 
-    /// <summary>The guest thread a remote write was made on; 0 for a write made on this thread.</summary>
-    public static int RemoteThreadId => t_remoteThreadId;
-
-    public static Scope Enter(GuestWriteKind kind, int remoteThreadId = 0)
+    public static Scope Enter(GuestWriteKind kind)
     {
-        var scope = new Scope(t_kind, t_remoteThreadId);
+        var scope = new Scope(t_kind);
         t_kind = kind;
-        t_remoteThreadId = remoteThreadId;
         return scope;
     }
 
@@ -49,14 +40,9 @@ public static class GuestWriteOrigin
         _ => "other",
     };
 
-    /// <summary>"thread=12(name)" for this thread, "thread=guest:12" for a remote writer's.</summary>
+    /// <summary>"thread=12(name)" for this thread.</summary>
     public static string DescribeThread()
     {
-        if (t_remoteThreadId != 0)
-        {
-            return $"thread=guest:{t_remoteThreadId}";
-        }
-
         var name = Thread.CurrentThread.Name;
         return string.IsNullOrEmpty(name)
             ? $"thread={Environment.CurrentManagedThreadId}"
@@ -66,18 +52,15 @@ public static class GuestWriteOrigin
     public readonly struct Scope : IDisposable
     {
         private readonly GuestWriteKind _previousKind;
-        private readonly int _previousThreadId;
 
-        internal Scope(GuestWriteKind previousKind, int previousThreadId)
+        internal Scope(GuestWriteKind previousKind)
         {
             _previousKind = previousKind;
-            _previousThreadId = previousThreadId;
         }
 
         public void Dispose()
         {
             t_kind = _previousKind;
-            t_remoteThreadId = _previousThreadId;
         }
     }
 }

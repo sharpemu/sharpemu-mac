@@ -1663,10 +1663,9 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
         return true;
     }
 
-    // A word line read around a word asked for: a miss is the word's to report, with the line (GuestReadContext.LineFill).
+    // A word line read around a word asked for.
     private bool TryReadBackingLine(ulong line, Span<byte> bytes)
     {
-        using var fill = SharpEmu.HLE.GuestMemory.GuestReadContext.EnterLineFill();
         return _backing.TryReadBacking(line, bytes);
     }
 

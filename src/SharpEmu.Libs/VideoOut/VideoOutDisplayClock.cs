@@ -10,7 +10,7 @@ namespace SharpEmu.Libs.VideoOut;
 // A refresh rate below 1000 is in hertz; from 1000 up it is in millihertz, so
 // 59940 and 119880 express the 59.94 Hz and 119.88 Hz display modes.
 // The process-time counter runs at processFrequency (the libkernel process-time frequency the port passes; the TSC
-// frequency when none is given). When a guest process counter is supplied (processTime), vblank process time follows
+// frequency when none is given). When a guest-process counter is supplied (processTime), vblank process time follows
 // that clock through holds; otherwise it follows host time from the anchor, like the TSC.
 internal sealed class VideoOutDisplayClock(long openedAt, ulong processCounter, ulong timestampCounter, ulong timestampFrequency,
     Func<ulong>? processTime = null, ulong processFrequency = 0)

@@ -1733,9 +1733,6 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     public void ReadForStaging(ulong gpuVa, Span<byte> span)
     {
         MetalGpuReferenceCensus.Mark(gpuVa, (ulong)span.Length, MetalRefKind.Staged);
-        // A staged range is one no window covers; the two-process split's GPU process has to
-        // find it in the shared backing all the same, so split mode names any that is private.
-        SharpEmu.HLE.GuestMemory.SplitPrivateAccess.CheckGpuRead(_backing, gpuVa, (ulong)span.Length, "metal-staged-read");
         if (_memory.TryRead(gpuVa, span))
         {
             return;
@@ -1800,13 +1797,12 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     /// as zero. Anything else stops the GPU, as upstream does: an image's upload reads only the levels its texture holds
     /// (a streamed texture's resident levels, MetalImageCache.BaseLevel.cs), so an unmapped byte in them is not a level
     /// to invent, and the readable pages and zeros <see cref="ReadForStaging"/> gives a binding would hide that.
-    /// Guest memory outside the shared backing (one process only) is still read through the CPU view first.
+    /// Guest memory outside the backing is still read through the CPU view first.
     /// </summary>
     public void ReadImageBacking(ulong gpuVa, Span<byte> span)
     {
         var size = (ulong)span.Length;
         MetalGpuReferenceCensus.Mark(gpuVa, size, MetalRefKind.Staged);
-        SharpEmu.HLE.GuestMemory.SplitPrivateAccess.CheckGpuRead(_backing, gpuVa, size, "metal-image-read");
         if (_memory.TryRead(gpuVa, span))
         {
             return;
@@ -1822,7 +1818,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
             $"Could not read the mapped guest image backing: address=0x{gpuVa:X16} size=0x{size:X16} " +
             $"range_backed={_backing.IsBackedRange(gpuVa, size)} first_byte_backed={_backing.IsBackedRange(gpuVa, 1)} " +
             $"last_byte_backed={_backing.IsBackedRange(gpuVa + size - 1, 1)} " +
-            $"split={SharpEmu.HLE.GuestMemory.SplitPrivateAccess.Enabled} (SHARPEMU_IMAGE_BACKING_HOLES=1 reads unmapped " +
+            "(SHARPEMU_IMAGE_BACKING_HOLES=1 reads unmapped " +
             "pages after a mapped first page as zero; SHARPEMU_METAL_V2_PARTIAL_MIP_CHAINS=0 restores the readable-prefix read).");
     }
 

@@ -32,7 +32,7 @@ public static partial class OverlayTelemetry
 
     // An HLE call at least this long is placed on the guest-main timeline lane.
     private static readonly long LongCallTicks = Stopwatch.Frequency / 10_000; // 100 µs
-    // Set on a long call's import index (here and in the bridge's call ring) when more than half
+    // Set on a long call's import index when more than half
     // of the call was blocked in host pacing; the timeline then draws it as a wait.
     internal const int MostlyBlockedCall = 1 << 30;
     private static readonly long IdleAfterTicks = Stopwatch.Frequency * 2;
@@ -157,10 +157,6 @@ public static partial class OverlayTelemetry
     {
         _guestThreadNoted = true;
         GuestThreadIds.TryAdd(OsThreadId(), 0);
-        if (Bridge.IsSplitGuest)
-        {
-            Bridge.StartGuestPublisher();
-        }
     }
 
     /// <summary>
@@ -391,8 +387,7 @@ public static partial class OverlayTelemetry
         string? name = null;
         try
         {
-            // This process's import table, or in the GPU host of the split the guest's published names.
-            name = Volatile.Read(ref _hleNameResolver)?.Invoke(importIndex) ?? Bridge.NameOf(importIndex);
+            name = Volatile.Read(ref _hleNameResolver)?.Invoke(importIndex);
         }
         catch (Exception exception) when (exception is IndexOutOfRangeException or ArgumentOutOfRangeException)
         {
@@ -408,6 +403,27 @@ public static partial class OverlayTelemetry
         return name;
     }
 
+    /// <summary>Test hook: the calling thread's id as the overlay records it.</summary>
+    internal static ulong CurrentThreadIdForTests => OsThreadId();
+
+    /// <summary>Test hook: the call the thread is in (no start for none); its long calls so far go to <paramref name="calls"/>.</summary>
+    internal static OpenHleCall TakeCallsForTests(ulong threadId, List<(long Start, long End, int Import)> calls)
+    {
+        lock (HleThreads)
+        {
+            foreach (var slots in HleThreads)
+            {
+                if (slots.ThreadId == threadId)
+                {
+                    slots.TakeLongCalls(0, long.MaxValue, calls);
+                    return slots.Open;
+                }
+            }
+        }
+
+        return default;
+    }
+
     private static bool IsWaitImport(int importIndex)
     {
         if (HleIsWait.TryGetValue(importIndex, out var known))
@@ -415,8 +431,7 @@ public static partial class OverlayTelemetry
             return known;
         }
 
-        // Only a resolved name is classified for good: the split guest publishes names a moment
-        // after the first calls, and the placeholder would pin a wait as a cost.
+        // Only a resolved name is classified for good: the resolver may be set after the first calls, and the placeholder would pin a wait as a cost.
         var name = HleName(importIndex);
         var wait = IsWaitName(name);
         if (HleNames.ContainsKey(importIndex))
@@ -556,7 +571,6 @@ public static partial class OverlayTelemetry
 
     private static void Deactivate()
     {
-        Bridge.WriteDemand(OverlayCaptureDemand.None);
         Active = false;
         PhasesActive = false;
         TimelineActive = false;
@@ -652,7 +666,7 @@ public static partial class OverlayTelemetry
 
         // Thread CPU.
         private static readonly OverlayThreadSampler? Sampler =
-            OverlayThreadSampler.CreateForCurrentProcess(PerfOverlay.GuestProcessId);
+            OverlayThreadSampler.CreateForCurrentProcess();
         private static readonly List<OverlayThreadSampler.ThreadCpu> ThreadScratch = new(256);
         private static readonly Dictionary<ulong, ThreadTrack> Threads = [];
         private static long _lastThreadSample;
@@ -679,8 +693,6 @@ public static partial class OverlayTelemetry
         private static readonly List<TimelineSegment> SegmentScratch = new(1024);
         private static readonly List<ThreadSample> ThreadSampleScratch = new(128);
         private static readonly List<(long Start, long End, int Import)> LongCallScratch = new(128);
-        // The split guest's long calls not yet placed (they can straddle frames).
-        private static readonly List<(long Start, long End, int Import, OverlayLane Lane)> RemoteCalls = new(1024);
 
         private sealed class ThreadTrack
         {
@@ -706,7 +718,6 @@ public static partial class OverlayTelemetry
             Threads.Clear();
             _guestMainId = 0;
             _busiestWorkerId = 0;
-            RemoteCalls.Clear();
             _hasSampledRender = false;
             SampledRenderCosts.Clear();
             SampledRenderSegments.Clear();
@@ -739,10 +750,6 @@ public static partial class OverlayTelemetry
 
                 try
                 {
-                    Bridge.TryOpen(PerfOverlay.GuestProcessId);
-                    Bridge.WriteDemand(_demand);
-                    Bridge.WriteFocus(_guestMainId, _busiestWorkerId);
-                    Bridge.ReadGuestThreads();
                     var record = Build(raw);
                     if (record is not null)
                     {
@@ -944,7 +951,6 @@ public static partial class OverlayTelemetry
             // ---- GC and counters ----
             var gcPause = GC.GetTotalPauseDuration();
             var gcPauseMs = (float)(gcPause - _previousGcPause).TotalMilliseconds;
-            var (guestGcMs, guestCollections, guestGeneration) = Bridge.TakeGuestGc();
             _previousGcPause = gcPause;
             var collections = 0;
             var highestGeneration = -1;
@@ -960,11 +966,6 @@ public static partial class OverlayTelemetry
 
                 if (generation == 0) collections = delta; // gen0 count includes the higher ones
             }
-
-            // In the split the guest's collections stop the guest threads; they matter more than the host's.
-            gcPauseMs += guestGcMs;
-            collections += guestCollections;
-            highestGeneration = Math.Max(highestGeneration, guestGeneration);
 
             if (gcPauseMs > 0)
             {
@@ -1126,7 +1127,7 @@ public static partial class OverlayTelemetry
                     track.NameId = InternName(string.IsNullOrEmpty(thread.Name) ? $"thread {thread.ThreadId}" : thread.Name);
                 }
 
-                track.Class = Classify(thread.ThreadId, thread.Name, renderThreadId, thread.Remote);
+                track.Class = Classify(thread.ThreadId, thread.Name, renderThreadId);
                 var delta = track.LastCpu < 0 ? 0 : Math.Max(0, thread.CpuNanoseconds - track.LastCpu);
                 track.LastCpu = thread.CpuNanoseconds;
                 var busyMs = delta / 1_000_000.0 * scale;
@@ -1152,21 +1153,9 @@ public static partial class OverlayTelemetry
             }
         }
 
-        private static ThreadClass Classify(ulong id, string name, ulong renderThreadId, bool remote)
+        private static ThreadClass Classify(ulong id, string name, ulong renderThreadId)
         {
             if (id == renderThreadId) return ThreadClass.Render;
-            if (remote)
-            {
-                // The guest process of the split: its gateway threads and guest runners are guest;
-                // the rest is its runtime and emulator housekeeping.
-                return Bridge.GuestThreads.Contains(id) ||
-                    name.StartsWith("GuestContinuation-", StringComparison.Ordinal) ||
-                    (name.StartsWith("SharpEmu-", StringComparison.Ordinal) &&
-                        name is not ("SharpEmu-StallWatchdog" or "SharpEmu-ReadyDispatch"))
-                    ? ThreadClass.Guest
-                    : ThreadClass.Other;
-            }
-
             if (GuestThreadIds.ContainsKey(id) ||
                 name.StartsWith("GuestContinuation-", StringComparison.Ordinal) ||
                 (name.StartsWith("SharpEmu-", StringComparison.Ordinal) &&
@@ -1201,37 +1190,6 @@ public static partial class OverlayTelemetry
             HleTouched.Clear();
             float body = 0, wait = 0;
             var frequency = (double)Stopwatch.Frequency;
-            if (Bridge.IsOpen)
-            {
-                // The split: the guest's gateway totals, split by the guest into the main thread
-                // this process picked and every other guest thread.
-                var ticksPerMs = frequency / 1000.0;
-                Bridge.TakeImportDeltas((index, delta) =>
-                {
-                    var ms = delta.MainMs + delta.WorkerMs;
-                    var blockedMs = delta.MainBlockedMs + delta.WorkerBlockedMs;
-                    if (IsWaitImport(index))
-                    {
-                        wait += ms;
-                    }
-                    else
-                    {
-                        body += ms - blockedMs;
-                        wait += blockedMs;
-                    }
-
-                    if (!HleTimingActive) return;
-                    EnsureHleCapacity(index);
-                    if (_hleMainTicks[index] == 0 && _hleWorkerTicks[index] == 0) HleTouched.Add(index);
-                    _hleMainTicks[index] += (long)(delta.MainMs * ticksPerMs);
-                    _hleMainBlocked[index] += (long)(delta.MainBlockedMs * ticksPerMs);
-                    _hleMainCounts[index] += delta.MainCalls;
-                    _hleWorkerTicks[index] += (long)(delta.WorkerMs * ticksPerMs);
-                    _hleWorkerBlocked[index] += (long)(delta.WorkerBlockedMs * ticksPerMs);
-                    _hleWorkerCounts[index] += delta.WorkerCalls;
-                });
-            }
-
             foreach (var slots in threads)
             {
                 var arrays = slots.Arrays;
@@ -1366,24 +1324,8 @@ public static partial class OverlayTelemetry
             var workerPlaced = false;
             if (TimelineActive)
             {
-                if (Bridge.IsOpen)
-                {
-                    Bridge.TakeCalls(RemoteCalls);
-                    mainPlaced = PlaceRemoteCalls(OverlayLane.GuestMain, start, end, frameMs, relative);
-                    workerPlaced = PlaceRemoteCalls(OverlayLane.GuestWorkers, start, end, frameMs, relative);
-                    // Calls that ended before this frame can no longer be placed; keep the ring of
-                    // pending ones bounded if frames stop coming.
-                    RemoteCalls.RemoveAll(call => call.End <= start);
-                    if (RemoteCalls.Count > 8192)
-                    {
-                        RemoteCalls.RemoveRange(0, RemoteCalls.Count - 8192);
-                    }
-                }
-                else
-                {
-                    mainPlaced = PlaceLocalCalls(_guestMainId, OverlayLane.GuestMain, start, end, frameMs, relative);
-                    workerPlaced = PlaceLocalCalls(_busiestWorkerId, OverlayLane.GuestWorkers, start, end, frameMs, relative);
-                }
+                mainPlaced = PlaceLocalCalls(_guestMainId, OverlayLane.GuestMain, start, end, frameMs, relative);
+                workerPlaced = PlaceLocalCalls(_busiestWorkerId, OverlayLane.GuestWorkers, start, end, frameMs, relative);
             }
 
             if (!mainPlaced && guestMain > 0)
@@ -1423,22 +1365,6 @@ public static partial class OverlayTelemetry
             LongCallScratch.Clear();
             thread.TakeLongCalls(start, end, LongCallScratch);
             AddOpenCall(thread.Open, end);
-            return PlaceCalls(LongCallScratch, lane, frameMs, relative);
-        }
-
-        private static bool PlaceRemoteCalls(OverlayLane lane, long start, long end, float frameMs, Func<long, float> relative)
-        {
-            LongCallScratch.Clear();
-            foreach (var call in RemoteCalls)
-            {
-                if (call.Lane == lane && call.End > start && call.Start < end)
-                {
-                    LongCallScratch.Add((call.Start, call.End, call.Import));
-                }
-            }
-
-            LongCallScratch.Sort(static (left, right) => left.Start.CompareTo(right.Start));
-            AddOpenCall(Bridge.OpenCall(lane), end);
             return PlaceCalls(LongCallScratch, lane, frameMs, relative);
         }
 
@@ -1578,8 +1504,8 @@ public static partial class OverlayTelemetry
         public int[] PreviousCounts = [];
         public long[] PreviousBlocked = [];
 
-        // The call the thread is in and the last one it entered. Written by that thread; the publisher and the builder
-        // read Open, start last, so a call they see has its import (at worst another call's, for one frame).
+        // The call the thread is in and the last one it entered. Written by that thread; the builder
+        // reads Open, start last, so a call they see has its import (at worst another call's, for one frame).
         private long _openStart;
         private int _openImport;
         public OpenHleCall LastCall;

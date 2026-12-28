@@ -299,8 +299,7 @@ internal sealed partial class MetalRenderHost
 
     // SHARPEMU_MIN_GUEST_FPS (upstream's GuestFramePacer, default 4): the guest clock holds while a frame overruns its budget
     // and it is still being made: by the stream, by the worker that runs what the stream queued, or by the GPU work the blocked
-    // stream waits on. Under the GPU process the hold reaches the guest process's clock through GuestClockHold.Forward (split
-    // protocol 19).
+    // stream waits on.
     private SharpEmu.Libs.VideoOut.GuestFramePacer? _framePacer;
 
     /// <summary>Whether the frame pacer runs (tests).</summary>

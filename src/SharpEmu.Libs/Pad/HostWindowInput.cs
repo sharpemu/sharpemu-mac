@@ -16,43 +16,13 @@ public static class HostWindowInput
     private static string? _gamepadName;
     private static HostGamepadState _gamepadState;
     private static IHostGamepadOutput? _gamepadOutput;
-    private static long _version;
     private static readonly WindowInputSource Source = new();
     private static readonly MotionOrientation Orientation = new();
     private const float StandardGravity = 9.80665f;
 
-    /// <summary>Moves on every change of the state below; a reader polls it to find changes.</summary>
-    public static long Version => Interlocked.Read(ref _version);
-
-    // Under Gate: moves the version and wakes a WaitForChange.
-    private static void Bump()
-    {
-        _version++;
-        Monitor.PulseAll(Gate);
-    }
-
     /// <summary>
-    /// Blocks until <see cref="Version"/> differs from <paramref name="seen"/> or <paramref name="timeout"/>
-    /// passes; true when it changed. A change is seen as soon as it is made, not at the next poll.
-    /// </summary>
-    public static bool WaitForChange(long seen, TimeSpan timeout)
-    {
-        lock (Gate)
-        {
-            if (_version != seen)
-            {
-                return true;
-            }
-
-            _ = Monitor.Wait(Gate, timeout);
-            return _version != seen;
-        }
-    }
-
-    /// <summary>
-    /// The whole state at once, for the two-process split's GPU process, which owns the window and
-    /// sends it to the guest process: the pressed keys (as many as fit), whether the window has
-    /// focus, and the gamepad. Returns how many keys it wrote.
+    /// The whole state at once: the pressed keys (as many as fit), whether the window has focus, and the
+    /// gamepad. Returns how many keys it wrote.
     /// </summary>
     public static int CopyState(Span<int> keys, out bool focused, out HostGamepadState gamepad, out string? gamepadName)
     {
@@ -76,67 +46,8 @@ public static class HostWindowInput
         }
     }
 
-    /// <summary>Replaces the pressed keys with <paramref name="keys"/> (the guest process's side of <see cref="CopyState"/>).</summary>
-    /// <remarks>Under the GPU split the window, and with it the poll of <see cref="LiveInputSettings"/>, lives in the GPU
-    /// process; this per-input call is the guest process's tick, so the guest's keyboard layout and mouse settings follow
-    /// launcher changes too (the poll is rate-limited to one channel read per 50 ms).</remarks>
-    public static void SetKeys(ReadOnlySpan<int> keys)
-    {
-        LiveInputSettings.Poll(System.Diagnostics.Stopwatch.GetTimestamp());
-        bool changed;
-        List<int>? pressed = null;
-        lock (Gate)
-        {
-            var before = PressedKeys.Count;
-            var kept = 0;
-            foreach (var key in keys)
-            {
-                if (PressedKeys.Contains(key))
-                {
-                    kept++;
-                }
-                else
-                {
-                    (pressed ??= []).Add(key);
-                }
-            }
-
-            PressedKeys.Clear();
-            foreach (var key in keys)
-            {
-                PressedKeys.Add(key);
-            }
-
-            changed = kept != before || PressedKeys.Count != before;
-            Bump();
-        }
-
-        // A key that went down since the last state is a press for a system dialog, as SetKey reports it.
-        if (pressed is not null)
-        {
-            foreach (var key in pressed)
-            {
-                SystemDialogInput.OnKeyDown(key);
-            }
-        }
-
-        // The guest process's pad history (PadExports.RecordInputChange) sees the split's key changes too.
-        if (changed) Changed?.Invoke();
-    }
-
-    private static int _peerWantsText;
-
-    /// <summary>
-    /// Whether the window should turn key presses into typed text: a system dialog of this process
-    /// takes text, or (in the split's GPU process, which owns the window) one of the guest process's.
-    /// </summary>
-    public static bool WantsText => SystemDialogInput.WantsText || Volatile.Read(ref _peerWantsText) != 0;
-
-    /// <summary>The split's GPU process: the guest process's system dialog started or stopped taking text.</summary>
-    public static void SetPeerWantsText(bool wanted) => Volatile.Write(ref _peerWantsText, wanted ? 1 : 0);
-
-    /// <summary>Set by the split's GPU process: typed text goes to the guest process instead of this one.</summary>
-    public static Action<string>? TextForwarder { get; set; }
+    /// <summary>Whether the window should turn key presses into typed text: a system dialog takes text.</summary>
+    public static bool WantsText => SystemDialogInput.WantsText;
 
     /// <summary>Text the user typed into the window (layout-translated characters, no control keys).</summary>
     public static void SubmitText(string text)
@@ -146,14 +57,7 @@ public static class HostWindowInput
             return;
         }
 
-        if (TextForwarder is { } forward)
-        {
-            forward(text);
-        }
-        else
-        {
-            SystemDialogInput.OnText(text);
-        }
+        SystemDialogInput.OnText(text);
     }
 
     public static void Connect(IHostGamepadOutput? gamepadOutput = null)
@@ -163,7 +67,6 @@ public static class HostWindowInput
             _focused = true;
             _gamepadOutput = gamepadOutput;
             PressedKeys.Clear();
-            Bump();
         }
 
         HostWindowInputSource.Set(Source);
@@ -181,7 +84,6 @@ public static class HostWindowInput
             _gamepadOutput = null;
             PressedKeys.Clear();
             Orientation.Reset();
-            Bump();
         }
 
         HostWindowInputSource.Clear(Source);
@@ -193,7 +95,7 @@ public static class HostWindowInput
     // its release in between both reach it.
     internal static Action? Changed;
 
-    /// <summary>Whether the window has focus (in the split's guest process: as the GPU process last reported it).</summary>
+    /// <summary>Whether the window has focus.</summary>
     public static bool Focused
     {
         get
@@ -216,8 +118,6 @@ public static class HostWindowInput
             {
                 PressedKeys.Clear();
             }
-
-            Bump();
         }
 
         if (changed) Changed?.Invoke();
@@ -229,28 +129,20 @@ public static class HostWindowInput
         lock (Gate)
         {
             changed = down ? PressedKeys.Add(virtualKey) : PressedKeys.Remove(virtualKey);
-            Bump();
         }
 
         if (changed && down) SystemDialogInput.OnKeyDown(virtualKey);
         if (changed) Changed?.Invoke();
     }
 
-    public static void SetGamepad(string? name, HostGamepadState state) =>
-        SetGamepad(name, state, sourceOrientation: false);
-
-    /// <summary>
-    /// <paramref name="sourceOrientation"/>: the state already carries the pad's orientation, accumulated where the
-    /// gamepad's sensor readings arrive (the two-process split's GPU process), so it is kept instead of this process's.
-    /// </summary>
-    public static void SetGamepad(string? name, HostGamepadState state, bool sourceOrientation)
+    public static void SetGamepad(string? name, HostGamepadState state)
     {
         bool changed;
         lock (Gate)
         {
             changed = _gamepadConnected != state.Connected || _gamepadState.Buttons != state.Buttons ||
                       !SameContacts(_gamepadState.Touch, state.Touch);
-            if (state.Motion.Available && !sourceOrientation)
+            if (state.Motion.Available)
             {
                 var orientation = Orientation.Orientation;
                 state = state with
@@ -268,7 +160,6 @@ public static class HostWindowInput
             _gamepadConnected = state.Connected;
             _gamepadName = name;
             _gamepadState = state;
-            Bump();
         }
 
         if (changed) Changed?.Invoke();
@@ -285,7 +176,6 @@ public static class HostWindowInput
             if (changed)
             {
                 _gamepadState = _gamepadState with { Buttons = buttons };
-                Bump();
             }
         }
 
@@ -302,7 +192,6 @@ public static class HostWindowInput
             _gamepadName = null;
             _gamepadState = default;
             Orientation.Reset();
-            Bump();
         }
 
         if (changed) Changed?.Invoke();
@@ -326,31 +215,20 @@ public static class HostWindowInput
         }
     }
 
-    // The game's reset and tilt correction also go to the gamepad output, which forwards them to the process that
-    // accumulates the orientation when that is another one (the two-process split). That process applies them with
-    // forwardToOutput false, so they never travel back.
-    public static void ResetMotionOrientation(bool forwardToOutput = true)
+    public static void ResetMotionOrientation()
     {
-        IHostGamepadOutput? output;
         lock (Gate)
         {
             Orientation.Reset();
-            output = forwardToOutput ? _gamepadOutput : null;
         }
-
-        output?.ResetMotionOrientation();
     }
 
-    public static void SetMotionTiltCorrection(bool enabled, bool forwardToOutput = true)
+    public static void SetMotionTiltCorrection(bool enabled)
     {
-        IHostGamepadOutput? output;
         lock (Gate)
         {
             Orientation.TiltCorrection = enabled;
-            output = forwardToOutput ? _gamepadOutput : null;
         }
-
-        output?.SetMotionTiltCorrection(enabled);
     }
 
     private static bool SameContacts(HostTouchState left, HostTouchState right) =>
@@ -485,14 +363,4 @@ public interface IHostGamepadOutput
     void SetLightbar(byte red, byte green, byte blue);
 
     void ResetLightbar();
-
-    /// <summary>scePadResetOrientation, for an output whose process accumulates the orientation elsewhere.</summary>
-    void ResetMotionOrientation()
-    {
-    }
-
-    /// <summary>scePadSetTiltCorrectionState, for an output whose process accumulates the orientation elsewhere.</summary>
-    void SetMotionTiltCorrection(bool enabled)
-    {
-    }
 }

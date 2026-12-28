@@ -334,15 +334,6 @@ internal sealed partial class MetalRenderHost
     private bool _heapPrepared;
     private readonly List<HeapEntry> _heapStaleEntries = [];
 
-    // The textures of those that are looked up again, whose memory is watched together first.
-    private readonly List<ResourceSlotIdentifier> _heapWatchTogether = [];
-
-    // SHARPEMU_METAL_V2_HEAP_WATCH_TOGETHER=0 watches each by itself where it is looked up, as before.
-    private static readonly bool HeapWatchTogetherConfigured =
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_HEAP_WATCH_TOGETHER") != "0";
-
-    // Tests set it.
-    internal bool HeapWatchTogether { get; set; } = HeapWatchTogetherConfigured;
     // The heap's textures as one bindless device table: Textures names every one for the residency prune, Declared
     // those declared to the encoders.
     private readonly BindlessDeviceTable _heapTextures = new();
@@ -1121,7 +1112,6 @@ internal sealed partial class MetalRenderHost
         }
 
         HeapStale += _heapStaleEntries.Count;
-        _heapWatchTogether.Clear();
         var kept = 0;
         for (var index = 0; index < _heapStaleEntries.Count; index++)
         {
@@ -1144,17 +1134,9 @@ internal sealed partial class MetalRenderHost
             }
 
             _heapStaleEntries[kept++] = entry;
-            _heapWatchTogether.Add(entry.Image);
         }
 
         _heapStaleEntries.RemoveRange(kept, _heapStaleEntries.Count - kept);
-        if (kept > 1 && HeapWatchTogether)
-        {
-            // Textures the guest wrote are read from its memory again below, each behind a watch on its pages. Guests write
-            // many at once: watched one by one, half of the worker's time went to waiting for the guest process.
-            _imageCache.WatchTogether(CollectionsMarshal.AsSpan(_heapWatchTogether));
-        }
-
         foreach (var entry in _heapStaleEntries)
         {
             ResolveHeapEntry(entry);

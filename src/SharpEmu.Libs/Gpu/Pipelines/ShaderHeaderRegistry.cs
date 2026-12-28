@@ -360,8 +360,6 @@ public sealed class ShaderHeaderRegistry
         }
 
         _records[codeAddress] = (snapshot, fused, created);
-
-        CheckSplitVisibility(created);
         return created;
     }
 
@@ -375,22 +373,6 @@ public sealed class ShaderHeaderRegistry
          (recent.DirectResourceOffsets is null) == (snapshot.DirectResourceOffsets is null) &&
          recent.DirectResourceOffsets.AsSpan().SequenceEqual(snapshot.DirectResourceOffsets) &&
          recent.HeaderBytes.AsSpan().SequenceEqual(snapshot.HeaderBytes));
-
-    // The two-process split's GPU process reads shader code from the shared backing (module .rodata,
-    // direct memory); a new record names any that is not there. The header is not read on the GPU path:
-    // its fields were captured when the shader was created (ShaderDescriptorSnapshot).
-    private void CheckSplitVisibility(RegisteredShader shader)
-    {
-        if (!SharpEmu.HLE.GuestMemory.SplitPrivateAccess.Enabled)
-        {
-            return;
-        }
-
-        foreach (var (address, sizeBytes) in shader.CodeRanges)
-        {
-            SharpEmu.HLE.GuestMemory.SplitPrivateAccess.CheckGpuRead(_context.Memory, address, sizeBytes, "shader-code");
-        }
-    }
 
     // A bounded, nonfatal description for diagnostics of draws that remain rejected.
     internal bool TryGetDiagnosticCodeRanges(ulong address, out (ulong Address, uint SizeBytes)[] ranges)

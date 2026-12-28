@@ -268,7 +268,6 @@ public static partial class PsmlExports
         }
 
         var frames = unchecked((byte)ctx[CpuRegister.Rsi]);
-        uint contextId;
         lock (Gate)
         {
             if (!Contexts.TryGetValue(ctx[CpuRegister.Rdi], out var state))
@@ -281,16 +280,8 @@ public static partial class PsmlExports
                 return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
             }
 
-            if (CaptureRelay is null)
-            {
-                return ctx.SetReturn(RequestCapture(state.Id, frames));
-            }
-
-            contextId = state.Id;
+            return ctx.SetReturn(RequestCapture(state.Id, frames));
         }
-
-        // The capture is kept where the images are (the GPU process of the split); asked outside the lock.
-        return ctx.SetReturn(CaptureRelay!.RequestCapture(contextId, frames));
     }
 
     [SysAbiExport(
@@ -305,28 +296,14 @@ public static partial class PsmlExports
             return ctx.SetReturn(0);
         }
 
-        uint contextId;
         lock (Gate)
         {
-            if (CaptureRelay is null || !Contexts.TryGetValue(ctx[CpuRegister.Rdi], out var state))
-            {
-                return ctx.SetReturn(Contexts.TryGetValue(ctx[CpuRegister.Rdi], out var local) &&
-                    _capture?.ContextId == local.Id ? 1 : 0);
-            }
-
-            contextId = state.Id;
+            return ctx.SetReturn(Contexts.TryGetValue(ctx[CpuRegister.Rdi], out var state) &&
+                _capture?.ContextId == state.Id ? 1 : 0);
         }
-
-        return ctx.SetReturn(CaptureRelay!.IsCaptureInProgress(contextId) ? 1 : 0);
     }
 
-    /// <summary>
-    /// Where the guest's capture requests go when the capture state is kept in another process (the split's guest
-    /// process hands them to the GPU process, which has the images). Null keeps them here.
-    /// </summary>
-    public static IPssrCaptureRelay? CaptureRelay { get; set; }
-
-    // Public for the host window (F10) and the split's GPU process.
+    // Public for the host window (F10).
     public static bool CaptureEnabled => VideoOut.Upscaling.SuperResolutionSettings.Enabled &&
         (Environment.GetEnvironmentVariable("SHARPEMU_PSSR_CAPTURE") == "1" || CaptureTrigger is not null);
 
@@ -334,7 +311,7 @@ public static partial class PsmlExports
     private static string? CaptureTrigger =>
         Environment.GetEnvironmentVariable("SHARPEMU_PSSR_CAPTURE") is { } path && Path.IsPathRooted(path) ? path : null;
 
-    /// <summary>The split's GPU process: a guest request <see cref="CaptureRelay"/> sent from the guest process.</summary>
+    /// <summary>What scePsmlMfsrRequestCapture asks for, by context id; for tests without a guest context.</summary>
     public static int RequestCaptureForContext(uint contextId, int frames)
     {
         if (!CaptureEnabled)
@@ -354,7 +331,7 @@ public static partial class PsmlExports
         }
     }
 
-    /// <summary>The split's GPU process: whether a capture for the context is pending (<see cref="CaptureRelay"/>).</summary>
+    /// <summary>Whether a capture for the context is pending, by context id; for tests without a guest context.</summary>
     public static bool IsCaptureInProgressForContext(uint contextId)
     {
         lock (Gate)
@@ -638,14 +615,4 @@ public static partial class PsmlExports
             Console.Error.WriteLine($"[PSSR][TRACE] {message}");
         }
     }
-}
-
-/// <summary>Carries the guest's PSSR capture calls to the process that keeps the capture (<see cref="PsmlExports.CaptureRelay"/>).</summary>
-public interface IPssrCaptureRelay
-{
-    /// <summary>The result of <c>scePsmlMfsrRequestCapture</c> for the context.</summary>
-    int RequestCapture(uint contextId, int frames);
-
-    /// <summary>Whether a capture for the context is pending (<c>scePsmlMfsrIsCaptureInProgress</c>).</summary>
-    bool IsCaptureInProgress(uint contextId);
 }

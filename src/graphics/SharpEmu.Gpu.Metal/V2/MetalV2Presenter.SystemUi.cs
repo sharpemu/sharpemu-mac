@@ -298,7 +298,7 @@ internal static partial class MetalV2Presenter
     internal static bool DeliverFrameReadbackForTests(TimeSpan timeout) => DeliverFrameReadback(timeout);
 
     // Window thread, at the presenter's end with the probe on: the readback of the last frame may still be in flight; it
-    // gets a second to land, then the probe line is printed (stderr, before the GPU process's exit summary).
+    // gets a second to land, then the probe line is printed (stderr).
     private static void ReportPresentProbe()
     {
         if (!MetalPresentProbe.Enabled)
@@ -685,8 +685,7 @@ internal static partial class MetalV2Presenter
             const nuint GpuTraceDocument = 2;
             if (!MetalNative.SendBool(manager, MetalNative.Selector("supportsDestination:"), (nint)GpuTraceDocument))
             {
-                RefuseGpuCapture("GPU trace documents need MTL_CAPTURE_ENABLED=1 in the environment of the process that " +
-                    "presents (the GPU process under the split)");
+                RefuseGpuCapture("GPU trace documents need MTL_CAPTURE_ENABLED=1 in the environment");
                 return;
             }
 

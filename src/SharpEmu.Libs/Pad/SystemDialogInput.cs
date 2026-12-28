@@ -26,45 +26,27 @@ public static class SystemDialogInput
     // A system menu (SystemMenu) takes the keyboard while it is open, so no dialog wants typed text under it.
     public static bool WantsText => Volatile.Read(ref _wantsText) != 0 && !MenuActive;
 
-    /// <summary>Raised when <see cref="WantsText"/> changes; the split's guest process tells the window's process.</summary>
-    public static event Action<bool>? WantsTextChanged;
-
     private static void SetWantsText(bool wanted)
     {
-        var before = WantsText;
         Volatile.Write(ref _wantsText, wanted ? 1 : 0);
-        NotifyWantsText(before);
-    }
-
-    private static void NotifyWantsText(bool before)
-    {
-        var now = WantsText;
-        if (now != before)
-        {
-            WantsTextChanged?.Invoke(now);
-        }
     }
 
     internal static uint MenuResidualButtons => Volatile.Read(ref _menuResidualButtons);
 
     internal static void BeginMenu()
     {
-        var before = WantsText;
         MenuKeys.Clear();
         Volatile.Write(ref _menuActive, 1);
-        NotifyWantsText(before);
     }
 
     internal static void EndMenu()
     {
-        var before = WantsText;
         var state = PadExports.ReadHostDialogState();
         Volatile.Write(ref _residualButtons, Volatile.Read(ref _residualButtons) | state.Buttons);
         Volatile.Write(ref _menuResidualButtons, state.ControllerButtons);
         PadExports.DiscardUnreadStates();
         MenuKeys.Clear();
         Volatile.Write(ref _menuActive, 0);
-        NotifyWantsText(before);
     }
 
     internal static void TakeMenuKeys(List<int> keys)

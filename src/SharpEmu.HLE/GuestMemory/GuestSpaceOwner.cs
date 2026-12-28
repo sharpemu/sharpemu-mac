@@ -83,12 +83,6 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
 
     public ulong BackingSize => _views.Size;
 
-    /// <summary>What another process needs to map the backing; null unless the host made it shareable.</summary>
-    public GuestBackingExport? BackingExport => _views.BackingExport;
-
-    /// <summary>The shared table of the backing's views; null unless the backing is shareable.</summary>
-    public GuestViewTable? ViewTable => _views.ViewTable;
-
     public CpuMappedPublicationPreparationResult TryPrepareMappedReadValidation(CpuMappedCopyObservation original,
         out CpuMappedReadValidation? validation)
     {
@@ -1091,11 +1085,8 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
                     ? explicitHost.ChangeDerivedAccess(start, stop - start, originalGuestAccess.Value, protection, ordinaryEnrollment)
                     : _host.ChangeAccess(start, stop - start, protection);
                 if (!changed) return false;
-                // A shareable backing logs it for the process that replicates its views.
-                if (range.Kind == RangeKind.Backed) _views.ViewTable?.Protect(start, stop - start, protection);
-                // SYNC-e0a109650: upstream's range hint skips the walk next time; a backed range whose
-                // protection the view table replicates is never hinted, so the log above stays complete.
-                if (stop == end && (range.Kind != RangeKind.Backed || _views.ViewTable is null))
+                // SYNC-e0a109650: upstream's range hint skips the walk next time.
+                if (stop == end)
                 {
                     hint.Begin = range.Address;
                     hint.End = range.Address + range.Size;

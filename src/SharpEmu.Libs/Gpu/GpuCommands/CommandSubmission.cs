@@ -116,7 +116,7 @@ internal sealed record SubmittedCommandBuffer(byte[] Commands, object? GeometryS
 
     public bool Pooled { get; init; }
 
-    // Only the packet words were copied (the split's copy): register tables are read from memory, as without a copy.
+    // Only the packet words were copied (SubmitCapture.PacketsCopy): register tables are read from memory, as without a copy.
     public bool PacketsOnly { get; init; }
 
     internal SubmittedTableBlock? TableBlock { get; init; }
@@ -149,14 +149,7 @@ public sealed class CommandSubmission
     // The guest mapping table's version when the guest submitted this (KernelMemoryCompatExports.RegionVersion; the
     // submission is built on the submitting thread). A shader store in it can only land where the protections allowed
     // at some moment from then on, even when the worker records it much later.
-    public long RegionVersion { get; } = AmbientRegionVersion ?? SharpEmu.Libs.Kernel.KernelMemoryCompatExports.RegionVersion;
-
-    /// <summary>
-    /// The guest's mapping-table version for submissions built on this thread for another process (the split's GPU
-    /// process builds them from messages; the guest process stamped each with its version when it submitted).
-    /// </summary>
-    [ThreadStatic]
-    public static long? AmbientRegionVersion;
+    public long RegionVersion { get; } = SharpEmu.Libs.Kernel.KernelMemoryCompatExports.RegionVersion;
 
     internal bool DeferredFrameBoundary { get; set; }
 

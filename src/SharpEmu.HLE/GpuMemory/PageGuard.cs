@@ -122,8 +122,6 @@ public sealed class PageGuard : IDisposable
     }
 
     private readonly IGuestAddressSpace _addressSpace;
-    private readonly IPageWatchObserver? _watchObserver;
-    private readonly IProtectionBatchSpace? _batchSpace;
     private readonly PageBlock?[] _blocks = new PageBlock?[TrackerLayout.BlockCount];
     private readonly object _blockGate = new();
 
@@ -137,8 +135,6 @@ public sealed class PageGuard : IDisposable
         }
 
         _addressSpace = addressSpace;
-        _watchObserver = addressSpace as IPageWatchObserver;
-        _batchSpace = addressSpace as IProtectionBatchSpace;
     }
 
     private Func<ulong, string>[] _watchDescribers = [];
@@ -250,30 +246,12 @@ public sealed class PageGuard : IDisposable
         }
     }
 
-    /// <summary>
-    /// Several watch changes of this thread as one: the protections of all of them are confirmed when the outermost
-    /// <see cref="EndWatches"/> returns, so memory they cover may be relied on (and read) only after it. Changes made
-    /// one by one each wait for the other process.
-    /// </summary>
-    public void BeginWatches() => _batchSpace?.BeginProtectionBatch();
-
-    public void EndWatches() => _batchSpace?.EndProtectionBatch();
-
     public void AddWatch(ulong address, ulong size, bool blockReads) =>
         AddWatch(address, size, blockReads, DefaultCause(true, blockReads));
 
     public void AddWatch(ulong address, ulong size, bool blockReads, ProtectionCause cause)
     {
-        SplitCrossingStats.Count(SplitCrossing.WatchAdd);
-        _batchSpace?.BeginProtectionBatch();
-        try
-        {
-            UpdatePages(address, size, true, blockReads, cause);
-        }
-        finally
-        {
-            _batchSpace?.EndProtectionBatch();
-        }
+        UpdatePages(address, size, true, blockReads, cause);
     }
 
     public void RemoveWatch(ulong address, ulong size, bool blockReads) =>
@@ -281,16 +259,7 @@ public sealed class PageGuard : IDisposable
 
     public void RemoveWatch(ulong address, ulong size, bool blockReads, ProtectionCause cause)
     {
-        SplitCrossingStats.Count(SplitCrossing.WatchRemove);
-        _batchSpace?.BeginProtectionBatch();
-        try
-        {
-            UpdatePages(address, size, false, blockReads, cause);
-        }
-        finally
-        {
-            _batchSpace?.EndProtectionBatch();
-        }
+        UpdatePages(address, size, false, blockReads, cause);
     }
 
     public void AddWatchMask(ulong blockBase, in PageMask pages, bool blockReads) =>
@@ -298,16 +267,7 @@ public sealed class PageGuard : IDisposable
 
     public void AddWatchMask(ulong blockBase, in PageMask pages, bool blockReads, ProtectionCause cause)
     {
-        SplitCrossingStats.Count(SplitCrossing.WatchAdd);
-        _batchSpace?.BeginProtectionBatch();
-        try
-        {
-            UpdateMask(blockBase, pages, true, blockReads, cause);
-        }
-        finally
-        {
-            _batchSpace?.EndProtectionBatch();
-        }
+        UpdateMask(blockBase, pages, true, blockReads, cause);
     }
 
     public void RemoveWatchMask(ulong blockBase, in PageMask pages, bool blockReads) =>
@@ -315,16 +275,7 @@ public sealed class PageGuard : IDisposable
 
     public void RemoveWatchMask(ulong blockBase, in PageMask pages, bool blockReads, ProtectionCause cause)
     {
-        SplitCrossingStats.Count(SplitCrossing.WatchRemove);
-        _batchSpace?.BeginProtectionBatch();
-        try
-        {
-            UpdateMask(blockBase, pages, false, blockReads, cause);
-        }
-        finally
-        {
-            _batchSpace?.EndProtectionBatch();
-        }
+        UpdateMask(blockBase, pages, false, blockReads, cause);
     }
 
     private static ProtectionCause DefaultCause(bool track, bool blockReads) => (track, blockReads) switch
@@ -351,8 +302,7 @@ public sealed class PageGuard : IDisposable
             : allowedAccess != GuestPageProtection.None;
     }
 
-    // Public for the two-process split: the GPU process answers a guest write fault with it.
-    public long GetWriteRestorationVersion(ulong address)
+    internal long GetWriteRestorationVersion(ulong address)
     {
         var block = FindBlock(address);
         if (block == null) return 0;
@@ -560,7 +510,7 @@ public sealed class PageGuard : IDisposable
         public int PendingEnd;
         public int UniformEnd;
         public GuestPageProtection PendingAccess;
-        // The guest's own access over the pending run: the split's derived protection takes it
+        // The guest's own access over the pending run: the derived protection takes it
         // with the run, so a run never spans two ledger answers.
         public GuestPageProtection PendingGuest;
         public long WriteWatchDelta;
@@ -615,16 +565,7 @@ public sealed class PageGuard : IDisposable
             var address = update.BlockBase + (ulong)pageIndex * PageBytes;
             var guest = update.Guest.At(Permissions, address);
             var oldAllowedAccess = Derive(guest, pages[pageIndex].GetAllowedAccess());
-            var wasWatched = pages[pageIndex].WriteWatchCount != 0 || pages[pageIndex].ReadWatchCount != 0;
             var newCount = pages[pageIndex].ChangeWatchCount(update.Track ? 1 : -1, update.IsRead, address, WriteWatchLimit, this);
-            // Before the page's protection is applied below: the split's page summary must show a
-            // watch before the watch can let a GPU cache rely on it.
-            if (_watchObserver is { } observer &&
-                wasWatched != (pages[pageIndex].WriteWatchCount != 0 || pages[pageIndex].ReadWatchCount != 0))
-            {
-                observer.OnPageWatchChanged(address, !wasWatched);
-            }
-
             if (!update.IsRead)
             {
                 update.WriteWatchDelta += update.Track ? 1 : -1;

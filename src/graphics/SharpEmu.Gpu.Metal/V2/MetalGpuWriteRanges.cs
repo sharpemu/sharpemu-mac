@@ -988,7 +988,7 @@ internal sealed class MetalGpuWriteRanges
         }
 
         return oldest != long.MaxValue &&
-            !SharpEmu.Libs.Kernel.GpuWriteProtection.MayGpuWriteSince(address, size, oldest);
+            !SharpEmu.Libs.Kernel.KernelMemoryCompatExports.MayGpuWriteSince(address, size, oldest);
     }
 
     /// <summary>The record the last <see cref="PendingSerial"/> call matched.</summary>

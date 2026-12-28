@@ -14,10 +14,6 @@ namespace SharpEmu.Libs.Gpu.ShaderCache;
 /// a background thread. A geometry program followed by a pixel program on one thread is a
 /// pair. A backend that attaches a callback hears of every new program once it is recorded,
 /// so it can compile it ahead of its first draw or dispatch.
-///
-/// In the two-process split the game creates its shaders in one process and the inventory is
-/// open in the other: the guest process forwards each creation (<see cref="Forward"/>) and the
-/// GPU process takes it as if it had been created there (<see cref="CaptureForwarded"/>).
 /// </summary>
 internal static class ShaderInventory
 {
@@ -33,8 +29,6 @@ internal static class ShaderInventory
         public required ulong CodeAddress { get; init; }
         public required ulong HeaderAddress { get; init; }
         public required uint CodeSize { get; init; }
-        // The guest thread that created it, in the process it ran in: pairs are made per thread.
-        public required int Thread { get; init; }
         public Pending? Vertex { get; set; }
         public ulong Identity { get; set; }
     }
@@ -43,9 +37,6 @@ internal static class ShaderInventory
     private static readonly Queue<Pending> _pending = new();
     private static ShaderInventoryFile? _file;
     private static Action<InventoryProgram, bool>? _recorded;
-    private static ForwardCreated? _forward;
-    // The last geometry program of each thread of the guest process (CaptureForwarded).
-    private static readonly Dictionary<int, Pending> _forwardedVertices = new();
     private static Thread? _thread;
     private static long _pendingBytes;
     private static long _dropped;
@@ -55,10 +46,6 @@ internal static class ShaderInventory
 
     [ThreadStatic]
     private static Pending? _lastVertex;
-
-    /// <summary>One creation on its way to the GPU process: the header as sceAgcCreateShader found it, before it is
-    /// relocated. The code stays in guest memory, which both processes map.</summary>
-    public delegate void ForwardCreated(ulong codeAddress, ulong headerAddress, ReadOnlySpan<byte> header, int thread);
 
     public static long Captured => Interlocked.Read(ref _captured);
 
@@ -72,29 +59,6 @@ internal static class ShaderInventory
         {
             _pending.Clear();
             _pendingBytes = 0;
-            _forwardedVertices.Clear();
-        }
-    }
-
-    /// <summary>
-    /// Hands every creation to <paramref name="forward"/> from now on instead of keeping it here, after what was captured
-    /// so far in its order; null keeps them here again.
-    /// </summary>
-    public static void Forward(ForwardCreated? forward)
-    {
-        lock (_gate)
-        {
-            if (forward is not null)
-            {
-                while (_pending.TryDequeue(out var pending))
-                {
-                    _pendingBytes -= pending.Header.Length + pending.Code.Length;
-                    forward(pending.CodeAddress, pending.HeaderAddress, pending.Header, pending.Thread);
-                }
-            }
-
-            // Set last: a thread that creates meanwhile waits for the gate and comes after what it created before.
-            _forward = forward;
         }
     }
 
@@ -151,46 +115,16 @@ internal static class ShaderInventory
             return;
         }
 
-        var thread = Environment.CurrentManagedThreadId;
-        if (Volatile.Read(ref _forward) is { } forward)
-        {
-            Interlocked.Increment(ref _captured);
-            forward(codeAddress, headerAddress, header, thread);
-            return;
-        }
-
-        if (Read(context.Memory, header, headerAddress, codeAddress, thread) is not { } pending)
+        if (Read(context.Memory, header, headerAddress, codeAddress) is not { } pending)
         {
             return;
         }
 
         Pair(pending, ref _lastVertex);
-        Enqueue(pending, forwarded: false);
+        Enqueue(pending);
     }
 
-    /// <summary>A creation the guest process forwarded (<see cref="Forward"/>), with the code read here from
-    /// <paramref name="memory"/>. Called by one thread, in the order the records arrive.</summary>
-    public static void CaptureForwarded(ICpuMemory memory, ulong codeAddress, ulong headerAddress, byte[] header, int thread)
-    {
-        if (_disabled || Read(memory, header, headerAddress, codeAddress, thread) is not { } pending)
-        {
-            return;
-        }
-
-        lock (_gate)
-        {
-            _ = _forwardedVertices.Remove(thread, out var vertex);
-            Pair(pending, ref vertex);
-            if (vertex is not null)
-            {
-                _forwardedVertices[thread] = vertex;
-            }
-        }
-
-        Enqueue(pending, forwarded: true);
-    }
-
-    private static Pending? Read(ICpuMemory memory, byte[] header, ulong headerAddress, ulong codeAddress, int thread)
+    private static Pending? Read(ICpuMemory memory, byte[] header, ulong headerAddress, ulong codeAddress)
     {
         if (!AgcShaderHeader.TryPeekSizes(header, out var headerBytes, out var codeBytes, out var type) ||
             headerBytes != header.Length || !AgcShaderHeader.IsSupported(type))
@@ -207,7 +141,6 @@ internal static class ShaderInventory
                 CodeAddress = codeAddress,
                 HeaderAddress = headerAddress,
                 CodeSize = (uint)codeBytes,
-                Thread = thread,
             }
             : null;
     }
@@ -228,18 +161,11 @@ internal static class ShaderInventory
         }
     }
 
-    private static void Enqueue(Pending pending, bool forwarded)
+    private static void Enqueue(Pending pending)
     {
         Interlocked.Increment(ref _captured);
         lock (_gate)
         {
-            // Forwarding began since the caller looked.
-            if (!forwarded && _forward is { } forward)
-            {
-                forward(pending.CodeAddress, pending.HeaderAddress, pending.Header, pending.Thread);
-                return;
-            }
-
             var bytes = pending.Header.Length + pending.Code.Length;
             if (_pendingBytes + bytes > MaxPendingBytes)
             {

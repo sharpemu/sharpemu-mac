@@ -43,11 +43,11 @@ internal sealed partial class MetalRenderHost
 
     /// <summary>
     /// The upscaler the first dispatch builds: SHARPEMU_PSSR_UPSCALER and SHARPEMU_METAL_V2_METALFX through
-    /// <see cref="SuperResolutionSettings.Backend"/> (the GPU process inherits the guest process's environment).
+    /// <see cref="SuperResolutionSettings.Backend"/>.
     /// </summary>
     internal SuperResolutionBackend SuperResolutionBackendChoice { get; set; } = SuperResolutionSettings.Backend;
 
-    /// <summary>The PS5-mode upscaling plan each dispatch is held against; the guest process's in the GPU process.</summary>
+    /// <summary>The PS5-mode upscaling plan each dispatch is held against.</summary>
     internal Func<SuperResolutionPlan?> SuperResolutionPlanSource { get; set; } = static () => SuperResolutionSettings.Plan;
 
     /// <summary>The PSSR upscaler, created by the first dispatch (null before it).</summary>

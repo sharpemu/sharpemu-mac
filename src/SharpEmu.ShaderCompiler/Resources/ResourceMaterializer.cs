@@ -976,12 +976,10 @@ public static partial class ResourceMaterializer
 
         if (proof.Unreadable.Length != 0 && inputs.ReadMemory is { } read)
         {
-            using var reader = SharpEmu.HLE.GuestMemory.GuestReadContext.EnterReader("read-proof-unreadable");
             using var shader = SharpEmu.HLE.GuestMemory.GuestReadContext.EnterShader(plan.Hash, MaterializingShader.StageName(plan.Stage));
-            foreach (var recorded in proof.Unreadable)
+            foreach (var address in proof.Unreadable)
             {
-                var address = recorded & ~MaterializationProgram.ReadProof.NullBaseUnreadable;
-                if (recorded == address ? read(address, out _) : RuntimeValueEvaluator.ReadThroughBase(read, address, 0, out _))
+                if (read(address, out _))
                 {
                     return false;
                 }
