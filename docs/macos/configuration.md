@@ -385,6 +385,7 @@ the GPU host's settings: server GC, 4 heaps, full collections in the background 
 | --- | --- | --- |
 | `DOTNET_GCgen0size` | `0x4000000` (bundle `Info.plist`, `run-game.sh`, GPU host launcher) | Minimum gen0 budget per heap. |
 | `DOTNET_GCGen0MaxBudget` | `0x4000000` (same places) | Maximum gen0 budget per heap. `0` lets the runtime grow it (to 130-145 MB a heap in the GPU host in Demon's Souls: same total pause, worst host pause 50 instead of 21 ms, ~410 MB more committed). |
+| `DOTNET_GCGen1MaxBudget` | `0x4000000` in the GPU host | Maximum gen1 budget per heap. On macOS a heap keeps this much committed after a compaction. `0` leaves it to the runtime (up to 200 MB a heap); a value set in the environment is kept. |
 | `DOTNET_gcServer`, `DOTNET_GCHeapCount` | `1`, `4` in the GPU host | Server GC for the GPU host; a value set in the environment is kept. |
 | `SHARPEMU_GPU_HOST_DOTNET_<name>=<value>` | unset | Starts the GPU host with `DOTNET_<name>=<value>` in place of what the emulator has, leaving the emulator's own runtime alone (plain `DOTNET_` variables reach both processes). An empty value drops the inherited variable, so the host default applies. |
 | `SHARPEMU_GUEST_PROFILE=<seconds>` | unset | Native arm64 build only. Every interval, one `[CPU][PROFILE]` line for each of the five threads that ran the most guest code: how busy it was, how much of that was guest code, and the guest instructions it was found at most. |

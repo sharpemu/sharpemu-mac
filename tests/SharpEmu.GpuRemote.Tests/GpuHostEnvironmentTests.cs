@@ -55,6 +55,21 @@ public sealed class GpuHostEnvironmentTests
         Assert.Contains($"{name}=0x8000000", block);
     }
 
+    // Without it a compacted heap keeps up to 200 MB of gen1 budget committed in each of the host's four heaps.
+    [Fact]
+    public void TheGpuHostIsStartedWithTheGen1BudgetCapUnlessTheUserSetOne()
+    {
+        const string name = "DOTNET_GCGen1MaxBudget";
+        Assert.Contains($"{name}=0x4000000", GpuProcessLauncher.EnvironmentBlock(new System.Collections.Hashtable()));
+
+        foreach (var variable in new[] { name, GpuProcessLauncher.HostOverridePrefix + "GCGen1MaxBudget" })
+        {
+            var block = GpuProcessLauncher.EnvironmentBlock(new System.Collections.Hashtable { [variable] = "0" });
+            Assert.Single(block, entry => entry.StartsWith($"{name}=", StringComparison.Ordinal));
+            Assert.Contains($"{name}=0", block);
+        }
+    }
+
     // SHARPEMU_GPU_HOST_DOTNET_<name> sets DOTNET_<name> for the GPU host alone: it replaces the value this process
     // inherited (the bundle sets the GC budgets for the emulator), and an empty one drops it so the host default applies.
     [Fact]

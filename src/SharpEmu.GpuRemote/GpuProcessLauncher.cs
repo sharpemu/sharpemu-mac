@@ -64,6 +64,13 @@ internal static unsafe class GpuProcessLauncher
     internal const string LegacyGen0MaxBudgetVariable = "DOTNET_GCgen0MaxBudget";
     private const string HostGen0MaxBudget = "0x4000000";
 
+    // The gen1 budget is capped at the same 64 MB a heap. The runtime's own cap for server heaps is 200 MB, and on macOS,
+    // where the GC has no regions, each heap keeps its gen0 and gen1 budgets committed behind its last object: a compaction
+    // that closed 1.1 GB of holes gave 0.2 GB back without the cap and 0.8 to 0.9 GB with it, for as many gen1 collections
+    // (bench with the plans of 2,580 programs). A cap the user set (0 = the runtime's own) is kept.
+    private const string Gen1MaxBudgetVariable = "DOTNET_GCGen1MaxBudget";
+    private const string HostGen1MaxBudget = "0x4000000";
+
     // Server GC for the GPU host, 4 heaps: its gen0 collections (some 10 a second in Grand Theft Auto V's street,
     // ~650 MB/s allocated) stop every host thread, the render worker with them, and a workstation collection took
     // ~4.7 ms there (~4.5% of wall time paused). Server GC collects in parallel: 25-40 ms paused per 10 s instead of
@@ -85,6 +92,7 @@ internal static unsafe class GpuProcessLauncher
         var block = new List<string>();
         var gen0Set = false;
         var gen0MaxSet = false;
+        var gen1MaxSet = false;
         var serverSet = false;
         var heapCountSet = false;
         var variables = environment ?? Environment.GetEnvironmentVariables();
@@ -129,6 +137,7 @@ internal static unsafe class GpuProcessLauncher
 
             gen0Set |= string.Equals(key, Gen0SizeVariable, StringComparison.OrdinalIgnoreCase);
             gen0MaxSet |= string.Equals(key, Gen0MaxBudgetVariable, StringComparison.Ordinal);
+            gen1MaxSet |= string.Equals(key, Gen1MaxBudgetVariable, StringComparison.Ordinal);
             serverSet |= string.Equals(key, ServerGcVariable, StringComparison.OrdinalIgnoreCase);
             heapCountSet |= string.Equals(key, HeapCountVariable, StringComparison.OrdinalIgnoreCase);
         }
@@ -141,6 +150,11 @@ internal static unsafe class GpuProcessLauncher
         if (!gen0MaxSet)
         {
             block.Add($"{Gen0MaxBudgetVariable}={legacyGen0Max ?? HostGen0MaxBudget}");
+        }
+
+        if (!gen1MaxSet)
+        {
+            block.Add($"{Gen1MaxBudgetVariable}={HostGen1MaxBudget}");
         }
 
         if (!serverSet)
