@@ -90,11 +90,14 @@ internal sealed partial class MetalImageCache
     }
 
     // The pending clear of the depth surface a storage image stores into, when its descriptor names that surface's HTILE.
+    // The surface must lie within the stored image: a larger one left over from an earlier use of the memory would be cleared
+    // whole, over bytes that belong to other images by now.
     // Caller holds the lock, and hands the storage image the surface's bytes afterwards (SynchronizeAliases).
     private void ClearDepthBeforeStoreLocked(MetalCachedImage storage, ulong htileAddress)
     {
         if (!SampledDepthClears || !_surfaceMetadata.TryGetValue(htileAddress, out var pending) ||
-            pending is not { Kind: SurfaceMetadataKind.HTile, Invalidated: false } || pending.ClearMask == 0)
+            pending is not { Kind: SurfaceMetadataKind.HTile, Invalidated: false } ||
+            (pending.ClearMask & (uint)((1UL << (int)Math.Min(pending.SliceCount, 32)) - 1)) == 0)
         {
             return;
         }
@@ -106,7 +109,8 @@ internal sealed partial class MetalImageCache
         foreach (var candidate in FindImagesInRange(data.Address, data.Size, pageOverlap: false))
         {
             if (_slots.TryGet(candidate) is { } image && image.Description.IsDepth &&
-                image.Description.Data.Address == data.Address && image.Description.Metadata.Range.Address == htileAddress &&
+                image.Description.Data.Address == data.Address && image.Description.Data.Size <= data.Size &&
+                image.Description.Metadata.Range.Address == htileAddress &&
                 SampleClearsDepthLocked(image) is { } metadata)
             {
                 (depthIdentifier, depth, taken) = (candidate, image, metadata);
@@ -120,7 +124,7 @@ internal sealed partial class MetalImageCache
                 ? $"[METAL-V2][INFO] A store into a depth surface takes its pending HTILE clear first: " +
                   $"depth=0x{data.Address:X16} htile=0x{htileAddress:X16} value={taken.DepthClearValue}."
                 : $"[METAL-V2][WARN] A store into a depth surface leaves its pending HTILE clear to the next depth bind, which " +
-                  $"clears what it stores: depth=0x{data.Address:X16} htile=0x{htileAddress:X16} layers={pending.SliceCount} " +
+                  $"clears what it stores: depth=0x{data.Address:X16} htile=0x{htileAddress:X16} stored_bytes=0x{data.Size:X} layers={pending.SliceCount} " +
                   $"clear_value_known={pending.HasDepthClearValue}.");
         }
 
@@ -161,7 +165,8 @@ internal sealed partial class MetalImageCache
 
         NoteLinearGpuWrite(image);
         image.GpuWriteSerial = _owner.CurrentSerial;
-        metadata.SetSliceClear(0, false);
+        // Taken for good: a masked clear must not come back when the next depth bind registers the HTILE again.
+        SetMetadataSliceLocked(image.Description.Metadata.Range.Address, 0, false);
         _sampledDepthClearsTaken++;
         if (SharpEmu.Libs.Gpu.Rendering.RenderExecutor.TraceHtile)
         {

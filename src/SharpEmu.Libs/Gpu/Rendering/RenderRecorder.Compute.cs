@@ -706,7 +706,8 @@ internal sealed partial class RenderRecorder
         effect = DispatchEffectKind.Unknown;
         if (record.MetadataClearCount != 0 &&
             TryClearMetadata(record.MetadataClear, program, program.Frontend is not null && program.StoresUniformValues,
-                program.ConstantStoreValue ?? record.ImageClear?.PackedClear ?? record.BoundedFill?.Value))
+                program.ConstantStoreValue ?? record.ImageClear?.PackedClear ??
+                (record.BoundedFill is { Uniform: true } uniform ? uniform.Value : null)))
         {
             disposition = "metadata-clear";
             effect = DispatchEffectKind.MetadataClear;

@@ -64,6 +64,67 @@ public sealed unsafe partial class MetalDccMaterializationTests
         rig.Harness.Submit();
     }
 
+    // A clear that rewrites only the depth bits of the HTILE words is remembered for later registrations of the HTILE. The
+    // depth bind after the store registers it again, and must not find the clear pending once more. A sample takes it too.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AMaskedClearThatWasTakenDoesNotComeBackAtTheDepthBind(bool store)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var depth = HtileDepth(1);
+        var depthId = rig.Cache.FindImage(ref depth);
+        rig.Cache.AcquireDepthTargetView(depthId, in depth);
+        Assert.True(rig.Cache.SetMetadataSlice(SampledHtileAddress, 0, false));
+        rig.Cache.NoteMaskedHtileDepthClear(SampledHtileAddress, 0x1000, 0.75f);
+        Assert.True(rig.Cache.IsMetadataCleared(SampledHtileAddress, 0));
+        rig.Owner.DepthClears.Clear();
+
+        var request = store ? StoredDepth(SampledHtileAddress) : SampledDepth(depth);
+        var id = rig.Cache.FindImage(ref request);
+        rig.Cache.AcquireTextureView(id, in request);
+        Assert.Equal(0.75f, Assert.Single(rig.Owner.DepthClears).Depth);
+
+        rig.Cache.AcquireDepthTargetView(depthId, in depth);
+        Assert.False(rig.Cache.IsMetadataCleared(SampledHtileAddress, 0));
+        Assert.Equal(0, rig.Cache.MaskedHtileDepthClearCount);
+        rig.Harness.Submit();
+    }
+
+    // The memory of a larger depth surface used again: a smaller surface with the same HTILE is stored into at its start, and
+    // another image's rendering lives further in. Clearing the larger surface for the store would wipe that rendering.
+    [Fact]
+    public void AStoreIntoTheStartOfALargerDepthLeavesTheRestAlone()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        const uint side = 512;
+        Assert.True(TileGeometry.TryGetDepthSize(
+            side, side, 0, GuestDepthFormat.Z32Float, GuestStencilFormat.Invalid, false, out _, out _, out var larger));
+        var depth = HtileDepth(1);
+        depth.Description.Data = new GuestSpan(DepthAddress, larger.Size);
+        depth.Description.Extent = new GpuExtent3D(side, side, 1);
+        depth.Description.Pitch = TileGeometry.DepthPitch(side, 4);
+        depth.Description.MipLayout[0] = new MipLevelLayout { Offset = 0, Size = larger.Size, Pitch = depth.Description.Pitch, Height = side };
+        BoundThenHtileCleared(rig, depth, 0.75f);
+        var tail = rig.Request(ImageRole.ColorTarget, DepthAddress + (larger.Size / 2));
+        var tailId = rig.Cache.FindImage(ref tail);
+        rig.Cache.AcquireColorTargetView(tailId, in tail);
+        Assert.True(rig.Cache.GetImage(tailId).IsGpuModified);
+        rig.Owner.DepthClears.Clear();
+
+        var storage = StoredDepth(SampledHtileAddress);
+        Assert.True(storage.Description.Data.Size < larger.Size);
+        var storageId = rig.Cache.FindImage(ref storage);
+        rig.Cache.AcquireTextureView(storageId, in storage);
+
+        Assert.Empty(rig.Owner.DepthClears);
+        Assert.True(rig.Cache.GetImage(tailId).IsGpuModified);
+        Assert.False(rig.Cache.GetImage(tailId).IsCpuDirty);
+        rig.Harness.Submit();
+    }
+
     // Without the HTILE in its descriptor a store leaves the HTILE words as they are, on the console too: the surface
     // still loads as cleared. Nor does a store that names another surface's HTILE take this one's clear.
     [Theory]
@@ -87,11 +148,13 @@ public sealed unsafe partial class MetalDccMaterializationTests
     }
 
     // The whole sequence through the render host, on the pixels: depth cleared to the near plane, the far plane stored
-    // into the left half, and a quad between the two drawn with GREATER_OR_EQUAL. It shows on the left half alone.
+    // into the left half, cleared again, the far plane stored into the right half, and a quad between the two drawn with
+    // GREATER_OR_EQUAL. It shows where the last store went alone: the second clear closed the left half again.
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void ADrawPassesWhereAShaderOpenedTheClearedDepth(bool namesHtile)
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void ADrawPassesWhereAShaderOpenedTheClearedDepth(bool namesHtile, bool masked)
     {
         if (!RequireDevice()) return;
         using var rig = new MetalPassRig(Device.Value, 8 * 1024 * 1024);
@@ -119,12 +182,22 @@ public sealed unsafe partial class MetalDccMaterializationTests
                 var first = ((IRenderHost)host).AcquireDepthAttachment(in target);
                 host.BeginRendering(DepthState(first));
                 host.EndRendering();
-                Assert.True(host.ImageCache.ClearMetadata(SampledHtileAddress));
+                for (var half = 0u; half < 2; half++)
+                {
+                    if (masked)
+                    {
+                        host.ImageCache.NoteMaskedHtileDepthClear(SampledHtileAddress, 0x1000, 1f);
+                    }
+                    else
+                    {
+                        Assert.True(host.ImageCache.ClearMetadata(SampledHtileAddress));
+                    }
 
-                var storage = StoredDepth(namesHtile ? SampledHtileAddress : 0);
-                var storageId = host.ImageCache.FindImage(ref storage);
-                host.ImageCache.AcquireTextureView(storageId, in storage);
-                StoreLeftHalf(host, host.ImageCache.GetImage(storageId).Texture, zeros);
+                    var storage = StoredDepth(namesHtile ? SampledHtileAddress : 0);
+                    var storageId = host.ImageCache.FindImage(ref storage);
+                    host.ImageCache.AcquireTextureView(storageId, in storage);
+                    StoreHalf(host, host.ImageCache.GetImage(storageId).Texture, zeros, half * AliasWidth / 2);
+                }
 
                 var colour = rig.MakeTarget(StoredColourAddress, GpuFormat.R8G8B8A8Unorm, AliasWidth, AliasHeight);
                 host.ResetBindings();
@@ -153,7 +226,7 @@ public sealed unsafe partial class MetalDccMaterializationTests
                 for (var x = 0u; x < AliasWidth; x++)
                 {
                     var red = pixels[((y * AliasWidth) + x) * 4];
-                    Assert.True(red == (namesHtile && x < AliasWidth / 2 ? 0xFF : 0), $"texel ({x}, {y}) has red {red}");
+                    Assert.True(red == (namesHtile && x >= AliasWidth / 2 ? 0xFF : 0), $"texel ({x}, {y}) has red {red}");
                 }
             }
         }
@@ -173,7 +246,7 @@ public sealed unsafe partial class MetalDccMaterializationTests
     }
 
     // What the shader's image_store does to the storage texture, recorded where the draw that runs it would be.
-    private static void StoreLeftHalf(MetalRenderHost host, nint texture, nint zeros)
+    private static void StoreHalf(MetalRenderHost host, nint texture, nint zeros, uint left)
     {
         var context = ((IMetalImageCacheOwner)host).BeginTransfer(MetalTransferCause.ImageCopy, texture);
         var blit = MetalNative.Send(context.CommandBuffer, MetalNative.Selector("blitCommandEncoder"));
@@ -183,7 +256,8 @@ public sealed unsafe partial class MetalDccMaterializationTests
                 "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:" +
                 "toTexture:destinationSlice:destinationLevel:destinationOrigin:options:"),
             zeros, 0, AliasWidth * 4, AliasWidth * AliasHeight * 4,
-            new MtlSize { Width = AliasWidth / 2, Height = AliasHeight, Depth = 1 }, texture, 0, 0, default, 0);
+            new MtlSize { Width = AliasWidth / 2, Height = AliasHeight, Depth = 1 }, texture, 0, 0,
+            new MtlOrigin { X = left }, 0);
         MetalNative.SendVoid(blit, MetalNative.Selector("endEncoding"));
     }
 }
