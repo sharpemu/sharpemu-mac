@@ -111,7 +111,10 @@ watchdog off.
 ## Memory use and paging
 
 Titles use a lot of memory. To see where it goes, set `SHARPEMU_LOG_MEMORY=1`:
-the log then carries periodic `[MEM]` lines. The detiled image cache is sized
+the log then carries periodic `[MEM]` lines. On the `dotnet` line of each process,
+`decompressions=` counts the pages macOS had to decompress for it; many of them
+mean that memory is short. The `reach` line says how much of the guest memory kept
+resident is unmapped or empty. The detiled image cache is sized
 from the memory the host has free and shrinks under memory pressure. To bound it,
 set `SHARPEMU_METAL_V2_IMAGE_BUDGET_MB` (at least 256). Close other large apps
 before long sessions.

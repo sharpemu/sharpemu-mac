@@ -100,6 +100,9 @@ public sealed class MetalDeviceAddressIncrementalTests : IDisposable
         var memory = new Memory();
         var table = new MetalDeviceAddressTable();
         Assert.Equal(3, Rebuild(table, memory, Spans));
+        var runs = new List<(ulong Offset, ulong Size)>();
+        table.AddBackingRuns(runs);
+        Assert.Equal(table.SpanBytes, runs.Aggregate(0UL, static (sum, run) => sum + run.Size));
 
         // Nothing changed: every span keeps its runs.
         Assert.Equal(0, Rebuild(table, memory, Spans));

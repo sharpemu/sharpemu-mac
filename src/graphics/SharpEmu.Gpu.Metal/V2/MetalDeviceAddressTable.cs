@@ -208,6 +208,15 @@ internal sealed class MetalDeviceAddressTable
     /// <summary>Bytes the entries cover.</summary>
     public ulong SpanBytes { get; private set; }
 
+    /// <summary>The backing bytes of every mapped run (an offset and a size): the same bytes twice where they are mapped twice.</summary>
+    public void AddBackingRuns(List<(ulong Offset, ulong Size)> runs)
+    {
+        foreach (var run in CollectionsMarshal.AsSpan(_runs))
+        {
+            runs.Add((run.Offset, run.PageCount << DeviceAddressPaging.PageBits));
+        }
+    }
+
     public int Count => _cut.Count;
 
     /// <summary>Bytes <see cref="Write"/> needs: the entries, then the granule index.</summary>

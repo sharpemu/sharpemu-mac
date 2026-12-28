@@ -408,6 +408,9 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     /// <summary>The backing alias size, which the granules cover.</summary>
     public ulong AliasBytes => _aliasSize;
 
+    /// <summary>Where the backing starts in this process.</summary>
+    internal ulong AliasBase => _aliasBase;
+
     // Bytes of the retired windows and views together, kept as they come and go: the in-flight
     // bound reads it at every command buffer it opens, without either lock or a walk.
     private long _retiredBytes;

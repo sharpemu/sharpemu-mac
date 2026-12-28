@@ -26,6 +26,7 @@ internal sealed partial class MetalRenderHost
         MemoryTelemetry.Register("metal", DescribeMetalMemory);
         MemoryTelemetry.Register("windows", () => MetalMemoryTelemetry.TakeWindowReport(_guestMemory));
         MemoryTelemetry.Register("gpu-refs", MetalGpuReferenceCensus.TakeReport);
+        MemoryTelemetry.Register("reach", DescribeReachCensus);
         if (_singleCopy is { } singleCopy)
         {
             MemoryTelemetry.Register("singlecopy", () => singleCopy.Describe() + DescribeSingleCopyDeviceAddresses());
@@ -89,5 +90,40 @@ internal sealed partial class MetalRenderHost
 
         MetalMemoryTelemetry.NoteCommit(_guestMemory, _commandBufferReachWindows);
         _commandBufferReachWindows.Clear();
+        NoteReachCensus();
+    }
+
+    // What the windows of the device-address reach hold, looked at once in ReachCensusSeconds by the reporting thread: a pass
+    // over every mapped page of up to 10 GB.
+    private const double ReachCensusSeconds = 60;
+    private MetalReachCensus? _reachCensus;
+    private long _reachCensusAt;
+
+    // The command thread owns the windows and the table, so it takes the copy the reporting thread reads.
+    private void NoteReachCensus()
+    {
+        if (Volatile.Read(ref _reachCensus) is not null || _deviceAddressNamedWindows.IsEmpty ||
+            (_reachCensusAt != 0 && System.Diagnostics.Stopwatch.GetElapsedTime(_reachCensusAt).TotalSeconds < ReachCensusSeconds))
+        {
+            return;
+        }
+
+        _reachCensusAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        var census = new MetalReachCensus();
+        _guestMemory.ForEachWindow(_deviceAddressNamedWindows, (offset, size) => census.Windows.Add((offset, size)));
+        _deviceAddressTableBuilder.AddBackingRuns(census.Mapped);
+        Volatile.Write(ref _reachCensus, census);
+    }
+
+    private string DescribeReachCensus()
+    {
+        if (Volatile.Read(ref _reachCensus) is not { } census)
+        {
+            return "none";
+        }
+
+        var text = census.Describe(_guestMemory.AliasBase, _guestMemory.AliasBytes);
+        Volatile.Write(ref _reachCensus, null);
+        return text;
     }
 }

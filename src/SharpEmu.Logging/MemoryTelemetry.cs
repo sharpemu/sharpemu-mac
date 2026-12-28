@@ -45,7 +45,8 @@ public sealed class MemoryCounter
 /// <summary>
 /// SHARPEMU_LOG_MEMORY=1 turns on periodic "[MEM]" lines on stderr (game.log), every
 /// SHARPEMU_LOG_MEMORY_SECONDS (default 10). One line per section: "dotnet" is built in
-/// (managed heap, GC counts and pauses, thread count); subsystems add theirs with
+/// (managed heap, GC counts and pauses, thread count, on macOS what of the process is compressed
+/// and the pages it had decompressed); subsystems add theirs with
 /// <see cref="Register"/> (Metal: device working set, image census, guest windows named per
 /// command buffer, GPU reference census; AGC: LOD statistics) and cheap counters with
 /// <see cref="Counter"/>, printed together on the "counters" line. Off, nothing runs and a
@@ -235,6 +236,22 @@ public static class MemoryTelemetry
             $"live_mb={GC.GetTotalMemory(false) / Mb:F1}{gens} pinned={info.PinnedObjectsCount} " +
             $"gc0={GC.CollectionCount(0)} gc1={GC.CollectionCount(1)} gc2={GC.CollectionCount(2)} " +
             $"pause_ms={totalPause.TotalMilliseconds:F0}(+{intervalPause.TotalMilliseconds:F0}) " +
-            $"alloc_mb={GC.GetTotalAllocatedBytes(false) / Mb:F0} threads={threads}");
+            $"alloc_mb={GC.GetTotalAllocatedBytes(false) / Mb:F0} threads={threads}{Paging()}");
+    }
+
+    private static uint _reportedDecompressions;
+
+    private static string Paging()
+    {
+        const double Mb = 1048576.0;
+        if (!HostPagingCounters.TryRead(out var compressed, out var footprint, out var decompressions))
+        {
+            return string.Empty;
+        }
+
+        var interval = decompressions - _reportedDecompressions;
+        _reportedDecompressions = decompressions;
+        return string.Create(CultureInfo.InvariantCulture,
+            $" footprint_mb={footprint / Mb:F0} compressed_mb={compressed / Mb:F0} decompressions={decompressions}(+{interval})");
     }
 }

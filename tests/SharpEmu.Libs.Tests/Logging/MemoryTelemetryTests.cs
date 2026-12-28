@@ -35,6 +35,20 @@ public sealed class MemoryTelemetryTests
     }
 
     [Fact]
+    public void AProcessReadsItsOwnPagingCounters()
+    {
+        var read = HostPagingCounters.TryRead(out var compressed, out var footprint, out _);
+
+        Assert.Equal(OperatingSystem.IsMacOS(), read);
+        if (read)
+        {
+            // A test host holds at least some 20 MB, and no more is compressed than it holds and has shared: far below 1 TB.
+            Assert.InRange(footprint, 10UL << 20, 1UL << 40);
+            Assert.InRange(compressed, 0UL, 1UL << 40);
+        }
+    }
+
+    [Fact]
     public void AFailedDiagnosticSinkCannotTerminateReporting()
     {
         using var output = new RecoveringWriter();
