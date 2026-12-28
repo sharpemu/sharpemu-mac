@@ -135,6 +135,7 @@ internal sealed partial class MetalRenderHost
         }
 
         _pipelineWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - started;
+        SharpEmu.HLE.Diagnostics.FrameTrace.Wait(SharpEmu.HLE.Diagnostics.FrameTraceWait.Pipeline, SharpEmu.HLE.Diagnostics.FrameTrace.On ? started : 0);
     }
 
     public PipelineAheadResult? KnownGraphicsPipeline(GraphicsPipelineKey key, int distance) => KnownPipeline(key, distance);

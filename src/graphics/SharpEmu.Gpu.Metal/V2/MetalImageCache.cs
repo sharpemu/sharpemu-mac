@@ -2450,8 +2450,18 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 // Metadata that recorded work is still writing is not settled enough to read.
                 if (sliceSize == 0 ||
                     _owner.HasPendingGpuWrite(metadataAddress + sliceSize * layer, sliceSize) ||
-                    !TryReadGuestDccClear(metadataAddress, sliceSize, layer, out guestSlice, out var code) ||
-                    !PackedClearValue.TryDecodeDccColor(
+                    !TryReadGuestDccClear(metadataAddress, sliceSize, layer, out guestSlice, out var code))
+                {
+                    continue;
+                }
+
+                if (FixedDccClearRefusalLocked(imageIdentifier, request.ColorMetadataFormat, code) is { } refusal)
+                {
+                    ReportFixedDccClearRefused(in description, request.ColorMetadataFormat, guestSlice, code, refusal);
+                    continue;
+                }
+
+                if (!PackedClearValue.TryDecodeDccColor(
                         request.ColorMetadataFormat, code * 0x01010101u, description.Metadata,
                         allowClearToRegister: false, out clear))
                 {
@@ -2460,7 +2470,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
                 // Nothing marks the guest bytes, so the claim is what keeps the next
                 // sample from clearing over whatever is drawn into the surface in between.
-                if (!TryClaimMaterializedDccLocked(imageIdentifier, guestSlice, sliceSize, code))
+                if (!TryClaimMaterializedDccLocked(imageIdentifier, guestSlice, sliceSize, code) &&
+                    !IsClearOfAnotherClassDueLocked(imageIdentifier, guestSlice, code, request.ColorMetadataFormat, layer))
                 {
                     Interlocked.Increment(ref _dccRepeatsSkipped);
                     continue;
@@ -2494,6 +2505,10 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             if (tracked)
             {
                 SetMetadataSliceLocked(metadataAddress, layer, false);
+            }
+            else
+            {
+                NoteDccClearedLocked(imageIdentifier, guestSlice, request.ColorMetadataFormat, layer, in clear);
             }
         }
     }

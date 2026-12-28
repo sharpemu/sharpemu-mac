@@ -61,7 +61,7 @@ public sealed unsafe partial class MetalClearFoldingTests
         rig.WriteBacking32(ConstantPage + stored, 0x99);
         Assert.Equal(changed, blocks.Check(() => ulong.MaxValue - 1) is { Count: > 0 });
         Assert.Equal((changed ? 1L : 0L, 0L), (blocks.Checked.Changed, blocks.ChangedAround));
-        Assert.Equal(!changed, blocks.IsTrusted(ConstantWriter));
+        Assert.Equal(changed, blocks.WhyWaited(ConstantWriter, ConstantPage + 0x204, ConstantPage + 0x208) == "place");
     }
 
     // Ranges near each other are asked about at once, by the look-ahead and by the worker. The store lands in one of them, or in

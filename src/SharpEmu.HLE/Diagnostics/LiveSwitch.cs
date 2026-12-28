@@ -314,10 +314,6 @@ public static class LiveSwitches
     // 0 off, 1 those of draws, 2 those of dispatches too, 3 wait for all of them and compare. Read by the worker.
     public static readonly LiveSwitch ConstantsApart = Add(Count("SHARPEMU_METAL_V2_CONSTANTS_APART", unset: 1, most: 3));
 
-    // Where such a block changes, only the page that did is waited for (MetalCommandBlocks.CountsPages); off, the whole block, and
-    // the program has to be proven from the start. Read by the worker and the look-ahead.
-    public static readonly LiveSwitch ConstantsApartPages = Add(Flag("SHARPEMU_METAL_V2_CONSTANTS_APART_PAGES"));
-
     // A storage buffer a program only stores into at constant offsets is recorded as written there, not whole
     // (MetalRenderHost.FixedStores.cs). Read by the worker as it binds the buffer.
     public static readonly LiveSwitch FixedStoreRecords = Add(Flag("SHARPEMU_METAL_V2_FIXED_STORE_RECORDS"));
@@ -348,6 +344,10 @@ public static class LiveSwitches
     // A sampled binding with DCC metadata is memoised like any other, its metadata scanned at each use
     // (MetalImageCache.ScanMemoisedDcc); off looks it up in full each time.
     public static readonly LiveSwitch DccTextureMemo = Add(Flag("SHARPEMU_METAL_V2_DCC_TEXTURE_MEMO"));
+
+    // A DCC clear to ones reaches a surface of an integer format too (MetalImageCache.DccFixedClears.cs); off leaves such a
+    // surface as its memory was.
+    public static readonly LiveSwitch DccIntegerClears = Add(Flag("SHARPEMU_METAL_V2_DCC_INTEGER_CLEARS"));
 
     // How many threads help the worker compare a large texture heap with what it last saw of it (MetalRenderHost.HeapCompare.cs);
     // 0: none.
@@ -492,6 +492,11 @@ public static class LiveSwitches
         ParsePoseScanEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_POSE_SCAN")),
         static text => ParseCount(text, 99), static value => value.ToString(CultureInfo.InvariantCulture)));
 
+    // Each higher value records what every thread did or waited for over that many frames, once (FrameTrace).
+    public static readonly LiveSwitch FrameTraceFrames = Add(new LiveSwitch(FrameTrace.Variable, LiveOwner.Immediate, "0..1000",
+        ParseFrameTraceEnvironment(Environment.GetEnvironmentVariable(FrameTrace.Variable)),
+        static text => ParseCount(text, 1000), static value => value.ToString(CultureInfo.InvariantCulture)));
+
     // How often the performance overlay redraws its live values (OverlayHost.TargetHz).
     public static readonly LiveSwitch OverlayHz = Add(new LiveSwitch("SHARPEMU_OVERLAY_HZ", LiveOwner.Immediate, "1..60",
         ParseOverlayHzEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_OVERLAY_HZ")),
@@ -608,6 +613,12 @@ public static class LiveSwitches
         string.IsNullOrWhiteSpace(value) || value.Trim() == "0" ? 0
         : throw new InvalidOperationException(
             $"SHARPEMU_POSE_SCAN={value} does nothing at start: give it while the game runs, through SHARPEMU_LIVE_CONTROL.");
+
+    /// <summary>The start value of the frame trace is always 0: at launch it would record the loading screen, so asking for it is refused.</summary>
+    internal static int ParseFrameTraceEnvironment(string? value) =>
+        string.IsNullOrWhiteSpace(value) || value.Trim() == "0" ? 0
+        : throw new InvalidOperationException(
+            $"{FrameTrace.Variable}={value} does nothing at start: give it while the game runs, through SHARPEMU_LIVE_CONTROL.");
 
     private static int? ParseCount(string text, int most) =>
         int.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value <= most ? value : null;

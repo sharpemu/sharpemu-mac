@@ -130,4 +130,5 @@ SPDX-License-Identifier: GPL-2.0-or-later
   <ItemGroup><ProjectReference Include="../SharpEmu.RosettaFlushStress/SharpEmu.RosettaFlushStress.csproj" ReferenceOutputAssembly="false" /></ItemGroup>
   <ItemGroup><Compile Include="../Shared/AllocationMeasurement.cs" Link="Shared/AllocationMeasurement.cs" /><Using Include="SharpEmu.Tests.Shared" /></ItemGroup>
   <ItemGroup><Compile Include="../Shared/GcSafePoint.cs" Link="Shared/GcSafePoint.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../Shared/FrameTraceFile.cs" Link="Shared/FrameTraceFile.cs" /></ItemGroup>
 </Project>

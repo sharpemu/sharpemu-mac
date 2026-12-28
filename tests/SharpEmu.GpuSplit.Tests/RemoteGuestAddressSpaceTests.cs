@@ -306,7 +306,7 @@ public sealed unsafe class RemoteGuestAddressSpaceTests : IDisposable
         Assert.Equal(70, _space.LineFillMisses);
         Assert.Equal(54, _space.SuppressedMissReports);
         var summary = Assert.Single(lines, text => text.Contains("GPU accesses outside the shared backing", StringComparison.Ordinal));
-        Assert.Contains("misses=64 reported=16 suppressed=48 null_base=0 line_fills=64.", summary);
+        Assert.Contains("misses=64 reported=16 suppressed=48 null_base=0 line_fills=64 released=0.", summary);
 
         // A line fill whose word then reads is no report at all.
         lines.Clear();
@@ -322,6 +322,26 @@ public sealed unsafe class RemoteGuestAddressSpaceTests : IDisposable
 
     // A read through a null resource base reads as zero by design (the materializer evaluates reads the shader skips
     // when a pointer is null): its miss is counted and named once, never warned; a miss through a real base still warns.
+    // The reader looks again at pages the guest released under it: that is counted, and uses up none of the reports.
+    [MacOSFact]
+    public void AMissOfAReleasedPageIsCountedNotWarned()
+    {
+        GuestReadContext.Reset();
+        var lines = new List<string>();
+        _space.ReportLine = lines.Add;
+        Span<byte> bytes = stackalloc byte[4];
+        for (var read = 0; read < 40; read++)
+        {
+            using var released = GuestReadContext.EnterReleased();
+            Assert.False(_space.TryReadBacking(_guest.Address + SharedGuestMemory.ViewBytes, bytes));
+        }
+
+        Assert.Empty(lines);
+        Assert.Equal((40L, 40L), (_space.ReleasedMisses, _space.PrivateMemoryMisses));
+        Assert.False(_space.TryReadBacking(_guest.Address + SharedGuestMemory.ViewBytes, bytes));
+        Assert.StartsWith("[GPU-SPLIT][WARN]", lines[0]);
+    }
+
     [MacOSFact]
     public void ANullBaseMissIsCountedAndNamedOnceNotWarned()
     {

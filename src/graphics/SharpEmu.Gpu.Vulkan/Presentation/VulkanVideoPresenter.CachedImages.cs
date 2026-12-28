@@ -391,7 +391,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var resolution = target.Resolution;
-            if (!TryDecodeDccClear((byte)metadataValue, resolution.MetadataClearSupported, resolution.MetadataFixedClearSupported,
+            if (!TryDecodeDccClearFor(target.Request.View.Format, target.Request.Description.Metadata,
+                (byte)metadataValue, resolution.MetadataClearSupported, resolution.MetadataFixedClearSupported,
                 resolution.ColorClearValue.ToVk(), out clearValue))
             {
                 return false;
@@ -444,7 +445,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var resolution = target.Resolution;
-            if (!TryDecodeDccClear(clearCode, resolution.MetadataClearSupported, resolution.MetadataFixedClearSupported,
+            if (!TryDecodeDccClearFor(view.Format, description.Metadata,
+                clearCode, resolution.MetadataClearSupported, resolution.MetadataFixedClearSupported,
                 resolution.ColorClearValue.ToVk(), out clearValue))
             {
                 return false;
@@ -480,6 +482,20 @@ internal static unsafe partial class VulkanVideoPresenter
                     _bufferCache.FillDccMetadata(slice, sliceSize, uint.MaxValue);
                 }
             }
+        }
+
+        // The ones of an integer surface are the largest values of its channels, which the shared decoder knows.
+        private static bool TryDecodeDccClearFor(GpuFormat format, in MetadataDescription metadata, byte code,
+            bool registerClearSupported, bool fixedClearSupported, ClearColorValue registerClear, out ClearColorValue clearValue)
+        {
+            if (code is not (0x40 or 0x80 or 0xc0) || !ViewFormatRules.IsIntegerFormat(format))
+            {
+                return TryDecodeDccClear(code, registerClearSupported, fixedClearSupported, registerClear, out clearValue);
+            }
+
+            var decoded = PackedClearValue.TryDecodeDccColor(format, code * 0x01010101u, metadata, allowClearToRegister: false, out var clear);
+            clearValue = clear.ToVk();
+            return decoded && fixedClearSupported;
         }
 
         private static bool TryDecodeDccClear(byte code, bool registerClearSupported, bool fixedClearSupported, ClearColorValue registerClear,

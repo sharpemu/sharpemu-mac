@@ -59,7 +59,6 @@ public sealed class ConstantsApartSceneTests(ITestOutputHelper output) : SceneTe
     ];
 
     private readonly int _constantsApart = LiveSwitches.ConstantsApart.Value;
-    private readonly int _constantPages = LiveSwitches.ConstantsApartPages.Value;
     private readonly int _commandsApart = LiveSwitches.CommandsApart.Value;
     private readonly int _constantReads = LiveSwitches.ConstantReads.Value;
     private readonly int _finalRecords = LiveSwitches.DirectFinalRecords.Value;
@@ -68,7 +67,6 @@ public sealed class ConstantsApartSceneTests(ITestOutputHelper output) : SceneTe
     public void Dispose()
     {
         LiveSwitches.ConstantsApart.SetNow(_constantsApart);
-        LiveSwitches.ConstantsApartPages.SetNow(_constantPages);
         LiveSwitches.CommandsApart.SetNow(_commandsApart);
         LiveSwitches.ConstantReads.SetNow(_constantReads);
         LiveSwitches.DirectFinalRecords.SetNow(_finalRecords);
@@ -258,17 +256,14 @@ public sealed class ConstantsApartSceneTests(ITestOutputHelper output) : SceneTe
     // The program makes a record in the block of the constants every time, never in the same place: in another page they are read
     // without a wait all the same, in their own they never are.
     [Theory]
-    [InlineData(true, true, false, true)]
-    [InlineData(false, true, false, true)]
-    [InlineData(true, false, false, false)]
-    [InlineData(false, false, false, false)]
-    [InlineData(true, true, true, false)]
-    [InlineData(false, true, true, false)]
-    public void ARecordMadeBesideTheConstantsIsWaitedForInItsPageAlone(bool draw, bool pages, bool samePage, bool withoutAWait)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void ARecordMadeBesideTheConstantsIsWaitedForInItsPageAlone(bool draw, bool samePage)
     {
         using var rig = Begin(All);
         if (rig is null) return;
-        LiveSwitches.ConstantsApartPages.SetNow(pages ? 1 : 0);
         var scene = Make(rig);
         var block = scene.Constants & ~(BlockBytes - 1);
         scene = scene with { Constants = block + 0x18740 };
@@ -278,12 +273,12 @@ public sealed class ConstantsApartSceneTests(ITestOutputHelper output) : SceneTe
             var waits = rig.Host.ReadRangeWaits;
             Assert.Equal(pass / 2, Run(rig, scene, draw, record, (uint)pass + 7, pass / 2));
             Assert.Equal((uint)pass + 7, rig.Read<uint>(record, 1)[0]);
-            Assert.Equal(!withoutAWait || pass < Proofs, waits != rig.Host.ReadRangeWaits);
+            Assert.Equal(samePage || pass < Proofs, waits != rig.Host.ReadRangeWaits);
         }
 
         var (same, changed, _, unclear) = rig.Host.ConstantBlocks.Checked;
         Assert.Equal((0L, 0L, 0L), (changed, unclear, rig.Host.ConstantBlocks.ChangedAround));
-        Assert.Equal(withoutAWait ? Proofs : 6, same);
+        Assert.Equal(samePage ? 6 : Proofs, same);
     }
 
     // The arena from its start, commands included: they are read first, and what proves itself there is not trusted here.
@@ -347,26 +342,37 @@ public sealed class ConstantsApartSceneTests(ITestOutputHelper output) : SceneTe
 
     // Seven programs bind the arena as writable on the graphics queue, and a dispatch on a compute queue of its own finds its buffer
     // through constants in there. Once the constants change behind all of them, and nothing tells which one did it: each needs
-    // twice the proofs, and then the dispatch does not wait any more. Counting whole blocks, all seven are refused for good.
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void ADispatchOnAnotherQueueStopsWaitingForSevenProgramsAfterAChangeBehindThem(bool pages)
+    // twice the proofs, and then the dispatch does not wait any more.
+    [Fact]
+    public void ADispatchOnAnotherQueueStopsWaitingForSevenProgramsAfterAChangeBehindThem()
     {
         using var rig = Begin(All);
         if (rig is null) return;
-        LiveSwitches.ConstantsApartPages.SetNow(pages ? 1 : 0);
         var scene = Make(rig);
-        Assert.Equal((5, true), RunBehindSeven(rig, scene, scene.Constants, (uint)scene.Sources[5], 0));
-        Assert.Equal((1L, 0L), (rig.Host.ConstantBlocks.Checked.Changed, rig.Host.ConstantBlocks.Checked.Unclear));
-        AssertWriters(rig, pages ? ":proving0/4*1" : ":refused");
-        for (var pass = 0; pass < (2 * Proofs) + 3; pass++)
+        // A GPU that is done before the reader is looked at leaves nothing to wait for: no comparison, and no proof.
+        for (var pass = 0; pass < 200 && rig.Host.ConstantBlocks.Checked.Changed == 0; pass++)
         {
-            Assert.Equal((pass % 5, !pages || pass < 2 * Proofs), RunBehindSeven(rig, scene, scene.Behind, (uint)pass + 7, pass % 5));
+            Assert.Equal(5, RunBehindSeven(rig, scene, scene.Constants, (uint)scene.Sources[5], 0).Source);
         }
 
-        AssertWriters(rig, pages ? ":trusted*1" : ":refused");
-        Assert.Contains(pages ? "proving:" : "refused:", rig.Host.DescribeConstantBlocks());
+        Assert.Equal((1L, 0L), (rig.Host.ConstantBlocks.Checked.Changed, rig.Host.ConstantBlocks.Checked.Unclear));
+        AssertWriters(rig, ":proving*1");
+        var (waits, passes) = (0, 0);
+        for (; passes < 200 && waits < 2 * Proofs; passes++)
+        {
+            var (source, waited) = RunBehindSeven(rig, scene, scene.Behind, (uint)passes + 7, passes % 5);
+            Assert.Equal(passes % 5, source);
+            waits += waited ? 1 : 0;
+        }
+
+        Assert.Equal(2 * Proofs, waits);
+        for (var pass = passes; pass < passes + 3; pass++)
+        {
+            Assert.Equal((pass % 5, false), RunBehindSeven(rig, scene, scene.Behind, (uint)pass + 7, pass % 5));
+        }
+
+        AssertWriters(rig, ":trusted*1");
+        Assert.Contains("proving:", rig.Host.DescribeConstantBlocks());
     }
 
     private static void AssertWriters(SceneRig rig, string state)

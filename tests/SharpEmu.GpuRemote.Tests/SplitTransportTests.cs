@@ -212,6 +212,52 @@ public sealed unsafe class SplitTransportTests
         Assert.True(client.ParentExited);
     }
 
+    // A record stuck for good, behind a lock whose owner waits for the guest: nothing lets it go, so the process ends itself.
+    [MacOSTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AParentThatEndsEndsAProcessWhoseLoopIsStuck(bool setBeforeItEnds)
+    {
+        using var host = GpuRemoteChannel.Create(SharedMemoryRegion.CreateUniqueName("setest"));
+        var hello = GpuPeerInfo.DescribeThisProcess();
+        Assert.True(host.Outbound.TryWrite((uint)GpuRemoteMessage.Hello, in hello));
+        using var parent = Process.Start(new ProcessStartInfo("/bin/cat") { RedirectStandardInput = true })!;
+        using var client = GpuProcessClient.Attach(host.Name, parent.Id, TimeSpan.FromSeconds(5));
+        using var never = new ManualResetEventSlim();
+        using var ended = new ManualResetEventSlim();
+        var status = -1;
+        client.EndProcess = code =>
+        {
+            status = code;
+            ended.Set();
+        };
+        var service = new HoldingService(never);
+        client.Service = service;
+        var deadline = TimeSpan.FromMilliseconds(400);
+        if (setBeforeItEnds) client.ParentGoneDeadline = deadline;
+        var loop = new Thread(() => client.Run()) { IsBackground = true };
+        loop.Start();
+        var message = new ShaderHeaderMessage { CodeAddress = 0x1000, HeaderAddress = 0x2000 };
+        Assert.True(host.Outbound.TryWrite((uint)GpuRemoteMessage.ShaderHeader, in message));
+        Assert.True(service.Holds.Wait(5_000));
+        Assert.False(ended.Wait(600), "the deadline ran while the parent was alive");
+
+        var watch = Stopwatch.StartNew();
+        parent.StandardInput.Close();
+        if (!setBeforeItEnds)
+        {
+            Assert.True(SpinWait.SpinUntil(() => client.ParentExited, 5_000));
+            Assert.False(ended.Wait(200), "no deadline is set yet");
+            client.ParentGoneDeadline = deadline;
+        }
+
+        Assert.True(ended.Wait(10_000), "the process outlives its parent");
+        Assert.True(watch.Elapsed >= deadline, $"ended after {watch.Elapsed}, before the deadline");
+        Assert.Equal(GpuProcessClient.ExitHostGone, status);
+        never.Set();
+        Assert.True(loop.Join(10_000));
+    }
+
     private sealed class HoldingService(ManualResetEventSlim gone) : IGpuHostService
     {
         public ManualResetEventSlim Holds { get; } = new();

@@ -111,19 +111,53 @@ public sealed partial class KeptStageInputsTests
         Assert.Contains(programs.PixelInput.Stage.Resources.Buffers, words => words[0] == unchecked((uint)(StreamBase + 0x900)));
     }
 
-    // A key that comes back is still resolved in full and kept in the memo, which then answers it.
+    // A key that comes back is answered from the shape once more and kept in the memo, which then answers it, and misses once
+    // a word changes.
     [Fact]
-    public void ResolveShape_LeavesAKeySeenBeforeToTheMemo()
+    public void ResolveShape_KeepsTheAnswerForAKeySeenBeforeInTheMemo()
     {
         var cache = ShapeCache();
         ShapeDraw(cache, 0, 0);
         ShapeDraw(cache, 1, 1);
         Assert.Contains("taken=1,", Shapes());
         var kept = ShapeDraw(cache, 1, 1);
-        Assert.Equal(ShaderPipelineCache.ResolvePath.DrawFull, ShaderPipelineCache.t_resolvePath);
+        Assert.Equal(ShaderPipelineCache.ResolvePath.DrawShaped, ShaderPipelineCache.t_resolvePath);
+        Assert.Contains("taken=1,", Shapes());
         Assert.Same(kept, ShapeDraw(cache, 1, 1));
+        Assert.Equal(ShaderPipelineCache.ResolvePath.DrawHit, ShaderPipelineCache.t_resolvePath);
         Assert.Contains("taken=0,", Shapes());
-        Assert.Contains("hits=1,", Report());
+        var report = Report();
+        Assert.Contains("hits=1,", report);
+        Assert.Contains("verify_checked=3,", report);
+
+        _guest.WriteWords(ShapeDescriptor(1), PipelineTestGuest.BufferDescriptor(StreamBase + 0x900, 16, 4, Format32x4Float));
+        var changed = Programs(cache, pixelActive: true);
+        Assert.NotSame(kept, changed);
+        Assert.Contains(changed.VertexInput.Stage.Resources.Buffers, words => words[0] == unchecked((uint)(StreamBase + 0x900)));
+        Assert.Contains("words=1", Report());
+    }
+
+    // The first of a key's draws had no shape to take: the full resolution of the second is kept as both.
+    [Fact]
+    public void ResolveShape_IsKeptFromAResolutionTheMemoKeepsAsWell()
+    {
+        var saved = LiveSwitches.ResolveShapes.Value;
+        try
+        {
+            var cache = ShapeCache();
+            LiveSwitches.ResolveShapes.SetNow(0);
+            ShapeDraw(cache, 0, 0);
+            LiveSwitches.ResolveShapes.SetNow(1);
+            var kept = ShapeDraw(cache, 0, 0);
+            Assert.Contains("taken=0,kept=1,", Shapes());
+            Assert.Same(kept, ShapeDraw(cache, 0, 0));
+            ShapeDraw(cache, 1, 1);
+            Assert.Contains("taken=1,kept=0,", Shapes());
+        }
+        finally
+        {
+            LiveSwitches.ResolveShapes.SetNow(saved);
+        }
     }
 
     // Other registers are another shape: each input is in the half of the key before the user data
@@ -209,20 +243,6 @@ public sealed partial class KeptStageInputsTests
         Assert.Contains("verify_raced=(changed=0,came_and_went=0,superseded=0)", Report());
     }
 
-    // The attributes and buffers of a program that reads vertex tables come from where its user data points.
-    [Fact]
-    public void ResolveShape_KeepsNoneOfAProgramThatReadsVertexTables()
-    {
-        var cache = ShapeCache();
-        _banks.Shader.Vertex.ExportAddress = VertexAddress;
-        PointAtTables(AttributeTable, BufferTable);
-        Programs(cache, pixelActive: true);
-        PointPixelAt(ShapeDescriptor(1));
-        Programs(cache, pixelActive: true);
-        var report = Shapes();
-        Assert.Contains("taken=0,kept=0,not_kept=2,", report);
-    }
-
     // A fused program run as a primitive shader reads its user data behind the pointer in s[0:1], which is a register.
     [Fact]
     public void ResolveShape_PutsTheGeometryPointerBeforeTheUserDataOfAFusedProgram()
@@ -255,6 +275,72 @@ public sealed partial class KeptStageInputsTests
         _banks.Shader.Vertex.GeometryUserDataAddress = PipelineTestGuest.MemoryBase + 0x9100;
         ShapeDraw(cache, 2, 2);
         Assert.Contains("taken=0,kept=1,", Shapes());
+    }
+
+    // An amplified primitive shader outputs only the params its pixel program reads, so its program is looked up by what the
+    // pixel permutation of the draw reads. Its shape keeps one vertex program for each set of params.
+    private void UseAmplifiedVertexStage()
+    {
+        _guest.Compiler.SupportsPrimitiveShaderMeshPipelines = true;
+        _banks.Context.ShaderStages = 0x00002030;
+        var shaderInterface = _banks.Context.ShaderInterface;
+        shaderInterface.PrimitiveShaderSubgroupControl = 128;
+        shaderInterface.GeometryOnChipControl = 1;
+        shaderInterface.GeometryMaxVerticesOut = 128;
+        shaderInterface.MaxOutputPerSubgroup = 128;
+        shaderInterface.GeometryOutputPrimitiveType = 2;
+        _banks.MarkWritten(1u << (int)RegisterStamp.ShaderInterface);
+    }
+
+    [Fact]
+    public void ResolveShape_PicksTheAmplifiedProgramOfTheParamsThePixelPermutationReads()
+    {
+        var pixels = 0;
+        _guest.Compiler.InputLocations = request => request.Stage == ShaderStage.Pixel ? 1u << pixels++ : null;
+        var cache = ShapeCache();
+        UseAmplifiedVertexStage();
+        // V#s 1 and 2 have another stride, which specializes the pixel program otherwise.
+        _guest.WriteWords(ShapeDescriptor(1), PipelineTestGuest.BufferDescriptor(StreamBase + 0x100, 32, 4, Format32x4Float));
+        _guest.WriteWords(ShapeDescriptor(2), PipelineTestGuest.BufferDescriptor(StreamBase + 0x200, 32, 4, Format32x4Float));
+        var narrow = ShapeDraw(cache, 0, 0);
+        Assert.Contains(_guest.Compiler.Requests, static request =>
+            request.PrimitiveShader is { AmplifiedVerticesOut: 128 } && request.MeshOutputLocationMask == 1u);
+        Assert.Contains("taken=0,kept=1,", Shapes());
+        Assert.Equal(narrow.Vertex, ShapeDraw(cache, 3, 3).Vertex);
+        Assert.Contains("taken=1,kept=0,", Shapes());
+
+        // The permutation is new, then the vertex program for the params it reads is.
+        var wide = ShapeDraw(cache, 0, 1);
+        Assert.Contains("permutation=1,", Shapes());
+        Assert.NotEqual(narrow.Vertex, wide.Vertex);
+        ShapeDraw(cache, 3, 1);
+        var report = Shapes();
+        Assert.Contains("taken=0,kept=1,", report);
+        Assert.Contains("outputs=1", report);
+
+        // From then on each draw takes the program of its own permutation, whichever was kept last.
+        var compilations = _guest.Compiler.Compilations;
+        Assert.Equal(wide.Vertex, ShapeDraw(cache, 0, 2).Vertex);
+        Assert.Equal(narrow.Vertex, ShapeDraw(cache, 3, 0).Vertex);
+        Assert.Equal(wide.Vertex, ShapeDraw(cache, 3, 2).Vertex);
+        Assert.Contains("taken=3,kept=0,", Shapes());
+        Assert.Equal(compilations, _guest.Compiler.Compilations);
+        var verified = Report();
+        Assert.Contains("verify_checked=4,", verified);
+        Assert.Contains("verify_raced=(changed=0,came_and_went=0,superseded=0)", verified);
+    }
+
+    [Fact]
+    public void ResolveShape_OfAnAmplifiedShaderWithoutAPixelStageOutputsNoParams()
+    {
+        var cache = ShapeCache();
+        UseAmplifiedVertexStage();
+        ShapeDraw(cache, 0, 0, pixelActive: false);
+        Assert.Contains("taken=0,kept=1,", Shapes());
+        ShapeDraw(cache, 1, 0, pixelActive: false);
+        Assert.Contains("taken=1,kept=0,", Shapes());
+        Assert.Contains("verify_checked=1,", Report());
+        Assert.Equal(0u, _guest.Compiler.Requests.Single(static request => request.PrimitiveShader is not null).MeshOutputLocationMask);
     }
 
     [Fact]
@@ -341,5 +427,52 @@ public sealed partial class KeptStageInputsTests
         Assert.Equal(GraphicsResolveShapes.Capacity, shapes.Count);
         shapes.Store(ulong.MaxValue, held);
         Assert.Equal(1, shapes.Count);
+    }
+
+    // The vertex programs of one set of registers stay beside each other, as long as what a draw checks of one stands for all.
+    [Fact]
+    public void ResolveShapes_KeepsTheVertexProgramsOfOneSetOfRegisters()
+    {
+        var cache = ShapeCache();
+        var programs = ShapeDraw(cache, 0, 0);
+        var entry = ShaderProgramCache.LastEntry!;
+        var source = _guest.Source(LoadingVertexAddress, ShaderStage.Vertex, [0, 0]);
+        GraphicsResolveShapes.Shape Variant(uint? mask, long epoch = 1) => new()
+        {
+            Key = [1, 2], Template = programs, VertexEntry = entry, VertexSource = source, GeometryPointer = false, ContentEpoch = epoch,
+            OutputsFollowPixel = true, OutputMask = mask,
+        };
+
+        var shapes = new GraphicsResolveShapes();
+        var variants = new uint?[] { null, 0, 1, 2 }.Select(mask => Variant(mask)).ToArray();
+        foreach (var variant in variants)
+        {
+            shapes.Store(7, variant);
+        }
+
+        Assert.All(variants, variant => Assert.Same(variant, shapes.Find(7, [1, 2])!.With([], variant.OutputMask)));
+        Assert.Null(shapes.Find(7, [1, 2])!.With([], 3));
+
+        // The same params again replace their variant alone.
+        var again = Variant(1);
+        shapes.Store(7, again);
+        Assert.Same(again, shapes.Find(7, [1, 2])!.With([], 1));
+        Assert.Same(variants[3], shapes.Find(7, [1, 2])!.With([], 2));
+        Assert.Null(shapes.Find(7, [1, 2])!.With([9], 2));
+
+        // Past the most kept, the one kept longest ago goes.
+        for (var mask = 100u; mask < 100 + GraphicsResolveShapes.MaxVariants - 1; mask++)
+        {
+            shapes.Store(7, Variant(mask));
+        }
+
+        Assert.Same(again, shapes.Find(7, [1, 2])!.With([], 1));
+        Assert.Null(shapes.Find(7, [1, 2])!.With([], 2));
+
+        // A program replaced since: none of the older ones stands.
+        var later = Variant(5, epoch: 2);
+        shapes.Store(7, later);
+        Assert.Same(later, shapes.Find(7, [1, 2]));
+        Assert.Null(later.Next);
     }
 }

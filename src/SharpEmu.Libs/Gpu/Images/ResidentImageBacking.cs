@@ -58,10 +58,37 @@ public static class ResidentImageBacking
             return false;
         }
 
+        // The kernel holds its lock over the look and the copy; here the guest process can release a page between the two
+        // (a texture it streams out while a table still names it). A copy that fails is looked at again: the page is a gap
+        // by then and reads as zero. A page that stays mapped and cannot be read is an error, so the looks that find no fewer
+        // mapped bytes than the one before end. The failure of the last one is reported as any other read's.
+        var before = long.MaxValue;
+        for (var fruitless = 0; fruitless < MirroredLooks;)
+        {
+            if (TryCopyMappedPages(backing, address, destination, mayMiss: fruitless < MirroredLooks - 1, out var mapped))
+            {
+                Interlocked.Increment(ref _mirroredPrtReads);
+                return true;
+            }
+
+            Interlocked.Increment(ref _mirroredPrtRescans);
+            fruitless += mapped < before ? 0 : 1;
+            before = mapped;
+        }
+
+        return false;
+    }
+
+    private const int MirroredLooks = 16;
+
+    private static bool TryCopyMappedPages(
+        IGuestBackedSpace backing, ulong address, Span<byte> destination, bool mayMiss, out long mapped)
+    {
+        mapped = 0;
         // The kernel's own split of the work (#1264): only the gaps are cleared, and a large read is copied in parallel.
         var pieces = new List<KernelMemoryCompatExports.SparseReadPiece>();
         var filled = 0;
-        var end = address + size;
+        var end = address + (ulong)destination.Length;
         for (var chunk = address; chunk < end;)
         {
             var begin = chunk;
@@ -72,6 +99,7 @@ public static class ResidentImageBacking
 
             if (chunk > begin)
             {
+                mapped += (long)(chunk - begin);
                 KernelMemoryCompatExports.AddSparsePieces(pieces, (int)(begin - address), (int)(chunk - begin), ref filled);
             }
 
@@ -82,13 +110,7 @@ public static class ResidentImageBacking
         }
 
         KernelMemoryCompatExports.AddSparsePieces(pieces, destination.Length, 0, ref filled);
-        if (!KernelMemoryCompatExports.TryRunSparsePieces(backing, address, destination, pieces))
-        {
-            return false;
-        }
-
-        Interlocked.Increment(ref _mirroredPrtReads);
-        return true;
+        return KernelMemoryCompatExports.TryRunSparsePieces(backing, address, destination, pieces, mayMiss);
     }
 
     private static ulong NextProbe(ulong address, ulong end) =>
@@ -131,6 +153,11 @@ public static class ResidentImageBacking
 
     /// <summary>Image reads answered from the mirrored PRT/AMM ranges (the split's GPU process).</summary>
     public static long MirroredPrtReads => Interlocked.Read(ref _mirroredPrtReads);
+
+    private static long _mirroredPrtRescans;
+
+    /// <summary>Copies of such a read that failed, because a page it had seen mapped was released before them.</summary>
+    public static long MirroredPrtRescans => Interlocked.Read(ref _mirroredPrtRescans);
 
     // Copies the backed prefix page by page and zero-fills the unmapped tail. A backed page
     // after a hole is not a mip chain, so it is rejected unless allowHoles.

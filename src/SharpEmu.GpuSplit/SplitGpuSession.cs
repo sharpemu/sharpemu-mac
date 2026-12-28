@@ -483,7 +483,9 @@ public sealed class SplitGpuSession : IDisposable
             return false;
         }
 
+        var traced = SharpEmu.HLE.Diagnostics.FrameTrace.Begin();
         var result = _channel.SyncCalls.Call((uint)opcode, request, response, out length, out var status, timeoutNanoseconds);
+        SharpEmu.HLE.Diagnostics.FrameTrace.Span(SharpEmu.HLE.Diagnostics.FrameTraceKind.Call, traced, (ulong)opcode);
         if (result == SyncCallStatus.Completed && status == GpuSplitStatus.Ok)
         {
             return true;
@@ -533,6 +535,9 @@ public sealed class SplitGpuSession : IDisposable
 
     // ---- B → A: the ring ----
 
+    // Records taken from the GPU process, numbered as its writer numbers them (SplitWriter.Written).
+    private ulong _received;
+
     private void DrainInbound()
     {
         var inbound = _channel.Inbound;
@@ -559,8 +564,10 @@ public sealed class SplitGpuSession : IDisposable
             {
                 while (inbound.TryRead(out var type, out var payload))
                 {
+                    var traced = SharpEmu.HLE.Diagnostics.FrameTrace.Begin();
                     Take((GpuRemoteMessage)type, payload);
                     inbound.Advance();
+                    SharpEmu.HLE.Diagnostics.FrameTrace.Span(SharpEmu.HLE.Diagnostics.FrameTraceKind.Receive, traced, ++_received, sub: (byte)type);
                 }
             }
             catch (InvalidDataException exception)
@@ -808,6 +815,14 @@ public sealed class SplitGpuSession : IDisposable
 
     // Request and response share the slot: every request is read whole before the answer is written.
     internal int HandleReverseCall(uint opcode, ReadOnlySpan<byte> request, Span<byte> response, out int status)
+    {
+        var traced = SharpEmu.HLE.Diagnostics.FrameTrace.Begin();
+        var length = AnswerReverseCall(opcode, request, response, out status);
+        SharpEmu.HLE.Diagnostics.FrameTrace.Span(SharpEmu.HLE.Diagnostics.FrameTraceKind.Serve, traced, opcode);
+        return length;
+    }
+
+    private int AnswerReverseCall(uint opcode, ReadOnlySpan<byte> request, Span<byte> response, out int status)
     {
         status = GpuSplitStatus.Ok;
         try

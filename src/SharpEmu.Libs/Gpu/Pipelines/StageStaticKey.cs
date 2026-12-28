@@ -61,7 +61,21 @@ public static class StageStaticKey
 
         key.Add((uint)info.StartInstanceUserData);
         key.Add((uint)info.BaseVertexUserData);
-        foreach (var attribute in info.Attributes)
+        AddAttributes(info.Attributes, key);
+
+        // The GS vertex offsets of an NGG export draw scale with the ESGS ring item size (any other primitive shader
+        // carries the default 4, ShaderPipelineCache.PrimitiveShaderStageInfo); the keys of programs at 4 are unchanged.
+        if (primitiveShader is { ExportRingItemSize: not 4u } ringNgg)
+        {
+            key.Add(ringNgg.ExportRingItemSize);
+        }
+    }
+
+    // What of the vertex attributes a vertex program is built from. All else a draw's vertex tables hold (the addresses,
+    // the record counts, how the attributes share buffers) is bound at the draw.
+    public static void AddAttributes(ReadOnlySpan<VertexAttributeResource> attributes, List<uint> key)
+    {
+        foreach (var attribute in attributes)
         {
             var descriptor = attribute.Descriptor;
             key.Add((uint)attribute.RegisterStart);
@@ -77,13 +91,6 @@ public static class StageStaticKey
             key.Add(descriptor.Format);
             key.Add(descriptor.OutOfBounds);
             key.Add(Bit(descriptor.AddThreadId));
-        }
-
-        // The GS vertex offsets of an NGG export draw scale with the ESGS ring item size (any other primitive shader
-        // carries the default 4, ShaderPipelineCache.PrimitiveShaderStageInfo); the keys of programs at 4 are unchanged.
-        if (primitiveShader is { ExportRingItemSize: not 4u } ringNgg)
-        {
-            key.Add(ringNgg.ExportRingItemSize);
         }
     }
 

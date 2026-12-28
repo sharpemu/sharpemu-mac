@@ -529,6 +529,11 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         Monitor.Enter(_resolveGate);
         var waited = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+        if (FrameTrace.On)
+        {
+            FrameTrace.Wait(FrameTraceWait.ResolveLock, started, d: (uint)reason);
+        }
+
         _sharedWaitTicks.Add(waited);
         _sharedWaitTicksBy[(int)reason].Add(waited);
     }
@@ -570,6 +575,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
             Monitor.Enter(shard.Gate);
             _shardWaitTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - started);
+            if (FrameTrace.On)
+            {
+                FrameTrace.Wait(FrameTraceWait.ShardLock, started);
+            }
         }
 
         t_shardedDepth++;
@@ -852,21 +861,32 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             {
                 GraphicsResolveMemo.NoteMiss(ResolveMemoMiss.New);
                 sharedReason = SharedReason.DrawNew;
-                // GraphicsResolveMemo.DefaultAdmitSeen: a key's first miss is answered without being kept, from the shape of
-                // its registers when there is one.
-                if (memo.AdmitSeen && !memo.SeenBefore())
+                // GraphicsResolveMemo.DefaultAdmitSeen: a key's first miss is answered without being kept. Any miss is answered
+                // from the shape of its registers when there is one; one to keep is kept from there.
+                if (memo.AdmitSeen)
                 {
-                    GraphicsResolveMemo.NoteNotAdmitted();
-                    cacheable = false;
+                    if (!memo.SeenBefore())
+                    {
+                        GraphicsResolveMemo.NoteNotAdmitted();
+                        cacheable = false;
+                    }
+
                     var shapes = LiveSwitches.ResolveShapes.Value;
-                    if (shapes != 0 && TryTakeResolveShape(memo, banks, flags, out keepShape) is { } shaped)
+                    if (shapes != 0 && TryTakeResolveShape(memo, banks, flags, out keepShape, out var shapeSource) is { } shaped)
                     {
                         GraphicsResolveMemo.NoteKeyMiss(ResolveMemoKeyMiss.UserDataOnly);
                         _graphicsShaped.Increment();
                         t_resolvePath = ResolvePath.DrawShaped;
-                        return shapes == 2 || memo.Mode == ResolveMemoMode.Verify
-                            ? VerifyResolveShape(memo, shaped, banks, targetExportMapping, flags)
+                        var answer = shapes == 2 || memo.Mode == ResolveMemoMode.Verify
+                            ? VerifyResolveShape(memo, shapeSource, shaped, banks, targetExportMapping, flags)
                             : shaped;
+                        // Not what a full resolution answered in its place (verify), nor under another draw's key.
+                        if (cacheable && ReferenceEquals(answer, shaped) && memo.FillSerial == fillSerial)
+                        {
+                            KeepShaped(memo, shapeSource, shaped);
+                        }
+
+                        return answer;
                     }
                 }
 
@@ -895,7 +915,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             {
                 StoreResolveMemo(memo, banks, programs, flags.PixelActive, deviceDataGeneration, contentEpoch, linkedLookups, tablesGeneration);
             }
-            else if (keepShape && memo.FillSerial == fillSerial)
+
+            if (keepShape && memo.FillSerial == fillSerial)
             {
                 StoreResolveShape(memo, programs, flags.PixelActive, deviceDataGeneration, contentEpoch, linkedLookups, tablesGeneration);
             }
@@ -1986,7 +2007,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             // its output budget by dropping params): the params the pixel program reads, null when it is unknown.
             vertexOptions.MeshOutputLocationMask = mesh is null && primitiveShader is not { AmplifiedVerticesOut: > 0 }
                 ? null
-                : pixelSource is null ? 0u : pixelStage.Program?.InputLocationMask;
+                : OutputMask(pixelSource, pixelStage);
             if (!TryPrepareProgram(
                 vertexCompileSource,
                 vertexOptions,

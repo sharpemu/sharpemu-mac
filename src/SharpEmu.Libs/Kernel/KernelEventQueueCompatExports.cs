@@ -1024,7 +1024,10 @@ public static partial class KernelEventQueueCompatExports
             state.HostWaiters++;
             try
             {
-                return HostWaitLocked(state, deadlineTimestamp, capacity, out events, out count);
+                var traced = SharpEmu.HLE.Diagnostics.FrameTrace.Begin();
+                var outcome = HostWaitLocked(state, deadlineTimestamp, capacity, out events, out count);
+                SharpEmu.HLE.Diagnostics.FrameTrace.Wait(SharpEmu.HLE.Diagnostics.FrameTraceWait.EventQueue, traced);
+                return outcome;
             }
             finally
             {
@@ -1141,6 +1144,7 @@ public static partial class KernelEventQueueCompatExports
             knote.Queued = true;
         }
 
+        SharpEmu.HLE.Diagnostics.FrameTrace.Signal(SharpEmu.HLE.Diagnostics.FrameTraceWait.EventQueue);
         Monitor.PulseAll(state.Gate);
     }
 
@@ -1223,6 +1227,7 @@ public static partial class KernelEventQueueCompatExports
         {
             state.Active.AddLast(knote);
             knote.Queued = true;
+            SharpEmu.HLE.Diagnostics.FrameTrace.Signal(SharpEmu.HLE.Diagnostics.FrameTraceWait.EventQueue);
             Monitor.PulseAll(state.Gate);
         }
     }

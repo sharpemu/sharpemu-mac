@@ -1277,6 +1277,13 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             RecordLanding(landing);
         }
 
+        if (SharpEmu.HLE.Diagnostics.FrameTrace.On)
+        {
+            var now = System.Diagnostics.Stopwatch.GetTimestamp();
+            SharpEmu.HLE.Diagnostics.FrameTrace.Record(SharpEmu.HLE.Diagnostics.FrameTraceKind.Label, now, now, write.Destination, write.Value,
+                _submissionSerial, sub: encoded ? (byte)1 : (byte)0);
+        }
+
         if (DsTrace.Gpu && DsTrace.Armed)
         {
             // DSTRACE §4.7 LENC. deferred: 0 copy encoded at the packet, 1 copy deferred to

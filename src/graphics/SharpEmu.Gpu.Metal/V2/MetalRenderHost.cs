@@ -832,6 +832,7 @@ internal sealed partial class MetalRenderHost :
             return _nextSerial;
         }
 
+        var traced = SharpEmu.HLE.Diagnostics.FrameTrace.Begin();
         _flushCauses[(int)why]++;
         _commitCause = why;
         NotePreparationCommit(why);
@@ -898,6 +899,7 @@ internal sealed partial class MetalRenderHost :
             MetalNative.SendVoid(_commandBuffer, SelCommit);
         }
 
+        MetalFrameTrace.Commit(serial, reason, traced == 0 ? string.Empty : LastWorkDescription, traced);
         if (GateHoistProbe)
         {
             AfterGateHoistCommit(serial, cause == PassEndCause.Present);
@@ -1518,6 +1520,7 @@ internal sealed partial class MetalRenderHost :
         _hostWaitEnded = CACurrentMediaTime();
         Interlocked.Increment(ref _gpuWaits);
         Interlocked.Add(ref _gpuWaitTicks, finished - started);
+        MetalFrameTrace.HostWait(serial, committedAt, in profile, reason, _lastReadAddress);
         _waitsByReason[(int)reason]++;
         _waitTicksByReason[(int)reason] += finished - started;
         if (reason == MetalWaitReason.ReadRange && _gpuWrites.LastMatch.Origin == MetalGpuWriteOrigin.Unbounded)
@@ -3683,7 +3686,7 @@ internal sealed partial class MetalRenderHost :
             $"sampled_dcc_clears={_imageCache.TakeSampledDccClears()} " +
             $"dcc_repeats_skipped={_imageCache.TakeDccRepeatsSkipped()} dcc_run_marker_hits={_imageCache.TakeDccRunMarkerHits()} " +
             $"dcc_slices_coalesced={_imageCache.TakeDccSlicesCoalesced()} " +
-            $"dcc_clears_dropped={_imageCache.TakeDccClearsDropped()} dcc_late_skipped={_imageCache.TakeDccLateClearsSkipped()} dcc_block_expansions={_imageCache.TakeDccBlockExpansions()} " +
+            $"dcc_clears_dropped={_imageCache.TakeDccClearsDropped()} dcc_clears_refused={_imageCache.TakeDccClearsRefused()} dcc_late_skipped={_imageCache.TakeDccLateClearsSkipped()} dcc_block_expansions={_imageCache.TakeDccBlockExpansions()} " +
             $"cmask_clears={_imageCache.TakeCmaskClears()} cmask_dropped={_imageCache.TakeCmaskClearsDropped()} " +
             $"cmask_unsettled={_imageCache.TakeCmaskUnsettled()} cmask_waits={_imageCache.TakeCmaskWaits()} " +
             $"depth_clear_loads_ro={_imageCache.TakeReadOnlyDepthClearLoads()} stencil_planes_moved={_imageCache.TakeMovedStencilPlanes()} " +

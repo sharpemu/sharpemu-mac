@@ -8,6 +8,7 @@ using System.Diagnostics;
 using System.Threading;
 using System.Diagnostics.CodeAnalysis;
 using SharpEmu.Libs.Diagnostics;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.DsTrace;
 using SharpEmu.Libs.Threading;
 
@@ -587,10 +588,13 @@ public static class KernelPthreadCompatExports
         {
             // A yield carries no duration, so it naps for the escalating floor-to-ceiling
             // short-sleep schedule (KernelRuntimeCompatExports.NapPolicyMicroseconds).
-            HostTiming.SleepMicroseconds(KernelRuntimeCompatExports.NapPolicyMicroseconds(
+            var nap = KernelRuntimeCompatExports.NapPolicyMicroseconds(
                 now - _yieldStreakStart, 0, KernelRuntimeCompatExports.UsleepNapMicroseconds,
                 KernelRuntimeCompatExports.UsleepNapFloorMicroseconds, KernelRuntimeCompatExports.UsleepNapRampMicroseconds,
-                KernelRuntimeCompatExports._usleepNapAfterTicks, KernelRuntimeCompatExports.UsleepNapLegacy, out _));
+                KernelRuntimeCompatExports._usleepNapAfterTicks, KernelRuntimeCompatExports.UsleepNapLegacy, out _);
+            var traced = FrameTrace.Begin();
+            HostTiming.SleepMicroseconds(nap);
+            FrameTrace.Wait(FrameTraceWait.GuestSleep, traced, (ulong)nap);
             _lastYield = Stopwatch.GetTimestamp();
             return (int)OrbisGen2Result.ORBIS_GEN2_OK;
         }

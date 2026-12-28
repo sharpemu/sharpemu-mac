@@ -50,7 +50,11 @@ internal sealed partial class MetalRenderHost
     internal bool CommandThreadHasWork => _commandThread is { HasWork: true };
 
     /// <summary>Wakes the worker parked for the command thread's items (a relay command, a completion).</summary>
-    internal void WakeWorker() => _workerWake.Set();
+    internal void WakeWorker()
+    {
+        FrameTrace.Signal(FrameTraceWait.WorkerIdle);
+        _workerWake.Set();
+    }
 
     // The worker's share of the stream for one step: the queued items until the budget ends.
     private void RunCommandThreadBatch()

@@ -27,6 +27,8 @@ internal sealed class FakeCompiledShader(ShaderCompileRequest request, byte[]? s
     public byte[] Payload => Spirv;
 
     public string PayloadFileExtension => "fake";
+
+    public uint? InputLocationMask { get; init; }
 }
 
 // Counts modules and pipelines; every guest read comes straight from the fake memory.
@@ -163,9 +165,20 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
     // A range the test names here stands for bytes the GPU still owns.
     public (ulong Address, ulong Size) GpuOwned { get; set; }
 
-    public bool TryReadResidentGuestBytes(ulong address, Span<byte> destination, bool clean) =>
-        (ResidentReadsEnabled || ResidentReads && !CpuWriteNeedsGpuData(address, (ulong)destination.Length)) &&
-        memory.TryRead(address, destination);
+    public bool TryReadResidentGuestBytes(ulong address, Span<byte> destination, bool clean)
+    {
+        if (!(ResidentReadsEnabled || ResidentReads && !CpuWriteNeedsGpuData(address, (ulong)destination.Length)) ||
+            !memory.TryRead(address, destination))
+        {
+            return false;
+        }
+
+        ResidentRead?.Invoke(address);
+        return true;
+    }
+
+    // Told of each resident read answered, before its caller goes on: what the test stores here lands behind the read.
+    public Action<ulong>? ResidentRead { get; set; }
 
     // A pending known write the test names here; a read it covers whole is served from it.
     public (ulong Address, uint[] Words) Shadow { get; set; }
@@ -308,6 +321,9 @@ internal sealed class FakeShaderCompiler(Func<ShaderCompileRequest, byte[]>? com
 
     public string? Rejection { get; set; }
 
+    // The params a compiled pixel program is said to read (IGuestCompiledShader.InputLocationMask).
+    public Func<ShaderCompileRequest, uint?>? InputLocations { get; set; }
+
     public List<FakeCompiledShader> Shaders { get; } = new();
 
     public int Compilations { get; private set; }
@@ -328,7 +344,7 @@ internal sealed class FakeShaderCompiler(Func<ShaderCompileRequest, byte[]>? com
             error = rejection;
             return false;
         }
-        var compiled = new FakeCompiledShader(request, compile?.Invoke(request));
+        var compiled = new FakeCompiledShader(request, compile?.Invoke(request)) { InputLocationMask = InputLocations?.Invoke(request) };
         Shaders.Add(compiled);
         shader = compiled;
         error = string.Empty;

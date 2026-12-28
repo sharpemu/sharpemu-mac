@@ -767,6 +767,25 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             Assert.Equal((r, g, b, a), (value.Float32_0, value.Float32_1, value.Float32_2, value.Float32_3));
     }
 
+    [Theory]
+    [InlineData((byte)0xc0, true, 0xFFFFFFFFu)]
+    [InlineData((byte)0x00, true, 0u)]
+    [InlineData((byte)0xc0, false, 0u)]
+    public void DccClear_AnIntegerSurfaceTakesTheLargestValueForOne(byte code, bool fixedSupported, uint expected)
+    {
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
+        var decode = PresenterUnderTest.PresenterType.GetMethod("TryDecodeDccClearFor", flags) ??
+            PresenterUnderTest.PresenterType.DeclaringType!.GetNestedTypes(BindingFlags.NonPublic)
+                .Select(type => type.GetMethod("TryDecodeDccClearFor", flags)).First(method => method is not null)!;
+        var arguments = new object?[]
+        {
+            GpuFormat.R32Uint, default(MetadataDescription), code, false, fixedSupported, default(ClearColorValue), default(ClearColorValue),
+        };
+        Assert.Equal(code == 0 || fixedSupported, (bool)decode.Invoke(null, arguments)!);
+        if (code == 0 || fixedSupported)
+            Assert.Equal(expected, ((ClearColorValue)arguments[6]!).Uint32_0);
+    }
+
     private static byte[] CreateStencilIncrementShader(uint imageBinding)
     {
         var module = new SpirvModuleBuilder();

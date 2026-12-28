@@ -747,6 +747,7 @@ internal static partial class MetalV2Presenter
         displayRefreshRate <= 0 ? 8 : Math.Clamp(500 / displayRefreshRate, 1, 8);
 
     private static long _delayedPresentSequence = -1;
+    private static long _tracedPresentSequence = -1;
 
     private static void PresentFrame()
     {
@@ -808,6 +809,13 @@ internal static partial class MetalV2Presenter
                         _encodingTexture = presented;
                     }
                 }
+            }
+
+            if (SharpEmu.HLE.Diagnostics.FrameTrace.On && presented != 0 && presentedSequence != _tracedPresentSequence)
+            {
+                _tracedPresentSequence = presentedSequence;
+                var now = System.Diagnostics.Stopwatch.GetTimestamp();
+                SharpEmu.HLE.Diagnostics.FrameTrace.Record(SharpEmu.HLE.Diagnostics.FrameTraceKind.Shown, now, now, (ulong)presentedSequence);
             }
 
             if (SharpEmu.HLE.Diagnostics.DiagDelay.Present && presented != 0 && presentedSequence != _delayedPresentSequence)

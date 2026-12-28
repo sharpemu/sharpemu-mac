@@ -14,6 +14,7 @@ public static class GuestReadContext
     [ThreadStatic] private static string? t_reader;
     [ThreadStatic] private static bool t_nullBase;
     [ThreadStatic] private static bool t_lineFill;
+    [ThreadStatic] private static bool t_released;
     [ThreadStatic] private static ulong t_shaderHash;
     [ThreadStatic] private static string? t_shaderStage;
     [ThreadStatic] private static string? t_keptStage;
@@ -39,6 +40,12 @@ public static class GuestReadContext
 
     /// <summary>True while the read in progress fills a word line around the word asked for (it may cover more).</summary>
     public static bool LineFill => t_lineFill;
+
+    /// <summary>
+    /// True while the read in progress is of pages seen mapped just before, which the guest may release meanwhile: the
+    /// reader looks at them again. Its miss is not a failed read.
+    /// </summary>
+    public static bool Released => t_released;
 
     public static ulong ShaderHash
     {
@@ -94,6 +101,13 @@ public static class GuestReadContext
     {
         var scope = new Scope(Field.LineFill, null, t_lineFill);
         t_lineFill = true;
+        return scope;
+    }
+
+    public static Scope EnterReleased()
+    {
+        var scope = new Scope(Field.Released, null, t_released);
+        t_released = true;
         return scope;
     }
 
@@ -176,7 +190,7 @@ public static class GuestReadContext
     public static void Reset()
     {
         t_reader = null;
-        t_nullBase = t_lineFill = false;
+        t_nullBase = t_lineFill = t_released = false;
         t_shaderHash = 0;
         t_shaderStage = null;
         t_keptStage = null;
@@ -193,6 +207,7 @@ public static class GuestReadContext
         Reader,
         NullBase,
         LineFill,
+        Released,
         Shader,
         KeptStage,
     }
@@ -225,6 +240,9 @@ public static class GuestReadContext
                     break;
                 case Field.LineFill:
                     t_lineFill = _flag;
+                    break;
+                case Field.Released:
+                    t_released = _flag;
                     break;
                 case Field.Shader:
                     t_shaderHash = _hash;

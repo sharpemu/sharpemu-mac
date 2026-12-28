@@ -434,8 +434,10 @@ public sealed class VertexInputInfo
     public Pipelines.TessellationPipelineStages? Tessellation { get; init; }
     public const int MaxBuffers = 32;
 
-    public VertexInputBuffer[] Buffers { get; init; } = [];
-    public VertexAttributeResource[] Attributes { get; init; } = [];
+    public VertexInputBuffer[] Buffers { get => _buffers; init => _buffers = value; }
+    public VertexAttributeResource[] Attributes { get => _attributes; init => _attributes = value; }
+    private VertexInputBuffer[] _buffers = [];
+    private VertexAttributeResource[] _attributes = [];
     public bool FetchEmbedded { get; init; }
     public int FetchAttributeRegister { get; init; }
     public int FetchBufferRegister { get; init; }
@@ -460,6 +462,15 @@ public sealed class VertexInputInfo
     {
         var copy = (VertexInputInfo)MemberwiseClone();
         copy.Stage = stage;
+        return copy;
+    }
+
+    // The same stage inputs over what another draw's vertex tables hold.
+    internal VertexInputInfo CopyWithTables(VertexAttributeResource[] attributes, VertexInputBuffer[] buffers, in ShaderStageResources stage)
+    {
+        var copy = CopyWithStage(stage);
+        copy._attributes = attributes;
+        copy._buffers = buffers;
         return copy;
     }
 }

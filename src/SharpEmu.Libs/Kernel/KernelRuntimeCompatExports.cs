@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.DsTrace;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Fiber;
@@ -291,6 +292,8 @@ public static partial class KernelRuntimeCompatExports
             }
         }
 
+        var traced = FrameTrace.Begin();
+
         // The sleep lasts in guest time: one the guest clock hold overlaps continues until that much guest time has passed.
         var sleepStart = GuestClockHold.GuestStopwatchTicks();
         var sleepGeneration = GuestClockHold.Generation;
@@ -308,6 +311,7 @@ public static partial class KernelRuntimeCompatExports
             }
 
             GuestClockHold.FinishSleep(HostCompileStall.Shared, requested, sleepStart, sleepGeneration, StopwatchTicks(micros));
+            FrameTrace.Wait(FrameTraceWait.GuestSleep, traced, micros);
             ctx[CpuRegister.Rax] = 0;
             if (dsUsleep)
             {
@@ -334,6 +338,7 @@ public static partial class KernelRuntimeCompatExports
 
         // The compile stall's hold of a long sleep, then the guest clock hold's: the later of the two, never their sum.
         GuestClockHold.FinishSleep(HostCompileStall.Shared, requested, sleepStart, sleepGeneration, sleepDuration);
+        FrameTrace.Wait(FrameTraceWait.GuestSleep, traced, micros);
         ctx[CpuRegister.Rax] = 0;
         if (dsUsleep)
         {
@@ -2812,6 +2817,7 @@ public static partial class KernelRuntimeCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_OK;
         }
 
+        var traced = FrameTrace.Begin();
         var totalTicks = tvSec * TimeSpan.TicksPerSecond + Math.Max(tvNsec / 100L, 1L);
         var sleepStart = GuestClockHold.GuestStopwatchTicks();
         var sleepGeneration = GuestClockHold.Generation;
@@ -2835,6 +2841,7 @@ public static partial class KernelRuntimeCompatExports
             GuestClockHold.FinishSleep(HostCompileStall.Shared, requested, sleepStart, sleepGeneration, duration);
         else
             HostCompileStall.Shared.HoldLongSleep(requested);
+        FrameTrace.Wait(FrameTraceWait.GuestSleep, traced, (ulong)totalTicks / TimeSpan.TicksPerMicrosecond);
 
         WriteRemainingTime(ctx, remainAddress, 0, 0);
         ctx[CpuRegister.Rax] = 0;
