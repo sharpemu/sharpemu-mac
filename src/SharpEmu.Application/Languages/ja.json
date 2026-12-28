@@ -350,6 +350,8 @@
   "Options.Console.Model.Desc": "PS5 はすべてのゲームを通常のコンソールと同じように実行します。PS5 Pro は PS5 Pro として報告するため、対応ゲームは PSSR などの Pro 機能を有効にします。次回のゲーム起動から適用されます。",
   "Options.Console.Model.Ps5": "PS5",
   "Options.Console.Model.Ps5Pro": "PS5 Pro",
+  "Options.Pssr.Interpolation.Label": "フレーム補間",
+  "Options.Pssr.Interpolation.Desc": "MetalFX がゲームの2フレームごとの間に生成フレームを1枚表示します。動きは滑らかに見えますが、本来のフレームは半フレーム遅れて表示されます。ゲームがアップスケールされている間、ゲームより速く更新されるディスプレイでのみ動作します。次回のゲーム起動から適用されます。",
   "Options.Pssr.Quality.Label": "品質（PS5モード）",
   "Options.Pssr.Quality.Desc": "「品質」は画面解像度の3分の2で描画し、グラフィックカードの負荷を抑えます。DLAAはフル解像度で描画し、最も高画質です。次回のゲーム起動から適用されます。",
   "Options.Pssr.Quality.Desc.Mac": "「品質」は画面解像度の3分の2で描画し、グラフィックカードの負荷を抑えます。「フル解像度」はMetalFXを輪郭を滑らかにするためだけに使い、最も高画質です。次回のゲーム起動から適用されます。",

@@ -239,6 +239,8 @@
   "Options.Console.Model.Desc": "PS5 runs every game as on a standard console. PS5 Pro reports a PS5 Pro, so games that support it turn on their Pro features, such as PSSR. Applies from the next game launch.",
   "Options.Console.Model.Ps5": "PS5",
   "Options.Console.Model.Ps5Pro": "PS5 Pro",
+  "Options.Pssr.Interpolation.Label": "Frame interpolation",
+  "Options.Pssr.Interpolation.Desc": "MetalFX shows a generated frame between every two frames of the game. Motion looks smoother, but each real frame appears half a frame later. Works only while the game is being upscaled, on a display that refreshes faster than the game runs. Applies from the next game launch.",
   "Options.Pssr.Quality.Label": "Quality (PS5 mode)",
   "Options.Pssr.Quality.Desc": "Quality renders at two thirds of your display's resolution and is lighter on the graphics card. DLAA renders at the full resolution and looks best. Applies from the next game launch.",
   "Options.Pssr.Quality.Desc.Mac": "Quality renders at two thirds of your display's resolution and is lighter on the graphics card. Full resolution uses MetalFX only to smooth edges and looks best. Applies from the next game launch.",

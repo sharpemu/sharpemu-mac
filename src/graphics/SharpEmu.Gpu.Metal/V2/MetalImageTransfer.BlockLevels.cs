@@ -176,7 +176,7 @@ internal sealed partial class MetalImageTransfer
         IMetalSubmissionContext context, ReadOnlySpan<MetalBlockLevelCopy> copies, in ImageDescription blocks,
         nint target, uint targetFirstLevel)
     {
-        if (_disposed || context.CommandBuffer == 0 || target == 0)
+        if (_disposed || context.CommandBuffer.IsNull || target == 0)
         {
             return false;
         }
@@ -224,10 +224,10 @@ internal sealed partial class MetalImageTransfer
                 };
                 for (uint layer = 0; layer < levels.Layers; layer++)
                 {
-                    MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+                    blit.CopyTextureToBuffer(
                         copies[index].Source, layer, level - levels.Level, default, sourceSize,
                         staging[index].Buffer, (nuint)offset, (nuint)rowBytes, (nuint)sliceBytes, (nuint)MtlBlitOption.None);
-                    MetalNative.SendCopyBufferToTextureOptions(blit, SelCopyBufferToTexture,
+                    blit.CopyBufferToTexture(
                         staging[index].Buffer, (nuint)offset, (nuint)rowBytes, (nuint)sliceBytes,
                         targetSize, target, levels.Layer + layer, level - targetFirstLevel, default, (nuint)MtlBlitOption.None);
                     offset += sliceBytes;

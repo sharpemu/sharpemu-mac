@@ -1906,6 +1906,13 @@ SPDX-License-Identifier: GPL-2.0-or-later
                                  Foreground="{DynamicResource WarningBrush}"
                                  IsVisible="False"
                                  TextWrapping="Wrap" />
+                      <local:SettingRow x:Name="FrameInterpolationRow"
+                                        Classes="optionRow"
+                                        Label="{Binding [Options.Pssr.Interpolation.Label], Source={x:Static local:Localization.Instance}}"
+                                        Description="{Binding [Options.Pssr.Interpolation.Desc], Source={x:Static local:Localization.Instance}}">
+                        <ToggleSwitch x:Name="FrameInterpolationToggle"
+                                      Classes="optionToggle" />
+                      </local:SettingRow>
                     </StackPanel>
                   </Border>
 

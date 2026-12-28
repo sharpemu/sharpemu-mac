@@ -52,7 +52,7 @@ internal sealed partial class MetalRenderHost
 
         // Bytes the command buffer being recorded already wrote there (a dispatch, an image writeback) would not be
         // seen through the view.
-        if (_commandBuffer != 0 && _gpuWrites.MayCover(address, size) && PendingSerialHinted(address, size) >= _submissionSerial)
+        if (!_commandBuffer.IsNull && _gpuWrites.MayCover(address, size) && PendingSerialHinted(address, size) >= _submissionSerial)
         {
             return false;
         }

@@ -439,6 +439,9 @@ internal sealed partial class MetalCachedImage : IDisposable
 
     public MetalImageUses Uses;
 
+    /// <summary>How the presenter reads the image, from its last flip; null for one that was never flipped.</summary>
+    public ImageViewDescription? FlipView;
+
     /// <summary>
     /// The image's bytes are recorded as GPU-written (MetalImageCache.Lossy.cs); set the
     /// first time it takes GPU ownership, so later writes skip the record.

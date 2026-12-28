@@ -71,7 +71,7 @@ internal sealed partial class MetalRenderHost
     private void LeaveSubmission(int queueId, ulong submissionId)
     {
         CheckCommandBlocks();
-        var serial = _commandBuffer != 0 ? _submissionSerial : _previousSerial;
+        var serial = !_commandBuffer.IsNull ? _submissionSerial : _previousSerial;
         if (queueId == GraphicsQueue && _commandBlocks.Leave(queueId, submissionId, serial))
         {
             _gpuWrites.ForgetApart();

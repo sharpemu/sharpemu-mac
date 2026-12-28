@@ -9,11 +9,6 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// <summary>What the Metal host adds to the frame trace (<see cref="FrameTrace"/>). Every call tests for a running capture itself.</summary>
 internal static class MetalFrameTrace
 {
-    private static readonly nint SelGpuStartTime = MetalNative.Selector("GPUStartTime");
-    private static readonly nint SelGpuEndTime = MetalNative.Selector("GPUEndTime");
-    private static readonly nint SelKernelStartTime = MetalNative.Selector("kernelStartTime");
-    private static readonly nint SelKernelEndTime = MetalNative.Selector("kernelEndTime");
-
     /// <summary>
     /// A time of a command buffer (seconds since boot without sleep, as CACurrentMediaTime and mach_absolute_time) in Stopwatch
     /// ticks, which on macOS count the same clock in nanoseconds, under Rosetta too.
@@ -33,7 +28,7 @@ internal static class MetalFrameTrace
     /// The end of a completion handler that began at <paramref name="started"/> (0: not traced). A finished buffer's times are final
     /// here, so no submission is missed; the host's own sampling (SampleSubmission) can come before they are.
     /// </summary>
-    public static void Handler(nint commandBuffer, ulong serial, long started)
+    public static void Handler(MetalCommandBuffer commandBuffer, ulong serial, long started)
     {
         if (started == 0)
         {
@@ -41,14 +36,12 @@ internal static class MetalFrameTrace
         }
 
         FrameTrace.Span(FrameTraceKind.Handler, started, serial);
-        Times(FrameTraceKind.Kernel, commandBuffer, serial, SelKernelStartTime, SelKernelEndTime);
-        Times(FrameTraceKind.Gpu, commandBuffer, serial, SelGpuStartTime, SelGpuEndTime);
+        Times(FrameTraceKind.Kernel, serial, commandBuffer.KernelStartTime(), commandBuffer.KernelEndTime());
+        Times(FrameTraceKind.Gpu, serial, commandBuffer.GpuStartTime(), commandBuffer.GpuEndTime());
     }
 
-    private static void Times(FrameTraceKind kind, nint commandBuffer, ulong serial, nint start, nint end)
+    private static void Times(FrameTraceKind kind, ulong serial, double from, double to)
     {
-        var from = MetalNative.SendDouble(commandBuffer, start);
-        var to = MetalNative.SendDouble(commandBuffer, end);
         // A failed buffer has none.
         if (from > 0 && to >= from)
         {

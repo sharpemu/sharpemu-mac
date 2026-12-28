@@ -20,7 +20,7 @@ internal interface IMetalSubmissionContext
 {
     nint Device { get; }
 
-    nint CommandBuffer { get; }
+    MetalCommandBuffer CommandBuffer { get; }
 
     // The serial the shared event reaches when CommandBuffer completes.
     ulong SubmissionSerial { get; }
@@ -48,11 +48,11 @@ internal interface IMetalSubmissionContext
     // write, a staged store - touches guest bytes [guestAddress, guestAddress + size); the
     // dispatches are fenced from the encoder's own by memory barriers. The caller records
     // its dispatches and then calls EndSharedCompute, never endEncoding.
-    nint TryShareComputeEncoder(ulong guestAddress, ulong size)
+    MetalEncoder TryShareComputeEncoder(ulong guestAddress, ulong size)
     {
         _ = guestAddress;
         _ = size;
-        return 0;
+        return default;
     }
 
     // The transfer has recorded its dispatches into the shared compute encoder.
@@ -69,13 +69,13 @@ internal interface IMetalSubmissionContext
     // An encoder of this command buffer starts only once the one before it has finished:
     // called right after the encoder is created, before anything is encoded into it, and
     // EncoderEnding right before it ends (MetalRenderHost.EncoderOrdering).
-    void EncoderStarted(nint encoder, bool render)
+    void EncoderStarted(MetalEncoder encoder, bool render)
     {
         _ = encoder;
         _ = render;
     }
 
-    void EncoderEnding(nint encoder, bool render)
+    void EncoderEnding(MetalEncoder encoder, bool render)
     {
         _ = encoder;
         _ = render;
@@ -86,13 +86,13 @@ internal interface IMetalSubmissionContext
     // commandBuffer through its pass descriptor with GPU timestamps at its start and end, and
     // records it under site (or under the transfer being encoded when site is null). Zero
     // tells the caller to open the plain encoder itself: a context that records no profile.
-    nint OpenProfiledEncoder(nint commandBuffer, MetalProfiledEncoder kind, string? site, bool concurrent)
+    MetalEncoder OpenProfiledEncoder(MetalCommandBuffer commandBuffer, MetalProfiledEncoder kind, string? site, bool concurrent)
     {
         _ = commandBuffer;
         _ = kind;
         _ = site;
         _ = concurrent;
-        return 0;
+        return default;
     }
 }
 

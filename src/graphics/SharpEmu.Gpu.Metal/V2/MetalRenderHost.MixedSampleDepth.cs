@@ -147,7 +147,7 @@ internal sealed partial class MetalRenderHost
     /// than the pass rasterises with - a one-sample proxy, filled from the target here unless
     /// the pass clears every plane it attaches. Called with no encoder open.
     /// </summary>
-    private nint AttachDepthTexture(nint commandBuffer, nint target, uint passSamples, bool clearsDepth, bool clearsStencil,
+    private nint AttachDepthTexture(MetalCommandBuffer commandBuffer, nint target, uint passSamples, bool clearsDepth, bool clearsStencil,
         ref uint level, ref uint slice)
     {
         _mixedDepthTarget = 0;
@@ -244,12 +244,10 @@ internal sealed partial class MetalRenderHost
     // Into the proxy: a pass over the target that only loads it and resolves sample 0 of each
     // pixel's depth and stencil into the proxy. A shader cannot read the target's stencil, which
     // takes a stencil view and so a pixel-format-view usage the guest's depth textures lack.
-    private void EncodeMixedDepthResolve(nint commandBuffer, nint target, nint proxy, bool hasDepth, bool hasStencil,
+    private void EncodeMixedDepthResolve(MetalCommandBuffer commandBuffer, nint target, nint proxy, bool hasDepth, bool hasStencil,
         uint level, uint slice)
     {
-        var descriptor = MetalNative.Send(
-            MetalNative.Send(MetalNative.Class("MTLRenderPassDescriptor"), MetalNative.Selector("alloc")),
-            MetalNative.Selector("init"));
+        var descriptor = _queue.NewRenderPass();
         try
         {
             void Resolve(nint attachment, string filterSelector)
@@ -273,8 +271,8 @@ internal sealed partial class MetalRenderHost
                 Resolve(MetalNative.Send(descriptor, SelStencilAttachment), "setStencilResolveFilter:");
             }
 
-            var encoder = RetainEncoder(MetalNative.Send(commandBuffer, SelRenderEncoder, descriptor));
-            if (encoder == 0)
+            var encoder = RetainEncoder(commandBuffer.RenderEncoder(descriptor));
+            if (encoder.IsNull)
             {
                 throw Fatal("A mixed-sample depth resolve encoder could not be created.");
             }
@@ -313,14 +311,12 @@ internal sealed partial class MetalRenderHost
     }
 
     // Back out of the proxy: every sample of each target pixel takes the proxy's value.
-    private void EncodeMixedDepthCopy(nint commandBuffer, nint source, nint destination, ulong format, uint targetSamples,
+    private void EncodeMixedDepthCopy(MetalCommandBuffer commandBuffer, nint source, nint destination, ulong format, uint targetSamples,
         nuint level, nuint slice)
     {
         var hasDepth = FormatHasDepth(format);
         var hasStencil = FormatHasStencil(format);
-        var descriptor = MetalNative.Send(
-            MetalNative.Send(MetalNative.Class("MTLRenderPassDescriptor"), MetalNative.Selector("alloc")),
-            MetalNative.Selector("init"));
+        var descriptor = _queue.NewRenderPass();
         try
         {
             if (hasDepth)
@@ -343,34 +339,33 @@ internal sealed partial class MetalRenderHost
                 MetalV2Native.SendVoidValue(stencil, SelSetStoreAction, Mtl.StoreActionStore);
             }
 
-            var encoder = RetainEncoder(MetalNative.Send(commandBuffer, SelRenderEncoder, descriptor));
-            if (encoder == 0)
+            var encoder = RetainEncoder(commandBuffer.RenderEncoder(descriptor));
+            if (encoder.IsNull)
             {
                 throw Fatal("A mixed-sample depth copy encoder could not be created.");
             }
 
             WaitForPreviousEncoder(encoder, render: true);
             LabelEncoder(encoder, "mixed-sample depth out");
-            MetalNative.SendVoid(encoder, SelSetRenderPipelineState, MixedDepthPipeline(format, targetSamples));
-            MetalNative.SendVoid(encoder, SelSetDepthStencilState, MixedDepthStencilState());
+            encoder.SetRenderPipelineState(MixedDepthPipeline(format, targetSamples));
+            encoder.SetDepthStencilState(MixedDepthStencilState());
             if (hasStencil)
             {
-                MetalV2Native.SendVoidValue(encoder, MetalNative.Selector("setStencilReferenceValue:"), 0);
+                encoder.SetStencilReference(0);
             }
 
             var setFragmentTexture = MetalNative.Selector("setFragmentTexture:atIndex:");
             if (hasDepth)
             {
-                MetalNative.SendSetAtIndex(encoder, setFragmentTexture, source, 0);
+                encoder.SetTexture(MetalStage.Fragment, source, 0);
             }
 
             if (hasStencil)
             {
-                MetalNative.SendSetAtIndex(encoder, setFragmentTexture, MixedStencilView(source, format), 1);
+                encoder.SetTexture(MetalStage.Fragment, MixedStencilView(source, format), 1);
             }
 
-            MetalNative.SendDrawPrimitives(
-                encoder, MetalNative.Selector("drawPrimitives:vertexStart:vertexCount:"), Mtl.PrimitiveTriangle, 0, 3);
+            encoder.Draw(Mtl.PrimitiveTriangle, 0, 3);
             EndAndReleaseEncoder(encoder, render: true);
         }
         finally

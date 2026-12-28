@@ -63,7 +63,7 @@ internal sealed partial class MetalRenderHost
 
     // Binds the group base of a spilled-LDS program and counts its groups off; true once the whole dispatch is recorded,
     // as it is for any other program.
-    private unsafe bool BindSpillChunk(nint encoder, MetalPipelineEntry entry, uint groupsX, uint groupsY, uint groupsZ,
+    private unsafe bool BindSpillChunk(MetalEncoder encoder, MetalPipelineEntry entry, uint groupsX, uint groupsY, uint groupsZ,
         (uint X, uint Y, uint Z) groupBase)
     {
         if (!entry.SpillsLds)
@@ -79,7 +79,7 @@ internal sealed partial class MetalRenderHost
         }
 
         var words = stackalloc uint[3] { groupBase.X, groupBase.Y, groupBase.Z };
-        MetalNative.SendSetBytes(encoder, SelHullSetBytes, (nint)words, 3 * sizeof(uint), Gen5MslArgumentLayout.GroupBaseBufferIndex);
+        encoder.SetBytes(MetalStage.Compute, (nint)words, 3 * sizeof(uint), Gen5MslArgumentLayout.GroupBaseBufferIndex);
         _ldsSpillGroupsLeft -= groups;
         return _ldsSpillGroupsLeft == 0;
     }

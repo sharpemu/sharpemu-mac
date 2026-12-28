@@ -380,25 +380,22 @@ public sealed unsafe class MetalDeferredRefreshTests(ITestOutputHelper output)
         var texture = host.ImageCache.GetImage(image).Texture;
         var device = MetalNative.Send(texture, MetalNative.Selector("device"));
         var buffer = MetalNative.SendNewBuffer(device, MetalNative.Selector("newBufferWithLength:options:"), 4, 0);
-        var queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+        var queue = MetalQueue.Create(device);
         try
         {
-            var commands = MetalNative.Send(queue, MetalNative.Selector("commandBuffer"));
-            var blit = MetalNative.Send(commands, MetalNative.Selector("blitCommandEncoder"));
-            MetalNative.SendCopyTextureToBuffer(
-                blit, MetalNative.Selector(
-                    "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:" +
-                    "destinationBytesPerRow:destinationBytesPerImage:"),
+            var commands = queue.NewCommandBuffer();
+            var blit = commands.BlitEncoder();
+            blit.CopyTextureToBuffer(
                 texture, layer, 0, default, new MtlSize { Width = 1, Height = 1, Depth = 1 }, buffer, 0, 4, 4);
-            MetalNative.SendVoid(blit, MetalNative.Selector("endEncoding"));
-            MetalNative.SendVoid(commands, MetalNative.Selector("commit"));
-            MetalNative.SendVoid(commands, MetalNative.Selector("waitUntilCompleted"));
+            blit.EndEncoding();
+            commands.Commit();
+            commands.WaitUntilCompleted();
             return new ReadOnlySpan<byte>((void*)MetalNative.Send(buffer, MetalNative.Selector("contents")), 4).ToArray();
         }
         finally
         {
             MetalNative.SendVoid(buffer, MetalNative.Selector("release"));
-            MetalNative.SendVoid(queue, MetalNative.Selector("release"));
+            queue.Release();
         }
     }
 
@@ -540,14 +537,14 @@ public sealed unsafe class MetalDeferredRefreshTests(ITestOutputHelper output)
 
     private sealed class Rig : IDisposable
     {
-        private readonly nint _queue;
+        private readonly MetalQueue _queue;
         private readonly AddressSpace _space = new();
         private readonly PageGuard _pages;
         private readonly Backing _backing = new();
 
         public Rig(nint device)
         {
-            _queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+            _queue = MetalQueue.Create(device);
             _pages = new PageGuard(_space);
             Host = new MetalRenderHost(device, _queue, _backing, _backing, _pages, new MetalGpuWorkerRelay(static () => { }));
         }
@@ -626,7 +623,7 @@ public sealed unsafe class MetalDeferredRefreshTests(ITestOutputHelper output)
             Host.Dispose();
             _pages.Dispose();
             _backing.Dispose();
-            MetalNative.SendVoid(_queue, MetalNative.Selector("release"));
+            _queue.Release();
         }
     }
 

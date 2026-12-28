@@ -477,12 +477,12 @@ public sealed unsafe partial class MetalClearFoldingTests
         using var rig = MemoRig();
         var host = rig.Host;
         host.ReadBindingMemoRanges = false;
-        Assert.NotEqual(0, host.EnsureComputeEncoder());
+        Assert.False(host.EnsureComputeEncoder().IsNull);
         var before = BindTwiceAndHit(host);
         var serial = host.SubmissionSerial;
 
         host.FlushAndWaitForGpu();
-        Assert.NotEqual(0, host.EnsureComputeEncoder());
+        Assert.False(host.EnsureComputeEncoder().IsNull);
         Assert.NotEqual(serial, host.SubmissionSerial);
         AssertMisses(host, () => BindRead(host), before);
         host.FlushAndWaitForGpu();
@@ -514,7 +514,7 @@ public sealed unsafe partial class MetalClearFoldingTests
     {
         var serial = host.SubmissionSerial;
         host.FlushAndWaitForGpu();
-        Assert.NotEqual(0, host.EnsureComputeEncoder());
+        Assert.False(host.EnsureComputeEncoder().IsNull);
         Assert.NotEqual(serial, host.SubmissionSerial);
     }
 
@@ -532,7 +532,7 @@ public sealed unsafe partial class MetalClearFoldingTests
         rig.Host.ReadBindingMemoEnabled = true;
         rig.Host.ReadBindingMemoVerify = true;
         var host = rig.Host;
-        Assert.NotEqual(0, host.EnsureComputeEncoder());
+        Assert.False(host.EnsureComputeEncoder().IsNull);
         var before = BindTwiceAndHit(host);
 
         NewCommandBuffer(host);
@@ -559,7 +559,7 @@ public sealed unsafe partial class MetalClearFoldingTests
         rig.Host.ReadBindingMemoEnabled = true;
         rig.Host.ReadBindingMemoVerify = true;
         var host = rig.Host;
-        Assert.NotEqual(0, host.EnsureComputeEncoder());
+        Assert.False(host.EnsureComputeEncoder().IsNull);
         var before = BindTwiceAndHit(host);
 
         NewCommandBuffer(host);
@@ -589,7 +589,7 @@ public sealed unsafe partial class MetalClearFoldingTests
         rig.Host.ReadBindingMemoEnabled = true;
         rig.Host.ReadBindingMemoVerify = true;
         var host = rig.Host;
-        Assert.NotEqual(0, host.EnsureComputeEncoder());
+        Assert.False(host.EnsureComputeEncoder().IsNull);
         // Off the granule cut, so the cut back has something to do.
         BindRead(host, SecondWindowEnd - 0x100, 0x200);
         var before = BindTwiceAndHit(host);
@@ -598,7 +598,7 @@ public sealed unsafe partial class MetalClearFoldingTests
         for (var submission = 0; submission < (int)MetalGuestMemory.IdleWindowSerials + 160; submission++)
         {
             host.FlushAndWaitForGpu();
-            Assert.NotEqual(0, host.EnsureComputeEncoder());
+            Assert.False(host.EnsureComputeEncoder().IsNull);
         }
 
         Assert.NotEqual(partition, host.GuestMemory.PartitionVersion);

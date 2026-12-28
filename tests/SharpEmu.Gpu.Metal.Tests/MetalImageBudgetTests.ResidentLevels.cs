@@ -459,7 +459,7 @@ public sealed unsafe partial class MetalImageBudgetTests
         var rowBytes = (ulong)blocks * 8;
         var buffer = rig.Harness.Buffer(rowBytes * blocks);
         var blit = rig.Harness.Tiler.BeginBlit(rig.Harness);
-        MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyLevelToBuffer,
+        blit.CopyTextureToBuffer(
             texture, layer, level, default, new MtlSize { Width = texels, Height = texels, Depth = 1 },
             buffer, 0, (nuint)rowBytes, (nuint)(rowBytes * blocks), (nuint)MtlBlitOption.None);
         MetalTiler.EndEncoding(blit);

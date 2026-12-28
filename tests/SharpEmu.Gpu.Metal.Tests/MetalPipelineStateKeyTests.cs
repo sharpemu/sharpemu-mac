@@ -59,9 +59,9 @@ public sealed class MetalPipelineStateKeyTests
 
     private static MetalPipelineStateKey Key(
         GraphicsPipelineDescription description, UInt128? vertex = null, UInt128? pixel = null, bool noPixel = false,
-        bool layered = false, bool rectangleList = false, nuint controlPointIndexType = 0) =>
+        bool layered = false, bool rectangleList = false) =>
         MetalRenderHost.PipelineStateKeyOf(
-            description, vertex ?? Vertex, noPixel ? null : pixel ?? Pixel, layered, rectangleList, controlPointIndexType);
+            description, vertex ?? Vertex, noPixel ? null : pixel ?? Pixel, layered, rectangleList);
 
     [Fact]
     public void StateMetalSetsAtEncodeTimeDoesNotSplitAPipeline()
@@ -150,17 +150,9 @@ public sealed class MetalPipelineStateKeyTests
     }
 
     [Fact]
-    public void ARectangleListIsToldApartByItsControlPointIndexType()
+    public void ARectangleListIsNotTheTriangleListOfItsProgram()
     {
-        var none = Key(Description(), rectangleList: true, controlPointIndexType: 0);
-        var sixteen = Key(Description(), rectangleList: true, controlPointIndexType: 1);
-        var thirtyTwo = Key(Description(), rectangleList: true, controlPointIndexType: 2);
-
-        Assert.NotEqual(none, sixteen);
-        Assert.NotEqual(sixteen, thirtyTwo);
-        Assert.NotEqual(none, Key(Description()));
-        // The index type is only part of a rectangle list's descriptor.
-        Assert.Equal(Key(Description()), Key(Description(), controlPointIndexType: 2));
+        Assert.NotEqual(Key(Description(), rectangleList: true), Key(Description()));
     }
 
     [Fact]

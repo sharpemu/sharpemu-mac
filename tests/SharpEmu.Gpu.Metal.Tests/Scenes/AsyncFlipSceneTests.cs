@@ -703,7 +703,11 @@ public sealed partial class AsyncFlipSceneTests(ITestOutputHelper output) : Scen
             return true;
         }
 
-        public void PublishGuestFrame(nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr)
+        // Per published frame, the one generated in front of it, if any.
+        public List<byte[]?> Generated { get; } = [];
+
+        public void PublishGuestFrame(
+            nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr, nint generated = 0)
         {
             OnPublish?.Invoke();
             if (DelayMilliseconds > 0) Thread.Sleep(DelayMilliseconds);
@@ -722,7 +726,12 @@ public sealed partial class AsyncFlipSceneTests(ITestOutputHelper output) : Scen
                 bytes = ReadTexture(device, texture, width, height);
             }
 
-            lock (_gate) _frames.Add((requestId, bytes));
+            var between = ReadBack && generated != 0 ? ReadTexture(device, generated, width, height) : null;
+            lock (_gate)
+            {
+                _frames.Add((requestId, bytes));
+                Generated.Add(between);
+            }
         }
     }
 
@@ -740,6 +749,9 @@ public sealed partial class AsyncFlipSceneTests(ITestOutputHelper output) : Scen
         private int _completed;
 
         public int CompletedCount => Volatile.Read(ref _completed);
+
+        // Buffer 1, for the tests that register one.
+        public ulong SecondDisplay { get; set; }
 
         public List<(ulong Id, int Thread)> Allocations { get { lock (_gate) return [.. _allocations]; } }
 
@@ -910,8 +922,8 @@ public sealed partial class AsyncFlipSceneTests(ITestOutputHelper output) : Scen
 
         public bool TryGetDisplayBufferInfo(int handle, int bufferIndex, out VideoOutExports.DisplayBufferInfo info)
         {
-            info = new VideoOutExports.DisplayBufferInfo(display, DisplayFormat, 0, Side, Side, Side);
-            return handle == Handle && bufferIndex == 0;
+            info = new VideoOutExports.DisplayBufferInfo(bufferIndex == 1 ? SecondDisplay : display, DisplayFormat, 0, Side, Side, Side);
+            return handle == Handle && (bufferIndex == 0 || (bufferIndex == 1 && SecondDisplay != 0));
         }
 
         public int TryReserveFlipRequest(int handle, int bufferIndex, int flipMode, long flipArg, bool gpuQueued, out ulong requestId) =>
@@ -950,22 +962,18 @@ public sealed partial class AsyncFlipSceneTests(ITestOutputHelper output) : Scen
     private static byte[] ReadTexture(nint device, nint texture, uint width, uint height)
     {
         var bytes = (nuint)(width * height * 4);
-        var queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+        var queue = MetalQueue.Create(device);
         var buffer = MetalNative.SendNewBuffer(device, MetalNative.Selector("newBufferWithLength:options:"), bytes, 0);
         try
         {
-            var commandBuffer = MetalNative.Send(queue, MetalNative.Selector("commandBuffer"));
-            var blit = MetalNative.Send(commandBuffer, MetalNative.Selector("blitCommandEncoder"));
-            MetalNative.SendCopyTextureToBufferOptions(
-                blit,
-                MetalNative.Selector(
-                    "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-                    "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:"),
+            var commandBuffer = queue.NewCommandBuffer();
+            var blit = commandBuffer.BlitEncoder();
+            blit.CopyTextureToBuffer(
                 texture, 0, 0, default, new MtlSize { Width = width, Height = height, Depth = 1 },
                 buffer, 0, width * 4, bytes, 0);
-            MetalNative.SendVoid(blit, MetalNative.Selector("endEncoding"));
-            MetalNative.SendVoid(commandBuffer, MetalNative.Selector("commit"));
-            MetalNative.SendVoid(commandBuffer, MetalNative.Selector("waitUntilCompleted"));
+            blit.EndEncoding();
+            commandBuffer.Commit();
+            commandBuffer.WaitUntilCompleted();
             var result = new byte[bytes];
             Marshal.Copy(MetalNative.Send(buffer, MetalNative.Selector("contents")), result, 0, result.Length);
             return result;
@@ -973,7 +981,7 @@ public sealed partial class AsyncFlipSceneTests(ITestOutputHelper output) : Scen
         finally
         {
             MetalNative.SendVoid(buffer, MetalNative.Selector("release"));
-            MetalNative.SendVoid(queue, MetalNative.Selector("release"));
+            queue.Release();
         }
     }
 }

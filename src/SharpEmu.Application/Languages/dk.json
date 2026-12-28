@@ -350,6 +350,8 @@
   "Options.Console.Model.Desc": "PS5 kører hvert spil som på en standardkonsol. PS5 Pro melder en PS5 Pro, så understøttede spil slår deres Pro-funktioner som PSSR til. Gælder fra næste spilstart.",
   "Options.Console.Model.Ps5": "PS5",
   "Options.Console.Model.Ps5Pro": "PS5 Pro",
+  "Options.Pssr.Interpolation.Label": "Billedinterpolation",
+  "Options.Pssr.Interpolation.Desc": "MetalFX viser et beregnet billede mellem hver to billeder i spillet. Bevægelser ser mere flydende ud, men hvert rigtigt billede vises et halvt billede senere. Virker kun, mens spillet opskaleres, på en skærm, der opdaterer hurtigere, end spillet kører. Gælder fra næste spilstart.",
   "Options.Pssr.Quality.Label": "Kvalitet (PS5-tilstand)",
   "Options.Pssr.Quality.Desc": "Kvalitet gengiver i to tredjedele af skærmens opløsning og belaster grafikkortet mindre. DLAA gengiver i fuld opløsning og ser bedst ud. Gælder fra næste gang, spillet startes.",
   "Options.Pssr.Quality.Desc.Mac": "Kvalitet gengiver i to tredjedele af skærmens opløsning og belaster grafikkortet mindre. Fuld opløsning bruger kun MetalFX til at udglatte kanter og ser bedst ud. Gælder fra næste gang, spillet startes.",

@@ -179,10 +179,10 @@ public sealed unsafe partial class MetalGuestViewTests
         {
             var links = backing.Base + (10 * piece) + 0x8000;
             _ = BindStorage(host, (links, 0x1000, false), (links + 0x2000, 0x100, true));
-            host.NoteCapCaptureDispatch(0x1234, 'B');
+            host.NoteCapCaptureDispatch(new MetalEncoder(0x1234), 'B');
             // The same buffers again: their bytes are written once.
             _ = BindStorage(host, (links, 0x1000, false), (links + 0x2000, 0x100, true));
-            host.NoteCapCaptureDispatch(0x1234, '-');
+            host.NoteCapCaptureDispatch(new MetalEncoder(0x1234), '-');
             host.CopyGuestMemory(backing.Base + (40 * piece), backing.Base + (50 * piece), 4096, allowHost: false);
             host.CapComputeForTest(0x5AFE);
             Assert.False(Directory.Exists(directory));
@@ -215,7 +215,7 @@ public sealed unsafe partial class MetalGuestViewTests
     {
         var gate = MetalNative.Send(Device.Value, MetalNative.Selector("newSharedEvent"));
         var context = ((IMetalImageCacheOwner)host).BeginTransfer(MetalTransferCause.GuestCopy);
-        MetalV2Native.SendEventValue(context.CommandBuffer, MetalNative.Selector("encodeWaitForEvent:value:"), gate, 1);
+        context.CommandBuffer.WaitForEvent(gate, 1);
         host.CopyGuestMemory(target, source, Math.Min(ShmScatteredBacking.Piece, (ulong)size), allowHost: false);
         var serial = host.SubmissionSerial;
         host.FlushCommandBuffer();

@@ -363,11 +363,6 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
     private sealed class StagedProbe : IDisposable
     {
         private const int SlotWords = 256;
-        private static readonly nint SelPipeline = MetalNative.Selector("setComputePipelineState:");
-        private static readonly nint SelSetBuffer = MetalNative.Selector("setBuffer:offset:atIndex:");
-        private static readonly nint SelSetBytes = MetalNative.Selector("setBytes:length:atIndex:");
-        private static readonly nint SelDispatch = MetalNative.Selector("dispatchThreadgroups:threadsPerThreadgroup:");
-        private static readonly nint SelBarrier = MetalNative.Selector("memoryBarrierWithScope:");
         private readonly nint _read;
         private readonly nint _store;
         private readonly nint _output;
@@ -387,26 +382,26 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         {
             var encoder = host.EncodeStagedLabelReads(host.EnsureComputeEncoder());
             var count = StagedWords;
-            MetalV2Native.SendMemoryBarrierScope(encoder, SelBarrier, 1);
-            MetalNative.SendVoid(encoder, SelPipeline, _read);
-            MetalNative.SendSetBuffer(encoder, SelSetBuffer, view.Buffer, (nuint)view.Offset, 0);
-            MetalNative.SendSetBuffer(encoder, SelSetBuffer, _output, (nuint)(slot * SlotWords * 4), 1);
-            MetalNative.SendSetBytes(encoder, SelSetBytes, (nint)(&count), sizeof(uint), 2);
-            MetalNative.SendDispatch(encoder, SelDispatch,
+            encoder.MemoryBarrier(1);
+            encoder.SetComputePipelineState(_read);
+            encoder.SetBuffer(MetalStage.Compute, view.Buffer, (nuint)view.Offset, 0);
+            encoder.SetBuffer(MetalStage.Compute, _output, (nuint)(slot * SlotWords * 4), 1);
+            encoder.SetBytes(MetalStage.Compute, (nint)(&count), sizeof(uint), 2);
+            encoder.DispatchThreadgroups(
                 new MtlSize { Width = 1, Height = 1, Depth = 1 }, new MtlSize { Width = 64, Height = 1, Depth = 1 });
-            MetalV2Native.SendMemoryBarrierScope(encoder, SelBarrier, 1);
+            encoder.MemoryBarrier(1);
         }
 
         public void StoreBehindTheHost(MetalRenderHost host, MetalGuestRange window, uint value)
         {
             var encoder = host.EnsureComputeEncoder();
-            MetalV2Native.SendMemoryBarrierScope(encoder, SelBarrier, 1);
-            MetalNative.SendVoid(encoder, SelPipeline, _store);
-            MetalNative.SendSetBuffer(encoder, SelSetBuffer, window.Buffer, (nuint)window.Offset, 0);
-            MetalNative.SendSetBytes(encoder, SelSetBytes, (nint)(&value), sizeof(uint), 1);
-            MetalNative.SendDispatch(encoder, SelDispatch,
+            encoder.MemoryBarrier(1);
+            encoder.SetComputePipelineState(_store);
+            encoder.SetBuffer(MetalStage.Compute, window.Buffer, (nuint)window.Offset, 0);
+            encoder.SetBytes(MetalStage.Compute, (nint)(&value), sizeof(uint), 1);
+            encoder.DispatchThreadgroups(
                 new MtlSize { Width = 1, Height = 1, Depth = 1 }, new MtlSize { Width = 1, Height = 1, Depth = 1 });
-            MetalV2Native.SendMemoryBarrierScope(encoder, SelBarrier, 1);
+            encoder.MemoryBarrier(1);
         }
 
         public uint Word(int slot, int index) =>

@@ -43,11 +43,6 @@ internal sealed partial class MetalRenderHost
     private static readonly nint SelOcclusionNewBuffer = MetalNative.Selector("newBufferWithLength:options:");
     private static readonly nint SelOcclusionContents = MetalNative.Selector("contents");
     private static readonly nint SelOcclusionVisibility = MetalNative.Selector("setVisibilityResultBuffer:");
-    private static readonly nint SelOcclusionMode = MetalNative.Selector("setVisibilityResultMode:offset:");
-    private static readonly nint SelOcclusionPipeline = MetalNative.Selector("setComputePipelineState:");
-    private static readonly nint SelOcclusionBuffer = MetalNative.Selector("setBuffer:offset:atIndex:");
-    private static readonly nint SelOcclusionBytes = MetalNative.Selector("setBytes:length:atIndex:");
-    private static readonly nint SelOcclusionDispatch = MetalNative.Selector("dispatchThreadgroups:threadsPerThreadgroup:");
 
     private sealed class OcclusionBatch(nint counts, nint results)
     {
@@ -225,7 +220,7 @@ internal sealed partial class MetalRenderHost
         batch.CountedDraw |= enabled;
         var mode = enabled ? 2 : 0;
         if (batch.VisibilityMode == mode && batch.VisibilitySlot == batch.Slot) return;
-        MetalV2Native.SendVisibilityResultMode(_renderEncoder, SelOcclusionMode,
+        _renderEncoder.SetVisibilityResultMode(
             (uint)mode, (nuint)(batch.Slot * sizeof(ulong)));
         batch.VisibilityMode = mode;
         batch.VisibilitySlot = batch.Slot;
@@ -254,8 +249,8 @@ internal sealed partial class MetalRenderHost
 
         var encoder = RetainEncoder(PassProfileEnabled
             ? PassProfileOpenEncoder(EnsureCommandBuffer(), MetalProfiledEncoder.HostCompute, "occlusion-prefix-sum")
-            : MetalNative.Send(EnsureCommandBuffer(), SelComputeEncoder));
-        if (encoder == 0) throw Fatal("Could not encode the occlusion prefix sum.");
+            : EnsureCommandBuffer().ComputeEncoder());
+        if (encoder.IsNull) throw Fatal("Could not encode the occlusion prefix sum.");
         WaitForPreviousEncoder(encoder, render: false);
         EncodeOcclusionReduction(encoder, batch, length);
         EndAndReleaseEncoder(encoder, render: false);
@@ -263,9 +258,9 @@ internal sealed partial class MetalRenderHost
         NoteRecordedWork();
     }
 
-    private unsafe void EncodeOcclusionReduction(nint encoder, OcclusionBatch batch, uint length)
+    private unsafe void EncodeOcclusionReduction(MetalEncoder encoder, OcclusionBatch batch, uint length)
     {
-        MetalNative.SendVoid(encoder, SelOcclusionPipeline, _oqPipeline);
+        encoder.SetComputePipelineState(_oqPipeline);
         // One prefix sum per run of slots, each carried from and into its own queue's count; the encoder is
         // serial, so a later run of the same queue starts from the count the earlier one left.
         var segments = batch.Segments;
@@ -275,11 +270,11 @@ internal sealed partial class MetalRenderHost
             if (first >= length) break;
             var end = index + 1 < segments.Count ? Math.Min((uint)segments[index + 1].FirstSlot, length) : length;
             var count = end - first;
-            MetalNative.SendSetBuffer(encoder, SelOcclusionBuffer, batch.Counts, (nuint)(first * sizeof(ulong)), 0);
-            MetalNative.SendSetBuffer(encoder, SelOcclusionBuffer, batch.Results, (nuint)(first * sizeof(ulong)), 1);
-            MetalNative.SendSetBuffer(encoder, SelOcclusionBuffer, _oqBank, (nuint)(segments[index].Queue * sizeof(ulong)), 2);
-            MetalNative.SendSetBytes(encoder, SelOcclusionBytes, (nint)(&count), sizeof(uint), 3);
-            MetalNative.SendDispatch(encoder, SelOcclusionDispatch,
+            encoder.SetBuffer(MetalStage.Compute, batch.Counts, (nuint)(first * sizeof(ulong)), 0);
+            encoder.SetBuffer(MetalStage.Compute, batch.Results, (nuint)(first * sizeof(ulong)), 1);
+            encoder.SetBuffer(MetalStage.Compute, _oqBank, (nuint)(segments[index].Queue * sizeof(ulong)), 2);
+            encoder.SetBytes(MetalStage.Compute, (nint)(&count), sizeof(uint), 3);
+            encoder.DispatchThreadgroups(
                 new MtlSize { Width = 1, Height = 1, Depth = 1 }, new MtlSize { Width = 1, Height = 1, Depth = 1 });
         }
 
@@ -295,8 +290,8 @@ internal sealed partial class MetalRenderHost
         var encoder = RetainEncoder(PassProfileEnabled
             ? PassProfileOpenEncoder(
                 EnsureCommandBuffer(), MetalProfiledEncoder.HostCompute, $"occlusion-prefix-sums n={_oqPendingReductions.Count}")
-            : MetalNative.Send(EnsureCommandBuffer(), SelComputeEncoder));
-        if (encoder == 0) throw Fatal("Could not encode the occlusion prefix sums.");
+            : EnsureCommandBuffer().ComputeEncoder());
+        if (encoder.IsNull) throw Fatal("Could not encode the occlusion prefix sums.");
         WaitForPreviousEncoder(encoder, render: false);
         foreach (var (batch, length) in _oqPendingReductions) EncodeOcclusionReduction(encoder, batch, length);
         _oqPendingReductions.Clear();

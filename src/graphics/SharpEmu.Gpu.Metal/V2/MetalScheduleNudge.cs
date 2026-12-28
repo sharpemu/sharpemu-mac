@@ -21,11 +21,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// </remarks>
 internal sealed class MetalScheduleNudge : IDisposable
 {
-    private static readonly nint SelWaitUntilScheduled = MetalNative.Selector("waitUntilScheduled");
-    private static readonly nint SelRetain = MetalNative.Selector("retain");
-    private static readonly nint SelRelease = MetalNative.Selector("release");
 
-    private readonly BlockingCollection<nint> _buffers = new(new ConcurrentQueue<nint>());
+    private readonly BlockingCollection<MetalCommandBuffer> _buffers = new(new ConcurrentQueue<MetalCommandBuffer>());
     private readonly SharpEmu.HLE.Host.HostHelperThread _thread;
 
     internal const string ThreadName = "SharpEmu Metal v2 schedule nudge";
@@ -36,9 +33,9 @@ internal sealed class MetalScheduleNudge : IDisposable
     }
 
     /// <summary>Asks the driver to schedule a committed command buffer, without waiting.</summary>
-    public void Nudge(nint commandBuffer)
+    public void Nudge(MetalCommandBuffer commandBuffer)
     {
-        MetalNative.Send(commandBuffer, SelRetain);
+        commandBuffer.Retain();
         try
         {
             if (_buffers.TryAdd(commandBuffer))
@@ -51,7 +48,7 @@ internal sealed class MetalScheduleNudge : IDisposable
             // Disposed: nothing is nudged any more.
         }
 
-        MetalNative.SendVoid(commandBuffer, SelRelease);
+        commandBuffer.Release();
     }
 
     private void Run()
@@ -60,8 +57,8 @@ internal sealed class MetalScheduleNudge : IDisposable
         {
             // The wait autoreleases driver temporaries on a thread that has no pool.
             using var pool = MetalAutoreleasePool.Enter();
-            MetalNative.SendVoid(buffer, SelWaitUntilScheduled);
-            MetalNative.SendVoid(buffer, SelRelease);
+            buffer.WaitUntilScheduled();
+            buffer.Release();
         }
     }
 

@@ -107,22 +107,18 @@ public sealed class MetalFlipCopyTests(ITestOutputHelper output)
     private static byte[] ReadTexture(nint device, nint texture)
     {
         const nuint bytes = Side * Side * 4;
-        var queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+        var queue = MetalQueue.Create(device);
         var buffer = MetalNative.SendNewBuffer(device, MetalNative.Selector("newBufferWithLength:options:"), bytes, 0);
         try
         {
-            var commandBuffer = MetalNative.Send(queue, MetalNative.Selector("commandBuffer"));
-            var blit = MetalNative.Send(commandBuffer, MetalNative.Selector("blitCommandEncoder"));
-            MetalNative.SendCopyTextureToBufferOptions(
-                blit,
-                MetalNative.Selector(
-                    "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-                    "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:"),
+            var commandBuffer = queue.NewCommandBuffer();
+            var blit = commandBuffer.BlitEncoder();
+            blit.CopyTextureToBuffer(
                 texture, 0, 0, default, new MtlSize { Width = Side, Height = Side, Depth = 1 },
                 buffer, 0, Side * 4, bytes, 0);
-            MetalNative.SendVoid(blit, MetalNative.Selector("endEncoding"));
-            MetalNative.SendVoid(commandBuffer, MetalNative.Selector("commit"));
-            MetalNative.SendVoid(commandBuffer, MetalNative.Selector("waitUntilCompleted"));
+            blit.EndEncoding();
+            commandBuffer.Commit();
+            commandBuffer.WaitUntilCompleted();
             var result = new byte[bytes];
             Marshal.Copy(MetalNative.Send(buffer, MetalNative.Selector("contents")), result, 0, result.Length);
             return result;
@@ -130,7 +126,7 @@ public sealed class MetalFlipCopyTests(ITestOutputHelper output)
         finally
         {
             MetalNative.SendVoid(buffer, MetalNative.Selector("release"));
-            MetalNative.SendVoid(queue, MetalNative.Selector("release"));
+            queue.Release();
         }
     }
 

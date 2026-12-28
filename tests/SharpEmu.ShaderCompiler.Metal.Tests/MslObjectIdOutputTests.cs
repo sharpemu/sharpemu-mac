@@ -109,22 +109,39 @@ public sealed class MslObjectIdOutputTests(ITestOutputHelper output)
         }
         """;
 
-    // A guest rectangle is one primitive; the patch that draws it makes two triangles.
+    // A guest rectangle is one primitive, and is drawn as two triangles, which the rasterizer counts: a pixel program
+    // drawn with one halves the count (Gen5MslPrimitiveId.BuildRectanglePixelSource).
     [Fact]
-    public void BothTrianglesOfARectanglePatchCarryTheRectanglesIndex()
+    public void BothTrianglesOfARectangleCarryTheRectanglesIndex()
     {
         if (SkipWithoutDevice()) return;
         const string Rectangles = $$"""
             #include <metal_stdlib>
             using namespace metal;
             struct RectangleVertex { float4 position [[position]]; };
-            [[patch(quad, 3)]] vertex RectangleVertex {{Gen5MslRectangleList.EntryPoint}}(uint id [[patch_id]], float2 uv [[position_in_patch]])
+            vertex RectangleVertex {{Gen5MslRectangleList.EntryPoint}}(uint id [[vertex_id]])
             {
-                return { float4((float(id) + uv.x) / 2.0f - 1.0f, uv.y * 2.0f - 1.0f, 0.0f, 1.0f) };
+                const float2 uv = float2(id % 6u == 1u || id % 6u >= 4u, id % 6u == 2u || id % 6u == 3u || id % 6u == 5u);
+                return { float4((float(id / 6u) + uv.x) / 2.0f - 1.0f, uv.y * 2.0f - 1.0f, 0.0f, 1.0f) };
             }
             """;
-        Assert.True(MetalNative.TryCompileLibrary(Rectangles + PrimitiveIdFragment, out var library, out var error), error);
-        Assert.True(MetalNative.TryRenderRectanglePatches(library, "primitive_id_fs", 0, 4, 0, null, null, 32, 8, out var pixels, out error), error);
+        // In the shape the translator gives a pixel program's parameters.
+        const string Fragment = """
+
+            fragment float4 primitive_id_fs(
+                uint sharpemu_primitive_id [[primitive_id]])
+            {
+                return float4(float(sharpemu_primitive_id), 1.0f, 0.0f, 1.0f);
+            }
+            """;
+        Assert.True(
+            MetalNative.TryCompileLibrary(Rectangles + Gen5MslPrimitiveId.BuildRectanglePixelSource(Fragment), out var library, out var error), error);
+        Assert.True(
+            MetalNative.TryRenderVertices(
+                library, Gen5MslRectangleList.EntryPoint, "primitive_id_fs", 0, 0, 32, 8, 1, null, out var pixels, out error,
+                MetalNative.DrawRectangles(4, 0, null, null)),
+            error);
+        Assert.Throws<InvalidOperationException>(() => Gen5MslPrimitiveId.BuildRectanglePixelSource(Rectangles));
         for (var y = 0; y < 8; y++)
         {
             for (var x = 0; x < 32; x++)

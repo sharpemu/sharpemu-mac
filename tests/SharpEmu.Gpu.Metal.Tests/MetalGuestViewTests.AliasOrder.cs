@@ -477,7 +477,7 @@ public sealed unsafe partial class MetalGuestViewTests
     {
         var gate = MetalNative.Send(Device.Value, MetalNative.Selector("newSharedEvent"));
         var context = ((IMetalImageCacheOwner)host).BeginTransfer(MetalTransferCause.GuestCopy);
-        MetalV2Native.SendEventValue(context.CommandBuffer, MetalNative.Selector("encodeWaitForEvent:value:"), gate, 1);
+        context.CommandBuffer.WaitForEvent(gate, 1);
         return gate;
     }
 
@@ -498,9 +498,9 @@ public sealed unsafe partial class MetalGuestViewTests
     private static void DispatchBump(MetalRenderHost host, nint pipeline, in MetalGuestRange words, int count)
     {
         var encoder = host.EnsureComputeEncoder();
-        MetalNative.SendVoid(encoder, MetalNative.Selector("setComputePipelineState:"), pipeline);
-        MetalNative.SendSetBuffer(encoder, MetalNative.Selector("setBuffer:offset:atIndex:"), words.Buffer, (nuint)words.Offset, 0);
-        MetalNative.SendDispatch(encoder, MetalNative.Selector("dispatchThreads:threadsPerThreadgroup:"),
+        encoder.SetComputePipelineState(pipeline);
+        encoder.SetBuffer(MetalStage.Compute, words.Buffer, (nuint)words.Offset, 0);
+        encoder.DispatchThreads(
             new MtlSize { Width = (nuint)count, Height = 1, Depth = 1 }, new MtlSize { Width = 64, Height = 1, Depth = 1 });
     }
 }

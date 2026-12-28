@@ -760,7 +760,7 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests(ITestOutputHelper ou
             {
                 // Signal exactly this producer on the real GPU before publishing its host work.
                 harness.Begin();
-                MetalV2Native.SendEventValue(harness.CommandBuffer, MetalNative.Selector("encodeSignalEvent:value:"), sharedEvent, serial);
+                harness.CommandBuffer.SignalEvent(sharedEvent, serial);
                 harness.Submit();
                 completions.Publish(serial);
                 Assert.True(running.Wait(TimeSpan.FromSeconds(10)));
@@ -1401,13 +1401,13 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests(ITestOutputHelper ou
 
     private sealed class Rig : IDisposable
     {
-        private readonly nint _queue;
+        private readonly MetalQueue _queue;
         private readonly AddressSpace _space = new();
         private readonly PageGuard _pages;
 
         public Rig(nint device)
         {
-            _queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+            _queue = MetalQueue.Create(device);
             _pages = new PageGuard(_space);
             Host = new MetalRenderHost(device, _queue, Backing, Backing, _pages, new MetalGpuWorkerRelay(static () => { }));
         }
@@ -1422,7 +1422,7 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests(ITestOutputHelper ou
             Host.Dispose();
             _pages.Dispose();
             Backing.Dispose();
-            MetalNative.SendVoid(_queue, MetalNative.Selector("release"));
+            _queue.Release();
         }
     }
 

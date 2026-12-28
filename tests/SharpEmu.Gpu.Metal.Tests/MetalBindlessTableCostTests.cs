@@ -50,7 +50,7 @@ public sealed unsafe class MetalBindlessTableCostTests(ITestOutputHelper output)
         Assert.True(OperatingSystem.IsMacOS());
         var device = MetalNative.MTLCreateSystemDefaultDevice();
         Assert.NotEqual(0, device);
-        var queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+        var queue = MetalQueue.Create(device);
         using var backing = new Backing();
         var pages = new PageGuard(new AddressSpace());
         var host = new MetalRenderHost(device, queue, backing, backing, pages, new MetalGpuWorkerRelay(static () => { }));
@@ -103,12 +103,12 @@ public sealed unsafe class MetalBindlessTableCostTests(ITestOutputHelper output)
                 {
                     bind.Invoke(host, [stage, info, snapshot]);
                     var bound = watch.Elapsed;
-                    var buffer = MetalNative.Send(queue, MetalNative.Selector("commandBuffer"));
-                    var encoder = MetalNative.Send(buffer, MetalNative.Selector("computeCommandEncoder"));
+                    var buffer = queue.NewCommandBuffer();
+                    var encoder = buffer.ComputeEncoder();
                     watch.Restart();
                     declare.Invoke(host, [encoder, false, (nuint)0]);
                     declared = watch.Elapsed;
-                    MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+                    encoder.EndEncoding();
                     return bound;
                 }
             }
@@ -146,7 +146,7 @@ public sealed unsafe class MetalBindlessTableCostTests(ITestOutputHelper output)
             host.ImageCache.StopWatching();
             host.Dispose();
             pages.Dispose();
-            MetalNative.SendVoid(queue, MetalNative.Selector("release"));
+            queue.Release();
         }
     }
 
@@ -293,7 +293,7 @@ public sealed unsafe class MetalBindlessTableCostTests(ITestOutputHelper output)
     // A render host and one compute stage with a single sampled-image bindless table, bound as BindResources would.
     private sealed class Rig : IDisposable
     {
-        private readonly nint _queue;
+        private readonly MetalQueue _queue;
         private readonly Backing _backing = new();
         private readonly PageGuard _pages = new(new AddressSpace());
         private readonly ShaderResourceInfo _info = new();
@@ -305,7 +305,7 @@ public sealed unsafe class MetalBindlessTableCostTests(ITestOutputHelper output)
             Assert.True(OperatingSystem.IsMacOS());
             var device = MetalNative.MTLCreateSystemDefaultDevice();
             Assert.NotEqual(0, device);
-            _queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+            _queue = MetalQueue.Create(device);
             Host = new MetalRenderHost(device, _queue, _backing, _backing, _pages, new MetalGpuWorkerRelay(static () => { }));
             _info.Images.Add(new ImageResource
             {
@@ -373,7 +373,7 @@ public sealed unsafe class MetalBindlessTableCostTests(ITestOutputHelper output)
             Host.Dispose();
             _pages.Dispose();
             _backing.Dispose();
-            MetalNative.SendVoid(_queue, MetalNative.Selector("release"));
+            _queue.Release();
         }
     }
 

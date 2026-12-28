@@ -57,7 +57,7 @@ internal sealed partial class MetalRenderHost
     internal (long Batches, long Copies, long Declined) LabelScatterTotals =>
         (_labelScatterBatches, _labelScatterCopies, _labelScatterDeclined);
 
-    private unsafe bool TryEncodeLabelScatter(nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered = false)
+    private unsafe bool TryEncodeLabelScatter(MetalCommandBuffer commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered = false)
     {
         if (!LabelScatterEnabled || copies.Length < LabelScatterMinCopies)
         {
@@ -73,8 +73,8 @@ internal sealed partial class MetalRenderHost
         EncodeLabelBarrier(commandBuffer, copies, cpuOrdered);
         var encoder = RetainEncoder(PassProfileEnabled
             ? PassProfileOpenEncoder(commandBuffer, MetalProfiledEncoder.HostCompute, $"label-scatter n={copies.Length}")
-            : MetalNative.Send(commandBuffer, SelComputeEncoder));
-        if (encoder == 0)
+            : commandBuffer.ComputeEncoder());
+        if (encoder.IsNull)
         {
             throw Fatal("A Metal compute encoder could not be created for held label copies.");
         }
@@ -167,24 +167,24 @@ internal sealed partial class MetalRenderHost
     }
 
     // The scatter dispatch over a list TryBuildLabelScatter made, into an encoder the caller ordered.
-    private unsafe void EncodeLabelScatterDispatch(nint encoder, in MetalGuestRange list, int sources, int buffers, int count)
+    private unsafe void EncodeLabelScatterDispatch(MetalEncoder encoder, in MetalGuestRange list, int sources, int buffers, int count)
     {
-        MetalNative.SendVoid(encoder, SelOcclusionPipeline, LabelScatterPipeline());
-        MetalNative.SendSetBuffer(encoder, SelOcclusionBuffer, list.Buffer, (nuint)list.Offset, 0);
+        encoder.SetComputePipelineState(LabelScatterPipeline());
+        encoder.SetBuffer(MetalStage.Compute, list.Buffer, (nuint)list.Offset, 0);
         var words = (uint)count;
-        MetalNative.SendSetBytes(encoder, SelOcclusionBytes, (nint)(&words), sizeof(uint), 1);
+        encoder.SetBytes(MetalStage.Compute, (nint)(&words), sizeof(uint), 1);
         fixed (nint* resources = _labelScatterBuffers)
         {
             if (sources != 0)
             {
-                MetalNative.SendUseResources(encoder, SelUseResourcesUsage, resources, (nuint)sources, Mtl.ResourceUsageRead);
+                encoder.UseResources(resources, (nuint)sources, Mtl.ResourceUsageRead);
             }
 
-            MetalNative.SendUseResources(encoder, SelUseResourcesUsage, resources + sources, (nuint)(buffers - sources),
+            encoder.UseResources(resources + sources, (nuint)(buffers - sources),
                 Mtl.ResourceUsageWrite);
         }
 
-        MetalNative.SendDispatch(encoder, SelOcclusionDispatch,
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = (nuint)((count + LabelScatterThreads - 1) / LabelScatterThreads), Height = 1, Depth = 1 },
             new MtlSize { Width = LabelScatterThreads, Height = 1, Depth = 1 });
     }
@@ -269,7 +269,7 @@ internal sealed partial class MetalRenderHost
     private bool TryLandHeldCopiesInComputeEncoder()
     {
         var copies = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_deferredLabelCopies);
-        if (_computeEncoder == 0 || _renderEncoder != 0 || _encodingDeferredLabels || !MayFoldHeldCopies(copies))
+        if (_computeEncoder.IsNull || !_renderEncoder.IsNull || _encodingDeferredLabels || !MayFoldHeldCopies(copies))
         {
             return false;
         }
@@ -291,9 +291,9 @@ internal sealed partial class MetalRenderHost
 
         var encoder = _computeEncoder;
         NoteRecordedWork();
-        MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
+        encoder.MemoryBarrier(Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
         EncodeLabelScatterDispatch(encoder, in list, sources, buffers, count);
-        MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
+        encoder.MemoryBarrier(Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
         // The next guest dispatch binds its own pipeline again; its buffers are bound per dispatch.
         _boundComputePipeline = 0;
         _storesAwaitCpuBarrier |= HasStore(copies);
@@ -329,7 +329,7 @@ internal sealed partial class MetalRenderHost
 
     private bool TryEncodeCommandProcessorWritesInEncoder(ReadOnlySpan<DeferredLabelCopy> copies)
     {
-        if (!CpWritesInEncoder || _computeEncoder == 0 || _renderEncoder != 0 || _encodingDeferredLabels ||
+        if (!CpWritesInEncoder || _computeEncoder.IsNull || !_renderEncoder.IsNull || _encodingDeferredLabels ||
             _heldCpWrites != 0 || EncoderOrdering != EncoderOrderingMode.Fence)
         {
             return false;
@@ -355,9 +355,9 @@ internal sealed partial class MetalRenderHost
 
         var encoder = _computeEncoder;
         NoteRecordedWork();
-        MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
+        encoder.MemoryBarrier(Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
         EncodeLabelScatterDispatch(encoder, in list, sources, buffers, count);
-        MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
+        encoder.MemoryBarrier(Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
         _boundComputePipeline = 0;
         // Device-ordered: a label after it has to wait for a CPU-visible barrier (CpuOrderedLabels).
         _storesAwaitCpuBarrier = true;

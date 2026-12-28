@@ -157,7 +157,7 @@ public sealed partial class MetalImageTransferTests
         var blit = harness.Tiler.BeginBlit(harness);
         for (uint layer = 0; layer < description.TransferLayers; layer++)
         {
-            MetalNative.SendCopyBufferToTextureOptions(blit, SelCopyBufferToTexture,
+            blit.CopyBufferToTexture(
                 buffer, (nuint)(sliceBytes * layer), (nuint)rowBytes, (nuint)sliceBytes,
                 new MtlSize { Width = description.Extent.Width, Height = description.Extent.Height, Depth = 1 },
                 texture, layer, 0, default, (nuint)MtlBlitOption.None);

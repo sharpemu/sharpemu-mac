@@ -148,7 +148,7 @@ public sealed class SuperResolutionSceneTests(ITestOutputHelper output) : SceneT
             rig.Submit(pm4);
         }
 
-        bool Reversed() => rig.Host.SuperResolution!.LastDepthReversed!.Value;
+        bool Reversed() => rig.Host.SuperResolution!.LastTemporal!.Value.DepthReversed;
         Draw();
         SubmitPssr(rig, 3);
         Assert.False(Reversed()); // the size to look for is not known before the first request

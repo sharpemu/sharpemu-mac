@@ -190,17 +190,15 @@ internal sealed partial class MetalRenderHost
             if (stores != _passVertexStores)
             {
                 // A vertex or mesh stage of this pass may have stored to the record.
-                MetalV2Native.SendMemoryBarrierStages(
-                    _renderEncoder, SelRenderMemoryBarrier, Mtl.BarrierScopeBuffers, LaunchReadStages, Mtl.RenderStageVertex);
+                _renderEncoder.MemoryBarrier(Mtl.BarrierScopeBuffers, LaunchReadStages, Mtl.RenderStageVertex);
             }
 
             var pipeline = InPassLaunchPipeline();
-            MetalNative.SendVoid(_renderEncoder, SelSetRenderPipelineState, pipeline);
-            MetalNative.SendSetBuffer(_renderEncoder, SelSetVertexBuffer, ObservedLaunchRanges(), 0, InPassObservedSlot);
-            MetalNative.SendSetBuffer(_renderEncoder, SelSetVertexBuffer, batch.Slots.Buffer, (nuint)batch.Slots.Offset, InPassLaunchSlot);
-            MetalV2Native.SendDrawIndirect(_renderEncoder, SelDrawIndirect, Mtl.PrimitivePoint, list.Buffer, (nuint)list.Offset);
-            MetalV2Native.SendMemoryBarrierStages(
-                _renderEncoder, SelRenderMemoryBarrier, Mtl.BarrierScopeBuffers, Mtl.RenderStageVertex, LaunchReadStages);
+            _renderEncoder.SetRenderPipelineState(pipeline);
+            _renderEncoder.SetBuffer(MetalStage.Vertex, ObservedLaunchRanges(), 0, InPassObservedSlot);
+            _renderEncoder.SetBuffer(MetalStage.Vertex, batch.Slots.Buffer, (nuint)batch.Slots.Offset, InPassLaunchSlot);
+            _renderEncoder.DrawIndirect(Mtl.PrimitivePoint, list.Buffer, (nuint)list.Offset);
+            _renderEncoder.MemoryBarrier(Mtl.BarrierScopeBuffers, Mtl.RenderStageVertex, LaunchReadStages);
             _boundGraphicsPipeline = null;
             _boundRenderState = pipeline;
             _boundVertexBuffers[InPassObservedSlot - VertexBufferSlotBase] = -1;

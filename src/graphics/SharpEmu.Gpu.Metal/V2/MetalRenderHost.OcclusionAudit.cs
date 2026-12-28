@@ -14,7 +14,6 @@ internal sealed partial class MetalRenderHost
     private const int OcclusionAuditSlots = 2048;
     private const int OcclusionAuditBuffers = 64;
     private static readonly nint SelAuditVisibilityBuffer = MetalNative.Selector("setVisibilityResultBuffer:");
-    private static readonly nint SelAuditVisibilityMode = MetalNative.Selector("setVisibilityResultMode:offset:");
     private static readonly nint SelAuditNewBuffer = MetalNative.Selector("newBufferWithLength:options:");
     private static readonly nint SelAuditContents = MetalNative.Selector("contents");
 
@@ -74,7 +73,7 @@ internal sealed partial class MetalRenderHost
                 _oaSkipped++;
         }
 
-        MetalV2Native.SendVisibilityResultMode(_renderEncoder, SelAuditVisibilityMode,
+        _renderEncoder.SetVisibilityResultMode(
             _oaSlot >= 0 ? 2u : 0u, _oaSlot >= 0 ? (nuint)(_oaSlot * 8) : 0);
     }
 

@@ -170,7 +170,8 @@ public sealed class MetalOverlayLayerCompositorTests(ITestOutputHelper output)
     {
         var device = Device.Value;
         var pool = Native.objc_autoreleasePoolPush();
-        nint target = 0, buffer = 0, queue = 0;
+        nint target = 0, buffer = 0;
+        MetalQueue queue = default;
         try
         {
             var descriptor = Native.SendTextureDescriptor(
@@ -185,8 +186,8 @@ public sealed class MetalOverlayLayerCompositorTests(ITestOutputHelper output)
             Assert.NotEqual(0, target);
             const int bytes = SurfaceWidth * SurfaceHeight * 4;
             buffer = Native.SendNewBuffer(device, Native.Selector("newBufferWithLength:options:"), bytes, 0);
-            queue = Native.Send(device, Native.Selector("newCommandQueue"));
-            var command = Native.Send(queue, Native.Selector("commandBuffer"));
+            queue = MetalQueue.Create(device);
+            var command = queue.NewCommandBuffer();
 
             var pass = Native.Send(Native.Class("MTLRenderPassDescriptor"), Native.Selector("renderPassDescriptor"));
             var attachment = Native.SendAtIndex(
@@ -198,17 +199,13 @@ public sealed class MetalOverlayLayerCompositorTests(ITestOutputHelper output)
                 attachment,
                 Native.Selector("setClearColor:"),
                 new MtlClearColor { Red = FrameR / 255.0, Green = FrameG / 255.0, Blue = FrameB / 255.0, Alpha = 1 });
-            var encoder = Native.Send(command, Native.Selector("renderCommandEncoderWithDescriptor:"), pass);
+            var encoder = command.RenderEncoder(pass);
             compositor.Encode(encoder, frames, SurfaceWidth, SurfaceHeight, hdr: false, headroom: 1, systemOnly: systemOnly);
             drawn = compositor.DrawnLayers;
-            Native.SendVoid(encoder, Native.Selector("endEncoding"));
+            encoder.EndEncoding();
 
-            var blit = Native.Send(command, Native.Selector("blitCommandEncoder"));
-            Native.SendCopyTextureToBuffer(
-                blit,
-                Native.Selector(
-                    "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:" +
-                    "destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"),
+            var blit = command.BlitEncoder();
+            blit.CopyTextureToBuffer(
                 target,
                 0,
                 0,
@@ -218,9 +215,9 @@ public sealed class MetalOverlayLayerCompositorTests(ITestOutputHelper output)
                 0,
                 SurfaceWidth * 4,
                 bytes);
-            Native.SendVoid(blit, Native.Selector("endEncoding"));
-            Native.SendVoid(command, Native.Selector("commit"));
-            Native.SendVoid(command, Native.Selector("waitUntilCompleted"));
+            blit.EndEncoding();
+            command.Commit();
+            command.WaitUntilCompleted();
 
             var result = new byte[bytes];
             new ReadOnlySpan<byte>((void*)Native.Send(buffer, Native.Selector("contents")), bytes).CopyTo(result);
@@ -228,7 +225,8 @@ public sealed class MetalOverlayLayerCompositorTests(ITestOutputHelper output)
         }
         finally
         {
-            foreach (var handle in new[] { target, buffer, queue })
+            queue.Release();
+            foreach (var handle in new[] { target, buffer })
             {
                 if (handle != 0)
                 {

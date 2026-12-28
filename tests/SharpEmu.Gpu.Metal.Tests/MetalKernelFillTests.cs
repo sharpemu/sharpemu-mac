@@ -254,6 +254,8 @@ public sealed unsafe class MetalKernelFillTests(ITestOutputHelper output)
     private sealed class Owner(MetalTransferHarness harness, List<RecordedClear> clears) : IMetalImageCacheOwner
     {
         public nint Device => harness.Device;
+
+        public bool UsesMetal4 => harness.UsesMetal4;
         public ulong CurrentSerial => harness.SubmissionSerial;
         public ulong CompletedSerial => harness.CompletedSerial;
         public bool IsCompletionThread => false;

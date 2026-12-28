@@ -34,8 +34,8 @@ internal sealed partial class MetalRenderHost
     private const ulong SrTextureType2D = 2;
 
     private MetalSuperResolution? _superResolution;
-    private Action<nint>? _superResolutionEncoderStarted;
-    private Action<nint>? _superResolutionEncoderEnding;
+    private Action<MetalEncoder>? _superResolutionEncoderStarted;
+    private Action<MetalEncoder>? _superResolutionEncoderEnding;
     private long _superResolutionDispatches;
     private long _superResolutionRefusals;
     private long _superResolutionReported;
@@ -233,6 +233,8 @@ internal sealed partial class MetalRenderHost
             output.Image.NoteContentChanged();
         }
 
+        NoteUpscaleForInterpolation(dispatch, output.Identifier, output.Image);
+
         if (dump is not null && capture is { } finished)
         {
             if (path != MetalSuperResolutionPath.None)
@@ -303,7 +305,10 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        service.NoteFlipWithoutDispatch();
+        if (service.NoteFlipWithoutDispatch())
+        {
+            ReleaseInterpolation();
+        }
     }
 
     // A request may leave out which way its depth runs: the MFSR2 form has no projection. The game's own draws say it, by
@@ -373,11 +378,12 @@ internal sealed partial class MetalRenderHost
         }
 
         _superResolutionReported = dispatches;
-        return $" pssr=[dispatches={dispatches} skipped={SuperResolutionRefusals} {_superResolution?.Report()}]";
+        return $" pssr=[dispatches={dispatches} skipped={SuperResolutionRefusals} {_superResolution?.Report()}]" + TakeInterpolationReport();
     }
 
     private void DisposeSuperResolution()
     {
+        DisposeInterpolation();
         _superResolution?.Dispose();
         _superResolution = null;
     }

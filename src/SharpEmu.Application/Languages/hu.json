@@ -350,6 +350,8 @@
   "Options.Console.Model.Desc": "A PS5 minden játékot úgy futtat, mint egy normál konzolon. A PS5 Pro PS5 Próként jelentkezik, így a támogató játékok bekapcsolják a Pro funkciókat, például a PSSR-t. A következő játékindítástól érvényes.",
   "Options.Console.Model.Ps5": "PS5",
   "Options.Console.Model.Ps5Pro": "PS5 Pro",
+  "Options.Pssr.Interpolation.Label": "Képkocka-interpoláció",
+  "Options.Pssr.Interpolation.Desc": "A MetalFX a játék minden két képkockája közé egy számított képkockát tesz. A mozgás folyamatosabbnak látszik, de minden valódi képkocka fél képkockával később jelenik meg. Csak a játék felskálázása közben működik, olyan kijelzőn, amely gyorsabban frissül, mint ahogy a játék fut. A következő játékindítástól érvényes.",
   "Options.Pssr.Quality.Label": "Minőség (PS5 mód)",
   "Options.Pssr.Quality.Desc": "A Minőség a kijelző felbontásának kétharmadán renderel, és kevésbé terheli a videokártyát. A DLAA teljes felbontáson renderel, és a legszebb képet adja. A játék következő indításától érvényes.",
   "Options.Pssr.Quality.Desc.Mac": "A Minőség a kijelző felbontásának kétharmadán renderel, és kevésbé terheli a videokártyát. A Teljes felbontás csak az élek simítására használja a MetalFX-et, és a legszebb képet adja. A játék következő indításától érvényes.",

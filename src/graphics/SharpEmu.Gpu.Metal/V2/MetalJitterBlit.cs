@@ -137,10 +137,6 @@ internal sealed unsafe class MetalSuperResolutionKernels : IDisposable
         }
         """;
 
-    private static readonly nint SelSetPipeline = MetalNative.Selector("setComputePipelineState:");
-    private static readonly nint SelSetTexture = MetalNative.Selector("setTexture:atIndex:");
-    private static readonly nint SelSetBytes = MetalNative.Selector("setBytes:length:atIndex:");
-    private static readonly nint SelDispatch = MetalNative.Selector("dispatchThreadgroups:threadsPerThreadgroup:");
     private static readonly nint SelRelease = MetalNative.Selector("release");
 
     private readonly nint _blit;
@@ -193,14 +189,14 @@ internal sealed unsafe class MetalSuperResolutionKernels : IDisposable
     }
 
     /// <summary>The jitter-compensated (or, with zero jitter, plain) scaled blit into <paramref name="destination"/>.</summary>
-    public void Blit(nint encoder, nint source, nint destination, in MetalBlitParameters parameters)
+    public void Blit(MetalEncoder encoder, nint source, nint destination, in MetalBlitParameters parameters)
     {
         var copy = parameters;
         Encode(encoder, _blit, source, destination, &copy, sizeof(MetalBlitParameters), parameters.OutputWidth, parameters.OutputHeight);
     }
 
     /// <summary>The area upscale of the whole <paramref name="source"/> into <paramref name="destination"/> (<see cref="MetalBlitParameters.Expand"/>).</summary>
-    public void Expand(nint encoder, nint source, nint destination, in MetalBlitParameters parameters)
+    public void Expand(MetalEncoder encoder, nint source, nint destination, in MetalBlitParameters parameters)
     {
         var copy = parameters;
         Encode(encoder, _expand, source, destination, &copy, sizeof(MetalBlitParameters), parameters.OutputWidth, parameters.OutputHeight);
@@ -208,7 +204,7 @@ internal sealed unsafe class MetalSuperResolutionKernels : IDisposable
 
     /// <summary>A rectangle of a colour-class texture (or a depth image's colour twin) into a scaler texture.</summary>
     /// <remarks>With Replicate set, <paramref name="destinationWidth"/> x <paramref name="destinationHeight"/> is the destination's size.</remarks>
-    public void Stage(nint encoder, nint source, nint destination, in MetalStageParameters parameters, bool depthTexture = false,
+    public void Stage(MetalEncoder encoder, nint source, nint destination, in MetalStageParameters parameters, bool depthTexture = false,
         uint destinationWidth = 0, uint destinationHeight = 0)
     {
         var copy = parameters;
@@ -217,16 +213,14 @@ internal sealed unsafe class MetalSuperResolutionKernels : IDisposable
             replicate ? destinationWidth : parameters.Width, replicate ? destinationHeight : parameters.Height);
     }
 
-    private static void Encode(nint encoder, nint pipeline, nint source, nint destination, void* parameters, int bytes,
+    private static void Encode(MetalEncoder encoder, nint pipeline, nint source, nint destination, void* parameters, int bytes,
         uint width, uint height)
     {
-        MetalNative.SendVoid(encoder, SelSetPipeline, pipeline);
-        MetalNative.SendSetAtIndex(encoder, SelSetTexture, source, 0);
-        MetalNative.SendSetAtIndex(encoder, SelSetTexture, destination, 1);
-        MetalNative.SendSetBytes(encoder, SelSetBytes, (nint)parameters, (nuint)bytes, 0);
-        MetalNative.SendDispatch(
-            encoder,
-            SelDispatch,
+        encoder.SetComputePipelineState(pipeline);
+        encoder.SetTexture(MetalStage.Compute, source, 0);
+        encoder.SetTexture(MetalStage.Compute, destination, 1);
+        encoder.SetBytes(MetalStage.Compute, (nint)parameters, (nuint)bytes, 0);
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = (width + 7) / 8, Height = (height + 7) / 8, Depth = 1 },
             new MtlSize { Width = 8, Height = 8, Depth = 1 });
     }

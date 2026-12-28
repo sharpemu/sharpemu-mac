@@ -249,15 +249,11 @@ public sealed unsafe partial class MetalDccMaterializationTests
     private static void StoreHalf(MetalRenderHost host, nint texture, nint zeros, uint left)
     {
         var context = ((IMetalImageCacheOwner)host).BeginTransfer(MetalTransferCause.ImageCopy, texture);
-        var blit = MetalNative.Send(context.CommandBuffer, MetalNative.Selector("blitCommandEncoder"));
-        MetalNative.SendCopyBufferToTextureOptions(
-            blit,
-            MetalNative.Selector(
-                "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:" +
-                "toTexture:destinationSlice:destinationLevel:destinationOrigin:options:"),
+        var blit = context.CommandBuffer.BlitEncoder();
+        blit.CopyBufferToTexture(
             zeros, 0, AliasWidth * 4, AliasWidth * AliasHeight * 4,
             new MtlSize { Width = AliasWidth / 2, Height = AliasHeight, Depth = 1 }, texture, 0, 0,
             new MtlOrigin { X = left }, 0);
-        MetalNative.SendVoid(blit, MetalNative.Selector("endEncoding"));
+        blit.EndEncoding();
     }
 }

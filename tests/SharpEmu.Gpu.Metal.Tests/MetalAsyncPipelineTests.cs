@@ -26,7 +26,7 @@ public sealed class MetalAsyncPipelineTests(ITestOutputHelper output) : SceneTes
 
     private static long AnHourFromNow => Stopwatch.GetTimestamp() + 3600 * Stopwatch.Frequency;
 
-    private static MetalPipelineCompiler.Result Named(string name) => new(0, null, name);
+    private static MetalPipelineCompiler.Result Named(string name) => new(0, name);
 
     [Fact]
     public void ACompileInFlightIsLeftOutAndSharedThenTakenOnce()

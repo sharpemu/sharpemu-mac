@@ -21,6 +21,9 @@ internal static partial class MetalFlipCopyPool
     // stream is writing, and one whose last presentation may still be on the GPU.
     internal const int Capacity = 7;
 
+    // With frame interpolation every flip brings a second texture, the generated frame.
+    internal const int InterpolatingCapacity = 2 * Capacity;
+
     internal enum Refusal
     {
         PoolExhausted,
@@ -43,7 +46,10 @@ internal static partial class MetalFlipCopyPool
         public uint Width;
         public uint Height;
         public MtlTextureSwizzleChannels Swizzle;
-        public nint LastSampledBy;
+
+        // For generated frames, which a shader writes; flip copies are blitted.
+        public bool Writable;
+        public MetalCommandBuffer LastSampledBy;
     }
 
     private static readonly object _gate = new();
@@ -51,11 +57,10 @@ internal static partial class MetalFlipCopyPool
     private static readonly long[] _refusals = new long[(int)Refusal.Count];
     private static long _copies;
     private static int _highWater;
+    private static bool _interpolating;
     private static ulong _copyBytes;
 
     private static readonly nint SelSwizzle = MetalNative.Selector("swizzle");
-    private static readonly nint SelStatus = MetalNative.Selector("status");
-    private static readonly nint SelRetain = MetalNative.Selector("retain");
     private static readonly nint SelRelease = MetalNative.Selector("release");
     private static readonly nint SelSetUsage = MetalNative.Selector("setUsage:");
     private static readonly nint SelSetStorageMode = MetalNative.Selector("setStorageMode:");
@@ -78,7 +83,18 @@ internal static partial class MetalFlipCopyPool
     /// of it with the source's swizzle).
     /// </summary>
     internal static bool TryAcquire(nint device, ulong pixelFormat, uint width, uint height,
-        MtlTextureSwizzleChannels swizzle, out nint destination, out nint presented, out Refusal refusal)
+        MtlTextureSwizzleChannels swizzle, out nint destination, out nint presented, out Refusal refusal) =>
+        TryAcquire(device, pixelFormat, width, height, swizzle, writable: false, beside: 0, out destination, out presented, out refusal);
+
+    /// <summary>
+    /// A shader-writable texture for the frame generated in front of a flip, whose own texture
+    /// (<paramref name="beside"/>) the presenter does not hold yet. False when all of them are in use.
+    /// </summary>
+    internal static bool TryAcquireGenerated(nint device, ulong pixelFormat, uint width, uint height, nint beside, out nint texture) =>
+        TryAcquire(device, pixelFormat, width, height, Identity, writable: true, beside, out texture, out _, out _);
+
+    private static bool TryAcquire(nint device, ulong pixelFormat, uint width, uint height,
+        MtlTextureSwizzleChannels swizzle, bool writable, nint beside, out nint destination, out nint presented, out Refusal refusal)
     {
         destination = 0;
         presented = 0;
@@ -90,14 +106,14 @@ internal static partial class MetalFlipCopyPool
             var held = 0;
             foreach (var entry in _entries)
             {
-                if (IsReadableLocked(entry))
+                if (entry.Presented == beside || IsReadableLocked(entry))
                 {
                     held++;
                     continue;
                 }
 
                 var matches = entry.PixelFormat == pixelFormat && entry.Width == width && entry.Height == height &&
-                    SameSwizzle(entry.Swizzle, swizzle);
+                    SameSwizzle(entry.Swizzle, swizzle) && entry.Writable == writable;
                 if (matches)
                 {
                     free ??= entry;
@@ -110,7 +126,8 @@ internal static partial class MetalFlipCopyPool
 
             if (free is null)
             {
-                if (_entries.Count >= Capacity)
+                _interpolating |= writable;
+                if (_entries.Count >= (_interpolating ? InterpolatingCapacity : Capacity))
                 {
                     if (reclaim is null)
                     {
@@ -122,7 +139,7 @@ internal static partial class MetalFlipCopyPool
                     _entries.Remove(reclaim);
                 }
 
-                free = Create(device, pixelFormat, width, height, swizzle);
+                free = Create(device, pixelFormat, width, height, swizzle, writable);
                 if (free is null)
                 {
                     refusal = Refusal.TextureCreate;
@@ -150,9 +167,9 @@ internal static partial class MetalFlipCopyPool
     internal static string RefusalName(Refusal refusal) => RefusalNames[(int)refusal];
 
     /// <summary>A presentation command buffer, now committed, sampled this texture.</summary>
-    internal static void NoteSampled(nint texture, nint commandBuffer)
+    internal static void NoteSampled(nint texture, MetalCommandBuffer commandBuffer)
     {
-        if (texture == 0 || commandBuffer == 0)
+        if (texture == 0 || commandBuffer.IsNull)
         {
             return;
         }
@@ -166,10 +183,10 @@ internal static partial class MetalFlipCopyPool
                     continue;
                 }
 
-                MetalNative.SendVoid(commandBuffer, SelRetain);
-                if (entry.LastSampledBy != 0)
+                commandBuffer.Retain();
+                if (!entry.LastSampledBy.IsNull)
                 {
-                    MetalNative.SendVoid(entry.LastSampledBy, SelRelease);
+                    entry.LastSampledBy.Release();
                 }
 
                 entry.LastSampledBy = commandBuffer;
@@ -212,18 +229,18 @@ internal static partial class MetalFlipCopyPool
             return true;
         }
 
-        if (entry.LastSampledBy == 0)
+        if (entry.LastSampledBy.IsNull)
         {
             return false;
         }
 
-        if (MetalV2Native.SendValue(entry.LastSampledBy, SelStatus) < CommandBufferCompleted)
+        if (entry.LastSampledBy.Status() < CommandBufferCompleted)
         {
             return true;
         }
 
-        MetalNative.SendVoid(entry.LastSampledBy, SelRelease);
-        entry.LastSampledBy = 0;
+        entry.LastSampledBy.Release();
+        entry.LastSampledBy = default;
         return false;
     }
 
@@ -231,10 +248,13 @@ internal static partial class MetalFlipCopyPool
         left.Red == right.Red && left.Green == right.Green && left.Blue == right.Blue && left.Alpha == right.Alpha;
 
     // MTLTextureSwizzleRed..Alpha are 2..5.
+    private static readonly MtlTextureSwizzleChannels Identity = new() { Red = 2, Green = 3, Blue = 4, Alpha = 5 };
+
     private static bool IsIdentity(MtlTextureSwizzleChannels swizzle) =>
         swizzle.Red == 2 && swizzle.Green == 3 && swizzle.Blue == 4 && swizzle.Alpha == 5;
 
-    private static Entry? Create(nint device, ulong pixelFormat, uint width, uint height, MtlTextureSwizzleChannels swizzle)
+    private static Entry? Create(
+        nint device, ulong pixelFormat, uint width, uint height, MtlTextureSwizzleChannels swizzle, bool writable)
     {
         var descriptor = MetalNative.SendTextureDescriptor(
             MetalNative.Class("MTLTextureDescriptor"),
@@ -250,7 +270,8 @@ internal static partial class MetalFlipCopyPool
 
         var identity = IsIdentity(swizzle);
         MetalV2Native.SendVoidValue(descriptor, SelSetUsage,
-            (nuint)(Mtl.TextureUsageShaderRead | (identity ? 0 : Mtl.TextureUsagePixelFormatView)));
+            (nuint)(Mtl.TextureUsageShaderRead | (identity ? 0 : Mtl.TextureUsagePixelFormatView) |
+                (writable ? Mtl.TextureUsageShaderWrite : 0)));
         MetalV2Native.SendVoidValue(descriptor, SelSetStorageMode, Mtl.StorageModePrivate);
         var texture = MetalNative.Send(device, SelNewTexture, descriptor);
         if (texture == 0)
@@ -279,6 +300,7 @@ internal static partial class MetalFlipCopyPool
             Width = width,
             Height = height,
             Swizzle = swizzle,
+            Writable = writable,
         };
     }
 
@@ -291,9 +313,9 @@ internal static partial class MetalFlipCopyPool
         }
 
         MetalNative.SendVoid(entry.Texture, SelRelease);
-        if (entry.LastSampledBy != 0)
+        if (!entry.LastSampledBy.IsNull)
         {
-            MetalNative.SendVoid(entry.LastSampledBy, SelRelease);
+            entry.LastSampledBy.Release();
         }
     }
 }

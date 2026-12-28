@@ -15,6 +15,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 internal sealed class MetalSparseResidency(nint texture, nint heap, ulong heapBytes, uint capacity, uint layers,
     nuint tilesWide, nuint tilesHigh)
 {
+    // Which layer's worth of heap tiles each mapped layer has, and which nobody has.
+    private readonly uint[] _places = new uint[layers];
+    private readonly Stack<uint> _free = new(Enumerable.Range(0, (int)capacity).Reverse().Select(static place => (uint)place));
+
     public nint Texture { get; } = texture;
 
     // Owned by the texture through an associated object, so it lives exactly as long.
@@ -27,13 +31,35 @@ internal sealed class MetalSparseResidency(nint texture, nint heap, ulong heapBy
 
     public uint Layers { get; } = layers;
 
-    public nuint TilesWide { get; } = tilesWide;
-
-    public nuint TilesHigh { get; } = tilesHigh;
-
     public bool[] Mapped { get; } = new bool[layers];
 
-    public uint MappedCount { get; set; }
+    public uint MappedCount { get; private set; }
+
+    /// <summary>Gives a layer tiles nobody has: the update that makes it so, for the caller to record.</summary>
+    public MetalSparseMapping Map(uint layer)
+    {
+        Mapped[layer] = true;
+        MappedCount++;
+        _places[layer] = _free.Pop();
+        return Update(MetalSparseMapping.Map, layer);
+    }
+
+    /// <summary>Takes a layer's tiles back, for a <see cref="Map"/> after it.</summary>
+    public MetalSparseMapping Unmap(uint layer)
+    {
+        Mapped[layer] = false;
+        MappedCount--;
+        _free.Push(_places[layer]);
+        return Update(MetalSparseMapping.Unmap, layer);
+    }
+
+    private MetalSparseMapping Update(nuint mode, uint layer) => new()
+    {
+        Mode = mode,
+        Region = new MtlRegion { Width = tilesWide, Height = tilesHigh, Depth = 1 },
+        Slice = layer,
+        HeapOffset = _places[layer] * tilesWide * tilesHigh,
+    };
 }
 
 // Large array textures with tile backing only where the guest put something.
@@ -47,6 +73,12 @@ internal sealed class MetalSparseResidency(nint texture, nint heap, ulong heapBy
 // texel of zero bytes samples as, and a write to it does nothing - so a layer whose guest
 // bytes are all zero needs no tiles to agree with guest memory, and an upload that finds a
 // mapped layer's guest bytes all zero gives its tiles back.
+//
+// The classic API makes such a texture on a sparse heap and picks the heap's tiles itself. A
+// Metal 4 queue takes placement sparse textures: made on the device, with the tiles of a
+// placement heap this cache picks (MetalSparseResidency). A classic one is not kept resident
+// for it (a residency set holds neither the texture nor its heap; one left alone for seconds
+// reads as zero), and where the device has no placement kind every texture is an ordinary one.
 //
 // A sparse heap is committed whole the first time it is used (measured on an M4: footprint
 // follows heap.size, not the mapped tiles), and a sparse texture can only take tiles from
@@ -63,11 +95,13 @@ internal sealed unsafe partial class MetalImageCache
 {
     private const ulong DefaultSparseMinimumBytes = 64UL * 1024 * 1024;
     private const nint GpuFamilyApple6 = 1006;
+    private const nuint HeapTypePlacement = 1;
     private const nuint HeapTypeSparse = 2;
+    private const nuint HazardTrackingModeUntracked = 1;
     private const nuint HazardTrackingModeTracked = 2;
-    private const nuint SparseMappingMap = 0;
-    private const nuint SparseMappingUnmap = 1;
-    private const nuint AssociationRetain = 0x301;
+
+    // MTLSparsePageSize16, which the tiles of the classic API have.
+    private const nuint SparsePageSize = 101;
 
     private static readonly bool SparseLargeDefault =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_SPARSE_LARGE") != "0";
@@ -75,6 +109,8 @@ internal sealed unsafe partial class MetalImageCache
     private static readonly nint SelSupportsFamily = MetalNative.Selector("supportsFamily:");
     private static readonly nint SelSparseTileSize = MetalNative.Selector("sparseTileSizeWithTextureType:pixelFormat:sampleCount:");
     private static readonly nint SelSparseTileBytes = MetalNative.Selector("sparseTileSizeInBytes");
+    private static readonly nint SelSetHeapPageSize = MetalNative.Selector("setMaxCompatiblePlacementSparsePageSize:");
+    private static readonly nint SelSetTexturePageSize = MetalNative.Selector("setPlacementSparsePageSize:");
     private static readonly nint SelNewHeap = MetalNative.Selector("newHeapWithDescriptor:");
     private static readonly nint SelSetType = MetalNative.Selector("setType:");
     private static readonly nint SelSetSize = MetalNative.Selector("setSize:");
@@ -83,19 +119,10 @@ internal sealed unsafe partial class MetalImageCache
     private static readonly nint SelFirstMipmapInTail = MetalNative.Selector("firstMipmapInTail");
     private static readonly nint SelRespondsToSelector = MetalNative.Selector("respondsToSelector:");
     private static readonly nint SelSparseTextureTier = MetalNative.Selector("sparseTextureTier");
-    private static readonly nint SelResourceStateEncoder = MetalNative.Selector("resourceStateCommandEncoder");
-    private static readonly nint SelUpdateTextureMapping = MetalNative.Selector("updateTextureMapping:mode:region:mipLevel:slice:");
-    private static readonly nint SelBlitCommandEncoder = MetalNative.Selector("blitCommandEncoder");
-    private static readonly nint SelCopyTextureSlice = MetalNative.Selector(
-        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-        "toTexture:destinationSlice:destinationLevel:destinationOrigin:");
-    private static readonly nint SelEndEncoding = MetalNative.Selector("endEncoding");
-
-    // The key the heap hangs off its texture by; only its address matters.
-    private static readonly nint HeapAssociationKey = (nint)NativeMemory.Alloc(1);
 
     private readonly List<uint> _sparseMaps = [];
     private readonly List<uint> _sparseUnmaps = [];
+    private readonly List<MetalSparseMapping> _sparseOperations = [];
     private int _sparseSupport;
     private long _sparseCreated;
     private long _sparseGrowths;
@@ -129,7 +156,15 @@ internal sealed unsafe partial class MetalImageCache
         {
             if (_sparseSupport == 0)
             {
-                _sparseSupport = MetalNative.SendBool(_owner.Device, SelSupportsFamily, GpuFamilyApple6) ? 1 : -1;
+                var supported = MetalNative.SendBool(_owner.Device, SelSupportsFamily, GpuFamilyApple6);
+                if (supported && _owner.UsesMetal4 && !Metal4Native.SupportsPlacementSparse(_owner.Device))
+                {
+                    supported = false;
+                    Console.Error.WriteLine(
+                        "[METAL-V2][INFO] This Mac has no placement sparse textures: large array textures hold all their layers.");
+                }
+
+                _sparseSupport = supported ? 1 : -1;
             }
 
             return _sparseSupport > 0;
@@ -193,6 +228,7 @@ internal sealed unsafe partial class MetalImageCache
         var tile = MetalV2Native.SendSparseTileSize(
             device, SelSparseTileSize, (nuint)shape.TextureType, (nuint)shape.PixelFormat, 1);
         var tileBytes = MetalV2Native.SendValue(device, SelSparseTileBytes);
+        var placement = _owner.UsesMetal4;
         if (tile.Width == 0 || tile.Height == 0 || tileBytes == 0)
         {
             return 0;
@@ -210,11 +246,17 @@ internal sealed unsafe partial class MetalImageCache
         nint heap;
         try
         {
-            MetalV2Native.SendVoidValue(heapDescriptor, SelSetType, HeapTypeSparse);
+            MetalV2Native.SendVoidValue(heapDescriptor, SelSetType, placement ? HeapTypePlacement : HeapTypeSparse);
+            if (placement)
+            {
+                MetalNative.SendVoid(heapDescriptor, SelSetHeapPageSize, (nint)SparsePageSize);
+            }
+
             MetalV2Native.SendVoidValue(heapDescriptor, SelSetStorageMode, Mtl.StorageModePrivate);
             // The mapping updates, the uploads and the passes over these tiles are ordered by
-            // Metal, as for any texture outside a heap.
-            MetalV2Native.SendVoidValue(heapDescriptor, SelSetHazardTrackingMode, HazardTrackingModeTracked);
+            // Metal, as for any texture outside a heap; on a Metal 4 queue by its encoders.
+            MetalV2Native.SendVoidValue(
+                heapDescriptor, SelSetHazardTrackingMode, placement ? HazardTrackingModeUntracked : HazardTrackingModeTracked);
             MetalV2Native.SendVoidValue(heapDescriptor, SelSetSize, (nuint)(layerTileBytes * capacity));
             heap = MetalNative.Send(device, SelNewHeap, heapDescriptor);
         }
@@ -229,7 +271,12 @@ internal sealed unsafe partial class MetalImageCache
         }
 
         var descriptor = NewTextureDescriptor(in shape);
-        var texture = MetalNative.Send(heap, SelNewTexture, descriptor);
+        if (placement)
+        {
+            MetalNative.SendVoid(descriptor, SelSetTexturePageSize, (nint)SparsePageSize);
+        }
+
+        var texture = MetalNative.Send(placement ? device : heap, SelNewTexture, descriptor);
         MetalNative.SendVoid(descriptor, SelRelease);
         // Layer 0 must have tiles of its own rather than sit in the mip tail, and the texture
         // must promise that unbacked tiles read as zero.
@@ -248,7 +295,7 @@ internal sealed unsafe partial class MetalImageCache
 
         // A texture does not keep its heap alive on its own; the association releases the
         // heap when the texture goes, whichever path retires it.
-        MetalV2Native.SetAssociatedObject(texture, HeapAssociationKey, heap, AssociationRetain);
+        MetalSparseHeap.Attach(texture, heap);
         var heapBytes = MetalV2Native.SendValue64(heap, SelHeapSize);
         MetalNative.SendVoid(heap, SelRelease);
         sparse = new MetalSparseResidency(texture, heap, heapBytes, capacity, shape.ArrayLength, tilesWide, tilesHigh);
@@ -394,30 +441,21 @@ internal sealed unsafe partial class MetalImageCache
         }
 
         var context = _owner.BeginTransfer(MetalTransferCause.ImageCopy, image.Texture);
-        var encoder = MetalNative.Send(context.CommandBuffer, SelResourceStateEncoder);
-        if (encoder == 0)
-        {
-            throw GpuFatal.Fatal("A Metal resource state encoder could not be created for a sparse texture.");
-        }
-
         // Unmapped first, so the tiles they give back serve the layers mapped after them.
+        _sparseOperations.Clear();
         foreach (var layer in _sparseUnmaps)
         {
-            EncodeLayerMapping(encoder, sparse, layer, SparseMappingUnmap);
-            sparse.Mapped[layer] = false;
-            sparse.MappedCount--;
-            _sparseLayersUnmapped++;
+            _sparseOperations.Add(sparse.Unmap(layer));
         }
 
         foreach (var layer in _sparseMaps)
         {
-            EncodeLayerMapping(encoder, sparse, layer, SparseMappingMap);
-            sparse.Mapped[layer] = true;
-            sparse.MappedCount++;
-            _sparseLayersMapped++;
+            _sparseOperations.Add(sparse.Map(layer));
         }
 
-        MetalNative.SendVoid(encoder, SelEndEncoding);
+        _sparseLayersUnmapped += _sparseUnmaps.Count;
+        _sparseLayersMapped += _sparseMaps.Count;
+        context.CommandBuffer.UpdateTextureMappings(sparse.Texture, sparse.Heap, CollectionsMarshal.AsSpan(_sparseOperations));
         if (_sparseMaps.Count != 0)
         {
             // Tiles fresh from the heap hold whatever they last held. A layer that gains
@@ -431,8 +469,8 @@ internal sealed unsafe partial class MetalImageCache
 
             var blit = MetalRenderHost.PassProfileEnabled
                 ? MetalTiler.ProfiledEncoder(context, context.CommandBuffer, MetalProfiledEncoder.Blit, "sparse", false)
-                : MetalNative.Send(context.CommandBuffer, SelBlitCommandEncoder);
-            if (blit == 0)
+                : context.CommandBuffer.BlitEncoder();
+            if (blit.IsNull)
             {
                 throw GpuFatal.Fatal("A Metal blit encoder could not be created for a sparse texture.");
             }
@@ -442,13 +480,12 @@ internal sealed unsafe partial class MetalImageCache
             var size = new MtlSize { Width = image.Shape.Width, Height = image.Shape.Height, Depth = 1 };
             foreach (var layer in _sparseMaps)
             {
-                MetalNative.SendCopyTextureSlice(
-                    blit, SelCopyTextureSlice, sparse.Texture, (nuint)zeroLayer, 0, default, size,
+                blit.CopyTexture(sparse.Texture, (nuint)zeroLayer, 0, default, size,
                     sparse.Texture, layer, 0, default);
             }
 
             context.EncoderEnding(blit, render: false);
-            MetalNative.SendVoid(blit, SelEndEncoding);
+            blit.EndEncoding();
         }
 
         image.NoteContentChanged();
@@ -457,11 +494,6 @@ internal sealed unsafe partial class MetalImageCache
             context.ProfileEncoded(ProfileLabel("sparse-mapping", in image.Description));
         }
     }
-
-    private static void EncodeLayerMapping(nint encoder, MetalSparseResidency sparse, uint layer, nuint mode) =>
-        MetalV2Native.SendUpdateTextureMapping(
-            encoder, SelUpdateTextureMapping, sparse.Texture, mode,
-            new MtlRegion { Width = sparse.TilesWide, Height = sparse.TilesHigh, Depth = 1 }, 0, layer);
 
     // The heap has tiles for fewer layers than the image now needs: a texture on a heap for
     // twice as many (an ordinary texture at the full count) takes its place, with every layer
@@ -493,23 +525,16 @@ internal sealed unsafe partial class MetalImageCache
         var context = _owner.BeginTransfer(MetalTransferCause.ImageCopy, image.Texture, texture);
         if (grown is not null)
         {
-            var encoder = MetalNative.Send(context.CommandBuffer, SelResourceStateEncoder);
-            if (encoder == 0)
-            {
-                throw GpuFatal.Fatal("A Metal resource state encoder could not be created for a sparse texture.");
-            }
-
+            _sparseOperations.Clear();
             for (var layer = 0u; layer < grown.Layers; layer++)
             {
                 if (target[layer])
                 {
-                    EncodeLayerMapping(encoder, grown, layer, SparseMappingMap);
-                    grown.Mapped[layer] = true;
-                    grown.MappedCount++;
+                    _sparseOperations.Add(grown.Map(layer));
                 }
             }
 
-            MetalNative.SendVoid(encoder, SelEndEncoding);
+            context.CommandBuffer.UpdateTextureMappings(grown.Texture, grown.Heap, CollectionsMarshal.AsSpan(_sparseOperations));
         }
 
         if (grown is null)
@@ -522,8 +547,8 @@ internal sealed unsafe partial class MetalImageCache
         {
             var blit = MetalRenderHost.PassProfileEnabled
                 ? MetalTiler.ProfiledEncoder(context, context.CommandBuffer, MetalProfiledEncoder.Blit, "sparse", false)
-                : MetalNative.Send(context.CommandBuffer, SelBlitCommandEncoder);
-            if (blit == 0)
+                : context.CommandBuffer.BlitEncoder();
+            if (blit.IsNull)
             {
                 throw GpuFatal.Fatal("A Metal blit encoder could not be created for a sparse texture.");
             }
@@ -537,13 +562,12 @@ internal sealed unsafe partial class MetalImageCache
             {
                 if (target[layer])
                 {
-                    MetalNative.SendCopyTextureSlice(
-                        blit, SelCopyTextureSlice, image.Texture, layer, 0, default, size, texture, layer, 0, default);
+                    blit.CopyTexture(image.Texture, layer, 0, default, size, texture, layer, 0, default);
                 }
             }
 
             context.EncoderEnding(blit, render: false);
-            MetalNative.SendVoid(blit, SelEndEncoding);
+            blit.EndEncoding();
         }
 
         _sparseLayersMapped += _sparseMaps.Count;

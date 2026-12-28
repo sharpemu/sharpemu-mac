@@ -21,11 +21,10 @@ public sealed unsafe partial class MetalImageAliasTests
     {
         var (width, height) = (image.Shape.Width, image.Shape.Height);
         var buffer = rig.Harness.Buffer((ulong)width * height * 4);
-        var blit = MetalNative.Send(rig.Harness.CommandBuffer, MetalNative.Selector("blitCommandEncoder"));
-        MetalNative.SendCopyTextureToBuffer(
-            blit, MetalNative.Selector("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"),
+        var blit = rig.Harness.CommandBuffer.BlitEncoder();
+        blit.CopyTextureToBuffer(
             image.Texture, 0, 0, default, new MtlSize { Width = width, Height = height, Depth = 1 }, buffer, 0, width * 4, width * height * 4);
-        MetalNative.SendVoid(blit, MetalNative.Selector("endEncoding"));
+        blit.EndEncoding();
         rig.Harness.Submit();
         rig.Harness.Begin();
         var bytes = rig.Harness.Read(buffer, 0, (ulong)width * height * 4);

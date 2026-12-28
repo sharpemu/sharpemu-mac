@@ -102,6 +102,8 @@ public sealed unsafe partial class MetalDccMaterializationTests(ITestOutputHelpe
         public bool Pending;
 
         public nint Device => harness.Device;
+
+        public bool UsesMetal4 => harness.UsesMetal4;
         public ulong CurrentSerial => harness.SubmissionSerial;
         public ulong CompletedSerial => harness.CompletedSerial;
         public bool IsCompletionThread => false;

@@ -55,7 +55,6 @@ internal sealed class MetalKeptResidency : IDisposable
     private static readonly nint SelCommit = MetalNative.Selector("commit");
     private static readonly nint SelRequestResidency = MetalNative.Selector("requestResidency");
     private static readonly nint SelEndResidency = MetalNative.Selector("endResidency");
-    private static readonly nint SelUseResidencySet = MetalNative.Selector("useResidencySet:");
     private static readonly nint SelContains = MetalNative.Selector("containsAllocation:");
     private static readonly nint SelRelease = MetalNative.Selector("release");
     private static readonly nint SelAllocatedSize = MetalNative.Selector("allocatedSize");
@@ -215,16 +214,16 @@ internal sealed class MetalKeptResidency : IDisposable
     /// Attaches what was named to the command buffer about to be committed; zero for one that will never be. Returns what the
     /// attached sets hold.
     /// </summary>
-    public (ulong Allocations, ulong Bytes) Attach(nint commandBuffer)
+    public (ulong Allocations, ulong Bytes) Attach(MetalCommandBuffer commandBuffer)
     {
         lock (_gate)
         {
             (ulong Allocations, ulong Bytes) attached = default;
-            if (commandBuffer != 0)
+            if (!commandBuffer.IsNull)
             {
                 foreach (var kept in _current)
                 {
-                    MetalNative.SendVoid(commandBuffer, SelUseResidencySet, kept.Set);
+                    commandBuffer.UseResidencySet(kept.Set);
                     attached.Allocations += (ulong)kept.Buffers.Length;
                     attached.Bytes += kept.Bytes;
                     _attached++;

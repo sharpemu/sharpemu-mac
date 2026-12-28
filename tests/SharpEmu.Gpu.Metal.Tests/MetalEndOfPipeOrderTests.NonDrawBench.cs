@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using Xunit;
+using SharpEmu.Gpu.Metal.V2;
 
 namespace SharpEmu.Gpu.Metal.Tests;
 
@@ -135,7 +136,7 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
         var pool = SharpEmu.Gpu.Metal.MetalNative.objc_autoreleasePoolPush();
         try
         {
-            var queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+            var queue = MetalQueue.Create(device);
             var tick = SeparatorBenchPipeline(device,
                 "kernel void bench(device uint* words [[buffer(0)]], uint index [[thread_position_in_grid]]) { words[index] += 1u; }");
             var copy = SeparatorBenchPipeline(device,
@@ -146,19 +147,6 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
             var staging = MetalNative.SendNewBuffer(device, selNewBuffer, 4096, 0);
             var labels = MetalNative.SendNewBuffer(device, selNewBuffer, 4096, 0);
             var fence = MetalNative.Send(device, MetalNative.Selector("newFence"));
-            var selCommandBuffer = MetalNative.Selector("commandBuffer");
-            var selCompute = MetalNative.Selector("computeCommandEncoder");
-            var selBlit = MetalNative.Selector("blitCommandEncoder");
-            var selPipeline = MetalNative.Selector("setComputePipelineState:");
-            var selSetBuffer = MetalNative.Selector("setBuffer:offset:atIndex:");
-            var selDispatch = MetalNative.Selector("dispatchThreadgroups:threadsPerThreadgroup:");
-            var selWaitFence = MetalNative.Selector("waitForFence:");
-            var selUpdateFence = MetalNative.Selector("updateFence:");
-            var selEnd = MetalNative.Selector("endEncoding");
-            var selCopy = MetalNative.Selector("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:");
-            var selSignal = MetalNative.Selector("encodeSignalEvent:value:");
-            var selWait = MetalNative.Selector("encodeWaitForEvent:value:");
-            var selBarrier = MetalNative.Selector("memoryBarrierWithScope:");
             var selRelease = MetalNative.Selector("release");
             var group = new MtlSize { Width = 1, Height = 1, Depth = 1 };
             var threads = new MtlSize { Width = 64, Height = 1, Depth = 1 };
@@ -171,28 +159,28 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
             var target = words;
             var samples = cases.ToDictionary(name => name, _ => new List<double>());
 
-            nint OpenCompute(nint commandBuffer)
+            MetalEncoder OpenCompute(MetalCommandBuffer commandBuffer)
             {
-                var encoder = MetalNative.Send(commandBuffer, selCompute);
-                if (fenced) MetalNative.SendVoid(encoder, selWaitFence, fence);
-                MetalNative.SendVoid(encoder, selPipeline, tick);
-                MetalNative.SendSetBuffer(encoder, selSetBuffer, target, 0, 0);
+                var encoder = commandBuffer.ComputeEncoder();
+                if (fenced) encoder.WaitForFence(fence);
+                encoder.SetComputePipelineState(tick);
+                encoder.SetBuffer(MetalStage.Compute, target, 0, 0);
                 return encoder;
             }
 
-            void EndCompute(nint encoder)
+            void EndCompute(MetalEncoder encoder)
             {
-                if (fenced) MetalNative.SendVoid(encoder, selUpdateFence, fence);
-                MetalNative.SendVoid(encoder, selEnd);
+                if (fenced) encoder.UpdateFence(fence);
+                encoder.EndEncoding();
             }
 
-            void Blit(nint commandBuffer)
+            void Blit(MetalCommandBuffer commandBuffer)
             {
-                var blit = MetalNative.Send(commandBuffer, selBlit);
-                MetalNative.SendVoid(blit, selWaitFence, fence);
-                MetalNative.SendCopyBuffer(blit, selCopy, staging, 0, labels, 0, 8);
-                MetalNative.SendVoid(blit, selUpdateFence, fence);
-                MetalNative.SendVoid(blit, selEnd);
+                var blit = commandBuffer.BlitEncoder();
+                blit.WaitForFence(fence);
+                blit.CopyBuffer(staging, 0, labels, 0, 8);
+                blit.UpdateFence(fence);
+                blit.EndEncoding();
             }
 
             for (var round = 0; round < rounds; round++)
@@ -200,7 +188,7 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
                 for (var which = 0; which < cases.Length; which++)
                 {
                     var name = cases[(which + round) % cases.Length];
-                    var commandBuffer = MetalNative.Send(queue, selCommandBuffer);
+                    var commandBuffer = queue.NewCommandBuffer();
                     var @event = name switch
                     {
                         "device_event" => MetalNative.Send(device, MetalNative.Selector("newEvent")),
@@ -213,28 +201,28 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
                     var encoder = OpenCompute(commandBuffer);
                     for (var pair = 0; pair < pairs; pair++)
                     {
-                        MetalNative.SendDispatch(encoder, selDispatch, group, threads);
+                        encoder.DispatchThreadgroups(group, threads);
                         switch (name)
                         {
                             case "none":
                                 break;
                             case "in_encoder":
-                                SharpEmu.Gpu.Metal.V2.MetalV2Native.SendMemoryBarrierScope(encoder, selBarrier, SharpEmu.Gpu.Metal.V2.Mtl.BarrierScopeBuffers);
-                                MetalNative.SendVoid(encoder, selPipeline, copy);
-                                MetalNative.SendSetBuffer(encoder, selSetBuffer, staging, 0, 0);
-                                MetalNative.SendSetBuffer(encoder, selSetBuffer, labels, 0, 1);
-                                MetalNative.SendDispatch(encoder, selDispatch, group, threads);
-                                SharpEmu.Gpu.Metal.V2.MetalV2Native.SendMemoryBarrierScope(encoder, selBarrier, SharpEmu.Gpu.Metal.V2.Mtl.BarrierScopeBuffers);
-                                MetalNative.SendVoid(encoder, selPipeline, tick);
-                                MetalNative.SendSetBuffer(encoder, selSetBuffer, words, 0, 0);
+                                encoder.MemoryBarrier(SharpEmu.Gpu.Metal.V2.Mtl.BarrierScopeBuffers);
+                                encoder.SetComputePipelineState(copy);
+                                encoder.SetBuffer(MetalStage.Compute, staging, 0, 0);
+                                encoder.SetBuffer(MetalStage.Compute, labels, 0, 1);
+                                encoder.DispatchThreadgroups(group, threads);
+                                encoder.MemoryBarrier(SharpEmu.Gpu.Metal.V2.Mtl.BarrierScopeBuffers);
+                                encoder.SetComputePipelineState(tick);
+                                encoder.SetBuffer(MetalStage.Compute, words, 0, 0);
                                 break;
                             default:
                                 EndCompute(encoder);
                                 if (@event != 0)
                                 {
                                     value++;
-                                    SharpEmu.Gpu.Metal.V2.MetalV2Native.SendEventValue(commandBuffer, selSignal, @event, value);
-                                    SharpEmu.Gpu.Metal.V2.MetalV2Native.SendEventValue(commandBuffer, selWait, @event, value);
+                                    commandBuffer.SignalEvent(@event, value);
+                                    commandBuffer.WaitForEvent(@event, value);
                                 }
 
                                 if (name is not ("split" or "split_nofence" or "split_untracked"))
@@ -246,15 +234,15 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
                                 break;
                         }
 
-                        MetalNative.SendDispatch(encoder, selDispatch, group, threads);
+                        encoder.DispatchThreadgroups(group, threads);
                     }
 
                     EndCompute(encoder);
-                    MetalNative.SendVoid(commandBuffer, MetalNative.Selector("commit"));
-                    MetalNative.SendVoid(commandBuffer, MetalNative.Selector("waitUntilCompleted"));
-                    Assert.Equal(4u, (uint)MetalNative.SendUInteger(commandBuffer, MetalNative.Selector("status")));
-                    var elapsed = MetalNative.SendDouble(commandBuffer, MetalNative.Selector("GPUEndTime")) -
-                        MetalNative.SendDouble(commandBuffer, MetalNative.Selector("GPUStartTime"));
+                    commandBuffer.Commit();
+                    commandBuffer.WaitUntilCompleted();
+                    Assert.Equal(4u, (uint)commandBuffer.Status());
+                    var elapsed = commandBuffer.GpuEndTime() -
+                        commandBuffer.GpuStartTime();
                     if (@event != 0) MetalNative.SendVoid(@event, selRelease);
                     if (round >= warmup) samples[name].Add(elapsed * 1e6 / pairs);
                 }
@@ -277,7 +265,8 @@ public sealed unsafe partial class MetalEndOfPipeOrderTests
             File.WriteAllText(path, JsonSerializer.Serialize(new {
                 architecture = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString(), pairs,
                 rounds = rounds - warmup, results }, new JsonSerializerOptions { WriteIndented = true }));
-            foreach (var handle in new[] { words, untracked, staging, labels, fence, tick, copy, queue }) MetalNative.SendVoid(handle, selRelease);
+            foreach (var handle in new[] { words, untracked, staging, labels, fence, tick, copy }) MetalNative.SendVoid(handle, selRelease);
+            queue.Release();
         }
         finally
         {
