@@ -39,6 +39,8 @@ public sealed class GpuProcessClient : IDisposable
     private readonly List<Func<TimeSpan, bool>> _syncThreads = new();
     private volatile bool _stopRequested;
     private int _disposed;
+    // One word, because the exit watch reads it from its own thread. Below zero: none.
+    private long _parentGoneDeadlineTicks = -1;
 
     private GpuProcessClient(GpuRemoteChannel channel, int parentProcessId, GpuPeerInfo host, long spinNanoseconds)
     {
@@ -90,6 +92,22 @@ public sealed class GpuProcessClient : IDisposable
             }
         }
     }
+
+    /// <summary>
+    /// How long this process may outlive process A before it ends itself, whatever its threads are doing. A record or a
+    /// call can be stuck behind a lock or a GPU wait that only A's work would have ended, and then neither
+    /// <see cref="ParentGone"/> nor the loop gets it out: the spinning ring thread and the shader compiles went on for
+    /// over an hour with no game. Null, the default, never ends the process (clients inside a test or process A). It holds
+    /// past <see cref="Dispose"/>, for a process that hangs on its way out of Main.
+    /// </summary>
+    public TimeSpan? ParentGoneDeadline
+    {
+        get => Volatile.Read(ref _parentGoneDeadlineTicks) is var ticks and >= 0 ? TimeSpan.FromTicks(ticks) : null;
+        set => Volatile.Write(ref _parentGoneDeadlineTicks, value?.Ticks ?? -1);
+    }
+
+    /// <summary>Ends the process without running its teardown, which is what is stuck. Tests replace it.</summary>
+    internal Action<int> EndProcess { get; set; } = RemoteNative._exit;
 
     /// <summary>Taken around every write to the B → A ring (see the type remarks).</summary>
     public object OutboundLock { get; } = new();
@@ -390,7 +408,34 @@ public sealed class GpuProcessClient : IDisposable
         _parentExited.Set();
         Console.Error.WriteLine($"[GPUHOST][INFO] Host process {_parentProcessId} is gone; exiting.");
         Channel.MarkPeerExited();
+        // On a thread of its own, started first: what ParentGone calls may be what hangs.
+        new Thread(EndAfterDeadline, 256 * 1024) { IsBackground = true, Name = "SharpEmu GPU host exit deadline" }.Start();
         TellParentGone();
+    }
+
+    private void EndAfterDeadline()
+    {
+        // Attach starts the watch before its caller can set the deadline, so it is read as time passes.
+        var start = RemoteNative.MonotonicNanoseconds();
+        while (true)
+        {
+            var waited = TimeSpan.FromTicks((RemoteNative.MonotonicNanoseconds() - start) / 100);
+            var limit = ParentGoneDeadline;
+            if (limit is null && Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            if (limit is { } deadline && waited >= deadline)
+            {
+                Console.Error.WriteLine(
+                    $"[GPUHOST][ERROR] Still running {waited.TotalSeconds:F0} s after host process {_parentProcessId} went away; ending without teardown.");
+                EndProcess(ExitHostGone);
+                return;
+            }
+
+            Thread.Sleep(50);
+        }
     }
 
     private void TellParentGone() => Interlocked.Exchange(ref _parentGone, null)?.Invoke();

@@ -248,6 +248,9 @@ internal static unsafe class RemoteNative
     [DllImport("libc")]
     public static extern int getppid();
 
+    [DllImport("libc")]
+    public static extern void _exit(int status);
+
     [DllImport("libc", SetLastError = true)]
     public static extern int kill(int pid, int signal);
 
