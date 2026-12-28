@@ -168,6 +168,55 @@ public static partial class Gen5VectorObservationAnalysis
         return (live, observed);
     }
 
+    /// <summary>
+    /// The V_RCP_F32s whose result reaches a rounding to a whole number through at most one multiply or add under the same
+    /// EXEC (by PC). There a reciprocal one ulp off can move the product across a whole number: ceil(rcp(984) * 1968).
+    /// </summary>
+    public static HashSet<uint> ReciprocalsFeedingRounding(Gen5ShaderProgram program)
+    {
+        var result = new HashSet<uint>();
+        VectorRegisterSet direct = default, scaled = default;
+        for (var index = program.Instructions.Count - 1; index >= 0; index--)
+        {
+            var instruction = program.Instructions[index];
+            var rounds = instruction.Opcode is "VCeilF32" or "VFloorF32" or "VRndneF32" or "VTruncF32" or
+                "VCvtI32F32" or "VCvtU32F32" or "VCvtRpiI32F32" or "VCvtFlrI32F32";
+            if (!rounds && direct.IsEmpty && scaled.IsEmpty)
+            {
+                continue;
+            }
+
+            if (Gen5IrBranchResolver.Instance.IsBranch(instruction) || !TryDescribe(instruction, out var effect) ||
+                effect.Exec != ExecEffect.None)
+            {
+                direct = scaled = default;
+                continue;
+            }
+
+            var written = instruction.Destinations is [{ Kind: Gen5OperandKind.VectorRegister } destination, ..]
+                ? destination.Value
+                : (uint?)null;
+            var feeds = written is { } register && direct.Contains(register);
+            if (instruction.Opcode == "VRcpF32" && (feeds || (written is { } reciprocal && scaled.Contains(reciprocal))))
+            {
+                result.Add(instruction.Pc);
+            }
+
+            direct = direct.Except(effect.Writes);
+            scaled = scaled.Except(effect.Writes);
+            if (rounds)
+            {
+                direct = direct.Union(effect.Reads);
+            }
+            else if (feeds && instruction.Opcode is "VMulF32" or "VAddF32" or "VSubF32" or "VSubrevF32")
+            {
+                scaled = scaled.Union(effect.Reads);
+            }
+        }
+
+        return result;
+    }
+
     public static bool PreservesUnreadVector(Gen5ShaderInstruction instruction, uint register) =>
         !Gen5IrBranchResolver.Instance.IsBranch(instruction) && TryDescribe(instruction, out var effect) &&
         effect.Exec == ExecEffect.None && !effect.Reads.Contains(register) && !effect.CrossReads.Contains(register) &&

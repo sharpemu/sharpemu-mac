@@ -101,6 +101,51 @@ public sealed class Gen5MslDivisionTests(ITestOutputHelper output)
         0xBF810000,             // s_endpgm
     ];
 
+    // How a shader counts tiles: ceil(rcp(d) * n), with the plain V_RCP_F32 (upstream 4f0a8f32d).
+    private static readonly uint[] RoundedProduct =
+    [
+        0x342A0083,             // v_lshlrev_b32 v21, 3, v0                         (local id * 8)
+        0xE0341000, 0x80020015, // buffer_load_dwordx2 v[0:1], v21, s[8:11], 0 offen  (n, d)
+        0xBF8C3F70,             // s_waitcnt vmcnt(0)
+        0x7E045501,             // v_rcp_f32 v2, v1
+        0x10040500,             // v_mul_f32 v2, v0, v2
+        0x7E004502,             // v_ceil_f32 v0, v2
+        0xE0701000, 0x80020015, // buffer_store_dword v0, v21, s[8:11], 0 offen
+        0xBF810000,             // s_endpgm
+    ];
+
+    // The product of a whole multiple and the correctly rounded reciprocal, rounded up: one ulp more in the reciprocal
+    // makes it one tile more.
+    [Fact]
+    public void ARoundedProductTakesTheCorrectlyRoundedReciprocal()
+    {
+        var shader = Gen5ComputeFixtures.CompileRequestOrThrow(
+            new Gen5ComputeFixture("ceil-rcp", RoundedProduct, StoreScalarResourceBase: 8, StoreBackingBytes: Threads * 8),
+            localSizeX: Threads);
+        Assert.Contains("fma(", shader.Source[shader.Source.IndexOf("kernel void", StringComparison.Ordinal)..], StringComparison.Ordinal);
+        if (!DeviceGateOpen())
+        {
+            return;
+        }
+
+        var inputs = new List<(ulong N, ulong D)> { (BitConverter.SingleToUInt32Bits(1968), BitConverter.SingleToUInt32Bits(984)) };
+        for (var divisor = 1; divisor <= 2048; divisor++)
+        {
+            foreach (var factor in new[] { 1, 2, 3, 5, 7 })
+            {
+                inputs.Add((BitConverter.SingleToUInt32Bits(divisor * factor), BitConverter.SingleToUInt32Bits(divisor)));
+            }
+        }
+
+        var results = Run(shader, inputs, 8, 4);
+        Report(inputs.Count, Enumerable.Range(0, inputs.Count).Select(index =>
+        {
+            var reciprocal = BitConverter.UInt32BitsToSingle(Reciprocal((uint)inputs[index].D));
+            var product = BitConverter.UInt32BitsToSingle((uint)inputs[index].N) * reciprocal;
+            return (inputs[index].N, inputs[index].D, results[index], (ulong)BitConverter.SingleToUInt32Bits(MathF.Ceiling(product)));
+        }));
+    }
+
     // Every quotient of the integer division sequence is exact.
     [Fact]
     public void UnsignedDivisionThroughTheIntegerReciprocalIsExact()
