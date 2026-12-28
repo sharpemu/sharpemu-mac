@@ -111,6 +111,46 @@ public sealed class UnkeptMaterializationTests : IDisposable
         Assert.Equal((5, 2, 1), (Counter(report, "hits"), Counter(report, "misses"), Counter(report, "remembered")));
     }
 
+    // The lists a specialization is gathered in are the thread's: what a draw was given stays as it is when the next one,
+    // of another shape, is gathered in them, and gathering costs less than with new lists.
+    [Fact]
+    public void ASpecializationIsTheDrawsOwnAndCostsOnlyItself()
+    {
+        var plan = ImageAndBuffers();
+        ResourceSpecialization Build(bool mirrored)
+        {
+            var words = Words();
+            if (mirrored) words[8] |= 7;
+            var snapshot = new ResourceSnapshot();
+            var specialization = new ResourceSpecialization();
+            Assert.True(ResourceMaterializer.Materialize(plan, Inputs(words), ref snapshot, ref specialization));
+            return specialization;
+        }
+
+        var bytes = new long[2];
+        foreach (var scratch in new[] { 0, 1 })
+        {
+            Set(memo: 0, demand: 1, scratch);
+            var plain = Build(false);
+            var kept = plain.Clone();
+            var mirrored = Build(true);
+            Assert.NotEqual(plain, mirrored);
+            var again = Build(false);
+            Assert.NotSame(plain, again);
+            Assert.NotSame(plain.Buffers, again.Buffers);
+            Assert.NotSame(plain.Images, again.Images);
+            Assert.NotSame(plain.Samplers, again.Samplers);
+            again.Images.Clear();
+            again.Buffers.Clear();
+            Assert.Equal(kept, plain);
+            Assert.Equal(kept, Build(false));
+            bytes[scratch] = AllocationMeasurement.LeastOnCurrentThread(() => Build(false));
+        }
+
+        _output.WriteLine($"new lists {bytes[0]} B, the thread's {bytes[1]} B");
+        Assert.True(bytes[1] < bytes[0], $"{bytes[1]} {bytes[0]}");
+    }
+
     // Draws of one program with other images of the same kind: a memo each, one specialization, and one array for equal words. The
     // key words are the snapshot's own unless building changed them.
     [Theory]

@@ -3935,7 +3935,10 @@ public static partial class ResourceMaterializer
         var mappingCursor = snapshot.FlattenedTable.Length;
         Array.Resize(ref snapshot.FlattenedTable, checked(mappingCursor + mappingWordCount));
         var imageCursor = info.Images.Count;
-        var images = new List<ImageSpecialization>(imageCount);
+        var scratch = TakeSpecializationScratch();
+        var images = scratch.Compact.Images;
+        images.Clear();
+        images.EnsureCapacity(imageCount);
         foreach (var image in info.Images)
         {
             images.Add(new ImageSpecialization(
@@ -4063,7 +4066,8 @@ public static partial class ResourceMaterializer
 
         snapshot.BindlessTables = bindlessOutputs;
 
-        var buffers = new List<BufferSpecialization>(info.Buffers.Count);
+        var buffers = scratch.Compact.Buffers;
+        buffers.Clear();
         for (var index = 0; index < info.Buffers.Count; index++)
         {
             var descriptor = snapshot.Buffers[index];
@@ -4481,7 +4485,8 @@ public static partial class ResourceMaterializer
         // owns their words and the run-time key mapping sits in the flattened table.
         var baseBufferCount = buffers.Count;
         var bufferCursor = snapshot.Buffers.Length;
-        var candidateTables = new List<BufferCandidateTableSpecialization>(snapshot.BufferCandidateTables.Count);
+        var candidateTables = scratch.Compact.BufferCandidateTables;
+        candidateTables.Clear();
         foreach (var table in snapshot.BufferCandidateTables)
         {
             if (table.Descriptors.Count == 0 || table.Keys.Count == 0)
@@ -4527,24 +4532,21 @@ public static partial class ResourceMaterializer
             return false;
         }
 
-        specialization = new ResourceSpecialization
-        {
-            BaseBufferCount = baseBufferCount,
-            StableImageBindings = plan.StableImageBindings,
-            Buffers = buffers,
-            Images = images,
-            BufferCandidateTables = candidateTables,
-            ImageDescriptorGroups = plan.StableImageBindings || plan.FixedDenseStorageTables
+        scratch.Compact.Fill(baseBufferCount, plan.StableImageBindings,
+            plan.StableImageBindings || plan.FixedDenseStorageTables
                 ? []
                 : DescriptorBindingAliases.Group(snapshot.Images, snapshot.Images.Length, images, info.Images),
-            SamplerDescriptorGroups = plan.FixedDenseStorageTables || plan.ImageLimits.SeparatesSamplers(plan)
+            plan.FixedDenseStorageTables || plan.ImageLimits.SeparatesSamplers(plan)
                 ? []
                 : DescriptorBindingAliases.Group(snapshot.Samplers, Math.Min(info.Samplers.Count, snapshot.Samplers.Length)),
-            Samplers = samplers,
-        };
-        specialization = IndexSampledTables(plan, specialization, snapshot);
-        if (CanUseIndependentBindings(plan, specialization))
-            UseIndependentBindings(plan, specialization);
+            samplers);
+        var built = IndexSampledTables(plan, scratch.Compact, snapshot, scratch);
+        if (!ReferenceEquals(built, scratch.Compact))
+            snapshot.CompactImageSpecialization = scratch.Compact.Clone();
+        if (CanUseIndependentBindings(plan, built))
+            UseIndependentBindings(plan, built);
+        specialization = built.Clone();
+        _spareSpecialization = scratch;
         specializedSnapshot = snapshot;
         return true;
     }
@@ -4907,7 +4909,8 @@ public static partial class ResourceMaterializer
             canonical = canonical.Clone();
             IndirectImageLayout.Order(canonical.Images, plan.Info.Images.Count, null, null);
         }
-        return IndexSampledTables(plan, canonical, null);
+        // The scratch is this call's alone: what comes back may be one of its objects.
+        return IndexSampledTables(plan, canonical, null, new SpecializationScratch());
     }
 
     private static bool CanUseIndependentBindings(ShaderResourcePlan plan, ResourceSpecialization specialization) =>

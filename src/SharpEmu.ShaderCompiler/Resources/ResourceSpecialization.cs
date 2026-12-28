@@ -72,8 +72,8 @@ public readonly record struct ImageSpecialization(
 public sealed class ResourceSpecialization : IEquatable<ResourceSpecialization>
 {
     // The plan's base buffer count; Buffers beyond it are materialized candidates.
-    public int BaseBufferCount { get; init; }
-    public bool StableImageBindings { get; init; }
+    public int BaseBufferCount { get => _baseBufferCount; init => _baseBufferCount = value; }
+    public bool StableImageBindings { get => _stableImageBindings; init => _stableImageBindings = value; }
     // The lists start empty on first read rather than in the constructor: every draw builds one
     // of these with all of them set, and eager initializers allocated six lists it replaced.
     public List<BufferSpecialization> Buffers { get => _buffers ??= []; init => _buffers = value; }
@@ -87,6 +87,8 @@ public sealed class ResourceSpecialization : IEquatable<ResourceSpecialization>
     // before samplers were specialized.
     public List<SamplerSpecialization> Samplers { get => _samplers ??= []; init => _samplers = value; }
 
+    private int _baseBufferCount;
+    private bool _stableImageBindings;
     private List<BufferSpecialization>? _buffers;
     private List<ImageSpecialization>? _images;
     private List<BufferCandidateTableSpecialization>? _bufferCandidateTables;
@@ -185,6 +187,39 @@ public sealed class ResourceSpecialization : IEquatable<ResourceSpecialization>
         SamplerDescriptorGroups = [.. SamplerDescriptorGroups],
         Samplers = [.. Samplers],
     };
+
+    // For the materializer's own scratch only (ResourceMaterializer.SpecializationScratch): everything but the buffers, images
+    // and candidate tables, which it has filled in place.
+    internal void Fill(int baseBufferCount, bool stableImageBindings, List<uint> imageGroups, List<uint> samplerGroups,
+        List<SamplerSpecialization> samplers)
+    {
+        _baseBufferCount = baseBufferCount;
+        _stableImageBindings = stableImageBindings;
+        _imageDescriptorGroups = imageGroups;
+        _samplerDescriptorGroups = samplerGroups;
+        _samplers = samplers;
+    }
+
+    // As Clone into this scratch object, with the first images only and room for more.
+    internal void FillFrom(ResourceSpecialization source, int images, int imageCapacity)
+    {
+        _baseBufferCount = source._baseBufferCount;
+        _stableImageBindings = source._stableImageBindings;
+        Refill(Buffers, source.Buffers);
+        Refill(BufferCandidateTables, source.BufferCandidateTables);
+        Refill(ImageDescriptorGroups, source.ImageDescriptorGroups);
+        Refill(SamplerDescriptorGroups, source.SamplerDescriptorGroups);
+        Refill(Samplers, source.Samplers);
+        Images.Clear();
+        Images.EnsureCapacity(imageCapacity);
+        Images.AddRange(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(source.Images)[..images]);
+
+        static void Refill<T>(List<T> list, List<T> from)
+        {
+            list.Clear();
+            list.AddRange(from);
+        }
+    }
 
     // The specialization of a plan before any draw: raw buffers and the tracked image classes. An image every access of
     // which is a DIM_CUBE instruction is a cube: nothing else can be read through it (ImageResource.CubeAccess).

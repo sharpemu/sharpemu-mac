@@ -1386,17 +1386,27 @@ public static class DeviceAddressRangePlanner
         return AddsInterpretedRanges(plan) ? AddFunctionAndTableRanges(plan, evaluator, result) : result;
     }
 
+    // What AddFunctionAndTableRanges gathers in; its result is a copy, and it does not call itself.
+    [ThreadStatic]
+    private static List<DeviceAddressRange>? _gatheredRanges;
+
+    [ThreadStatic]
+    private static HashSet<(ulong Base, ulong Size, bool Written)>? _gatheredFunctionRanges;
+
     private static DeviceAddressRange[] AddFunctionAndTableRanges(ShaderResourcePlan plan, RuntimeValueEvaluator evaluator, DeviceAddressRange[] planned)
     {
-        var functionRanges = new List<DeviceAddressRange>(planned);
-        var seen = new HashSet<(ulong Base, ulong Size, bool Written)>();
+        var functionRanges = _gatheredRanges ??= [];
+        var seen = _gatheredFunctionRanges ??= [];
+        functionRanges.Clear();
+        seen.Clear();
+        functionRanges.AddRange(planned);
+        Span<uint> words = stackalloc uint[4];
         foreach (var memory in plan.Memory.Entries)
         {
             if (!plan.IsFunctionBuffer(memory)) continue;
             if (!plan.Memory.TryGetIndex(memory.Pc, memory.ComponentIndex, out var memoryIndex) ||
                 plan.RuntimeAccess(memoryIndex)?.Handle is not { Kind: ScalarValueKind.BufferHandle, Operands.Length: 4 } handle)
                 throw new ResourcePlanException(MissingFunctionDescriptor);
-            var words = new uint[4];
             var resolved = true;
             for (var component = 0; component < 4 && resolved; component++)
                 resolved = evaluator.Evaluate(handle.Operands[component], out words[component]);
