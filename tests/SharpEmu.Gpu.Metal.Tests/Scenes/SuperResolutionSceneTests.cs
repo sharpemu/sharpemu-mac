@@ -159,9 +159,8 @@ public sealed class SuperResolutionSceneTests(ITestOutputHelper output) : SceneT
         Assert.Equal(nearerIsGreater, Reversed()); // nothing drawn since: what was known stays
     }
 
-    // The two ways a capture reaches the Metal dump (MetalSuperResolutionCapture) in the process that runs the
-    // dispatches: F10 in the game window (RequestCaptureFromWindow: any context, four dispatches) and the guest's
-    // scePsmlMfsrRequestCapture, which the split's guest process relays (RequestCaptureForContext). Each captured
+    // The two ways a capture reaches the Metal dump (MetalSuperResolutionCapture): F10 in the game window (RequestCaptureFromWindow: any context, four dispatches) and the guest's
+    // scePsmlMfsrRequestCapture (RequestCaptureForContext). Each captured
     // dispatch writes <frame>-<input>.bin + .json for every input and the output; the capture then reads as finished
     // and a second request is accepted.
     [Theory]

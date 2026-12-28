@@ -151,8 +151,8 @@ public sealed class GpuCommandInterpreterSubmitCopyTests
         Assert.Equal(gpuProduced ? 11u : 7u, runner.Interpreter.Registers.Shader[0x10]);
     }
 
-    // The split's copy holds packet words only: a register table, embedded in the root or not, is read from memory as
-    // it was before the copy crossed, and the host is not asked whether the GPU wrote it.
+    // A copy may hold the packet words only: a register table, embedded in the root or not, is then read from memory,
+    // and the host is not asked whether the GPU wrote it.
     [Fact]
     public void APacketsOnlyCopy_ReadsRegisterTablesFromMemory()
     {

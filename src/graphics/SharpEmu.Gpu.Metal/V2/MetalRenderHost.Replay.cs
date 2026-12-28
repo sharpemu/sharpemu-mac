@@ -63,8 +63,6 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// the worker ran: a relay command between two items breaks the chain. The slice mode
 /// (SHARPEMU_METAL_V2_COMMAND_THREAD=0) has no sequence, so nothing replays there.
 ///
-/// Replay lives wholly in the GPU process: the shared engine and this host both run there (SplitGpuHost composes
-/// MetalV2Backend in process B and runs the submitted command streams itself), so nothing of it crosses the split.
 /// SHARPEMU_DRAW_REPLAY=0 / SHARPEMU_DISPATCH_REPLAY=0 (upstream's switches, read by the engine too) turn it off.
 /// </summary>
 internal sealed partial class MetalRenderHost

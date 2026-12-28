@@ -7,9 +7,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
 ## Requirements
 
-- macOS 15 or later. `scripts/macos/build-app.sh` writes `LSMinimumSystemVersion`
-  15.0 into the bundle unless `SHARPEMU_MIN_MACOS` says otherwise.
-- An Apple Silicon Mac with Rosetta 2, or an Intel Mac.
+- macOS 26.5 or later, to run SharpEmu. `scripts/macos/build-app.sh` writes it into
+  the bundle as `LSMinimumSystemVersion`, and the program itself refuses to start on
+  an older system with a message that says so.
+- An Apple silicon Mac. There is no build for Intel Macs.
 - The .NET SDK named in [`global.json`](../../global.json): version `10.0.103`,
   with roll-forward to later feature bands (`latestFeature`).
 - The Xcode command line tools (`xcode-select --install`). The build hooks and
@@ -22,25 +23,16 @@ Full Xcode is not needed to build or run SharpEmu. Metal shaders are compiled
 at run time from generated source, so the build has no offline shader step.
 Only `tools/SharpEmu.Tools.ShaderDump/check-corpus.sh` calls `xcrun metal`.
 
-Install Rosetta 2 on Apple Silicon with `softwareupdate --install-rosetta`.
+Rosetta 2 is not needed. Only the tests of the CPU translator use it, as a reference
+to compare with ([Testing](testing.md)).
 
-## Why the host process is x86-64
+## One native process
 
-The CPU backend runs the guest's x86-64 code natively, so the host process has
-to be x86-64. On Apple Silicon that means the `osx-x64` build running under
-Rosetta 2. It is the default and the one that ships:
-
-- `Directory.Build.props` pins the macOS runtime identifier of `SharpEmu.CLI`
-  to `osx-x64`, whatever the build machine's architecture.
-- Building with `-r osx-arm64` alone fails with an explicit error
-  (`src/SharpEmu.CLI/SharpEmu.CLI.csproj`).
-- At start-up the CLI rejects a process that is not x86-64 and prints how to
-  install Rosetta (`CheckHostArchitecture` in `src/SharpEmu.CLI/Program.cs`).
-
-`-p:SharpEmuNativeArm64=true` builds the other kind of emulator, a native
-arm64 process that translates the guest's code and needs no Rosetta. It will
-replace the `osx-x64` build once it runs everything as well. See
-[Native arm64 guest execution](arm64-execution.md).
+The macOS build is `osx-arm64` and nothing else. It translates the guest's x86-64
+code to ARM64 while the game runs; see
+[Native arm64 guest execution](arm64-execution.md). `Directory.Build.props` pins the
+runtime identifier, and a build for `osx-x64` is refused
+(`src/SharpEmu.CLI/SharpEmu.CLI.csproj`).
 
 ## Build and test
 
@@ -51,16 +43,9 @@ dotnet test SharpEmu.slnx -c Release
 ```
 
 The CLI and GUI are one executable. After a Release build it is
-`artifacts/bin/Release/net10.0/osx-x64/SharpEmu` (`Debug` for a Debug build).
+`artifacts/bin/Release/net10.0/osx-arm64/SharpEmu` (`Debug` for a Debug build).
 Without arguments it opens the GUI; with a game path it runs the game. See
 [Running games](running-games.md).
-
-After each build and publish of `SharpEmu.CLI`, the target in
-`build/platforms/macos/macos.targets` runs
-`build/platforms/macos/place-host-stack.py` on the executable. The script moves
-the read-only `__LINKEDIT` segment so that Rosetta places the process's initial
-stack above the guest address limit instead of inside address ranges that titles
-map at fixed addresses. It needs `python3`.
 
 [Testing](testing.md) describes the test suites and which of them need a
 Metal device.
@@ -73,42 +58,39 @@ scripts/macos/build-app.sh
 
 The script:
 
-1. Publishes `SharpEmu.CLI` for `osx-x64`, self-contained, as a directory (not a
+1. Publishes `SharpEmu.CLI` for `osx-arm64`, self-contained, as a directory (not a
    single file) and with ReadyToRun code. The directory layout keeps
    `<base>/plugins` valid for the managed plugin resolver and for FFmpeg, and
-   ReadyToRun shortens start-up under Rosetta.
+   ReadyToRun shortens start-up.
 2. Copies the publish output to `SharpEmu.app/Contents/MacOS` and writes
    `Info.plist` from `build/platforms/macos/Info.plist.in`.
 3. Embeds `Contents/Resources/build-info.json` (source revision and SDK version,
    from `scripts/macos/build-metadata.py`). The script fails if the source tree
    changed while it was publishing.
-4. Thins universal binaries (Skia, HarfBuzz) to their x86-64 slice.
+4. Thins universal binaries (Skia, HarfBuzz) to their arm64 slice.
 5. Runs the output policy check (see below).
 6. Signs the bundle, verifies the signature and, if credentials are present,
    notarizes it.
-7. Writes `sharpemu-<version>-osx-x64-app.zip` with `ditto`, which keeps the
+7. Writes `sharpemu-<version>-osx-arm64-app.zip` with `ditto`, which keeps the
    attributes the signature covers. The version comes from `SharpEmuVersion` in
    `Directory.Build.props`.
 
 Output goes to `artifacts/macos/`:
 `SharpEmu.app`, the zip, and an optional disk image.
 
-`SHARPEMU_MAC_NATIVE_ARM64=1 scripts/macos/build-app.sh` does the same for the
-native arm64 emulator. That bundle has a single arm64 process, so it carries
-neither a GPU host nor a second launcher. It goes to `artifacts/macos-arm64/`, needs
-macOS 26.5 and is packed as `sharpemu-<version>-osx-arm64-app.zip`.
+The script refuses the switches of build variants that no longer exist
+(`SHARPEMU_MAC_NATIVE_ARM64`, `SHARPEMU_MAC_GPU_HOST`, `SHARPEMU_MAC_NATIVE_GUI`).
 
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `SHARPEMU_OUTPUT_DIR` | `artifacts/macos` | Where `SharpEmu.app` is written. |
 | `SHARPEMU_BUNDLE_ID` | `io.github.sharpemu.mac` | `CFBundleIdentifier`. |
-| `SHARPEMU_MAC_NATIVE_ARM64` | `0` | `1` builds the native arm64 emulator. |
-| `SHARPEMU_MIN_MACOS` | `15.0` | `LSMinimumSystemVersion`. |
+| `SHARPEMU_MIN_MACOS` | `26.5` | `LSMinimumSystemVersion`. The program checks for 26.5 by itself. |
 | `SHARPEMU_CODESIGN_IDENTITY` | unset (ad-hoc) | Signing identity. |
 | `SHARPEMU_MAC_R2R` | `true` | `false` publishes without ReadyToRun. |
 | `SHARPEMU_MAC_FORBID_SDL` | `1` | `0` allows SDL3 in the output, for bisecting only. |
 | `SHARPEMU_MAC_KEEP_UNIVERSAL` | `0` | `1` keeps the other architecture's slices in universal libraries. |
-| `SHARPEMU_MAC_DMG` | `0` | `1` also writes a disk image, `sharpemu-<version>-osx-x64.dmg`. |
+| `SHARPEMU_MAC_DMG` | `0` | `1` also writes a disk image, `sharpemu-<version>-osx-arm64.dmg`. |
 | `SHARPEMU_BUILD_WORKERS` | `2` | Maximum MSBuild workers. |
 | `SHARPEMU_MAC_GET_TASK_ALLOW` | `0` | `1` adds `get-task-allow`. For local measurement builds only. |
 
@@ -121,12 +103,9 @@ The macOS build is Metal, AppKit, GameController and CoreAudio only. A publish
 fails if its closure contains Vulkan, MoltenVK, SDL3, Silk.NET, the Windows or
 X11 Avalonia backends, or the Vulkan and SDL adapter assemblies
 (`build/platforms/macos/macos.targets`). The finished output must also contain
-no forbidden native libraries, and every Mach-O file must have an x86-64 slice
-(`build/platforms/macos/check-macos-output.sh`). The one exception is the
-two-process split's native GPU host (`src/SharpEmu.GpuHost`, osx-arm64, used
-when `SHARPEMU_GPU_PROCESS=1`), whose publish output is checked for an arm64
-slice instead. `build-app.sh` bundles it in `Contents/MacOS/gpuhost/`
-(`SHARPEMU_MAC_GPU_HOST=0` leaves it out).
+no forbidden native libraries, and every Mach-O file must have an arm64 slice; in
+the app bundle it must be the only one
+(`build/platforms/macos/check-macos-output.sh`).
 
 ## Signing and entitlements
 
@@ -155,8 +134,8 @@ never need it. An ad-hoc signed bundle is not accepted by `spctl`; see
 CI also publishes the CLI as a flat directory for comparison:
 
 ```sh
-dotnet publish src/SharpEmu.CLI/SharpEmu.CLI.csproj -c Release -r osx-x64 --self-contained true
+dotnet publish src/SharpEmu.CLI/SharpEmu.CLI.csproj -c Release -r osx-arm64 --self-contained true
 ```
 
-The release workflow packs this directory as `sharpemu-<version>-osx-x64.tar.gz`
+The release workflow packs this directory as `sharpemu-<version>-osx-arm64.tar.gz`
 next to the app bundle zip.

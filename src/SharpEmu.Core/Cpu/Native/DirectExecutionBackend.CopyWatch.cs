@@ -18,8 +18,7 @@ public sealed unsafe partial class DirectExecutionBackend
 	/// <summary>
 	/// A copy or fill stub with <see cref="GuestCopyWatchMap"/>'s test for destinations of a page or more. A copy with a
 	/// watched page under it calls the managed export, which reports the range to the GPU caches once and writes it
-	/// through the backing; without it every watched page faults, and under the GPU process each fault is a signal and a
-	/// blocking call. The backing has none of the guest's page protection, so the call is a request the dispatch answers
+	/// through the backing; without it every watched page faults. The backing has none of the guest's page protection, so the call is a request the dispatch answers
 	/// with the export only where the guest may make the copy itself (CopyRequestThroughExport). Any answer but the
 	/// destination runs the stub, whose own access is then the guest's fault. The test stands behind the stub, so a shorter
 	/// copy pays one compare. It reads RDI and RDX, which both stubs take alike (destination, source or value, length), and
@@ -91,7 +90,7 @@ public sealed unsafe partial class DirectExecutionBackend
 
 	/// <summary>
 	/// The offset of the instruction behind the stub's only call, or 0 when it has none: the return address that tells its
-	/// request from a guest call. Read from the code as it is installed, which AsInstalled may have moved.
+	/// request from a guest call. Read from the code as it is installed.
 	/// </summary>
 	internal static int CallReturnOffset(IReadOnlyList<byte> code)
 	{

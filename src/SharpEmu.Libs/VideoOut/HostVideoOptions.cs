@@ -50,8 +50,7 @@ public enum GuestDisplayResolution
     Hd720,
 
     /// <summary>The largest console output mode that fits the chosen output resolution; see
-    /// <see cref="HostVideoOptions.EffectiveDisplayResolution"/>. Last so the values the
-    /// split GPU process receives keep their meaning.</summary>
+    /// <see cref="HostVideoOptions.EffectiveDisplayResolution"/>.</summary>
     Auto,
 }
 
@@ -255,19 +254,12 @@ public static class HostVideoHost
     /// <summary>The highest refresh rate in hertz of the display the game window is on; 0 until a window publishes it.</summary>
     public static int DisplayRefreshRate => Volatile.Read(ref _displayRefreshRate);
 
-    /// <summary>
-    /// Raised with the new rate when <see cref="PublishDisplayRefreshRate"/> changes it: the split's GPU process,
-    /// which has the window, sends it on to the guest process, which answers the video-out exports from it.
-    /// </summary>
-    public static event Action<int>? DisplayRefreshRateChanged;
-
     // Public for the SDL adapter (and a host presenter) that knows the display the window is on.
     public static void PublishDisplayRefreshRate(int refreshRate)
     {
         if (Interlocked.Exchange(ref _displayRefreshRate, refreshRate) != refreshRate)
         {
             Console.Error.WriteLine($"[LOADER][INFO] Host display refresh rate: {refreshRate} Hz.");
-            DisplayRefreshRateChanged?.Invoke(refreshRate);
         }
     }
 
@@ -289,7 +281,6 @@ public static class HostVideoHost
             : null;
     }
 
-    // Public for the two-process split's GPU process, which answers the guest process's question with it.
     public static bool IsHdrOutputSupported =>
         Volatile.Read(ref _videoConfigured) && CurrentOptions.HdrMode != HostHdrMode.Off &&
         _queryHdrOutputSupport();

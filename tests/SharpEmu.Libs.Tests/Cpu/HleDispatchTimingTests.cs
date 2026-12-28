@@ -186,7 +186,7 @@ public sealed class HleDispatchTimingTests
         var open = new List<int>();
         void Note()
         {
-            var call = OverlayTelemetry.RoundTripForTests(OverlayTelemetry.CurrentThreadIdForTests, (_, _) => { }, []);
+            var call = OverlayTelemetry.TakeCallsForTests(OverlayTelemetry.CurrentThreadIdForTests, []);
             open.Add(call.StartTicks == 0 ? -1 : call.Import);
         }
 

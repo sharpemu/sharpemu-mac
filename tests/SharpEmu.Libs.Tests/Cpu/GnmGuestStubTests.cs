@@ -4,7 +4,6 @@
 using SharpEmu.GnmMode.Libraries.Gnm;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Tests.Agc;
-using System.Runtime.InteropServices;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Cpu;
@@ -22,7 +21,7 @@ public sealed unsafe class GnmGuestStubTests
     [InlineData(GnmGuestStubs.SetCsShaderNid)]
     public void TheShaderStubWritesWhatTheExportWritesAndDeclinesTheRest(string nid)
     {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!GuestExecution.IsAvailable)
         {
             return;
         }
@@ -118,7 +117,7 @@ public sealed unsafe class GnmGuestStubTests
     [Fact]
     public void TheUserPaQueryAnswersLikeTheExport()
     {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!GuestExecution.IsAvailable)
         {
             return;
         }

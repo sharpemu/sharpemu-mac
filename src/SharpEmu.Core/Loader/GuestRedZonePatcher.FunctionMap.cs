@@ -103,8 +103,8 @@ internal static partial class GuestRedZonePatcher
         return new FunctionMap(segments, unwindStarts, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
     }
 
-    // Offline measurement hook: the red-zone pass's site scan (no patching) with red-zone protection and the vector
-    // store split on, the unwind table passed through adjustUnwindStarts. Used by the opt-in loader harness test.
+    // Offline measurement hook: the red-zone pass's site scan (no patching) with red-zone protection on,
+    // the unwind table passed through adjustUnwindStarts. Used by the opt-in loader harness test.
     internal static PatchResult ScanRedZoneSitesForTest(
         IVirtualMemory memory, IReadOnlyList<ProgramHeader> programHeaders, ulong imageBase, Func<ulong[], ulong[]>? adjustUnwindStarts,
         Func<FunctionMap, Progress>? progress = null)
@@ -114,7 +114,7 @@ internal static partial class GuestRedZonePatcher
             return default;
         }
 
-        _ = CollectPatchSites(memory, programHeaders, imageBase, functionMap, protectRedZone: true, splitVectorStores: true,
+        _ = CollectPatchSites(memory, programHeaders, imageBase, functionMap, protectRedZone: true,
             rewriteInstructions: false, out var result, out _, progress?.Invoke(functionMap));
         return result;
     }

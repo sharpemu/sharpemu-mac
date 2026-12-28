@@ -1,20 +1,12 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Diagnostics;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using Iced.Intel;
-using SharpEmu.Core.Cpu;
 using SharpEmu.Core.Cpu.Native;
-using SharpEmu.Core.Cpu.Native.Platform;
-using SharpEmu.Core.Memory;
 using SharpEmu.HLE;
-using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Tests.Agc;
-using SharpEmu.Libs.Tests.Memory;
-using SharpEmu.Libs.Tests.Memory.HostViews;
 using Xunit;
 using static Iced.Intel.AssemblerRegisters;
 
@@ -40,7 +32,7 @@ public sealed unsafe class AgcReleaseMemStubTests
     private const int EntryRspSlot = 26;
     private const int SlotCount = 27;
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void TheStubWritesWhatTheExportWritesAndDeclinesTheRest()
     {
         using var stub = new Harness(fallback => DirectExecutionBackend.EmitGuestAgcStub(Nid, fallback));
@@ -156,106 +148,6 @@ public sealed unsafe class AgcReleaseMemStubTests
         Assert.True(DirectExecutionBackend.EmitGuestAgcStub(Nid, 0x1000).ToArray().AsSpan().IndexOf(snippet.ToArray()) < 0);
     }
 
-    /// <summary>
-    /// Nanoseconds per call through the real import trampoline, the export as a builder leaf against the stub
-    /// (SHARPEMU_GATEWAY_BENCH_OUTPUT names the report file, with ".release" added; ordinary runs measure nothing).
-    /// </summary>
-    [NativeX64Fact]
-    public void ReleaseMemCallCostMeasurement()
-    {
-        var output = Environment.GetEnvironmentVariable("SHARPEMU_GATEWAY_BENCH_OUTPUT");
-        if (string.IsNullOrEmpty(output))
-        {
-            return;
-        }
-
-        Exception? failure = null;
-        var lines = new List<string>();
-        var thread = new Thread(() =>
-        {
-            try
-            {
-                Measure(lines);
-            }
-            catch (Exception exception)
-            {
-                failure = exception;
-            }
-        }, 16 << 20);
-        thread.Start();
-        thread.Join();
-        File.WriteAllLines(output + ".release", lines);
-        Assert.Null(failure);
-    }
-
-    private static void Measure(List<string> lines)
-    {
-        const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic;
-        using var memory = new PhysicalVirtualMemory(viewHost: HostViewMemory.Create(), backingBytes: HostViewTestSupport.BackingSize);
-        Assert.True(memory.TryAllocateGuestMemory(0x10000, 0x4000, out var block));
-        var modules = new ModuleManager();
-        modules.RegisterExports(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5));
-        modules.Freeze();
-        using var backend = new DirectExecutionBackend(modules);
-        var type = typeof(DirectExecutionBackend);
-        type.GetField("_cpuContext", Instance)!.SetValue(backend, new CpuContext(new TrackedCpuMemory(memory), Generation.Gen5));
-        type.GetField("_leafDiagnosticsOff", Instance)!.SetValue(backend, true);
-        var entryType = type.GetNestedType("ImportStubEntry", BindingFlags.NonPublic)!;
-        var entries = Array.CreateInstance(entryType, 1);
-        Assert.True(modules.TryGetExport(Nid, out var export));
-        entries.SetValue(Activator.CreateInstance(entryType, [0x200000UL, Nid, export, false, false, false, false, 0UL]), 0);
-        type.GetField("_importEntries", Instance)!.SetValue(backend, entries);
-        var trampoline = (nint)type.GetMethod("CreateImportHandlerTrampoline", Instance)!.Invoke(backend, [0])!;
-        var hostRspSlot = (ulong*)NativeMemory.AllocZeroed(sizeof(ulong));
-        var hostRspTlsIndex = (uint)type.GetField("_hostRspSlotTlsIndex", Instance)!.GetValue(backend)!;
-        Assert.True(DirectExecutionPlatform.Current.SetTlsValue(hostRspTlsIndex, (nint)hostRspSlot));
-        try
-        {
-            var guestStack = block + 0xF000;
-            using var stub = new Harness(_ => DirectExecutionBackend.EmitGuestAgcStub(Nid, trampoline), hostRspSlot, guestStack);
-            using var managed = new Harness(_ => JumpTo(trampoline), hostRspSlot, guestStack);
-            ulong[] arguments = [block, 0x28, 0x1234, 0, 3, block + 0x8000, 2, 0x1122334455667788, 0, 0, 0, 0];
-            *(ulong*)(block + 0x18) = block + 0x8000;
-            double Nanos(Harness harness, int count)
-            {
-                var ticks = 0L;
-                for (var done = 0; done < count; done += 512)
-                {
-                    *(ulong*)(block + 0x10) = block + PacketOffset;
-                    var start = Stopwatch.GetTimestamp();
-                    harness.Repeat(arguments, 512);
-                    ticks += Stopwatch.GetTimestamp() - start;
-                    Assert.Equal(block + PacketOffset + 512 * 32, *(ulong*)(block + 0x10));
-                }
-
-                return ticks * 1e9 / Stopwatch.Frequency / count;
-            }
-
-            for (var warm = 0; warm < 5; warm++)
-            {
-                Nanos(managed, 200_000);
-                Nanos(stub, 200_000);
-            }
-
-            for (var round = 0; round < 6; round++)
-            {
-                lines.Add(FormattableString.Invariant($"round {round}: export_ns={Nanos(managed, 200_000):F1} stub_ns={Nanos(stub, 200_000):F1}"));
-            }
-        }
-        finally
-        {
-            DirectExecutionPlatform.Current.SetTlsValue(hostRspTlsIndex, 0);
-            NativeMemory.Free(hostRspSlot);
-        }
-    }
-
-    private static List<byte> JumpTo(nint target)
-    {
-        var a = new Assembler(64);
-        DirectExecutionBackend.EmitGuestStubFallback(a, target);
-        return DirectExecutionBackend.AssembleGuestStub(a);
-    }
-
     /// <summary>The managed export's memory: the command buffer block and the six stack words above a return address.</summary>
     private sealed class TwoRegionMemory(byte* block, ulong[] arguments) : ICpuMemory
     {
@@ -302,30 +194,27 @@ public sealed unsafe class AgcReleaseMemStubTests
         private const int AdapterOffset = 0x600;
         private readonly byte* _page;
         private readonly ulong* _slots = (ulong*)NativeMemory.AlignedAlloc(SlotCount * sizeof(ulong), 64);
-        private readonly delegate* unmanaged<ulong, ulong> _entry;
+        private readonly EmittedCodeCaller _caller = new();
 
-        public Harness(Func<nint, List<byte>> emit, ulong* hostRspSlot = null, ulong guestStack = 0)
+        public Harness(Func<nint, List<byte>> emit)
         {
             _page = (byte*)HostMemory.Alloc(null, 4096, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_EXECUTE_READWRITE);
             Assert.True(_page != null);
             NativeMemory.Clear(_slots, SlotCount * sizeof(ulong));
             Place(Fallback(), FallbackOffset, StubOffset);
             Place(emit((nint)(_page + FallbackOffset)), StubOffset, AdapterOffset);
-            Place(Adapter(hostRspSlot, guestStack), AdapterOffset, 4096);
+            Place(Adapter(), AdapterOffset, 4096);
             Assert.True(HostMemory.Protect(_page, 4096, HostMemory.PAGE_EXECUTE_READ, out _));
             HostMemory.FlushInstructionCache(_page, 4096);
-            _entry = (delegate* unmanaged<ulong, ulong>)(_page + AdapterOffset);
         }
 
         public bool FallbackRan => _slots[FallbackRanSlot] != 0;
 
-        public ulong Call(ulong[] arguments) => Repeat(arguments, 1);
-
-        public ulong Repeat(ulong[] arguments, int count)
+        public ulong Call(ulong[] arguments)
         {
             arguments.CopyTo(new Span<ulong>(_slots, ArgumentCount));
             _slots[FallbackRanSlot] = 0;
-            return _entry((ulong)count);
+            return _caller.Call((nint)(_page + AdapterOffset), 1);
         }
 
         public bool FallbackSaw(ulong[] arguments) =>
@@ -334,6 +223,7 @@ public sealed unsafe class AgcReleaseMemStubTests
 
         public void Dispose()
         {
+            _caller.Dispose();
             HostMemory.Free(_page, 0, HostMemory.MEM_RELEASE);
             NativeMemory.AlignedFree(_slots);
         }
@@ -358,7 +248,7 @@ public sealed unsafe class AgcReleaseMemStubTests
         }
 
         // RDI (RCX on Windows) = calls to make: each loads the registers again, over the same six stack words.
-        private List<byte> Adapter(ulong* hostRspSlot, ulong guestStack)
+        private List<byte> Adapter()
         {
             var a = new Assembler(64);
             AssemblerRegister64[] saved = [rbx, rbp, rdi, rsi, r12, r13, r14, r15];
@@ -371,22 +261,7 @@ public sealed unsafe class AgcReleaseMemStubTests
             a.sub(rsp, 56);
             a.mov(r12, OperatingSystem.IsWindows() ? rcx : rdi);
             a.mov(rbx, (ulong)_slots);
-            if (hostRspSlot != null)
-            {
-                // The gateway runs 64 KiB below, as GatewayCrossingMeasurementTests sets it up.
-                a.lea(rax, __[rsp - 0x10000]);
-                a.and(rax, -16);
-                a.mov(r10, (ulong)hostRspSlot);
-                a.mov(__qword_ptr[r10], rax);
-            }
-
             a.mov(r13, rsp);
-            if (guestStack != 0)
-            {
-                // The gateway's export reads its stack words as guest memory.
-                a.mov(rsp, guestStack);
-            }
-
             for (var index = 0; index < 6; index++)
             {
                 a.mov(rax, __qword_ptr[rbx + (6 + index) * 8]);

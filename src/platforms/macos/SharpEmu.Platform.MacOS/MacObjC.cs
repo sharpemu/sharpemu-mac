@@ -92,15 +92,6 @@ internal struct MacTriggerPositions
 /// rest of <c>Platform/MacOS</c>) can move into its own assembly without dragging
 /// anything else along, and stays NativeAOT-clean.
 /// </summary>
-/// <remarks>
-/// Struct returns need care. objc_msgSend only works for return values the ABI
-/// hands back in registers; anything classified MEMORY must go through
-/// objc_msgSend_stret. On x86-64 (the emulator's own RID, osx-x64 under Rosetta)
-/// NSRect (4 doubles) and GCAcceleration (3 doubles) are both MEMORY, while on
-/// arm64 they are homogeneous float aggregates returned in d0-d3. objc_msgSend_stret
-/// does not exist on arm64, so the architecture check below picks the entry point
-/// at runtime and the unused declaration is simply never resolved.
-/// </remarks>
 [SupportedOSPlatform("macos")]
 internal static partial class MacObjC
 {
@@ -113,10 +104,6 @@ internal static partial class MacObjC
     public const string CoreHapticsFramework = "/System/Library/Frameworks/CoreHaptics.framework/CoreHaptics";
     public const string CoreGraphicsFramework =
         "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
-
-    /// <summary>True where a MEMORY-class struct return needs objc_msgSend_stret.</summary>
-    private static readonly bool UseStructReturnThunk =
-        RuntimeInformation.ProcessArchitecture == Architecture.X64;
 
     [LibraryImport(ObjCLibrary, StringMarshalling = StringMarshalling.Utf8)]
     private static partial nint objc_getClass(string name);
@@ -327,6 +314,7 @@ internal static partial class MacObjC
         [MarshalAs(UnmanagedType.I1)] bool dequeue);
 
     // ---- Struct returns ----
+    // Homogeneous float aggregates of up to four fields come back in registers on arm64.
 
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
     public static partial MacSize SendSize(nint receiver, nint selector);
@@ -335,24 +323,10 @@ internal static partial class MacObjC
     public static partial MacPoint SendPoint(nint receiver, nint selector);
 
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
-    private static partial MacRect SendRectRegisters(nint receiver, nint selector);
-
-    [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend_stret")]
-    private static partial MacRect SendRectMemory(nint receiver, nint selector);
+    public static partial MacRect SendRect(nint receiver, nint selector);
 
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
-    private static partial MacVector3 SendVector3Registers(nint receiver, nint selector);
-
-    [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend_stret")]
-    private static partial MacVector3 SendVector3Memory(nint receiver, nint selector);
-
-    public static MacRect SendRect(nint receiver, nint selector) =>
-        UseStructReturnThunk ? SendRectMemory(receiver, selector) : SendRectRegisters(receiver, selector);
-
-    public static MacVector3 SendVector3(nint receiver, nint selector) =>
-        UseStructReturnThunk
-            ? SendVector3Memory(receiver, selector)
-            : SendVector3Registers(receiver, selector);
+    public static partial MacVector3 SendVector3(nint receiver, nint selector);
 
     // ---- Conveniences ----
 

@@ -617,8 +617,7 @@ internal sealed class MetalDeviceAddressTable
         _index = MetalDeviceAddressIndex.Build(CollectionsMarshal.AsSpan(_cut.Entries), MetalDeviceAddressIndex.ConfiguredGranules, _index);
     }
 
-    // Builds the table whole and compares what both translate. The guest may change a mapping between the two (the GPU
-    // process of the split reads the live view table), so a difference counts only while no change was noted since.
+    // Builds the table whole and compares what both translate. The guest may change a mapping between the two, so a difference counts only while no change was noted since.
     private void VerifyUpdate(IMetalGranuleRuns memory, long version)
     {
         var fresh = _verifier ??= new MetalDeviceAddressTable();

@@ -8,7 +8,7 @@ using Xunit;
 namespace SharpEmu.Libs.Tests.ArchitectureRules;
 
 /// <summary>
-/// The macOS app (SharpEmu.CLI for osx-*) and the GPU host run in globalization-invariant mode:
+/// The macOS app (SharpEmu.CLI for osx-arm64) runs in globalization-invariant mode:
 /// no culture but the invariant one exists there, and asking for one by name throws
 /// <see cref="System.Globalization.CultureNotFoundException"/>. These tests run with full
 /// globalization, so such a call passes here and fails only in the app. The on-screen keyboard's
@@ -25,9 +25,6 @@ public sealed class InvariantGlobalizationTests
         "src/SharpEmu.Core",
         "src/SharpEmu.CLI",
         "src/SharpEmu.GUI",
-        "src/SharpEmu.GpuRemote",
-        "src/SharpEmu.GpuSplit",
-        "src/SharpEmu.GpuHost",
         "src/SharpEmu.ShaderCompiler",
         "src/SharpEmu.ShaderCompiler.Metal",
         "src/graphics/SharpEmu.Gpu.Metal",

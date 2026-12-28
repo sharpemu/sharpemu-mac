@@ -64,9 +64,6 @@ public static partial class KernelRuntimeCompatExports
     private static readonly object _stateGate = new();
     private static readonly long _processStartCounter = Stopwatch.GetTimestamp();
 
-    /// <summary>The Stopwatch reading the process-relative clocks count from (native clock stubs subtract it).</summary>
-    public static long ProcessStartCounter => _processStartCounter;
-
     // The monotonic clocks' origin, under the name the shared fast-path stubs and wait deadlines use.
     internal static long MonotonicClockOrigin => _processStartCounter;
     private static readonly RdtscDelegate? _rdtscReader = CreateRdtscReader();
@@ -816,12 +813,6 @@ public static partial class KernelRuntimeCompatExports
     /// </summary>
     internal static ulong ProcessTimeCounterFrequency => TscFrequency;
 
-    /// <summary>
-    /// True when the host Stopwatch ticks in nanoseconds, so the native sceKernelGetProcessTime stub
-    /// can derive microseconds from the raw host counter as <see cref="ReadProcessTimeMicroseconds"/> does.
-    /// </summary>
-    public static bool HostCounterMatchesProcessTimeFrequency => _stopwatchTicksAreNanoseconds;
-
     [SysAbiExport(
         Nid = "BNowx2l588E",
         ExportName = "sceKernelGetProcessTimeCounterFrequency",
@@ -1336,8 +1327,6 @@ public static partial class KernelRuntimeCompatExports
         }
 
         SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.NoteLazyRange(apertureId, residentBase, apertureSize);
-        // The GPU process of the split has no kernel to ask (ContainsPrtRange): it is told instead.
-        SharpEmu.HLE.GpuMemory.PartiallyResidentRanges.Publish(apertureId, residentBase, apertureSize, lazilyBacked: true);
         Console.Error.WriteLine(
             $"[LOADER][TRACE] set_prt_aperture: id={apertureId} base=0x{apertureBase:X16} size=0x{apertureSize:X16}" +
             (residentBase != apertureBase ? $" relocated=0x{residentBase:X16}" : string.Empty));

@@ -20,7 +20,7 @@ namespace SharpEmu.Gpu.Metal.Tests;
 /// Per-layer change tracking of big texture arrays (MetalImageCache.Layers.cs), upstream's LayerTrackingTests on Metal: a
 /// guest store costs the upload of its layer, an array in partially resident memory outlives the unmap of some layers, and
 /// after every change the texture holds what a full upload of the same guest bytes would. The partially resident range is
-/// mirrored (PartiallyResidentRanges), as the split's GPU process sees it. Device work is behind the exclusive device gate.
+/// a kernel PRT aperture (PartlyResidentRange). Device work is behind the exclusive device gate.
 /// </summary>
 public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
 {
@@ -32,7 +32,7 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
         DepthTarget,
     }
 
-    private const ulong GuestBase = 0x2_0000_0000;
+    private const ulong GuestBase = 0x80_0000_0000; // in the PRT area, above the window macOS keeps
     private const ulong ArrayAddress = GuestBase + 0x100000;
     private const float Quarter = 0.25f;
     private const float Half = 0.5f;
@@ -484,6 +484,7 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
         private readonly MetalGuestMemory _memory;
         private readonly Backing _backing;
         private readonly ulong _arrayBytes;
+        private readonly PartlyResidentRange? _partlyResident;
         private readonly bool _linearViews = MetalLinearWindowView.Enabled;
 
         public Rig(nint device, ulong arrayBytes, bool sparseTexture = false, bool partlyResident = false)
@@ -501,10 +502,9 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
                 SparseMinimumBytes = 4 * 1024 * 1024,
                 LayerTrackingEnabled = true,
             };
-            PartiallyResidentRanges.ResetMirror();
             if (partlyResident)
             {
-                _ = PartiallyResidentRanges.Mirror(new PartiallyResidentRanges.Range(1, ArrayAddress, arrayBytes, LazilyBacked: false));
+                _partlyResident = new PartlyResidentRange(_backing, ArrayAddress, arrayBytes);
                 _backing.SetMapped(ArrayAddress, arrayBytes, mapped: false);
             }
         }
@@ -637,7 +637,7 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
 
         public void Dispose()
         {
-            PartiallyResidentRanges.ResetMirror();
+            _partlyResident?.Dispose();
             Cache.StopWatching();
             Assert.Equal(0, _pages.LiveWriteWatches);
             Cache.Dispose();

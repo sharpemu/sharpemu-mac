@@ -389,12 +389,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
         Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref threadId) != 0, 5000));
         IReadOnlyList<(ulong, ulong)> ranges = [((ulong)_code, _codeEnd)];
         IReadOnlyList<IdleThreadMonitor.GuestThread> threads = [new(threadId, 0, 0, 0, "test poller")];
-        var changes = 0;
-        var monitor = new IdleThreadMonitor(() => threads, () => ranges, uint.MaxValue, (_, change) =>
-        {
-            changes++;
-            change!();
-        })
+        var monitor = new IdleThreadMonitor(() => threads, () => ranges, uint.MaxValue)
         {
             // Next to other suites the thread gets much less than a core.
             SuspiciousShare = 0.01,
@@ -407,8 +402,6 @@ public sealed unsafe class IdleLoopTests : IDisposable
             monitor.Start();
             var sleeps = IdleWaitHooks.CountSleeps();
             Assert.True(SpinWait.SpinUntil(() => IdleWaitHooks.CountSleeps() - sleeps > 100, 20_000), "the thread never slept");
-            // The wait call and the one that may be work.
-            Assert.Equal(2, changes);
             Assert.InRange(MeasureShare(handle), 0, 0.5);
 
             if (changesItsRound)
@@ -417,7 +410,6 @@ public sealed unsafe class IdleLoopTests : IDisposable
                 Thread.Sleep(20);
                 sleeps = IdleWaitHooks.CountSleeps();
                 Assert.True(SpinWait.SpinUntil(() => IdleWaitHooks.CountSleeps() - sleeps > 100, 20_000), "the thread never slept in its longer round");
-                Assert.Equal(2, changes);
                 Assert.InRange(MeasureShare(handle), 0, 0.5);
             }
 
@@ -527,8 +519,8 @@ public sealed unsafe class IdleLoopTests : IDisposable
             for (var change = 0; change < changes; change++)
             {
                 var (from, to) = (change % 2, 1 - change % 2);
-                Assert.True(DirectExecutionBackend.TryRedirectCall(call, targets[from], targets[to], landing[to], null));
-                Assert.False(DirectExecutionBackend.TryRedirectCall(call, targets[from], targets[to], landing[to], null));
+                Assert.True(DirectExecutionBackend.TryRedirectCall(call, targets[from], targets[to], landing[to]));
+                Assert.False(DirectExecutionBackend.TryRedirectCall(call, targets[from], targets[to], landing[to]));
             }
         }
         finally

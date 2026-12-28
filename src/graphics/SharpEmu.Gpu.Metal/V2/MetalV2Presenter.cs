@@ -407,10 +407,8 @@ internal static partial class MetalV2Presenter
         finally
         {
             // The title's binary archive writes its last segment here, while the session is
-            // closing, rather than at process exit: the split's GPU host is terminated a few
-            // seconds after the guest asks it to exit, and an archive left to ProcessExit lost
-            // that race in most sessions (Demon's Souls' every one), dropping the pipelines
-            // added since the last flush.
+            // closing, rather than at process exit, where a run that is
+            // ended early would drop the pipelines added since the last flush.
             MetalBinaryArchive.Stop();
         }
     }
@@ -1172,7 +1170,6 @@ internal static partial class MetalV2Presenter
             DsTrace.Emit(DsEv.PRESENT, frame.RequestId);
         }
 
-        PerfOverlay.RecordGuestPresent();
         if (frame.RequestId != 0)
         {
             VideoOutBackendServices.MarkFlipPresented(frame.RequestId);

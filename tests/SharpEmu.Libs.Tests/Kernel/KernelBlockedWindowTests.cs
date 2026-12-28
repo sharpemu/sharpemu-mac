@@ -333,7 +333,7 @@ public sealed class KernelBlockedWindowTests : IDisposable
 
     // A title that lays its arenas out itself names each address as a hint, never looks at the answer and writes to the
     // address it asked for: the console's kernel gives a free hint exactly.
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void AMappingGetsTheFreePlaceInTheWindowItNames()
     {
         if (!Supported) return;
@@ -366,7 +366,7 @@ public sealed class KernelBlockedWindowTests : IDisposable
         Assert.Equal(arena + first, MapAtHint(test, arena + first, second, offset: first));
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void AMappingGetsThePlaceItNamesInsideAReservationInTheWindow()
     {
         if (!Supported) return;
@@ -385,7 +385,7 @@ public sealed class KernelBlockedWindowTests : IDisposable
 
     // Its bytes would be in two places, half at the twins and half at their own address: code that runs across the edge
     // with one pointer would read something else there.
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData(GuestAddressWindow.Start - 0x20_0000)]
     [InlineData(GuestAddressWindow.End - 0x20_0000)]
     public void AHintAcrossAnEdgeOfTheWindowIsPlacedAboveIt(ulong hint)
@@ -402,7 +402,7 @@ public sealed class KernelBlockedWindowTests : IDisposable
 
     // A reservation holds no memory yet: what a title maps in it later names its own address, so it is still placed
     // where accesses need no translation. So is everything when the switch is off.
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void AReservationAndASwitchedOffHintStayOutOfTheWindow()
     {
         if (!Supported) return;

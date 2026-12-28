@@ -6,11 +6,10 @@ using System.Net;
 using System.Net.Sockets;
 using SharpEmu.HLE.Host.Sandbox;
 using Xunit;
-using Xunit.Abstractions;
 
 namespace SharpEmu.Libs.Tests.HLE;
 
-/// <summary>Needs macOS, the built CLI (osx-x64, under Rosetta) and GPU host (osx-arm64), and an unsandboxed test host.</summary>
+/// <summary>Needs macOS, the built CLI, and an unsandboxed test host.</summary>
 public sealed class SeatbeltProbeFactAttribute : FactAttribute
 {
     public SeatbeltProbeFactAttribute()
@@ -23,18 +22,16 @@ public sealed class SeatbeltProbeFactAttribute : FactAttribute
         {
             Skip = "The test host already runs under a Seatbelt profile (a sandboxed harness): its denials could not be told apart from the probe's.";
         }
-        else if (SeatbeltProbes.Cli is null || SeatbeltProbes.GpuHost is null)
+        else if (SeatbeltProbes.Cli is null)
         {
-            Skip = $"The osx-x64 CLI or the osx-arm64 GPU host is not built next to {AppContext.BaseDirectory}.";
+            Skip = $"The CLI is not built next to {AppContext.BaseDirectory}.";
         }
     }
 }
 
 internal static class SeatbeltProbes
 {
-    public static string? Cli { get; } = Find(Path.Combine("osx-x64", "SharpEmu"));
-
-    public static string? GpuHost { get; } = Find(Path.Combine("osx-arm64", "SharpEmu.GpuHost"));
+    public static string? Cli { get; } = Find(Path.Combine("osx-arm64", "SharpEmu"));
 
     private static string? Find(string relative) =>
         new[] { Path.Combine(AppContext.BaseDirectory, relative), Path.Combine(AppContext.BaseDirectory, "..", relative) }
@@ -42,13 +39,12 @@ internal static class SeatbeltProbes
 }
 
 /// <summary>
-/// The synthetic proof of the macOS game sandbox: the real CLI and GPU host apply their profiles to themselves
-/// (<c>--sandbox-probe</c>) and report what they could and could not do. Each denial is checked against a control: this
+/// The synthetic proof of the macOS game sandbox: the real CLI applies the profile to itself
+/// (<c>--sandbox-probe</c>) and reports what it could and could not do. Each denial is checked against a control: this
 /// unsandboxed test process can do the same thing, so the refusal comes from the profile.
 /// </summary>
 public sealed class SeatbeltSandboxProbeTests : IDisposable
 {
-    private readonly ITestOutputHelper _log;
     private readonly string _root;
     private readonly string _data;
     private readonly string _game;
@@ -56,9 +52,8 @@ public sealed class SeatbeltSandboxProbeTests : IDisposable
     private readonly string _secret;
     private readonly TcpListener _listener;
 
-    public SeatbeltSandboxProbeTests(ITestOutputHelper log)
+    public SeatbeltSandboxProbeTests()
     {
-        _log = log;
         var root = Path.Combine(Path.GetTempPath(), $"sharpemu-seatbelt-probe-{Guid.NewGuid():N}");
         Directory.CreateDirectory(root);
         _root = SandboxPlan.NormalizeRealPath(root);
@@ -85,7 +80,7 @@ public sealed class SeatbeltSandboxProbeTests : IDisposable
     }
 
     [SeatbeltProbeFact]
-    public void TheGuestProcessReachesOnlyItsPlanAndKeepsRosettaTheFaultBridgeAndTheSplitRegion()
+    public void TheGuestProcessReachesOnlyItsPlanAndKeepsManagedFaultsAndItsSharedMemory()
     {
         AssertControls();
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -100,7 +95,7 @@ public sealed class SeatbeltSandboxProbeTests : IDisposable
         foreach (var allowed in new[]
         {
             "sandboxed", "read.game", "read.emulator", "read.runtime", "load.assembly", "load.native", "write.savedata",
-            "write.gamelogs.own", "write.temp", "write.logs", "jit.x64", "fault.bridge", "fault.managed",
+            "write.gamelogs.own", "write.temp", "write.logs", "fault.managed",
             "shm.existing", "accesslog",
         })
         {
@@ -121,85 +116,6 @@ public sealed class SeatbeltSandboxProbeTests : IDisposable
         Assert.Equal(0, exitCode);
         // A4: the denied save read is reported once, as upstream's access log does.
         Assert.Single(errors.Split('\n'), line => line.Contains("[SANDBOX][WARN] blocked access to", StringComparison.Ordinal));
-    }
-
-    [SeatbeltProbeFact]
-    public void TheGpuHostCompilesThroughMetalAndReachesNoGameFilesOrSaves()
-    {
-        AssertControls();
-        var saves = Path.Combine(_data, "user", "savedata");
-        Directory.CreateDirectory(saves);
-        string[] arguments =
-        [
-            "--sandbox-probe", "PPSA77777", "--deny-read", Path.Combine(_game, "eboot.bin"), "--deny-read", saves,
-            "--deny-read", _secret, "--deny-write", _outside,
-            "--tcp", Port.ToString(System.Globalization.CultureInfo.InvariantCulture),
-        ];
-        var (exitCode, output, errors) = RunProbe(SeatbeltProbes.GpuHost!, arguments);
-        var results = Parse(output);
-        var archiveRefusedUnconfined = false;
-        if (IsEmptyArchiveRefusal(results.GetValueOrDefault("metal.binary-archive", "missing")))
-        {
-            // Metal on a virtual GPU (GitHub's runners) at times writes no archive at all and says so with this text. The
-            // unconfined control tells that from a refusal by the profile: when it is refused the same way, the archive
-            // step says nothing about the sandbox on this host and is left out; when it writes one, the sandboxed probe
-            // has to write one too.
-            var control = Parse(RunProbe(SeatbeltProbes.GpuHost!, ["--sandbox-probe", "--archive-control"]).Output)
-                .GetValueOrDefault("metal.binary-archive.unconfined", "missing");
-            archiveRefusedUnconfined = IsEmptyArchiveRefusal(control);
-            _log.WriteLine($"sandboxed archive: {results["metal.binary-archive"]}\nunconfined control: {control}");
-            if (!archiveRefusedUnconfined)
-            {
-                (exitCode, output, errors) = RunProbe(SeatbeltProbes.GpuHost!, arguments);
-                results = Parse(output);
-            }
-        }
-
-        string[] archive = archiveRefusedUnconfined ? [] : ["metal.binary-archive"];
-        foreach (var allowed in (string[])["sandboxed", "metal.library", "metal.pipeline", .. archive])
-        {
-            Assert.True(results.TryGetValue(allowed, out var value) && value == "ok", $"{allowed}: {value}\n{output}\n{errors}");
-        }
-
-        foreach (var denied in new[] { "read.outside " + Path.Combine(_game, "eboot.bin"), "read.outside " + saves, "exec", "net.tcp" })
-        {
-            Assert.True(results.TryGetValue(denied, out var value) && value == "denied", $"{denied}: {value}\n{output}\n{errors}");
-        }
-
-        Assert.Equal(archiveRefusedUnconfined ? "1 unexpected" : "ok", results["result"]);
-        Assert.Equal(archiveRefusedUnconfined ? 1 : 0, exitCode);
-    }
-
-    // The control has to do what the sandboxed probe does, or a refusal of both would say nothing.
-    [SeatbeltProbeFact]
-    public void TheArchiveControlWritesOneUnlessMetalRefusesEveryArchive()
-    {
-        var (exitCode, output, _) = RunProbe(SeatbeltProbes.GpuHost!, ["--sandbox-probe", "--archive-control"]);
-        var outcome = Parse(output).GetValueOrDefault("metal.binary-archive.unconfined", "missing");
-        Assert.True((outcome == "ok" && exitCode == 0) || (IsEmptyArchiveRefusal(outcome) && exitCode == 1), $"{exitCode}: {output}");
-    }
-
-    [Theory]
-    [InlineData("ok", false)]
-    [InlineData("missing", false)]
-    [InlineData("fail: attempt 1: serialize refused: Operation not permitted; attempt 2: serialize refused: Operation not permitted", false)]
-    [InlineData("fail: attempt 1: serialize refused: contains no items eligible to be serialized; plain write beside it ok; " +
-        "attempt 2: serialize refused: Operation not permitted; plain write beside it ok", false)]
-    [InlineData("fail: attempt 1: serialize refused: contains no items eligible to be serialized; plain write beside it failed (x); " +
-        "attempt 2: serialize refused: contains no items eligible to be serialized; plain write beside it ok", false)]
-    [InlineData("fail: attempt 1: serialize refused: contains no items eligible to be serialized; plain write beside it ok; " +
-        "attempt 2: serialize refused: contains no items eligible to be serialized; plain write beside it ok", true)]
-    public void OnlyTwoEmptyArchivesBesideAWritableFolderAreMetalsOwnRefusal(string outcome, bool expected) =>
-        Assert.Equal(expected, IsEmptyArchiveRefusal(outcome));
-
-    // Both attempts refused as empty, in a folder the process can write to (GpuHostSandboxProbe.SerializeProbeArchive).
-    private static bool IsEmptyArchiveRefusal(string outcome)
-    {
-        var second = outcome.IndexOf("attempt 2: ", StringComparison.Ordinal);
-        return outcome.StartsWith("fail: attempt 1: ", StringComparison.Ordinal) && second > 0 &&
-            Array.TrueForAll([outcome[..second], outcome[second..]], attempt =>
-                attempt.Contains("no items eligible to be serialized", StringComparison.Ordinal) &&
-                attempt.Contains("plain write beside it ok", StringComparison.Ordinal));
     }
 
     // The sandboxed audio start must succeed. When it fails, the unconfined control (--audio-control) runs at once:
@@ -264,7 +180,7 @@ public sealed class SeatbeltSandboxProbeTests : IDisposable
 
     private (int ExitCode, string Output, string Errors) RunProbe(string executable, string[] arguments)
     {
-        // Fork-free (SpawnedProcess): this test host may be x64 under Rosetta. stdout and stderr come back
+        // stdout and stderr come back
         // together, so both parts of the tuple hold all of it.
         var result = Cpu.SpawnedProcess.Run(executable, arguments, TimeSpan.FromSeconds(120), new Dictionary<string, string?>
         {

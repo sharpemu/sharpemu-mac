@@ -7,7 +7,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
   macOS output policy, imported by Directory.Build.targets for every project
   whose target RuntimeIdentifier starts with "osx".
 
-  The macOS fork is Metal-only and osx-x64-only. A Vulkan loader, an ICD
+  The macOS fork is Metal-only and osx-arm64-only. A Vulkan loader, an ICD
   manifest, a MoltenVK dylib or a sibling-OS native in the publish output means
   something re-introduced a dependency this fork removed, or that a native asset
   package was not scoped to its RID. This guard turns that into a failed
@@ -46,26 +46,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <SharpEmuMacOutputCheckScript>$(RepoRoot)build/platforms/macos/check-macos-output.sh</SharpEmuMacOutputCheckScript>
     <_SharpEmuMacCheckFlags Condition="'$(SharpEmuMacStripForbiddenAssets)' == 'true'">$(_SharpEmuMacCheckFlags) --strip</_SharpEmuMacCheckFlags>
     <_SharpEmuMacCheckFlags Condition="'$(SharpEmuMacForbidSdl)' == 'true'">$(_SharpEmuMacCheckFlags) --forbid-sdl</_SharpEmuMacCheckFlags>
-    <!-- The one osx-arm64 artifact, the two-process split's native GPU host
-         (SharpEmu.GpuHost), is held to the same policy with the slice flipped. -->
-    <_SharpEmuMacCheckFlags Condition="'$(RuntimeIdentifier)' == 'osx-arm64'">$(_SharpEmuMacCheckFlags) --arch arm64</_SharpEmuMacCheckFlags>
   </PropertyGroup>
-
-  <!-- Rosetta places the initial host stack relative to the executable layout.
-       A stock apphost puts it in fixed guest memory (ASTRO BOT's libc heap at
-       0x300000000). Move read-only linker metadata above the guest VA limit,
-       preserving code/data addresses and PIE. Patch each final output after
-       SDK apphost creation/single-file bundling; never modify the SDK template. -->
-  <Target Name="SharpEmuMacPlaceBuildHostStack" AfterTargets="Build"
-    Condition="'$(MSBuildProjectName)' == 'SharpEmu.CLI' And '$(RuntimeIdentifier)' == 'osx-x64' And '$(UseAppHost)' == 'true' And Exists('$(TargetDir)$(AssemblyName)')">
-    <Exec Command="python3 &quot;$(RepoRoot)build/platforms/macos/place-host-stack.py&quot; &quot;$(TargetDir)$(AssemblyName)&quot;" />
-  </Target>
-
-  <Target Name="SharpEmuMacPlacePublishHostStack" AfterTargets="Publish"
-    BeforeTargets="SharpEmuMacValidatePublishOutput"
-    Condition="'$(MSBuildProjectName)' == 'SharpEmu.CLI' And '$(RuntimeIdentifier)' == 'osx-x64' And '$(UseAppHost)' == 'true' And Exists('$(PublishDir)$(AssemblyName)')">
-    <Exec Command="python3 &quot;$(RepoRoot)build/platforms/macos/place-host-stack.py&quot; &quot;$(PublishDir)$(AssemblyName)&quot;" />
-  </Target>
 
   <!-- Runs after the publish copy and after this project's own
        PublishFfmpegRuntime/RemoveNativeDebugSymbols post-publish steps, so it

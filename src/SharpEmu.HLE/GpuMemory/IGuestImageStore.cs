@@ -21,7 +21,7 @@ public interface IGuestImageStore
 
     void Unregister(ulong address, ulong size);
 
-    // Several ranges at once: a store in another process hears of them in one call.
+    // Several ranges at once.
     void Unregister(IReadOnlyList<GuestSpan> ranges)
     {
         foreach (var range in ranges)

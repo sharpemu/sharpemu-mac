@@ -109,8 +109,7 @@ public sealed class AgcSubmissionPreparationTests
         Assert.Equal(shadowedRegisters, AgcExports.GetGeometryCaptureRegistersForTests(memory).Count);
     }
 
-    // The split backend's host reads the stream from guest memory: a copy made at submit was
-    // dropped unread on every submit.
+    // A backend whose host reads the stream from guest memory would drop a copy made at submit unread.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

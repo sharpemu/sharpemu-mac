@@ -135,7 +135,7 @@ public sealed class MacHostWindow : IMetalHostWindow
         _baseTitle = title;
         _focused = _activation.StartsFocused;
         // Immersive keyboard and mouse (upstream #1244): the window holds the cursor while the game side wants it.
-        _mouseCapture = new MouseCaptureController(HoldCursor, FreeCursor, captured => InputWindow.Sink.SetCaptured(captured));
+        _mouseCapture = new MouseCaptureController(HoldCursor, FreeCursor, captured => InputWindow.SetCaptured(captured));
 
         NativeLibrary.Load(MacObjC.AppKitFramework);
         NativeLibrary.Load(MacObjC.QuartzCoreFramework);
@@ -148,13 +148,13 @@ public sealed class MacHostWindow : IMetalHostWindow
             CreateWindow();
             PublishScreenRefreshRate(force: true);
             PerfOverlay.Configure(_options);
-            // The pause menu and screenshots (upstream #1212): in the guest process under the split, here otherwise.
+            // The pause menu and screenshots (upstream #1212).
             SystemUiWindow.Attach(ToggleFullscreen, () => _fullscreen);
             SystemUiWindow.SetHostDisplayScale((float)ContentsScale);
             ApplyConfiguredMode(_activation.OpeningMode(_options.WindowMode));
             HostWindowInput.Connect(_gamepad);
-            // The launch's mouse settings (in the guest process under the split, here otherwise).
-            InputWindow.Sink.Attach();
+            // The launch's mouse settings.
+            InputWindow.Attach();
             _gamepad.Poll();
             Console.Error.WriteLine(
                 $"[LOADER][INFO] AppKit window ready: mode={_options.WindowMode} " +
@@ -261,7 +261,6 @@ public sealed class MacHostWindow : IMetalHostWindow
                     UpdateCursorAutoHide();
                     _gamepad.Poll();
                     SystemUiWindow.Poll(Stopwatch.GetTimestamp());
-                    InputWindow.Sink.Poll(Stopwatch.GetTimestamp());
                 }
                 finally
                 {
@@ -957,7 +956,7 @@ public sealed class MacHostWindow : IMetalHostWindow
     private void UpdateMouseCapture()
     {
         var allowed = MacPointerRouting.CaptureAllowed(
-            InputWindow.Sink.GameWantsCapture, SystemUiWindow.IsMenuOpen, PerfOverlay.Editing);
+            InputWindow.GameWantsCapture, SystemUiWindow.IsMenuOpen, PerfOverlay.Editing);
         _mouseCapture.Update(allowed, _focused);
     }
 
@@ -977,7 +976,7 @@ public sealed class MacHostWindow : IMetalHostWindow
                 if ((deltaX != 0 || deltaY != 0) && MacEventClock.IsAfterHold(seconds, _heldSinceUptime))
                 {
                     var timestamp = MacEventClock.ToStopwatch(seconds, _eventUptime, _eventTicks, Stopwatch.Frequency);
-                    InputWindow.Sink.AddMotion((float)deltaX, (float)deltaY, timestamp);
+                    InputWindow.AddMotion((float)deltaX, (float)deltaY, timestamp);
                 }
 
                 return true;

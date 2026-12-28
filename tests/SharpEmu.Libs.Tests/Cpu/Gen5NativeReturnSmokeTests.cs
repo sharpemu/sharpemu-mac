@@ -21,7 +21,7 @@ public sealed class Gen5NativeReturnSmokeTests
     internal const string WorkerEnvironmentVariable = "SHARPEMU_NATIVE_RETURN_SMOKE_WORKER";
     // A worker is `dotnet exec` of this assembly running the one method (IsolatedTestWorker). It used to
     // be a whole `dotnet test` run (vstest, a test host, discovery over every test in the assembly): 9-25 s
-    // per worker under Rosetta on a 3-core CI runner, the cold first one up to 23 s, and two 30 s timeouts
+    // per worker on a 3-core CI runner, the cold first one up to 23 s, and two 30 s timeouts
     // on the slowest runners. The budget stays that of GuestFaultWorker. A worker that hangs still fails here.
     private static readonly TimeSpan WorkerTimeout = TimeSpan.FromSeconds(120);
     internal const string FaultWorkerReportVariable = "SHARPEMU_NATIVE_FAULT_SMOKE_REPORT";
@@ -53,12 +53,13 @@ public sealed class Gen5NativeReturnSmokeTests
             $"native return worker exited with code {result.ExitCode}\n{result.Output}");
     }
 
-    [NativeX64Fact]
+#if SHARPEMU_CPU_LINUX_X64
+    [Fact]
     public async Task PosixUnsupportedSse4a_RecoversThroughPlatformProbeAndReturnsToHost()
     {
         if (!IsSupportedHost || (!OperatingSystem.IsMacOS() && !OperatingSystem.IsLinux())) return;
         // AMD hosts can execute SSE4a directly. This fixture requires the
-        // actual SIGILL path, which Rosetta's Intel-compatible CPU uses.
+        // actual SIGILL path, which an Intel CPU takes.
         if ((X86Base.CpuId(unchecked((int)0x80000001), 0).Ecx & (1 << 6)) != 0) return;
         const string completed = "[CPU-FAULT] unsupported SSE4a recovered through platform probe and returned";
         if (Environment.GetEnvironmentVariable(WorkerEnvironmentVariable) != "1")
@@ -77,6 +78,7 @@ public sealed class Gen5NativeReturnSmokeTests
         // ExecuteSyntheticGuest asserts exactly one instruction recovery.
         File.WriteAllText(Environment.GetEnvironmentVariable(FaultWorkerReportVariable)!, completed);
     }
+#endif
 
     [Fact]
     public async Task PosixProtectedPageWrite_RecoversOnGuestStackAndReturnsToHost()
@@ -98,7 +100,8 @@ public sealed class Gen5NativeReturnSmokeTests
         File.WriteAllText(Environment.GetEnvironmentVariable(FaultWorkerReportVariable)!, completed);
     }
 
-    [NativeX64Fact]
+#if SHARPEMU_CPU_LINUX_X64
+    [Fact]
     public async Task PosixProtectedPageWrite_PreservesRawNativeEntryDiagnostics()
     {
         if (!IsSupportedHost || (!OperatingSystem.IsMacOS() && !OperatingSystem.IsLinux())) return;
@@ -175,7 +178,7 @@ public sealed class Gen5NativeReturnSmokeTests
         Assert.True(entry.Nanoseconds <= early.Nanoseconds && early.Nanoseconds <= final.Nanoseconds);
     }
 
-    [NativeX64Fact]
+    [Fact]
     public async Task PosixBridgeDisposition_PairsRecoveredDeclinedExceptionAndWarmup()
     {
         if (!IsSupportedHost || (!OperatingSystem.IsMacOS() && !OperatingSystem.IsLinux())) return;
@@ -196,8 +199,7 @@ public sealed class Gen5NativeReturnSmokeTests
         try
         {
             GuestImageWriteTracker.InitializeNativeFaultDiagnostics();
-            var package = OperatingSystem.IsMacOS() ? "SharpEmu.Cpu.DirectExecution.MacOS.X64" :
-                "SharpEmu.Cpu.DirectExecution.Linux.X64";
+            const string package = "SharpEmu.Cpu.DirectExecution.Linux.X64";
             var assembly = Assembly.Load(package);
             var bridge = assembly.GetType(package + ".PosixFaultBridge", true)!;
             var layout = assembly.GetType(package + ".PosixSignalLayout", true)!;
@@ -243,6 +245,7 @@ public sealed class Gen5NativeReturnSmokeTests
     private static unsafe int RecoverDiagnosticFrame(void* _) => -1;
     private static unsafe int DeclineDiagnosticFrame(void* _) => 0;
     private static unsafe int ThrowDiagnosticFrame(void* _) => throw new InvalidOperationException("fabricated callback failure");
+#endif
 
     private static bool IsSupportedHost =>
         GuestExecution.IsAvailable &&

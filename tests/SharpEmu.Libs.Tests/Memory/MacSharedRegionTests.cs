@@ -19,23 +19,7 @@ public sealed class MacSharedRegionTests
     [Fact]
     public unsafe void ProgramsHaveAFreeAreaToBeLoadedTo()
     {
-#if !SHARPEMU_NATIVE_ARM64
-        // Another arm64 process, such as the one a plain `dotnet test` starts, runs no programs and keeps the usual layout:
-        // the tests that run beside this one read it.
-        if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
-        {
-            return;
-        }
-#endif
-
         var freed = MacSharedRegion.PrepareLowAddresses();
-        if (RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
-        {
-            Assert.Equal(0ul, freed);
-            Assert.True(GuestMemoryLayout.LowAddressesAreGuests);
-            return;
-        }
-
         Assert.Equal(freed != 0, GuestMemoryLayout.LowAddressesAreGuests);
         if (freed != 0)
         {

@@ -14,7 +14,7 @@ namespace SharpEmu.HLE.Host;
 /// (31), and still answers that they have their class. Only the process that owns the window gets a role by itself. The
 /// process that runs the guest has none, so all its threads shared the processor evenly with every build or browser: beside
 /// twelve busy programs a thread got a quarter of a core, and a whole one with the role.
-/// The threads .NET and Rosetta make themselves have no class. Every other thread waits for the one that delivers page
+/// The threads .NET makes itself have no class. Every other thread waits for the one that delivers page
 /// faults and, in the process that draws, for the collector's, so those go up with the rest. (The process that runs the
 /// guest has no collector threads on macOS: there the thread whose allocation starts a collection does it.) Jobs a raised thread waits
 /// for run on <see cref="HostWorkScheduler"/> instead of the thread pool.
@@ -42,7 +42,7 @@ public static unsafe partial class HostProcessScheduling
 
     private static readonly HashSet<string> _serviceThreads = new(StringComparer.Ordinal)
     {
-        ".NET Server GC", ".NET BGC", "com.apple.rosetta.exceptionserver",
+        ".NET Server GC", ".NET BGC",
     };
 
     private static int _configured;
@@ -118,7 +118,7 @@ public static unsafe partial class HostProcessScheduling
     internal static int CurrentBasePriority() =>
         OperatingSystem.IsMacOS() ? BasePriority(pthread_mach_thread_np(pthread_self()), out _) : -1;
 
-    /// <summary>Raises the service threads of the runtime and of Rosetta. Returns how many it raised.</summary>
+    /// <summary>Raises the service threads of the runtime. Returns how many it raised.</summary>
     internal static int RaiseServiceThreads() => RaiseThreads(_serviceThreads);
 
     internal static int RaiseThreads(IReadOnlySet<string> names)

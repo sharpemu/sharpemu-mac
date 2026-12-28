@@ -635,16 +635,10 @@ internal sealed unsafe partial class MacHostMemory : IHostMemoryRaw
                 PAGE_NOACCESS => PROT_NONE,
                 PAGE_READONLY => PROT_READ,
                 PAGE_READWRITE => PROT_READ | PROT_WRITE,
-#if SHARPEMU_NATIVE_ARM64
                 // This is x86-64 code, which the CPU cannot run. The translator reads it, and macOS would refuse
                 // memory that is writable and executable.
                 PAGE_EXECUTE or PAGE_EXECUTE_READ => PROT_READ,
                 PAGE_EXECUTE_READWRITE => PROT_READ | PROT_WRITE,
-#else
-                PAGE_EXECUTE => PROT_READ | PROT_EXEC,
-                PAGE_EXECUTE_READ => PROT_READ | PROT_EXEC,
-                PAGE_EXECUTE_READWRITE => PROT_READ | PROT_WRITE | PROT_EXEC,
-#endif
                 _ => PROT_READ | PROT_WRITE
             };
         }

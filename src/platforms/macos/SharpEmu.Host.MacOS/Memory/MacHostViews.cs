@@ -245,9 +245,6 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
                 {
                     Descriptor = descriptor,
                     // mmap(MAP_SHARED) of a shm object has a read-write maximum: never executable.
-                    ViewsCanExecute = !GuestExecuteNeedsHostExecute,
-                    // Shareable (MacHostViews.Sharing.cs): the descriptor is all another process needs.
-                    Export = UseShareableBacking ? SharedObjectExport(descriptor, size) : null,
                 };
                 MacMappedCopyState.Ledger?.RegisterBacking(backing);
             }
@@ -773,9 +770,7 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
     {
         var name = $"/sharpemu-{Environment.ProcessId}-{Interlocked.Increment(ref _sharedObjectCounter)}";
         const int flags = O_RDWR | O_CREAT | O_EXCL, mode = 0x180;
-        var descriptor = RuntimeInformation.ProcessArchitecture == Architecture.Arm64
-            ? shm_open_arm64(name, flags, 0, 0, 0, 0, 0, 0, mode)
-            : shm_open(name, flags, mode);
+        var descriptor = shm_open(name, flags, 0, 0, 0, 0, 0, 0, mode);
         if (descriptor >= 0)
         {
             shm_unlink(name);
@@ -803,8 +798,6 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
             // the descriptor while alias ownership remains uncertain.
             return new(HostBackingReleaseStatus.AliasOutcomeUnknown, error);
         }
-        // A shareable chunked backing kept its entry ports for other processes; they go with it.
-        if (backing.Export is { Kind: GuestBackingExportKind.MemoryEntries } export) ReleaseEntries(export.Entries);
         // A chunked backing has no descriptor: its chunks die with their last mapping.
         if (backing.Descriptor >= 0 && close(backing.Descriptor) != 0)
         {
@@ -817,16 +810,9 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
 
     private static int GetNativeProtection(HostPageProtection protection) => protection switch
     {
-#if SHARPEMU_NATIVE_ARM64
         // Guest code is x86-64 code: read by the translator, never run (MacHostMemory.ToPosixProtect).
         HostPageProtection.Execute or HostPageProtection.ReadExecute => PROT_READ,
         HostPageProtection.ReadWriteExecute or HostPageProtection.ExecuteWriteCopy => PROT_READ | PROT_WRITE,
-#else
-        HostPageProtection.Execute => PROT_EXEC,
-        HostPageProtection.ReadExecute => PROT_READ | PROT_EXEC,
-        HostPageProtection.ReadWriteExecute => PROT_READ | PROT_WRITE | PROT_EXEC,
-        HostPageProtection.ExecuteWriteCopy => PROT_READ | PROT_WRITE | PROT_EXEC,
-#endif
         HostPageProtection.NoAccess => PROT_NONE,
         HostPageProtection.ReadOnly => PROT_READ,
         HostPageProtection.ReadWrite => PROT_READ | PROT_WRITE,
@@ -848,12 +834,9 @@ internal sealed unsafe partial class MacHostViews : IHostViewMemory, IHostMapped
     [LibraryImport("libc", SetLastError = true)]
     private static partial int close(int descriptor);
 
-    [LibraryImport("libc", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
-    private static partial int shm_open(string name, int flags, int mode);
-
     // The mode is variadic: on the stack on arm64, which the ninth integer argument is the first to use.
-    [LibraryImport("libc", EntryPoint = "shm_open", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
-    private static partial int shm_open_arm64(
+    [LibraryImport("libc", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int shm_open(
         string name, int flags, nint x2, nint x3, nint x4, nint x5, nint x6, nint x7, int mode);
 
     [LibraryImport("libc", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]

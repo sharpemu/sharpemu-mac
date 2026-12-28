@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Core.Cpu.Native;
+using SharpEmu.Core.Cpu.Native.Platform;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Tests.Agc;
@@ -31,19 +32,10 @@ public sealed unsafe class GuestMutexStubTests
     [DllImport("kernel32.dll")]
     private static extern bool TlsSetValue(uint index, nint value);
 
-    [DllImport("libc", EntryPoint = "pthread_key_create")]
-    private static extern int PthreadKeyCreate(out nuint key, nint destructor);
-
-    [DllImport("libc", EntryPoint = "pthread_key_delete")]
-    private static extern int PthreadKeyDelete(nuint key);
-
-    [DllImport("libc", EntryPoint = "pthread_setspecific")]
-    private static extern int PthreadSetspecific(nuint key, nint value);
-
     // Windows reads the block from the TEB TLS slots; macOS from the gs-indexed pthread key array, the read the
     // backend uses there (DirectExecutionCapabilities.EmittedTlsFastPath).
     private static bool Supported =>
-        (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()) && RuntimeInformation.ProcessArchitecture == Architecture.X64;
+        (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()) && GuestExecution.IsAvailable;
 
     private static DirectExecutionBackend.GuestTlsBlockLoad HostLoad => OperatingSystem.IsWindows()
         ? DirectExecutionBackend.GuestTlsBlockLoad.ThreadBlockSlots
@@ -68,7 +60,7 @@ public sealed unsafe class GuestMutexStubTests
             }
             else
             {
-                TlsIndex = PthreadKeyCreate(out var key, 0) == 0 ? checked((uint)key) : uint.MaxValue;
+                TlsIndex = DirectExecutionPlatform.Current.AllocateTlsSlot();
             }
 
             var index = OperatingSystem.IsWindows() ? Math.Min(TlsIndex, DirectExecutionBackend.WindowsTlsMaximumSlots - 1) : TlsIndex;
@@ -86,7 +78,7 @@ public sealed unsafe class GuestMutexStubTests
             }
             else
             {
-                Assert.Equal(0, PthreadSetspecific(TlsIndex, value));
+                Assert.True(DirectExecutionPlatform.Current.SetTlsValue(TlsIndex, value));
             }
         }
 
@@ -143,7 +135,7 @@ public sealed unsafe class GuestMutexStubTests
                 }
                 else
                 {
-                    PthreadKeyDelete(TlsIndex);
+                    DirectExecutionPlatform.Current.FreeTlsSlot(TlsIndex);
                 }
             }
 

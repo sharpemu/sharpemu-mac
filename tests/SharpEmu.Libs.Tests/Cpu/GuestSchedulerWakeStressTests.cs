@@ -131,14 +131,14 @@ public sealed class GuestSchedulerWakeStressTests
             using var harness = new Harness();
             var sema = harness.CreateSema();
             var parked = new ManualResetEventSlim();
-            var calls = new List<(long Start, long End, int Import, OverlayLane Lane)>();
+            var calls = new List<(long Start, long End, int Import)>();
             var entered = 0L;
             var signalled = 0L;
             harness.AddThread(2, (ctx, _, _, step) =>
             {
                 if (step == 1)
                 {
-                    var open = OverlayTelemetry.RoundTripForTests(OverlayTelemetry.CurrentThreadIdForTests, (_, _) => { }, calls);
+                    var open = OverlayTelemetry.TakeCallsForTests(OverlayTelemetry.CurrentThreadIdForTests, calls);
                     Assert.Equal(0, open.StartTicks);
                     return Ok;
                 }

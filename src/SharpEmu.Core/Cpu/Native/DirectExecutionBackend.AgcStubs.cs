@@ -78,7 +78,7 @@ public sealed unsafe partial class DirectExecutionBackend
 	/// trampoline, with every argument register intact) unless the buffer is non-null and has the room
 	/// <c>AgcExports.GetRemainingCommandDwords</c> demands, stores the packet's dwords at the cursor,
 	/// advances the cursor, and returns the packet's address. The stores are plain guest stores, the
-	/// kind the title makes into the same buffer: a page the GPU process watches faults and is
+	/// kind the title makes into the same buffer: a page the GPU side watches faults and is
 	/// resolved from the fault address, which the managed write hooks exist to emulate. Only RAX, R10,
 	/// R11 and the flags change, all caller-saved.
 	/// </summary>

@@ -130,14 +130,14 @@ public sealed class MacLauncherPortTests
     }
 
     [Fact]
-    public void TheGameWindowIsTheLargestNormalWindowOfTheEmulatorOrItsGpuHost()
+    public void TheGameWindowIsTheLargestNormalWindowOfTheEmulatorOrItsChild()
     {
         MacOverlayWindows.WindowInfo[] windows =
         [
             new(100, 0, new Rect(0, 0, 800, 600)),        // the launcher (not an owner)
             new(200, 0, new Rect(10, 20, 640, 360)),      // the emulator's small window
-            new(201, 0, new Rect(50, 40, 1280, 720)),     // the GPU host's game window
-            new(201, 25, new Rect(0, 0, 3000, 2000)),     // an overlay layer of the GPU host
+            new(201, 0, new Rect(50, 40, 1280, 720)),     // the game window of its child
+            new(201, 25, new Rect(0, 0, 3000, 2000)),     // an overlay layer of the child
             new(201, 0, new Rect(0, 0, 20, 20)),          // a tiny helper window
         ];
         var owners = new HashSet<int> { 200, 201 };
@@ -156,7 +156,7 @@ public sealed class MacLauncherPortTests
         }
 
         // Fork-free: this test host may be x64 under Rosetta.
-        using var child = SharpEmu.GpuRemote.HostChildProcess.Start(new SharpEmu.GpuRemote.HostChildProcessStartInfo("/bin/sleep", ["5"]));
+        using var child = SharpEmu.Logging.HostChildProcess.Start(new SharpEmu.Logging.HostChildProcessStartInfo("/bin/sleep", ["5"]));
         try
         {
             Assert.Contains(child.Id, MacOverlayWindows.ChildProcessIds(Environment.ProcessId));
@@ -190,14 +190,13 @@ public sealed class MacLauncherPortTests
         Assert.Null(MacSandboxDenyMonitor.EventMessage("{\"eventType\":\"logEvent\"}"));
     }
 
-    // The compile notice is driven by the guest process's held/released lines (A prints them for B's compile waits
-    // under the split); the launcher reads them from the emulator's stderr as forwarded, prefixes and all.
+    // The compile notice is driven by the emulator's held/released lines; the launcher reads them from the emulator's stderr as forwarded, prefixes and all.
     [Fact]
     public void TheCompileNoticeFollowsTheHeldAndReleasedLines()
     {
         string[] output =
         [
-            "[GPU-SPLIT][INFO] GPU process ready: Metal, title PPSA00000",
+            "[LOADER][INFO] AppKit window ready: mode=Windowed",
             "12:00:00.100 " + HostCompileStallLog.HeldLine,
             "[KERNEL][INFO] something unrelated",
             HostCompileStallLog.ReleasedLine,

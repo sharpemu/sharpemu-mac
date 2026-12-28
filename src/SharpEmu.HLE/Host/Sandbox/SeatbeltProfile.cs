@@ -6,25 +6,15 @@ using System.Text;
 
 namespace SharpEmu.HLE.Host.Sandbox;
 
-/// <summary>Which process of the split a profile confines.</summary>
-public enum SeatbeltRole
-{
-    /// <summary>Process A: the guest, the HLE libraries and the audio output (x86-64 under Rosetta).</summary>
-    Guest,
-
-    /// <summary>Process B: the Metal backend, the window and the pads (native arm64).</summary>
-    GpuHost,
-}
-
 /// <summary>
 /// An SBPL profile generated from a <see cref="SandboxPlan"/>: deny by default, the system baseline
 /// (<c>system.sb</c>: dyld, the system frameworks, /usr/lib, /usr/share, sysctl reads, /dev/urandom), the plan's
-/// folders, and the services the role needs. Paths are passed as parameters, never spliced into the source.
+/// folders, and the services the process needs. Paths are passed as parameters, never spliced into the source.
 /// </summary>
 public sealed record SeatbeltProfile(string Source, IReadOnlyList<KeyValuePair<string, string>> Parameters)
 {
-    // Process A after its setup: no process start (the GPU host is already running), no network (upstream's
-    // AppContainer has no network capability), no new shared-memory objects (the split's exist already). Its own
+    // The process after its setup: no process start, no network (upstream's AppContainer has no network capability),
+    // no new shared-memory objects. Nothing for the GPU, the window and the pads (SeatbeltSandbox). Its own
     // Mach exception ports, thread states, signals and __ulock need no rule.
     private const string GuestRules = """
         ;; This process only: its own task, threads and signals (the fault bridge, the GC's thread suspension).
@@ -44,59 +34,13 @@ public sealed record SeatbeltProfile(string Source, IReadOnlyList<KeyValuePair<s
         (allow file-read* (subpath "/Library/Fonts"))
         """;
 
-    // Process B after the Metal backend and the window exist: the GPU, the window server and the pads.
-    private const string GpuHostRules = """
-        (allow process-info* (target self))
-        (allow signal (target self))
-        (system-graphics)
-        ;; Metal: the compiler service, the GPU's user clients.
-        (allow mach-lookup
-               (global-name "com.apple.MTLCompilerService")
-               (xpc-service-name "com.apple.MTLCompilerService"))
-        (allow iokit-open-service (iokit-registry-entry-class "IOGPU" "AGXAccelerator"))
-        (allow iokit-open-user-client
-               (iokit-user-client-class "AGXDeviceUserClient" "AGXSharedUserClient" "IOGPUDeviceUserClient"))
-        ;; AppKit window, display link and events.
-        (allow mach-lookup
-               (global-name "com.apple.windowserver.active")
-               (global-name "com.apple.windowmanager.server")
-               (global-name "com.apple.dock.server")
-               (global-name "com.apple.dock.fullscreen")
-               (global-name "com.apple.iohideventsystem")
-               (global-name "com.apple.coreservices.launchservicesd")
-               (global-name "com.apple.pasteboard.1")
-               (global-name "com.apple.tccd")
-               (global-name "com.apple.tccd.system")
-               (global-name "com.apple.fonts"))
-        (allow file-read* (subpath "/Library/Fonts"))
-        (allow user-preference-read)
-        ;; Keyboard layouts and input methods for the window's typed text, the menu bar and the window proxies.
-        (allow mach-lookup
-               (global-name "com.apple.tsm.uiserver")
-               (global-name-prefix "com.apple.inputmethodkit.")
-               (global-name "com.apple.window_proxies")
-               (global-name "com.apple.coreservices.appleevents")
-               (global-name "com.apple.MenuBarAgent.systemservices")
-               (global-name "com.apple.touchbarserver.mig"))
-        (allow file-read*
-               (subpath (string-append (param "HOME") "/Library/Keyboard Layouts"))
-               (subpath (string-append (param "HOME") "/Library/Input Methods"))
-               (subpath "/Library/Keyboard Layouts")
-               (subpath "/Library/Input Methods"))
-        (allow file-read-metadata (literal "/private/var/db/.AppleSetupDone"))
-        ;; GameController and the pads' HID.
-        (allow mach-lookup (global-name-prefix "com.apple.GameController") (global-name "com.apple.gamecontrollerd"))
-        (allow iokit-open-user-client (iokit-user-client-class "IOHIDLibUserClient" "IOHIDEventServiceFastPathUserClient"))
-        """;
-
-    /// <summary>Builds the profile of <paramref name="role"/> over <paramref name="plan"/>.</summary>
+    /// <summary>Builds the profile over <paramref name="plan"/>.</summary>
     /// <param name="plan">The folders.</param>
-    /// <param name="role">Which process.</param>
     /// <param name="startupTempDirectory">
     /// The temp folder the process started with, before the plan moved <c>TMPDIR</c>: the .NET runtime made its
     /// diagnostic pipes there (clr-debug-pipe-, dotnet-diagnostic-&lt;pid&gt;-) and removes them at exit.
     /// </param>
-    public static SeatbeltProfile Build(SandboxPlan plan, SeatbeltRole role, string? startupTempDirectory = null)
+    public static SeatbeltProfile Build(SandboxPlan plan, string? startupTempDirectory = null)
     {
         ArgumentNullException.ThrowIfNull(plan);
         var source = new StringBuilder();
@@ -114,7 +58,7 @@ public sealed record SeatbeltProfile(string Source, IReadOnlyList<KeyValuePair<s
         source.AppendLine("(version 1)");
         source.AppendLine("(deny default)");
         source.AppendLine("(import \"system.sb\")");
-        source.AppendLine(role == SeatbeltRole.Guest ? GuestRules : GpuHostRules);
+        source.AppendLine(GuestRules);
         if (!string.IsNullOrWhiteSpace(startupTempDirectory))
         {
             var pid = Environment.ProcessId.ToString(CultureInfo.InvariantCulture);
@@ -133,12 +77,6 @@ public sealed record SeatbeltProfile(string Source, IReadOnlyList<KeyValuePair<s
             {
                 case SandboxAccess.ReadWrite:
                     source.Append("(allow file-read* file-write* ").Append(target).AppendLine(")");
-                    // The GPU host hands Metal's compiler service an extension for its caches.
-                    if (role == SeatbeltRole.GpuHost)
-                    {
-                        source.Append("(allow file-issue-extension ").Append(target).AppendLine(")");
-                    }
-
                     break;
                 case SandboxAccess.ReadExecute:
                     source.Append("(allow file-read* ").Append(target).AppendLine(")");
@@ -147,10 +85,6 @@ public sealed record SeatbeltProfile(string Source, IReadOnlyList<KeyValuePair<s
                     if (!folder.IsGame && !folder.IsData)
                     {
                         source.Append("(allow file-map-executable ").Append(target).AppendLine(")");
-                        if (role == SeatbeltRole.GpuHost)
-                        {
-                            source.Append("(allow file-issue-extension ").Append(target).AppendLine(")");
-                        }
                     }
 
                     break;

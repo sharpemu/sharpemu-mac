@@ -227,7 +227,7 @@ internal static class MacFocusInput
 /// <summary>
 /// Caps Lock as a key. Upstream delivers one press and release per physical press (SDL on Windows; SDL's Cocoa backend
 /// delivers none). macOS reports only the lock's toggles, one flags-changed event per physical press and none for the
-/// release, so each toggle becomes a press held for <see cref="HoldTicks"/> (longer than the split's input period and a
+/// release, so each toggle becomes a press held for <see cref="HoldTicks"/> (longer than a
 /// guest frame, so a polling game sees it) and then released by the window's pass.
 /// </summary>
 internal sealed class MacCapsLockPulse(long holdTicks)

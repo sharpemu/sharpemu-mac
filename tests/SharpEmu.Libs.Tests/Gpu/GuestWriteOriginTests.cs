@@ -6,8 +6,7 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Gpu;
 
-// The writer a stalled writeback fence names: a scope per thread, nested scopes restore the outer one,
-// and the GPU process acting for a guest thread names that thread, not its own.
+// The writer a stalled writeback fence names: a scope per thread, nested scopes restore the outer one.
 public sealed class GuestWriteOriginTests
 {
     [Fact]
@@ -17,15 +16,12 @@ public sealed class GuestWriteOriginTests
         using (GuestWriteOrigin.Enter(GuestWriteKind.AmprRead))
         {
             Assert.Equal(GuestWriteKind.AmprRead, GuestWriteOrigin.Current);
-            using (GuestWriteOrigin.Enter(GuestWriteKind.Memcpy, remoteThreadId: 7))
+            using (GuestWriteOrigin.Enter(GuestWriteKind.Memcpy))
             {
                 Assert.Equal(GuestWriteKind.Memcpy, GuestWriteOrigin.Current);
-                Assert.Equal(7, GuestWriteOrigin.RemoteThreadId);
-                Assert.Equal("thread=guest:7", GuestWriteOrigin.DescribeThread());
             }
 
             Assert.Equal(GuestWriteKind.AmprRead, GuestWriteOrigin.Current);
-            Assert.Equal(0, GuestWriteOrigin.RemoteThreadId);
         }
 
         Assert.Equal(GuestWriteKind.Other, GuestWriteOrigin.Current);

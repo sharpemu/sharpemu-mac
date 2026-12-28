@@ -8,8 +8,6 @@ using System.Runtime.InteropServices;
 using System.Text;
 using SharpEmu.Core.Cpu;
 using SharpEmu.Core.Memory;
-using SharpEmu.GpuRemote;
-using SharpEmu.GpuSplit;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.GuestMemory;
@@ -65,15 +63,12 @@ internal static unsafe class ContentionBenches
             throw new InvalidOperationException("PVM map failed");
         }
 
-        using var channel = GpuRemoteChannel.Create(SharedMemoryRegion.CreateUniqueName("contend"), SplitSharedState.Layout);
-        var state = new SplitSharedState(channel);
-        state.SetPage(address + 0x40_0000);
         // PageGuard needs 4 KiB host pages: under native arm64 (16 KiB) the rows run without the GPU hooks.
         using var gpuMemory = Environment.SystemPageSize == 4096 ? new GuestGpuMemory(pvm) : null;
         if (gpuMemory is not null)
         {
             gpuMemory.Register(address, Region, GuestPageProtection.Read | GuestPageProtection.Write);
-            gpuMemory.AttachStores(null, new AgcBuilderBenches.FilterStore(state));
+            gpuMemory.AttachStores(null, new AgcBuilderBenches.OnePageStore(address + 0x40_0000));
             GuestGpuMemoryHook.Attach(gpuMemory);
         }
 

@@ -11,46 +11,25 @@ namespace SharpEmu.Libs.Tests.Pad;
 public sealed class HostWindowInputTests
 {
     [Fact]
-    public void WaitForChangeReturnsAtOnceWhenTheVersionAlreadyMoved()
+    public void TheStateIsCopiedWhole()
     {
-        var seen = HostWindowInput.Version;
-        HostWindowInput.SetKey(0x41, true);
+        HostWindowInput.Connect();
         try
         {
-            Assert.True(HostWindowInput.WaitForChange(seen, TimeSpan.FromSeconds(30)));
+            HostWindowInput.SetKey(30, down: true);
+            HostWindowInput.SetGamepad("pad", new HostGamepadState(true, HostGamepadButtons.Cross, 1, 2, 3, 4, 5, 6));
+
+            Span<int> keys = stackalloc int[8];
+            var count = HostWindowInput.CopyState(keys, out var focused, out var gamepad, out var name);
+            Assert.Equal(1, count);
+            Assert.Equal(30, keys[0]);
+            Assert.True(focused);
+            Assert.Equal(HostGamepadButtons.Cross, gamepad.Buttons);
+            Assert.Equal("pad", name);
         }
         finally
         {
-            HostWindowInput.SetKey(0x41, false);
-        }
-    }
-
-    [Fact]
-    public void WaitForChangeTimesOutWithoutAChangeAndWakesOnOne()
-    {
-        var seen = HostWindowInput.Version;
-        Assert.False(HostWindowInput.WaitForChange(seen, TimeSpan.FromMilliseconds(20)));
-
-        using var waiting = new ManualResetEventSlim();
-        var woke = false;
-        var thread = new Thread(() =>
-        {
-            waiting.Set();
-            woke = HostWindowInput.WaitForChange(seen, TimeSpan.FromSeconds(30));
-        });
-        thread.Start();
-        Assert.True(waiting.Wait(TimeSpan.FromSeconds(10)));
-        var started = System.Diagnostics.Stopwatch.StartNew();
-        HostWindowInput.SetKey(0x42, true);
-        try
-        {
-            Assert.True(thread.Join(TimeSpan.FromSeconds(10)));
-            Assert.True(woke);
-            Assert.True(started.Elapsed < TimeSpan.FromSeconds(10));
-        }
-        finally
-        {
-            HostWindowInput.SetKey(0x42, false);
+            HostWindowInput.Disconnect();
         }
     }
 

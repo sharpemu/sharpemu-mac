@@ -39,12 +39,12 @@ public sealed unsafe class CpuPackageBoundaryTests
     }
 
     [Theory]
-    [InlineData("macos", "MacOS")]
-    [InlineData("linux", "Linux")]
-    [InlineData("windows", "Windows")]
-    public void CpuPackageHasOnlyItsOwnNativeIntegration(string folder, string os)
+    [InlineData("macos", "MacOS.Arm64")]
+    [InlineData("linux", "Linux.X64")]
+    [InlineData("windows", "Windows.X64")]
+    public void CpuPackageHasOnlyItsOwnNativeIntegration(string folder, string host)
     {
-        var identity = "SharpEmu.Cpu.DirectExecution." + os + ".X64";
+        var identity = "SharpEmu.Cpu.DirectExecution." + host;
         var path = Path.Combine(Root, "src/platforms", folder, identity);
         var project = XDocument.Load(Path.Combine(path, identity + ".csproj"));
         Assert.DoesNotContain(project.Descendants("ProjectReference"), item =>

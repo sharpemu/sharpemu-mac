@@ -33,11 +33,10 @@ public static class HostSystemInfo
     ///
     /// This is not a hardware inventory: it is what the runtime reports, which is
     /// the only thing <c>IsSupported</c>-guarded code and the vectorised helpers
-    /// react to. The distinction matters on an emulated host — SharpEmu's macOS
-    /// build is osx-x64 running under Rosetta 2 on Apple silicon, where the
-    /// translator exposes SSE4.2 but no AVX at all, so a 256-bit path that looks
-    /// available on paper is dead code there. <c>ProcessArchitecture</c> next to
-    /// <c>OSArchitecture</c> makes that translation visible in one line.
+    /// react to. The distinction matters: on Apple silicon there are 128-bit vectors
+    /// and no wider ones, so a 256-bit path that looks available on paper is dead
+    /// code there. <c>ProcessArchitecture</c> next to <c>OSArchitecture</c> shows an
+    /// emulated process in one line.
     /// </summary>
     public static string RuntimeIsaSummary =>
         "Runtime ISA: " +
@@ -250,8 +249,7 @@ public static class HostSystemInfo
         return $"{megabytes:N0} MB ({gigabytes:N1} GB)";
     }
 
-    // macOS. Everything here works from the osx-x64 guest process under Rosetta 2 as well as from the native
-    // arm64 GPU host, and none of it creates a Metal device: IOKit names the GPU without opening a GPU context.
+    // macOS. None of it creates a Metal device: IOKit names the GPU without opening a GPU context.
     private static readonly Lazy<ulong> MacPhysicalBytes = new(() => ReadSysctlUInt64("hw.memsize"));
 
     private static string GetMacCpuName()

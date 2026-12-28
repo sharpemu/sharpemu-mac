@@ -114,7 +114,6 @@ internal sealed partial class MetalRenderHost
     // True when every word of the line would be read straight from memory, without
     // overlay bytes and without a wait. Every test is an overlap test, so passing for the
     // line implies passing for each word in it.
-    // A miss is the word's to report, with the line (GuestReadContext.LineFill).
     private bool TryFillWordLine(ulong line, Span<byte> bytes)
     {
         using var fill = SharpEmu.HLE.GuestMemory.GuestReadContext.EnterLineFill();

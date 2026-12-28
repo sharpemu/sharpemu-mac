@@ -116,14 +116,14 @@ public sealed class CommandStreamSliceWorkTests
         using var done = new ManualResetEventSlim();
         Assert.True(queue.TryEnqueueControlBarrier(() =>
         {
-            before = progress.SampleLocal().LastWork;
+            before = progress.Sample().LastWork;
             producer.BeginSlice(0, 1);
             producer.Run(() => { });
             _ = producer.EndSlice();
             producer.BeginSlice(0, 1);
             producer.Run(() => { });
             _ = producer.EndSlice();
-            after = progress.SampleLocal().LastWork;
+            after = progress.Sample().LastWork;
             done.Set();
         }, () => { }));
         producer.Start();

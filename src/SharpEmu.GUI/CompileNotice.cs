@@ -105,8 +105,8 @@ internal sealed class CompileNotice : Window
         }
 
         // Keep ticking while hidden so a game restored during a compile gets its banner back.
-        // macOS: the game window is the GPU host's (a child of the emulator) or the emulator's own; with none
-        // found the banner hangs from the top of the screen.
+        // macOS: the game window is the emulator's own; with none found the banner
+        // hangs from the top of the screen.
         var target = OperatingSystem.IsWindows()
             ? ForegroundGameClientArea(_processId())
             : OperatingSystem.IsMacOS()

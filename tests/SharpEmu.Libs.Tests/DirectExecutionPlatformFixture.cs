@@ -22,9 +22,7 @@ internal static class DirectExecutionPlatformFixture
     [ModuleInitializer]
     internal static void Initialize()
     {
-#if SHARPEMU_CPU_MACOS_X64
-        DirectExecutionPlatform.Initialize(SharpEmu.Cpu.DirectExecution.MacOS.X64.MacOSExecutionPlatform.Create);
-#elif SHARPEMU_CPU_MACOS_ARM64
+#if SHARPEMU_CPU_MACOS_ARM64
         DirectExecutionPlatform.Initialize(SharpEmu.Cpu.DirectExecution.MacOS.Arm64.MacOSTranslatedExecutionPlatform.Create);
 #elif SHARPEMU_CPU_LINUX_X64
         DirectExecutionPlatform.Initialize(SharpEmu.Cpu.DirectExecution.Linux.X64.LinuxExecutionPlatform.Create);

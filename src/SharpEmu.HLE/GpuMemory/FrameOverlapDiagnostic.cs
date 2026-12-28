@@ -194,12 +194,6 @@ public static class FrameOverlapDiagnostic
     /// <summary>The command stream walked a submission to its end.</summary>
     public static void OnSubmissionWalked(ulong address, ulong bytes) => InFlight?.OnSubmissionWalked(address, bytes);
 
-    /// <summary>
-    /// The guest process of the two-process split: its read faults go to the GPU process, which
-    /// holds the watches. Set only while the diagnostic is on; must not allocate or lock.
-    /// </summary>
-    public static Func<ulong, bool>? RemoteReadFault { get; set; }
-
     public static FrameOverlapTracker? Tracker => Volatile.Read(ref _tracker);
 
     /// <summary>The GPU host that records frames attaches its page guard (null detaches).</summary>
@@ -1082,7 +1076,7 @@ public sealed class FrameOverlapTracker : IDisposable
         }
     }
 
-    /// <summary>A managed (HLE) write the GPU process heard of: it does not fault, so it is counted here.</summary>
+    /// <summary>A managed (HLE) write: it does not fault, so it is counted here.</summary>
     public void NoteManagedWrite(ulong address, ulong size)
     {
         if (Volatile.Read(ref _armed) is null || size == 0 || size > ulong.MaxValue - address)

@@ -47,10 +47,6 @@ public sealed class KernelBackedMemoryTests
             if (OperatingSystem.IsMacOS())
             {
                 Assert.False(address + 0x10000 > 0xF_C000_0000UL && address < 0x70_0000_0000UL, $"0x{address:X} is in the macOS guard region");
-                if (System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X64)
-                {
-                    Assert.True(address < 0xF_C000_0000UL, $"0x{address:X}");
-                }
             }
         }
         finally
@@ -1449,7 +1445,7 @@ public sealed class KernelBackedMemoryTests
     // A batch's entries park the GPU worker as their standalone calls would: protection changes over GPU memory not
     // at all (as sceKernelMprotect), a lone unmap of GPU memory for itself only, not for the map entries after it;
     // several entries that need the worker share one park. Before, any such entry put the whole batch in one park
-    // (in the split, a park of 6-8 ms per streaming batch in Demon's Souls, of which the unmap is ~1.3 ms).
+    // (a park of 6-8 ms per streaming batch in Demon's Souls, of which the unmap is ~1.3 ms).
     [NativePageProtectionFact]
     public void BatchOfProtectionChangesOverGpuMemoryRunsWithoutTheGpuWorker()
     {

@@ -29,6 +29,7 @@ internal static partial class Program
     private static ParsedLaunch? _preparedLaunch;
     private const int DefaultImportTraceLimit = 32;
     private const string MitigatedChildFlag = "--sharpemu-mitigated-child";
+    private const int UnsupportedHostExitCode = 5;
     // Exit code of a sandboxed game stopped after it tried to start another program.
     private const uint SandboxStoppedExitCode = 7;
     private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
@@ -63,15 +64,15 @@ internal static partial class Program
     [STAThread]
     private static int Main(string[] args)
     {
-        // First, before anything allocates much: under Rosetta every GC suspension after this stays off the
-        // thread_get_state path that can freeze the process (RosettaSafeFlush; SHARPEMU_ROSETTA_SAFE_FLUSH=0 keeps
-        // the runtime's). Every x86-64 process the emulator runs starts here: the emulator, the updater helper,
-        // the GNM re-exec and the sandbox probe.
-        if (OperatingSystem.IsMacOS())
+#if SHARPEMU_HOST_MACOS
+        // Before everything else, the update installer included: it must not put this build in the place of one that runs.
+        if (MacOSRequirement.Refusal() is { } tooOld)
         {
-            Console.Error.WriteLine($"[HOST] {SharpEmu.GpuRemote.RosettaSafeFlush.Install()}");
+            Console.Error.WriteLine($"[HOST][ERROR] {tooOld}");
+            return UnsupportedHostExitCode;
         }
 
+#endif
         ConfigureManagedPluginResolution();
         if (args is [LaunchConfiguration.ShortcutArgument, var shortcutGame])
         {
@@ -101,10 +102,6 @@ internal static partial class Program
                 _preparedLaunch = new(path, runtime, video, level, logFile);
             }
         }
-#if SHARPEMU_GPU_METAL
-        // The GPU in its own native process is the default where it can run (SHARPEMU_GPU_PROCESS=0 opts out).
-        SharpEmu.GpuRemote.GpuProcessHost.ApplyDefault();
-#endif
         SharpEmu.Logging.GcPauseLog.StartFromEnvironment();
         // A GUI-launched emulator on macOS: lead a process group and exit with the GUI.
         if (args.Length > 0)
@@ -273,8 +270,8 @@ internal static partial class Program
         }
 
         args = NormalizeInternalArguments(args, out var isMitigatedChild);
-        // The game processes this one starts inherit these GC defaults. macOS keeps the workstation,
-        // non-concurrent, memory-conserving GC its build configures (SharpEmu.CLI.csproj).
+        // The game processes this one starts inherit these GC defaults. macOS keeps the server GC with four
+        // heaps its build configures (SharpEmu.CLI.csproj).
         if (!isMitigatedChild && !OperatingSystem.IsMacOS() && !(OperatingSystem.IsLinux() && _preparedLaunch is not null))
             ApplyGcDefaults(args.Length != 0);
 
@@ -305,9 +302,9 @@ internal static partial class Program
             return PkgToZar(args);
         }
 
-        if (!CheckHostArchitecture())
+        if (!CheckHost())
         {
-            return 5;
+            return UnsupportedHostExitCode;
         }
 
         if (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux())
@@ -371,48 +368,33 @@ internal static partial class Program
     }
 
     /// <summary>
-    /// The supported host execution model, checked before any emulation
-    /// starts: the CPU backend executes guest x86-64 code natively, so the
-    /// host process must be x86-64 — win-x64/linux-x64 on x64 hardware, or
-    /// osx-x64 under Rosetta 2 on Apple Silicon (Rosetta translates the
-    /// whole process, so it still reports as X64 here). Failing up front on
-    /// any other process architecture distinguishes that from Metal,
-    /// signal-handler, or guest-memory startup problems.
+    /// The supported host, checked before any emulation starts. Windows and Linux run guest x86-64 code in place, in an
+    /// x64 process; macOS translates it (SharpEmu.Cpu.Translation), in an arm64 one. Failing up front distinguishes that
+    /// from Metal, signal-handler, or guest-memory startup problems.
     /// </summary>
-    private static bool CheckHostArchitecture()
+    private static bool CheckHost()
     {
-#if SHARPEMU_CPU_MACOS_ARM64
-        // The native arm64 build translates guest code (SharpEmu.Cpu.Translation).
-        if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
+#if SHARPEMU_HOST_MACOS
+        if (string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_GPU_PROCESS"), "1", StringComparison.Ordinal))
         {
-            // Both processes would be arm64, and what they share is laid out in 4 KiB pages.
-            if (!string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_GPU_PROCESS"), "1", StringComparison.Ordinal))
-            {
-                return true;
-            }
-
             Console.Error.WriteLine(
-                "[LOADER][ERROR] SHARPEMU_GPU_PROCESS=1 is for the x64 build. The native arm64 build renders in its own process.");
+                "[LOADER][ERROR] SHARPEMU_GPU_PROCESS=1 is not supported any more: SharpEmu renders in its own process. " +
+                "Remove it from the environment or the launch variables.");
             return false;
         }
 
+        const Architecture required = Architecture.Arm64;
+#else
+        const Architecture required = Architecture.X64;
 #endif
-        if (RuntimeInformation.ProcessArchitecture == Architecture.X64)
+        if (RuntimeInformation.ProcessArchitecture == required)
         {
             return true;
         }
 
         Console.Error.WriteLine(
-            $"[LOADER][ERROR] Unsupported process architecture " +
-            $"{RuntimeInformation.ProcessArchitecture}: guest code executes " +
-            "natively, so SharpEmu must run as an x86-64 process.");
-        if (OperatingSystem.IsMacOS())
-        {
-            Console.Error.WriteLine(
-                "[LOADER][ERROR] On Apple Silicon, use the osx-x64 build under " +
-                "Rosetta 2 (install with: softwareupdate --install-rosetta).");
-        }
-
+            $"[LOADER][ERROR] Unsupported process architecture {RuntimeInformation.ProcessArchitecture}: " +
+            $"this build of SharpEmu runs only as an {required} process.");
         return false;
     }
 
@@ -420,7 +402,7 @@ internal static partial class Program
     {
         Log.Debug($"SharpEmu starting with {args.Length} args");
         // The delay probe and live A/B (SHARPEMU_DIAG_DELAY, SHARPEMU_LIVE_AB, SHARPEMU_LIVE_CONTROL): checked here, fatal
-        // when refused, and started before the GPU host is launched so it inherits the schedule's clock.
+        // when refused.
         SharpEmu.HLE.Diagnostics.LiveAb.Start("guest");
         // The sandboxed launcher hands the child its launch report: the profile, SID and every granted folder go
         // into this run's log, with proof that this process really runs in the AppContainer.
@@ -532,47 +514,8 @@ internal static partial class Program
         ReservedTlsSlots.Reserve();
         Log.Debug("Creating runtime...");
 
-        // SHARPEMU_SANDBOX=1 on macOS: plan the launch now, before the runtime reads any path; the profile goes on in
-        // SharpEmuRuntime.Run, after the GPU host started and before the first guest instruction.
-        if (OperatingSystem.IsMacOS() && SeatbeltSandbox.IsRequested)
-        {
-            try
-            {
-                SeatbeltSandbox.PrepareGuest(SeatbeltSandbox.GuestInputs(ebootPath, logFilePath));
-            }
-            catch (Exception exception)
-            {
-                Console.Error.WriteLine($"[SANDBOX][ERROR] Could not set up the sandbox: {exception.Message}");
-                return 5;
-            }
-
-            if (debugServerEnabled)
-            {
-                Console.Error.WriteLine("[SANDBOX][WARN] The sandbox refuses network access: the debug server accepts no connection once the game runs.");
-            }
-
-#if SHARPEMU_GPU_METAL
-            // The guest profile refuses process starts: the GPU host must be running before it goes on.
-            SeatbeltSandbox.BeforeGuestConfine = static () =>
-            {
-                _ = SharpEmu.Libs.Gpu.GuestGpu.Current;
-                if (SharpEmu.GpuSplit.SplitGpuComposition.Session is not { IsAlive: true })
-                {
-                    throw new InvalidOperationException("the GPU host is not running, and the sandbox cannot start it later");
-                }
-            };
-#endif
-        }
-
         // The crash helper is a second process, which the sandbox job refuses (and reports as a blocked game action).
-        if (OperatingSystem.IsMacOS() && SeatbeltSandbox.IsRequested)
-        {
-            if (Environment.GetEnvironmentVariable("SHARPEMU_CRASH_CAPTURE") == "1")
-            {
-                Console.Error.WriteLine("[CRASH][WARN] Crash capture is not available in the sandbox; launch without SHARPEMU_SANDBOX=1 to capture dumps.");
-            }
-        }
-        else if (OperatingSystem.IsWindows() && WindowsAppContainerSandbox.IsCurrentProcessAppContainer())
+        if (OperatingSystem.IsWindows() && WindowsAppContainerSandbox.IsCurrentProcessAppContainer())
         {
             if (Environment.GetEnvironmentVariable("SHARPEMU_CRASH_CAPTURE") == "1")
             {
@@ -653,9 +596,6 @@ internal static partial class Program
                 {
                     Console.CancelKeyPress -= cancelHandler;
                 }
-
-                // The runtime unmaps guest memory when it is disposed; the GPU process must be gone first.
-                GpuComposition.Shutdown();
             }
 
             Log.Info($"SharpEmu execution completed. Result={result} (0x{(int)result:X8})");
@@ -836,22 +776,21 @@ internal static partial class Program
             Environment.GetEnvironmentVariable("SHARPEMU_SANDBOX"), "1", StringComparison.Ordinal);
         if (!OperatingSystem.IsWindows())
         {
-            // macOS: this process confines itself (SeatbeltSandbox), with the GPU in its own process: the guest
-            // profile has no window server or GPU in it.
-            if (sandboxRequested && OperatingSystem.IsMacOS() &&
-                !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_GPU_PROCESS"), "1", StringComparison.Ordinal))
+            // macOS: the guest's Seatbelt profile (SeatbeltSandbox) has no window server and no GPU in it, and this
+            // process needs both.
+            if (sandboxRequested && OperatingSystem.IsMacOS())
             {
                 childExitCode = 5;
                 Console.Error.WriteLine(
-                    "[SANDBOX][ERROR] SHARPEMU_SANDBOX=1 needs the GPU in its own process (SHARPEMU_GPU_PROCESS=1, the default on " +
-                    "Apple silicon with the GPU host beside the emulator); refusing to run without the sandbox.");
+                    "[SANDBOX][ERROR] SHARPEMU_SANDBOX=1 needs the GPU in its own process, which this version does not have; " +
+                    "refusing to run without the sandbox.");
                 return true;
             }
 
             if (sandboxRequested && !OperatingSystem.IsMacOS())
             {
                 childExitCode = 5;
-                Console.Error.WriteLine("[ERROR] SHARPEMU_SANDBOX=1 needs Windows or macOS; refusing to run without the sandbox.");
+                Console.Error.WriteLine("[ERROR] SHARPEMU_SANDBOX=1 needs Windows; refusing to run without the sandbox.");
                 return true;
             }
 
@@ -1285,12 +1224,6 @@ internal static partial class Program
                 _consoleMirror = ConsoleFileMirror.Open(path, append);
                 _consoleMirror.Install();
                 Log.Debug($"Log file: {Path.GetFullPath(path)}");
-                // The split's GPU host (SHARPEMU_GPU_PROCESS=1) inherits the console but not this
-                // mirror: it keeps a log of its own next to this one.
-                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SHARPEMU_GPU_HOST_LOG")))
-                {
-                    Environment.SetEnvironmentVariable("SHARPEMU_GPU_HOST_LOG", Path.GetFullPath(path) + ".gpuhost.log");
-                }
             }
             catch (Exception ex)
             {
@@ -1834,7 +1767,6 @@ internal static partial class Program
             }
             if (TrySplitOption(argument, "--overlay-preset", out var overlayPresetText))
             {
-                // Read by the overlay wherever it runs; the split GPU host inherits the environment.
                 Environment.SetEnvironmentVariable(PerfOverlay.PresetEnvironment,
                     string.IsNullOrWhiteSpace(overlayPresetText) ? null : overlayPresetText.Trim());
                 continue;

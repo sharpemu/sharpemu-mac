@@ -19,11 +19,6 @@ namespace SharpEmu.HLE;
 /// looks alive. A shader compile (<see cref="BeginCompile"/>) counts while it runs, as the driver does not say how
 /// far it is, but not for ever: once nothing has finished for <see cref="GuestGpuProgressState.CompileLimit"/> it is taken
 /// for hung. A thread that only waits for another GPU thread is not evidence: the other thread's own work is.</para>
-///
-/// <para>Under the two-process split the work happens in the GPU process and the watchdog runs in the guest process: the
-/// GPU process publishes <see cref="SampleLocal"/> to the shared block a few times a second (SplitGpuHost), and the guest
-/// process's instance reads it back through <see cref="Remote"/>. The timestamps are Stopwatch timestamps, which both
-/// processes read from one clock.</para>
 /// </remarks>
 public sealed class GuestGpuProgress
 {
@@ -35,23 +30,6 @@ public sealed class GuestGpuProgress
     private long _lastWork;
     private int _compiles;
     private long _compilingSince;
-    private Func<GuestGpuProgressState>? _remote;
-
-    /// <summary>
-    /// The guest process of the split: reads what the GPU process last published. Null counts this process alone. Once it
-    /// is changed no <see cref="Sample"/> still reads through the old one, so what that read may then be unmapped.
-    /// </summary>
-    public Func<GuestGpuProgressState>? Remote
-    {
-        get
-        {
-            lock (_gate) return _remote;
-        }
-        set
-        {
-            lock (_gate) _remote = value;
-        }
-    }
 
     /// <summary>
     /// One piece of the guest's GPU work is done. A plain store, as it runs for every draw: of two threads that call it at
@@ -98,33 +76,21 @@ public sealed class GuestGpuProgress
 
     /// <summary>
     /// The GPU side as it is now. Work is dated by the sample that first saw it, so whoever needs the date samples at the
-    /// resolution it needs (the watchdog's 200 ms loop, the GPU process's publisher).
+    /// resolution it needs (the watchdog's 200 ms loop).
     /// </summary>
     public GuestGpuProgressState Sample()
     {
         lock (_gate)
         {
-            var local = SampleLocked();
-            return _remote is { } remote ? local.Join(remote()) : local;
+            var work = Volatile.Read(ref _work);
+            if (work != _sampledWork)
+            {
+                _sampledWork = work;
+                _lastWork = Stopwatch.GetTimestamp();
+            }
+
+            return new GuestGpuProgressState(Stopwatch.GetTimestamp(), _lastWork, _compiles, _compilingSince);
         }
-    }
-
-    /// <summary>This process's share of <see cref="Sample"/>: what the GPU process publishes.</summary>
-    public GuestGpuProgressState SampleLocal()
-    {
-        lock (_gate) return SampleLocked();
-    }
-
-    private GuestGpuProgressState SampleLocked()
-    {
-        var work = Volatile.Read(ref _work);
-        if (work != _sampledWork)
-        {
-            _sampledWork = work;
-            _lastWork = Stopwatch.GetTimestamp();
-        }
-
-        return new GuestGpuProgressState(Stopwatch.GetTimestamp(), _lastWork, _compiles, _compilingSince);
     }
 
     public readonly struct CompileScope : IDisposable
@@ -153,20 +119,15 @@ public readonly record struct GuestGpuProgressState(long SampledAt, long LastWor
 
     /// <summary>
     /// When the GPU side last got on with its work; 0 before it ever did. While a compile runs that is the time of the
-    /// sample, so a GPU process that stopped publishing stops counting, and at most <see cref="CompileLimit"/> after the
+    /// sample, and at most <see cref="CompileLimit"/> after the
     /// last thing that finished.
     /// </summary>
     public long LastProgress =>
         Compiles <= 0 ? LastWork
-        // The GPU process changed the two as they were read: a compile ended or began just then.
-        : CompilingSince == 0 ? SampledAt
         : Math.Min(SampledAt, LastFinish + (long)(CompileLimit.TotalSeconds * Stopwatch.Frequency));
 
     // What the limit of the running compiles counts from.
     private long LastFinish => Math.Max(CompilingSince, LastWork);
-
-    // Of two processes the one that got on last speaks for both: what one of them left unfinished takes nothing from the other.
-    internal GuestGpuProgressState Join(in GuestGpuProgressState other) => other.LastProgress > LastProgress ? other : this;
 
     /// <summary>For a log line: what the GPU side is doing, or how long ago it last did anything.</summary>
     public string Describe(long now)
@@ -174,13 +135,10 @@ public readonly record struct GuestGpuProgressState(long SampledAt, long LastWor
         if (Compiles <= 0)
             return LastWork == 0 ? "no GPU work done yet" : $"last GPU work done {Seconds(LastWork, now)} s ago";
         var compiles = $"shader compiles running or waited for: {Compiles}, for {Seconds(CompilingSince, now)} s";
-        if (now - SampledAt > 2 * Stopwatch.Frequency)
-            return $"{compiles}, but the GPU process last said so {Seconds(SampledAt, now)} s ago";
         return LastProgress < SampledAt ? $"{compiles}, taken for hung as nothing has finished for {Seconds(LastFinish, now)} s" : compiles;
     }
 
-    // A since the GPU process was still changing as it was read may be 0 or ahead of now.
     private static string Seconds(long since, long now) =>
-        (since == 0 ? 0 : Math.Max(0, now - since) / (double)Stopwatch.Frequency)
+        (Math.Max(0, now - since) / (double)Stopwatch.Frequency)
             .ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
 }

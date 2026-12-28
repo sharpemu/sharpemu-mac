@@ -115,28 +115,19 @@ jobs:
         uses: fsfe/reuse-action@v6
 
   # This fork ships macOS only; the win-x64 and linux-x64 jobs run upstream.
-  build-posix:
-    # Static on purpose: when the job is skipped for a docs-only change, GitHub
-    # reports a skipped matrix job under its unexpanded name, which would not
-    # satisfy a required check called "Build osx-x64". Keep this in step with
-    # the single matrix entry below.
-    name: Build osx-x64
+  # The emulator runs only as a native arm64 process (docs/macos/arm64-execution.md).
+  build-macos:
+    name: Build osx-arm64
     needs:
       - init
       - reuse
     if: needs.init.outputs.code-changed == 'true'
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-latest
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            rid: osx-x64
     env:
       DOTNET_NOLOGO: true
       NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
-      PUBLISH_DIR: ${{ github.workspace }}/artifacts/publish/${{ matrix.rid }}
+      PUBLISH_DIR: ${{ github.workspace }}/artifacts/publish/osx-arm64
       TEST_RESULTS_DIR: ${{ github.workspace }}/artifacts/test-results
     steps:
       - name: Checkout repository
@@ -154,7 +145,7 @@ jobs:
       - name: Restore solution
         run: dotnet restore SharpEmu.slnx -p:Configuration=Release
 
-      - name: Test macOS build scripts and native guest mapping
+      - name: Test macOS build scripts
         run: python3 -m unittest discover -s tests/scripts -v
 
       # The hyphenated file names are not importable, so unittest discovery
@@ -182,35 +173,31 @@ jobs:
           SHARPEMU_TEST_REQUIRE_ORACLE: "1"
         run: >
           dotnet test SharpEmu.slnx -c Release --no-build --verbosity normal
+          --blame-hang --blame-hang-timeout 4min --blame-hang-dump-type none
           --logger "trx;LogFilePrefix=test-results"
           --results-directory "$TEST_RESULTS_DIR"
 
-      # The runner is arm64, so the step above runs an arm64 testhost and every
-      # test that executes guest x86-64 code natively (CPU direct execution,
-      # TSC rewrite and trap, native mutex stubs, spin-nap patcher) returns
-      # early, and every pad read through the macOS host platform (created
-      # only in an x64 process) is skipped. An x64 SDK in its own directory runs those tests under Rosetta 2
-      # without repointing PATH or DOTNET_ROOT for the steps that follow; the
-      # step fails if the host it gets is not x64, so it cannot pass vacuously.
-      - name: Run native x64 tests under Rosetta 2
-        timeout-minutes: 15
+      # Their workers map real guest memory in a process of their own, so they are opt-in (docs/macos/testing.md).
+      # The expected framework is the runtime of the SDK installed above.
+      - name: Run the host memory workers
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        env:
+          SHARPEMU_TEST_REQUIRE_PVM_MAPPED_COPY_NATIVE: "1"
+          SHARPEMU_TEST_REQUIRE_MAPPED_COPY_NATIVE: "1"
+          SHARPEMU_TEST_REQUIRE_MAPPED_PUBLICATION_NATIVE: "1"
+          SHARPEMU_TEST_REQUIRE_BACKING_NATIVE: "1"
+          SHARPEMU_TEST_REQUIRE_OWNED_NATIVE: "1"
+          SHARPEMU_TEST_EXPECT_ARCH: Arm64
+          SHARPEMU_TEST_EXPECT_KERNEL_PAGE: "16384"
+          SHARPEMU_TEST_EXPECT_FRAMEWORK: .NET 10.0.3
         shell: bash
         run: |
-          x64_root="$RUNNER_TEMP/dotnet-x64"
-          # One failed fetch must not fail the build: retry transient errors (dotnet-install.sh
-          # retries its own SDK download).
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
-            https://dot.net/v1/dotnet-install.sh -o "$RUNNER_TEMP/dotnet-install.sh"
-          bash "$RUNNER_TEMP/dotnet-install.sh" --version 10.0.103 --architecture x64 --install-dir "$x64_root" --no-path
-          DOTNET_ROOT="$x64_root" "$x64_root/dotnet" --info | grep -E '^\s+Architecture:\s+x64$'
-          # The run takes a few minutes. It has hung once on a runner with no test reported (run
-          # 47023175655, stopped by the step limit after 15 minutes): --blame-hang ends a run whose
-          # tests make no progress for 4 minutes and names the tests that were running. No dump:
-          # createdump of a Rosetta process is not worth the artifact.
-          DOTNET_ROOT="$x64_root" "$x64_root/dotnet" test tests/SharpEmu.Libs.Tests -c Release --no-build \
-            --filter "FullyQualifiedName~Cpu|FullyQualifiedName~Kernel|FullyQualifiedName~Pthread|FullyQualifiedName~Loader|FullyQualifiedName~SharpEmu.Libs.Tests.Pad" \
-            --blame-hang --blame-hang-timeout 4min --blame-hang-dump-type none \
-            --logger "trx;LogFilePrefix=test-results-x64" --results-directory "$TEST_RESULTS_DIR"
+          for suite in Host Core; do
+            dotnet test "tests/SharpEmu.${suite}.Memory.Tests" -c Release --no-build --verbosity normal \
+              --blame-hang --blame-hang-timeout 4min --blame-hang-dump-type none \
+              --logger "trx;LogFilePrefix=memory-workers-${suite}" --results-directory "$TEST_RESULTS_DIR"
+          done
 
       # Both steps run after a failed test step too, so a red build says which
       # tests failed without opening the raw log.
@@ -222,30 +209,29 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: test-results-${{ matrix.rid }}-${{ needs.init.outputs.short-sha }}
+          name: test-results-osx-arm64-${{ needs.init.outputs.short-sha }}
           path: ${{ env.TEST_RESULTS_DIR }}
           retention-days: 14
           if-no-files-found: ignore
 
-      - name: Publish ${{ matrix.rid }} CLI
-        run: dotnet publish src/SharpEmu.CLI/SharpEmu.CLI.csproj -c Release -r ${{ matrix.rid }} --self-contained true --no-restore -p:PublishDir="$PUBLISH_DIR"
+      - name: Publish osx-arm64 CLI
+        run: dotnet publish src/SharpEmu.CLI/SharpEmu.CLI.csproj -c Release -r osx-arm64 --self-contained true --no-restore -p:PublishDir="$PUBLISH_DIR"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
         with:
-          name: sharpemu-${{ matrix.rid }}-${{ needs.init.outputs.short-sha }}
+          name: sharpemu-osx-arm64-${{ needs.init.outputs.short-sha }}
           path: ${{ env.PUBLISH_DIR }}
           if-no-files-found: error
           include-hidden-files: true
 
       # The .app bundle is the macOS distribution format; the flat directory
       # above stays as the comparison/legacy profile. build-app.sh runs its own
-      # osx-x64 publish because the bundle needs a non-single-file layout, then
+      # osx-arm64 publish because the bundle needs a non-single-file layout, then
       # ad-hoc signs with the hardened runtime and verifies the result. No
       # signing identity and no notarization credentials are used here, so a
       # fork or a PR build produces the same artifact as a maintainer does.
       - name: Build macOS app bundle
-        if: matrix.rid == 'osx-x64'
         run: scripts/macos/build-app.sh
 
       # Only the zip is uploaded, not the assembled bundle: a .app uploaded as
@@ -253,64 +239,17 @@ jobs:
       # signature seals, so it would arrive broken. The ditto archive keeps
       # them, and the artifact name carries the RID so PR Build Links finds it.
       - name: Upload macOS app bundle artifact
-        if: matrix.rid == 'osx-x64'
         uses: actions/upload-artifact@v7
         with:
-          name: sharpemu-osx-x64-app-${{ needs.init.outputs.short-sha }}
-          path: artifacts/macos/sharpemu-*-osx-x64-app.zip
+          name: sharpemu-osx-arm64-app-${{ needs.init.outputs.short-sha }}
+          path: artifacts/macos/sharpemu-*-osx-arm64-app.zip
           if-no-files-found: error
-
-  # The native arm64 emulator (docs/macos/arm64-execution.md) compiles another
-  # page size and another CPU backend into assemblies that the shipping build
-  # shares, so it needs a build and a run of the emulator's tests of its own.
-  # The translator's tests are part of the solution and run above.
-  build-native-arm64:
-    name: Build osx-arm64
-    needs:
-      - init
-      - reuse
-    if: needs.init.outputs.code-changed == 'true'
-    runs-on: macos-latest
-    timeout-minutes: 40
-    env:
-      DOTNET_NOLOGO: true
-      NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
-      TEST_RESULTS_DIR: ${{ github.workspace }}/artifacts/test-results
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Setup .NET SDK
-        uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: 10.0.103
-          cache: true
-          cache-dependency-path: |
-            Directory.Packages.props
-            Directory.Build.props
-
-      - name: Run the emulator's tests natively
-        timeout-minutes: 25
-        run: >
-          dotnet test tests/SharpEmu.Libs.Tests -c Release -p:SharpEmuNativeArm64=true
-          --blame-hang --blame-hang-timeout 4min --blame-hang-dump-type none
-          --logger "trx;LogFilePrefix=test-results-native-arm64"
-          --results-directory "$TEST_RESULTS_DIR"
-
-      - name: Summarize test results
-        if: ${{ !cancelled() }}
-        run: python3 .github/scripts/trx-summary.py "$TEST_RESULTS_DIR" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Build the native app bundle
-        env:
-          SHARPEMU_MAC_NATIVE_ARM64: "1"
-        run: scripts/macos/build-app.sh
 
   release:
     name: Publish GitHub Release
     needs:
       - init
-      - build-posix
+      - build-macos
     # Versioned releases are immutable and tag-driven. Branch and manual runs
     # still produce Actions artifacts without modifying a published release.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -339,20 +278,20 @@ jobs:
         run: |
           set -euo pipefail
 
-          macos_dir="release/sharpemu-osx-x64-${SHORT_SHA}"
-          macos_app_dir="release/sharpemu-osx-x64-app-${SHORT_SHA}"
+          macos_dir="release/sharpemu-osx-arm64-${SHORT_SHA}"
+          macos_app_dir="release/sharpemu-osx-arm64-app-${SHORT_SHA}"
           for package_dir in "${macos_dir}" "${macos_app_dir}"; do
             test -d "${package_dir}"
           done
 
           mkdir -p release-assets
           chmod +x "${macos_dir}/SharpEmu"
-          tar -czf "release-assets/sharpemu-${VERSION}-osx-x64.tar.gz" -C "${macos_dir}" .
+          tar -czf "release-assets/sharpemu-${VERSION}-osx-arm64.tar.gz" -C "${macos_dir}" .
 
           # Copied, never repacked: the zip was produced by ditto so that the
           # signed bundle's symlinks and extended attributes survive, and
           # unpacking and re-zipping it here would undo that.
-          cp "${macos_app_dir}/sharpemu-${VERSION}-osx-x64-app.zip" release-assets/
+          cp "${macos_app_dir}/sharpemu-${VERSION}-osx-arm64-app.zip" release-assets/
 
       - name: Build release notes
         shell: bash
@@ -421,8 +360,15 @@ jobs:
           RELEASE_NAME: ${{ needs.init.outputs.release-name }}
           RELEASE_TAG: ${{ needs.init.outputs.release-tag }}
         run: |
+          # The launchers of retired osx-x64 builds install any asset with "-osx-x64" in its name, on any macOS.
+          # Nothing built here runs on their systems, so nothing may be published under that name.
+          if find release-assets -name '*osx-x64*' | grep -q .; then
+            echo "A release must not carry an osx-x64 asset." >&2
+            exit 1
+          fi
+
           mapfile -t assets < <(find release-assets -maxdepth 1 -type f \( -name '*.zip' -o -name '*.tar.gz' \) | sort)
-          # osx-x64 tar.gz, osx-x64 .app zip.
+          # osx-arm64 tar.gz, osx-arm64 .app zip.
           if [ "${#assets[@]}" -ne 2 ]; then
             echo "Expected 2 release assets, found ${#assets[@]}." >&2
             exit 1
@@ -449,7 +395,7 @@ jobs:
     name: Publish nightly builds
     needs:
       - init
-      - build-posix
+      - build-macos
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'sharpemu/sharpemu-mac'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -465,7 +411,7 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
-          pattern: sharpemu-osx-x64*-${{ needs.init.outputs.short-sha }}
+          pattern: sharpemu-osx-arm64*-${{ needs.init.outputs.short-sha }}
           path: nightly
 
       - name: Package nightly assets
@@ -476,16 +422,16 @@ jobs:
         run: |
           set -euo pipefail
 
-          macos_dir="nightly/sharpemu-osx-x64-${SHORT_SHA}"
-          macos_app_dir="nightly/sharpemu-osx-x64-app-${SHORT_SHA}"
+          macos_dir="nightly/sharpemu-osx-arm64-${SHORT_SHA}"
+          macos_app_dir="nightly/sharpemu-osx-arm64-app-${SHORT_SHA}"
           for package_dir in "${macos_dir}" "${macos_app_dir}"; do
             test -d "${package_dir}"
           done
 
           mkdir -p nightly-assets
           chmod +x "${macos_dir}/SharpEmu"
-          tar -czf "nightly-assets/sharpemu-osx-x64-${SHORT_SHA}.tar.gz" -C "${macos_dir}" .
-          cp "${macos_app_dir}/sharpemu-${VERSION}-osx-x64-app.zip" "nightly-assets/sharpemu-osx-x64-app-${SHORT_SHA}.zip"
+          tar -czf "nightly-assets/sharpemu-osx-arm64-${SHORT_SHA}.tar.gz" -C "${macos_dir}" .
+          cp "${macos_app_dir}/sharpemu-${VERSION}-osx-arm64-app.zip" "nightly-assets/sharpemu-osx-arm64-app-${SHORT_SHA}.zip"
 
       - name: Create nightly publisher token
         id: nightly-token
@@ -520,6 +466,12 @@ jobs:
             local stream="$1"
             local archive="$2"
             local tag="${stream}-${SHORT_SHA}"
+
+            # Installed osx-x64 builds follow those streams, and nothing built here runs on their systems.
+            case "${stream}" in
+              osx-arm64 | osx-arm64-app) ;;
+              *) echo "::error::${stream} is not a stream of this repository."; exit 1 ;;
+            esac
 
             if GH_TOKEN="${NIGHTLY_TOKEN}" gh release view "${tag}" -R "${NIGHTLY_REPO}" >/dev/null 2>&1; then
               echo "${tag} already exists in ${NIGHTLY_REPO}; skipping."
@@ -565,5 +517,5 @@ jobs:
               --notes-file "notes-${stream}.md"
           }
 
-          publish osx-x64 "nightly-assets/sharpemu-osx-x64-${SHORT_SHA}.tar.gz"
-          publish osx-x64-app "nightly-assets/sharpemu-osx-x64-app-${SHORT_SHA}.zip"
+          publish osx-arm64 "nightly-assets/sharpemu-osx-arm64-${SHORT_SHA}.tar.gz"
+          publish osx-arm64-app "nightly-assets/sharpemu-osx-arm64-app-${SHORT_SHA}.zip"

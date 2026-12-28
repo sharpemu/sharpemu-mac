@@ -8,7 +8,7 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Pad;
 
-/// <summary>Upstream's <c>UpdateMouseCapture</c>/<c>ReleaseMouse</c> rules, as every window and the split's guest side run them.</summary>
+/// <summary>Upstream's <c>UpdateMouseCapture</c>/<c>ReleaseMouse</c> rules, as every window runs them.</summary>
 public sealed class MouseCaptureControllerTests
 {
     private sealed class Window

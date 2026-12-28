@@ -21,9 +21,6 @@ namespace SharpEmu.HLE;
 // a thousand programs a few milliseconds each waits as long as one that compiles a pipeline for seconds.
 // SHARPEMU_HOLD_SLEEPS_DURING_COMPILES=0 turns this off. When the first sleep starts being held and when the last held
 // one returns, a line is written (HostCompileStallLog) so the launcher can show it over the game.
-// Under the two-process split the waits happen in the GPU process and the sleeps in the guest process: the GPU process's
-// stall writes the state of its waits to a block both processes map (Publisher), and the guest process's stall counts
-// that state as its own waits (Remote). Its held and released lines, and IsHolding, are then the guest process's.
 // A frame also waits when one GPU thread waits for another (BeginWorkerWait): that holds sleeps just the same, but it is
 // not a compile, and the guest stall watchdog must not take it for one (GuestGpuProgress): the thread waited for may be stuck.
 public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool enabled, Action<bool>? held = null,
@@ -43,8 +40,8 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
     public static readonly TimeSpan DefaultMaxHold = TimeSpan.FromSeconds(5);
 
     // Every hold is bounded: a stall made without maxHold (or with a non-positive one) holds at most DefaultMaxHold. An
-    // unbounded hold waited forever when the waits it counted could not end (the holding thread itself had one open, or
-    // the process that publishes them died with one open).
+    // unbounded hold waited forever when the waits it counted could not end (the holding thread itself had one
+    // open).
     private readonly TimeSpan _maxHold = maxHold > TimeSpan.Zero ? maxHold : DefaultMaxHold;
 
     private readonly object _gate = new();
@@ -57,48 +54,9 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
     // The Stopwatch timestamps the first of the waits joined into the current one started at, and the last wait ended at.
     private long _joinedStart;
     private long _lastAnyEnd;
-    private IHostCompileStallChannel? _publisher;
-    private IHostCompileStallChannel? _remote;
-
-    // How often a held sleep looks at the remote state: the peer cannot wake it.
-    private static readonly TimeSpan RemotePoll = TimeSpan.FromMilliseconds(4);
 
     /// <summary>Whether a long guest sleep is being held now (the state the held and released lines report).</summary>
     public bool IsHolding => Volatile.Read(ref _holding) != 0;
-
-    /// <summary>
-    /// The GPU process of the split: every change of this stall's waits is written here, for the guest process's
-    /// <see cref="Remote"/>. Null stops publishing.
-    /// </summary>
-    public IHostCompileStallChannel? Publisher
-    {
-        get => Volatile.Read(ref _publisher);
-        set
-        {
-            lock (_gate)
-            {
-                _publisher = value;
-                PublishLocked();
-            }
-        }
-    }
-
-    /// <summary>
-    /// The guest process of the split: the waits another process publishes, which hold long sleeps here as this
-    /// process's own waits do. Null counts only this process's waits.
-    /// </summary>
-    public IHostCompileStallChannel? Remote
-    {
-        get => Volatile.Read(ref _remote);
-        set
-        {
-            lock (_gate)
-            {
-                _remote = value;
-                Monitor.PulseAll(_gate);
-            }
-        }
-    }
 
     // Marks a wait for a host compile, or for a program the host prepares, until the scope is disposed. It counts as
     // progress of the GPU side (GuestGpuProgress.BeginCompile: one scope for a wait, not one for each of its polls) with the
@@ -124,8 +82,6 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
             {
                 _joinedStart = start;
             }
-
-            PublishLocked();
         }
 
         return new Scope(this, compile);
@@ -144,9 +100,8 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
     }
 
     // Whether the host holds frames, or did within the grace. A stall can be many short waits, with moments between them in
-    // which none is active; one look at such a moment must not take the stall for over. The other process's waits count as
-    // this one's. A wait for another GPU thread (BeginWorkerWait) holds frames too, so a caller must not take the answer
-    // for progress of the GPU side: that is GuestGpuProgress's to say.
+    // which none is active; one look at such a moment must not take the stall for over. A wait for
+    // another GPU thread (BeginWorkerWait) holds frames too, so a caller must not take the answer for progress of the GPU side: that is GuestGpuProgress's to say.
     public bool HeldFramesRecently(out TimeSpan elapsed)
     {
         lock (_gate)
@@ -154,12 +109,6 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
             if (HeldRecently(_active, _lastEnd))
             {
                 elapsed = Stopwatch.GetElapsedTime(_joinedStart);
-                return true;
-            }
-
-            if (_remote?.Read() is { } state && HeldRecently(state.Active, state.LastEnd))
-            {
-                elapsed = Stopwatch.GetElapsedTime(state.JoinedStart);
                 return true;
             }
 
@@ -199,23 +148,6 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
                         untilCounted = counted ? Timeout.InfiniteTimeSpan : minimumWait - oldest;
                     }
 
-                    // The other process's waits count as this one's (both read the same Stopwatch clock).
-                    var remote = _remote;
-                    if (remote is not null)
-                    {
-                        var state = remote.Read();
-                        if (!counted && state.Active > 0)
-                        {
-                            var oldest = Stopwatch.GetElapsedTime(state.JoinedStart);
-                            counted = oldest >= minimumWait;
-                            var left = minimumWait - oldest;
-                            untilCounted = counted ? Timeout.InfiniteTimeSpan
-                                : untilCounted == Timeout.InfiniteTimeSpan || left < untilCounted ? left : untilCounted;
-                        }
-
-                        lastEnd = Math.Max(lastEnd, state.LastEnd);
-                    }
-
                     var remaining = Timeout.InfiniteTimeSpan;
                     if (!counted)
                     {
@@ -246,11 +178,6 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
                         }
                     }
 
-                    if (remote is not null && (remaining == Timeout.InfiniteTimeSpan || remaining > RemotePoll))
-                    {
-                        remaining = RemotePoll;
-                    }
-
                     Monitor.Wait(_gate, remaining);
                 }
             }
@@ -275,12 +202,9 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
                 _lastEnd = _lastAnyEnd;
             }
 
-            PublishLocked();
             Monitor.PulseAll(_gate);
         }
     }
-
-    private void PublishLocked() => _publisher?.Publish(new HostCompileStallState(_active, _joinedStart, _lastEnd));
 
     public readonly struct Scope : IDisposable
     {
@@ -299,23 +223,6 @@ public sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool en
             _compile?.CompileEnded();
         }
     }
-}
-
-/// <summary>
-/// What <see cref="HostCompileStall"/> carries between processes: the waits in progress, the Stopwatch timestamp the
-/// first of the waits joined into the current one started at, and the one the last counted wait ended at (0 before the
-/// first).
-/// </summary>
-public readonly record struct HostCompileStallState(long Active, long JoinedStart, long LastEnd);
-
-/// <summary>Where one process's <see cref="HostCompileStall"/> publishes its waits and another reads them.</summary>
-public interface IHostCompileStallChannel
-{
-    /// <summary>The publishing process, under its stall's lock (one writer).</summary>
-    void Publish(in HostCompileStallState state);
-
-    /// <summary>The reading process: a consistent copy of the last state published.</summary>
-    HostCompileStallState Read();
 }
 
 // The lines HostCompileStall writes when long guest sleeps start and stop being held.

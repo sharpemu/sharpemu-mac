@@ -8,7 +8,7 @@ namespace SharpEmu.HLE.GuestMemory;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Guest code runs natively and a guest address is normally the host address. macOS 27 keeps
+/// A guest address is normally the host address. macOS 27 keeps
 /// [0xF_C000_0000, 0x70_0000_0000) for itself in every process, which covers the first 0x60_0000_0000 bytes
 /// of the console's application area. A guest address in there stays the guest's address everywhere: the
 /// kernel's answers, HLE, the GPU's descriptors and packets, the page trackers. Only the pages the CPU
@@ -17,9 +17,9 @@ namespace SharpEmu.HLE.GuestMemory;
 /// </para>
 /// <para>
 /// Few places therefore translate, and each does it at the last moment: the host view layer when it maps or
-/// protects, the fault bridge when it reports where a fault was, the guest's own access sites (rewritten on
-/// their first fault, DirectExecutionBackend.WindowAccess), and managed code that turns a guest address into
-/// a pointer.
+/// protects, the fault bridge when it reports where a fault was, the guest's own access sites (translated again
+/// with a look at the address after their first fault, SharpEmu.Cpu.Translation), and managed code that turns a
+/// guest address into a pointer.
 /// </para>
 /// </remarks>
 public static class GuestAddressWindow

@@ -123,15 +123,8 @@ public static class SuperResolutionSettings
 
     public static bool Enabled => ConsoleHardware.IsPro || Quality is not null;
 
-    /// <summary>
-    /// The GPU process of the two-process split: takes the quality and the plan the guest process chose, which cannot be
-    /// worked out here (the game's patch entry and the display query live there).
-    /// </summary>
-    public static void Adopt(SuperResolutionQuality? quality, SuperResolutionPlan? plan)
-    {
-        Quality = quality;
-        Plan = plan;
-    }
+    /// <summary>Test hook: the quality and the plan as an earlier choice left them.</summary>
+    internal static void SetForTests(SuperResolutionQuality? quality, SuperResolutionPlan? plan) => (Quality, Plan) = (quality, plan);
 
     /// <summary>
     /// Why PS5-mode upscaling cannot run with the basic path chosen: a plain stretch of the planned render size would

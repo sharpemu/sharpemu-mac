@@ -46,9 +46,7 @@ public sealed class KeyboardLayoutTests
         }
     }
 
-    // Reads through HostPlatform.Current, which the macOS host creates only in an x64 process (MacOSHost.Create);
-    // CI runs it in the Rosetta 2 x64 step.
-    [NativeX64Fact]
+    [Fact]
     public void AKeyBoundInTheActiveControllerProfilePressesItsInputInsteadOfItsKeyboardFunction()
     {
         const int z = 0x5A;

@@ -29,7 +29,6 @@ public static partial class PerfOverlay
     private static IGpuUsage? _gpuUsage;
     private static readonly GpuBusyTracker GpuBusy = new();
     private static OverlayResourceSampler? _resources;
-    private static int _guestProcessId;
     private static Func<ulong>? _gpuAllocatedBytes;
     private static long _renderResolution;
 
@@ -40,8 +39,6 @@ public static partial class PerfOverlay
     private static int _frameHistoryIndex;
     private static long _presentedInWindow;
     private static long _submittedInWindow;
-    private static long _guestPresentedInWindow;
-    private static volatile bool _trackPresentedGuestFrames;
     private static readonly ThreadCounter _drawsInWindow = new();
     private static long _guestBufferCacheBytes;
     private static long _guestImageCacheBytes;
@@ -95,7 +92,7 @@ public static partial class PerfOverlay
             : OperatingSystem.IsLinux() ? new LinuxDrmGpuUsage() : null;
         var gpuUsage = new PreferredGpuUsage(new MacGpuUsage(GpuBusy), fallback);
         _gpuUsage = gpuUsage;
-        _resources = OverlayResourceSampler.CreateForCurrentProcess(Volatile.Read(ref _guestProcessId));
+        _resources = OverlayResourceSampler.CreateForCurrentProcess();
         DisplayState.Configure(options,
             string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_OVERLAY"), "0", StringComparison.Ordinal));
         Console.Error.WriteLine(
@@ -104,16 +101,6 @@ public static partial class PerfOverlay
         // The CPU and GPU sampling windows start here, so the first one is not stretched back to startup.
         _statsWindowStart = Stopwatch.GetTimestamp();
     }
-
-    /// <summary>
-    /// Names the guest process when the guest and the GPU run as two processes, so the overlay's
-    /// CPU and memory cover both. Call before <see cref="Configure"/>; leave unset (0) when one
-    /// process does both.
-    /// </summary>
-    public static void SetGuestProcessId(int processId) => Volatile.Write(ref _guestProcessId, processId);
-
-    /// <summary>The guest process in the GPU/guest split, or 0 when one process does both.</summary>
-    internal static int GuestProcessId => Volatile.Read(ref _guestProcessId);
 
     /// <summary>
     /// Records the GPU execution interval of one command buffer (seconds on the mach absolute
@@ -185,17 +172,6 @@ public static partial class PerfOverlay
         _lastPresentTimestamp = Stopwatch.GetTimestamp();
     }
 
-    /// <summary>Opts into measuring unique guest frames, excluding host redraws.</summary>
-    public static void UsePresentedGuestFrameTiming() => _trackPresentedGuestFrames = true;
-
-    /// <summary>Called once when a new guest frame is encoded for host presentation.
-    /// This records command submission, not the display scanout completion time.</summary>
-    public static void RecordGuestPresent()
-    {
-        Interlocked.Increment(ref _guestPresentedInWindow);
-        RecordFrameInterval();
-    }
-
     /// <summary>Called on every guest flip submission.</summary>
     public static void RecordSubmit()
     {
@@ -203,10 +179,7 @@ public static partial class PerfOverlay
         Interlocked.CompareExchange(ref _sessionStartTimestamp, now, 0);
         Interlocked.Increment(ref _submittedInWindow);
         Overlay.OverlayTelemetry.RecordSubmit();
-        if (!_trackPresentedGuestFrames)
-        {
-            RecordFrameInterval();
-        }
+        RecordFrameInterval();
     }
 
     private static void RecordFrameInterval()
@@ -287,9 +260,7 @@ public static partial class PerfOverlay
         {
             var seconds = (double)elapsedTicks / Stopwatch.Frequency;
             _statsWindowStart = now;
-            var submissions = Interlocked.Exchange(ref _submittedInWindow, 0);
-            var guestPresents = Interlocked.Exchange(ref _guestPresentedInWindow, 0);
-            var windowFrames = _trackPresentedGuestFrames ? guestPresents : submissions;
+            var windowFrames = Interlocked.Exchange(ref _submittedInWindow, 0);
             // A one-second window holds 0, 1 or 2 frames at the rates a heavy title runs
             // at, so the published value is averaged over the last few windows.
             _fps = _fpsAverage.Add(windowFrames, seconds);
@@ -322,7 +293,7 @@ public static partial class PerfOverlay
                     ? $"LOAD {_averageFrameMs / 1000.0:0.0}S"
                     : $"STALL {_averageFrameMs / 1000.0:0.0}S";
             }
-            else if (_presentFps > 0 && !_trackPresentedGuestFrames)
+            else if (_presentFps > 0)
             {
                 _averageFrameMs = 1000.0 / _presentFps;
                 msLabel = $"{_averageFrameMs:0.0} MS";
@@ -343,9 +314,9 @@ public static partial class PerfOverlay
             _lastGen1 = gen1;
             _lastGen2 = gen2;
 
-            // CPU and memory of the whole emulator (guest process plus this GPU process), as
+            // CPU and memory of the emulator, as
             // a share of machine capacity; see OverlayResourceSampler.
-            _resources ??= OverlayResourceSampler.CreateForCurrentProcess(Volatile.Read(ref _guestProcessId));
+            _resources ??= OverlayResourceSampler.CreateForCurrentProcess();
             var resources = _resources.Sample(seconds);
 
             var drawsPerFrame = windowFrames > 0 ? _drawsPerSecond * seconds / windowFrames : 0;
@@ -373,8 +344,8 @@ public static partial class PerfOverlay
                 ReadGpuAllocatedBytes(),
                 elapsedSeconds);
             var timeLabel = OverlayText.FormatElapsed(elapsedSeconds);
-            var cpuLabel = OverlayText.FormatPercent(resources.TotalCpuPercent);
-            _line4 = $"MEM {(resources.TotalFootprintBytes is { } total ? OverlayText.FormatBytes(total) : "N/A")}  BUF {guestBufferMb}M IMG {guestImageMemoryInMiB}M";
+            var cpuLabel = OverlayText.FormatPercent(resources.CpuPercent);
+            _line4 = $"MEM {(resources.FootprintBytes is { } total ? OverlayText.FormatBytes(total) : "N/A")}  BUF {guestBufferMb}M IMG {guestImageMemoryInMiB}M";
             _line5 = $"CPU {cpuLabel}  GPU {gpuLabel}";
             _line6 = $"TIME {timeLabel}  GPUALLOC {liveAllocations}/{peakAllocations}";
             _minimalLine1 = $"FPS {_fps:0.0}  CPU {cpuLabel}";
@@ -384,11 +355,11 @@ public static partial class PerfOverlay
             {
                 Fps = _fps,
                 PresentFps = _presentFps,
-                CpuPercent = resources.TotalCpuPercent,
-                CpuCores = resources.TotalCpuPercent * Environment.ProcessorCount / 100.0,
+                CpuPercent = resources.CpuPercent,
+                CpuCores = resources.CpuPercent * Environment.ProcessorCount / 100.0,
                 GpuPercent = gpuPercent,
                 GpuSource = double.IsFinite(gpuPercent) ? _gpuUsage?.SourceName ?? "n/a" : "n/a",
-                ProcessMemoryBytes = resources.TotalFootprintBytes,
+                ProcessMemoryBytes = resources.FootprintBytes,
                 ProcessMemoryKind = OverlayResourceSampler.FootprintKind,
                 GpuAllocatedBytes = ReadGpuAllocatedBytes(),
                 GuestBufferCacheBytes = (ulong)Math.Max(0, Interlocked.Read(ref _guestBufferCacheBytes)),

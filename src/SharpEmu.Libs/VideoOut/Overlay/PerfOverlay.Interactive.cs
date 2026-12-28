@@ -48,8 +48,7 @@ public static partial class PerfOverlay
     }
 
     /// <summary>
-    /// The preset a launch asked for (<c>--overlay-preset</c>, carried in <see cref="PresetEnvironment"/>
-    /// so the split GPU host sees it too), or the minimal one for the legacy minimal mode; null keeps
+    /// The preset a launch asked for (<c>--overlay-preset</c>, carried in <see cref="PresetEnvironment"/>), or the minimal one for the legacy minimal mode; null keeps
     /// the saved layout.
     /// </summary>
     private static string? LaunchPreset()

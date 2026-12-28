@@ -9,16 +9,14 @@ namespace SharpEmu.Libs.Gpu.GpuCommands;
 
 /// <summary>
 /// The command stream walks a graphics submission's root buffer as it was when it was submitted:
-/// the words are copied at submit (in the guest's process, and carried to the GPU process in the
-/// split) and the walk serves the root's packets from that copy, packet blocks or not. A guest that
+/// the words are copied at submit and the walk serves the root's packets from that copy, packet blocks or not. A guest that
 /// records into the buffer again while the worker is still behind it (sceAgcSuspendPoint lets it run
 /// a frame boundary ahead) cannot change what is walked.
 /// </summary>
 public static class SubmitCapture
 {
     /// <summary>
-    /// SHARPEMU_GPU_SUBMIT_CAPTURE=0 walks the root from guest memory where it did before: the split
-    /// sends no copy, multi-buffer submits copy nothing, and packet blocks read live memory.
+    /// SHARPEMU_GPU_SUBMIT_CAPTURE=0 walks the root from guest memory where it did before: multi-buffer submits copy nothing, and packet blocks read live memory.
     /// </summary>
     public static readonly bool Enabled = PerfSwitches.Enabled("SHARPEMU_GPU_SUBMIT_CAPTURE");
 
@@ -30,7 +28,7 @@ public static class SubmitCapture
     /// </summary>
     public static bool CopiesCompute => Enabled && LiveSwitches.ConstantReads.Value == 1;
 
-    /// <summary>The copy of a compute submission's packets for a backend in this process; null (counted) when unreadable.</summary>
+    /// <summary>The copy of a compute submission's packets; null (counted) when unreadable.</summary>
     internal static object? CopyCompute(ICpuMemory memory, ulong address, uint dwordCount, ulong submissionId)
     {
         var length = checked((int)dwordCount * sizeof(uint));
@@ -52,7 +50,7 @@ public static class SubmitCapture
     public static long Refusals => Interlocked.Read(ref _refusals);
 
     /// <summary>
-    /// A copy could not be made or did not arrive whole: the submission is walked from guest memory, which is counted
+    /// A copy could not be made: the submission is walked from guest memory, which is counted
     /// and the first ones are printed.
     /// </summary>
     public static void NoteRefusal(string reason)

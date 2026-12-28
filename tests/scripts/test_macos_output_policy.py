@@ -73,6 +73,26 @@ class MacOutputPolicyTests(unittest.TestCase):
                     if not accepted:
                         self.assertIn(filename, result.stdout + result.stderr)
 
+    def test_only_arm64_code_is_accepted(self):
+        clang, lipo = shutil.which("clang"), shutil.which("lipo")
+        if clang is None or lipo is None:
+            self.skipTest("the Xcode command line tools are unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            source = pathlib.Path(tmp) / "empty.c"
+            source.write_text("int sharpemu_nothing;\n")
+            for archs, accepted, accepted_thin in ((["arm64"], True, True), (["x86_64"], False, False),
+                                                   (["arm64", "x86_64"], True, False)):
+                with self.subTest(archs=archs):
+                    root = pathlib.Path(tmp) / "-".join(archs)
+                    root.mkdir()
+                    flags = [flag for arch in archs for flag in ("-arch", arch)]
+                    subprocess.run([clang, *flags, "-dynamiclib", "-o", str(root / "lib.dylib"), str(source)], check=True)
+                    for options, expected in (([], accepted), (["--thin"], accepted_thin)):
+                        result = subprocess.run(["bash", str(SCRIPT), str(root), *options], capture_output=True, text=True)
+                        self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
+                        if not expected:
+                            self.assertIn("lib.dylib [", result.stderr)
+
     def test_neutral_and_avalonia_payload_is_allowed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

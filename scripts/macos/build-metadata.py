@@ -68,7 +68,7 @@ def main():
         "source": state,
         "integratedUpstreamRevision": upstream,
         "sdk": args.sdk,
-        "rid": "osx-x64",
+        "rid": "osx-arm64",
         "graphicsBackend": "Metal",
         "hostStack": ["AppKit", "GameController", "CoreAudio"],
     }

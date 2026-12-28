@@ -62,65 +62,6 @@ public sealed unsafe class GuestImageWriteFaultTests
         }
     }
 
-    [TrackedWriteFaultTheory]
-    [InlineData(10, 2u, false, true)] // SIGBUS write, fallback address
-    [InlineData(11, 2u, false, true)] // SIGSEGV write, fallback address
-    [InlineData(10, 2u, true, true)] // raw si_addr remains preferred
-    [InlineData(10, 0u, false, false)] // unclassified/read
-    [InlineData(10, 1u, false, false)] // read protection fault
-    [InlineData(10, 16u, false, false)] // instruction fetch
-    [InlineData(10, 18u, false, false)] // instruction fetch takes precedence
-    [InlineData(11, 0u, true, false)]
-    [InlineData(4, 2u, true, false)] // SIGILL
-    [InlineData(8, 2u, true, false)] // SIGFPE
-    [InlineData(6, 2u, true, false)] // SIGABRT
-    public void DarwinEarlyPathUsesNormalizedAddressAndOnlyHandlesMemoryWrites(
-        int signalNumber, uint error, bool rawAddress, bool expected)
-    {
-        if (!OperatingSystem.IsMacOS()) return;
-        using var memory = new Mapping();
-        using var fallback = new Mapping();
-        GuestImageWriteTracker.Track(memory.Address, 4096);
-        GuestImageWriteTracker.Track(fallback.Address, 4096);
-        var assembly = Assembly.Load("SharpEmu.Cpu.DirectExecution.MacOS.X64");
-        var layout = assembly.GetTypes().Single(static type => type.Name == "PosixSignalLayout");
-        var bridge = assembly.GetTypes().Single(static type => type.Name == "PosixFaultBridge");
-        int Offset(string name) => (int)layout.GetField(name, BindingFlags.Static | BindingFlags.NonPublic)!.GetRawConstantValue()!;
-        byte* user = stackalloc byte[512];
-        byte* machine = stackalloc byte[1024];
-        byte* signal = stackalloc byte[128];
-        new Span<byte>(user, 512).Clear();
-        new Span<byte>(machine, 1024).Clear();
-        new Span<byte>(signal, 128).Clear();
-        *(byte**)(user + Offset("UcontextMcontextOffset")) = machine;
-        *(ulong*)(user + Offset("UserContextMachineContextSizeOffset")) = 1024;
-        *(ulong*)(machine + Offset("McontextFaultAddressOffset")) = rawAddress ? fallback.Address : memory.Address;
-        *(uint*)(machine + Offset("McontextErrOffset")) = error;
-        *(ulong*)(machine + 144) = 0x1234; // Darwin x64 RIP offset
-        if (rawAddress) *(ulong*)(signal + Offset("SigInfoAddressOffset")) = memory.Address;
-        var method = bridge.GetMethod("TryHandleTrackedImageWriteFault", BindingFlags.Static | BindingFlags.NonPublic)!;
-        Assert.Equal(expected, (bool)method.Invoke(null, [signalNumber, (nint)signal, (nint)user])!);
-        Assert.Equal(expected, GuestImageWriteTracker.PeekDirty(memory.Address));
-        Assert.Equal(expected ? HostMemory.PAGE_READWRITE : HostMemory.PAGE_READONLY,
-            NativePageProtection.Query(memory.Address));
-        Assert.False(GuestImageWriteTracker.PeekDirty(fallback.Address));
-        Assert.Equal(HostMemory.PAGE_READONLY, NativePageProtection.Query(fallback.Address));
-    }
-
-    [TrackedWriteFaultFact]
-    public void MissingDarwinMachineContextDeclinesWithoutChangingProtection()
-    {
-        if (!OperatingSystem.IsMacOS()) return;
-        using var memory = new Mapping();
-        GuestImageWriteTracker.Track(memory.Address, 4096);
-        var bridge = Assembly.Load("SharpEmu.Cpu.DirectExecution.MacOS.X64").GetTypes()
-            .Single(static type => type.Name == "PosixFaultBridge");
-        var method = bridge.GetMethod("TryHandleTrackedImageWriteFault", BindingFlags.Static | BindingFlags.NonPublic)!;
-        Assert.False((bool)method.Invoke(null, [10, (nint)0, (nint)0])!);
-        Assert.Equal(HostMemory.PAGE_READONLY, NativePageProtection.Query(memory.Address));
-        Assert.False(GuestImageWriteTracker.PeekDirty(memory.Address));
-    }
-
     private sealed class Mapping : IDisposable
     {
         private readonly void* _pointer;

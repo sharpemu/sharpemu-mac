@@ -150,7 +150,7 @@ public static partial class KernelMemoryCompatExports
 
     internal readonly record struct SparseReadPiece(int Offset, int Length, bool Backed);
 
-    internal static void AddSparsePieces(List<SparseReadPiece> pieces, int begin, int length, ref int filled)
+    private static void AddSparsePieces(List<SparseReadPiece> pieces, int begin, int length, ref int filled)
     {
         Split(pieces, filled, begin, backed: false);
         Split(pieces, begin, begin + length, backed: true);
@@ -163,9 +163,8 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
-    // mayMiss: a piece may have been released since it was seen mapped, and the caller looks again (GuestReadContext.Released).
-    internal static unsafe bool TryRunSparsePieces(
-        IGuestBackedSpace backing, ulong address, Span<byte> destination, List<SparseReadPiece> pieces, bool mayMiss = false)
+    private static unsafe bool TryRunSparsePieces(
+        IGuestBackedSpace backing, ulong address, Span<byte> destination, List<SparseReadPiece> pieces)
     {
         fixed (byte* pointer = destination)
         {
@@ -173,7 +172,7 @@ public static partial class KernelMemoryCompatExports
             {
                 foreach (var piece in pieces)
                 {
-                    if (!TryRunSparsePiece(backing, address, pointer, piece, mayMiss))
+                    if (!TryRunSparsePiece(backing, address, pointer, piece))
                         return false;
                 }
 
@@ -183,18 +182,17 @@ public static partial class KernelMemoryCompatExports
             var target = (nint)pointer;
             return Parallel.For(0, pieces.Count, SparseReadOptions, (index, state) =>
             {
-                if (!TryRunSparsePiece(backing, address, (byte*)target, pieces[index], mayMiss))
+                if (!TryRunSparsePiece(backing, address, (byte*)target, pieces[index]))
                     state.Stop();
             }).IsCompleted;
         }
     }
 
-    private static unsafe bool TryRunSparsePiece(IGuestBackedSpace backing, ulong address, byte* destination, SparseReadPiece piece, bool mayMiss)
+    private static unsafe bool TryRunSparsePiece(IGuestBackedSpace backing, ulong address, byte* destination, SparseReadPiece piece)
     {
         var target = new Span<byte>(destination + piece.Offset, piece.Length);
         if (piece.Backed)
         {
-            using var released = mayMiss ? GuestReadContext.EnterReleased() : default;
             return backing.TryReadBacking(address + (ulong)piece.Offset, target);
         }
 
@@ -379,22 +377,6 @@ public static partial class KernelMemoryCompatExports
         return !GuestGpuMemoryHook.OverlapsRegistered(address, size);
     }
 
-    /// <summary>
-    /// Runs <paramref name="release"/> over a range the GPU side was just told to forget
-    /// (<see cref="GuestGpuMemoryHook.NoteUnmapped(IReadOnlyList{GuestSpan})"/>), beside the GPU worker. What it leaves
-    /// mapped, because it failed or the GPU was given the range again meanwhile, the GPU side knows again afterwards.
-    /// </summary>
-    internal static bool TryReleaseForgottenRange(ulong address, ulong size, Func<int> release)
-    {
-        lock (_memoryGate)
-        {
-            if (TryRunNewMappings(() => !GuestGpuMemoryHook.OverlapsRegistered(address, size), release, out var result) && result == 0)
-                return true;
-            RestoreGpuMappings(GetMappingSlices(address, size));
-            return false;
-        }
-    }
-
     private static MappedRegion[] GetMappingSlices(ulong address, ulong size, bool clip = true)
     {
         var end = address + size;
@@ -522,7 +504,6 @@ public static partial class KernelMemoryCompatExports
                     return false;
             }
         }
-        var notifyStarted = SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelUnmapGpuNotification))
         {
             foreach (var region in regions)
@@ -531,10 +512,6 @@ public static partial class KernelMemoryCompatExports
                 else GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
             }
         }
-        if (notifyStarted != 0)
-            SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NotePhase(
-                SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.MappingPhase.UnmapGpuNotify,
-                System.Diagnostics.Stopwatch.GetTimestamp() - notifyStarted);
         // Mappings that follow each other go in one host call: their views (one view may hold several mappings, see
         // TryMapDirectGroup) are then each unmapped once instead of cut once per mapping.
         for (var index = 0; index < regions.Length;)
@@ -549,13 +526,8 @@ public static partial class KernelMemoryCompatExports
             while (++index < regions.Length && !regions[index].IsReserved && regions[index].Address == end)
                 end += regions[index].Length;
             bool unmapped;
-            var backingStarted = SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelUnmapBackingCall))
                 unmapped = space.TryUnmapBacked(regions[first].Address, end - regions[first].Address);
-            if (backingStarted != 0)
-                SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NotePhase(
-                    SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.MappingPhase.UnmapBacking,
-                    System.Diagnostics.Stopwatch.GetTimestamp() - backingStarted);
             if (!unmapped)
             {
                 using var rollbackProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelUnmapRollback);
@@ -951,12 +923,9 @@ public static partial class KernelMemoryCompatExports
             return direct;
 
         var result = MemoryFault;
-        var changeStarted = SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-        _workerMappingChangesOnThread++;
         memory.RunMappingChange(() =>
         {
             _insideMappingTransaction = true;
-            var bodyStarted = SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             try
             {
                 result = transaction();
@@ -964,20 +933,10 @@ public static partial class KernelMemoryCompatExports
             finally
             {
                 _insideMappingTransaction = false;
-                if (bodyStarted != 0)
-                    SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NotePhase(
-                        SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.MappingPhase.ChangeBody,
-                        System.Diagnostics.Stopwatch.GetTimestamp() - bodyStarted);
             }
         }, onlyUncachedUnmaps);
-        if (SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled)
-            SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NoteMappingChange(System.Diagnostics.Stopwatch.GetTimestamp() - changeStarted);
         return result;
     }
-
-    // Mapping changes this thread sent through the GPU worker (TransportPathStats tells a batch's path by it).
-    [ThreadStatic]
-    private static long _workerMappingChangesOnThread;
 
     // A memory pool passes the requested address by value and tags the reservation as pooled.
     private static int ReserveBackingRangeCore(CpuContext ctx, ulong pointer, ulong length, ulong flags, ulong alignment,

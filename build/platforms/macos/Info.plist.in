@@ -8,11 +8,8 @@ the @UPPERCASE@ placeholders; everything else is fixed policy.
 
 Keys deliberately absent:
 
-  LSRequiresNativeExecution — its *presence* makes the system prefer a native
-  slice over a translated one, and Apple documents that an Intel-only binary
-  linked against the macOS 11+ SDK will not run on Apple silicon at all when
-  this key is set. Setting it to false is not a documented no-op, so the key is
-  omitted rather than set either way. The x64 emulator must run translated.
+  LSRequiresNativeExecution, LSArchitecturePriority — both choose between the
+  slices of a universal binary, and every executable here is arm64 only.
 
   CFBundleIconName — that key names an asset-catalog entry (Assets.car).
   SharpEmu ships a loose .icns, which is CFBundleIconFile's job.
@@ -45,11 +42,9 @@ Keys deliberately absent:
 	<key>NSHumanReadableCopyright</key>
 	<string>SharpEmu Emulator Project — GPL-2.0-or-later</string>
 
-	<!-- .NET 10 supports macOS 15 and later on both architectures, and the
-	     Rosetta 2 x64 emulator is supported on Apple silicon within that
-	     range. The native runtime itself is built against a 12.0 deployment
-	     target, so a lower value here would only promise a configuration
-	     nobody tests. -->
+	<!-- The oldest macOS the native arm64 emulator is known to run on
+	     (docs/macos/arm64-execution.md). MacOSRequirement.cs checks the same
+	     version at start-up, for launches that do not go through LaunchServices. -->
 	<key>LSMinimumSystemVersion</key>
 	<string>@SHARPEMU_MIN_MACOS@</string>
 
@@ -64,29 +59,10 @@ Keys deliberately absent:
 	<key>GCSupportsGameMode</key>
 	<true/>
 
-	<!-- The architecture of the main executable: arm64 for the native GUI
-	     host (the default), x86_64 when the x64 SharpEmu is the main executable.
-	     The CPU backend executes guest x86-64 instructions natively, so the
-	     emulator process the GUI starts is always x86-64 and runs under
-	     Rosetta 2. Each executable is single-architecture, which makes this key
-	     informational rather than load-bearing, but it keeps the choice explicit. -->
-	<key>LSArchitecturePriority</key>
-	<array>
-		<string>@SHARPEMU_MAIN_ARCH@</string>
-	</array>
-
 	<!-- Without this the window is rendered at 1x and scaled up, which on a
 	     Retina display looks like a blurry emulator rather than a blurry
 	     window. -->
 	<key>NSHighResolutionCapable</key>
-	<true/>
-
-	<!-- Lets the window server keep the app on the integrated GPU when the
-	     discrete one is not needed, instead of forcing a GPU switch for every
-	     launch. Apple documents it for OpenGL; it is harmless for Metal and
-	     still meaningful on Intel Macs with dual GPUs, which is exactly the
-	     hardware an osx-x64 build runs on natively. -->
-	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
 
 	<key>NSPrincipalClass</key>
@@ -107,8 +83,8 @@ Keys deliberately absent:
 		</dict>
 	</array>
 
-	<!-- Gen0 budget of the managed GC. The runtime sizes it from the L3 cache, which under
-	     Rosetta 2 measured 10-20 MB, and the emulator allocates tens of MB a second on
+	<!-- Gen0 budget of the managed GC. The runtime sizes it from the caches of the CPU, which
+	     is far less than this, and the emulator allocates tens of MB a second on
 	     its HLE and GPU threads: that is several gen0 collections a second, each stopping
 	     every guest thread that is inside an import. 64 MB cuts the count about 8x on an
 	     allocation microbenchmark. GCgen0size has no runtimeconfig.json form, only the

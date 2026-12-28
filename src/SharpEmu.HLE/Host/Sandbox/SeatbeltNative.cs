@@ -8,7 +8,7 @@ namespace SharpEmu.HLE.Host.Sandbox;
 /// <summary>
 /// The macOS sandbox (Seatbelt) calls: <c>sandbox_init_with_parameters</c> applies an SBPL profile to this process,
 /// irrevocably and for every thread; <c>sandbox_check</c> tells whether a process runs under one. Both are exported by
-/// libsystem_sandbox (re-exported by libSystem) in the arm64 and the x86_64 slice, so they work under Rosetta too.
+/// libsystem_sandbox (re-exported by libSystem).
 /// </summary>
 public static unsafe class SeatbeltNative
 {

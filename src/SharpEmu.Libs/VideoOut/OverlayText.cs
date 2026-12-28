@@ -22,8 +22,7 @@ internal readonly record struct OverlayStats(
 /// <remarks>
 /// Title format, left to right, separated by " · ":
 /// <c>26.8 FPS (37.3 ms) · 1920×1080 · CPU 38% · GPU 71% · RAM 6.1 GB · VRAM 4.8 GB · 00:06:37</c>.
-/// CPU is the guest and GPU processes together, as a share of the whole machine. RAM is both
-/// processes' physical footprint and VRAM is the Metal device's allocation. A figure that is not
+/// CPU is a share of the whole machine. RAM is the process's physical footprint and VRAM is the Metal device's allocation. A figure that is not
 /// known yet is left out (resolution, VRAM) or shown as "?" or "N/A".
 /// </remarks>
 internal static class OverlayText
@@ -42,9 +41,9 @@ internal static class OverlayText
             parts.Add(string.Create(CultureInfo.InvariantCulture, $"{stats.RenderWidth}\u00D7{stats.RenderHeight}"));
         }
 
-        parts.Add($"CPU {FormatPercent(stats.Resources.TotalCpuPercent)}");
+        parts.Add($"CPU {FormatPercent(stats.Resources.CpuPercent)}");
         parts.Add($"GPU {PerfOverlay.FormatUsage(stats.GpuBusyPercent)}");
-        parts.Add($"RAM {(stats.Resources.TotalFootprintBytes is { } footprint ? FormatBytes(footprint) : "N/A")}");
+        parts.Add($"RAM {(stats.Resources.FootprintBytes is { } footprint ? FormatBytes(footprint) : "N/A")}");
         if (stats.GpuAllocatedBytes is { } vram)
         {
             parts.Add($"VRAM {FormatBytes(vram)}");

@@ -9,8 +9,7 @@ namespace SharpEmu.Core.Cpu.Native;
 internal sealed class IdleThreadMonitor(
     Func<IReadOnlyList<IdleThreadMonitor.GuestThread>> snapshotThreads,
     Func<IReadOnlyList<(ulong Start, ulong End)>> snapshotGuestCode,
-    ulong threadPointerSlot,
-    Action<ulong, Action?> changeGuestCode)
+    ulong threadPointerSlot)
 {
     internal readonly record struct GuestThread(int HostThreadId, ulong ThreadPointer, ulong StackStart, ulong StackEnd, string Name)
     {
@@ -166,7 +165,7 @@ internal sealed class IdleThreadMonitor(
             return false;
         }
 
-        var installed = IdleWaitHooks.TryInstall(loop, IdleWaitHooks.SingleWaiter, changeGuestCode);
+        var installed = IdleWaitHooks.TryInstall(loop, IdleWaitHooks.SingleWaiter);
         Console.Error.WriteLine(
             $"[LOADER][INFO] Idle guest loop at 0x{loop.WaitCalls[0]:X} {(installed ? "waits without spinning" : "keeps spinning")}: " +
             $"thread='{thread.Name}' round={loop.Instructions} instructions work_calls={loop.WorkCalls.Length}");

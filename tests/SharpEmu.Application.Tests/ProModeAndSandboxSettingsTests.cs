@@ -78,11 +78,11 @@ public sealed class ProModeAndSandboxSettingsTests
     }
 
     [Fact]
-    public void ExitFiveWithTheSplitRefusalAsksForTheGpuProcess()
+    public void ExitFiveWithTheMissingGpuProcessSaysToTurnTheSandboxOff()
     {
         var run = new SandboxRunTracker();
-        run.ObserveLine("[SANDBOX][ERROR] SHARPEMU_SANDBOX=1 needs the GPU in its own process (SHARPEMU_GPU_PROCESS=1, the default on " +
-            "Apple silicon with the GPU host beside the emulator); refusing to run without the sandbox.");
+        run.ObserveLine("[SANDBOX][ERROR] SHARPEMU_SANDBOX=1 needs the GPU in its own process, which this version does " +
+            "not have; refusing to run without the sandbox.");
         Assert.Equal(SandboxExitReason.NeedsGpuProcess, run.ExitReason(5));
         Assert.Equal("Sandbox.Exit.NeedsGpuProcess", SandboxFeedback.MessageKey(run.ExitReason(5)));
     }
@@ -104,14 +104,6 @@ public sealed class ProModeAndSandboxSettingsTests
         run.ObserveLine("System.InvalidOperationException: sandbox_init_with_parameters refused the profile: unbound variable P3");
         Assert.Equal(SandboxExitReason.ProfileRefused, run.ExitReason(3));
         Assert.Equal("Sandbox.Exit.ProfileRefused", SandboxFeedback.MessageKey(run.ExitReason(3)));
-    }
-
-    [Fact]
-    public void ExitThreeWithoutTheGpuHostIsASetupFailure()
-    {
-        var run = new SandboxRunTracker();
-        run.ObserveLine("System.InvalidOperationException: the GPU host is not running, and the sandbox cannot start it later");
-        Assert.Equal(SandboxExitReason.SetupFailed, run.ExitReason(3));
     }
 
     [Theory]
@@ -183,7 +175,7 @@ public sealed class ProModeAndSandboxSettingsTests
     public void OtherKernelDenialsKeepTheirOperation()
     {
         Assert.True(SandboxFeedback.TryParseDenyMessage(
-            "Sandbox: SharpEmu.GpuHost(9) deny(1) mach-lookup com.apple.uiintelligencesupport.agent", out var pid, out var violation));
+            "Sandbox: SharpEmu(9) deny(1) mach-lookup com.apple.uiintelligencesupport.agent", out var pid, out var violation));
         Assert.Equal(9, pid);
         Assert.Equal(SandboxViolationKind.Other, violation.Kind);
         Assert.Equal("mach-lookup com.apple.uiintelligencesupport.agent", violation.Target);

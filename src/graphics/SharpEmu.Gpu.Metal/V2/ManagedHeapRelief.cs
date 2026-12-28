@@ -9,7 +9,7 @@ namespace SharpEmu.Gpu.Metal.V2;
 
 /// <summary>
 /// Gives garbage and holes of the managed heap back to a Mac that is short of memory. The collector sees no shortage: its
-/// full collections come once a minute or so, run in the background and move nothing. In a large game the GPU process held
+/// full collections come once a minute or so, run in the background and move nothing. In a large game the process that rendered held
 /// 5 to 7 GB of heap for 2.4 GB in use, on a 24 GB Mac that compressed and swapped 1.6 GB a second for it. A compacting
 /// collection stops every managed thread for as long as it takes (0.1 to 0.5 s), so one runs only while macOS reports
 /// pressure and the heap has grown enough since the last one, and it waits for a moment when the frame stands still for a

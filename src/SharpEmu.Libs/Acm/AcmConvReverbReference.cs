@@ -11,7 +11,7 @@ namespace SharpEmu.Libs.Acm;
 /// The shared-input convolution reverb job as first ported (upstream sync 2026-12-17), kept as the
 /// reference the optimised job in <see cref="AcmExports"/> is tested against, and run in its place when
 /// SHARPEMU_ACM_FAST_REVERB=0. Its kernels are the scalar ones that build ran on Apple silicon: Vector256 is not
-/// hardware accelerated on arm64 nor in the x64 process under Rosetta 2, so its Vector256 branches never ran there
+/// hardware accelerated there, so its Vector256 branches never ran there
 /// and are left out here. Only the reading of its arguments has changed (<see cref="AcmReverbRequest"/>).
 /// </summary>
 internal static class AcmConvReverbReference

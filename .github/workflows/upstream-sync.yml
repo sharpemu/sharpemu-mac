@@ -189,6 +189,6 @@ jobs:
               "Automated upstream sync: ${NEW_COMMITS} commit(s) from sharpemu/sharpemu \`main\` at \`${FETCHED_SHORT}\`." \
               "" \
               "The merge applied cleanly. Build and macOS-specific behaviour still need review before this lands —" \
-              "a clean merge is not evidence that the Metal path, the Rosetta GC policy or the app bundle still work." \
+              "a clean merge is not evidence that the Metal path, the guest code translator or the app bundle still work." \
               "" \
               "Do not rebase this branch.")"

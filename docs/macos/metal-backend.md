@@ -237,7 +237,7 @@ In PS5 mode with `SHARPEMU_PSSR_QUALITY` the request still names the game's full
 the display's size) says how far to scale. When the plan covers the request (`SuperResolutionPlan.Covers`), MetalFX stops
 at the planned output (`MetalSuperResolutionFrame.ScaledWidth/ScaledHeight`) and the second compute pass expands that to
 the game's output (kernel `sr_expand`, which keeps each source pixel sharp and blends only the output pixels that
-straddle two of them). A dispatch that steps down to a basic path is blitted to the whole output directly. The GPU process gets the quality and the plan in `SplitStart`.
+straddle two of them). A dispatch that steps down to a basic path is blitted to the whole output directly.
 
 The capture dump (`MetalSuperResolutionCapture.cs`) writes upstream's file layout.
 

@@ -381,7 +381,6 @@ public static partial class AgcExports
 
         TessellationRings.TessFactorRing = ctx[CpuRegister.Rdi];
         TessellationRings.TessFactorRingSize = (uint)ctx[CpuRegister.Rsi];
-        TessellationRings.Observer?.Invoke();
         Console.Error.WriteLine(
             $"[AGC][INFO] Tessellation-factor ring: address=0x{ctx[CpuRegister.Rdi]:X16} size=0x{(uint)ctx[CpuRegister.Rsi]:X8}.");
         TraceAgc(
@@ -428,7 +427,6 @@ public static partial class AgcExports
     public static int DriverSetHsOffchipParam(CpuContext ctx)
     {
         TessellationRings.SetOffchip(ctx[CpuRegister.Rdi], (uint)ctx[CpuRegister.Rsi]);
-        TessellationRings.Observer?.Invoke();
         Console.Error.WriteLine(
             $"[AGC][INFO] Hull-shader off-chip buffer: address=0x{ctx[CpuRegister.Rdi]:X16} param=0x{(uint)ctx[CpuRegister.Rsi]:X8}.");
         TraceAgc(
@@ -446,8 +444,7 @@ public static class TessellationRings
     public static ulong OffchipBuffer;
     public static uint OffchipParameter;
 
-    // The one place the off-chip parameter is taken (the guest's call, or the split's mirror of it
-    // in the GPU process): the decoded buffer count and size the native tessellation path reads
+    // The one place the off-chip parameter is taken: the decoded buffer count and size the native tessellation path reads
     // (Gpu.TessellationOffchip) follow it.
     public static void SetOffchip(ulong buffer, uint parameter)
     {
@@ -455,8 +452,4 @@ public static class TessellationRings
         OffchipParameter = parameter;
         Gpu.TessellationOffchip.Configure(parameter);
     }
-
-    /// <summary>Told after the guest sets either; the two-process split mirrors them into the GPU process,
-    /// which draws the tessellated draws (without them it skips every one).</summary>
-    public static Action? Observer { get; set; }
 }

@@ -16,8 +16,7 @@ internal static class BundledDemo
     internal const string LegacyPackageName = "sharpemu-demo.pkg";
 
     /// <summary>
-    /// The demo package shipped with the emulator, in the emulator's folder (<see cref="EmulatorLocator"/>): the macOS
-    /// GUI host runs from another one.
+    /// The demo package shipped with the emulator, in the emulator's folder (<see cref="EmulatorLocator"/>).
     /// </summary>
     internal static string? FindPackage(string baseDirectory)
     {

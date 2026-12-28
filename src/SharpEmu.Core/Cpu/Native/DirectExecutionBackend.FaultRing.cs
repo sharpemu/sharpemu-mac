@@ -128,7 +128,7 @@ public sealed unsafe partial class DirectExecutionBackend
 
 	internal delegate bool FaultQwordReader(ulong address, out ulong value);
 
-	// Asks the write ring (this process's and, in the split, the GPU process's) which host writes touched them.
+	// Asks the write ring which host writes touched them.
 	private void ReportFaultRingRanges(Dictionary<string, ulong> registers, List<(ulong Start, ulong Size, string Label)> ranges)
 	{
 		if (!GpuWriteRing.Enabled && !GpuWriteRing.HleEnabled)

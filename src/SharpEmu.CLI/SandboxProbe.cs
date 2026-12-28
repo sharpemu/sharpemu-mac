@@ -4,7 +4,6 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
-using SharpEmu.Core.Cpu.Native.Platform;
 using SharpEmu.HLE;
 using SharpEmu.HLE.Host;
 using SharpEmu.HLE.Host.Sandbox;
@@ -14,9 +13,9 @@ namespace SharpEmu.CLI;
 /// <summary>
 /// <c>--sandbox-probe &lt;game eboot&gt; [--deny-read &lt;path&gt;]... [--deny-write &lt;folder&gt;]... [--tcp &lt;port&gt;]</c>:
 /// the synthetic proof of the macOS guest sandbox. The process plans the launch of that game exactly as a sandboxed
-/// launch does, sets up what a launch sets up before the profile (a shared-memory region as the split makes one, the
-/// fault bridge), applies the guest profile and then tries what the plan allows and what it must refuse. Prints
-/// <c>probe.&lt;name&gt;=ok|denied|fail: ...</c> lines on stdout and exits 0 when every line matched its expectation.
+/// launch does, makes a shared-memory region before the profile, applies the guest profile and then tries what the plan
+/// allows and what it must refuse. Prints <c>probe.&lt;name&gt;=ok|denied|fail: ...</c> lines on stdout and exits 0 when
+/// every line matched its expectation.
 /// </summary>
 internal static unsafe class SandboxProbe
 {
@@ -25,8 +24,6 @@ internal static unsafe class SandboxProbe
     public const string AudioControlArgument = "--audio-control";
 
     private static int _failures;
-    private static ulong _faultCodeStart;
-    private static int _faultsRecovered;
 
     public static int Run(string[] args)
     {
@@ -68,7 +65,7 @@ internal static unsafe class SandboxProbe
             }
         }
 
-        // Before the profile, as a launch does: the plan and its folders, a split region, the fault bridge.
+        // Before the profile, as a launch does: the plan and its folders, a shared-memory region.
         var plan = SeatbeltSandbox.PrepareGuest(SeatbeltSandbox.GuestInputs(eboot, null));
         var titleId = SandboxTitleId.Read(eboot, Path.GetDirectoryName(eboot));
         var userDirectory = Path.Combine(SandboxPlan.NormalizeRealPath(SharpEmu.Logging.SharpEmuPaths.DataRoot), "user");
@@ -85,8 +82,7 @@ internal static unsafe class SandboxProbe
             File.WriteAllText(Path.Combine(other, other.Contains("PROBE99998", StringComparison.Ordinal) ? "denied.bin" : "probe.txt"), "probe");
         }
 
-        var region = CreateSplitRegion(out var regionName);
-        InstallFaultBridge();
+        var region = CreateSharedRegion(out var regionName);
         var audio = HostPlatform.Current.Audio;
 
         SeatbeltSandbox.ConfineGuest();
@@ -96,7 +92,7 @@ internal static unsafe class SandboxProbe
         Expect("read.emulator", true, () => Read(typeof(SandboxProbe).Assembly.Location));
         Expect("read.runtime", true, () => Read(typeof(object).Assembly.Location));
         Expect("load.assembly", true, () => typeof(System.Xml.XmlDocument).FullName is null ? "no type" : null);
-        // A native library first loaded under the profile: Rosetta translates an x86-64 image it has not seen yet.
+        // A native library first loaded under the profile.
         Expect("load.native", true, () =>
             NativeLibrary.TryLoad(Path.Combine(AppContext.BaseDirectory, "libHarfBuzzSharp.dylib"), out _) ? null : "dlopen failed");
         if (titleId is not null)
@@ -122,8 +118,8 @@ internal static unsafe class SandboxProbe
 
         Expect("exec", false, () =>
         {
-            using var process = SharpEmu.GpuRemote.HostChildProcess.Start(
-                new SharpEmu.GpuRemote.HostChildProcessStartInfo("/bin/ls") { CaptureOutput = true });
+            using var process = SharpEmu.Logging.HostChildProcess.Start(
+                new SharpEmu.Logging.HostChildProcessStartInfo("/bin/ls") { CaptureOutput = true });
             process.WaitForExit();
             return null;
         });
@@ -137,16 +133,6 @@ internal static unsafe class SandboxProbe
             });
         }
 
-        Expect("jit.x64", true, RunGeneratedCode);
-        // On a thread of its own, which stays one whose access faults go to signals, as a guest thread's do.
-        Expect("fault.bridge", true, () =>
-        {
-            string? result = "did not run";
-            var thread = new Thread(() => result = RaiseBridgedFaults());
-            thread.Start();
-            thread.Join();
-            return result;
-        });
         Expect("fault.managed", true, () => NullDereferenceIsAnException() ? null : "no exception");
         Expect("shm.existing", true, () =>
         {
@@ -264,7 +250,7 @@ internal static unsafe class SandboxProbe
         return null;
     }
 
-    private static nint CreateSplitRegion(out string name)
+    private static nint CreateSharedRegion(out string name)
     {
         name = $"/sharpemu-sbprobe-{Environment.ProcessId}";
         var descriptor = OpenSharedMemory(name);
@@ -276,87 +262,6 @@ internal static unsafe class SandboxProbe
         var address = mmap(0, 1 << 14, 3, 1, descriptor, 0); // PROT_READ|PROT_WRITE, MAP_SHARED
         close(descriptor);
         return address == -1 ? throw new IOException("mmap of the region failed") : address;
-    }
-
-    // mov eax, 42; ret - then patched to 43 and run again: Rosetta must translate new and changed code.
-    private static string? RunGeneratedCode()
-    {
-        var size = (nuint)Environment.SystemPageSize;
-        var page = (byte*)HostMemory.Alloc(null, size, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_EXECUTE_READWRITE);
-        if (page is null)
-        {
-            return "RWX allocation failed";
-        }
-
-        try
-        {
-            ReadOnlySpan<byte> code = [0xB8, 42, 0, 0, 0, 0xC3];
-            code.CopyTo(new Span<byte>(page, code.Length));
-            var first = ((delegate* unmanaged<int>)page)();
-            page[1] = 43;
-            var second = ((delegate* unmanaged<int>)page)();
-            return first == 42 && second == 43 ? null : $"returned {first}, {second}";
-        }
-        finally
-        {
-            HostMemory.Free(page, 0, HostMemory.MEM_RELEASE);
-        }
-    }
-
-    private static void InstallFaultBridge()
-    {
-        DirectExecutionPlatform.Current.InstallFaultHandling(new DirectExecutionFaultHandlers
-        {
-            RawRecovery = &RecoverProbeFault,
-            Recovery = &Decline,
-            UnhandledReport = &Decline,
-            WarmUp = &NoWarmUp,
-            TryGetStackBounds = &NoStackBounds,
-            HostRspSlotTlsIndex = 0,
-            TlsGetValueAddress = 0,
-            WorkerAbortStub = 0,
-            WorkerAbortEligibleTlsIndex = 0,
-        });
-    }
-
-    // ud2 (SIGILL), then a load from an inaccessible page (SIGBUS/SIGSEGV through the Mach-to-signal routing), each
-    // stepped over by the probe's recovery inside the fork's POSIX fault bridge; then mov eax, 7; ret. In between, a null
-    // dereference of managed code on the same thread is an exception, and the thread's faults are the bridge's again after it.
-    private static string? RaiseBridgedFaults()
-    {
-        var size = (nuint)Environment.SystemPageSize;
-        var page = (byte*)HostMemory.Alloc(null, size * 2, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_EXECUTE_READWRITE);
-        if (page is null)
-        {
-            return "allocation failed";
-        }
-
-        try
-        {
-            var guard = page + size;
-            if (!HostMemory.Protect(guard, size, HostMemory.PAGE_NOACCESS, out _))
-            {
-                return "guard page protect failed";
-            }
-
-            ReadOnlySpan<byte> code = [0x0F, 0x0B, 0x8B, 0x07, 0xB8, 7, 0, 0, 0, 0xC3];
-            code.CopyTo(new Span<byte>(page, code.Length));
-            Volatile.Write(ref _faultCodeStart, (ulong)page);
-            _faultsRecovered = 0;
-            DirectExecutionPlatform.Current.RouteGuestFaultsOnCurrentThread();
-            var fault = (delegate* unmanaged<byte*, int>)page;
-            var first = fault(guard);
-            var caught = NullDereferenceIsAnException();
-            var second = fault(guard);
-            return first == 7 && caught && second == 7 && _faultsRecovered == 4
-                ? null
-                : $"returned {first}, {second}, recovered {_faultsRecovered}, null dereference caught {caught}";
-        }
-        finally
-        {
-            Volatile.Write(ref _faultCodeStart, 0UL);
-            HostMemory.Free(page, 0, HostMemory.MEM_RELEASE);
-        }
     }
 
     private static bool NullDereferenceIsAnException()
@@ -373,43 +278,12 @@ internal static unsafe class SandboxProbe
         }
     }
 
-    private static int RecoverProbeFault(void* pointers)
-    {
-        var frame = (DirectExecutionFaultFrame.Pointers*)pointers;
-        var start = Volatile.Read(ref _faultCodeStart);
-        var rip = DirectExecutionFaultFrame.ReadRegister(frame->ContextRecord, DirectExecutionFaultFrame.RipOffset);
-        if (start == 0 || (rip != start && rip != start + 2))
-        {
-            return 0;
-        }
-
-        DirectExecutionFaultFrame.WriteRegister(frame->ContextRecord, DirectExecutionFaultFrame.RipOffset, rip + 2);
-        _faultsRecovered++;
-        return -1;
-    }
-
-    private static int Decline(void* pointers) => 0;
-
-    private static void NoWarmUp()
-    {
-    }
-
-    private static bool NoStackBounds(ulong address, ulong* low, ulong* high) => false;
-
     // The mode is variadic: on arm64 it is on the stack, which the ninth integer argument is the first to use.
-    private static int OpenSharedMemory(string name)
-    {
-        const int flags = 0x0200 | 0x0002, mode = 0x180; // O_CREAT | O_RDWR
-        return RuntimeInformation.ProcessArchitecture == Architecture.Arm64
-            ? shm_open_arm64(name, flags, 0, 0, 0, 0, 0, 0, mode)
-            : shm_open(name, flags, mode);
-    }
+    private static int OpenSharedMemory(string name) =>
+        shm_open(name, 0x0200 | 0x0002, 0, 0, 0, 0, 0, 0, 0x180); // O_CREAT | O_RDWR
 
     [DllImport("libc", SetLastError = true)]
-    private static extern int shm_open([MarshalAs(UnmanagedType.LPUTF8Str)] string name, int flags, int mode);
-
-    [DllImport("libc", EntryPoint = "shm_open", SetLastError = true)]
-    private static extern int shm_open_arm64([MarshalAs(UnmanagedType.LPUTF8Str)] string name, int flags,
+    private static extern int shm_open([MarshalAs(UnmanagedType.LPUTF8Str)] string name, int flags,
         nint x2, nint x3, nint x4, nint x5, nint x6, nint x7, int mode);
 
     [DllImport("libc", SetLastError = true)]

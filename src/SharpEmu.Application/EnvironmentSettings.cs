@@ -60,8 +60,6 @@ public static class EnvironmentSettings
         Choice("BinaryArchiveBudget", "SHARPEMU_METAL_V2_BINARY_ARCHIVE_BUDGET_MB", EnvironmentSettingGroup.Performance, "8192",
             [new("2048", "2 GB"), new("4096", "4 GB"), new("8192", "8 GB"), new("16384", "16 GB"), new("32768", "32 GB")],
             macOnly: true),
-        Choice("GpuProcess", "SHARPEMU_GPU_PROCESS", EnvironmentSettingGroup.Performance, "auto",
-            [new("auto"), new("1"), new("0")], macOnly: true),
         Toggle("NoFlipPacing", "SHARPEMU_NO_FLIP_PACING", EnvironmentSettingGroup.Performance, enabled: false),
         Toggle("SpinNap", "SHARPEMU_SPIN_NAP", EnvironmentSettingGroup.Performance, enabled: true),
         Choice("SceneResolution", "SHARPEMU_TITLE_SCENE_RESOLUTION", EnvironmentSettingGroup.Performance, "auto",

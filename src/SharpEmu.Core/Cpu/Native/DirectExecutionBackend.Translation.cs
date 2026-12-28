@@ -404,6 +404,12 @@ public sealed unsafe partial class DirectExecutionBackend
                 record.ExceptionCode = DirectExecutionFaultFrame.HostSyscallTrapCode;
                 rip = runner.Instruction.NextIP;
                 break;
+            case GuestExit.Unsupported when runner.Instruction.Code == Iced.Intel.Code.Int_imm8:
+                // User code may not raise it: a general protection fault, which has no address (MayBeSoftwareInterrupt).
+                record.ExceptionCode = StatusAccessViolation;
+                record.NumberParameters = 2;
+                record.ExceptionInformation[1] = ulong.MaxValue;
+                break;
             default:
                 record.ExceptionCode = StatusIllegalInstruction;
                 break;

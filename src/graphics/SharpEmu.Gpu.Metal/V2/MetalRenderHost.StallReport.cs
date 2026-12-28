@@ -42,7 +42,7 @@ internal sealed partial class MetalRenderHost
             yield return line;
         }
 
-        yield return $"compiles: {GuestGpuProgress.Shared.SampleLocal().Describe(Stopwatch.GetTimestamp())}; " +
+        yield return $"compiles: {GuestGpuProgress.Shared.Sample().Describe(Stopwatch.GetTimestamp())}; " +
             $"runtime={MetalCompileScheduler.Shared.RuntimePending} prewarm={MetalCompileScheduler.Shared.PrewarmInFlight} " +
             $"pipelines=[{_compiler?.DescribeInFlight() ?? "none"}]";
         yield return $"queues:{_commandStream?.DescribeHeads() ?? " none, the command stream has not been created"}";

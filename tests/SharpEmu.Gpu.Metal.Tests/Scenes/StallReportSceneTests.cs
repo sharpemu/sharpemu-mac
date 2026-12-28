@@ -26,7 +26,7 @@ public sealed class StallReportSceneTests(ITestOutputHelper output) : SceneTestB
         using var rig = CreateRig();
         if (rig is null) return;
         var label = rig.Memory.Upload<uint>([0], 256);
-        var before = GuestGpuProgress.Shared.SampleLocal().LastWork;
+        var before = GuestGpuProgress.Shared.Sample().LastWork;
         rig.Enqueue(new ScenePm4()
             .Packet(ScenePm4.OpNumInstances, 1)
             .Packet(OpWaitRegisterMemory, EqualInMemory, (uint)label, (uint)(label >> 32), 1, 0xFFFF_FFFF, 0)
@@ -40,16 +40,16 @@ public sealed class StallReportSceneTests(ITestOutputHelper output) : SceneTestB
 
         // The packets before the wait counted; many retry intervals of waiting do not.
         Run(rig, TimeSpan.FromMilliseconds(300), static () => false);
-        var blocked = GuestGpuProgress.Shared.SampleLocal();
+        var blocked = GuestGpuProgress.Shared.Sample();
         Assert.NotEqual(before, blocked.LastWork);
         Run(rig, TimeSpan.FromSeconds(1.5), static () => false);
-        var later = GuestGpuProgress.Shared.SampleLocal();
+        var later = GuestGpuProgress.Shared.Sample();
         Assert.Equal(blocked with { SampledAt = later.SampledAt }, later);
 
         rig.Memory.Write32(label, 1);
         rig.Host.CommandStream.RetryBlocked();
         rig.Drain();
-        Assert.NotEqual(blocked.LastWork, GuestGpuProgress.Shared.SampleLocal().LastWork);
+        Assert.NotEqual(blocked.LastWork, GuestGpuProgress.Shared.Sample().LastWork);
         Assert.Empty(rig.Fatals);
     }
 
@@ -74,7 +74,7 @@ public sealed class StallReportSceneTests(ITestOutputHelper output) : SceneTestB
             // The state is set just before the wait begins, so once would not do.
             for (var look = 0; look < 25; look++)
             {
-                Assert.Equal(0, GuestGpuProgress.Shared.SampleLocal().Compiles);
+                Assert.Equal(0, GuestGpuProgress.Shared.Sample().Compiles);
                 Thread.Sleep(2);
             }
 

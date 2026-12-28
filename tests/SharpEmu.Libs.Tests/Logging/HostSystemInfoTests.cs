@@ -85,7 +85,7 @@ public sealed class HostSystemInfoTests
 
         var brand = Sysctl("machdep.cpu.brand_string");
         Assert.StartsWith(brand, HostSystemInfo.CpuName, StringComparison.Ordinal);
-        Assert.Equal(RuntimeInformationIsTranslated(), HostSystemInfo.CpuName.Contains("Rosetta 2", StringComparison.Ordinal));
+        Assert.DoesNotContain("Rosetta 2", HostSystemInfo.CpuName, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -105,12 +105,6 @@ public sealed class HostSystemInfoTests
         Assert.Equal(HostSystemInfo.DescribeMemory((ulong)memsize) + ".",
             HostSystemInfo.Summary[(HostSystemInfo.Summary.IndexOf("RAM: ", StringComparison.Ordinal) + 5)..]);
     }
-
-    // The sysctl tool runs natively, so it cannot report this process's translation; an x64 process on an
-    // arm64 Mac is translated.
-    private static bool RuntimeInformationIsTranslated() =>
-        System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture ==
-        System.Runtime.InteropServices.Architecture.X64 && Sysctl("hw.optional.arm64") == "1";
 
     private static string Sysctl(string name) => Run("/usr/sbin/sysctl", "-n", name).Trim();
 

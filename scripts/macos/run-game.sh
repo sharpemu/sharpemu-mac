@@ -418,10 +418,9 @@ for p in "${EVIDENCE_PIDS[@]+"${EVIDENCE_PIDS[@]}"}"; do wait "$p" 2>/dev/null; 
 if [[ -n "$GPID" ]]; then
   shot "$OUT/shot-final.png"
   status="${status:-alive at ${SECONDS_LIMIT}s}"
-  # SHARPEMU_CAPTURE_STACKS=1 records managed (dotnet-stack, x64 runtime) and native (sample) stacks.
+  # SHARPEMU_CAPTURE_STACKS=1 records managed (dotnet-stack) and native (sample) stacks.
   if [[ "${SHARPEMU_CAPTURE_STACKS:-0}" == "1" ]]; then
-    DOTNET_ROOT="${SHARPEMU_X64_DOTNET_ROOT:-$HOME/.dotnet-x64}" timeout 60 \
-      "$HOME/.dotnet/tools/dotnet-stack" report -p "$GPID" > "$OUT/stacks.txt" 2>&1 || true
+    timeout 60 "$HOME/.dotnet/tools/dotnet-stack" report -p "$GPID" > "$OUT/stacks.txt" 2>&1 || true
     sample "$GPID" 3 -file "$OUT/sample.txt" >/dev/null 2>&1 || true
   fi
 fi
@@ -431,11 +430,10 @@ echo "peak_footprint_mb=$peak_fp_mb" >> "$OUT/result.txt"
 echo "peak_rss_mb=$peak_mb" >> "$OUT/result.txt"
 cleanup
 # A CPU write that went ahead of a GPU writeback over its bytes (MetalImageCache.WritebackFence.cs): the
-# writeback may have landed over it, so the run's guest data may be corrupt. The same for a write whose call to the
-# GPU process timed out (RemoteImageStore). Counted once the game has stopped.
-fence_gave_up=$(grep -cE 'did not wait for it|did not complete CpuWrite: TimedOut' "$OUT/game.log" 2>/dev/null || true)
+# writeback may have landed over it, so the run's guest data may be corrupt. Counted once the game has stopped.
+fence_gave_up=$(grep -cE 'did not wait for it' "$OUT/game.log" 2>/dev/null || true)
 if (( ${fence_gave_up:-0} > 0 )); then
-  echo "writeback_fence_gave_up=$fence_gave_up (game.log: 'did not wait for it', 'did not complete CpuWrite')" >> "$OUT/result.txt"
+  echo "writeback_fence_gave_up=$fence_gave_up (game.log: 'did not wait for it')" >> "$OUT/result.txt"
 fi
 echo "$OUT"
 cat "$OUT/result.txt"

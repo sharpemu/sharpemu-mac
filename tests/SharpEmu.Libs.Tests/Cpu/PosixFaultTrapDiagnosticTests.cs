@@ -12,13 +12,11 @@ namespace SharpEmu.Libs.Tests.Cpu;
 [Collection("GuestImageWriteTracker")]
 public sealed unsafe class PosixFaultTrapDiagnosticTests
 {
-#if SHARPEMU_CPU_MACOS_X64 || SHARPEMU_CPU_LINUX_X64
+#if SHARPEMU_CPU_LINUX_X64
     [Theory]
     [InlineData(0UL)] [InlineData(6UL)] [InlineData(13UL)]
     [InlineData(14UL)] [InlineData(48879UL)] [InlineData(65535UL)]
-#if SHARPEMU_CPU_LINUX_X64
     [InlineData(0x8000000000000000UL)] [InlineData(ulong.MaxValue)]
-#endif
     public void FirstSuppliedPosixFrameRetainsRawTrapWithoutReadingAdjacentCpuOrError(ulong trap)
     {
         WithTrace(buffer =>
@@ -29,16 +27,6 @@ public sealed unsafe class PosixFaultTrapDiagnosticTests
             new Span<byte>(user, 512).Clear();
             new Span<byte>(machine, 1024).Clear();
             new Span<byte>(signal, 128).Clear();
-#if SHARPEMU_CPU_MACOS_X64
-            *(byte**)(user + 48) = machine; // SDK ucontext_t.__mcontext
-            *(ushort*)(machine + 0) = checked((ushort)trap);
-            *(ushort*)(machine + 2) = 0xA55A; // adjacent __cpu must not leak into trap
-            *(uint*)(machine + 4) = 6;
-            *(ulong*)(machine + 8) = 0x8120;
-            *(ulong*)(machine + 144) = 0x1234;
-            *(int*)(signal + 8) = 2;
-            *(ulong*)(signal + 24) = 0x8120;
-#else
             byte* registers = user + 40; // Linux ucontext_t.uc_mcontext.gregs
             *(ulong*)(registers + 152) = 6;
             *(ulong*)(registers + 160) = trap;
@@ -46,7 +34,6 @@ public sealed unsafe class PosixFaultTrapDiagnosticTests
             *(ulong*)(registers + 128) = 0x1234;
             *(int*)(signal + 8) = 2;
             *(ulong*)(signal + 16) = 0x8120;
-#endif
             // SIGILL avoids access classification/probing and never dispatches
             // a handler. Invoke the actual opt-in first-entry diagnostic helper.
             var invocation = Begin(4, (nint)signal, (nint)user);
@@ -88,29 +75,16 @@ public sealed unsafe class PosixFaultTrapDiagnosticTests
             new Span<byte>(user, 512).Clear();
             new Span<byte>(machine, 1024).Clear();
             new Span<byte>(signal, 128).Clear();
-#if SHARPEMU_CPU_MACOS_X64
-            *(byte**)(user + 48) = machine;
-            *(ushort*)machine = (ushort)trap;
-            *(uint*)(machine + 4) = error;
-            *(ulong*)(machine + 144) = 0x1234;
-#else
             *(ulong*)(user + 40 + 152) = error;
             *(ulong*)(user + 40 + 160) = (ulong)trap;
             *(ulong*)(user + 40 + 128) = 0x1234;
-#endif
             Begin(11, (nint)signal, (nint)user);
             Assert.Equal(access, Assert.Single(buffer.Snapshot()).Access);
         });
     }
 
-#if SHARPEMU_CPU_MACOS_X64
-    [Theory]
-    [InlineData(false)] [InlineData(true)]
-    public void MissingSuppliedPosixContextRemainsUnobservedRatherThanTrapZero(bool userWithoutMachine)
-#else
     [Fact]
     public void MissingSuppliedPosixContextRemainsUnobservedRatherThanTrapZero()
-#endif
     {
         WithTrace(buffer =>
         {
@@ -118,15 +92,10 @@ public sealed unsafe class PosixFaultTrapDiagnosticTests
             byte* user = stackalloc byte[512];
             new Span<byte>(signal, 128).Clear();
             new Span<byte>(user, 512).Clear();
-#if SHARPEMU_CPU_MACOS_X64
-            *(ulong*)(signal + 24) = 0x8120;
-            var context = userWithoutMachine ? (nint)user : 0;
-#else
             // Linux embeds mcontext rather than storing a nullable pointer;
             // only null ucontext represents missing context on that ABI.
             *(ulong*)(signal + 16) = 0x8120;
             nint context = 0;
-#endif
             var invocation = Begin(4, (nint)signal, context);
             var entry = Assert.Single(buffer.Snapshot());
             Assert.Equal(invocation, entry.Invocation);
@@ -155,11 +124,7 @@ public sealed unsafe class PosixFaultTrapDiagnosticTests
 
     private static long Begin(int signal, nint info, nint context)
     {
-#if SHARPEMU_CPU_MACOS_X64
-        const string assembly = "SharpEmu.Cpu.DirectExecution.MacOS.X64";
-#else
         const string assembly = "SharpEmu.Cpu.DirectExecution.Linux.X64";
-#endif
         var bridge = Assembly.Load(assembly).GetTypes().Single(static type => type.Name == "PosixFaultBridge");
         return (long)bridge.GetMethod("BeginNativeSignalDiagnostics", BindingFlags.Static | BindingFlags.NonPublic)!
             .Invoke(null, [signal, info, context])!;

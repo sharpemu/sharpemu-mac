@@ -13,7 +13,7 @@ public abstract class OverlayLayer
     private long _revision;
 
     /// <summary>
-    /// The layer's identity for presenters and the split: given once, at registration, and never reused, so a layer
+    /// The layer's identity for presenters: given once, at registration, and never reused, so a layer
     /// registered later (anywhere in the draw order) never takes the frame another layer painted.
     /// </summary>
     public int LayerId { get; private set; } = -1;

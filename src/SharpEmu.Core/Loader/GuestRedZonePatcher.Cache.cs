@@ -11,14 +11,14 @@ namespace SharpEmu.Core.Loader;
 
 internal static partial class GuestRedZonePatcher
 {
-    private const int PatchCacheVersion = 3;
+    private const int PatchCacheVersion = 4;
     private const int MaximumPatchCacheBytes = 32 << 20;
     private sealed record CachedSite(ulong Offset, int Length, bool TerminalBranch);
     private sealed record CachedTrap(ulong Offset, int Length, bool IsRdtscp);
     private sealed record CachedPlan(int Version, string Key, PatchResult Scan, CachedSite[] Sites, CachedTrap[] Trapped);
 
     private static string? PatchCachePath(ReadOnlySpan<byte> imageData, IReadOnlyList<string>? appliedPatchIds,
-        bool protectRedZone, bool splitVectorStores, IVirtualMemory memory, IReadOnlyList<ProgramHeader> headers,
+        bool protectRedZone, IVirtualMemory memory, IReadOnlyList<ProgramHeader> headers,
         ulong imageBase, string? directory)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -34,7 +34,7 @@ internal static partial class GuestRedZonePatcher
         hash.AppendData([(byte)PatchCacheVersion, (byte)(protectRedZone ? 1 : 0),
             (byte)(ShaInstructionRewrite.IsRequired ? 1 : 0), (byte)(Sse4aRewrite.IsRequired ? 1 : 0),
             (byte)(CacheLineRewrite.IsRequired ? 1 : 0),
-            (byte)(RdtscRewrite.IsRequired ? 1 : 0), (byte)(splitVectorStores ? 1 : 0)]);
+            (byte)(RdtscRewrite.IsRequired ? 1 : 0)]);
         foreach (var id in appliedPatchIds ?? [])
         {
             hash.AppendData(Encoding.UTF8.GetBytes(id));
@@ -98,7 +98,7 @@ internal static partial class GuestRedZonePatcher
                 return false;
             var executableBytes = ExecutableBytes(headers);
             var counts = new[] { plan.Scan.Functions, plan.Scan.RedZoneFunctions, plan.Scan.Instructions,
-                plan.Scan.VectorStoreCount, plan.Scan.ShaInstructionCount, plan.Scan.Sse4aCandidates, plan.Scan.TscCandidates,
+                plan.Scan.ShaInstructionCount, plan.Scan.Sse4aCandidates, plan.Scan.TscCandidates,
                 plan.Scan.TscInstructionCount, plan.Scan.UnrelocatableSites,
                 plan.Scan.ControlFlowRefusals, plan.Scan.BranchTargetRefusals, plan.Scan.StackRefusals,
                 plan.Scan.TooShortRefusals, plan.Scan.IndirectBranchRefusals };

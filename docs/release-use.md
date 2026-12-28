@@ -67,10 +67,12 @@ Pushing the tag automatically triggers the GitHub Release workflow.
 
 ### macOS Release Assets
 
-This fork builds for `osx-x64` only. The release workflow requires exactly two
-assets and publishes them with the tag: `sharpemu-<version>-osx-x64.tar.gz` (the
-CLI publish output) and `sharpemu-<version>-osx-x64-app.zip` (the `SharpEmu.app`
+This fork builds for `osx-arm64` only. The release workflow requires exactly two
+assets and publishes them with the tag: `sharpemu-<version>-osx-arm64.tar.gz` (the
+CLI publish output) and `sharpemu-<version>-osx-arm64-app.zip` (the `SharpEmu.app`
 bundle). See [Building on macOS](macos/building.md) for how they are produced.
+It refuses an asset with `osx-x64` in its name: the updaters of the retired x64
+builds (0.0.10 and its nightlies) install any such asset, on any macOS.
 
 ### Version Format
 

@@ -41,6 +41,8 @@ internal sealed unsafe class GuestTranslation : IDisposable
     private readonly Timer? _costLog;
     private readonly GuestProfile? _profile;
     private TranslationCost _loggedCost;
+    private readonly object _changeGate = new();
+    private bool _disposed;
     private readonly ConcurrentBag<GuestRunner> _idle = [];
 
     [ThreadStatic]
@@ -138,6 +140,12 @@ internal sealed unsafe class GuestTranslation : IDisposable
     public void Dispose()
     {
         HostMemory.CodeChanged -= Invalidate;
+        // Another thread may be raising the event right now, or be about to call what it held before this.
+        lock (_changeGate)
+        {
+            _disposed = true;
+        }
+
         if (_costLog is not null)
         {
             _costLog.Dispose();
@@ -179,6 +187,17 @@ internal sealed unsafe class GuestTranslation : IDisposable
 
     /// <summary>Drops what was made of changed code, under both of its addresses if it lies in the blocked window.</summary>
     private void Invalidate(ulong address, ulong length)
+    {
+        lock (_changeGate)
+        {
+            if (!_disposed)
+            {
+                InvalidateBoth(address, length);
+            }
+        }
+    }
+
+    private void InvalidateBoth(ulong address, ulong length)
     {
         Code.Invalidate(address, length);
         if (!GuestAddressWindow.Enabled)
