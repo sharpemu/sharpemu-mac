@@ -30,7 +30,7 @@ public static partial class AgcExports
         private bool _sinkStores;
 
         // The last whole draw the worker ran (full path or repeated).
-        private RegisterBanks? _repeatBanks;
+        private RegisterBanksMark _repeatBanks;
         private SubmittedDcbState? _repeatState;
         private ulong _repeatSubmitId;
         private bool _repeatIndexed;
@@ -69,7 +69,7 @@ public static partial class AgcExports
             : DrawKind.Indirect;
 
         // The command thread's view of the last whole draw it deferred (ExpectsRepeat).
-        private RegisterBanks? _deferredBanks;
+        private RegisterBanksMark _deferredBanks;
         private SubmittedDcbState? _deferredState;
         private ulong _deferredSubmitId;
         private long _deferredGate;
@@ -84,21 +84,21 @@ public static partial class AgcExports
         {
             if (!DrawRepeat.SkipsJobs)
             {
-                _deferredBanks = null;
+                _deferredBanks = default;
                 return false;
             }
 
             var kind = offsets is not null ? DrawKind.Run : arguments.IndirectArgumentsAddress != 0 ? DrawKind.Indirect : DrawKind.Direct;
             if (!indexed || kind == DrawKind.Run || state.CurrentVertexSnapshot is not null || state.CurrentIndexSnapshot is not null)
             {
-                _deferredBanks = null;
+                _deferredBanks = default;
                 return false;
             }
 
-            var expected = ReferenceEquals(snapshot, _deferredBanks) && ReferenceEquals(state, _deferredState) &&
+            var expected = _deferredBanks.Is(snapshot) && ReferenceEquals(state, _deferredState) &&
                 submitId == _deferredSubmitId && gate == _deferredGate && kind == _deferredKind &&
                 arguments.StartInstanceUserData == _deferredStartInstance && arguments.BaseVertexUserData == _deferredBaseVertex;
-            _deferredBanks = snapshot;
+            _deferredBanks = new RegisterBanksMark(snapshot);
             _deferredState = state;
             _deferredSubmitId = submitId;
             _deferredGate = gate;
@@ -135,12 +135,12 @@ public static partial class AgcExports
             var renderHost = _host.RenderHost;
             var item = renderHost?.DrawRepeatItem ?? 0;
             var kind = KindOf(draw);
-            if (item == 0 || item != _repeatItem + 1 || _repeatBanks is null || _sinkRecords != _repeatRecords || _recorder is null)
+            if (item == 0 || item != _repeatItem + 1 || _repeatBanks.IsNone || _sinkRecords != _repeatRecords || _recorder is null)
             {
                 return DrawRepeat.Refuse(DrawRepeat.Refusal.NotAdjacent);
             }
 
-            if (!ReferenceEquals(draw.Banks, _repeatBanks))
+            if (!_repeatBanks.Is(draw.Banks))
             {
                 return DrawRepeat.Refuse(DrawRepeat.Refusal.OtherBanks);
             }
@@ -283,7 +283,7 @@ public static partial class AgcExports
                 VerifyRepeat(draw, verification, records, armed);
             }
 
-            _repeatBanks = draw.Banks;
+            _repeatBanks = new RegisterBanksMark(draw.Banks);
             _repeatState = draw.State;
             _repeatSubmitId = draw.SubmitId;
             _repeatIndexed = draw.Indexed;

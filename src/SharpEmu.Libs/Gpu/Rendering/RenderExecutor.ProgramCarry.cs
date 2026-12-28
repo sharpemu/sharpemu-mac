@@ -26,7 +26,7 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 public sealed partial class RenderExecutor
 {
     // The programs ResolveShaderPrograms gave last, with what they were resolved for.
-    private RegisterBanks? _lastResolvedBanks;
+    private RegisterBanksMark _lastResolvedBanks;
     private GraphicsPrograms? _lastResolvedPrograms;
     private GraphicsProgramInputs _lastResolvedInputs;
     private ProgramStateStamp _lastResolvedProgramState;
@@ -59,7 +59,7 @@ public sealed partial class RenderExecutor
     private void NoteResolvedPrograms(RegisterBanks banks, in GraphicsProgramInputs inputs, ProgramStateStamp programState,
         GraphicsPrograms programs)
     {
-        _lastResolvedBanks = banks;
+        _lastResolvedBanks = new RegisterBanksMark(banks);
         _lastResolvedInputs = inputs;
         _lastResolvedProgramState = programState;
         _lastResolvedPrograms = programs;
@@ -90,7 +90,7 @@ public sealed partial class RenderExecutor
             return default;
         }
 
-        if (programs is null || !ReferenceEquals(programs, _lastResolvedPrograms) || !ReferenceEquals(banks, _lastResolvedBanks))
+        if (programs is null || !ReferenceEquals(programs, _lastResolvedPrograms) || !_lastResolvedBanks.Is(banks))
         {
             // Not the resolution this draw just made: the re-entry resolves again, and is counted as refused.
             _carryArmed = false;
@@ -125,7 +125,7 @@ public sealed partial class RenderExecutor
     // and no store by the draw before it, a resolution would read what that one read. The caller vouches for both and ends
     // the carry with the draw. False when the last programs were resolved for other banks.
     internal bool CarryProgramsIntoNextDraw(RegisterBanks banks) =>
-        _carryArmed = CarryDrawPrograms && _lastResolvedPrograms is not null && ReferenceEquals(banks, _lastResolvedBanks);
+        _carryArmed = CarryDrawPrograms && _lastResolvedPrograms is not null && _lastResolvedBanks.Is(banks);
 
     internal void EndProgramCarry() => _carryArmed = false;
 
@@ -138,7 +138,7 @@ public sealed partial class RenderExecutor
 
         // One resolution consumes the carry, whatever it decides.
         _carryArmed = false;
-        if (!ReferenceEquals(banks, _lastResolvedBanks) || _lastResolvedPrograms is not { } programs ||
+        if (!_lastResolvedBanks.Is(banks) || _lastResolvedPrograms is not { } programs ||
             !inputs.Equals(_lastResolvedInputs) || ProgramState != _lastResolvedProgramState)
         {
             Interlocked.Increment(ref _carryRefusals);

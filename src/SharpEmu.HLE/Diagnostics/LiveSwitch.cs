@@ -280,6 +280,9 @@ public static class LiveSwitches
     // The objects a materialization is done with when it returns are used again by the next one of its thread.
     public static readonly LiveSwitch MaterializationScratch = Add(Flag("SHARPEMU_MATERIALIZATION_SCRATCH"));
 
+    // The command thread uses the wrappers, jobs and register snapshots of work that has run again (StreamObjects).
+    public static readonly LiveSwitch StreamObjectReuse = Add(Verified("SHARPEMU_STREAM_OBJECT_REUSE"));
+
     // A program that reads the bindless heap evaluates its heap V#s with its other descriptors and takes the fast path
     // (ResourceMaterializer.CanMaterializeFast). Read by the resolving threads at each materialization; a snapshot made
     // either way stays valid.

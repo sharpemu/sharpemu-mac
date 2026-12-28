@@ -139,6 +139,31 @@ public sealed partial class ParallelProgramPrefetchCallerTests
         Assert.Equal(2, f.Prefetch.TakeCounters().Taken);
     }
 
+    // The job the caller took from under the sleeping worker is used again at once, for a later draw with a gate of its own
+    // (StreamObjects), and is the head again when the worker wakes: it waits for the new gate, not for the one it slept on.
+    [Fact]
+    public void AJobUsedAgainUnderTheSleepingWorkerWaitsForItsNewGate()
+    {
+        using var f = new Fixture();
+        var banks = Banks();
+        var job = f.Prefetch.Submit(banks, gate: 1);
+        Assert.True(SpinWait.SpinUntil(() => f.Prefetch.IsWorkerClaimed(0), TimeSpan.FromSeconds(10)));
+        var later = Banks();
+        lock (f.QueueLock)
+        {
+            f.Prefetch.AdvanceGate(1);
+            Assert.True(f.Take(banks, job));
+            Assert.Equal(f.Prefetch.Submitted, f.Prefetch.FinishedJobs);
+            Assert.Same(job, f.Prefetch.SubmitDrawAhead(later, 5, 5, into: job));
+        }
+
+        Assert.False(SpinWait.SpinUntil(() => job.State != 0, TimeSpan.FromMilliseconds(300)));
+        f.Prefetch.AdvanceGate(5);
+        Assert.True(f.Take(later, job));
+        f.Idle();
+        Assert.Equal((2, 2), (f.Concurrent.Begins, f.Concurrent.Releases));
+    }
+
     [Theory]
     [InlineData(false, false, true, true)]
     [InlineData(true, true, true, true)]
