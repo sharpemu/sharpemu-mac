@@ -1579,26 +1579,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
             return false;
         }
 
-        var snapshot = Volatile.Read(ref _snapshot);
-        var end = address + size;
-        var current = address;
-        while (current < end)
-        {
-            if (!snapshot.TryFind(current, out var chunk, out var index))
-            {
-                return false;
-            }
-
-            ref readonly var found = ref snapshot.At(chunk, index);
-            if (current >= found.Address + found.Size)
-            {
-                return false;
-            }
-
-            current = Math.Min(end, found.Address + found.Size);
-        }
-
-        return true;
+        return Volatile.Read(ref _snapshot).Covers(address, size);
     }
 
     public bool Contains(ulong address, ulong size)
@@ -1974,50 +1955,9 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
             return false;
         }
 
-        var snapshot = Volatile.Read(ref _snapshot);
-        if (TryFindAlias(snapshot, address, size, out target))
+        if (!Volatile.Read(ref _snapshot).TryResolveSpan(address, size, out var offset) || Volatile.Read(ref _disposed) ||
+            _backing is null || !IsWithinBacking(offset, size))
         {
-            return true;
-        }
-
-        if (!snapshot.TryFind(address, out var chunk, out var index) || Volatile.Read(ref _disposed) || _backing is null)
-        {
-            target = 0;
-            return false;
-        }
-
-        var record = snapshot.At(chunk, index);
-        if (address >= record.Address + record.Size)
-        {
-            target = 0;
-            return false;
-        }
-
-        var offset = record.Offset + address - record.Address;
-        var covered = record.Address + record.Size - address;
-        while (covered < size)
-        {
-            if (!snapshot.TryNext(ref chunk, ref index))
-            {
-                target = 0;
-                return false;
-            }
-
-            var next = snapshot.At(chunk, index);
-            // Adjacent in guest space and continuing at the next backing byte.
-            if (next.Address != record.Address + record.Size || next.Offset != record.Offset + record.Size)
-            {
-                target = 0;
-                return false;
-            }
-
-            record = next;
-            covered += record.Size;
-        }
-
-        if (!IsWithinBacking(offset, size))
-        {
-            target = 0;
             return false;
         }
 
