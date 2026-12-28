@@ -3,6 +3,7 @@
 
 using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Images;
 using Xunit;
@@ -82,6 +83,23 @@ public sealed class MirroredSparseReadTests : IDisposable
         Assert.Equal(expected.Length, actual.AsSpan().CommonPrefixLength(expected));
     }
 
+    // The guest gives a large texture back page by page while it is read: every look finds one page fewer than the last, for as
+    // long as it takes. Only looks that find no fewer are counted.
+    [Theory]
+    [InlineData(48)]
+    [InlineData(256)]
+    public void PagesReleasedOneAfterTheOtherDoNotEndTheRead(int pages)
+    {
+        const int Released = 40;
+        var backing = new PagedBacking { ReleasedAtEachRead = Released };
+        Array.Fill(backing.Mapped, true);
+        var actual = new byte[pages * PageBytes];
+        Assert.True(ResidentImageBacking.TryReadMirroredPrtBacking(backing, Base, actual));
+        Assert.True(actual.AsSpan(Released * PageBytes).SequenceEqual(backing.Bytes.AsSpan(Released * PageBytes, (pages - Released) * PageBytes)));
+        Assert.Equal(-1, actual.AsSpan(0, Released * PageBytes).IndexOfAnyExcept((byte)0));
+    }
+
+    // Its misses are not failed reads, on whichever thread a piece is copied, until the last look: that one is reported.
     [Theory]
     [InlineData(4)]
     [InlineData(256)]
@@ -91,6 +109,8 @@ public sealed class MirroredSparseReadTests : IDisposable
         Array.Fill(backing.Mapped, true);
         backing.Mapped[0] = false;
         Assert.False(ResidentImageBacking.TryReadMirroredPrtBacking(backing, Base, new byte[pages * PageBytes]));
+        Assert.Equal([.. Enumerable.Repeat(true, backing.RefusedAsReleased.Count - 1), false], backing.RefusedAsReleased);
+        Assert.False(GuestReadContext.Released);
     }
 
     [Fact]
@@ -117,6 +137,12 @@ public sealed class MirroredSparseReadTests : IDisposable
         // The first read releases these pages before it copies.
         public (int First, int Count) ReleasedAtRead { get; init; }
 
+        // Each read releases the next page from the first on before it copies, this many in all.
+        public int ReleasedAtEachRead { get; init; }
+
+        // For each read of the refused page, whether it was marked as one of pages that may have been released.
+        public List<bool> RefusedAsReleased { get; } = [];
+
         private int _reads;
 
         // Answers as mapped and fails every read.
@@ -139,6 +165,11 @@ public sealed class MirroredSparseReadTests : IDisposable
             // Under the lock, so that no read of a parallel copy gets past before the first one has released them.
             lock (Mapped)
             {
+                if (_reads < ReleasedAtEachRead)
+                {
+                    Mapped[_reads] = false;
+                }
+
                 if (_reads++ == 0)
                 {
                     Mapped.AsSpan(ReleasedAtRead.First, ReleasedAtRead.Count).Clear();
@@ -153,6 +184,11 @@ public sealed class MirroredSparseReadTests : IDisposable
             var offset = (int)(address - Base);
             if (RefusedPage >= offset / PageBytes && RefusedPage <= (offset + destination.Length - 1) / PageBytes)
             {
+                lock (Mapped)
+                {
+                    RefusedAsReleased.Add(GuestReadContext.Released);
+                }
+
                 return false;
             }
 

@@ -71,6 +71,7 @@ internal sealed unsafe class RemoteGuestAddressSpace :
     private long _suppressedMissReports;
     private long _nullBaseMisses;
     private long _lineFillMisses;
+    private long _releasedMisses;
     private long _nextMissSummary = FirstMissSummary;
     // After the report cap, one summary line at 64 misses, then each time the count has grown fourfold.
     private const long FirstMissSummary = 64;
@@ -100,6 +101,9 @@ internal sealed unsafe class RemoteGuestAddressSpace :
 
     /// <summary>Word line fills that found no memory: not reported themselves, but with the word read that follows them.</summary>
     public long LineFillMisses => Interlocked.Read(ref _lineFillMisses);
+
+    /// <summary>Misses of pages the guest released under a read that looks at them again (GuestReadContext.Released): not reported one by one.</summary>
+    public long ReleasedMisses => Interlocked.Read(ref _releasedMisses);
 
     /// <summary>Misses past the report cap, counted instead of printed.</summary>
     public long SuppressedMissReports => Interlocked.Read(ref _suppressedMissReports);
@@ -567,6 +571,13 @@ internal sealed unsafe class RemoteGuestAddressSpace :
         }
 
         var misses = Interlocked.Increment(ref _misses);
+        if (GuestReadContext.Released)
+        {
+            Interlocked.Increment(ref _releasedMisses);
+            NoteMissSummary(misses);
+            return;
+        }
+
         var line = GuestReadContext.TakeLineMiss(address, size, out var lineAddress, out var lineSize)
             ? $" (its word line 0x{lineAddress:X16}+0x{lineSize:X} failed first)" : "";
         if (GuestReadContext.NullBase)
@@ -625,6 +636,6 @@ internal sealed unsafe class RemoteGuestAddressSpace :
 
         ReportLine($"[GPU-SPLIT][INFO] GPU accesses outside the shared backing: misses={misses} " +
             $"reported={Math.Min(Volatile.Read(ref _missReports), MaxMissReports)} suppressed={SuppressedMissReports} " +
-            $"null_base={NullBaseMisses} line_fills={LineFillMisses}.");
+            $"null_base={NullBaseMisses} line_fills={LineFillMisses} released={ReleasedMisses}.");
     }
 }

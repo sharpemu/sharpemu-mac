@@ -163,7 +163,9 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
-    internal static unsafe bool TryRunSparsePieces(IGuestBackedSpace backing, ulong address, Span<byte> destination, List<SparseReadPiece> pieces)
+    // mayMiss: a piece may have been released since it was seen mapped, and the caller looks again (GuestReadContext.Released).
+    internal static unsafe bool TryRunSparsePieces(
+        IGuestBackedSpace backing, ulong address, Span<byte> destination, List<SparseReadPiece> pieces, bool mayMiss = false)
     {
         fixed (byte* pointer = destination)
         {
@@ -171,7 +173,7 @@ public static partial class KernelMemoryCompatExports
             {
                 foreach (var piece in pieces)
                 {
-                    if (!TryRunSparsePiece(backing, address, pointer, piece))
+                    if (!TryRunSparsePiece(backing, address, pointer, piece, mayMiss))
                         return false;
                 }
 
@@ -181,17 +183,20 @@ public static partial class KernelMemoryCompatExports
             var target = (nint)pointer;
             return Parallel.For(0, pieces.Count, SparseReadOptions, (index, state) =>
             {
-                if (!TryRunSparsePiece(backing, address, (byte*)target, pieces[index]))
+                if (!TryRunSparsePiece(backing, address, (byte*)target, pieces[index], mayMiss))
                     state.Stop();
             }).IsCompleted;
         }
     }
 
-    private static unsafe bool TryRunSparsePiece(IGuestBackedSpace backing, ulong address, byte* destination, SparseReadPiece piece)
+    private static unsafe bool TryRunSparsePiece(IGuestBackedSpace backing, ulong address, byte* destination, SparseReadPiece piece, bool mayMiss)
     {
         var target = new Span<byte>(destination + piece.Offset, piece.Length);
         if (piece.Backed)
+        {
+            using var released = mayMiss ? GuestReadContext.EnterReleased() : default;
             return backing.TryReadBacking(address + (ulong)piece.Offset, target);
+        }
 
         target.Clear();
         return true;
