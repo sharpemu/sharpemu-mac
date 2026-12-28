@@ -268,6 +268,10 @@ public static class LiveSwitches
     // Under memory pressure a full collection runs in the background earlier than the runtime's own (ManagedHeapRelief.WantsSweep).
     public static readonly LiveSwitch HeapSweep = Add(Flag("SHARPEMU_HEAP_SWEEP"));
 
+    // Under memory pressure the managed heap is compacted while a frame stands still for long, once it is well above what is
+    // live (ManagedHeapRelief.LongStall). Read at each look at the pressure.
+    public static readonly LiveSwitch HeapReliefStalls = Add(Flag("SHARPEMU_HEAP_RELIEF_STALLS"));
+
     // A materialization no cache keeps takes its specialization from an earlier one of the same descriptor words
     // (ResourceMaterializer.MaterializeUnkept). This switch and the next two are read by the resolving threads too; each
     // materialization reads its own value and leaves nothing that depends on it.
