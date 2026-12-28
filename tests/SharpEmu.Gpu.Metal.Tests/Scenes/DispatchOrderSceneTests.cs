@@ -146,6 +146,39 @@ public sealed class DispatchOrderSceneTests(ITestOutputHelper output) : SceneTes
         }
     }
 
+    // Repeats of a program run beside each other, but not where its groups wait for each other: the last batch of one and the
+    // first of the next would be more groups at a time than the GPU has cores (MetalRenderHost.WaitingGroups.cs).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RepeatsOfAProgramWhoseGroupsWaitDoNotRunBesideEachOther(bool counted)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        LiveSwitches.OverlapBuffersApart.SetNow(1);
+        LiveSwitches.OverlapSameProgram.SetNow(1);
+        var cores = rig.Host.WaitingGroupsAtOnce;
+        var groups = 2 * cores;
+        var scene = new WaitingGroupsScene(rig, groups, 1, 1);
+        var record = rig.Memory.Upload<uint>([groups, 1u, 1u, 0u], 256);
+        var (overlapped, _) = Run(rig, _ =>
+        {
+            var pm4 = new ScenePm4();
+            for (var repeat = 0; repeat < 4; repeat++)
+            {
+                scene.Setup(pm4);
+                if (counted) pm4.DispatchIndirect(record);
+                else pm4.DispatchDirect(groups, 1, 1);
+            }
+
+            return pm4;
+        });
+
+        Assert.Equal(0, overlapped);
+        Assert.InRange(scene.MostAtOnce, 1u, cores);
+        Assert.Equal(0, rig.Host.CrowdedDispatches);
+    }
+
     private const uint FirstWord = 0x11;
     private const uint SecondWord = 0x22;
 

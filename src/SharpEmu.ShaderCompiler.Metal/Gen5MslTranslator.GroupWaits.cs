@@ -14,10 +14,17 @@ namespace SharpEmu.ShaderCompiler.Metal;
 // ray tracing acceleration structure) was garbage. In a test of that scatter alone (45 partitions of 256 threads, 8 passes,
 // base M4) one sort in five went wrong, at 57 ms on average; up to 28 partitions at a time none did.
 //
-// With one group a core nothing that spins stands in the way of a group that is waited for. Threadgroup memory is what
-// limits that: a core hands out no more than it has, and a group keeps its share until it ends. So such a program takes
-// nearly all a group may have, and does not use it. The same test then sorted right 9,890 times out of 9,890, also with three
-// sorts side by side and other work on the GPU, at 0.7 ms on average.
+// With one group a core nothing that spins stands in the way of a group that is waited for. Two things see to that. The program
+// takes nearly all the threadgroup memory a group may have, and does not use it: a core hands out no more than it has, and a
+// group keeps its share until it ends. That alone leaves two groups on a core (an M4 of 10 cores ran 20 of these at once in
+// each of 2,056 sorts), and one sort in some hundreds to thousands still went wrong, always in the poll. So the host also
+// starts no more groups at a time than the GPU has cores (Gen5MslShader.GroupsWaitForEachOther,
+// MetalRenderHost.WaitingGroups.cs), and the program adds the base of its batch to the group ID. That sorted right 14,498
+// times out of 14,498, three sorts side by side among them, and 987 out of 987 beside other work on the GPU.
+//
+// A batch ends before the next one starts, so a group must not wait for one after it. The console starts groups in order and
+// a dispatch can have more than it keeps running, so a program that did would hang there too, unless it counted on its
+// dispatches being small.
 //
 // A pair lock (Templates/pair_atomic_prelude.msl) is a wait too, if only for the two stores its holder makes. In a test of 1,024
 // groups of 32 lanes that store 16 scattered pairs each, holders stood still until the lanes that wanted their locks gave up:
@@ -36,11 +43,20 @@ public static partial class Gen5MslTranslator
         /// <summary>How many groups of this program may share a core, or 0 for as many as the GPU likes. A persistent-threads
         /// kernel waits too, but for work any of its groups can do; the host launches fewer of those instead. Groups that meet
         /// at a global wave sync resource need each other running, so nothing holds any of them back.</summary>
-        private uint GroupsPerCoreLimit =>
+        private uint GroupsPerCoreLimit => _groupsPerCoreLimit ??=
             !_options.LimitWaitingGroups || _stage != Gen5MslStage.Compute || IsPersistentThreadsKernel() ? 0
             : Ir.Gen5ReadOrderAnalysis.WaitsForAnotherGroup(_request.Program.Instructions) ? 1
             : _takesPairLocks && !_usesGlobalWaveSync ? PairLockGroupsPerCore
             : 0;
+
+        private uint? _groupsPerCoreLimit;
+
+        /// <summary>See <see cref="Gen5MslShader.GroupsWaitForEachOther"/>. Groups that also meet at a global wave sync resource
+        /// all have to be running.</summary>
+        private bool GroupsWaitForEachOther => GroupsPerCoreLimit == 1 && !_usesGlobalWaveSync;
+
+        /// <summary>The host runs the dispatch in parts, and binds the ID of each part's first group.</summary>
+        private bool TakesGroupBase => SpillsLds || GroupsWaitForEachOther;
 
         /// <summary>Takes the threadgroup memory the program's own arrays leave of a group's share. One write and one read back of it, which the
         /// compiler may not drop, keep the array in the pipeline.</summary>

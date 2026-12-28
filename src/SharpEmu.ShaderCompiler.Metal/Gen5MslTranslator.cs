@@ -1076,6 +1076,7 @@ public static partial class Gen5MslTranslator
                     CannotDiscard = _stage == Gen5MslStage.Pixel && _usesPixelValidMask && !_validMaskFromExec,
                     ColorOutputMask = _stage == Gen5MslStage.Pixel ? ColorOutputLocations(_pixelOutputBindings) : 0,
                     PersistentThreads = IsPersistentThreadsKernel(),
+                    GroupsWaitForEachOther = GroupsWaitForEachOther,
                     Tessellation = _request.Tessellation,
                     FlattenedTableMinimumWords = _flattenedTableMinimumWords,
                 };
@@ -1383,9 +1384,9 @@ public static partial class Gen5MslTranslator
                 source.AppendLine(PadsPartialWave
                     ? "    uint3 sharpemu_padded_id [[thread_position_in_threadgroup]],"
                     : "    uint3 sharpemu_local_id [[thread_position_in_threadgroup]],");
-                if (SpillsLds)
+                if (TakesGroupBase)
                 {
-                    EmitSpilledLdsParameters(source);
+                    EmitGroupBaseParameters(source);
                 }
                 else
                 {
@@ -1444,7 +1445,7 @@ public static partial class Gen5MslTranslator
 
             CloseParameterList(source);
             source.AppendLine("{");
-            if (SpillsLds)
+            if (_stage == Gen5MslStage.Compute && TakesGroupBase)
             {
                 source.AppendLine("    const uint3 sharpemu_group_id = sharpemu_chunk_group + uint3(sharpemu_group_base);");
             }

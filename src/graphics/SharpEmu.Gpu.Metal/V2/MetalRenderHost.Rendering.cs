@@ -2423,6 +2423,7 @@ internal sealed partial class MetalRenderHost
             MetalImageCache.TraceTransferLine($"dispatch cs={entry.VertexHash:X16} groups={groupsX}x{groupsY}x{groupsZ}");
         }
 
+        KeepWaitingGroupsApart(entry);
         var recorded = BindSpillChunk(encoder, entry, groupsX, groupsY, groupsZ, groupBase);
         NoteDispatchInputGroups(entry.VertexHash, groupsX, groupsY, groupsZ);
         if (entry.PersistentThreads && PersistentThreadGroups != 0 && groupsY <= 1 && groupsZ <= 1 &&
@@ -2444,11 +2445,20 @@ internal sealed partial class MetalRenderHost
         // Resolved with constants read ahead of the writes over them, or behind one that was: its counts are zeroed on the GPU
         // if they were not final (MetalRenderHost.ConstantReads.cs).
         var checkedGroups = CheckDispatch(encoder, Math.Max(groupsX, 1), Math.Max(groupsY, 1), Math.Max(groupsZ, 1));
+        var batches = SplitCheckedGroups(encoder, entry, in checkedGroups, groupsX, groupsY, groupsZ, groupBase);
         EnsureComputePipelineState(encoder, entry);
         ApplyStageBindings(graphics: false);
         ApplyHullLaunch(encoder);
         OrderGuestDispatch(encoder);
-        if (checkedGroups.IsValid)
+        if (batches.Count != 0)
+        {
+            SendWaitingBatches(encoder, entry, in batches);
+        }
+        else if (entry.GroupsWaitForEachOther)
+        {
+            SendWaitingGroups(encoder, entry, groupsX, groupsY, groupsZ, groupBase);
+        }
+        else if (checkedGroups.IsValid)
         {
             MetalV2Native.SendDispatchIndirect(
                 encoder, SelDispatchIndirect, checkedGroups.Buffer, (nuint)checkedGroups.Offset, entry.ThreadsPerThreadgroup);
@@ -2613,17 +2623,14 @@ internal sealed partial class MetalRenderHost
         }
 
         RefuseSpilledIndirectDispatch(entry);
+        KeepWaitingGroupsApart(entry);
         var groups = EncodeDispatchGuard(encoder, in range, argumentsAddress, _indirectDispatchAxes);
         CheckGuardedDispatch(encoder, in groups);
+        var batches = SplitCountedGroups(encoder, entry, in groups);
         EnsureComputePipelineState(encoder, entry);
         ApplyStageBindings(graphics: false);
         OrderGuestDispatch(encoder);
-        MetalV2Native.SendDispatchIndirect(
-            encoder,
-            SelDispatchIndirect,
-            groups.Buffer,
-            (nuint)groups.Offset,
-            entry.ThreadsPerThreadgroup);
+        SendCountedDispatch(encoder, entry, in groups, in batches);
         if (PassProfileEnabled)
         {
             PassProfileNoteIndirectGroups(encoder, groups.Buffer, groups.Offset);

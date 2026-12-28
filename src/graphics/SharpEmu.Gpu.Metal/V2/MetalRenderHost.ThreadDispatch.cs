@@ -126,6 +126,7 @@ internal sealed partial class MetalRenderHost
         }
 
         RefuseSpilledIndirectDispatch(entry);
+        KeepWaitingGroupsApart(entry);
         ReportRefusedGroups();
         var limits = _threadLimitsTarget;
         _threadLimitsTarget = default;
@@ -182,14 +183,10 @@ internal sealed partial class MetalRenderHost
         }
 
         CheckGuardedDispatch(encoder, in groups);
+        var batches = SplitCountedGroups(encoder, entry, in groups);
         EnsureComputePipelineState(encoder, entry);
         ApplyStageBindings(graphics: false);
-        MetalV2Native.SendDispatchIndirect(
-            encoder,
-            SelDispatchIndirect,
-            groups.Buffer,
-            (nuint)groups.Offset,
-            entry.ThreadsPerThreadgroup);
+        SendCountedDispatch(encoder, entry, in groups, in batches);
         if (PassProfileEnabled)
         {
             PassProfileNoteIndirectGroups(encoder, groups.Buffer, groups.Offset);
@@ -224,10 +221,11 @@ internal sealed partial class MetalRenderHost
     {
         var groups = EncodeDispatchGuard(encoder, in record, argumentsAddress, axisOrder, threads);
         CheckGuardedDispatch(encoder, in groups);
+        var batches = SplitCountedGroups(encoder, entry, in groups);
         EnsureComputePipelineState(encoder, entry);
         ApplyStageBindings(graphics: false);
         OrderGuestDispatch(encoder);
-        MetalV2Native.SendDispatchIndirect(encoder, SelDispatchIndirect, groups.Buffer, (nuint)groups.Offset, entry.ThreadsPerThreadgroup);
+        SendCountedDispatch(encoder, entry, in groups, in batches);
         if (PassProfileEnabled)
         {
             PassProfileNoteIndirectGroups(encoder, groups.Buffer, groups.Offset);

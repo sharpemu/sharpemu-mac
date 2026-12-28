@@ -22,7 +22,7 @@ public static class Gen5MslShaderPayload
 {
     /// <summary>The layout version; part of the translation cache's stamp.</summary>
     /// <remarks>Version 2: argument layouts may hold the linked-call field kinds (call records, call marks, call faults).</remarks>
-    public const int FormatVersion = 3;
+    public const int FormatVersion = 4;
 
     // "MSLC", little-endian.
     private const uint Magic = 0x434C534D;
@@ -75,6 +75,7 @@ public static class Gen5MslShaderPayload
             writer.Write(shader.CannotDiscard);
             writer.Write(shader.ColorOutputMask);
             writer.Write(shader.PersistentThreads);
+            writer.Write(shader.GroupsWaitForEachOther);
             WriteTessellation(writer, shader.Tessellation);
             writer.Write(shader.FlattenedTableMinimumWords);
         }
@@ -144,6 +145,7 @@ public static class Gen5MslShaderPayload
             var cannotDiscard = reader.ReadBoolean();
             var colorOutputMask = reader.ReadUInt32();
             var persistentThreads = reader.ReadBoolean();
+            var groupsWaitForEachOther = reader.ReadBoolean();
             var tessellation = ReadTessellation(reader);
             var flattenedTableMinimumWords = reader.ReadUInt32();
             if (stream.Position != stream.Length)
@@ -163,6 +165,7 @@ public static class Gen5MslShaderPayload
                 CannotDiscard = cannotDiscard,
                 ColorOutputMask = colorOutputMask,
                 PersistentThreads = persistentThreads,
+                GroupsWaitForEachOther = groupsWaitForEachOther,
                 Tessellation = tessellation,
                 FlattenedTableMinimumWords = flattenedTableMinimumWords,
             };

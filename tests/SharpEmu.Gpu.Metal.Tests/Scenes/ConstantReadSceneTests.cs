@@ -202,6 +202,28 @@ public sealed class ConstantReadSceneTests(ITestOutputHelper output) : SceneTest
         Assert.Equal(checks, Checks(rig));
     }
 
+    // A dispatch whose groups wait for each other takes its counts from the slot the check may zero, and still runs in batches.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ACheckedDispatchOfGroupsThatWaitRunsInBatchesOrNotAtAll(bool wrong)
+    {
+        using var rig = Begin(proofs: 1);
+        if (rig is null) return;
+        var scene = Make(rig);
+        var waiting = new WaitingGroupsScene(rig, 53, 3, 1);
+        ScenePm4 Wait(ScenePm4 pm4) => waiting.Setup(pm4).DispatchDirect(53, 3, 1);
+        Run(rig, scene, scene.Arena, 0, Marker, then: pm4 => Wait(pm4));
+        waiting.AssertEachGroupRan(1);
+
+        var other = new WaitingGroupsScene(rig, 53, 3, 1);
+        Run(rig, scene, wrong ? scene.Constants : scene.Arena, 0, Marker + 1,
+            then: pm4 => other.Setup(pm4).DispatchDirect(53, 3, 1));
+        Assert.Equal((wrong ? 0L : 1L, wrong ? 1L : 0L), (Checks(rig).Passed, Checks(rig).Wrong));
+        other.AssertEachGroupRan(wrong ? 0u : 1u);
+        Assert.InRange(other.MostAtOnce, 0u, rig.Host.WaitingGroupsAtOnce);
+    }
+
     // A program that writes its successor's constants every time is found by the first wait: no dispatch is ever lost.
     [Fact]
     public void AWriterFoundByAWaitIsNeverTrusted()
