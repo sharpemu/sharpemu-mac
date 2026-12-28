@@ -79,23 +79,6 @@ public sealed class GpuProcessHost : IDisposable
     public static bool IsRequested =>
         string.Equals(Environment.GetEnvironmentVariable(EnableEnvironment), "1", StringComparison.Ordinal);
 
-    /// <summary>
-    /// Makes the split the default: with <c>SHARPEMU_GPU_PROCESS</c> unset, sets it to 1 when this
-    /// process runs translated on Apple silicon and the GPU host is beside it, so an Intel Mac or a
-    /// build without the host keeps one process and <c>SHARPEMU_GPU_PROCESS=0</c> opts out. Runs first
-    /// in the emulator's Main: the backing layout, the host views and the backend read the switch.
-    /// </summary>
-    public static void ApplyDefault()
-    {
-        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable(EnableEnvironment)) || !OperatingSystem.IsMacOS() ||
-            RemoteNative.ProcessTranslated() != 1 || FindExecutable() is null)
-        {
-            return;
-        }
-
-        Environment.SetEnvironmentVariable(EnableEnvironment, "1");
-    }
-
     /// <summary>"ulock" when waits block in the kernel, "poll" for the fallback (see <c>SHARPEMU_GPU_DOORBELL</c>).</summary>
     public static string DoorbellMechanism => RemoteWait.MechanismName;
 
@@ -212,8 +195,8 @@ public sealed class GpuProcessHost : IDisposable
     /// Where the GPU host is looked for: <paramref name="explicitPath"/> or else
     /// <c>SHARPEMU_GPU_HOST_PATH</c> when given (and nowhere else then, so a typo fails instead
     /// of silently running another build); otherwise relative to this process's base directory -
-    /// <c>arm64/</c> (an app bundle, shared with the GUI host), <c>../osx-arm64/</c> (an osx-x64 build output next to the
-    /// osx-arm64 one) and <c>osx-arm64/</c> (a RID-less build output, the tests).
+    /// <c>../osx-arm64/</c> (the output for a runtime identifier) and <c>osx-arm64/</c> (a RID-less
+    /// build output, the tests).
     /// </summary>
     public static string? FindExecutable(string? explicitPath = null)
     {
@@ -228,7 +211,6 @@ public sealed class GpuProcessHost : IDisposable
         else
         {
             var baseDirectory = AppContext.BaseDirectory;
-            candidates.Add(Path.Combine(baseDirectory, "arm64", ExecutableName));
             candidates.Add(Path.Combine(baseDirectory, "..", "osx-arm64", ExecutableName));
             candidates.Add(Path.Combine(baseDirectory, "osx-arm64", ExecutableName));
         }

@@ -147,7 +147,7 @@ internal static unsafe class IdleWaitHooks
         }
     }
 
-    internal static bool TryInstall(IdleLoop loop, in Policy policy, Action<ulong, Action?>? changeGuestCode = null)
+    internal static bool TryInstall(IdleLoop loop, in Policy policy)
     {
         lock (_gate)
         {
@@ -166,10 +166,10 @@ internal static unsafe class IdleWaitHooks
             var identifier = _loops.Count;
             foreach (var (work, mark) in workCalls)
             {
-                if (!TryRedirect(work, target => EmitWorkStub(target, identifier, mark), changeGuestCode)) return false;
+                if (!TryRedirect(work, target => EmitWorkStub(target, identifier, mark))) return false;
             }
 
-            return TryRedirect(loop.WaitCalls[0], target => EmitWaitStub(target, identifier, policyAddress), changeGuestCode);
+            return TryRedirect(loop.WaitCalls[0], target => EmitWaitStub(target, identifier, policyAddress));
         }
     }
 
@@ -323,7 +323,7 @@ internal static unsafe class IdleWaitHooks
         return true;
     }
 
-    private static bool TryRedirect(ulong call, Func<ulong, byte[]> emit, Action<ulong, Action?>? changeGuestCode)
+    private static bool TryRedirect(ulong call, Func<ulong, byte[]> emit)
     {
         Span<byte> displacement = stackalloc byte[sizeof(int)];
         if (!DirectExecutionBackend.TryReadGuestBytes(call + 1, displacement))
@@ -344,7 +344,7 @@ internal static unsafe class IdleWaitHooks
 
         var stub = address + CacheLineBytes;
         _targets[stub] = target;
-        return DirectExecutionBackend.TryRedirectCall(call, target, stub, stub - (ulong)landing.Length, changeGuestCode);
+        return DirectExecutionBackend.TryRedirectCall(call, target, stub, stub - (ulong)landing.Length);
     }
 
     /// <summary>What a call does before it jumps: its return address on the stack, every register and flag as it was.</summary>

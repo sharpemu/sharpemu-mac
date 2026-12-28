@@ -5,17 +5,8 @@ using SharpEmu.HLE.Host;
 
 namespace SharpEmu.Host.MacOS;
 
+/// <remarks>Only emitted x86-64 code calls these functions, and the CPU here cannot run any.</remarks>
 internal sealed class MacHostSymbolResolver : IHostSymbolResolver
 {
-    public nint GetAddress(HostRuntimeFunction function) => function switch
-    {
-        HostRuntimeFunction.TlsGetValue => MacHostStubs.TlsGetValueStubAddress,
-        HostRuntimeFunction.QueryPerformanceCounter => MacHostStubs.QueryPerformanceCounterStubAddress,
-        HostRuntimeFunction.SwitchToThread => MacHostStubs.SwitchToThreadStubAddress,
-        HostRuntimeFunction.Sleep => MacHostStubs.SleepStubAddress,
-        HostRuntimeFunction.WaitForSingleObject => MacHostStubs.WaitForSingleObjectStubAddress,
-        HostRuntimeFunction.SetEvent => MacHostStubs.SetEventStubAddress,
-        HostRuntimeFunction.ExitThread => MacHostStubs.ExitThreadStubAddress,
-        _ => throw new ArgumentOutOfRangeException(nameof(function), function, null),
-    };
+    public nint GetAddress(HostRuntimeFunction function) => 0;
 }

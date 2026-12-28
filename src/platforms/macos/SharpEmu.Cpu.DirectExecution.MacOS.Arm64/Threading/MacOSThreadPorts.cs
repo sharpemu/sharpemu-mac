@@ -3,11 +3,7 @@
 
 using System.Runtime.InteropServices;
 
-#if SHARPEMU_CPU_MACOS_ARM64
 namespace SharpEmu.Cpu.DirectExecution.MacOS.Arm64;
-#else
-namespace SharpEmu.Cpu.DirectExecution.MacOS.X64;
-#endif
 
 /// <summary>
 /// The Mach ports of this process's threads, found by the id guest threads record: the low half of what

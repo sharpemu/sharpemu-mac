@@ -10,16 +10,16 @@ namespace SharpEmu.Core.Memory;
 /// <summary>
 /// Exact byte-range equality for guest-memory compares (<see cref="PhysicalVirtualMemory.TryCompare(ulong, ReadOnlySpan{byte}, out bool)"/>).
 /// <see cref="MemoryExtensions.SequenceEqual{T}(ReadOnlySpan{T}, ReadOnlySpan{T})"/> tests a mask after every vector;
-/// under Rosetta 2 that per-vector test (pmovmskb and a branch) translates poorly, so large compares XOR 64-byte runs,
+/// on Apple silicon that per-vector test is what costs, so large compares XOR 64-byte runs,
 /// OR the differences into one accumulator and test it once per block. A block ends after
 /// <see cref="FirstBlockBytes"/> and then every <see cref="BlockBytes"/>, so a difference near the start still exits
-/// early. Only Vector128 is used: Vector256 is not hardware accelerated in the x64 process under Rosetta.
+/// early. Only Vector128 is used: Vector256 is not hardware accelerated on arm64.
 /// </summary>
 internal static class GuestBytesCompare
 {
     /// <summary>
-    /// Below this length the compare is SequenceEqual: the accumulating loop needs one whole 64-byte run (x64 under
-    /// Rosetta, 2026-12-21: 64 B equal 1.13x, 128 B 1.5-1.8x, 4 KiB ~4x, 1-3 MiB 2.1-2.4x faster than SequenceEqual).
+    /// Below this length the compare is SequenceEqual: the accumulating loop needs one whole 64-byte run (measured
+    /// in the retired x64 build, 2026-12-21: 64 B equal 1.13x, 128 B 1.5-1.8x, 4 KiB ~4x, 1-3 MiB 2.1-2.4x faster than SequenceEqual).
     /// </summary>
     internal const int SequenceEqualBelow = 64;
 

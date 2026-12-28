@@ -20,8 +20,8 @@ namespace SharpEmu.Libs.Acm;
 /// N tail samples carried to the next block.
 /// </summary>
 /// <remarks>
-/// The kernels are vectorised for the widths the host accelerates. The x64 process runs under Rosetta 2 without AVX
-/// (Vector256 is not accelerated there, nor on arm64), so Vector128 is the width that matters. Every vector path
+/// The kernels are vectorised for the widths the host accelerates. Vector256 is not accelerated
+/// on arm64, so Vector128 is the width that matters on macOS. Every vector path
 /// performs the scalar path's operations in the scalar path's order, one lane per element, so all paths give the same
 /// bits for finite data; <see cref="AcmConvReverbReference"/> holds the scalar originals the tests compare against.
 /// </remarks>

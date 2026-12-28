@@ -9,8 +9,8 @@ using SharpEmu.Libs.Kernel;
 namespace SharpEmu.Core.Cpu;
 
 /// <summary>
-/// Answers the instructions that ask the CPU about itself, for translated guest code. Under Rosetta the guest gets
-/// Rosetta's answers; here it gets those of the console's Zen 2.
+/// Answers the instructions that ask the CPU about itself, for translated guest code: it gets
+/// the answers of the console's Zen 2.
 /// </summary>
 internal static unsafe class ConsoleCpu
 {

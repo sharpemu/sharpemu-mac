@@ -64,11 +64,6 @@ internal static unsafe partial class MacSharedRegion
 
     private static ulong Prepare()
     {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
-        {
-            return 0;
-        }
-
         nuint length = 0;
         var libraries = _dyld_get_shared_cache_range(ref length);
         if (libraries == 0 || libraries + length >= End)

@@ -91,7 +91,7 @@ public sealed unsafe partial class DirectExecutionBackend
 
 	/// <summary>
 	/// The offset of the instruction behind the stub's only call, or 0 when it has none: the return address that tells its
-	/// request from a guest call. Read from the code as it is installed, which AsInstalled may have moved.
+	/// request from a guest call. Read from the code as it is installed.
 	/// </summary>
 	internal static int CallReturnOffset(IReadOnlyList<byte> code)
 	{

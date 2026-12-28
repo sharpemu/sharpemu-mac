@@ -16,10 +16,8 @@ public static class MacOSHost
     /// Creates the macOS host platform.
     /// </summary>
     /// <exception cref="PlatformNotSupportedException">
-    /// The current process cannot execute the guest. An x64 build runs guest
-    /// code directly, also under Rosetta 2, where a process reports
-    /// <see cref="Architecture.X64"/>. A native arm64 build translates it and
-    /// has the larger pages of such a process (<see cref="HostPage"/>).
+    /// The current process cannot execute the guest: guest code is translated to
+    /// arm64 code, and <see cref="HostPage"/> is the page size of such a process.
     /// </exception>
     /// <param name="audio">
     /// The audio output to use. Null uses this package's native CoreAudio
@@ -28,24 +26,15 @@ public static class MacOSHost
     /// </param>
     public static IHostPlatform Create(IHostAudioOutput? audio = null)
     {
-#if SHARPEMU_NATIVE_ARM64
         if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
         {
-            throw new PlatformNotSupportedException("This build of SharpEmu runs only as a native arm64 macOS process.");
+            throw new PlatformNotSupportedException("SharpEmu for macOS runs only as a native arm64 process.");
         }
-#else
-        if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
-        {
-            throw new PlatformNotSupportedException(
-                "SharpEmu native guest execution requires an x86-64 macOS process. " +
-                "On Apple Silicon, use the osx-x64 build under Rosetta 2.");
-        }
-#endif
 
         return new MacOSHostPlatform(audio ?? new MacCoreAudioOutput());
     }
 
-    /// <summary>Creates plain host memory without requiring an x64 guest process.</summary>
+    /// <summary>Creates plain host memory without requiring a process that can run guest code.</summary>
     public static IHostMemoryRaw CreateMemory()
     {
         PrepareGuestAddresses();
@@ -64,11 +53,10 @@ public static class MacOSHost
     }
 
     /// <summary>
-    /// Makes room at the guest's own addresses in a native arm64 process that will run guest code. Best before anything
+    /// Makes room at the guest's own addresses in a process that will run guest code. Best before anything
     /// allocates much: until then such a process has 2 GiB below the range macOS blocks, and what does not fit there
     /// lands right above that range, where a title may ask for memory.
     /// </summary>
-    [System.Diagnostics.Conditional("SHARPEMU_NATIVE_ARM64")]
     public static void PrepareGuestAddresses() => MacSharedRegion.PrepareLowAddresses();
 
     /// <summary>

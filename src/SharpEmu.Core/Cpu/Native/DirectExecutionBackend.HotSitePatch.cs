@@ -154,9 +154,7 @@ public sealed partial class DirectExecutionBackend
             jump.AsSpan().Fill(0x90);
             jump[0] = 0xE9;
             System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(jump.AsSpan(1), (int)displacement);
-            var written = false;
-            ChangeGuestCode(rip, () => written = TryWriteSite(rip, jump));
-            if (!written)
+            if (!TryWriteSite(rip, jump))
             {
                 // The map keeps redirecting whatever state the bytes were left in.
                 return true;

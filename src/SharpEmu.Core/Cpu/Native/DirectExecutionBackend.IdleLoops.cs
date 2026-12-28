@@ -54,7 +54,7 @@ public sealed unsafe partial class DirectExecutionBackend
             return;
         }
 
-        _idleThreadMonitor = new IdleThreadMonitor(SnapshotRunningGuestThreads, SnapshotGuestCodeRanges, threadPointerSlot, ChangeGuestCode);
+        _idleThreadMonitor = new IdleThreadMonitor(SnapshotRunningGuestThreads, SnapshotGuestCodeRanges, threadPointerSlot);
         _idleThreadMonitor.Start();
     }
 
@@ -188,7 +188,7 @@ public sealed unsafe partial class DirectExecutionBackend
     /// displacement changed in place could be run half old and half new. The bytes go in as TryWriteSite orders them, and a
     /// thread that faults on the call in between goes on at <paramref name="landing"/>, which does what the new call does.
     /// </summary>
-    internal static bool TryRedirectCall(ulong call, ulong target, ulong newTarget, ulong landing, Action<ulong, Action?>? changeGuestCode)
+    internal static bool TryRedirectCall(ulong call, ulong target, ulong newTarget, ulong landing)
     {
         var next = call + CallInstructionBytes;
         var displacement = (long)(newTarget - next);
@@ -209,21 +209,19 @@ public sealed unsafe partial class DirectExecutionBackend
             var after = new byte[CallInstructionBytes];
             after[0] = CallOpcode;
             BinaryPrimitives.WriteInt32LittleEndian(after.AsSpan(1), (int)displacement);
-            var redirected = false;
-            if (changeGuestCode is null) Redirect();
-            else changeGuestCode(call, Redirect);
-            return redirected;
-
-            void Redirect()
+            _changedCalls[call] = landing;
+            if (TryWriteSite(call, after))
             {
-                _changedCalls[call] = landing;
-                redirected = TryWriteSite(call, after);
-                if (!redirected && *(byte*)call == InvalidOpcodeByte)
-                {
-                    Console.Error.WriteLine($"[LOADER][WARN] The call at 0x{call:X} could not be written to the end; every run of it faults.");
-                    redirected = true;
-                }
+                return true;
             }
+
+            if (*(byte*)call != InvalidOpcodeByte)
+            {
+                return false;
+            }
+
+            Console.Error.WriteLine($"[LOADER][WARN] The call at 0x{call:X} could not be written to the end; every run of it faults.");
+            return true;
         }
     }
 

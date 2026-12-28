@@ -21,9 +21,7 @@ namespace SharpEmu.Cpu.DirectExecution.Linux.X64;
 /// by W10, keeping only the Linux arm of each branch: pthread keys are 32-bit
 /// here and <c>nuint</c>-wide on Darwin, worker events are unnamed POSIX
 /// semaphores, and a TLS read is a real <c>pthread_getspecific</c> call rather
-/// than a gs-relative load. See
-/// <c>SharpEmu.Cpu.DirectExecution.MacOS.X64/Threading/MacOSExecutionStubs.cs</c>
-/// for the note on the overlap with the host package's emitter.</para>
+/// than a gs-relative load.</para>
 /// </remarks>
 internal static unsafe class LinuxExecutionStubs
 {

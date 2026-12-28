@@ -55,7 +55,7 @@ public sealed class HostChildProcessStartInfo
     /// </summary>
     public bool OwnProcessGroup { get; init; } = true;
 
-    /// <summary>macOS: start the arm64 slice of a universal binary even from a process Rosetta translates.</summary>
+    /// <summary>macOS: ask for the arm64 slice of a universal binary.</summary>
     public bool PreferArm64 { get; init; }
 }
 
@@ -63,16 +63,13 @@ public sealed class HostChildProcessStartInfo
 public sealed record HostChildProcessResult(bool Completed, int ExitCode, string Output);
 
 /// <summary>
-/// Starts child processes without <c>fork</c> on macOS, where SharpEmu runs as an x86-64 process under Rosetta.
+/// Starts child processes without <c>fork</c> on macOS.
 /// </summary>
 /// <remarks>
-/// <para>.NET 10's <see cref="Process"/> starts children with <c>fork</c> + <c>execve</c> on macOS. Under Rosetta the
-/// GC's process-wide barrier (FlushProcessWriteBuffers, <c>thread_get_state</c> on every thread) can stall for
-/// good and freeze the process (<see cref="RosettaSafeFlush"/> replaces it), and a thread suspension that overlaps
-/// a <c>fork</c> freezes it too, with or without that replacement (dotnet/runtime#89272, #133797). RosettaSafeFlush's
-/// fork guard makes every fork wait for the suspensions it makes, but the runtime suspends threads in other
-/// places as well, so the x86-64 emulator does not fork at all where it can avoid it: <c>posix_spawn</c> does not
-/// fork, and runs no atfork handlers. Other systems keep <see cref="Process"/>.</para>
+/// <para>.NET 10's <see cref="Process"/> starts children with <c>fork</c> + <c>execve</c> on macOS, and a thread
+/// suspension of the runtime that overlaps a <c>fork</c> can freeze the process (dotnet/runtime#89272, #133797). The
+/// emulator therefore does not fork where it can avoid it: <c>posix_spawn</c> does not fork, and runs no atfork
+/// handlers. Other systems keep <see cref="Process"/>.</para>
 ///
 /// <para>On macOS the child starts as Process.Start starts it: a signal this process handles is at its default, an
 /// ignored one stays ignored, and the calling thread's signal mask is kept. It gets no descriptor of this process

@@ -9,7 +9,7 @@ namespace SharpEmu.HLE.Host.Sandbox;
 /// <summary>Which process of the split a profile confines.</summary>
 public enum SeatbeltRole
 {
-    /// <summary>Process A: the guest, the HLE libraries and the audio output (x86-64 under Rosetta).</summary>
+    /// <summary>Process A: the guest, the HLE libraries and the audio output.</summary>
     Guest,
 
     /// <summary>Process B: the Metal backend, the window and the pads (native arm64).</summary>

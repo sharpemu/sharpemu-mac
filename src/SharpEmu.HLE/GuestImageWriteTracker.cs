@@ -42,7 +42,7 @@ public static unsafe partial class GuestImageWriteTracker
 
     private const int ProtRead = 0x1;
     private const int ProtWrite = 0x2;
-#if SHARPEMU_NATIVE_ARM64
+#if SHARPEMU_TARGET_MACOS
     // Guest code is translated, not run in place, and macOS refuses to make such a page executable.
     private const int ProtExec = 0;
 #else

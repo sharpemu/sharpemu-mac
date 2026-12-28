@@ -208,7 +208,7 @@ public static class SeatbeltSandbox
         HostChildProcess process;
         try
         {
-            // posix_spawn, as every start in the x86-64 emulator: a fork under Rosetta makes a GC stall likelier.
+            // posix_spawn, as every start in the emulator.
             process = HostChildProcess.Start(new HostChildProcessStartInfo("/usr/bin/true"));
         }
         catch (Win32Exception exception)

@@ -8,12 +8,12 @@ namespace SharpEmu.HLE.Host;
 /// watched in these pages.
 /// </summary>
 /// <remarks>
-/// A constant, because page masks are sized by it. An arm64 macOS process has pages of 16 KiB, every x86-64 process
-/// pages of 4 KiB. The console's own pages are 16 KiB, so neither splits a guest mapping.
+/// A constant, because page masks are sized by it. The macOS build is an arm64 process with pages of 16 KiB, the
+/// Windows and Linux builds are x86-64 processes with pages of 4 KiB. The console's own pages are 16 KiB, so neither splits a guest mapping.
 /// </remarks>
 public static class HostPage
 {
-#if SHARPEMU_NATIVE_ARM64
+#if SHARPEMU_TARGET_MACOS
     public const int Shift = 14;
 #else
     public const int Shift = 12;

@@ -1785,7 +1785,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 				LastError = "Failed to create import trampoline for NID " + text2;
 				return false;
 			}
-			// The fork's fast-path stubs (Darwin TLS block, Rosetta-tuned copies, host clocks) answer first;
+			// The fork's fast-path stubs (thread identity and TLS, memory copies) answer first;
 			// upstream's guest stubs take the imports they do not cover.
 			if (TryCreateGuestFastPathStub(text2, num5, out var fastPathStub))
 			{
@@ -1951,7 +1951,7 @@ public sealed unsafe partial class DirectExecutionBackend :
 			return false;
 		}
 
-		byte[] code = [.. AsInstalled(intrinsic.ToArray())];
+		byte[] code = intrinsic.ToArray();
 		var intrinsicAllocationSize = (nuint)Math.Max(code.Length, 128);
 		void* memory = VirtualAlloc(null, intrinsicAllocationSize, 12288u, 64u);
 		if (memory == null)
@@ -3701,8 +3701,6 @@ public sealed unsafe partial class DirectExecutionBackend :
 				}
 			}
 
-			if (_windowSites.Count != 0)
-				TranslateSteppedAccesses();
 			return counts;
 		}
 	}
@@ -3735,7 +3733,6 @@ public sealed unsafe partial class DirectExecutionBackend :
 				if (instruction.Code != Code.INVALID)
 				{
 					counts += PatchDecodedTlsInstruction(in instruction);
-					NoteSteppedAccess(in instruction);
 				}
 			}
 		}

@@ -64,9 +64,6 @@ public static partial class KernelRuntimeCompatExports
     private static readonly object _stateGate = new();
     private static readonly long _processStartCounter = Stopwatch.GetTimestamp();
 
-    /// <summary>The Stopwatch reading the process-relative clocks count from (native clock stubs subtract it).</summary>
-    public static long ProcessStartCounter => _processStartCounter;
-
     // The monotonic clocks' origin, under the name the shared fast-path stubs and wait deadlines use.
     internal static long MonotonicClockOrigin => _processStartCounter;
     private static readonly RdtscDelegate? _rdtscReader = CreateRdtscReader();
@@ -815,12 +812,6 @@ public static partial class KernelRuntimeCompatExports
     /// pacing on sceKernelReadTsc against this counter saw the two clocks disagree.
     /// </summary>
     internal static ulong ProcessTimeCounterFrequency => TscFrequency;
-
-    /// <summary>
-    /// True when the host Stopwatch ticks in nanoseconds, so the native sceKernelGetProcessTime stub
-    /// can derive microseconds from the raw host counter as <see cref="ReadProcessTimeMicroseconds"/> does.
-    /// </summary>
-    public static bool HostCounterMatchesProcessTimeFrequency => _stopwatchTicksAreNanoseconds;
 
     [SysAbiExport(
         Nid = "BNowx2l588E",

@@ -35,12 +35,11 @@ public sealed unsafe partial class DirectExecutionBackend
 			return false;
 		}
 
-		if (TryEmitGuestStub(nid, fallbackTrampoline, out var copyReturn) is not { } emitted)
+		if (TryEmitGuestStub(nid, fallbackTrampoline, out var copyReturn) is not { } code)
 		{
 			return false;
 		}
 
-		var code = AsInstalled(emitted);
 		if (code.Count > GuestStubAllocationSize)
 		{
 			ReportOversizedStub(nid, code.Count, GuestStubAllocationSize);
@@ -117,7 +116,6 @@ public sealed unsafe partial class DirectExecutionBackend
 	// Off on macOS, whose own stubs answer first and test GuestCopyWatchMap (WithCopyWatchTest). The prefix asks
 	// ReadOnlyPageMap, which stays empty under the GPU process, and the copy it asks for (TryWriteProtected) writes the
 	// backing alias without the ordinary-write admission and the single-copy restore a macOS backing needs.
-	// The prefix also gives the offset of the instruction after its own call, which AsInstalled moves where it rewrites a stub.
 	internal static bool CopyReleasePrefixSupported =>
 		PlatformHas(DirectExecutionCapabilities.GuestCopyReleasePrefix) && !GuestAddressWindow.Enabled;
 
@@ -132,10 +130,6 @@ public sealed unsafe partial class DirectExecutionBackend
 		Console.Error.WriteLine(
 			$"[LOADER][ERROR] The native stub of import {nid} takes {size} bytes and has room for {room}: it is left out, and every call goes through the emulator.");
 	}
-
-	// Where guest addresses can be ones the host blocks, a stub's accesses are rewritten like the guest's own.
-	private static IReadOnlyList<byte> AsInstalled(IReadOnlyList<byte> code) =>
-		GuestAddressWindow.Enabled ? EmittedStubLayout.WithRoomForJumps(code) : code;
 
 	internal static List<byte> AssembleGuestStub(Assembler assembler)
 	{

@@ -10,13 +10,7 @@ using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.GuestMemory;
 using static Iced.Intel.AssemblerRegisters;
 
-#if SHARPEMU_CPU_MACOS_X64
-namespace SharpEmu.Cpu.DirectExecution.MacOS.X64;
-#elif SHARPEMU_CPU_LINUX_X64
 namespace SharpEmu.Cpu.DirectExecution.Linux.X64;
-#else
-#error A POSIX fault bridge must be compiled by exactly one OS execution package.
-#endif
 
 /// <summary>
 /// POSIX bridge from a <c>sigaction</c> fault handler to the shared Win64
@@ -32,15 +26,13 @@ namespace SharpEmu.Cpu.DirectExecution.Linux.X64;
 /// the previously installed handler so the .NET runtime keeps turning its own
 /// faults into managed exceptions.
 ///
-/// <para>Linked by source into SharpEmu.Cpu.DirectExecution.MacOS.X64 and
-/// SharpEmu.Cpu.DirectExecution.Linux.X64 — there is no shared POSIX execution
-/// assembly, for the same reason there is no Host.Posix one. Everything that
-/// differs between Darwin and Linux (signal numbers, <c>struct sigaction</c>
+/// <para>Linked by source into SharpEmu.Cpu.DirectExecution.Linux.X64. Everything
+/// that belongs to one system (signal numbers, <c>struct sigaction</c>
 /// and <c>siginfo_t</c> layout, <c>ucontext</c>/<c>mcontext</c> layout, the
 /// general-register order, where the vector registers and the page-fault error
-/// code live, and the <c>sigaction</c> declaration itself) lives in each
+/// code live, and the <c>sigaction</c> declaration itself) lives in the
 /// package's own <see cref="PosixSignalLayout"/>, so this file contains no OS
-/// check and each package compiles it against constants, not branches.</para>
+/// check.</para>
 ///
 /// <para>The shared recovery entries are raw function pointers published before
 /// interception starts. The bridge creates no delegates or interface dispatch
