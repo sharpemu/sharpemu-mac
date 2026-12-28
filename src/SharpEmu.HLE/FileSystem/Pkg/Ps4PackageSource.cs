@@ -60,9 +60,6 @@ public sealed class Ps4PackageSource : TreeApp0Source
         Walk(pfs, pfs.GetUserRoot(), [], new HashSet<int>(), 0);
     }
 
-    // Keeps the package bytes read from now on in the cache, and takes them from there. Before other threads read.
-    internal void UseCache(PackageBlockCache cache) => _package.UseCache(cache, Path);
-
     // True for a readable .pkg file with the PS4 ("\x7FCNT") magic.
     public static bool IsPackagePath(string? path)
     {
@@ -84,17 +81,17 @@ public sealed class Ps4PackageSource : TreeApp0Source
     }
 
     // Opens a PS4 base game package for mounting. PS5 packages, patches and DLC are refused.
-    public static Ps4PackageSource Open(string path) => Open(path, DefaultCacheBytes);
+    public static Ps4PackageSource Open(string path, PackageBlockCache? cache = null) => Open(path, DefaultCacheBytes, cache: cache);
 
     // Opens a PS4 DLC package for mounting as add-on content. Base games and patches are refused.
-    public static Ps4PackageSource OpenAddon(string path) => Open(path, DefaultCacheBytes, addon: true);
+    public static Ps4PackageSource OpenAddon(string path, PackageBlockCache? cache = null) => Open(path, DefaultCacheBytes, addon: true, cache: cache);
 
     // Opens a PS4 patch package (category gp) to lay over its base game. Games and DLC are refused.
-    public static Ps4PackageSource OpenPatch(string path) => Open(path, DefaultCacheBytes, patch: true);
+    public static Ps4PackageSource OpenPatch(string path, PackageBlockCache? cache = null) => Open(path, DefaultCacheBytes, patch: true, cache: cache);
 
-    internal static Ps4PackageSource Open(string path, long cacheBytes, bool addon = false, bool patch = false)
+    internal static Ps4PackageSource Open(string path, long cacheBytes, bool addon = false, bool patch = false, PackageBlockCache? cache = null)
     {
-        var package = GamePackage.Open(path);
+        var package = GamePackage.Open(PackageSource.Open(path, cache));
         if (package is not PkgPackage ps4)
         {
             package.Dispose();
@@ -205,7 +202,22 @@ public sealed class Ps4PackageSource : TreeApp0Source
         }
 
         var data = new byte[PfscImage.BlockSize];
-        _readers.Value!.Pfsc.ReadBlock(index, data);
+        var pfsc = _readers.Value!.Pfsc;
+        try
+        {
+            pfsc.ReadBlock(index, data);
+        }
+        catch (InvalidDataException) when (_package.HasCache)
+        {
+            // As for PS5 blocks: the cache may hold bytes of a damaged copy, so the package itself decides.
+            using (PackageSource.Reread())
+            {
+                pfsc.ReadBlock(index, data);
+            }
+
+            Console.Error.WriteLine($"[PKG][CACHE][WARN] Block {index} did not decode, and did when read from the package again: what the cache held of it is replaced.");
+        }
+
         lock (_cacheGate)
         {
             if (!_cache.ContainsKey(index))

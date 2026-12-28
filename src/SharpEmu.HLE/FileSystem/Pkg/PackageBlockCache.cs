@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Globalization;
+using Microsoft.Win32.SafeHandles;
 using SharpEmu.Logging;
 
 namespace SharpEmu.HLE.FileSystem.Pkg;
@@ -21,15 +22,17 @@ public sealed class PackageBlockCache
 
     private readonly PackageBlockStore.Options _options;
     private readonly Func<string, string?> _volumeOf;
+    private readonly Func<SafeFileHandle, long> _changeTimeOf;
     private readonly object _gate = new();
     private PackageBlockStore? _store;
     private int _users;
     private bool _refused;
 
-    internal PackageBlockCache(PackageBlockStore.Options options, Func<string, string?>? volumeOf = null)
+    internal PackageBlockCache(PackageBlockStore.Options options, Func<string, string?>? volumeOf = null, Func<SafeFileHandle, long>? changeTimeOf = null)
     {
         _options = options;
         _volumeOf = volumeOf ?? HostVolumes.Of;
+        _changeTimeOf = changeTimeOf ?? HostVolumes.ChangeTime;
     }
 
     // The cache SHARPEMU_PACKAGE_CACHE_GB asks for; null when it does not.
@@ -101,7 +104,7 @@ public sealed class PackageBlockCache
             UInt128 identity;
             try
             {
-                identity = source.Identity();
+                identity = source.Identity(_changeTimeOf);
             }
             catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException)
             {
@@ -144,6 +147,9 @@ internal sealed class PackageBlocks(PackageBlockCache cache, PackageBlockStore s
 
     // Keeps bytes just read from the package, unless the cache is busy.
     public void Store(long offset, ReadOnlySpan<byte> bytes) => store.Store(package, offset, bytes);
+
+    // Forgets the bytes, which turned out to be wrong, for this session and the later ones.
+    public void Drop(long offset, int length) => store.Drop(package, offset, length);
 
     public void Dispose()
     {

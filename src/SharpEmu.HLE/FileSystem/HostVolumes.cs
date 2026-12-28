@@ -3,10 +3,11 @@
 
 using System.Globalization;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace SharpEmu.HLE.FileSystem;
 
-// Which volume a path is on, and how much room is left there.
+// Which volume a path is on, how much room is left there, and when a file last changed.
 internal static unsafe class HostVolumes
 {
     // A name two paths share exactly when they are on the same volume; that of the nearest existing parent when the path does
@@ -51,6 +52,24 @@ internal static unsafe class HostVolumes
         }
     }
 
+    // When the file, or anything the volume knows about it, last changed, in nanoseconds: nobody can set it back, unlike the write
+    // time. 0 where the host has no such time.
+    public static long ChangeTime(SafeFileHandle file)
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return 0;
+        }
+
+        // st_ctimespec, after 32 bytes of numbers and the times of the last access and write.
+        const int At = 64;
+        var status = stackalloc byte[256];
+        var result = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? fstat(file, status) : fstat_inode64(file, status);
+        return result == 0
+            ? unchecked(*(long*)(status + At) * 1_000_000_000 + *(long*)(status + At + sizeof(long)))
+            : throw new IOException($"The times of a file cannot be read: {Marshal.GetPInvokeErrorMessage(Marshal.GetLastPInvokeError())}.");
+    }
+
     public static long FreeBytes(string directory) => new DriveInfo(directory).AvailableFreeSpace;
 
     private static string? Existing(string path)
@@ -74,4 +93,10 @@ internal static unsafe class HostVolumes
 
     [DllImport("libc", EntryPoint = "stat$INODE64", SetLastError = true)]
     private static extern int stat_inode64([MarshalAs(UnmanagedType.LPUTF8Str)] string path, byte* status);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int fstat(SafeFileHandle file, byte* status);
+
+    [DllImport("libc", EntryPoint = "fstat$INODE64", SetLastError = true)]
+    private static extern int fstat_inode64(SafeFileHandle file, byte* status);
 }

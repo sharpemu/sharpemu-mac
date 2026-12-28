@@ -466,7 +466,5 @@ public sealed class Ps5Package : IGamePackage, IPackageContent
         }
     }
 
-    internal void UseCache(PackageBlockCache cache, string path) => _source.UseCache(cache, path);
-
     public void Dispose() => _source.Dispose();
 }

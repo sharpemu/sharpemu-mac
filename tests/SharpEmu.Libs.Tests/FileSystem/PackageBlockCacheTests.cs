@@ -3,7 +3,9 @@
 
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
 using SharpEmu.HLE.FileSystem;
 using SharpEmu.HLE.FileSystem.Pkg;
 using Xunit;
@@ -28,7 +30,7 @@ public sealed class PackageBlockCacheTests : IDisposable
 
     private string PackagePath => Path.Combine(_root, "drive", "game.pkg");
 
-    private PackageBlockCache NewCache(long cap = 64L << 20, Func<PackageBlockStore.Options, PackageBlockStore.Options>? change = null)
+    private PackageBlockCache NewCache(long cap = 64L << 20, Func<PackageBlockStore.Options, PackageBlockStore.Options>? change = null, bool changeTimes = false)
     {
         var options = new PackageBlockStore.Options
         {
@@ -39,8 +41,9 @@ public sealed class PackageBlockCacheTests : IDisposable
             FreeBytes = static _ => long.MaxValue,
             Log = _log.Enqueue,
         };
-        // The folder "drive" stands for another drive.
-        return new PackageBlockCache(change?.Invoke(options) ?? options, static path => path.Contains("drive") ? "slow" : "fast");
+        // The folder "drive" stands for another drive. Without change times a test can put other bytes under the same identity.
+        return new PackageBlockCache(
+            change?.Invoke(options) ?? options, static path => path.Contains("drive") ? "slow" : "fast", changeTimes ? null : static _ => 0);
     }
 
     private byte[] WritePackageFile(int length)
@@ -137,8 +140,7 @@ public sealed class PackageBlockCacheTests : IDisposable
             var cache = NewCache();
             // One decoded block at most, so that reads go down to the file again and again, in halves and wholes.
             using var plain = Ps5PackageSource.Open(PackagePath, 1, readAhead: 0);
-            using var cached = Ps5PackageSource.Open(PackagePath, 1, readAhead: 0);
-            cached.UseCache(cache);
+            using var cached = Ps5PackageSource.Open(PackagePath, 1, readAhead: 0, cache: cache);
             var node = plain.LookUp("data.bin");
             var random = new System.Random(session);
             for (var round = 0; round < 400; round++)
@@ -729,7 +731,7 @@ public sealed class PackageBlockCacheTests : IDisposable
             ReadAndCheck(source, file, 0, 1 << 20);
         }
 
-        const string Numbers = " hits=1 misses=1 hit_mb=1.0 stored_mb=1.0 dropped_writes=0 evicted_mb=0.0 bad_checksums=0 size_mb=1";
+        const string Numbers = " hits=1 misses=1 hit_mb=1.0 stored_mb=1.0 dropped_writes=0 evicted_mb=0.0 bad_checksums=0 wrong=0 size_mb=1";
         Assert.Equal("[PKG][CACHE] total" + Numbers, _log.Last());
         Assert.All(_log.Skip(1), static line => Assert.Matches(new Regex(@"^\[PKG\]\[CACHE\]( total)? hits=\d+ misses=\d+ hit_mb="), line));
     }
@@ -757,6 +759,215 @@ public sealed class PackageBlockCacheTests : IDisposable
             cache.OpenStore!.Flush();
             Assert.Equal(session == 0, cache.OpenStore.Totals.StoredBytes > 0);
             Assert.Equal(session == 0, cache.OpenStore.Totals.Misses > 0);
+        }
+    }
+
+    // A damaged copy of a package leaves its bytes in the cache, tables included. The good copy that takes its place, with the
+    // write time of the first as cp -p and Finder leave it, has a later change time and starts anew.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AGoodCopyInPlaceOfADamagedOneIsReadRight(bool ps4)
+    {
+        var good = ps4 ? PkgZarConverterTests.BuildPs4() : Ps5PackageBlockTests.BuildSample().Package;
+        var expected = TreeOf(good);
+        const int Ends = 64 << 10;
+        const int Steps = 12;
+        var step = (good.Length - 2 * Ends) / Steps;
+        var wrong = 0;
+        for (var i = 0; i < Steps; i++)
+        {
+            var damaged = (byte[])good.Clone();
+            damaged.AsSpan(Ends + i * step, step).Clear();
+            WriteDated(damaged);
+            wrong += TryReadTree(NewCache(changeTimes: true), expected, out _) is null ? 0 : 1;
+            WriteDated(good);
+            Assert.Null(TryReadTree(NewCache(changeTimes: true), expected, out _));
+        }
+
+        Assert.True(wrong > Steps / 2, $"{wrong} of {Steps} damaged copies were noticed");
+    }
+
+    // The same without a change time to tell them apart: what does not decode is read again from the package, at once, and the
+    // sessions after that find the right bytes. Not all damage shows that way: Kraken decodes a changed literal, and a block
+    // stored as it is decodes always. So the test looks for places where it does.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WhatTheCacheHoldsAndDoesNotDecodeIsReadAgain(bool ps4)
+    {
+        var good = ps4 ? PkgZarConverterTests.BuildPs4() : Ps5PackageBlockTests.BuildSample().Package;
+        var expected = TreeOf(good);
+        var tried = 0;
+        for (var at = 64 << 10; at < good.Length - (68 << 10) && tried < 6; at += 4096)
+        {
+            var damaged = (byte[])good.Clone();
+            damaged.AsSpan(at, 4096).Clear();
+            WriteDated(damaged);
+            if (TryReadTree(null, expected, out _) is not InvalidDataException)
+            {
+                continue;
+            }
+
+            tried++;
+            CheckHealing(good, damaged, expected);
+            Directory.Delete(CacheFolder, recursive: true);
+        }
+
+        Assert.True(tried > 0, "no damage was noticed");
+    }
+
+    private void CheckHealing(byte[] good, byte[] damaged, Dictionary<string, byte[]> expected)
+    {
+        WriteDated(damaged);
+        Assert.IsType<InvalidDataException>(TryReadTree(NewCache(), expected, out _));
+        WriteDated(good);
+        Assert.Null(TryReadTree(NewCache(), expected, out var healing));
+        Assert.True(healing.WrongRanges > 0);
+        Assert.Null(TryReadTree(NewCache(), expected, out var after));
+        // Misses there may be: a wrong range goes as a whole, with bytes nobody has read again.
+        Assert.Equal(0, after.WrongRanges);
+    }
+
+    [Fact]
+    public void TablesTheCacheHoldsWrongAreReadAgain()
+    {
+        var good = Ps5PackageBlockTests.BuildSample().Package;
+        var expected = TreeOf(good);
+        // The start is part of the identity; so the wrong bytes are put into the cache, under the name the good file has.
+        WriteDated(good);
+        var cache = NewCache();
+        using (var raw = OpenRaw(cache))
+        {
+            var name = cache.OpenStore!.Package(raw.Identity(static _ => 0));
+            cache.OpenStore.Store(name, 0, new byte[16 << 10]);
+            cache.OpenStore.Flush();
+        }
+
+        Assert.Null(TryReadTree(NewCache(), expected, out var healing));
+        Assert.True(healing.WrongRanges > 0);
+        Assert.Null(TryReadTree(NewCache(), expected, out var after));
+        Assert.Equal((0, 0), (after.WrongRanges, after.Misses));
+    }
+
+    [Fact]
+    public void DroppedRangesStayAwayAndTheirNeighboursStay()
+    {
+        PackageBlockStore Open() => PackageBlockStore.TryOpen(new PackageBlockStore.Options
+        {
+            Directory = CacheFolder,
+            CapBytes = 64L << 20,
+            SegmentBytes = Segment,
+            FreeBytes = static _ => long.MaxValue,
+            Log = _log.Enqueue,
+        })!;
+        var bytes = new byte[300_000];
+        _random.NextBytes(bytes);
+        bool Holds(PackageBlockStore store, int from, int length)
+        {
+            var read = new byte[length];
+            return store.Read(store.Package(7), from, read) == length && read.AsSpan().SequenceEqual(bytes.AsSpan(from, length));
+        }
+
+        using (var store = Open())
+        {
+            var package = store.Package(7);
+            // [0, 100,000), [100,000, 200,000), [200,000, 300,000), one over the first two, and another package's.
+            for (var at = 0; at < bytes.Length; at += 100_000)
+            {
+                store.Store(package, at, bytes.AsSpan(at, 100_000));
+            }
+
+            store.Flush();
+            store.Store(package, 50_000, bytes.AsSpan(50_000, 100_001));
+            store.Store(store.Package(8), 100_000, bytes.AsSpan(100_000, 100_000));
+            store.Drop(package, 199_999, 1);
+            store.Drop(package, 100_000, 1);
+            store.Flush();
+            Assert.Equal(2, store.Totals.WrongRanges);
+        }
+
+        using (var store = Open())
+        {
+            Assert.True(Holds(store, 0, 100_000));
+            Assert.True(Holds(store, 200_000, 100_000));
+            Assert.Equal(0, store.Read(store.Package(7), 100_000, new byte[10]));
+            Assert.Equal(100_000, store.Read(store.Package(8), 100_000, new byte[100_000]));
+            // What is stored after a drop stays.
+            store.Drop(store.Package(7), 100_000, 100_000);
+            store.Store(store.Package(7), 100_000, bytes.AsSpan(100_000, 100_000));
+            store.Flush();
+            Assert.True(Holds(store, 100_000, 100_000));
+        }
+
+        // The two dropped first are still in the index and are dropped once more here: that must not bring them back.
+        using (var store = Open())
+        {
+            Assert.True(Holds(store, 0, 300_000));
+            store.Drop(store.Package(7), 100_000, 100_000);
+            store.Flush();
+        }
+
+        using (var store = Open())
+        {
+            Assert.Equal(0, store.Read(store.Package(7), 100_000, new byte[10]));
+        }
+    }
+
+    // .NET reads a handle whose pread fails with ENXIO (a drive that is gone) or ESPIPE with read(), which ignores the offset. A
+    // pipe is the one of the two a test can have.
+    [Fact]
+    public void AReadThatTheFileCannotPlaceFails()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var pipe = new AnonymousPipeServerStream(PipeDirection.In);
+        using var writer = new AnonymousPipeClientStream(PipeDirection.Out, pipe.ClientSafePipeHandle);
+        writer.Write(new byte[4096]);
+        using var source = new PackageSource(new SafeFileHandle(pipe.SafePipeHandle.DangerousGetHandle(), ownsHandle: false), 1 << 20);
+        Assert.Throws<IOException>(() => source.ReadBytes(1024, 4096));
+    }
+
+    private Dictionary<string, byte[]> TreeOf(byte[] package)
+    {
+        WriteDated(package);
+        using var source = App0SourceFactory.Open(PackagePath);
+        return ReadTree(source);
+    }
+
+    // The package, always with the same write time.
+    private void WriteDated(byte[] bytes)
+    {
+        WritePackage(bytes);
+        File.SetLastWriteTimeUtc(PackagePath, new DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+    }
+
+    // Reads the mounted package through the cache. Null when everything is right.
+    private Exception? TryReadTree(PackageBlockCache? cache, Dictionary<string, byte[]> expected, out PackageBlockStore.Counters totals)
+    {
+        totals = default;
+        try
+        {
+            using var source = App0SourceFactory.OpenPatched(PackagePath, out _, cache);
+            var store = cache?.OpenStore;
+            try
+            {
+                var actual = ReadTree(source);
+                Assert.Equal(expected.Keys.Order(), actual.Keys.Order());
+                return expected.All(pair => pair.Value.AsSpan().SequenceEqual(actual[pair.Key])) ? null : new Exception("wrong bytes");
+            }
+            finally
+            {
+                store?.Flush();
+                totals = store?.Totals ?? default;
+            }
+        }
+        catch (InvalidDataException exception)
+        {
+            return exception;
         }
     }
 

@@ -16,7 +16,8 @@ namespace SharpEmu.HLE.FileSystem.Pkg;
 //
 // The folder holds a lock file (one process at a time) and numbered segments. A segment is a data file, to which ranges are
 // appended one after another, and an index file of fixed-size entries, one appended after the data of each range. Nothing is
-// ever rewritten: when the limit is reached the segment unused for the longest goes as a whole.
+// rewritten, but for one byte of a range that turned out to be wrong: when the limit is reached the segment unused for the
+// longest goes as a whole.
 //
 // Nothing is synced to the drive, so a crash can leave an entry whose bytes never arrived, or half an entry. That is found,
 // not prevented: every index entry carries a checksum of itself, checked when the folder is opened, and one of its bytes,
@@ -50,11 +51,13 @@ internal sealed class PackageBlockStore : IDisposable
     }
 
     internal readonly record struct Counters(
-        long Hits, long Misses, long HitBytes, long StoredBytes, long DroppedWrites, long EvictedBytes, long BadChecksums)
+        long Hits, long Misses, long HitBytes, long StoredBytes, long DroppedWrites, long EvictedBytes, long BadChecksums,
+        long WrongRanges)
     {
         public static Counters operator -(Counters left, Counters right) => new(
             left.Hits - right.Hits, left.Misses - right.Misses, left.HitBytes - right.HitBytes, left.StoredBytes - right.StoredBytes,
-            left.DroppedWrites - right.DroppedWrites, left.EvictedBytes - right.EvictedBytes, left.BadChecksums - right.BadChecksums);
+            left.DroppedWrites - right.DroppedWrites, left.EvictedBytes - right.EvictedBytes, left.BadChecksums - right.BadChecksums,
+            left.WrongRanges - right.WrongRanges);
     }
 
     public const long DefaultMinimumFreeBytes = 40L << 30;
@@ -111,7 +114,8 @@ internal sealed class PackageBlockStore : IDisposable
         public bool Touched { get; set; }
     }
 
-    private readonly record struct Pending(int Package, long Offset, byte[] Buffer, int Length);
+    // Without a buffer: the range is to be dropped.
+    private readonly record struct Pending(int Package, long Offset, byte[]? Buffer, int Length);
 
     private readonly Options _options;
     private readonly FileStream _lock;
@@ -147,7 +151,7 @@ internal sealed class PackageBlockStore : IDisposable
     private volatile bool _stopped;
     private bool _disposed;
     private int _badReported;
-    private long _hits, _misses, _hitBytes, _storedBytes, _dropped, _evictedBytes, _bad;
+    private long _hits, _misses, _hitBytes, _storedBytes, _dropped, _evictedBytes, _bad, _wrong;
 
     private PackageBlockStore(Options options, FileStream lockFile)
     {
@@ -202,7 +206,8 @@ internal sealed class PackageBlockStore : IDisposable
 
     public Counters Totals => new(
         Interlocked.Read(ref _hits), Interlocked.Read(ref _misses), Interlocked.Read(ref _hitBytes), Interlocked.Read(ref _storedBytes),
-        Interlocked.Read(ref _dropped), Interlocked.Read(ref _evictedBytes), Interlocked.Read(ref _bad));
+        Interlocked.Read(ref _dropped), Interlocked.Read(ref _evictedBytes), Interlocked.Read(ref _bad),
+        Interlocked.Read(ref _wrong));
 
     // Bytes of all data and index files.
     public long TotalBytes
@@ -308,12 +313,26 @@ internal sealed class PackageBlockStore : IDisposable
         }
     }
 
+    // Queues the removal of every range that holds one of the bytes, in turn with the writes: what was stored of them before the
+    // call goes, what is stored after it stays.
+    public void Drop(int package, long offset, int length)
+    {
+        lock (_queueGate)
+        {
+            if (!_closing)
+            {
+                _queue.Enqueue(new Pending(package, offset, null, length));
+                Monitor.PulseAll(_queueGate);
+            }
+        }
+    }
+
     // For tests: returns once everything queued has been stored or dropped.
     internal void Flush()
     {
         lock (_queueGate)
         {
-            while (_queuedBytes > 0 || _writing)
+            while (_queue.Count > 0 || _queuedBytes > 0 || _writing)
             {
                 Monitor.Wait(_queueGate);
             }
@@ -563,20 +582,29 @@ internal sealed class PackageBlockStore : IDisposable
             if (_writing)
             {
                 var late = _closing && Stopwatch.GetTimestamp() > _closeDeadline;
-                if (_stopped || late)
+                if (pending.Buffer is null)
+                {
+                    // Also when the cache no longer grows.
+                    Guarded(() => Remove(pending));
+                }
+                else if (_stopped || late)
                 {
                     Interlocked.Increment(ref _dropped);
                 }
                 else
                 {
-                    Guarded(() => Append(pending));
+                    Guarded(() => Append(pending, pending.Buffer));
                 }
 
-                ArrayPool<byte>.Shared.Return(pending.Buffer);
+                if (pending.Buffer is not null)
+                {
+                    ArrayPool<byte>.Shared.Return(pending.Buffer);
+                }
+
                 lock (_queueGate)
                 {
                     _writing = false;
-                    _queuedBytes -= pending.Length;
+                    _queuedBytes -= pending.Buffer is null ? 0 : pending.Length;
                     Monitor.PulseAll(_queueGate);
                 }
             }
@@ -619,7 +647,67 @@ internal sealed class PackageBlockStore : IDisposable
         }
     }
 
-    private void Append(Pending pending)
+    // Takes every range that holds one of the bytes out, here and in the files: their checksum is right, so the next session
+    // would take them for good. One changed byte ends that, and must not be changed back when the range, whose index entry stays,
+    // is dropped again in a later session.
+    private void Remove(Pending pending)
+    {
+        while (true)
+        {
+            Entry entry;
+            Segment segment;
+            UInt128 identity;
+            lock (_gate)
+            {
+                var id = FindOverlapping(pending.Package, pending.Offset, pending.Length);
+                if (id == None)
+                {
+                    return;
+                }
+
+                entry = At(id);
+                segment = _segments[entry.Segment];
+                identity = _packages[entry.Package];
+                Unlink(id);
+                segment.Entries.Remove(id);
+            }
+
+            Interlocked.Increment(ref _wrong);
+            var buffer = ArrayPool<byte>.Shared.Rent(entry.Length);
+            try
+            {
+                // Only this thread closes the file.
+                if (Load(entry, segment, identity, buffer.AsSpan(0, entry.Length)))
+                {
+                    buffer[0] ^= 0xFF;
+                    RandomAccess.Write(segment.Data, buffer.AsSpan(0, 1), entry.Position);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+    }
+
+    // Under the lock.
+    private int FindOverlapping(int package, long offset, int length)
+    {
+        for (var bucket = Math.Max((offset >> BucketBits) - 1, 0); bucket <= (offset + length - 1) >> BucketBits; bucket++)
+        {
+            for (var id = _buckets.GetValueOrDefault(BucketKey(package, bucket), None); id != None; id = At(id).Next)
+            {
+                if (At(id).Offset < offset + length && At(id).Offset + At(id).Length > offset)
+                {
+                    return id;
+                }
+            }
+        }
+
+        return None;
+    }
+
+    private void Append(Pending pending, byte[] buffer)
     {
         lock (_gate)
         {
@@ -653,7 +741,7 @@ internal sealed class PackageBlockStore : IDisposable
 
         MakeRoom(pending.Length + IndexEntryBytes);
         var segment = _active ??= NewSegment();
-        var bytes = pending.Buffer.AsSpan(0, pending.Length);
+        var bytes = buffer.AsSpan(0, pending.Length);
         UInt128 identity;
         lock (_gate)
         {
@@ -787,7 +875,7 @@ internal sealed class PackageBlockStore : IDisposable
         static double Mb(long bytes) => bytes / 1048576.0;
         _options.Log(string.Create(CultureInfo.InvariantCulture,
             $"{Prefix}{kind} hits={counters.Hits} misses={counters.Misses} hit_mb={Mb(counters.HitBytes):F1} stored_mb={Mb(counters.StoredBytes):F1} " +
-            $"dropped_writes={counters.DroppedWrites} evicted_mb={Mb(counters.EvictedBytes):F1} bad_checksums={counters.BadChecksums} " +
+            $"dropped_writes={counters.DroppedWrites} evicted_mb={Mb(counters.EvictedBytes):F1} bad_checksums={counters.BadChecksums} wrong={counters.WrongRanges} " +
             $"size_mb={Mb(TotalBytes):F0}"));
     }
 

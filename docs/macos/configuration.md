@@ -505,10 +505,12 @@ the data root, across sessions. The first visit is as slow as before; copying th
 room, still beats the cache.
 
 - It keeps the bytes as the package stores them (compressed), below everything that decodes them. PS5 and PS4 packages, patches
-  and add-ons share the folder. The tables read while a package is opened are not kept.
-- A package is known by its length, its write time and a hash of its first and last 64 KB, not by its path: a changed file
-  starts anew, a moved one does not.
+  and add-ons share the folder. The tables read at every start are kept too.
+- A package is known by its length, its write and change times and a hash of its first and last 64 KB, not by its path. A file
+  that was changed, copied over or renamed starts anew.
 - Every range has a checksum, checked at every read, so what a crash or a bad drive damaged is dropped and read from the package again.
+- A block that does not decode is read once more from the package itself, and what the cache held of it is replaced (`wrong=` in the
+  line below, and a `[WARN]` line).
 - At the limit, the part that was unused for the longest goes (a 64th of the limit, 16 MB to 1 GB at a time).
 - Writing never delays a read: it runs on a thread of its own, and is dropped when 32 MB are waiting.
 - It checks the free space of its drive every 64 MB it writes. With less than 40 GB free it stores nothing more in that session,
@@ -518,7 +520,7 @@ room, still beats the cache.
 - Delete the folder `user/package_cache` to empty it, while no game runs.
 
 About every ten seconds with work, and once more with the totals when the title closes, the log has a line
-`[PKG][CACHE] hits= misses= hit_mb= stored_mb= dropped_writes= evicted_mb= bad_checksums= size_mb=`. A hit is a read answered
+`[PKG][CACHE] hits= misses= hit_mb= stored_mb= dropped_writes= evicted_mb= bad_checksums= wrong= size_mb=`. A hit is a read answered
 from the cache alone; a read it could answer only in part counts as a miss, with that part in `hit_mb`. With
 `SHARPEMU_PKG_STATS=1`, `stored_mb` in the `[PKG][STATS]` line counts the bytes from both drives.
 
