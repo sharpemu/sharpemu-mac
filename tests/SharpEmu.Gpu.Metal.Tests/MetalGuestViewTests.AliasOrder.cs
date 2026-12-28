@@ -53,7 +53,8 @@ public sealed unsafe partial class MetalGuestViewTests
         var keys = RunAddress(0) + 0x1CF60;
         var words = new uint[33 * 1024 / 4];
         Assert.True(backing.TryWrite(keys, MemoryMarshal.AsBytes<uint>(words)));
-        var addresses = new HashSet<ulong>();
+        // Metal may give a window the address of one that is gone, so the moves are counted and not the addresses.
+        var (moves, address) = (0, 0UL);
 
         for (var pass = 0; pass < passes; pass++)
         {
@@ -61,7 +62,8 @@ public sealed unsafe partial class MetalGuestViewTests
             Assert.True(host.IsRecording);
             var stage = BindStorage(host, (keys, (ulong)words.Length * 4, true));
             Assert.True(host.GuestMemory.IsInPlace(stage.Buffers[0]), $"pass {pass}");
-            addresses.Add(stage.Buffers[0].GpuAddress);
+            moves += stage.Buffers[0].GpuAddress != address ? 1 : 0;
+            address = stage.Buffers[0].GpuAddress;
             DispatchBump(host, pipeline, stage.Buffers[0], words.Length);
             var edge = RunAddress(16) + ((ulong)pass * half);
             Assert.False(host.GuestMemory.IsInPlace(host.ResolveStorageBuffer(edge - half, 2 * half, written: false)));
@@ -72,8 +74,8 @@ public sealed unsafe partial class MetalGuestViewTests
         MetalNative.SendVoid(pipeline, SelRelease);
         Assert.True(backing.TryRead(keys, MemoryMarshal.AsBytes(words.AsSpan())));
         var wrong = words.Count(static word => word != passes);
-        output.WriteLine($"ordered={ordered}: {addresses.Count} addresses, {wrong} of {words.Length} words wrong, orders={host.AliasOrderCounts}");
-        Assert.True(addresses.Count > passes / 2);
+        output.WriteLine($"ordered={ordered}: {moves} moves, {wrong} of {words.Length} words wrong, orders={host.AliasOrderCounts}");
+        Assert.True(moves > passes / 2, $"{moves} moves");
         if (ordered)
         {
             Assert.Equal(0, wrong);
