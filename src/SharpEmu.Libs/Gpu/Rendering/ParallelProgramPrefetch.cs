@@ -426,6 +426,40 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
     private long _droppedCount;
 
+    /// <summary>
+    /// The draw or dispatch the job was submitted for has run, whether or not it took its programs. On the thread that runs
+    /// them: what the host decoded ahead for a stage nobody bound goes back (IConcurrentResolveHost.ReleaseBindingsAhead).
+    /// </summary>
+    public void Retire(Job? job)
+    {
+        // Still queued or being resolved (it was dropped): what it makes is the collector's.
+        if (job is not { State: 1 })
+        {
+            return;
+        }
+
+        if (job.Compute is not null)
+        {
+            if (job.ComputeResult is { Available: true } program)
+            {
+                _concurrent.ReleaseBindingsAhead(program.Input.Stage);
+            }
+        }
+        else if (job.Programs is { Available: true } programs)
+        {
+            _concurrent.ReleaseBindingsAhead(programs.VertexInput.Stage);
+            if (job.Inputs.PixelActive)
+            {
+                _concurrent.ReleaseBindingsAhead(programs.PixelInput.Stage);
+            }
+        }
+
+        // The job itself may wait a while to be used again (StreamObjects.Jobs). Only what the resolving thread is done with
+        // once it has set the state.
+        job.Programs = null;
+        job.ComputeResult = null;
+    }
+
     public void DropGraphics(RegisterBanks banks)
     {
         if (Current is { Compute: null } job && ReferenceEquals(job.Banks, banks))

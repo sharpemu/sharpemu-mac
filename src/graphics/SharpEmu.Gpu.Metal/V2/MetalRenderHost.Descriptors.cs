@@ -423,7 +423,7 @@ internal sealed partial class MetalRenderHost
         }
 
         var key = packet is not null && packet.HasMemoKey(index)
-            ? packet.MemoKeys![index]
+            ? packet.MemoKey(index)
             : new TextureMemoKey(words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], ShapeOf(image));
         found = _textureMemo.TryGetValue(key, out var entry) ? entry : null;
         return TextureMemoAnswer(prepared, found, in key, index);
@@ -865,7 +865,7 @@ internal sealed partial class MetalRenderHost
         words = BoundImageWords(image, words);
         var storage = image.ResourceClass == MslImageResourceClass.Storage;
         var resolution = packet is not null && packet.HasResolution(index)
-            ? packet.Resolutions![index]
+            ? packet.Resolution(index)
             : ResolveDirectTexture(words, ShapeOf(image), prepared.Program.Hash, index);
         var request = resolution.Request;
         if (SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled)
@@ -949,7 +949,7 @@ internal sealed partial class MetalRenderHost
         NoteSamplerReduction(new SamplerDescriptorWords(words), integerViews, sampler.Reduction);
         if (packet is not null && packet.HasSampler(index))
         {
-            return GetSampler(in packet.Samplers![index], integerViews, out resourceId);
+            return GetSampler(in packet.Sampler(index), integerViews, out resourceId);
         }
 
         var descriptor = NativeSamplerWords(sampler, words);

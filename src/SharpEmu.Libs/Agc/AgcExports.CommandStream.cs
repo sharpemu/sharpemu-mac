@@ -544,6 +544,12 @@ public static partial class AgcExports
 
         public void RunDeferred(DeferredWork work)
         {
+            RunDeferredCore(work);
+            _parallel?.Retire(work switch { PendingDraw draw => draw.Job, PendingDispatch dispatch => dispatch.Job, _ => null });
+        }
+
+        private void RunDeferredCore(DeferredWork work)
+        {
             switch (work)
             {
                 case DeferredDraw deferred:
