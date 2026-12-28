@@ -14,7 +14,7 @@ tables. The accepted values and defaults come from the source code.
 The GUI exposes these variables on its **Game options** page:
 `SHARPEMU_AUDIO_LATENCY_MS`, `SHARPEMU_BINK_MODE`, `SHARPEMU_BTHID_UNAVAILABLE`, `SHARPEMU_CRASH_CAPTURE` (Windows x64 only),
 `SHARPEMU_DISABLE_IMPORT_LOOP_GUARD`, `SHARPEMU_DISPLAY_RESOLUTION`, `SHARPEMU_DUMP_SPIRV`, `SHARPEMU_FRAME_TIMES`,
-`SHARPEMU_GPU_PROCESS`, `SHARPEMU_GPU_READBACKS`, `SHARPEMU_HOLD_SLEEPS_DURING_COMPILES`, `SHARPEMU_IGNORE_GUEST_EXCEPTIONS`,
+`SHARPEMU_GPU_READBACKS`, `SHARPEMU_HOLD_SLEEPS_DURING_COMPILES`, `SHARPEMU_IGNORE_GUEST_EXCEPTIONS`,
 `SHARPEMU_LOG_DIRECT_MEMORY`, `SHARPEMU_LOG_IO`, `SHARPEMU_LOG_MEMORY`, `SHARPEMU_LOG_NP`, `SHARPEMU_LOG_VIDEOOUT_FPS`,
 `SHARPEMU_METAL_MESH_SHADERS`, `SHARPEMU_METAL_V2_BINARY_ARCHIVE`, `SHARPEMU_METAL_V2_BINARY_ARCHIVE_BUDGET_MB`,
 `SHARPEMU_METAL_V2_IMAGE_BUDGET_MB`, `SHARPEMU_METAL_V2_LOSSY_TEXTURES`, `SHARPEMU_METAL_V2_SINGLE_COPY`,
@@ -22,7 +22,7 @@ The GUI exposes these variables on its **Game options** page:
 `SHARPEMU_PROFILE_PERFORMANCE_FRAME_TRACE`, `SHARPEMU_RENDERDOC`, `SHARPEMU_SHADER_CACHE`, `SHARPEMU_SHADER_PREWARM`,
 `SHARPEMU_SHADER_PREWARM_WAIT`, `SHARPEMU_SKIP_RT`, `SHARPEMU_SPIN_NAP`, `SHARPEMU_STRICT_COMPUTE`,
 `SHARPEMU_TESSELLATION`, `SHARPEMU_UE_BACKBUFFER_PATCH`, `SHARPEMU_VK_DISABLE_IMPLICITS`, `SHARPEMU_VK_VALIDATION`,
-`SHARPEMU_WRITABLE_APP0`. The `SHARPEMU_METAL_*` and `SHARPEMU_GPU_PROCESS` rows are shown on macOS only.
+`SHARPEMU_WRITABLE_APP0`. The `SHARPEMU_METAL_*` rows are shown on macOS only.
 Launcher-wide options also configure the PS4 trophy key (`SHARPEMU_GNM_TROPHY_KEY`), input, overlay appearance
 and language, and the upscaler and its quality.
 
@@ -268,7 +268,7 @@ These variables change the GPU path or the Vulkan presenter.
 | `SHARPEMU_GPU_CHECKPOINTS` | `1` | Enables NVIDIA Vulkan diagnostic checkpoints when supported and reports the last checkpoints on a lost device. Off by default. | `GpuHangReport.cs` |
 | `SHARPEMU_GPU_READBACKS` (exposed in GUI) | `full` or `off` | Full readback is the default. With `off`, command-stream waits that expressly allow a stale value can use it without first reading it back from the GPU. | `VulkanVideoPresenter.CommandStream.cs` |
 | `SHARPEMU_GPU_BACKEND` | `vulkan` or `metal` | Optional assertion of the guest GPU backend. Each host has exactly one backend (Metal on macOS, Vulkan on Windows and Linux); any other value stops startup with an error. | `GuestGpu.cs` |
-| `SHARPEMU_GPU_SUBMIT_CAPTURE` | `0` | `0` walks a graphics submission's root command buffer from guest memory, as before. By default the root is walked as it was at submit: the split sends a copy of it to the GPU process with the submission, a multi-buffer submit copies each buffer, and packet blocks serve the root from the copy. A guest that records into the buffer again before the GPU worker reaches it then changes nothing the worker reads. A copy that cannot be made or does not arrive whole is counted and printed (`[GPU][ERROR] A submission is walked from guest memory`). | `SubmitCapture.cs` |
+| `SHARPEMU_GPU_SUBMIT_CAPTURE` | `0` | `0` walks a graphics submission's root command buffer from guest memory, as before. By default the root is walked as it was at submit: a multi-buffer submit copies each buffer, and packet blocks serve the root from the copy. A guest that records into the buffer again before the GPU worker reaches it then changes nothing the worker reads. A copy that cannot be made or does not arrive whole is counted and printed (`[GPU][ERROR] A submission is walked from guest memory`). | `SubmitCapture.cs` |
 | `SHARPEMU_GPU_WAIT_SPIN_US` | number (microseconds) | Sets how long a wait for GPU work polls before it blocks. A short poll saves the wake-up delay when the GPU finishes soon. `0` blocks at once. The default is 150. | `GpuWaitSpin.cs` |
 | `SHARPEMU_GRAPHICS_PIPELINE_LIBRARY` | `0` | `0` builds every graphics pipeline whole, with one descriptor set. By default, on a device that links `VK_EXT_graphics_pipeline_library` parts fast, the vertex input, vertex stage, pixel stage and color outputs compile once as separate parts and each pipeline links them: the vertex set is pushed, the bindless heap is set 1 and the pixel set comes from a descriptor pool. Render workers take pixel sets from their own pools, which return when the slice's submission completes. Enabling the extension changes the device, so the driver may compile every pipeline again after a change. | `VulkanVideoPresenter.PipelineLibraries.cs`, `VulkanVideoPresenter.Device.Setup.cs` |
 | `SHARPEMU_GRAPHICS_SUBGROUPS` | `0` or `1` | Set `1` to use native Vulkan subgroup operations in graphics shaders. Set `0` to use the fallback path. When unset, the presenter uses them only if the subgroup size is 32 and the vertex and fragment stages support subgroups. | `VulkanVideoPresenter.cs`, `VulkanVideoPresenter.Device.Setup.cs` |

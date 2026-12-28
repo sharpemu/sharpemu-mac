@@ -51,7 +51,7 @@ and `SharpEmu.Host.Memory.Tests` skips six. To run all of them, as CI does:
 ```sh
 export SHARPEMU_TEST_REQUIRE_PVM_MAPPED_COPY_NATIVE=1 SHARPEMU_TEST_REQUIRE_MAPPED_COPY_NATIVE=1 \
   SHARPEMU_TEST_REQUIRE_MAPPED_PUBLICATION_NATIVE=1 SHARPEMU_TEST_REQUIRE_BACKING_NATIVE=1 \
-  SHARPEMU_TEST_REQUIRE_OWNED_NATIVE=1 SHARPEMU_TEST_REQUIRE_GUEST_MIRROR_PROCESS=1 \
+  SHARPEMU_TEST_REQUIRE_OWNED_NATIVE=1 \
   SHARPEMU_TEST_EXPECT_ARCH=Arm64 SHARPEMU_TEST_EXPECT_KERNEL_PAGE=16384 \
   SHARPEMU_TEST_EXPECT_FRAMEWORK='.NET 10.0.3'   # the runtime that runs the tests
 dotnet test tests/SharpEmu.Host.Memory.Tests -c Release
@@ -198,7 +198,7 @@ One game run can answer "is this site on the critical path?" and "does this swit
 noise of one boot instead of the ±5% between boots: `SHARPEMU_LIVE_AB` flips live switches in A B B A windows while the
 game runs, and `SHARPEMU_DIAG_DELAY` / the `delay.<site>` live switches add a known busy-wait at a named site
 (variables, grammar and log lines: `docs/macos/configuration.md`, "Live switches, in-run A/B and the delay probe").
-Seconds count from the guest process's start; pick a start at which the game is in the scene to measure (in these
+Seconds count from the emulator's start; pick a start at which the game is in the scene to measure (in these
 Demon's Souls runs, whose save continues in the world, 150).
 
 ```sh
@@ -215,11 +215,11 @@ SHARPEMU_GAME_ENTRY_RUN=1 scripts/macos/run-game.sh ds repeat-ab 410 '0:rep:ente
 python3 scripts/macos/live-ab-report.py artifacts/runs/*-ds-repeat-ab
 ```
 
-The report prints, per process (`guest`: guest flip requests, what `frame-times.txt` holds; `gpuhost`: the worker's
-published flips plus its busy, GPU and draw counts per frame) and per switch set: the mean of the A windows, of the B
+The report prints, per switch set, from the guest's flip requests (what `frame-times.txt` holds), with the worker's
+busy time, GPU time and draw count per frame: the mean of the A windows, of the B
 windows, B - A, and B - A for every pair (A1/B1 and A2/B2 of each round) with whether all pairs agree; for a delay it
 prints the slope (frame-time change per millisecond of delay per frame). It refuses, and leaves out of every mean, a
-window whose change was never acknowledged by the process that owns the switch (`[LIVE-AB] ack ... ok=1`), was
+window whose change was never acknowledged (`[LIVE-AB] ack ... ok=1`), was
 acknowledged after the settle time, or whose delay was applied zero times; a refusal means that window measured the
 wrong setting. Still look at the screenshots: a window spent in a menu or a load is not gameplay. Draws per frame must
 match between A and B windows (the same view).

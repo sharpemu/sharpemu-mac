@@ -18,7 +18,7 @@ One native `osx-arm64` process, macOS 26.5 or later: guest x86-64 code is transl
 - `src/SharpEmu.Libs/Gpu/` — shared GPU engine: `GpuCommands` (PM4 interpreter), `Rendering`, `Pipelines`, `Images`, `Scheduling`.
 - `src/SharpEmu.Libs/` (other dirs) — HLE libraries (Kernel, Agc, VideoOut, Audio…). `src/SharpEmu.HLE/` — guest memory, `PageGuard`.
 - `src/SharpEmu.Core/` — loader, guest patchers, spin-nap (`Loader/`), CPU direct execution (`Cpu/`).
-- `src/SharpEmu.GpuHost|GpuSplit|GpuRemote/` — two-process split. `src/platforms/macos/` — host memory, input, x64 execution.
+- `src/SharpEmu.Cpu.Translation/` — x86-64 → ARM64 translator. `src/platforms/macos/` — host memory, input, native code execution.
 - `src/SharpEmu.CLI/` — the one executable (CLI + GUI); `src/SharpEmu.GUI/` — Avalonia launcher.
 - `src/graphics/SharpEmu.Gpu.Vulkan/` — upstream backend, not in the macOS build; semantic reference only.
 - `tests/` — .NET suites (table in `docs/macos/testing.md`); `tests/scripts/` — Python build-tool tests.
