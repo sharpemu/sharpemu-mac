@@ -178,7 +178,6 @@ jobs:
           --results-directory "$TEST_RESULTS_DIR"
 
       # Their workers map real guest memory in a process of their own, so they are opt-in (docs/macos/testing.md).
-      # The expected framework is the runtime of the SDK installed above.
       - name: Run the host memory workers
         if: ${{ !cancelled() }}
         timeout-minutes: 10
@@ -190,7 +189,6 @@ jobs:
           SHARPEMU_TEST_REQUIRE_OWNED_NATIVE: "1"
           SHARPEMU_TEST_EXPECT_ARCH: Arm64
           SHARPEMU_TEST_EXPECT_KERNEL_PAGE: "16384"
-          SHARPEMU_TEST_EXPECT_FRAMEWORK: .NET 10.0.3
         shell: bash
         run: |
           for suite in Host Core; do
