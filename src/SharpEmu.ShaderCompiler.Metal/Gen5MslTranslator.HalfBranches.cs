@@ -121,7 +121,7 @@ public static partial class Gen5MslTranslator
                     continue;
                 }
 
-                var branch = last.Opcode == "SBranch" || last.Opcode.StartsWith("SCbranch", StringComparison.Ordinal);
+                var branch = IsBranch(last.Opcode);
                 if (!branch)
                 {
                     successors[block] = next == ExitTarget ? [] : [next];

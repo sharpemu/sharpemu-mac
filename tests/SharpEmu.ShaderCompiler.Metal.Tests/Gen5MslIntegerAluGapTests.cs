@@ -897,14 +897,64 @@ public sealed class Gen5MslIntegerAluGapTests(ITestOutputHelper output)
     }
 
     [Theory]
+    [InlineData(32u, 0u, 0u)]
+    [InlineData(32u, 0xAAAAAAAAu, 0u)]
+    [InlineData(64u, 0u, 0u)]
+    [InlineData(64u, 0x55555555u, 0u)]
+    [InlineData(64u, 0u, 0xAAAAAAAAu)]
+    [InlineData(64u, 0x55555555u, 0xAAAAAAAAu)]
+    [InlineData(64u, 0xFFFFFFFFu, 0xFFFFFFFFu)]
+    public void SubvectorLoopRunsEachNonemptyHalfAndRestoresExec(uint lanes, uint low, uint high)
+    {
+        // s20 counts passes, s21 saves the other half. Store each lane's pass number,
+        // the lanes still enabled after END, and the scalar count (including the zero-trip case).
+        var bytes = (int)lanes * sizeof(uint);
+        var fixture = new Gen5ComputeFixture("subvector",
+        [
+            .. V(3, 0), .. V(5, 0), .. S(20, 0), .. S(21, 7),
+            .. S(126, low), .. S(127, high),
+            0xBD950003, // s_subvector_loop_begin s21, after
+            0xB7940001, // body: s_addk_i32 s20, 1
+            VFromS(3, 20),
+            0xBE15FFFD, // s_subvector_loop_end s21, body
+            .. V(5, 1), // after
+            0xBEFE04C1, // restore all lanes to inspect inactive lanes too
+            VFromS(6, 20),
+            0x34080082, // v_lshlrev_b32 v4, 2, v0
+            0xE0701000, 0x80020304,
+            0xE0701000u + (uint)bytes, 0x80020504,
+            0xE0701000u + 2u * (uint)bytes, 0x80020604,
+            EndProgram,
+        ], 8, bytes * 3);
+        var shader = Gen5ComputeFixtures.CompileRequestOrThrow(fixture, waveLaneCount: lanes, localSizeX: lanes);
+        if (!RequireDevice()) return;
+        Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var error), error);
+        try
+        {
+            Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, new byte[bytes * 3],
+                new byte[PushData.ByteSize], shader.ArgumentLayout!, lanes, out var result, out error), error);
+            var count = (low != 0 ? 1u : 0u) + (high != 0 ? 1u : 0u);
+            for (var lane = 0; lane < lanes; lane++)
+            {
+                var enabled = ((lane < 32 ? low : high) >> (lane & 31)) & 1u;
+                Assert.Equal(enabled * (lane < 32 ? 1u : count), BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(lane * 4)));
+                Assert.Equal(enabled, BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(bytes + lane * 4)));
+                Assert.Equal(count, BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(bytes * 2 + lane * 4)));
+            }
+        }
+        finally
+        {
+            MetalNative.ReleaseCollisionLibrary(library);
+        }
+    }
+
+    [Theory]
     [InlineData("s_round_mode 1", new uint[] { 0xBFA40001 }, "s_round_mode 0x1: only round-to-nearest-even (0) is supported")]
     [InlineData("s_sethalt", new uint[] { 0xBF8D0001 }, "SSethalt halts the wave or returns from a trap handler")]
     [InlineData("s_sendmsghalt", new uint[] { 0xBF910001 }, "SSendmsghalt halts the wave or returns from a trap handler")]
     [InlineData("s_endpgm_saved", new uint[] { 0xBF9B0000 }, "SEndpgmSaved halts the wave or returns from a trap handler")]
     [InlineData("s_rfe_b64", new uint[] { 0xBE802200 }, "SRfeB64 halts the wave or returns from a trap handler")]
-    [InlineData("s_call_b64", new uint[] { 0xBB000000 }, "SCallB64 is subroutine/subvector control flow")]
-    [InlineData("s_subvector_loop_begin", new uint[] { 0xBD800000 }, "SSubvectorLoopBegin is subroutine/subvector control flow")]
-    [InlineData("s_subvector_loop_end", new uint[] { 0xBE000000 }, "SSubvectorLoopEnd is subroutine/subvector control flow")]
+    [InlineData("s_call_b64", new uint[] { 0xBB000000 }, "SCallB64 is subroutine control flow")]
     [InlineData("s_setreg_imm32_b32 MODE.IEEE", new uint[] { 0xBA800241, 1 }, "s_setreg_imm32_b32 writes MODE.IEEE/DX10_CLAMP")]
     [InlineData("s_getreg_b32 TRAPSTS", new uint[] { 0xB900F803 }, "s_getreg_b32 of hardware register 3 is not supported")]
     [InlineData("v_dot4_i32_i8 op_sel", new uint[] { 0xCC164808, 0x1C0A0300 }, "VDot4I32I8: op_sel/op_sel_hi other than the default")]

@@ -176,7 +176,7 @@ public static partial class Gen5MslTranslator
                 if (last.Opcode == "SEndpgm")
                 {
                 }
-                else if (last.Opcode == "SBranch" || last.Opcode.StartsWith("SCbranch", StringComparison.Ordinal))
+                else if (IsBranch(last.Opcode))
                 {
                     if (!IsExitBranchTarget(instructions, last))
                     {

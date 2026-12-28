@@ -179,7 +179,7 @@ public static partial class Gen5MslTranslator
                 next[count++] = index + 1;
             }
 
-            if ((opcode == "SBranch" || opcode.StartsWith("SCbranch", StringComparison.Ordinal)) &&
+            if (IsBranch(opcode) &&
                 TryGetBranchTargetPc(instruction, out var targetPc))
             {
                 if (byPc.TryGetValue(targetPc, out var target))

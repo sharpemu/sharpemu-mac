@@ -28,6 +28,10 @@ public sealed class InstructionFormSweepTests(ITestOutputHelper output)
     {
         public string Mnemonic => Asm.Split(' ')[0];
 
+        public bool NeedsOwnProgram => Family == "SOPP" || IsSubvectorBranch;
+
+        public bool IsSubvectorBranch => Mnemonic is "s_subvector_loop_begin" or "s_subvector_loop_end";
+
         public ShaderStage Stage => Family is "VINTRP" or "EXP" || Mnemonic.StartsWith("v_interp", StringComparison.Ordinal) ? ShaderStage.Pixel : ShaderStage.Compute;
 
         public override string ToString() => $"w{Wave} {Asm} [{string.Join(' ', Words.Select(static word => word.ToString("X8", CultureInfo.InvariantCulture)))}]";
@@ -72,9 +76,9 @@ public sealed class InstructionFormSweepTests(ITestOutputHelper output)
         var programs = 0;
         if (compile)
         {
-            // An SOPP may branch over or end what follows it, so it gets a program of its own.
-            Parallel.ForEach(translated.GroupBy(static item => (item.Wave, item.Stage, ImageShape(item))).SelectMany(group =>
-                group.OrderBy(static item => item.Asm, StringComparer.Ordinal).Chunk(family == "SOPP" ? 1 : BatchSize)), options, batch => Compile(batch));
+            // Control flow can skip or end the rest of a batch. Compile these forms individually.
+            Parallel.ForEach(translated.GroupBy(static item => (item.Wave, item.Stage, ImageShape(item), item.NeedsOwnProgram)).SelectMany(group =>
+                group.OrderBy(static item => item.Asm, StringComparer.Ordinal).Chunk(group.Key.NeedsOwnProgram ? 1 : BatchSize)), options, batch => Compile(batch));
         }
 
         output.WriteLine($"{family}: {translated.Count} translated, {seen.Values.Sum()} refused, {programs} programs compiled, {clock.Elapsed.TotalSeconds:F1} s");
@@ -125,7 +129,8 @@ public sealed class InstructionFormSweepTests(ITestOutputHelper output)
         Refused("SOPP", "^s_round_mode ", "^translate: .*only round-to-nearest-even"),
         Refused("SOPK", "^s_getreg_b32 ", "^translate: .*only HW_REG_MODE"),
         Refused("SOPK", "^s_setreg(_imm32)?_b32 ", "^translate: .*fixed at launch"),
-        Refused("SOPK", "^s_(call_b64|subvector_loop_begin|subvector_loop_end) ", "^translate: .*control flow the translator does not follow"),
+        Refused("SOPK", "^s_call_b64 ", "^translate: .*control flow the translator does not follow"),
+        Refused("SOPK", "^s_subvector_loop_(begin|end) exec_lo,", "^translate: .*invalid subvector save register"),
         Refused("MTBUF", "^tbuffer_(load|store)_format_d16_xyzw? ", "^translate: .*unsupported typed format"),
 
         // Only gfx10.1 has these.
@@ -171,7 +176,11 @@ public sealed class InstructionFormSweepTests(ITestOutputHelper output)
             var first = batch[0];
             var stage = first.Stage;
             var memory = new FakeGuestMemory();
-            memory.AddRegion(Address, [.. Prologue, .. batch.SelectMany(static item => item.Words), .. Epilogue(first.Wave)]);
+            // Keep the encoded displacement intact, including 0x1234. A forward subvector
+            // branch must land on an instruction within the fixture, never beyond its end.
+            var padding = first.IsSubvectorBranch ? Math.Max(0, (int)unchecked((short)first.Words[0])) : 0;
+            memory.AddRegion(Address, [.. Prologue, .. batch.SelectMany(static item => item.Words),
+                .. Enumerable.Repeat(0xBF800000u, padding), .. Epilogue(first.Wave)]);
             if (!Gen5ShaderTranslator.TryDecodeProgram(new CpuContext(memory, Generation.Gen5), Address, out var program, out var decode))
             {
                 return "decode: " + decode;

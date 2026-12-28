@@ -1083,11 +1083,14 @@ public static partial class Gen5MslTranslator
         /// <summary>Mirrors the SPIR-V translator's subgroup-usage predicates:
         /// the ops whose results depend on the wave width or on other lanes.
         /// A program without them is wave-size-agnostic.</summary>
+        private readonly bool _hasSubvectorBranches;
+
         private bool UsesWaveSensitiveOperations()
         {
             foreach (var instruction in _request.Program.Instructions)
             {
-                if (instruction.Control is Gen5DppControl or Gen5Dpp8Control ||
+                if (Ir.Gen5IrBranchResolver.IsSubvectorBranch(instruction.Opcode) ||
+                    instruction.Control is Gen5DppControl or Gen5Dpp8Control ||
                     instruction.Opcode is "VPermlane16B32" or "VPermlanex16B32"
                         or "VReadlaneB32" or "VReadfirstlaneB32"
                         or "VMbcntLoU32B32" or "VMbcntHiU32B32"
@@ -1704,6 +1707,11 @@ public static partial class Gen5MslTranslator
 
             var plan = BuildRegisterPlan(blocks, initialStateText);
             EmitRegisterFile(source, plan, structured);
+            if (_hasSubvectorBranches)
+            {
+                // Structured control flow evaluates the terminator outside the block's local scope.
+                source.AppendLine("    bool sharpemu_subvector_branch = false;");
+            }
             if (_stage == Gen5MslStage.Pixel)
             {
                 source.AppendLine("    Gen5PsOut sharpemu_out = {};");
@@ -2596,10 +2604,22 @@ public static partial class Gen5MslTranslator
                     return true;
                 }
 
-                if (instruction.Opcode.StartsWith("SCbranch", StringComparison.Ordinal))
+                if (IsBranch(instruction.Opcode))
                 {
                     string condition;
-                    if (instruction.Control is ShaderCallMatchControl callMatch)
+                    if (Ir.Gen5IrBranchResolver.IsSubvectorBranch(instruction.Opcode))
+                    {
+                        if (instruction.Destinations is not [{ Kind: Gen5OperandKind.ScalarRegister } saved] ||
+                            saved.Value is ExecLoRegister or ExecHiRegister)
+                        {
+                            error = $"invalid subvector save register at pc=0x{instruction.Pc:X}";
+                            return false;
+                        }
+
+                        EmitSubvectorBranch(instruction.Opcode, saved.Value);
+                        condition = "sharpemu_subvector_branch";
+                    }
+                    else if (instruction.Control is ShaderCallMatchControl callMatch)
                     {
                         condition = CallMismatchCondition(callMatch);
                     }
@@ -2726,6 +2746,55 @@ public static partial class Gen5MslTranslator
             }
 
             return true;
+        }
+
+        // RDNA 2 ISA 12.2, SOPK 27/28. SDST holds the other half, not a loop counter.
+        // Decide the edge before changing either half. StoreScalar also updates each lane's exec view.
+        private void EmitSubvectorBranch(string opcode, uint saved)
+        {
+            var low = ScalarExpression(ExecLoRegister);
+            var high = IsWave64 ? ScalarExpression(ExecHiRegister) : "0u";
+            if (opcode == "SSubvectorLoopBegin")
+            {
+                var empty = IsSingleLaneStage ? "!exec" : $"({low} | {high}) == 0u";
+                Line($"sharpemu_subvector_branch = {empty};");
+                Line("if (!sharpemu_subvector_branch) {");
+                _indent++;
+                if (saved != 125)
+                {
+                    StoreScalar(saved, IsWave64 ? $"{low} == 0u ? 0u : {high}" : "0u");
+                }
+
+                if (IsWave64)
+                {
+                    StoreScalar(ExecHiRegister, $"{low} == 0u ? {high} : 0u");
+                }
+                _indent--;
+                Line("}");
+                return;
+            }
+
+            var other = saved == 125 ? "0u" : ScalarExpression(saved);
+            Line($"sharpemu_subvector_branch = {high} == 0u && {other} != 0u;");
+            if (IsWave64)
+            {
+                Line($"if ({high} != 0u) {{");
+                _indent++;
+                StoreScalar(ExecLoRegister, other);
+                _indent--;
+                Line("}");
+            }
+
+            Line("if (sharpemu_subvector_branch) {");
+            _indent++;
+            StoreScalar(ExecHiRegister, other);
+            if (saved != 125)
+            {
+                StoreScalar(saved, low);
+            }
+            StoreScalar(ExecLoRegister, "0u");
+            _indent--;
+            Line("}");
         }
 
         private bool TryGetBranchCondition(string opcode, out string condition)
@@ -2895,12 +2964,8 @@ public static partial class Gen5MslTranslator
                 case "SRfeB64":
                     error = $"{instruction.Opcode} halts the wave or returns from a trap handler, which has no host equivalent";
                     return false;
-                // A call to a PC-relative subroutine and the subvector loops re-enter code with a
-                // saved PC or a halved EXEC; the block builder does not follow either.
                 case "SCallB64":
-                case "SSubvectorLoopBegin":
-                case "SSubvectorLoopEnd":
-                    error = $"{instruction.Opcode} is subroutine/subvector control flow the translator does not follow";
+                    error = $"{instruction.Opcode} is subroutine control flow the translator does not follow";
                     return false;
                 // The emitted MSL has no counters to wait on, but a persistent-thread kernel's
                 // waits are where its stores become visible to other workgroups
@@ -5960,47 +6025,14 @@ public static partial class Gen5MslTranslator
         }
 
         private static bool IsBranch(string opcode) =>
-            opcode == "SBranch" ||
+            opcode == "SBranch" || Ir.Gen5IrBranchResolver.IsSubvectorBranch(opcode) ||
             opcode.StartsWith("SCbranch", StringComparison.Ordinal);
 
         private static bool TryGetBranchTargetPc(
             Gen5ShaderInstruction instruction,
             out uint targetPc)
         {
-            targetPc = 0;
-            if (instruction.Control is ShaderLinkedBranchControl linked)
-            {
-                targetPc = linked.TargetPc;
-                return true;
-            }
-            // A site's test of one target branches past the target's copy; a run-time-record fault returns from the call.
-            if (instruction.Control is ShaderCallMatchControl call)
-            {
-                targetPc = call.TargetPc;
-                return true;
-            }
-            if (instruction.Control is ShaderCallFaultControl { ReturnPc: { } returnPc })
-            {
-                targetPc = returnPc;
-                return true;
-            }
-            if (instruction.Encoding != Gen5ShaderEncoding.Sopp ||
-                instruction.Words.Count == 0)
-            {
-                return false;
-            }
-
-            var offset = unchecked((short)(instruction.Words[0] & 0xFFFF));
-            var nextPc = (long)instruction.Pc +
-                (instruction.Words.Count * sizeof(uint));
-            var target = nextPc + (offset * sizeof(uint));
-            if (target < 0 || target > uint.MaxValue)
-            {
-                return false;
-            }
-
-            targetPc = (uint)target;
-            return true;
+            return Ir.Gen5IrBranchResolver.Instance.TryGetBranchTarget(instruction, out targetPc);
         }
 
         private static int FindInstructionIndex(

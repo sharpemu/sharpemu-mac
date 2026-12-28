@@ -295,7 +295,10 @@ public static partial class Gen5MslTranslator
         {
             _refusedHalfBranches = refusedHalfBranches;
             _request = request;
-            _options = options;
+            // A subvector branch narrows EXEC implicitly. The generic full-mask and
+            // unobserved-write proofs do not model the two passes.
+            _hasSubvectorBranches = request.Program.Instructions.Any(static i => Ir.Gen5IrBranchResolver.IsSubvectorBranch(i.Opcode));
+            _options = _hasSubvectorBranches ? options with { ExecGuardElision = false } : options;
             _sharedCalls = sharedCalls;
             _argumentLayout = Gen5MslArgumentLayout.Build(request.Bindings);
             // An NGG primitive shader that exchanges data through LDS, synchronizes or asks

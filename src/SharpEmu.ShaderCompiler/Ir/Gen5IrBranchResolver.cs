@@ -14,6 +14,9 @@ public sealed class Gen5IrBranchResolver : IIrBranchResolver
         IsConditional(instruction) ||
         IsTerminator(instruction);
 
+    public static bool IsSubvectorBranch(string opcode) =>
+        opcode is "SSubvectorLoopBegin" or "SSubvectorLoopEnd";
+
     public bool IsConditional(Gen5ShaderInstruction instruction) => instruction.Opcode switch
     {
         "SCbranchCallMismatch" or "SCbranchScc0" or
@@ -26,7 +29,7 @@ public sealed class Gen5IrBranchResolver : IIrBranchResolver
         "SCbranchCdbguser" or
         "SCbranchCdbgsysOrUser" or
         "SCbranchCdbgsysAndUser" => true,
-        _ => false,
+        _ => IsSubvectorBranch(instruction.Opcode),
     };
 
     public bool TryGetBranchTarget(Gen5ShaderInstruction instruction, out uint targetPc)
@@ -62,7 +65,8 @@ public sealed class Gen5IrBranchResolver : IIrBranchResolver
             return false;
         }
 
-        if (instruction.Encoding != Gen5ShaderEncoding.Sopp || instruction.Words.Count == 0)
+        var encoding = IsSubvectorBranch(instruction.Opcode) ? Gen5ShaderEncoding.Sopk : Gen5ShaderEncoding.Sopp;
+        if (instruction.Encoding != encoding || instruction.Words.Count == 0)
         {
             return false;
         }

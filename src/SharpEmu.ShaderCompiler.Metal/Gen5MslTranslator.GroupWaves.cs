@@ -77,7 +77,7 @@ public static partial class Gen5MslTranslator
             for (var block = 0; block < blocks.Count; block++)
             {
                 var last = instructions[blocks[block].EndIndex - 1];
-                targets[block] = last.Opcode.StartsWith("SCbranch", StringComparison.Ordinal) || last.Opcode == "SBranch"
+                targets[block] = IsBranch(last.Opcode)
                     ? (IsExitBranchTarget(instructions, last) ? ExitTarget
                         : TryGetBranchTargetBlock(blocks, last, out var target) ? target : int.MinValue)
                     : ExitTarget;
@@ -124,7 +124,7 @@ public static partial class Gen5MslTranslator
             {
                 var opcode = instructions[blocks[block].EndIndex - 1].Opcode;
                 var next = block + 1 < blocks.Count ? block + 1 : ExitTarget;
-                if ((opcode.StartsWith("SCbranch", StringComparison.Ordinal) || opcode == "SBranch") && !LeavesTo(targets[block]))
+                if (IsBranch(opcode) && !LeavesTo(targets[block]))
                 {
                     return false;
                 }

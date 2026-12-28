@@ -148,7 +148,6 @@ public static partial class Gen5MslTranslator
             opcode.StartsWith("SSetpc", StringComparison.Ordinal) ||
             opcode.StartsWith("SSwappc", StringComparison.Ordinal) ||
             opcode.StartsWith("SCall", StringComparison.Ordinal) ||
-            opcode.StartsWith("SSubvector", StringComparison.Ordinal) ||
             opcode.StartsWith("SRfe", StringComparison.Ordinal) ||
             opcode.StartsWith("SCbranchJoin", StringComparison.Ordinal) ||
             opcode.StartsWith("SCbranchG", StringComparison.Ordinal);
@@ -156,6 +155,7 @@ public static partial class Gen5MslTranslator
         /// <summary>Whether the instruction can change EXEC: through an operand that names
         /// it, or implicitly as the saveexec, wrexec and V_CMPX families do.</summary>
         private static bool MayWriteExec(Gen5ShaderInstruction instruction) =>
+            Ir.Gen5IrBranchResolver.IsSubvectorBranch(instruction.Opcode) ||
             instruction.Opcode.Contains("exec", StringComparison.OrdinalIgnoreCase) ||
             instruction.Opcode.Contains("Cmpx", StringComparison.Ordinal) ||
             instruction.Opcode.Contains("Cmpsx", StringComparison.Ordinal) ||

@@ -3,6 +3,7 @@
 
 using System.Buffers.Binary;
 using SharpEmu.HLE;
+using SharpEmu.ShaderCompiler.Ir;
 using Xunit;
 
 namespace SharpEmu.ShaderCompiler.Tests;
@@ -25,6 +26,11 @@ public sealed class Gen5AluOpcodeDecodeTests
         }
 
         words.Add(SEndpgm);
+        return DecodeProgram(words).Instructions[0];
+    }
+
+    private static Gen5ShaderProgram DecodeProgram(IReadOnlyList<uint> words)
+    {
         var bytes = new byte[words.Count * sizeof(uint)];
         for (var i = 0; i < words.Count; i++)
         {
@@ -33,7 +39,7 @@ public sealed class Gen5AluOpcodeDecodeTests
 
         var context = new CpuContext(new InstructionMemory(bytes), Generation.Gen5);
         Assert.True(Gen5ShaderTranslator.TryDecodeProgram(context, 0x1000, out var program, out var error), error);
-        return program.Instructions[0];
+        return program;
     }
 
     private static void AssertDecodes(uint word0, uint word1, int sizeDwords, string expected)
@@ -438,14 +444,29 @@ public sealed class Gen5AluOpcodeDecodeTests
         { 0xB900F801, 0x00000000, 1, "SGetregB32" }, // s_getreg_b32 s0, hwreg(HW_REG_MODE)
         { 0xBA80F801, 0x12345678, 2, "SSetregImm32B32" }, // s_setreg_imm32_b32 hwreg(HW_REG_MODE), 0x12345678
         { 0xBB000004, 0x00000000, 1, "SCallB64" }, // s_call_b64 s[0:1], 4
-        { 0xBD800004, 0x00000000, 1, "SSubvectorLoopBegin" }, // s_subvector_loop_begin s0, 4
-        { 0xBE000004, 0x00000000, 1, "SSubvectorLoopEnd" }, // s_subvector_loop_end s0, 4
+        { 0xBD800000, 0x00000000, 1, "SSubvectorLoopBegin" }, // s_subvector_loop_begin s0, 0
+        { 0xBE00FFFF, 0x00000000, 1, "SSubvectorLoopEnd" }, // s_subvector_loop_end s0, -1
     };
 
     [Theory]
     [MemberData(nameof(SopkCases))]
     public void SopkDecodesToExpectedOpcode(uint word0, uint word1, int sizeDwords, string expected) =>
         AssertDecodes(word0, word1, sizeDwords, expected);
+
+    [Fact]
+    public void SubvectorEdgesUseSignedDwordOffsetsFromNextPc()
+    {
+        var program = DecodeProgram([0xBD800002, 0xBF800000, 0xBE00FFFE, SEndpgm]);
+        var resolver = Gen5IrBranchResolver.Instance;
+        var begin = program.Instructions[0];
+        var end = program.Instructions[2];
+        Assert.True(resolver.IsConditional(begin));
+        Assert.True(resolver.IsConditional(end));
+        Assert.True(resolver.TryGetBranchTarget(begin, out var exitPc));
+        Assert.True(resolver.TryGetBranchTarget(end, out var bodyPc));
+        Assert.Equal(program.Instructions[3].Pc, exitPc);
+        Assert.Equal(program.Instructions[1].Pc, bodyPc);
+    }
 
     // ---- SOPP ----
 
