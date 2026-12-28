@@ -603,7 +603,7 @@ public sealed unsafe partial class MetalGpuMemoryBudgetTests(ITestOutputHelper o
         // during this test would be taken for the host's.
         GC.Collect();
         GC.WaitForPendingFinalizers();
-        var baseline = host.TakeGpuMemoryAccount().Untracked;
+        var baseline = SettledUntracked(host);
         Assert.True(host.IsRecording);
         var memory = host.GuestMemory;
         // Windows over every granule, a re-cut leaving retired ones, and ring staging.
@@ -626,6 +626,21 @@ public sealed unsafe partial class MetalGpuMemoryBudgetTests(ITestOutputHelper o
         Assert.True(Math.Abs(account.Untracked - baseline) <= (long)(16 * Mb),
             $"untracked {account.Untracked / (long)Mb} MiB against {baseline / (long)Mb} MiB before");
         host.FlushAndWaitForGpu();
+    }
+
+    // The driver takes back what earlier tests released in its own time, a Metal 4 queue's buffers in particular.
+    private static long SettledUntracked(MetalRenderHost host)
+    {
+        var untracked = host.TakeGpuMemoryAccount().Untracked;
+        for (var same = 0; same < 10;)
+        {
+            Thread.Sleep(20);
+            var now = host.TakeGpuMemoryAccount().Untracked;
+            same = now == untracked ? same + 1 : 0;
+            untracked = now;
+        }
+
+        return untracked;
     }
 
     private static void WaitForCompletions(MetalRenderHost host)
