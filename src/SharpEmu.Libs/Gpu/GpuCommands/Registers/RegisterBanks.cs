@@ -148,7 +148,75 @@ public sealed class RegisterBanks
 
     // A read-only copy that shares every part with the live banks until they next write it: a
     // deferred draw takes one per draw, and between draws only a few parts change.
-    public RegisterBanks Snapshot() => SnapshotCore(null, reuse: true);
+    public RegisterBanks Snapshot() => SnapshotFor(null);
+
+    // The objects the stream these banks belong to is done with, when all its snapshots go into queued work: one that went
+    // elsewhere may still hold any part, so from then on every replaced part and snapshot is left to the collector.
+    private StreamObjects? _objects;
+    private bool _snapshotsElsewhere;
+
+    // The snapshot for work queued before the next register write. objects: null for work that is not queued.
+    internal RegisterBanks SnapshotFor(StreamObjects? objects)
+    {
+        if (!_snapshotsElsewhere && !ReferenceEquals(objects, _objects))
+        {
+            _snapshotsElsewhere = objects is null || _objects is not null;
+            _objects = _snapshotsElsewhere ? null : objects;
+        }
+
+        return SnapshotCore(null, reuse: true);
+    }
+
+    // Not one snapshot's more than once: which snapshot the object is now (RegisterBanksMark). Zero for live banks.
+    internal long SnapshotSerial { get; private set; }
+
+    private static long _snapshotSerials;
+    private int _snapshotShaderHash;
+
+    // SHARPEMU_STREAM_OBJECT_REUSE=verify: the snapshot holds the programs, user data and dispatch shape it was taken with, and is still the one
+    // the reader was given. A part or a snapshot used again too early fails here.
+    internal void VerifySnapshot(long serial)
+    {
+        if (SnapshotSerial != serial || (_snapshotShaderHash != 0 && _snapshotShaderHash != ShaderHash()))
+        {
+            throw Fatal($"A register snapshot was used again while queued work still read it: serial={serial} now={SnapshotSerial} " +
+                $"hash=0x{_snapshotShaderHash:X8} now=0x{ShaderHash():X8}.");
+        }
+    }
+
+    private int ShaderHash()
+    {
+        var hash = new HashCode();
+        var vertex = Shader.Vertex;
+        hash.Add(vertex.ExportAddress);
+        hash.Add(vertex.LocalAddress);
+        hash.Add(vertex.HullAddress);
+        hash.Add(vertex.HullUserDataAddress);
+        hash.Add(vertex.GeometryAddress);
+        hash.Add(vertex.GeometryUserDataAddress);
+        hash.Add(vertex.GeometryResource2.UserScalarCount);
+        AddScalars(ref hash, vertex.HullUserScalars);
+        AddScalars(ref hash, vertex.GeometryUserScalars);
+        AddScalars(ref hash, vertex.LegacyVertexUserScalars);
+        AddScalars(ref hash, vertex.ExportUserScalars);
+        hash.Add(Shader.Pixel.Address);
+        hash.Add(Shader.Pixel.UserDataAddress);
+        hash.Add(Shader.Pixel.Resource2.UserScalarCount);
+        AddScalars(ref hash, Shader.Pixel.UserScalars);
+        var compute = Shader.Compute;
+        hash.Add(compute.Address);
+        hash.Add(HashCode.Combine(compute.ThreadsX, compute.ThreadsY, compute.ThreadsZ, compute.UserScalarCount, compute.LocalDataShareSize, compute.WaveSize));
+        AddScalars(ref hash, Shader.Compute.UserScalars);
+        return hash.ToHashCode() | 1;
+    }
+
+    private static void AddScalars(ref HashCode hash, UserScalarRegisters scalars)
+    {
+        foreach (var value in scalars.ValueSpan(UserScalarRegisters.Capacity))
+        {
+            hash.Add(value);
+        }
+    }
 
     // A pooled draw keeps the two shells only. Snapshot overwrites these references before
     // reuse. The stages and context themselves can still belong to the live bank or a record.
@@ -220,6 +288,17 @@ public sealed class RegisterBanks
             return last;
         }
 
+        if (reuse && _objects is { } objects)
+        {
+            // Every draw and dispatch that was given the last snapshot is queued by now.
+            if (_lastSnapshot is { } replaced)
+            {
+                objects.Retire(objects.Banks, replaced);
+            }
+
+            shell = objects.Take(objects.Banks);
+        }
+
         RegisterBanks snapshot;
         if (shell is null)
         {
@@ -241,6 +320,8 @@ public sealed class RegisterBanks
         }
 
         snapshot.IsSnapshot = true;
+        snapshot.SnapshotSerial = Interlocked.Increment(ref _snapshotSerials);
+        snapshot._snapshotShaderHash = _objects is not null && StreamObjects.Verifies ? snapshot.ShaderHash() : 0;
         snapshot.CompositeDepthSizeXy = CompositeDepthSizeXy;
         snapshot.UserDataMarker = UserDataMarker;
         snapshot.IndexTypeAndSize = IndexTypeAndSize;
@@ -488,6 +569,68 @@ public sealed class RegisterBanks
         return true;
     }
 
+    // A part the last snapshot shares, replaced by a copy before its next write: in an object the stream is done with, when
+    // there is one. The part it replaces is only in snapshots of work queued before (StreamObjects).
+    private VertexStageRegisters OwnStage(VertexStageRegisters shared)
+    {
+        if (_objects?.Take(_objects.VertexStages) is not { } own)
+        {
+            own = shared.ShallowCopy();
+        }
+        else
+        {
+            shared.ShareInto(own);
+        }
+
+        _objects?.Retire(_objects.VertexStages, shared);
+        return own;
+    }
+
+    private PixelStageRegisters OwnStage(PixelStageRegisters shared)
+    {
+        if (_objects?.Take(_objects.PixelStages) is not { } own)
+        {
+            own = shared.ShallowCopy();
+        }
+        else
+        {
+            shared.ShareInto(own);
+        }
+
+        _objects?.Retire(_objects.PixelStages, shared);
+        return own;
+    }
+
+    private ComputeStageRegisters OwnStage(ComputeStageRegisters shared)
+    {
+        if (_objects?.Take(_objects.ComputeStages) is not { } own)
+        {
+            own = shared.ShallowCopy();
+        }
+        else
+        {
+            shared.ShareInto(own);
+        }
+
+        _objects?.Retire(_objects.ComputeStages, shared);
+        return own;
+    }
+
+    private UserScalarRegisters OwnScalars(UserScalarRegisters shared)
+    {
+        if (_objects?.Take(_objects.Scalars) is not { } own)
+        {
+            own = shared.Copy();
+        }
+        else
+        {
+            shared.CopyTo(own);
+        }
+
+        _objects?.Retire(_objects.Scalars, shared);
+        return own;
+    }
+
     // The shader bank's offsets: pixel below SPI_SHADER_PGM_LO_VS, the geometry stages up to the
     // compute range, compute from there.
     public void PrepareShaderWrite(uint offset, uint count)
@@ -498,14 +641,14 @@ public sealed class RegisterBanks
         {
             if (_pixelShared)
             {
-                Shader.Pixel = Shader.Pixel.ShallowCopy();
+                Shader.Pixel = OwnStage(Shader.Pixel);
                 _pixelShared = false;
                 SharpEmu.Libs.Diagnostics.RegisterCopyTally.NoteStage();
             }
 
             if (_pixelScalarsShared && Overlaps(offset, last, ShaderRegisterOffset.SpiShaderUserDataPs0))
             {
-                Shader.Pixel.UserScalars = Shader.Pixel.UserScalars.Copy();
+                Shader.Pixel.UserScalars = OwnScalars(Shader.Pixel.UserScalars);
                 _pixelScalarsShared = false;
                 SharpEmu.Libs.Diagnostics.RegisterCopyTally.NoteScalars();
             }
@@ -515,7 +658,7 @@ public sealed class RegisterBanks
         {
             if (_vertexShared)
             {
-                Shader.Vertex = Shader.Vertex.ShallowCopy();
+                Shader.Vertex = OwnStage(Shader.Vertex);
                 _vertexShared = false;
                 SharpEmu.Libs.Diagnostics.RegisterCopyTally.NoteStage();
             }
@@ -523,28 +666,28 @@ public sealed class RegisterBanks
             var vertex = Shader.Vertex;
             if (_hullScalarsShared && Overlaps(offset, last, ShaderRegisterOffset.SpiShaderUserDataHs0))
             {
-                vertex.HullUserScalars = vertex.HullUserScalars.Copy();
+                vertex.HullUserScalars = OwnScalars(vertex.HullUserScalars);
                 _hullScalarsShared = false;
                 SharpEmu.Libs.Diagnostics.RegisterCopyTally.NoteScalars();
             }
 
             if (_geometryScalarsShared && Overlaps(offset, last, ShaderRegisterOffset.SpiShaderUserDataGs0))
             {
-                vertex.GeometryUserScalars = vertex.GeometryUserScalars.Copy();
+                vertex.GeometryUserScalars = OwnScalars(vertex.GeometryUserScalars);
                 _geometryScalarsShared = false;
                 SharpEmu.Libs.Diagnostics.RegisterCopyTally.NoteScalars();
             }
 
             if (_legacyVertexScalarsShared && Overlaps(offset, last, ShaderRegisterOffset.SpiShaderUserDataVs0))
             {
-                vertex.LegacyVertexUserScalars = vertex.LegacyVertexUserScalars.Copy();
+                vertex.LegacyVertexUserScalars = OwnScalars(vertex.LegacyVertexUserScalars);
                 _legacyVertexScalarsShared = false;
                 SharpEmu.Libs.Diagnostics.RegisterCopyTally.NoteScalars();
             }
 
             if (_exportScalarsShared && Overlaps(offset, last, ShaderRegisterOffset.SpiShaderUserDataEs0))
             {
-                vertex.ExportUserScalars = vertex.ExportUserScalars.Copy();
+                vertex.ExportUserScalars = OwnScalars(vertex.ExportUserScalars);
                 _exportScalarsShared = false;
                 SharpEmu.Libs.Diagnostics.RegisterCopyTally.NoteScalars();
             }
@@ -554,14 +697,14 @@ public sealed class RegisterBanks
         {
             if (_computeShared)
             {
-                Shader.Compute = Shader.Compute.ShallowCopy();
+                Shader.Compute = OwnStage(Shader.Compute);
                 _computeShared = false;
                 SharpEmu.Libs.Diagnostics.RegisterCopyTally.NoteStage();
             }
 
             if (_computeScalarsShared && Overlaps(offset, last, ShaderRegisterOffset.ComputeUserData0))
             {
-                Shader.Compute.UserScalars = Shader.Compute.UserScalars.Copy();
+                Shader.Compute.UserScalars = OwnScalars(Shader.Compute.UserScalars);
                 _computeScalarsShared = false;
                 SharpEmu.Libs.Diagnostics.RegisterCopyTally.NoteScalars();
             }

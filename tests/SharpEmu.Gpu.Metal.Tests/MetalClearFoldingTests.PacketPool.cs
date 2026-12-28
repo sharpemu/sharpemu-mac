@@ -73,6 +73,36 @@ public sealed unsafe partial class MetalClearFoldingTests
         }
     }
 
+    // A stage decoded ahead whose draw or dispatch never bound it: the packet goes back once and the next stages take it.
+    [Fact]
+    public void ThePacketOfAStageNobodyBoundGoesBackToThePool()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        var host = (IConcurrentResolveHost)rig.Host;
+        var program = PacketProgram();
+        // Enough for the worker's batch of returns.
+        const int stages = 64;
+        long Round()
+        {
+            var before = rig.Host.PacketsAllocated;
+            for (var index = 0; index < stages; index++)
+            {
+                var stage = new ShaderStageResources { Program = program, Resources = new ResourceSnapshot() };
+                host.PrepareBindingsAhead(in stage, dispatch: true);
+                Assert.IsType<MetalBindingPacket>(stage.Resources.BindingPacket);
+                host.ReleaseBindingsAhead(in stage);
+                Assert.Null(stage.Resources.BindingPacket);
+                host.ReleaseBindingsAhead(in stage);
+            }
+
+            return rig.Host.PacketsAllocated - before;
+        }
+
+        Assert.InRange(Round(), 1, 33);
+        Assert.Equal(0, Round());
+    }
+
     // Asked for every indirect draw and dispatch on the worker: it must not make the closure only the command thread needs.
     [Fact]
     public void AskingForAPendingWriteAllocatesNothing()

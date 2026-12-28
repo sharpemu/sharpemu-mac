@@ -1,14 +1,17 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
+
 namespace SharpEmu.ShaderCompiler.Resources;
 
 public static partial class ResourceMaterializer
 {
     // Reserve the planner's bounded candidate slots when the device can bind them independently.
     // The guest key map stays compact. The module reads its location and length from the draw.
+    // Returns source as it is, or the scratch's Indexed object with the reserved slots.
     private static ResourceSpecialization IndexSampledTables(ShaderResourcePlan plan, ResourceSpecialization source,
-        MaterializedSnapshot? snapshot)
+        MaterializedSnapshot? snapshot, SpecializationScratch scratch)
     {
         var info = plan.Info;
         if (!info.NonUniformImageIndexing || plan.ImageLimits.Resources == 0 ||
@@ -16,18 +19,20 @@ public static partial class ResourceMaterializer
             return source;
 
         // Graphics stages share the set budget. Retain their actual slots and read the map offset and length per draw.
-        int[]? graphicsCandidates = null;
-        if (plan.Stage != ShaderStage.Compute)
+        var graphics = plan.Stage != ShaderStage.Compute;
+        var graphicsCandidates = ClearedCandidateCounts(scratch, graphics ? info.Images.Count : 0);
+        if (graphics)
         {
-            graphicsCandidates = new int[info.Images.Count];
             for (var i = info.Images.Count; i < source.Images.Count; i++)
             {
                 var root = source.Images[i].IndirectRoot;
                 if (root >= graphicsCandidates.Length) return source;
-                graphicsCandidates[root]++;
+                graphicsCandidates[(int)root]++;
             }
         }
-        var roots = new List<(int Index, int Capacity)>();
+        var roots = scratch.Roots;
+        roots.Clear();
+        var size = info.Images.Count;
         for (var i = 0; i < info.Images.Count; i++)
         {
             var image = info.Images[i];
@@ -37,17 +42,17 @@ public static partial class ResourceMaterializer
                 return source;
             var capacity = selector.SharedSelector ? MaxSharedCandidates + 1 : ShaderResourceInfo.MaxIndirectImageCandidates;
             if (selector.DirectCandidates is { } candidates) capacity = Math.Min(capacity, candidates.Count);
-            if (graphicsCandidates != null) capacity = 1 + graphicsCandidates[i];
+            if (graphics) capacity = 1 + graphicsCandidates[i];
             else if (capacity < 2) return source;
             roots.Add((i, capacity));
+            size += capacity - 1;
         }
         if (roots.Count == 0) return source;
-        var size = info.Images.Count + roots.Sum(root => root.Capacity - 1);
         if (size > plan.ImageLimits.Resources || (ulong)size > plan.ImageLimits.SampledImages + (ulong)plan.ImageLimits.StorageImages)
             return source;
 
-        var result = source.Clone();
-        result.Images.RemoveRange(info.Images.Count, result.Images.Count - info.Images.Count);
+        var result = scratch.Indexed;
+        result.FillFrom(source, info.Images.Count, size);
         result.ImageDescriptorGroups.Clear();
         var words = snapshot == null ? null : new uint[size][];
         var original = snapshot?.FlattenedTable;
@@ -61,7 +66,6 @@ public static partial class ResourceMaterializer
         }
 
         var mappedCandidates = 0;
-        var empty = new uint[8];
         for (var r = 0; r < roots.Count; r++)
         {
             var (root, capacity) = roots[r];
@@ -75,19 +79,28 @@ public static partial class ResourceMaterializer
 
             // Keep the missing key at slot zero. Place other typed views at the end so their positions
             // do not move when the number of descriptors matching the root changes.
-            var candidates = new List<int>();
+            var candidates = scratch.Candidates;
+            candidates.Clear();
+            var others = 0;
             for (var i = info.Images.Count; i < source.Images.Count; i++)
-                if (source.Images[i].IndirectRoot == root) candidates.Add(i);
+            {
+                if (source.Images[i].IndirectRoot != root) continue;
+                candidates.Add(i);
+                if (source.Images[i] != shape) others++;
+            }
+
             if (candidates.Count >= capacity) return source;
             mappedCandidates += candidates.Count;
             var start = result.Images.Count;
             var next = 1;
-            var other = capacity - candidates.Count(i => source.Images[i] != shape);
-            var slots = new int[candidates.Count + 1];
+            var other = capacity - others;
+            var slots = scratch.Slots;
+            CollectionsMarshal.SetCount(slots, candidates.Count + 1);
+            slots[0] = 0;
             for (var i = 1; i < capacity; i++)
             {
                 result.Images.Add(shape);
-                if (words != null) words[start + i - 1] = empty;
+                if (words != null) words[start + i - 1] = EmptyImageWords;
             }
             for (var i = 0; i < candidates.Count; i++)
             {
@@ -108,7 +121,7 @@ public static partial class ResourceMaterializer
                 for (var i = 0; i < count; i++)
                 {
                     ref var slot = ref table[offset + 2 + 2 * i];
-                    slot = (uint)slots[slot];
+                    slot = (uint)slots[(int)slot];
                 }
             }
             table[prefix + r] = (uint)offset;
@@ -117,7 +130,6 @@ public static partial class ResourceMaterializer
         if (mappedCandidates != source.Images.Count - info.Images.Count || !plan.ImageLimits.FitsMaterialized(plan, result)) return source;
         if (snapshot != null)
         {
-            snapshot.CompactImageSpecialization = source;
             snapshot.Images = words!;
             snapshot.FlattenedTable = table!;
         }

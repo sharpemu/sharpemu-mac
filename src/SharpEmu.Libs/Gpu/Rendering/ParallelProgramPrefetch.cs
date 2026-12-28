@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.Diagnostics;
+using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.VideoOut;
@@ -15,13 +16,15 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 // GPU-ownership state; otherwise it resolves the draw itself.
 public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 {
-    public sealed class Job(RegisterBanks banks, long gate, bool indexed = false, int startInstanceUserData = -1)
+    public sealed class Job
     {
-        internal readonly RegisterBanks Banks = banks;
-        internal readonly bool Indexed = indexed;
-        internal readonly int StartInstanceUserData = startInstanceUserData;
+        internal RegisterBanks Banks = null!;
+        // Which snapshot Banks was when the job was submitted (RegisterBanks.VerifySnapshot).
+        internal long BanksSerial;
+        internal bool Indexed;
+        internal int StartInstanceUserData;
         // The count of stream items other than draws that must have run before the job resolves.
-        internal readonly long Gate = gate;
+        internal long Gate;
         internal GraphicsProgramInputs Inputs;
         internal GraphicsPrograms? Programs;
         internal object? Assumptions;
@@ -65,6 +68,40 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         // The program cache stamp the resolution began under (IShaderPipelineProvider.ProgramState): a take under
         // another one is refused, since a lookup made now may find a replaced entry (replanned).
         internal ProgramStateStamp ProgramState;
+
+        // Everything back to a new job's: this one may be a finished one used again (StreamObjects.Jobs).
+        internal Job For(RegisterBanks banks, long gate, bool indexed = false, int startInstanceUserData = -1)
+        {
+            Banks = banks;
+            BanksSerial = banks.SnapshotSerial;
+            Indexed = indexed;
+            StartInstanceUserData = startInstanceUserData;
+            Gate = gate;
+            Inputs = default;
+            Programs = null;
+            Assumptions = null;
+            Compute = null;
+            ComputeResult = null;
+            ComputeRefusal = default;
+            ResolveTicks = 0;
+            Index = 0;
+            Shard = 0;
+            State = 0;
+            Kind = 0;
+            CountsAddress = 0;
+            Started = false;
+            GateWaited = false;
+            FullGate = 0;
+            ExecutedAtStart = 0;
+            ResolvedAt = 0;
+            TracedSubmit = 0;
+            CensusReads = null;
+            CensusRefusals = null;
+            LastCollectGate = 0;
+            ResolveState = null;
+            ProgramState = default;
+            return this;
+        }
     }
 
     /// <summary>
@@ -248,7 +285,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     private readonly IConcurrentResolveHost _concurrent;
 
     // What a dispatch's program resolution reads besides its banks.
-    internal sealed record ComputeArguments(uint DispatchInitiator, uint GroupsX, uint GroupsY, uint GroupsZ, bool Indirect)
+    internal readonly record struct ComputeArguments(uint DispatchInitiator, uint GroupsX, uint GroupsY, uint GroupsZ, bool Indirect)
     {
         // Equality with the dispatch's own arguments, without a record made for each take to compare against.
         public bool Matches(uint dispatchInitiator, uint groupsX, uint groupsY, uint groupsZ, bool indirect) =>
@@ -426,6 +463,40 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
     private long _droppedCount;
 
+    /// <summary>
+    /// The draw or dispatch the job was submitted for has run, whether or not it took its programs. On the thread that runs
+    /// them: what the host decoded ahead for a stage nobody bound goes back (IConcurrentResolveHost.ReleaseBindingsAhead).
+    /// </summary>
+    public void Retire(Job? job)
+    {
+        // Still queued or being resolved (it was dropped): what it makes is the collector's.
+        if (job is not { State: 1 })
+        {
+            return;
+        }
+
+        if (job.Compute is not null)
+        {
+            if (job.ComputeResult is { Available: true } program)
+            {
+                _concurrent.ReleaseBindingsAhead(program.Input.Stage);
+            }
+        }
+        else if (job.Programs is { Available: true } programs)
+        {
+            _concurrent.ReleaseBindingsAhead(programs.VertexInput.Stage);
+            if (job.Inputs.PixelActive)
+            {
+                _concurrent.ReleaseBindingsAhead(programs.PixelInput.Stage);
+            }
+        }
+
+        // The job itself may wait a while to be used again (StreamObjects.Jobs). Only what the resolving thread is done with
+        // once it has set the state.
+        job.Programs = null;
+        job.ComputeResult = null;
+    }
+
     public void DropGraphics(RegisterBanks banks)
     {
         if (Current is { Compute: null } job && ReferenceEquals(job.Banks, banks))
@@ -445,6 +516,9 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     public long TakeDroppedCount() => Interlocked.Exchange(ref _droppedCount, 0);
 
     public long Submitted { get; private set; }
+
+    /// <summary>The first jobs submitted, in number, that are all finished: no resolving thread reads one of them again.</summary>
+    internal long FinishedJobs => Volatile.Read(ref _finished);
 
     // What became of the jobs since the last TakeCounters: resolved, abandoned (the resolution threw),
     // taken by their draw, refused when taken (inputs or ownership changed), and the worker's wait.
@@ -697,11 +771,12 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     public Job Submit(RegisterBanks banks, long gate = 0, bool indexed = false, int startInstanceUserData = -1) =>
         SubmitDrawAhead(banks, gate, gate, indexed, startInstanceUserData);
 
+    // into: a finished job nothing reads any more, used again for this one (StreamObjects).
     // A draw's job whose resolution may start once the first gate items ran, before the rest up to fullGate (dispatches
     // and collector calls only, the sink's DispatchGate) did; with gate == fullGate, Submit.
     // countsAddress: the record of a non-indexed indirect draw (Job.CountsAddress).
     public Job SubmitDrawAhead(RegisterBanks banks, long gate, long fullGate, bool indexed = false, int startInstanceUserData = -1,
-        ulong countsAddress = 0)
+        ulong countsAddress = 0, Job? into = null)
     {
         fullGate = Math.Max(gate, fullGate);
         // The command thread alone submits draws with a gate.
@@ -711,10 +786,11 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         }
 
         _lastDrawGate = fullGate;
-        return Enqueue(new Job(banks, gate, indexed, startInstanceUserData)
-        {
-            FullGate = fullGate, LastCollectGate = _lastCollectGate, CountsAddress = countsAddress,
-        });
+        var job = (into ?? new Job()).For(banks, gate, indexed, startInstanceUserData);
+        job.FullGate = fullGate;
+        job.LastCollectGate = _lastCollectGate;
+        job.CountsAddress = countsAddress;
+        return Enqueue(job);
     }
 
     private Job Enqueue(Job job)
@@ -752,9 +828,11 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
     // A dispatch's job. Its gate may stop short of the dispatches just before it (the sink's DispatchGate): its program
     // then resolves while they run, and the take checks it against what they did (TryTakeCompute).
-    public Job SubmitCompute(RegisterBanks banks, long gate, uint dispatchInitiator, uint groupsX, uint groupsY, uint groupsZ, bool indirect)
+    public Job SubmitCompute(RegisterBanks banks, long gate, uint dispatchInitiator, uint groupsX, uint groupsY, uint groupsZ, bool indirect,
+        Job? into = null)
     {
-        var job = new Job(banks, gate) { Compute = new ComputeArguments(dispatchInitiator, groupsX, groupsY, groupsZ, indirect) };
+        var job = (into ?? new Job()).For(banks, gate);
+        job.Compute = new ComputeArguments(dispatchInitiator, groupsX, groupsY, groupsZ, indirect);
         Interlocked.Increment(ref _computeSubmitted);
         return Enqueue(job);
     }
@@ -1822,15 +1900,18 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
                     job.GateWaited = true;
                 }
 
-                var gateStarted = job.Gate > Volatile.Read(ref _executedGate) || _paused ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                if (job.Gate > Volatile.Read(ref _executedGate))
+                // The gate as of now: once this thread lets go of the lock the job may finish and be used again.
+                var gate = job.Gate;
+                var index = job.Index;
+                var gateStarted = gate > Volatile.Read(ref _executedGate) || _paused ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                if (gate > Volatile.Read(ref _executedGate))
                 {
                     // The gate usually opens within a few items: spin before sleeping.
                     Monitor.Exit(_lock);
                     try
                     {
                         var spinner = new SpinWait();
-                        for (var spin = 0; spin < 50 && job.Gate > Volatile.Read(ref _executedGate); spin++)
+                        for (var spin = 0; spin < 50 && gate > Volatile.Read(ref _executedGate); spin++)
                         {
                             spinner.SpinOnce(sleep1Threshold: -1);
                         }
@@ -1841,10 +1922,10 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
                     }
                 }
 
-                while ((_paused || job.Gate > Volatile.Read(ref _executedGate)) && !_stopping)
+                while ((_paused || gate > Volatile.Read(ref _executedGate)) && !_stopping)
                 {
-                    Interlocked.Exchange(ref shard.SleepingOnGate, _paused ? long.MaxValue : job.Gate);
-                    if (!_paused && job.Gate <= Volatile.Read(ref _executedGate))
+                    Interlocked.Exchange(ref shard.SleepingOnGate, _paused ? long.MaxValue : gate);
+                    if (!_paused && gate <= Volatile.Read(ref _executedGate))
                     {
                         break;
                     }
@@ -1862,7 +1943,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
                     Interlocked.Add(ref _gateTicks, System.Diagnostics.Stopwatch.GetTimestamp() - gateStarted);
                     if (FrameTrace.On)
                     {
-                        FrameTrace.Wait(FrameTraceWait.ResolverGate, gateStarted, (ulong)job.Gate, (ulong)job.Index);
+                        FrameTrace.Wait(FrameTraceWait.ResolverGate, gateStarted, (ulong)gate, (ulong)index);
                     }
                 }
 
@@ -1871,8 +1952,9 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
                     return;
                 }
 
-                // The caller took the head while this thread waited for its gate (TryResolveOnCaller).
-                if (shard.Running || !queue.TryPeek(out var head) || !ReferenceEquals(head, job))
+                // The caller took the head while this thread waited for its gate (TryResolveOnCaller), and the job may even
+                // be the head again, for a later draw with its own gate (StreamObjects).
+                if (shard.Running || !queue.TryPeek(out var head) || !ReferenceEquals(head, job) || job.Gate > Volatile.Read(ref _executedGate))
                 {
                     shard.WorkerClaimed = false;
                     continue;
@@ -1959,6 +2041,10 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         try
         {
             ResolveCoreTraced(job);
+            if (StreamObjects.Verifies)
+            {
+                job.Banks.VerifySnapshot(job.BanksSerial);
+            }
         }
         finally
         {

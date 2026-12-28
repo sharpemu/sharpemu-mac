@@ -164,6 +164,12 @@ public interface IConcurrentResolveHost
     void PrepareBindingsAhead(in ShaderStageResources stage, bool dispatch)
     {
     }
+
+    // On the render thread, once the draw or dispatch such a stage was resolved for has run: whatever was decoded ahead of it
+    // and not bound may be reused. The stage may still be bound later, and is decoded there then.
+    void ReleaseBindingsAhead(in ShaderStageResources stage)
+    {
+    }
 }
 
 // What a dispatch did beyond encoding GPU work (IProgramPrefetch.NoteDispatchEffect).

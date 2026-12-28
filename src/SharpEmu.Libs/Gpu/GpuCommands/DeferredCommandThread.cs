@@ -442,6 +442,13 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
     /// </summary>
     public long StorePosition => Volatile.Read(ref _storePosition);
 
+    // AgcExports.IDeferredWorkSink.CountsItems.
+    public bool CountsItems => true;
+
+    public long QueuedItems => Volatile.Read(ref _queuedPosition);
+
+    public long RanItems => Volatile.Read(ref _ranPosition);
+
     public StoreSource LastStoreSource => _storeSource;
 
     /// <summary>The items queued and not run yet, in all and behind a position (for the reports).</summary>
