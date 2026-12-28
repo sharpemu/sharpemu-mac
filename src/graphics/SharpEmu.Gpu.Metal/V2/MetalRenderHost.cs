@@ -458,6 +458,7 @@ internal sealed partial class MetalRenderHost :
         _submissionSerial = ++_nextSerial;
         _transferTexturesInBuffer.Clear();
         var completed = CompletedSerial;
+        NoteDeadPieces();
         _guestMemory.BeginSubmission(_submissionSerial, completed);
         _guestMemory.AttachSubmissionResidencyAhead(_commandBuffer);
         OrderBehindReplacedWindows();

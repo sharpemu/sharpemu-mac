@@ -560,6 +560,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
                 _partition.Normalize(_completedSerial - IdleWindowSerials, _pinnedWindows, _retiredScratch);
             }
 
+            RelayDeadPiecesLocked();
             ApplySingleCopyHolesLocked();
             // The replaced windows the GPU is done with go here, at every submission: a stream
             // that never waits for the GPU (Astro Bot's whole run: host_waits=0) never reached
@@ -2313,7 +2314,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     /// <summary>The residency counters of the 2 s line, reset.</summary>
     internal string TakeResidencyCounters() =>
         $"queue_set_commits={Interlocked.Exchange(ref _queueSetCommits, 0)}" +
-        (_submissionResidency is { } sets ? " " + sets.TakeCounters() : string.Empty);
+        (_submissionResidency is { } sets ? " " + sets.TakeCounters() : string.Empty) + TakeDeadPieceCounters();
 
     /// <summary>Attaches the residency set to a queue, once per queue.</summary>
     public void AttachToQueue(MetalQueue queue)

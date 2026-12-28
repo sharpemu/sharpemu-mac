@@ -2747,6 +2747,7 @@ internal sealed partial class MetalRenderHost
         }
 
         BeginDeviceAddressReach();
+        CheckDeadPieces(gpuMemory);
         var table = _deviceAddressTableBuilder;
         if (_singleCopy is { } singleCopy)
         {
