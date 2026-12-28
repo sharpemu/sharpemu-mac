@@ -43,8 +43,8 @@ internal sealed class MacSandboxDenyMonitor : IDisposable
         error = null;
         try
         {
-            // posix_spawn (HostChildProcess), not Process.Start: this GUI may be the x86-64 process, where a fork
-            // under Rosetta can freeze it against the GC. Same group and stdin as Process.Start gave the tool.
+            // posix_spawn (HostChildProcess), not Process.Start, whose fork can freeze this process against the
+            // GC. Same group and stdin as Process.Start gave the tool.
             var process = HostChildProcess.Start(new HostChildProcessStartInfo(LogTool,
                 ["stream", "--style", "ndjson", "--level", "default", "--predicate", Predicate])
             {

@@ -249,8 +249,8 @@ public static class MacAppBundleUpdater
                     "The installed bundle has no Contents/MacOS/SharpEmu to run the update helper from.");
             }
 
-            // posix_spawn on macOS (HostChildProcess): the GUI may be the x86-64 process, where a fork under Rosetta
-            // makes a GC stall likelier. Same process group, stdio and working directory as Process.Start gave.
+            // posix_spawn on macOS (HostChildProcess). Same process group, stdio and working directory as Process.Start
+            // gave.
             var start = new HostChildProcessStartInfo(helperExecutable,
                 HelperArguments(Environment.ProcessId, staging, bundle, errorLog))
             {
@@ -841,8 +841,8 @@ public static class MacAppBundleUpdater
 
     /// <summary>
     /// Runs <paramref name="file"/> to completion (five minutes at most) and returns its exit code, stdout and stderr. On
-    /// macOS through <see cref="HostChildProcess"/> (posix_spawn): the update helper is the x86-64 binary, where a
-    /// fork under Rosetta makes a GC stall likelier, and a stall mid-swap could leave a half-installed app.
+    /// macOS through <see cref="HostChildProcess"/> (posix_spawn): a fork can stall against the GC, and a stall mid-swap
+    /// could leave a half-installed app.
     /// </summary>
     public static (int ExitCode, string Output, string Error) RunTool(string file, params string[] arguments) =>
         RunTool(ToolTimeout, file, arguments);

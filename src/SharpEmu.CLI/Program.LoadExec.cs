@@ -31,7 +31,6 @@ internal static partial class Program
     private static int RunGnmChild(string[] args)
     {
         var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Cannot find the emulator executable.");
-        // posix_spawn on macOS: this x86-64 process runs under Rosetta, where a fork makes a GC stall likelier.
         // The child shares this process group and stdio, as a Process.Start child did.
         using var child = HostChildProcess.Start(new HostChildProcessStartInfo(executable, args) { OwnProcessGroup = false });
         void StopChild()

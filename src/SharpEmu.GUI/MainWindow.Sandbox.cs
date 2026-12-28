@@ -23,9 +23,10 @@ public partial class MainWindow
     private void InitializeSandboxControls()
     {
         // Windows: AppContainer. macOS: a Seatbelt profile the game process applies to itself (SeatbeltSandbox).
-        var supported = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS();
-        SandboxRow.IsVisible = supported;
-        SandboxCleanupRow.IsVisible = supported;
+        // The emulator refuses that profile while it has no separate GPU process, so on macOS the rows appear only for
+        // settings that still ask for the sandbox (SetSandboxToggle): games do not start until it is turned off here.
+        SandboxRow.IsVisible = OperatingSystem.IsWindows();
+        SandboxCleanupRow.IsVisible = OperatingSystem.IsWindows();
         SandboxToggle.IsCheckedChanged += (_, _) => OnSandboxToggleChanged();
         SandboxCleanupButton.Click += (_, _) => OnSandboxCleanupClicked();
         if (OperatingSystem.IsMacOS())
@@ -38,6 +39,12 @@ public partial class MainWindow
 
     private void SetSandboxToggle(bool value)
     {
+        if (value && OperatingSystem.IsMacOS())
+        {
+            SandboxRow.IsVisible = true;
+            SandboxCleanupRow.IsVisible = true;
+        }
+
         _sandboxToggleSyncing = true;
         try
         {
@@ -126,9 +133,8 @@ public partial class MainWindow
 
         try
         {
-            // macOS only (Windows cleans up in this process). posix_spawn (HostChildProcess), not Process.Start: this
-            // GUI may be the x86-64 process, where a fork under Rosetta can freeze it against the GC. Same group and
-            // working directory as Process.Start gave it.
+            // macOS only (Windows cleans up in this process). posix_spawn (HostChildProcess), not Process.Start,
+            // whose fork can freeze this process against the GC. Same group and working directory as Process.Start gave it.
             using var child = SharpEmu.GpuRemote.HostChildProcess.Start(
                 new SharpEmu.GpuRemote.HostChildProcessStartInfo(_emulatorExePath, [SandboxCleanupArgument])
                 {

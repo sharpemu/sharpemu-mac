@@ -68,7 +68,7 @@ public static class Updater
     /// Null when this installation can replace itself; otherwise the reason it cannot, which the dialog shows next
     /// to the download-page button. A macOS .app bundle updates as a whole bundle (<see cref="MacAppBundleUpdater"/>);
     /// a loose macOS install updates like Windows/Linux, but only when this process is the SharpEmu executable of a
-    /// writable directory (the arm64 GUI host of a build tree is not, and would be overwritten by x64 files).
+    /// writable directory.
     /// </summary>
     public static UpdateRefusedException? CheckInstallable()
     {
@@ -239,8 +239,8 @@ public static class Updater
 
     /// <summary>
     /// Starts the update installer or the updated SharpEmu, which outlives this process, in this process's group with
-    /// its stdio. On macOS through posix_spawn (<see cref="HostChildProcess"/>): this may be the x86-64 process, where a
-    /// fork under Rosetta can freeze it against the GC. Its exit is still reaped should it end before this process.
+    /// its stdio. On macOS through posix_spawn (<see cref="HostChildProcess"/>), not a fork. Its exit is still reaped
+    /// should it end before this process.
     /// </summary>
     public static void StartReplacement(string file, IReadOnlyList<string> arguments, string workingDirectory, string failure)
     {
@@ -753,12 +753,6 @@ public static class Updater
             ? platform
             : throw new PlatformNotSupportedException("SharpEmu updates require a Windows or Linux x64 process, or macOS.");
 
-#if SHARPEMU_NATIVE_ARM64
-    private const bool TranslatesGuestCode = true;
-#else
-    private const bool TranslatesGuestCode = false;
-#endif
-
     private static bool TryGetPlatform([NotNullWhen(true)] out PlatformInfo? platform)
     {
         platform = SelectPlatform(
@@ -766,22 +760,19 @@ public static class Updater
             OperatingSystem.IsWindows(),
             OperatingSystem.IsLinux(),
             RuntimeInformation.ProcessArchitecture,
-            MacAppBundleUpdater.FindBundleRoot(AppContext.BaseDirectory) is not null,
-            TranslatesGuestCode);
+            MacAppBundleUpdater.FindBundleRoot(AppContext.BaseDirectory) is not null);
         return platform is not null;
     }
 
     /// <summary>
-    /// The release stream this installation updates from. macOS publishes one osx-x64 build in two packagings: the
-    /// .app bundle zip (stream <c>osx-x64-app</c>) for a bundle, whose GUI runs as arm64, and the flat tarball
-    /// (<c>osx-x64</c>) for a loose install. The native arm64 build follows streams of its own, so that it never
-    /// replaces itself with the one that needs Rosetta. The process's architecture does not tell the two apart.
-    /// Other platforms need the checking process itself to be x64.
+    /// The release stream this installation updates from. macOS publishes one osx-arm64 build in two packagings: the
+    /// .app bundle zip (stream <c>osx-arm64-app</c>) for a bundle and the flat tarball (<c>osx-arm64</c>) for a loose
+    /// install. The osx-x64 and osx-x64-app streams belong to the retired builds that ran under Rosetta: those
+    /// installations accept any macOS, so nothing may be published there that needs a newer one. Other platforms need
+    /// the checking process itself to be x64.
     /// </summary>
-    public static PlatformInfo? SelectPlatform(bool isMacOS, bool isWindows, bool isLinux, Architecture architecture, bool inAppBundle,
-        bool translatesGuestCode = false) =>
-        isMacOS && translatesGuestCode ? inAppBundle ? new("osx-arm64-app", ".zip", "SharpEmu", AppBundle: true) : new("osx-arm64", ".tar.gz", "SharpEmu", AppBundle: false)
-        : isMacOS ? inAppBundle ? new("osx-x64-app", ".zip", "SharpEmu", AppBundle: true) : new("osx-x64", ".tar.gz", "SharpEmu", AppBundle: false)
+    public static PlatformInfo? SelectPlatform(bool isMacOS, bool isWindows, bool isLinux, Architecture architecture, bool inAppBundle) =>
+        isMacOS ? inAppBundle ? new("osx-arm64-app", ".zip", "SharpEmu", AppBundle: true) : new("osx-arm64", ".tar.gz", "SharpEmu", AppBundle: false)
         : architecture != Architecture.X64 ? null
         : isWindows ? new("win-x64", ".zip", "SharpEmu.exe", AppBundle: false)
         : isLinux ? new("linux-x64", ".tar.gz", "SharpEmu", AppBundle: false)

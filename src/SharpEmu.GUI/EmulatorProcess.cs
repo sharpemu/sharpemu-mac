@@ -408,9 +408,8 @@ internal sealed class EmulatorProcess : IDisposable
     }
 
     /// <summary>
-    /// macOS: as the Process.Start path, through posix_spawn (<see cref="HostChildProcess"/>): this GUI may be the
-    /// x86-64 process, where a fork under Rosetta can freeze it against the GC. The emulator stays in this process's
-    /// group, shares its stdin, and makes itself a group leader when it starts (OwnerProcessWatch), as before.
+    /// macOS: as the Process.Start path, through posix_spawn (<see cref="HostChildProcess"/>), because a fork
+    /// can freeze this process against the GC. The emulator stays in this process's group, shares its stdin, and makes itself a group leader when it starts (OwnerProcessWatch), as before.
     /// </summary>
     private void StartSpawned(string exePath, IReadOnlyList<string> arguments, string directory,
         IReadOnlyDictionary<string, string?> childEnvironment, ILauncherInputSettingsChannel? inputChannel)

@@ -66,10 +66,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
   <!-- the Linux signal context layouts. Kept in its own block so the         -->
   <!-- concurrent namespace/IVT work merges cleanly.                          -->
   <!-- ===================================================================== -->
-  <PropertyGroup Condition="'$(_SharpEmuHostOS)' == 'macos' And '$(SharpEmuNativeArm64)' != 'true'">
-    <DefineConstants>$(DefineConstants);SHARPEMU_CPU_MACOS_X64</DefineConstants>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(_SharpEmuHostOS)' == 'macos' And '$(SharpEmuNativeArm64)' == 'true'">
+  <PropertyGroup Condition="'$(_SharpEmuHostOS)' == 'macos'">
     <DefineConstants>$(DefineConstants);SHARPEMU_CPU_MACOS_ARM64</DefineConstants>
   </PropertyGroup>
   <PropertyGroup Condition="'$(_SharpEmuHostOS)' == 'linux'">
@@ -79,10 +76,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <DefineConstants>$(DefineConstants);SHARPEMU_CPU_WINDOWS_X64</DefineConstants>
   </PropertyGroup>
 
-  <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'macos' And '$(SharpEmuNativeArm64)' != 'true'">
-    <ProjectReference Include="..\platforms\macos\SharpEmu.Cpu.DirectExecution.MacOS.X64\SharpEmu.Cpu.DirectExecution.MacOS.X64.csproj" />
-  </ItemGroup>
-  <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'macos' And '$(SharpEmuNativeArm64)' == 'true'">
+  <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'macos'">
     <ProjectReference Include="..\platforms\macos\SharpEmu.Cpu.DirectExecution.MacOS.Arm64\SharpEmu.Cpu.DirectExecution.MacOS.Arm64.csproj" />
   </ItemGroup>
   <ItemGroup Condition="'$(_SharpEmuHostOS)' == 'linux'">
@@ -120,9 +114,6 @@ SPDX-License-Identifier: GPL-2.0-or-later
   <ItemGroup Condition="'$(_SharpEmuTargetsMac)' == 'true'">
     <ProjectReference Include="..\graphics\SharpEmu.Gpu.Metal\SharpEmu.Gpu.Metal.csproj" />
     <ProjectReference Include="..\platforms\macos\SharpEmu.Platform.MacOS\SharpEmu.Platform.MacOS.csproj" />
-    <!-- The two-process split's guest side (SHARPEMU_GPU_PROCESS=1). The GPU host it starts,
-         SharpEmu.GpuHost, is built on its own (osx-arm64), next to this output. -->
-    <ProjectReference Include="..\SharpEmu.GpuSplit\SharpEmu.GpuSplit.csproj" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(_SharpEmuTargetsMac)' != 'true'">
@@ -135,12 +126,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
          console window; CLI mode re-attaches to the parent terminal's console. -->
     <OutputType>WinExe</OutputType>
     <AssemblyName>SharpEmu</AssemblyName>
-    <!-- osx-x64 is the macOS target that ships: the CPU backend executes guest
-         x86-64 natively, so on Apple Silicon it runs under Rosetta 2. The
-         native arm64 build has to be asked for; see
-         RejectUnrunnableMacRuntimeIdentifier below. -->
-    <RuntimeIdentifiers>win-x64;linux-x64;osx-x64</RuntimeIdentifiers>
-    <RuntimeIdentifiers Condition="'$(SharpEmuNativeArm64)' == 'true'">osx-arm64</RuntimeIdentifiers>
+    <!-- macOS translates guest x86-64 code in a native arm64 process; Windows and Linux run it in an x64 one. -->
+    <RuntimeIdentifiers>win-x64;linux-x64;osx-arm64</RuntimeIdentifiers>
     <!-- A plain "dotnet publish" with no -r defaults $(RuntimeIdentifier) to
          the host's own RID; see Directory.Build.props, which is where that
          default actually has to live (PublishDir's RID suffix is decided
@@ -195,49 +182,15 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
 
-  <ItemGroup Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('osx'))">
-    <!-- W^X double-maps every JIT code page: the runtime writes through an RW
-         alias and executes through a separate RX one. Under Rosetta 2 that extra
-         mapping is pure overhead on a path the emulator hammers — guest code is
-         translated continuously, not just at startup — and it buys nothing here,
-         because the process already holds
-         com.apple.security.cs.allow-unsigned-executable-memory and maps
-         guest-supplied pages executable by design. Turning it off is measurable:
-         about 0.6 s off Dreaming Sarah's time to guest boot complete.
-
-         Set as a host config property rather than DOTNET_EnableWriteXorExecute
-         because that is the form that survives every launch path. CoreCLR reads
-         it with Configuration::GetKnobBooleanValue("System.Runtime.
-         EnableWriteXorExecute", EXTERNAL_EnableWriteXorExecute), so the
-         environment variable still wins when set, and the property applies when
-         it is not — including when the bundle's Mach-O is exec'd directly, where
-         Info.plist LSEnvironment would not be read at all.
-
-         osx-x64 only. On Apple-silicon arm64 hosts IsWXORXEnabled() returns true
-         unconditionally and neither form has any effect. -->
-    <RuntimeHostConfigurationOption Include="System.Runtime.EnableWriteXorExecute" Value="false" Condition="'$(SharpEmuNativeArm64)' != 'true'" />
-  </ItemGroup>
-
-  <!-- Background GC's write-watch revisit calls FlushProcessWriteBuffers,
-       which on macOS uses thread_get_register_pointer_values; under Rosetta 2
-       that Mach call can stall indefinitely on threads executing translated
-       guest code, wedging the whole runtime (every allocating thread then
-       blocks behind the never-finishing GC). Non-concurrent GC never takes
-       that path. Windows and Linux keep concurrent GC, and so does the native
-       arm64 build, which has no Rosetta to stall in: without it a full
-       collection stopped Demon's Souls for 140-160 ms every 40 s. -->
-  <PropertyGroup Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('osx')) And '$(SharpEmuNativeArm64)' != 'true'">
-    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
-  </PropertyGroup>
-
-  <!-- The native arm64 build does the GPU's work in its own process, so it needs the collector the split's GPU host
-       has (GpuProcessLauncher): server GC with four heaps, which collects in parallel. One heap stopped every thread
-       for 10-60 ms at a time in Hades. The heap ranges do not reach the PS5 image bases: an arm64 process has them
-       above the window of moved addresses. DOTNET_gcServer=0 goes back. -->
-  <PropertyGroup Condition="'$(SharpEmuNativeArm64)' == 'true'">
+  <!-- One process does the GPU's work too, so it needs a collector that works in parallel: server GC with four heaps.
+       One heap stopped every thread for 10-60 ms at a time in Hades. Full collections run in the background
+       (ConcurrentGarbageCollection above): without that, one stopped Demon's Souls for 140-160 ms every 40 s. The heap
+       ranges do not reach the PS5 image bases: an arm64 process has them above the window of moved addresses.
+       DOTNET_gcServer=0 goes back. -->
+  <PropertyGroup Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('osx'))">
     <ServerGarbageCollection>true</ServerGarbageCollection>
   </PropertyGroup>
-  <ItemGroup Condition="'$(SharpEmuNativeArm64)' == 'true'">
+  <ItemGroup Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('osx'))">
     <RuntimeHostConfigurationOption Include="System.GC.HeapCount" Value="4" />
   </ItemGroup>
 
@@ -251,14 +204,18 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="7" />
   </ItemGroup>
 
-  <!-- osx-arm64 without SharpEmuNativeArm64 is a mistake: it would combine an arm64
-       process with a CPU backend and a page size made for x86-64, and exit with
-       code 5 on launch. The same holds for the other way round. Fail loudly at
-       build time instead of shipping a binary that only fails once a user runs it. -->
-  <Target Name="RejectUnrunnableMacRuntimeIdentifier"
-    BeforeTargets="BeforeBuild;CollectPackageReferences;Publish"
-    Condition="('$(RuntimeIdentifier)' == 'osx-arm64') != ('$(SharpEmuNativeArm64)' == 'true')">
-    <Error Text="osx-arm64 and -p:SharpEmuNativeArm64=true go together: that build translates guest x86-64 code. The build that ships is osx-x64, which runs under Rosetta 2 on Apple Silicon." />
+  <!-- The only macOS build is osx-arm64: an osx-x64 one would combine an x64 process with a CPU backend and a page size
+       made for arm64, and could not start a game. For the same reason a macOS build needs a Mac, and a Windows or Linux
+       one something else: the libraries they share have the page size compiled in and are built without a RID, for the
+       build machine (SharpEmuTargetsMacOS in Directory.Build.props). Fail at build time instead. -->
+  <Target Name="RejectUnrunnableRuntimeIdentifier"
+    BeforeTargets="BeforeBuild;CollectPackageReferences;Publish">
+    <Error Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('osx')) And '$(RuntimeIdentifier)' != 'osx-arm64'"
+      Text="$(RuntimeIdentifier) is not built any more. SharpEmu for macOS is osx-arm64: it translates guest x86-64 code and does not need Rosetta 2." />
+    <Error Condition="'$(SharpEmuTargetsMacOS)' == 'true' And !$([MSBuild]::IsOSPlatform('OSX'))"
+      Text="$(RuntimeIdentifier) can only be built on macOS: the shared libraries have the build machine's page size compiled in." />
+    <Error Condition="'$(SharpEmuTargetsMacOS)' != 'true' And $([MSBuild]::IsOSPlatform('OSX'))"
+      Text="$(RuntimeIdentifier) cannot be built on macOS: the shared libraries have the build machine's page size (16 KiB) compiled in." />
   </Target>
 
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
@@ -336,7 +293,6 @@ SPDX-License-Identifier: GPL-2.0-or-later
       $(BaseIntermediateOutputPath)ffmpeg-runtime/$(FfmpegRuntimeTag)/$(RuntimeIdentifier)</FfmpegRuntimeDir>
     <FfmpegRuntimePackage Condition="'$(RuntimeIdentifier)' == 'win-x64'">ffmpeg-windows-x64.zip</FfmpegRuntimePackage>
     <FfmpegRuntimePackage Condition="'$(RuntimeIdentifier)' == 'linux-x64'">ffmpeg-linux-x64.zip</FfmpegRuntimePackage>
-    <FfmpegRuntimePackage Condition="'$(RuntimeIdentifier)' == 'osx-x64'">ffmpeg-macos-x64.zip</FfmpegRuntimePackage>
     <FfmpegRuntimePackage Condition="'$(RuntimeIdentifier)' == 'osx-arm64'">ffmpeg-macos-arm64.zip</FfmpegRuntimePackage>
     <FfmpegRuntimeArchive>$(FfmpegRuntimeDir)/$(FfmpegRuntimePackage)</FfmpegRuntimeArchive>
     <FfmpegRuntimeExtractDir>$(FfmpegRuntimeDir)/extracted</FfmpegRuntimeExtractDir>
