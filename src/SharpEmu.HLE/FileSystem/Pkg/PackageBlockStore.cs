@@ -25,7 +25,7 @@ namespace SharpEmu.HLE.FileSystem.Pkg;
 // is dropped and read from the package again.
 //
 // Reads run on the caller's thread. Writes are copied to a bounded queue for one background thread, and dropped when it is
-// full: the cache never makes the caller wait for the cache's drive.
+// full: the cache never makes a game's read wait for the cache's drive.
 internal sealed class PackageBlockStore : IDisposable
 {
     internal sealed record Options
@@ -73,6 +73,7 @@ internal sealed class PackageBlockStore : IDisposable
     private const int ChunkBits = 14;
     private const int None = -1;
     private const long FreeCheckBytes = 64L << 20;
+    private const int LongRead = 1 << 20;
     // Part of every index checksum: another number makes the entries of an older format invalid, which removes their files.
     private const long FormatSeed = 1;
     private const string LockName = "lock";
@@ -280,9 +281,11 @@ internal sealed class PackageBlockStore : IDisposable
         return done;
     }
 
-    // Queues bytes just read from the package. They are copied; the call never waits for a file.
+    // Queues bytes just read from the package. They are copied; the call never waits for a file, but for a long read: that is a
+    // table read while the package is opened, longer than the queue, and it took the package's drive longer than it waits here.
     public void Store(int package, long offset, ReadOnlySpan<byte> bytes)
     {
+        var waits = bytes.Length >= LongRead;
         for (var done = 0; done < bytes.Length; done += MaxLength)
         {
             var part = bytes.Slice(done, Math.Min(MaxLength, bytes.Length - done));
@@ -292,6 +295,11 @@ internal sealed class PackageBlockStore : IDisposable
                 // The room is taken before the copy, so the copy runs outside the lock.
                 lock (_queueGate)
                 {
+                    while (waits && !_closing && !_stopped && _queuedBytes + part.Length > _options.QueueBytes && _queuedBytes > 0)
+                    {
+                        Monitor.Wait(_queueGate);
+                    }
+
                     taken = !_closing && _queuedBytes + part.Length <= _options.QueueBytes;
                     _queuedBytes += taken ? part.Length : 0;
                 }

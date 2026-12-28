@@ -557,6 +557,20 @@ public sealed class PackageBlockCacheTests : IDisposable
         Assert.Equal(1, cache.OpenStore.Totals.Hits);
     }
 
+    // The tables of a large package come in reads far longer than the queue, at every start.
+    [Fact]
+    public void ALongReadIsKeptWhole()
+    {
+        var file = WritePackageFile(8 << 20);
+        var cache = NewCache(change: static options => options with { QueueBytes = 300_000 });
+        using var source = OpenRaw(cache);
+        ReadAndCheck(source, file, 0, file.Length);
+        cache.OpenStore!.Flush();
+        Assert.Equal((file.Length, 0), (cache.OpenStore.Totals.StoredBytes, cache.OpenStore.Totals.DroppedWrites));
+        ReadAndCheck(source, file, 0, file.Length);
+        Assert.Equal(1, cache.OpenStore.Totals.Hits);
+    }
+
     // Many readers of one package, with a cache that holds all of it or evicts all the time.
     [Theory]
     [InlineData(64L << 20)]

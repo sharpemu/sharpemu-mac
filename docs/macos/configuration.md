@@ -512,7 +512,8 @@ room, still beats the cache.
 - A block that does not decode is read once more from the package itself, and what the cache held of it is replaced (`wrong=` in the
   line below, and a `[WARN]` line).
 - At the limit, the part that was unused for the longest goes (a 64th of the limit, 16 MB to 1 GB at a time).
-- Writing never delays a read: it runs on a thread of its own, and is dropped when 32 MB are waiting.
+- Writing does not delay a game's reads: it runs on a thread of its own, and is dropped when 32 MB are waiting. Only a read of 1 MB or
+  more, as for the tables at the start, waits for room.
 - It checks the free space of its drive every 64 MB it writes. With less than 40 GB free it stores nothing more in that session,
   and says so in one `[WARN]` line. What it holds is still used.
 - It stays off, with one line in the log, for a package on the same volume as the data root, and in a second emulator that
