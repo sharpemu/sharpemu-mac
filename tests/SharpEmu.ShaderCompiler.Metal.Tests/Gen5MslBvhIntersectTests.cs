@@ -526,16 +526,24 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
                 }
             }
 
-            // The float unit's plane where the float path takes such a ray, else the integer one.
+            // The float unit's plane where the float path takes such a ray, else the integer one. The box test reads the value
+            // of a plane before the ray, only the sign of one behind it, and no zero's sign: there the integer plane is
+            // returned where the float one says the same.
             kernel void float_planes(device uint* data [[buffer(0)]], uint lane [[thread_position_in_threadgroup]])
             {
+            #pragma METAL fp math_mode(safe)
                 for (uint i = lane; i < {{cases.Count}}u; i += 256u)
                 {
                     uint3 bits = uint3(data[i * 4u], data[i * 4u + 1u], data[i * 4u + 2u]);
                     bool taken = sharpemu_bvh_float_ray(bits.yyy, bits.zzz);
-                    float3 plane = sharpemu_bvh_float_plane(sharpemu_bvh_bound(bits.xxx), as_type<float3>(bits.yyy), as_type<float3>(bits.zzz));
+                    float inverse = as_type<float>(bits.z);
+                    float side = inverse > 0.0f ? 1.0f : -1.0f;
+                    uint plane = as_type<uint4>(sharpemu_bvh_float_plane(sharpemu_bvh_bound(uint4(bits.x)), as_type<float>(bits.y) * side, side, fabs(inverse))).z;
+                    uint exact = sharpemu_bvh_box_plane(bits.x, bits.y, bits.z);
+                    bool behind = as_type<float>(plane) < 0.0f && as_type<float>(exact) < 0.0f;
+                    bool zero = (plane << 1u) == 0u && (exact << 1u) == 0u;
                     data[i * 4u] = taken ? 1u : 0u;
-                    data[i * 4u + 3u] = taken ? as_type<uint>(plane.x) : sharpemu_bvh_box_plane(bits.x, bits.y, bits.z);
+                    data[i * 4u + 3u] = taken && !behind && !zero ? plane : exact;
                 }
             }
             """;
@@ -610,7 +618,8 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
             Put(node, 35, (uint)random.Next(16) | (random.Next(4) == 0 ? 0u : 1u << 31));
         }
 
-        // Word 35 becomes 0 where both agree, else 1; bit 1 says that the float path took the ray.
+        // Bit 0 of word 35 becomes 0 where both agree, for float and for half bounds, else 1; bit 1 says that the float path took
+        // the ray, bit 2 that it hit a child of the half node.
         var source = Gen5MslTranslator.DeviceAddressPrelude() + MslTemplates.Render("bvh_prelude") + $$"""
 
             kernel void box_nodes(device uint* data [[buffer(0)]], uint lane [[thread_position_in_threadgroup]])
@@ -631,16 +640,34 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
                         as_type<float>(node[31]), as_type<float3>(origin), as_type<float3>(inverse));
                     uint4 expected = sharpemu_bvh_box_exact(row[0], row[1], row[2], row[3], row[4], row[5], row[6], grow, sort,
                         node[31], origin, inverse);
-                    node[35] = (all(actual == expected) ? 0u : 1u) | (sharpemu_bvh_float_ray(origin, inverse) ? 2u : 0u);
+                    // The same bounds as halves: packed low half first, widened for the integer planes.
+                    uint4 half_row[3];
+                    uint4 wide[6];
+                    for (uint index = 0u; index < 3u; index++)
+                    {
+                        half4 first = half4(as_type<float4>(row[1u + index * 2u]));
+                        half4 second = half4(as_type<float4>(row[2u + index * 2u]));
+                        half_row[index] = uint4(as_type<uint2>(first), as_type<uint2>(second));
+                        wide[index * 2u] = as_type<uint4>(float4(first));
+                        wide[index * 2u + 1u] = as_type<uint4>(float4(second));
+                    }
+                    uint4 actual_half = sharpemu_bvh_half_box(row[0], half_row[0], half_row[1], half_row[2], grow, sort,
+                        as_type<float>(node[31]), as_type<float3>(origin), as_type<float3>(inverse));
+                    uint4 expected_half = sharpemu_bvh_box_exact(row[0], wide[0], wide[1], wide[2], wide[3], wide[4], wide[5], grow, sort,
+                        node[31], origin, inverse);
+                    node[35] = (all(actual == expected) && all(actual_half == expected_half) ? 0u : 1u) |
+                        (sharpemu_bvh_float_ray(origin, inverse) ? 2u : 0u) |
+                        (any(expected_half != uint4(0xFFFFFFFFu)) ? 4u : 0u);
                 }
             }
             """;
         Assert.True(MetalNative.TryCompileLibrary("#include <metal_stdlib>\nusing namespace metal;\n" + source, out var library, out var error), error);
         Assert.True(MetalNative.TryExecuteOnBuffer(library, "box_nodes", input, 256, out var result, out error), error);
         var answers = Enumerable.Range(0, Nodes).Select(node => BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan((node * Words + 35) * 4))).ToArray();
-        output.WriteLine($"{answers.Count(answer => answer >= 2)} of {Nodes} nodes on the float path");
+        output.WriteLine($"{answers.Count(answer => (answer & 2) != 0)} of {Nodes} nodes on the float path, {answers.Count(answer => (answer & 6) == 6)} of them hit as half nodes");
         Assert.DoesNotContain(answers, answer => (answer & 1) != 0);
-        Assert.True(answers.Count(answer => answer >= 2) > Nodes / 2);
+        Assert.True(answers.Count(answer => (answer & 2) != 0) > Nodes / 2);
+        Assert.True(answers.Count(answer => (answer & 6) == 6) > Nodes / 20);
     }
 
     [Fact]
