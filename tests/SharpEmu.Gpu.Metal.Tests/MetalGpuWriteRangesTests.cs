@@ -163,6 +163,22 @@ public sealed class MetalGpuWriteRangesTests
         Assert.True(ranges.TryListWholeBindings(0x100_0000 + ((ulong)(FoldCap + 7) * 0x20_0000), 4, completed: 0, writes));
     }
 
+    // Asked with every command buffer that completes: it allocates only for the bindings whose reach it takes back.
+    [Fact]
+    public void RetiringRecordsAllocatesNothing()
+    {
+        var ranges = new MetalGpuWriteRanges();
+        var serial = 0ul;
+        Assert.Equal(0, SharpEmu.Tests.Shared.AllocationMeasurement.LeastOnCurrentThread(() =>
+        {
+            for (var round = 0; round < 100; round++)
+            {
+                ranges.Note(0x9000, 0x100, ++serial);
+                ranges.Retire(serial);
+            }
+        }));
+    }
+
     // One title's BVH finalize: one submission writes 8 bytes at +0x90 of a header, then rewrites the
     // whole header. The second write widens the first's record; a read below +0x90 must still find it pending,
     // including once older records retire and the bounds shrink to the live ones.

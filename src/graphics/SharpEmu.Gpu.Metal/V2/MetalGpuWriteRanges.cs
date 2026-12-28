@@ -1957,6 +1957,15 @@ internal sealed class MetalGpuWriteRanges
         return false;
     }
 
+    // Apart from Retire: its lambdas over the serial are made on entry, and few calls have a reach to drop.
+    private void RetireReaches(ulong completed)
+    {
+        if (_reaches.Any(entry => entry.Serial <= completed))
+        {
+            _reaches = _reaches.Where(entry => entry.Serial > completed).ToArray();
+        }
+    }
+
     /// <summary>Drops every record the GPU has finished.</summary>
     public void Retire(ulong completed)
     {
@@ -1977,9 +1986,9 @@ internal sealed class MetalGpuWriteRanges
 
             RetireUnboundedRegionVersions(completed);
 
-            if (_reaches.Length != 0 && _reaches.Any(entry => entry.Serial <= completed))
+            if (_reaches.Length != 0)
             {
-                _reaches = _reaches.Where(entry => entry.Serial > completed).ToArray();
+                RetireReaches(completed);
             }
 
             var kept = 0;

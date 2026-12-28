@@ -760,6 +760,11 @@ public sealed partial class RenderExecutor
         }
     }
 
+    // Apart from its caller: the lambdas over its parameters would be made for every dispatch of a linked program.
+    private bool WaitForLinkedModule(ComputeInputInfo input, ShaderProgram handle, long bound) =>
+        WaitForLinkedModule(() => _pipelines.TryCreateComputePipeline(input, handle, out _),
+            () => _pipelines.GetComputePipelineCompletion(handle), bound);
+
     private bool SkipWhileLinkedModuleCompiles(ComputeInputInfo input, ShaderProgram handle, ShaderProgramInfo program)
     {
         if (program.Bindings is not { CallTargetCount: not 0 }) return false;
@@ -774,8 +779,7 @@ public sealed partial class RenderExecutor
             using (SharpEmu.HLE.GuestClockHold.Scope.Begin())
             using (HostCompileStall.Shared.Begin())
             {
-                ready = WaitForLinkedModule(() => _pipelines.TryCreateComputePipeline(input, handle, out _),
-                    () => _pipelines.GetComputePipelineCompletion(handle), bound);
+                ready = WaitForLinkedModule(input, handle, bound);
             }
 
             var waitedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - waiting) * 1000 / System.Diagnostics.Stopwatch.Frequency;
