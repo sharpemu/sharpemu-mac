@@ -7,9 +7,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
 ## 1. What this is
 macOS fork of the SharpEmu PS5 emulator: C#/.NET 10 (SDK `10.0.103`, `global.json`), Metal-only GPU backend, Avalonia GUI.
-Guest x86-64 code runs natively, so the main process is `osx-x64` under Rosetta 2 (Rosetta ends after macOS 27); the
-Metal GPU host is a separate native `osx-arm64` process (`src/SharpEmu.GpuHost`, default on, `SHARPEMU_GPU_PROCESS=0` off).
-Apple silicon only. `origin` = github sharpemu/sharpemu-mac (PRs, CI, releases); `upstream` = sharpemu/sharpemu
+One native `osx-arm64` process, macOS 26.5 or later: guest x86-64 code is translated to ARM64 (`src/SharpEmu.Cpu.Translation`,
+`docs/macos/arm64-execution.md`). No Rosetta, no `osx-x64` build, no separate GPU process. `origin` = github sharpemu/sharpemu-mac (PRs, CI, releases); `upstream` = sharpemu/sharpemu
 (merged in, never rebased). Integration branch: `origin/main`; always `git fetch origin` and base new work on it.
 
 ## 2. Map

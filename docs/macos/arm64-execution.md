@@ -1,16 +1,14 @@
 # Native arm64 guest execution
 
-The emulator runs guest x86-64 code directly, so today its main process is an x86-64 process under Rosetta 2.
-Apple ends general-purpose Rosetta after macOS 27. This page describes the replacement: a translator from x86-64 to
-ARM64 inside a native osx-arm64 process. It is a separate build (`-p:SharpEmuNativeArm64=true`, below); the default
-build still runs under Rosetta.
+The emulator is a native osx-arm64 process. It translates the guest's x86-64 code to ARM64 while the game runs. This
+page describes the translator and what is particular about the process. Until December 2026 the emulator was an x86-64
+process under Rosetta 2, beside a native process for the GPU work; Apple ends general-purpose Rosetta after macOS 27.
+Both are gone.
 
 ## Decisions (2026-12-24)
 
 - Our own translator, in C#, in `src/SharpEmu.Cpu.Translation`. Iced decodes.
-- The native build needs macOS 26.5 or later.
-- The Rosetta build keeps shipping until the native one runs the smoke set and Demon's Souls with the same image and
-  equal or better frame rate. Then it is removed.
+- It needs macOS 26.5 or later.
 - Releases are signed with a Developer ID profile that carries the cross-architecture entitlement (below). Builds
   without it work too, with slower memory ordering.
 
@@ -55,21 +53,22 @@ in Rip which one it was.
 
 ### Connection to the emulator
 
-`DirectExecutionBackend` serves both builds. The scheduler, the import gateway, guest callbacks and the fault recovery
-chain are the same; `DirectExecutionCapabilities.TranslatedGuestCode` selects the lowest step, which is in
+`DirectExecutionBackend` also serves Windows and Linux, which run the guest's code in place, in an x64 process. The
+scheduler, the import gateway, guest callbacks and the fault recovery chain are the same;
+`DirectExecutionCapabilities.TranslatedGuestCode` selects the lowest step, which is in
 `DirectExecutionBackend.Translation.cs`. `GuestTranslation` holds the session's `GuestCode` and the reserved range:
 one address for each import, one for the return from an entry function, one for a context transfer. For an import,
 `CallImport` lays out in host memory what the x64 trampoline puts on the guest's stack, and calls the same gateway. The
 gateway asks `ImportStackPointer` where the guest's stack is.
 
 A fault, a trap or an unimplemented instruction also returns from `Run`. `RecoverTranslated` puts it in the form the
-x64 signal bridge produces and hands it to the same chain. It runs outside any signal handler, so it may take locks and
+x64 signal bridge of Linux produces and hands it to the same chain. It runs outside any signal handler, so it may take locks and
 allocate. A guest fault nobody recovers ends the process, as on x64.
 
 The import stubs that the emulator emits as x86 code (memory copies, mutexes, constants, thread-local reads) are
-translated like guest code. Their thread-local reads use `gs:[key * 8]`, the pthread slots of an x86-64 macOS process;
-an arm64 process has the same array at `TPIDRRO_EL0`, so the translated gs base points there. Stubs that call host
-functions, such as the clock, stay x64-only and go through the import gateway instead.
+translated like guest code. Their thread-local reads use `gs:[key * 8]`, the way an x86-64 macOS process reaches
+its pthread slots; an arm64 process has the same array at `TPIDRRO_EL0`, so the translated gs base points there. What
+would have to call a host function, such as the clock, has no stub and goes through the import gateway.
 
 The sleep of a guest thread that only waits (`SHARPEMU_IDLE_THREADS`, `IdleWaitHooks`) is such a stub too. It needs three
 host functions, which are three more addresses of the reserved range: `CallRoutine` yields, sleeps or gives the thread's
@@ -131,7 +130,7 @@ instruction can run again and then gives the usual result. Until then, this diff
 - the vector register that a faulting 32-byte load was to fill may have changed;
 - `vcvtps2ph` to memory has set its exception flags in MXCSR.
 
-Managed code must not touch guest memory that can fault, on either build: .NET cannot call the resolver from a fault in
+Managed code must not touch guest memory that can fault: .NET cannot call the resolver from a fault in
 managed code and ends the process. Where the emulator acts in place of guest code, as for the return address and the
 stack arguments of an import, it uses `GuestRunner.TryRead` and `TryWrite`. They copy in native code and report a fault.
 
@@ -225,7 +224,7 @@ nothing. A game that did this for every vector store lost most of a core to it.
   counts on that could see half a store.
 - `movntps` and its relatives promise no order and are plain stores.
 - A repeated `movs` or `stos` has one barrier before and one behind all of it, because x86 orders its accesses only
-  against others. The emulator's own `memcpy` and `memset` stubs are such an instruction in this build.
+  against others. The emulator's own `memcpy` and `memset` stubs are such an instruction.
 - Atomics use the forms with acquire and release. A `cmpxchg` that finds another value stores nothing on ARM64 and then
   orders nothing before it, so a `stlur` to an unused place of the thread's own goes in front of it. Masked moves, gathers and `clzero` use barriers.
 
@@ -242,7 +241,7 @@ On an M4, a cached load and store take 0.22 ns without any order and 0.31 ns thi
 holds back later ones: a loop over scattered objects takes 6 ns for each with the hardware's order and 10 to 15 ns this
 way. That is what the entitlement is still worth.
 
-The emulator's own C# code needs the same care, because under Rosetta it had the x86 order for free. A `Volatile.Write`
+The emulator's own C# code needs the same care, as most of it was written for x64 and had the x86 order for free there. A `Volatile.Write`
 holds back what was written before it, not what is written after it: code that clears a flag and then reuses the record
 behind it needs `Volatile.Write` or `Volatile.WriteBarrier` for the reuse, and code that tests plain fields before it
 reads guest memory needs `Volatile.ReadBarrier` in between. An import is a point in the guest's order: `CallImport` has
@@ -250,11 +249,10 @@ a full barrier before it and a load barrier behind it.
 
 ### Threads that wait in a loop
 
-Under Rosetta the loader patches `pause` in short loops, so that a guest thread that spins for long gives its core away
-(`SpinNapRuntime`). Here nothing is patched. The translator looks at the time at every `pause` that a jump back follows
+A guest thread that spins for long gives its core away. The translator looks at the time at every `pause` that a jump back follows
 within 96 bytes, and a thread that has spun for too long leaves `Run` with `GuestExit.Spinning`; the emulator lets it
-sleep and it goes on. The times and the settings are the same in both builds (`SHARPEMU_SPIN_NAP*` in
-`configuration.md`).
+sleep and it goes on. The settings are `SHARPEMU_SPIN_NAP*` in `configuration.md`. (On the x64 hosts the loader patches
+`pause` in such loops instead, `SpinNapRuntime`.)
 
 ### Executable memory
 
@@ -262,11 +260,9 @@ sleep and it goes on. The times and the settings are the same in both builds (`S
 `allow-jit`. When it is full, translating fails with an error. The write goes through `Native/jit-memory.c`, which
 explains why C# cannot do it.
 
-## The native build
+## The process
 
-`dotnet publish src/SharpEmu.CLI -c Release -r osx-arm64 -p:SharpEmuNativeArm64=true` builds it. It goes to
-`artifacts/profiles/native-arm64` and defines `SHARPEMU_NATIVE_ARM64`. `SHARPEMU_MAC_NATIVE_ARM64=1
-scripts/macos/build-app.sh` makes an app bundle of it, in `artifacts/macos-arm64`. Three things differ from the x64 build:
+What differs from an x64 host:
 
 - **Pages are 16 KiB**, for macOS and so for page protection (`HostPage`). The guest still sees its own page size.
   Data that is apart on 4 KiB pages can share one here: a store beside an image the GPU wrote faults on the image's
@@ -277,13 +273,12 @@ scripts/macos/build-app.sh` makes an app bundle of it, in `artifacts/macos-arm64
   (`MetalImageCache.MetadataPages.cs`). One gap is left. A store that faults opens all 16 KiB until the next lookup of the
   surface. If the CPU writes the same clear key over the neighbouring keys in that time, their clear is not made. Doing
   the store exactly, with the page still watched, would close it, and would also save uploads.
-- **There is no separate GPU process.** It exists to get the GPU work out of Rosetta. The one process therefore uses
-  the garbage collector's server mode with four heaps, as the GPU process does. With the workstation mode, collections
-  stopped the guest twice as often and nearly three times as long. Full collections run in the background. The Rosetta
-  build cannot do that; here, doing them all at once stopped Demon's Souls for 140 to 160 ms every 40 s.
+- **One process does everything,** the guest and the GPU work. It uses the garbage collector's server mode with four
+  heaps. With the workstation mode, collections stopped the guest twice as often and nearly three times as long. Full
+  collections run in the background; doing them all at once stopped Demon's Souls for 140 to 160 ms every 40 s.
 - **The address space is another one,** and `MacSharedRegion` settles it at start-up. On macOS 27 an arm64 process has
   0x1_8000_0000 to 0xF_C000_0000 reserved for the system's libraries, while the console loads programs at 0x8_0000_0000.
-  The unused part is given back, and guest memory then lies as in the x64 process. The .NET heaps and malloc start at
+  The unused part is given back, and guest memory then lies where the console has it. The .NET heaps and malloc start at
   random addresses from 0x70_0000_0000 up, right behind the window of moved addresses. So the kernel places nothing
   there by itself; its choices above the window start at 0x80_0000_0000 (`GuestMemoryLayout.HostPlacementStart`). A
   title that insists on an address in between gets it if the process has nothing there, and is refused otherwise.
@@ -300,8 +295,8 @@ MMX instructions are not implemented.
 ## Tests
 
 `tests/SharpEmu.Cpu.Translation.Tests` runs random programs through the translator and through Rosetta
-(`x86-oracle.c`) and compares registers, defined flags and memory. The tests skip where there is no Rosetta or no
-arm64 process; `SHARPEMU_TEST_REQUIRE_ORACLE=1` makes that a failure. `SHARPEMU_TEST_ALTERNATE_FLOAT=0` runs them as on
+(`x86-oracle.c`) and compares registers, defined flags and memory. This is the one use left for Rosetta, and only a
+test's. The tests skip where it is not installed or the test host is no arm64 process; `SHARPEMU_TEST_REQUIRE_ORACLE=1` makes that a failure. `SHARPEMU_TEST_ALTERNATE_FLOAT=0` runs them as on
 an M1 to M3, without FEAT_AFP. GitHub's runners are M1.
 
 Rosetta is a reference, not the definition. Where it differs from the manuals and real CPUs, the tests follow those:
@@ -335,8 +330,8 @@ spend their time at (`GuestProfile`). Other profilers see only addresses in the 
 
 ## Status
 
-The native build plays every game at hand as fast as the Rosetta build, with the same picture, and starts them faster.
-Measured on 2026-12-24 on an M4 with 24 GB, three runs of each build in turn, memory ordered in software:
+The native build was measured against the last one under Rosetta before that was removed, on 2026-12-24 on an M4 with
+24 GB, three runs of each in turn, memory ordered in software. The picture was the same.
 
 | Game | Native | Rosetta | First frame, native | First frame, Rosetta |
 | --- | --- | --- | --- | --- |
@@ -345,10 +340,7 @@ Measured on 2026-12-24 on an M4 with 24 GB, three runs of each build in turn, me
 | Hades, Superliminal, Void Terrarium, Dreaming Sarah | 60 fps | 60 fps | 0.8-8.9 s | 2.3-11.6 s |
 
 The 68.5 ms run is a short one: it reached the 18 GB at which `run-game.sh` was told to stop after 23 s in the world.
-Demon's Souls streams more textures in some boots, in both builds, and slows down with them. The limit counts all of the
-native build, which is one process, but only the emulator's half of the Rosetta build.
-
-Quake and Oregon, the rest of the smoke set, have not been tried.
+Demon's Souls streams more textures in some boots, in both builds, and slows down with them.
 
 What the translator covers was measured by decoding every function that
 `tools/re/funcstarts.py` finds in the modules at hand: the executables of Demon's Souls, Superliminal, A Game About
@@ -381,9 +373,6 @@ The hardware's order needs the entitlement. The vectors show what it is worth.
 2. The remaining smoke set (Quake and Oregon).
 3. Guest code that writes to code which stays writable.
 4. The refused instructions, when something needs them.
-5. Release assets. CI builds the native bundle, but no release carries it yet, so its updater finds nothing newer.
 
-The emulator's own suite runs in the native build too:
-`dotnet test tests/SharpEmu.Libs.Tests -c Release -p:SharpEmuNativeArm64=true`. Tests that execute guest code carry
-`[GuestExecutionFact]` and run in both builds. Those that check how the x64 build does something, such as the bytes of
-an emitted stub or the signal bridge, carry `[NativeX64Fact]`.
+Tests of the emulator that execute guest code carry `[GuestExecutionFact]`: they run wherever this host can, translated
+here and in place in an x64 process on Windows and Linux.

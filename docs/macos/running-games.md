@@ -155,9 +155,7 @@ Screenshots are PNG files under `user/screenshots/<title ID>/` in the data root,
 named `<title ID>_<yyyy-MM-dd_HH-mm-ss>.png` (`_2`, `_3`... when taken in the
 same second); a notice with a thumbnail confirms each one. A screenshot holds
 the game's frame only, as upstream's: no notices, no menu and no performance
-display. An HDR frame is tone-mapped to SDR. With the two-process split the
-window and the frame live in the GPU process and the file is written by the
-guest process, inside the game sandbox, which grants that folder.
+display. An HDR frame is tone-mapped to SDR.
 
 The `borderless` and `exclusive` window modes both use native macOS full screen.
 
@@ -243,8 +241,8 @@ that compile has finished and then lets it run.
 
 ## Requirements and limits
 
-- Rosetta 2 on Apple Silicon (`softwareupdate --install-rosetta`); see
-  [Building](building.md#why-the-host-process-is-x86-64).
+- macOS 26.5 or later on Apple silicon. An older system gets a message and exit
+  code 5.
 - Official release and nightly builds update themselves from the update dialog;
   see [Updating](#updating). Local builds are "unofficial" and do not.
 - The macOS build has no Vulkan, MoltenVK or SDL. Settings and diagnostics that
@@ -260,7 +258,7 @@ that compile has finished and then lets it run.
 ## Updating
 
 The update dialog lists the fork's releases (`sharpemu/sharpemu-mac`) and its
-nightly builds (`osx-x64-app-<sha>` and `osx-x64-<sha>` in
+nightly builds (`osx-arm64-app-<sha>` and `osx-arm64-<sha>` in
 `sharpemu/sharpemu-nightly`, only those whose notes say
 `Source: sharpemu/sharpemu-mac`). SharpEmu.app installs the `.app` zip; a loose
 copy started from the release tarball installs the tarball.

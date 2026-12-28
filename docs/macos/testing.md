@@ -24,7 +24,7 @@ dotnet test SharpEmu.slnx -c Release
 | `tests/SharpEmu.ShaderCompiler.Metal.Tests` | MSL translation, numerical execution of translated shaders, golden MSL output, an RDNA2 ALU conformance suite, and a sweep of every instruction in several operand forms. macOS only. |
 | `tests/SharpEmu.ShaderCompiler.Tests` | The shared shader decoder and IR. |
 | `tests/SharpEmu.Core.Memory.Tests`, `tests/SharpEmu.Host.Memory.Tests` | Guest memory and the macOS host memory layer. |
-| `tests/SharpEmu.Cpu.Translation.Tests` | The x86-64 to ARM64 translator, compared with Rosetta. Needs an arm64 test process and Rosetta; `SHARPEMU_TEST_REQUIRE_ORACLE=1` fails instead of skipping. |
+| `tests/SharpEmu.Cpu.Translation.Tests` | The x86-64 to ARM64 translator, compared with Rosetta. Needs Rosetta (`softwareupdate --install-rosetta`); `SHARPEMU_TEST_REQUIRE_ORACLE=1` fails instead of skipping. |
 | `tests/SharpEmu.Application.Tests`, `tests/SharpEmu.Fonts.Tests`, `tests/SharpEmu.SourceGenerators.Tests` | Launcher logic, fonts, source generators. |
 
 `tests/Fixtures` holds data the tests read, and `tests/SharpEmu.Application.Persistence.Worker`
@@ -46,8 +46,7 @@ for the native host memory workers, are named in the test that reads them.
 
 The host memory workers map real memory in a process of their own, so they are
 opt-in. Without these variables `SharpEmu.Core.Memory.Tests` skips its only test
-and `SharpEmu.Host.Memory.Tests` skips six. To run all of them in the native
-arm64 build:
+and `SharpEmu.Host.Memory.Tests` skips six. To run all of them, as CI does:
 
 ```sh
 export SHARPEMU_TEST_REQUIRE_PVM_MAPPED_COPY_NATIVE=1 SHARPEMU_TEST_REQUIRE_MAPPED_COPY_NATIVE=1 \
@@ -55,36 +54,17 @@ export SHARPEMU_TEST_REQUIRE_PVM_MAPPED_COPY_NATIVE=1 SHARPEMU_TEST_REQUIRE_MAPP
   SHARPEMU_TEST_REQUIRE_OWNED_NATIVE=1 SHARPEMU_TEST_REQUIRE_GUEST_MIRROR_PROCESS=1 \
   SHARPEMU_TEST_EXPECT_ARCH=Arm64 SHARPEMU_TEST_EXPECT_KERNEL_PAGE=16384 \
   SHARPEMU_TEST_EXPECT_FRAMEWORK='.NET 10.0.3'   # the runtime that runs the tests
-dotnet test tests/SharpEmu.Host.Memory.Tests -c Release -p:SharpEmuNativeArm64=true
-dotnet test tests/SharpEmu.Core.Memory.Tests -c Release -p:SharpEmuNativeArm64=true
+dotnet test tests/SharpEmu.Host.Memory.Tests -c Release
+dotnet test tests/SharpEmu.Core.Memory.Tests -c Release
 ```
 
-### Native x64 tests
+### Tests that execute guest code
 
-On Apple silicon a plain `dotnet test` runs an arm64 testhost. Every test that
-executes guest x86-64 code natively then returns early and counts as passed:
-CPU direct execution, the guest TSC rewrite and its UD2 trap through the POSIX
-fault bridge, the native mutex stubs, the spin-nap and red-zone patchers, and
-the native host memory paths. To exercise them, run the suites with an x64 SDK
-under Rosetta 2. Install the x64 SDK (same version as `global.json`) in its own
-directory, for example
-`dotnet-install.sh --version 10.0.103 --architecture x64 --install-dir ~/.dotnet-x64`,
-build with the normal SDK, then:
-
-```sh
-DOTNET_ROOT=$HOME/.dotnet-x64 ~/.dotnet-x64/dotnet test tests/SharpEmu.Libs.Tests -c Release --no-build
-DOTNET_ROOT=$HOME/.dotnet-x64 ~/.dotnet-x64/dotnet test tests/SharpEmu.Host.Memory.Tests -c Release --no-build
-```
-
-`DOTNET_ROOT=$HOME/.dotnet-x64 ~/.dotnet-x64/dotnet --info` must report
-`Architecture: x64`. Expected on the main branch as of 2026-12-01: Libs.Tests about
-12,660 tests with 0 failed and 11 skipped, and Host.Memory.Tests 494 tests with
-0 failed and 6 skipped. A failure here that an arm64 run does not show is real.
-CI runs the native subset
-(`--filter "FullyQualifiedName~Cpu|FullyQualifiedName~Kernel|FullyQualifiedName~Pthread|FullyQualifiedName~Loader"`,
-about 2,675 tests with 6 skipped) this way. Run the full x64 suites before
-changing the loader, CPU direct execution, the kernel or pthread HLE, or host
-memory.
+They run in the ordinary test host, through the translator that also runs games, and
+carry `[GuestExecutionFact]` or `[GuestExecutionTheory]`. A few tests of code that this fork
+shares with upstream's Windows and Linux builds return early on macOS, because they need
+an x64 process: the guest TSC rewrite, the red-zone patcher and the loader's
+patches of `pause`. Upstream's CI runs them.
 
 Variables for the conformance suite, the throughput tests and the ARM64 translator:
 
@@ -104,7 +84,7 @@ python3 -m unittest discover -s tests/scripts -v
 ```
 
 These test the macOS build tooling: build metadata and provenance, the output
-policy script, and `place-host-stack.py`.
+policy script, and what `build-app.sh` refuses.
 
 The harness scripts have their own tests, run directly:
 
@@ -126,14 +106,10 @@ order:
 2. On a macOS runner: `dotnet restore SharpEmu.slnx`, then
    `python3 -m unittest discover -s tests/scripts -v`, then
    `dotnet build SharpEmu.slnx -c Release`, then
-   `dotnet test SharpEmu.slnx -c Release`, then the native x64 subset of
-   `tests/SharpEmu.Libs.Tests` with an x64 SDK under Rosetta 2 (see
-   [Native x64 tests](#native-x64-tests)).
-3. A CLI publish for `osx-x64`, then `scripts/macos/build-app.sh`, and an upload
-   of the app bundle zip.
-4. On a second macOS runner, for the native arm64 emulator: the whole of
-   `tests/SharpEmu.Libs.Tests` with `-p:SharpEmuNativeArm64=true`, then
-   `build-app.sh` with `SHARPEMU_MAC_NATIVE_ARM64=1`.
+   `dotnet test SharpEmu.slnx -c Release`, then the two host memory suites again
+   with their workers on (above).
+3. A CLI publish for `osx-arm64`, then `scripts/macos/build-app.sh`, and an upload
+   of both.
 
 Pushes that only change Markdown or images do not start the workflow. CI does not
 set `SHARPEMU_TEST_REQUIRE_DEVICE`, so the device-gated tests do not exercise the
@@ -271,4 +247,4 @@ still work on their own and are not live switches yet.
 | `tools/SharpEmu.Tools.ShaderCompileBench` | Shader compile benchmark. |
 | `tools/SharpEmu.Tools.PackageCacheBench` | The same random reads of a real package, first from its drive and then from the package cache. |
 | `tools/SharpEmu.Tools.MacWindowSmoke` | Manual smoke test of the native window and `CAMetalLayer`. |
-| `tools/SharpEmu.Tools.UpdaterLive` | Manual run of the in-place updater against the published sharpemu-nightly releases, on a throwaway copy of a bundle (`catalog <sha>`, `update <bundle.app> <tag> [--flip-byte|--wrong-digest|--local-archive <zip>]`; `UPDATERLIVE_FAIL_LAUNCH=1` forces the rollback). Build it with `dotnet build -c Release -o <dir>` and run it from a copy under `<Some>.app/Contents/MacOS` so the `osx-x64-app` stream is chosen. Needs the network (GitHub only); not part of the test suites. |
+| `tools/SharpEmu.Tools.UpdaterLive` | Manual run of the in-place updater against the published sharpemu-nightly releases, on a throwaway copy of a bundle (`catalog <sha>`, `update <bundle.app> <tag> [--flip-byte|--wrong-digest|--local-archive <zip>]`; `UPDATERLIVE_FAIL_LAUNCH=1` forces the rollback). Build it with `dotnet build -c Release -o <dir>` and run it from a copy under `<Some>.app/Contents/MacOS` so the `osx-arm64-app` stream is chosen. Needs the network (GitHub only); not part of the test suites. |
