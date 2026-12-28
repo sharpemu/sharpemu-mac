@@ -38,4 +38,30 @@ public sealed unsafe class MetalReachCensusTests
             Assert.Equal([32, 16, 8, 4, 2], pages.UsedPieces);
         }
     }
+
+    [Fact]
+    public void WindowsAreMeasuredWhereTheyLieAndAPartlyMappedPageCounts()
+    {
+        var memory = GC.AllocateArray<byte>((int)(8 * Mb), pinned: true);
+        var census = new MetalReachCensus();
+        census.Windows.Add((2 * Mb, Mb));
+        census.Windows.Add((5 * Mb, Mb));
+        // One byte on each side of a page edge in the first window, and a run that begins before the second and ends in it.
+        census.Mapped.Add((2 * Mb + (4 * Page) - 1, 2));
+        census.Mapped.Add((5 * Mb - Page, 3 * Page));
+        memory[(5 * Mb) + Page] = 1;
+        // Written, but in no window.
+        memory[(5 * Mb) - Page] = 1;
+
+        fixed (byte* start = memory)
+        {
+            var pages = census.Measure((ulong)start, (ulong)memory.Length);
+
+            Assert.Equal((long)(2 * Mb / Page), pages.Windows);
+            Assert.Equal(4, pages.Mapped);
+            Assert.Equal(3, pages.Zero);
+            Assert.Equal([32, 16, 8, 8, 4], pages.Pieces);
+            Assert.Equal([32, 16, 8, 4, 2], pages.UsedPieces);
+        }
+    }
 }

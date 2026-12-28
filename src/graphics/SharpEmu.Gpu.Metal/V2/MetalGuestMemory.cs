@@ -411,6 +411,29 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     /// <summary>Where the backing starts in this process.</summary>
     internal ulong AliasBase => _aliasBase;
 
+    /// <summary>
+    /// Runs <paramref name="read"/> (the alias base and its bytes) with the backing pinned, so its alias stays mapped until
+    /// the read returns. False, with nothing read, once the backing is closing.
+    /// </summary>
+    internal bool TryReadAlias(Func<ulong, ulong, string> read, out string result)
+    {
+        result = "";
+        if (!_backing.TryEnterBackingAliasAccess(out var lease))
+        {
+            return false;
+        }
+
+        try
+        {
+            result = read(_aliasBase, _aliasSize);
+            return true;
+        }
+        finally
+        {
+            _backing.ExitBackingAliasAccess(lease);
+        }
+    }
+
     // Bytes of the retired windows and views together, kept as they come and go: the in-flight
     // bound reads it at every command buffer it opens, without either lock or a walk.
     private long _retiredBytes;
